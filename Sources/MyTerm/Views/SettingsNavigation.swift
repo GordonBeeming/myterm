@@ -107,6 +107,8 @@ enum SettingsSearch {
     private static let staticIndex: [SettingsSearchEntry] = [
         .init(section: .general, card: "Default terminal", title: "Make MyTerm the default terminal",
               keywords: ["scripts", "executable", "ssh", "open with"]),
+        .init(section: .general, card: "Closed tabs", title: "Reopen closed tabs",
+              keywords: ["undo", "close", "restore", "workspace", "shift command t"]),
         .init(section: .general, card: "Links from other apps", title: "Allow new-tab links",
               keywords: ["url", "token", "scripts", "websites", "deep link"]),
         .init(section: .general, card: "Workspaces", title: "Show workspace numbers while ⌘ is held",

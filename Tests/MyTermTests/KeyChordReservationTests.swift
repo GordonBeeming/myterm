@@ -32,6 +32,7 @@ final class KeyChordReservationTests: XCTestCase {
             ("renameWorkspace", "R"),
             ("closeWorkspace", "W"),
             ("newBrowserTab", "L"),
+            ("reopenClosedTab", "T"),
             ("splitBelow", "D"),
             ("showNotifications", "I"),
         ]
@@ -75,6 +76,7 @@ final class KeyChordTableTests: XCTestCase {
         ("newTerminalTab", MyTermCommandShortcuts.newTerminalTab),
         ("newBrowserTab", MyTermCommandShortcuts.newBrowserTab),
         ("renameTab", MyTermCommandShortcuts.renameTab),
+        ("reopenClosedTab", MyTermCommandShortcuts.reopenClosedTab),
         ("previousTab", MyTermCommandShortcuts.previousTab),
         ("nextTab", MyTermCommandShortcuts.nextTab),
         ("togglePaneFullScreen", MyTermCommandShortcuts.togglePaneFullScreen),

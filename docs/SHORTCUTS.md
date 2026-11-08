@@ -34,6 +34,7 @@ MyTerm exposes its shortcuts through native macOS menus. Pane and navigation key
 | New terminal tab | <kbd>⌘T</kbd> |
 | New browser tab | <kbd>⇧⌘L</kbd> |
 | Rename selected tab | <kbd>⌥⌘R</kbd> |
+| Reopen the last closed tab or workspace (with **Reopen closed tabs** on) | <kbd>⇧⌘T</kbd> |
 | Previous / next tab in the focused pane | <kbd>⌃⇧Tab</kbd> / <kbd>⌃Tab</kbd> |
 | Select tab 1–9 | <kbd>⌃1</kbd> … <kbd>⌃9</kbd> |
 
@@ -65,6 +66,8 @@ These commands apply only when the focused pane's selected tab is a browser. The
 | Move selected tab to previous / next pane | <kbd>⇧⌥⌘←</kbd> / <kbd>⇧⌥⌘→</kbd> |
 
 **Move Tab to New Pane on Left / Right / Above / Below** are in the Pane menu and the tab's context menu. They intentionally have no shortcut.
+
+With **Reopen closed tabs** on (Settings > General > Closed tabs, off by default), closing a tab or workspace can be taken back. While a terminal pane has focus, <kbd>⌘Z</kbd> (Edit > Undo) reopens the last closed tab or workspace, and <kbd>⇧⌘T</kbd> does the same from any pane, including a browser page that uses <kbd>⌘Z</kbd> for its own undo. A reopened terminal starts a new shell in the directory the closed one was in, with the closed tab's recent output shown above it. MyTerm keeps the last 25 closes.
 
 Closing a pane, tab, or workspace asks for confirmation when it would terminate a foreground process. Quitting with <kbd>⌘Q</kbd> detaches persistent terminal hosts so work can continue; legacy terminals still require confirmation for foreground processes.
 

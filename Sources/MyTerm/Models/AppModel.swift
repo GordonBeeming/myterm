@@ -244,6 +244,20 @@ final class AppModel {
     var waitsToRestartAfterUpdate = false
     var isRestartingAfterUpdate = false
     var updateRestartError: String?
+
+    /// Closed tabs and workspaces, newest last, that Undo can bring back. Mirrors the entries in
+    /// `closeUndoManager` so menus can observe what the next Undo would reopen. Written only by
+    /// `rememberClosed` and the reopen it registers.
+    var reopenableClosedItems: [ClosedItem] = []
+
+    /// Answers Edit > Undo while a terminal pane has keyboard focus. Every close registers here; a
+    /// reopen registers nothing, so Redo never closes a tab again behind the user's back.
+    let closeUndoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.levelsOfUndo = AppModel.reopenableClosedItemLimit
+        manager.groupsByEvent = false
+        return manager
+    }()
     let updates: UpdateController
     @ObservationIgnored lazy var companionHost = makeCompanionHost(
         self,
@@ -2039,7 +2053,7 @@ final class AppModel {
                     sessionID: terminalSession.id
                 )
             }
-            let lifecycle = try store.closeTab(
+            let lifecycle = try closeTabRememberingIt(
                 workspaceID: workspaceID,
                 tabGroupID: group.id,
                 tabID: tab.id
@@ -2704,7 +2718,7 @@ final class AppModel {
         try store.updateBrowserDataProfiles(updates)
     }
 
-    private func restoreRuntimeObjects(in workspace: Workspace) {
+    func restoreRuntimeObjects(in workspace: Workspace) {
         restoreTerminalSessions(in: workspace)
         guard workspace.id == store.selectedWorkspaceID else { return }
         restoreBrowserControllers(in: workspace)
@@ -3069,7 +3083,7 @@ final class AppModel {
                     tabGroupID: tabGroupID
                 )
             }
-            let lifecycle = try store.closeTab(
+            let lifecycle = try closeTabRememberingIt(
                 workspaceID: workspaceID,
                 tabGroupID: tabGroupID,
                 tabID: tabID
@@ -3392,7 +3406,22 @@ final class AppModel {
                 == Set(workspace.allTabs.compactMap { $0.terminalSession?.id }) else {
             throw TerminalSessionFailure(message: "The workspace changed while closing. Try again.")
         }
-        try store.removeWorkspace(workspace.id)
+        if reopensClosedItems {
+            // The remembered workspace must carry each terminal's latest output, not the last
+            // scheduled snapshot, because cleanup cancels any snapshot still pending.
+            for group in current.orderedGroups {
+                for tab in group.tabs {
+                    guard let sessionID = tab.terminalSession?.id else { continue }
+                    persistTerminalSnapshot(
+                        workspaceID: current.id,
+                        tabGroupID: group.id,
+                        tabID: tab.id,
+                        sessionID: sessionID
+                    )
+                }
+            }
+        }
+        try removeWorkspaceRememberingIt(workspace.id)
         terminalSnippetStore.removeWorkspace(workspace.id.rawValue)
         maximizedTabGroupsByWorkspace[workspace.id] = nil
         cleanUpRuntimeObjects(in: current, reason: reason)
@@ -3439,13 +3468,47 @@ final class AppModel {
                 sessionID: sessionID
             )
         }
-        let lifecycle = try store.closeTab(
+        let lifecycle = try closeTabRememberingIt(
             workspaceID: workspaceID,
             tabGroupID: tabGroupID,
             tabID: tabID
         )
         cleanUpRuntimeObjects(in: closingTab, reason: reason)
         handle(lifecycle)
+    }
+
+    /// Removes a tab from the store and remembers what went, so Undo can bring it back. The tab is
+    /// read again here, after the callers' snapshot writes, so the remembered copy carries the
+    /// terminal text that was persisted on the way out.
+    private func closeTabRememberingIt(
+        workspaceID: WorkspaceID,
+        tabGroupID: TabGroupID,
+        tabID: TabID
+    ) throws -> WorkspaceLifecycleChange {
+        let workspaceIndex = store.workspaces.firstIndex(where: { $0.id == workspaceID })
+        let group = store.workspaces.first(where: { $0.id == workspaceID })?.group(id: tabGroupID)
+        let tabIndex = group?.tabs.firstIndex(where: { $0.id == tabID })
+        let closingTab = tabIndex.flatMap { group?.tabs[$0] }
+        let lifecycle = try store.closeTab(
+            workspaceID: workspaceID,
+            tabGroupID: tabGroupID,
+            tabID: tabID
+        )
+        if let removedWorkspace = lifecycle.removedWorkspace, let workspaceIndex {
+            rememberClosed(.workspace(removedWorkspace, index: workspaceIndex))
+        } else if let closingTab, let tabIndex {
+            rememberClosed(.tab(workspaceID: workspaceID, tabGroupID: tabGroupID, index: tabIndex, tab: closingTab))
+        }
+        return lifecycle
+    }
+
+    private func removeWorkspaceRememberingIt(_ workspaceID: WorkspaceID) throws {
+        guard let index = store.workspaces.firstIndex(where: { $0.id == workspaceID }) else {
+            throw AppModelError.workspaceUnavailable(workspaceID)
+        }
+        let workspace = store.workspaces[index]
+        try store.removeWorkspace(workspaceID)
+        rememberClosed(.workspace(workspace, index: index))
     }
 
     private func tab(workspaceID: WorkspaceID, tabID: TabID) -> Tab? {

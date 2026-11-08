@@ -1167,6 +1167,89 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(store.workspaces.count, 1)
     }
 
+    func testReinsertingAClosedTabPutsItBackAtItsOldIndexAndSelectsIt() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL())
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let firstTabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let middleTabID = try store.addTerminalTab(to: workspaceID, tabGroupID: groupID)
+        let lastTabID = try store.addTerminalTab(to: workspaceID, tabGroupID: groupID)
+        try store.renameTab(workspaceID: workspaceID, tabGroupID: groupID, tabID: middleTabID, customTitle: "Middle")
+        let middleTab = try XCTUnwrap(store.selectedWorkspace.tab(id: middleTabID))
+
+        _ = try store.closeTab(workspaceID: workspaceID, tabGroupID: groupID, tabID: middleTabID)
+        XCTAssertEqual(store.selectedWorkspace.tabs.map(\.id), [firstTabID, lastTabID])
+
+        try store.reinsertTab(middleTab, into: workspaceID, tabGroupID: groupID, at: 1)
+
+        XCTAssertEqual(store.selectedWorkspace.tabs.map(\.id), [firstTabID, middleTabID, lastTabID])
+        XCTAssertEqual(store.selectedWorkspace.selectedTabID, middleTabID)
+        XCTAssertEqual(store.selectedWorkspace.tab(id: middleTabID), middleTab, "identity, title and session come back as they were")
+    }
+
+    func testReinsertingATabClampsAnIndexBeyondTheGroupAndRefusesADuplicate() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL())
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let existingTabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let closedTab = Tab.terminal()
+
+        try store.reinsertTab(closedTab, into: workspaceID, tabGroupID: groupID, at: 40)
+        XCTAssertEqual(store.selectedWorkspace.tabs.map(\.id), [existingTabID, closedTab.id])
+
+        XCTAssertThrowsError(
+            try store.reinsertTab(closedTab, into: workspaceID, tabGroupID: groupID, at: 0)
+        ) { error in
+            XCTAssertEqual(error as? WorkspaceStoreError, .tabAlreadyPresent(closedTab.id))
+        }
+        XCTAssertEqual(store.selectedWorkspace.tabs.count, 2)
+    }
+
+    func testReinsertingAClosedWorkspaceRestoresItsPlaceSelectionAndFolder() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL())
+        let folderID = try store.createFolder(title: "Folder")
+        let firstID = try store.createWorkspace(title: "First", folderID: folderID)
+        let middleID = try store.createWorkspace(title: "Middle", folderID: folderID)
+        let lastID = try store.createWorkspace(title: "Last", folderID: folderID)
+        try store.renameTab(
+            workspaceID: middleID,
+            tabGroupID: try XCTUnwrap(store.workspaces.first { $0.id == middleID }).focusedTabGroupID,
+            tabID: try XCTUnwrap(store.workspaces.first { $0.id == middleID }?.selectedTabID),
+            customTitle: "Kept"
+        )
+        let middle = try XCTUnwrap(store.workspaces.first { $0.id == middleID })
+        let middleIndex = try XCTUnwrap(store.workspaces.firstIndex { $0.id == middleID })
+        try store.selectWorkspace(middleID)
+        try store.removeWorkspace(middleID)
+        try store.setFolderExpanded(folderID, isExpanded: false)
+        XCTAssertEqual(store.selectedWorkspaceID, firstID)
+
+        try store.reinsertWorkspace(middle, at: middleIndex)
+
+        XCTAssertEqual(store.workspaces.map(\.id).suffix(3), [firstID, middleID, lastID])
+        XCTAssertEqual(store.selectedWorkspaceID, middleID)
+        XCTAssertEqual(store.selectedWorkspace, middle)
+        XCTAssertEqual(store.folders.first?.isExpanded, true, "a workspace reopened into a collapsed folder is shown")
+    }
+
+    func testReinsertingAWorkspaceWhoseFolderIsGoneLandsAtTheTopLevel() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL())
+        let folderID = try store.createFolder(title: "Folder")
+        let workspaceID = try store.createWorkspace(title: "Folded", folderID: folderID)
+        let workspace = try XCTUnwrap(store.workspaces.first { $0.id == workspaceID })
+        try store.removeWorkspace(workspaceID)
+        try store.removeFolder(folderID)
+
+        try store.reinsertWorkspace(workspace, at: 99)
+
+        let reopened = try XCTUnwrap(store.workspaces.last)
+        XCTAssertEqual(reopened.id, workspaceID)
+        XCTAssertNil(reopened.folderID)
+        XCTAssertThrowsError(try store.reinsertWorkspace(workspace, at: 0)) { error in
+            XCTAssertEqual(error as? WorkspaceStoreError, .workspaceAlreadyPresent(workspaceID))
+        }
+    }
+
     func testRemovingMiddleSiblingSelectsPreviousSibling() throws {
         let store = try WorkspaceStore(persistenceURL: temporaryURL())
         let folderID = try store.createFolder(title: "Folder")

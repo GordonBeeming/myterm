@@ -58,6 +58,7 @@ enum MyTermCommandShortcuts {
     static let newTerminalTab = KeyChord(key: "t", modifiers: [.command])
     static let newBrowserTab = KeyChord(key: "l", modifiers: [.command, .shift])
     static let renameTab = KeyChord(key: "r", modifiers: [.command, .option])
+    static let reopenClosedTab = KeyChord(key: "t", modifiers: [.command, .shift])
     static let previousTab = KeyChord(key: "\t", modifiers: [.control, .shift])
     static let nextTab = KeyChord(key: "\t", modifiers: [.control])
 
@@ -93,7 +94,7 @@ enum MyTermCommandShortcuts {
         decreaseWorkspaceFontSize, increaseWorkspaceFontSize,
         closeWorkspace, previousWorkspace, nextWorkspace, toggleSidebar, showNotifications, quickJump, sessionInbox,
         find,
-        newTerminalTab, newBrowserTab, renameTab, previousTab, nextTab,
+        newTerminalTab, newBrowserTab, renameTab, reopenClosedTab, previousTab, nextTab,
         togglePaneFullScreen, splitRight, splitBelow, closeFocusedPaneOrTab,
         focusPaneLeft, focusPaneUp, focusPaneRight, focusPaneDown,
         moveTabToPreviousPane, moveTabToNextPane,
@@ -103,6 +104,7 @@ enum MyTermCommandShortcuts {
 
 struct MyTermCommands: Commands {
     @Environment(\.openWindow) private var openWindow
+    @AppStorage(AppModel.reopenClosedItemsSettingKey) private var reopensClosedItems = false
     let startup: MyTermStartup
 
     private var applicationName: String {
@@ -223,6 +225,15 @@ struct MyTermCommands: Commands {
                 .shortcut(MyTermCommandShortcuts.newBrowserTab)
             Button("Rename Tab…") { startup.model?.beginRenamingSelectedTab() }
                 .shortcut(MyTermCommandShortcuts.renameTab)
+            // Edit > Undo does the same while a terminal has focus; this is the route that still
+            // works when a web page owns ⌘Z.
+            if reopensClosedItems {
+                Button(startup.model?.reopenClosedItemCommandTitle ?? "Reopen Closed Tab") {
+                    startup.model?.reopenClosedItem()
+                }
+                .shortcut(MyTermCommandShortcuts.reopenClosedTab)
+                .disabled(startup.model?.canReopenClosedItem != true)
+            }
             Divider()
             Button("Previous Tab") { startup.model?.selectAdjacentTab(offset: -1) }
                 .shortcut(MyTermCommandShortcuts.previousTab)
