@@ -109,6 +109,8 @@ enum SettingsSearch {
               keywords: ["scripts", "executable", "ssh", "open with"]),
         .init(section: .general, card: "Links from other apps", title: "Allow new-tab links",
               keywords: ["url", "token", "scripts", "websites", "deep link"]),
+        .init(section: .general, card: "Workspaces", title: "Show workspace numbers while ⌘ is held",
+              keywords: ["shortcut", "command", "number keys", "sidebar"]),
         .init(section: .general, card: "Updates", title: "Release channel", keywords: ["beta", "stable"]),
         .init(section: .general, card: "Updates", title: "Check for updates automatically",
               keywords: ["upgrade", "version"]),

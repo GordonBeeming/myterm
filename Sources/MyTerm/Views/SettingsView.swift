@@ -24,6 +24,7 @@ struct SettingsView: View {
     @AppStorage(SessionInboxSection.settingKey) private var groupsInboxByStatus = false
     @AppStorage(ProgramStatusReport.settingKey) private var readsProgramStatus = false
     @AppStorage(SessionInboxSection.sidebarSettingKey) private var showsInboxInSidebar = false
+    @AppStorage(CommandKeyObserver.showsWorkspaceNumbersKey) private var showsWorkspaceNumbers = false
 
     @State private var history = SettingsHistory(.general)
     @State private var searchText = ""
@@ -434,6 +435,15 @@ struct SettingsView: View {
                     }
                 }
 
+            }
+
+            SettingsCard("Workspaces") {
+                Toggle("Show workspace numbers while ⌘ is held", isOn: $showsWorkspaceNumbers)
+                .toggleStyle(SettingsSwitchToggleStyle())
+
+                Text("Holding ⌘ on its own shows ⌘1 to ⌘9 beside the workspaces those keys select.")
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(Theme.textSecondary)
             }
 
             SettingsCard("Updates") {

@@ -582,6 +582,68 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(model.errorDescription)
     }
 
+    func testNumberKeysCountWorkspacesInSidebarOrder() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try makeModel(applicationSupportDirectory: directory)
+        let unfiledID = model.store.selectedWorkspaceID
+        model.createWorkspace()
+        let filedID = model.store.selectedWorkspaceID
+        let folderID = try model.store.createFolder(title: "Projects")
+        model.moveWorkspace(filedID, to: folderID)
+        XCTAssertEqual(model.workspaces.map(\.id), [unfiledID, filedID], "store order is the setup for this test")
+
+        // Folders come before Unfiled in the sidebar, so the filed workspace is number 1.
+        XCTAssertEqual(model.numberedWorkspaces.map(\.id), [filedID, unfiledID])
+        model.selectWorkspace(at: 1)
+        XCTAssertEqual(model.store.selectedWorkspaceID, unfiledID)
+        model.selectWorkspace(at: 0)
+        XCTAssertEqual(model.store.selectedWorkspaceID, filedID)
+
+        // A collapsed folder's workspaces lose their numbers, and ⌘ past the end does nothing.
+        model.setFolderExpanded(folderID, isExpanded: false)
+        XCTAssertEqual(model.numberedWorkspaces.map(\.id), [unfiledID])
+        model.selectWorkspace(at: 0)
+        XCTAssertEqual(model.store.selectedWorkspaceID, unfiledID)
+        model.selectWorkspace(at: 1)
+        XCTAssertEqual(model.store.selectedWorkspaceID, unfiledID)
+
+        // Previous/next still reach the hidden workspace and open its folder.
+        model.selectAdjacentWorkspace(offset: 1)
+        XCTAssertEqual(model.store.selectedWorkspaceID, filedID)
+        XCTAssertTrue(try XCTUnwrap(model.folders.first { $0.id == folderID }).isExpanded)
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testSidebarOrderPutsPinnedWorkspacesFirstInEachSection() throws {
+        let folder = WorkspaceFolder(title: "Work", isExpanded: true)
+        let closed = WorkspaceFolder(title: "Archive", isExpanded: false)
+        let filedPinned = Workspace(title: "a", folderID: folder.id, isPinned: true)
+        let filed = Workspace(title: "b", folderID: folder.id)
+        let hidden = Workspace(title: "c", folderID: closed.id)
+        let unfiledPinned = Workspace(title: "d", isPinned: true)
+        let unfiled = Workspace(title: "e")
+        let workspaces = [unfiled, filed, hidden, unfiledPinned, filedPinned]
+
+        XCTAssertEqual(
+            SidebarVisibleRows.workspaceOrder(folders: [folder, closed], workspaces: workspaces, includingCollapsed: false).map(\.title),
+            ["a", "b", "d", "e"]
+        )
+        XCTAssertEqual(
+            SidebarVisibleRows.workspaceOrder(folders: [folder, closed], workspaces: workspaces, includingCollapsed: true).map(\.title),
+            ["a", "b", "c", "d", "e"]
+        )
+    }
+
+    func testCommandKeyHintsShowOnlyForCommandAlone() {
+        XCTAssertTrue(CommandKeyObserver.isCommandAlone([.command]))
+        XCTAssertTrue(CommandKeyObserver.isCommandAlone([.command, .capsLock, .numericPad]))
+        XCTAssertFalse(CommandKeyObserver.isCommandAlone([.command, .shift]))
+        XCTAssertFalse(CommandKeyObserver.isCommandAlone([.command, .option]))
+        XCTAssertFalse(CommandKeyObserver.isCommandAlone([.control]))
+        XCTAssertFalse(CommandKeyObserver.isCommandAlone([]))
+    }
+
     func testWorkspaceAndTabKeyboardNavigationWraps() throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
