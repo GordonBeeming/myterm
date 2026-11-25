@@ -463,6 +463,7 @@ private struct WorkspaceColumn: View {
                         workspaceRow($0)
                     }
                 }
+                .accessibilityIdentifier("workspace-list")
             } else {
                 ProgressView("Loading workspaces")
             }
