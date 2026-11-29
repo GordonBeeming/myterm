@@ -50,3 +50,23 @@ fi
 if (( $+functions[_myterm_register_readiness] )); then
   precmd_functions+=( _myterm_register_readiness )
 fi
+
+if [[ -n ${MYTERM_PANE_ID:-} && -o interactive && -o zle ]]; then
+  _myterm_prompt_ready() {
+    # push-line, print -z and accept-and-hold can start an editor with a draft.
+    [[ $CONTEXT == start && -z $BUFFER && -z $PREBUFFER ]] || return 0
+    (( ${PENDING:-0} == 0 && ${KEYS_QUEUED_COUNT:-0} == 0 )) || return 0
+    builtin printf '\033]7339;prompt\007'
+  }
+  _myterm_command_started() {
+    builtin printf '\033]7339;busy\007'
+  }
+  _myterm_register_prompt() {
+    # Run after the user's editor hooks so they can populate the buffer first.
+    autoload -Uz add-zle-hook-widget
+    add-zle-hook-widget -d line-init _myterm_prompt_ready 2>/dev/null
+    add-zle-hook-widget line-init _myterm_prompt_ready 2>/dev/null || true
+  }
+  precmd_functions+=( _myterm_register_prompt )
+  preexec_functions+=( _myterm_command_started )
+fi

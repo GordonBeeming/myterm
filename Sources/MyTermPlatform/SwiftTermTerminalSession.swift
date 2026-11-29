@@ -7,6 +7,10 @@ import OSLog
 @preconcurrency import SwiftTerm
 import UniformTypeIdentifiers
 
+private enum ShellActivity: String {
+    case prompt, busy
+}
+
 @MainActor
 public final class SwiftTermTerminalEngine: TerminalEngine {
     public init() {}
@@ -240,6 +244,19 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 self?.receiveShellReadiness(token)
             }
         }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        terminal.onShellActivity = { [weak self] activity in
+            guard let self, self.usesPreviousLocalServer else { return }
+            switch activity {
+            case .prompt:
+                guard self.lastTerminalSubmission?.revision == self.terminalInputRevision,
+                      self.canAutomaticallyMovePreviousServer(agent: nil) else { return }
+                self.onEvent?(.shellPromptReady(inputRevision: self.terminalInputRevision))
+            case .busy:
+                self.onEvent?(.shellCommandStarted)
+            }
+        }
+        #endif
         terminal.autoresizingMask = [.width, .height]
         terminal.apply(runtimeConfiguration: configuration.runtimeConfiguration)
         if let restoredOutput = configuration.restoredOutput {
@@ -458,7 +475,6 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 case .success(let connection):
                     try adoptLegacyWorkspaceConnection(connection)
                     onEvent?(.transportAttached)
-                    onEvent?(.runtimeNotice("This terminal is still running on the previous terminal host. New terminals use the handoff-capable MyTerm server."))
                 case .failure(PersistentTerminalConnection.AttachError.noExistingHost):
                     try startNewProcess(runInitialCommand: true)
                 case .failure(let error):
@@ -554,12 +570,19 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         usesPreviousLocalServer && !isStarting && !remoteControllerActive
     }
 
-    public func canAutomaticallyMovePreviousServer(agent: String) -> Bool {
+    public func canAutomaticallyMovePreviousServer(agent: String?) -> Bool {
         guard canMoveToCurrentLocalServer, let shell = attachedShellPID else { return false }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let shellGroup = getpgid(shell)
         guard proc_pidinfo(shell, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              let foreground = pid_t(exactly: info.e_tpgid), foreground > 0, foreground != getpgid(shell) else { return false }
+              let foreground = pid_t(exactly: info.e_tpgid), foreground > 0, shellGroup > 0 else { return false }
+        guard let agent else {
+            // A process that replaced the shell with exec can still have its PID and group.
+            return foreground == shellGroup && ["zsh", "bash", "fish", "sh"].contains(Self.processGroupName(shell))
+                && Self.childProcesses(of: shell) == []
+        }
+        guard foreground != shellGroup else { return false }
         let owner = Self.rustForegroundProcess(group: foreground)
         guard owner.name == agent || (agent == "codex" && CodexLauncher(rawValue: owner.name) != nil) else { return false }
 
@@ -567,17 +590,22 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // agent can still own background work after an agent reports an idle prompt.
         var parent = shell
         for _ in 0..<16 {
-            var children = [pid_t](repeating: 0, count: 2)
-            errno = 0
-            let count = children.withUnsafeMutableBytes {
-                proc_listchildpids(parent, $0.baseAddress, Int32($0.count))
-            }
-            guard errno == 0 else { return false }
-            if parent == owner.pid { return count == 0 && getpgid(parent) == foreground }
-            guard count == 1, children[0] > 0, getpgid(children[0]) == foreground else { return false }
-            parent = children[0]
+            guard let children = Self.childProcesses(of: parent) else { return false }
+            if parent == owner.pid { return children.isEmpty && getpgid(parent) == foreground }
+            guard children.count == 1, let child = children.first, child > 0, getpgid(child) == foreground else { return false }
+            parent = child
         }
         return false
+    }
+
+    private static func childProcesses(of parent: pid_t) -> [pid_t]? {
+        var children = [pid_t](repeating: 0, count: 2)
+        errno = 0
+        let count = children.withUnsafeMutableBytes {
+            proc_listchildpids(parent, $0.baseAddress, Int32($0.count))
+        }
+        guard errno == 0, count >= 0, count < children.count else { return nil }
+        return Array(children.prefix(Int(count)))
     }
 
     public func setLegacyMigrationInputFenced(_ fenced: Bool) {
@@ -691,12 +719,6 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
                 if attached.launched, startupToken == nil, (!runInitialCommand || configuration.initialCommand == nil) {
                     onEvent?(.idleShellStarted)
-                } else if selection.route == nil && !attached.launched {
-                    let migration = "This terminal is still running on the previous MyTerm server. New terminals use the handoff-capable server."
-                    let notice = attached.state.checkpoint == nil
-                        ? migration + " The previous server can only stream new output to this view."
-                        : migration
-                    onEvent?(.runtimeNotice(notice))
                 }
             } catch {
                 guard pendingStartDisposition == .attach else { return }
@@ -1731,6 +1753,7 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     var onOpenWebURL: ((URL) -> Void)?
     var onContentChanged: (() -> Void)?
     var onAgentActivity: ((AgentActivityReport) -> Void)?
+    fileprivate var onShellActivity: ((ShellActivity) -> Void)?
     var onShellReady: ((String) -> Void)?
     var onRawOutput: ((Data) -> Void)?
     var currentWorkingDirectory: URL?
@@ -1786,6 +1809,11 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     }
 
     private func installAgentActivityHandler() {
+        getTerminal().registerOscHandler(code: 7339) { [weak self] payload in
+            guard let value = String(bytes: payload, encoding: .utf8),
+                  let activity = ShellActivity(rawValue: value) else { return }
+            self?.onShellActivity?(activity)
+        }
         getTerminal().registerOscHandler(code: 7338) { [weak self] payload in
             guard let token = String(bytes: payload, encoding: .utf8) else { return }
             self?.onShellReady?(token)

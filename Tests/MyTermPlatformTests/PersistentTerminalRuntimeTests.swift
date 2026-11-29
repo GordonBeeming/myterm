@@ -44,19 +44,21 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
             workingDirectory: FileManager.default.temporaryDirectory, environment: environment,
             continuityIdentifier: identifier, continuityDirectory: namespace, continuityHelperURL: helper
         )) as? SwiftTermTerminalSession)
-        let migrationNotice = expectation(description: "the terminal reports that the legacy helper is still serving it")
+        let attached = expectation(description: "the terminal attaches to the legacy helper")
         session.onEvent = { event in
-            if case .runtimeNotice(let message) = event, message.contains("previous terminal host") {
-                migrationNotice.fulfill()
-            }
+            if case .transportAttached = event { attached.fulfill() }
+            if case .runtimeNotice(let message) = event { XCTFail("Unexpected attachment notice: \(message)") }
             if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
         }
         try session.start()
-        await fulfillment(of: [migrationNotice], timeout: 8)
+        await fulfillment(of: [attached], timeout: 8)
         XCTAssertTrue(session.isRunning)
+        XCTAssertTrue(session.usesPreviousLocalServer)
         XCTAssertTrue(session.survivesApplicationTermination)
         XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: "codex"),
                        "A legacy terminal with an unrelated foreground job must stay on its owner")
+        XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: nil),
+                       "A foreground job is not a shell waiting at its prompt")
         let revision = session.terminalInputRevision
         try session.sendRemoteInput(Data(" ".utf8), generation: session.remoteGeneration)
         XCTAssertEqual(session.terminalInputRevision, revision + 1)
@@ -74,6 +76,100 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertTrue(hosts.allSatisfy(\.isRunning))
         XCTAssertFalse(try engine.hasSavedSelection(paneID: identifier))
         session.detach()
+    }
+
+    @MainActor
+    func testLegacyShellPromptIsReportedOnlyAfterObservedInput() async throws {
+        let helper = try Self.helperExecutable()
+        let identifier = UUID()
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try SessionHostSocket.prepareDirectory(namespace)
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+        let environment = try PersistentTerminalTestEnvironment.make().merging([
+            "HOME": namespace.path, "ZDOTDIR": resources.appendingPathComponent("zsh").path,
+            "MYTERM_ORIGINAL_ZDOTDIR": namespace.path, "MYTERM_RESOURCE_DIR": resources.path,
+            "MYTERM_PANE_ID": identifier.uuidString, "TERM": "xterm-256color"
+        ]) { _, new in new }
+        let host = Process()
+        host.executableURL = helper
+        host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        host.arguments = [path, "/bin/zsh", namespace.path, "80", "25", "-di"]
+        host.standardOutput = FileHandle.nullDevice
+        host.standardError = FileHandle.nullDevice
+        try host.run()
+        defer {
+            if host.isRunning { host.terminate(); host.waitUntilExit() }
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: namespace)
+        }
+        let deadline = Date().addingTimeInterval(4)
+        while !FileManager.default.fileExists(atPath: path), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { _ in
+            throw LocalRustTerminalError.server("The existing shell should stay attached")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, environment: environment, continuityIdentifier: identifier,
+            continuityDirectory: namespace, continuityHelperURL: helper
+        )) as? SwiftTermTerminalSession)
+        defer { session.detach() }
+        let attached = expectation(description: "legacy shell attached")
+        var promptRevisions: [UInt64] = []
+        var commandsStarted = 0
+        session.onEvent = { event in
+            if case .transportAttached = event { attached.fulfill() }
+            if case .shellPromptReady(let revision) = event { promptRevisions.append(revision) }
+            if case .shellCommandStarted = event { commandsStarted += 1 }
+            if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
+        }
+        try session.start()
+        await fulfillment(of: [attached], timeout: 6)
+        XCTAssertTrue(promptRevisions.isEmpty)
+
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let promptDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while promptRevisions.isEmpty, ContinuousClock.now < promptDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(promptRevisions, [session.terminalInputRevision])
+        XCTAssertTrue(session.canAutomaticallyMovePreviousServer(agent: nil))
+        let firstPrompt = session.terminalInputRevision
+
+        try session.sendRemoteInput(
+            Data(#"print -z draft-to-keep; printf '%s%s\n' myterm- prompt-completed"#.utf8),
+            generation: session.remoteGeneration
+        )
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let draftDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !session.contentSnapshot(maximumCharacters: 5000).contains("myterm-prompt-completed"),
+              ContinuousClock.now < draftDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(session.contentSnapshot(maximumCharacters: 5000).contains("myterm-prompt-completed"))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(promptRevisions, [firstPrompt], "An editor started with a restored draft is not idle")
+
+        try session.sendRemoteInput(Data([0x15]), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data("sleep 0.4".utf8), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data("read answer".utf8), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let queuedDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while commandsStarted < 3, ContinuousClock.now < queuedDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(commandsStarted, 3, "The queued shell builtin must report that it started")
+        XCTAssertEqual(promptRevisions, [firstPrompt], "The prompt with queued type-ahead is not idle")
+
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let cleanDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while promptRevisions.count < 2, ContinuousClock.now < cleanDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(promptRevisions, [firstPrompt, session.terminalInputRevision])
     }
 
     @MainActor

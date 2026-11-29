@@ -59,7 +59,7 @@ public struct BundledMacServer: Sendable {
         guard let current = try transaction.read(), current.phase == .switching || current.phase == .repair else { return nil }
         let recovered = try transaction.recover()
         if recovered?.phase == .repair, !allowingUpdateRepair {
-            throw MacServerError("The local server frontend restart could not recover. Keep the session owner running and try again or check for a server update.")
+            throw MacServerError("The local server couldn’t recover after restarting. Try restarting again or check for a server update.")
         }
         return recovered
     }
@@ -105,7 +105,7 @@ public struct BundledMacServer: Sendable {
         let record = try transaction.recover()
         if let record, record.phase == .repair { throw MacServerError(record.message) }
         if recoveredRestart?.phase == .activated || recoveredRestart?.phase == .restored {
-            return "Local server frontend recovered. Terminal sessions reconnect automatically."
+            return "Local server recovered. Terminal sessions reconnect automatically."
         }
         return record?.message
     }
@@ -121,7 +121,7 @@ public struct BundledMacServer: Sendable {
         let updater = activation(paths, forRestart: true, restarting: true)
         let live = try updater.runtime.observe()
         guard let owner = live.owner else {
-            throw MacServerError("Open a terminal on the current local server before restarting its frontend.")
+            throw MacServerError("Open a terminal to start the local server before restarting it.")
         }
         let selection = try selected()
         let generation: MacServerActivation.Generation
@@ -134,12 +134,12 @@ public struct BundledMacServer: Sendable {
             throw MacServerError("The verified frontend to restart could not be identified.")
         }
         if recovered?.owner == owner, recovered?.previous == generation {
-            return "Local server frontend recovered. Terminal sessions reconnect automatically."
+            return "Local server recovered. Terminal sessions reconnect automatically."
         }
         try SessionHostSocket.prepareDirectory(location.namespace)
         try SessionHostSocket.prepareDirectory(paths.root)
         try updater.restartFrontend(generation, owner: owner)
-        return "Local server frontend restarted. Terminal sessions reconnect automatically."
+        return "Local server restarted. Terminal sessions reconnect automatically."
     }
 
     /// The acquisition path supplies an app, and this entry point always verifies the sealed

@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 
 @testable import MyTermCompanion
 
@@ -126,6 +127,45 @@ final class BrowserProfileStoresTests: XCTestCase {
         stores.setBaseline([], identifier: first)
         XCTAssertTrue(stores.baseline(identifier: first).isEmpty)
         XCTAssertEqual(stores.baseline(identifier: second), ["b\u{1F}/\u{1F}two"])
+    }
+
+    @MainActor
+    func testColdLaunchSweepsAnOrphanedBrowserProfileWithNoPairings() async {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let identifier = Self.testIdentifier()
+        defaults.set([identifier.uuidString: hostA.uuidString], forKey: "browserProfileStoreOwners")
+        let stores = BrowserProfileStores(defaults: defaults)
+
+        await stores.removeStoresForUnknownHosts(keeping: [])
+
+        XCTAssertEqual(defaults.dictionary(forKey: "browserProfileStoreOwners")?.count, 0)
+    }
+
+    @MainActor
+    func testRemovingTheLastMacClearsItsBrowserStoreAndRelaunchCanSweepAgain() async throws {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let stores = BrowserProfileStores(defaults: defaults)
+        let identifier = Self.testIdentifier()
+        let owner = UUID()
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "myterm-regression", .value: "fixture", .domain: "example.test", .path: "/"
+        ]))
+        await stores.acquire(identifier: identifier, owner: owner, hostID: hostA) {}
+            .httpCookieStore.setCookie(cookie)
+        stores.setBaseline(["example.test\u{1F}/\u{1F}myterm-regression"], identifier: identifier)
+        stores.release(identifier: identifier, owner: owner)
+
+        await stores.removeStores(hostID: hostA)
+        await BrowserProfileStores(defaults: defaults).removeStoresForUnknownHosts(keeping: [])
+
+        XCTAssertNil(stores.store(identifier: identifier))
+        XCTAssertTrue(stores.baseline(identifier: identifier).isEmpty)
+        let reopened = await stores.acquire(identifier: identifier, owner: owner, hostID: hostA) {}
+        let cookies = await reopened.httpCookieStore.allCookies()
+        XCTAssertFalse(cookies.contains { $0.name == cookie.name })
+        stores.release(identifier: identifier, owner: owner)
     }
 
     private static func testIdentifier() -> UUID {

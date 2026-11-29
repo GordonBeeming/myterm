@@ -12,8 +12,8 @@ import urllib.error
 import urllib.request
 
 
-LAST_LEGACY_BETA_COMMIT_COUNT = 138
-FIRST_1_0_BETA_COMMIT_COUNT = 143
+BETA_TAG = re.compile(r"v(?P<version>[0-9]+\.[0-9]+\.(?P<patch>[0-9]+))-beta")
+STABLE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)(?:\.[0-9]+)?")
 
 
 def github(path, payload=None):
@@ -40,14 +40,31 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
+def reserved_beta_version(sha):
+    """Keep the version already reserved for this source, even after Stable advances."""
+    tags = git("tag", "--list", "v*-beta", "--points-at", sha).splitlines()
+    versions = [match["version"] for tag in tags if (match := BETA_TAG.fullmatch(tag))]
+    if len(versions) > 1:
+        raise RuntimeError("Multiple beta versions are reserved for this source")
+    return versions[0] if versions else None
+
+
 def beta_version(sha):
-    """Use the matching release series without renumbering old snapshots."""
-    count = int(git("rev-list", "--count", sha))
-    if count <= LAST_LEGACY_BETA_COMMIT_COUNT:
-        return f"0.0.{count}"
-    if count < FIRST_1_0_BETA_COMMIT_COUNT:
-        return f"0.1.{count - LAST_LEGACY_BETA_COMMIT_COUNT - 1}"
-    return f"1.0.{count - FIRST_1_0_BETA_COMMIT_COUNT}"
+    """Assign unreserved snapshots to the next minor after the published Stable release."""
+    reserved = reserved_beta_version(sha)
+    if reserved is not None:
+        return reserved
+    stable = github("releases/latest")
+    match = STABLE_TAG.fullmatch(stable["tag_name"])
+    if match is None:
+        raise RuntimeError("Latest stable release has an unsupported version tag")
+    series = f"{int(match[1])}.{int(match[2]) + 1}"
+    tags = git("tag", "--list", f"v{series}.*-beta").splitlines()
+    patches = [
+        int(match["patch"])
+        for tag in tags if (match := BETA_TAG.fullmatch(tag))
+    ]
+    return f"{series}.{max(patches, default=-1) + 1}"
 
 
 def find_release(tag):
@@ -144,7 +161,9 @@ def prepare():
         git("merge-base", "--is-ancestor", sha, "HEAD")
         if not github(f"commits/{sha}")["commit"]["verification"]["verified"]:
             raise RuntimeError("Companion source must have a verified signature")
-        version = beta_version(sha)
+        version = reserved_beta_version(sha)
+        if version is None:
+            raise RuntimeError("Companion resubmission requires a completed beta release")
         source = sha, version, f"v{version}-beta"
     else:
         source = reserve_source()

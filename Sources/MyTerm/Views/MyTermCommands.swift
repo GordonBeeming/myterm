@@ -142,19 +142,11 @@ struct MyTermCommands: Commands {
         }
 
         CommandMenu("Servers") {
-            Menu("Current Local Server") {
+            Menu("Local Server") {
                 Button("Check for Server Update…") { startup.model?.manageCurrentLocalServer(restart: false) }
-                Button("Restart Frontend…") { startup.model?.manageCurrentLocalServer(restart: true) }
+                Button("Restart Server…") { startup.model?.manageCurrentLocalServer(restart: true) }
             }
             .disabled(startup.model?.updates.canManageLocalServer != true)
-            if let model = startup.model, model.previousLocalServerTerminalCount > 0 {
-                Menu("Previous Local Server") {
-                    let count = model.previousLocalServerTerminalCount
-                    Text("\(count) attached \(count == 1 ? "terminal" : "terminals")")
-                    Button("Move Selected Terminal…") { model.moveSelectedTerminalToCurrentServer() }
-                        .disabled(!model.canMoveSelectedTerminalToCurrentServer)
-                }
-            }
         }
 
         CommandMenu("Workspace") {

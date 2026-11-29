@@ -134,6 +134,7 @@ final class BrowserProfileStores {
 
     private var stores: [UUID: WKWebsiteDataStore] = [:]
     private var holders: [UUID: Holder] = [:]
+    private var removals: [UUID: Task<Void, Never>] = [:]
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -162,7 +163,12 @@ final class BrowserProfileStores {
         hostID: UUID,
         standDown: @escaping () async -> Void
     ) async -> WKWebsiteDataStore {
-        if let previous = holders[identifier], previous.owner != owner {
+        while true {
+            if let removal = removals[identifier] {
+                await removal.value
+                continue
+            }
+            guard let previous = holders[identifier], previous.owner != owner else { break }
             holders.removeValue(forKey: identifier)
             await previous.standDown()
         }
@@ -202,48 +208,44 @@ final class BrowserProfileStores {
     /// a pairing is often removed in a launch where no browser tab was ever opened, and an in-memory
     /// map would be empty exactly then. The identifiers are derived hashes, not secrets.
     func removeStores(hostID: UUID) async {
-        var owners = ownership
-        let identifiers = owners.compactMap { key, value -> UUID? in
-            guard value == hostID.uuidString, let identifier = UUID(uuidString: key) else { return nil }
+        let identifiers = ownership.compactMap { key, value -> UUID? in
+            // Owned profile IDs are derived UUIDv5 values. WebKit throws an Objective-C
+            // exception for an invalid identifier, so keep corrupt defaults out of its API.
+            guard value == hostID.uuidString, let identifier = UUID(uuidString: key),
+                  identifier.uuid.6 & 0xf0 == 0x50 else { return nil }
             return identifier
         }
-        var failures: [String] = []
         for identifier in identifiers {
-            // Whoever still holds it has to let go first; the delete fails while a web view is using
-            // the store.
-            if let holder = holders.removeValue(forKey: identifier) {
-                await holder.standDown()
+            if let removal = removals[identifier] {
+                await removal.value
+                continue
             }
-            do {
-                try await WKWebsiteDataStore.remove(forIdentifier: identifier)
-                // Only drop our reference once the store is actually gone. Dropping it on a failed
-                // delete would let a later acquire build a second store object for the same
-                // identifier while the first is still live in a web view.
-                stores.removeValue(forKey: identifier)
-                owners.removeValue(forKey: identifier.uuidString)
-                setBaseline([], identifier: identifier)
-            } catch {
-                // Keep the ownership row so removing this pairing again retries the delete rather
-                // than orphaning a jar nothing can find any more.
-                failures.append(error.localizedDescription)
+            let removal = Task { @MainActor in
+                defer { removals.removeValue(forKey: identifier) }
+                await clearStore(identifier: identifier, hostID: hostID)
             }
-        }
-        defaults.set(owners, forKey: Self.ownershipKey)
-        if !failures.isEmpty {
-            await DiagnosticsLog.shared.record(
-                category: "browser",
-                "could not clear \(failures.count) browser profile store(s) for a removed Mac",
-                detail: failures.joined(separator: "; ")
-            )
+            removals[identifier] = removal
+            await removal.value
         }
     }
 
-    /// Deletes jars left behind by Macs that are no longer paired.
-    ///
-    /// `removeStores` keeps an ownership row when a delete fails so it can be retried, but the only
-    /// caller removes the saved host straight afterwards, so that retry would never have come and the
-    /// jar would have sat on the device for good. Sweeping against the current host list is what
-    /// actually collects them, including after a relaunch.
+    private func clearStore(identifier: UUID, hostID: UUID) async {
+        guard ownership[identifier.uuidString] == hostID.uuidString else { return }
+        if let holder = holders.removeValue(forKey: identifier) {
+            await holder.standDown()
+        }
+        // The static deletion API can crash inside WebKit when called before a web view has
+        // initialized it on iOS 27. Clear the site's data through its store instead.
+        let store = stores[identifier] ?? WKWebsiteDataStore(forIdentifier: identifier)
+        await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+        stores.removeValue(forKey: identifier)
+        setBaseline([], identifier: identifier)
+        var owners = ownership
+        owners.removeValue(forKey: identifier.uuidString)
+        defaults.set(owners, forKey: Self.ownershipKey)
+    }
+
+    /// Clears browser data left by interrupted removal after the saved host catalog is loaded.
     func removeStoresForUnknownHosts(keeping hostIDs: Set<UUID>) async {
         let known = Set(hostIDs.map(\.uuidString))
         let orphans = Set(ownership.values).subtracting(known)

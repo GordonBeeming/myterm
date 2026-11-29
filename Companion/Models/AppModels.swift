@@ -579,7 +579,7 @@ final class SceneModel {
     }
 
     func disconnect(ifConnectedTo connectionID: SavedConnectionID) async {
-        guard activeHost?.connectionID == connectionID else { return }
+        guard activeHost?.connectionID == connectionID || selectedConnectionID == connectionID else { return }
         await disconnect()
     }
 
