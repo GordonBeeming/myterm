@@ -17,8 +17,8 @@ PUBLISHER='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6
 MOUNTED=0
 
 manager_command() {
-  local attempt result
-  local error="$TRIAL/manager.stderr"
+  local attempt result error="$1"
+  shift
   for ((attempt=0; attempt<40; attempt++)); do
     if "$@" 2>"$error"; then
       return 0
@@ -42,7 +42,8 @@ cleanup() {
   if [[ -x "$BOOTSTRAP_MANAGER" ]]; then
     for instance in "$FIRST" "$SECOND"; do
       if [[ -f "$INSTANCES/$instance/installation.json" ]]; then
-        if ! manager_command "$BOOTSTRAP_MANAGER" uninstall --instance "$instance" --confirm-stop --erase >/dev/null; then
+        if ! manager_command "$TRIAL/cleanup-$instance.stderr" "$BOOTSTRAP_MANAGER" uninstall \
+          --instance "$instance" --confirm-stop --erase >/dev/null; then
           echo "Cleanup failed for disposable instance $instance." >&2
           result=1
         fi
@@ -59,6 +60,7 @@ cleanup() {
     echo "Kept verification logs and the cleanup manager at $TRIAL." >&2
   else
     rm -rf "$TRIAL"
+    echo "Standalone signed Mac install, foreground startup, instance isolation and removal passed."
   fi
   exit "$result"
 }
@@ -106,10 +108,27 @@ identity="$("$server" enrollment authority-identity "$STATE")"
 
 /usr/bin/hdiutil detach "$MOUNT" >/dev/null
 MOUNTED=0
-"$manager" run --instance "$FIRST" >"$TRIAL/service.log" 2>&1 &
+manager_command "$TRIAL/service.stderr" "$manager" run --instance "$FIRST" >"$TRIAL/service.log" 2>&1 &
+runner_pid=$!
+
+service_logs() {
+  if [[ -s "$TRIAL/service.log" ]]; then
+    cat "$TRIAL/service.log" >&2
+  elif [[ -f "$TRIAL/service.stderr" ]]; then
+    cat "$TRIAL/service.stderr" >&2
+  fi
+}
+
 running=""
 for ((attempt=0; attempt<60; attempt++)); do
-  status="$(manager_command "$manager" status --instance "$FIRST")"
+  if ! kill -0 "$runner_pid" 2>/dev/null; then
+    runner_result=0
+    wait "$runner_pid" || runner_result=$?
+    echo "The foreground server exited before readiness (exit $runner_result)." >&2
+    service_logs
+    exit 1
+  fi
+  status="$(manager_command "$TRIAL/status-$attempt.stderr" "$manager" status --instance "$FIRST")"
   if [[ "$(field running <<<"$status")" == true ]] &&
      pid="$(field frontendPID <<<"$status" 2>/dev/null)" &&
      owner="$(field sessionOwnerPID <<<"$status" 2>/dev/null)" &&
@@ -121,31 +140,34 @@ for ((attempt=0; attempt<60; attempt++)); do
 done
 [[ -n "$running" ]] || {
   echo "Timed out waiting for the foreground server and session owner." >&2
-  cat "$TRIAL/service.log" >&2
+  service_logs
   exit 1
 }
 [[ "$(field ownerUID <<<"$running")" == "$(id -u)" ]]
 [[ "$(field payloadSHA256 <<<"$running")" == "$sha" ]]
 
 for ((attempt=0; attempt<10; attempt++)); do
-  status="$(manager_command "$manager" status --instance "$FIRST")"
+  status="$(manager_command "$TRIAL/status-live-$attempt.stderr" "$manager" status --instance "$FIRST")"
   [[ "$(field frontendPID <<<"$status")" == "$pid" ]]
   [[ "$(field sessionOwnerPID <<<"$status")" == "$owner" ]]
 done
 
-if manager_command "$manager" uninstall --instance "$FIRST" >"$TRIAL/uninstall.log" 2>&1; then
+if manager_command "$TRIAL/refusal.stderr" "$manager" uninstall --instance "$FIRST" >"$TRIAL/uninstall.log" 2>&1; then
   echo "A running instance was removed without confirmation." >&2
   exit 1
 fi
 [[ "$(<"$TRIAL/uninstall.log")" == *--confirm-stop* ]]
-manager_command "$manager" stop --instance "$FIRST" --confirm-stop >/dev/null
+manager_command "$TRIAL/stop.stderr" "$manager" stop --instance "$FIRST" --confirm-stop >/dev/null
+if ! wait "$runner_pid"; then
+  echo "The foreground server exited unsuccessfully after the stop command." >&2
+  service_logs
+  exit 1
+fi
 [[ "$("$server" enrollment authority-identity "$STATE")" == "$identity" ]]
-manager_command "$manager" uninstall --instance "$FIRST" >/dev/null
+manager_command "$TRIAL/uninstall.stderr" "$manager" uninstall --instance "$FIRST" >/dev/null
 [[ ! -e "$server" && -f "$STATE/authority-signing.key" ]]
-manager_command "$BOOTSTRAP_MANAGER" uninstall --instance "$FIRST" --erase >/dev/null
+manager_command "$TRIAL/erase.stderr" "$BOOTSTRAP_MANAGER" uninstall --instance "$FIRST" --erase >/dev/null
 [[ ! -e "$STATE" ]]
 untouched="$("$BOOTSTRAP_MANAGER" status --instance "$SECOND")"
 [[ "$(field instanceID <<<"$untouched")" == "$(field instanceID <<<"$beta")" ]]
 [[ "$(field installed <<<"$untouched")" == true ]]
-
-echo "Standalone signed Mac install, foreground startup, instance isolation and removal passed."
