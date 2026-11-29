@@ -10,7 +10,7 @@ render_configuration() {
   local app_profile="${4:-MyTerm App & Store}"
   local notification_profile="${5:-MyTerm Notification <Store>}"
   local api_key_id="${6:-KEY1234567}"
-  local release_version="${7:-0.1.0}"
+  local release_version="${7:-1.0.0}"
   env \
     GITHUB_WORKSPACE="$ROOT_DIR" \
     RUNNER_TEMP="$TEST_ROOT" \
@@ -36,7 +36,7 @@ abort "notification profile missing" unless spec.dig("settings", "base", "MYTERM
 abort "app profile indirection missing" unless spec.dig("targets", "MyTermCompanion", "settings", "configs", "Release", "PROVISIONING_PROFILE_SPECIFIER") == "$(MYTERM_APP_PROVISIONING_PROFILE)"
 abort "notification profile indirection missing" unless spec.dig("targets", "MyTermNotificationService", "settings", "configs", "Release", "PROVISIONING_PROFILE_SPECIFIER") == "$(MYTERM_NOTIFICATION_PROVISIONING_PROFILE)"
 abort "team missing" unless spec.dig("settings", "base", "DEVELOPMENT_TEAM") == "TEAM123456"
-abort "release version missing" unless spec.dig("settings", "base", "MARKETING_VERSION") == "0.1.0"
+abort "release version missing" unless spec.dig("settings", "base", "MARKETING_VERSION") == "1.0.0"
 abort "push origin missing" unless spec.dig("settings", "base", "MYTERM_PUSH_GATEWAY_ORIGIN") == "https://push.example.test"
 abort "app package is not absolute" unless spec.dig("packages", "MyTerm", "path").start_with?("/")
 RUBY
@@ -67,13 +67,13 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     for member, suffix in [('Info.plist', ''), ('PlugIns/Service.appex/Info.plist', '.notifications')]:
         archive.writestr('Payload/MyTermCompanion.app/' + member, plistlib.dumps({
             'CFBundleIdentifier': 'com.gordonbeeming.myterm.companion' + suffix,
-            'CFBundleShortVersionString': '0.1.0', 'CFBundleVersion': '42',
+            'CFBundleShortVersionString': '1.0.0', 'CFBundleVersion': '42',
         }))
 PYTHON
 (
   source "$ROOT_DIR/script/deploy_companion_testflight.sh"
   IPA_PATH="$TEST_ROOT/fixture.ipa"
-  RELEASE_VERSION=0.1.0 BUILD_NUMBER=42 verify_exported_versions
+  RELEASE_VERSION=1.0.0 BUILD_NUMBER=42 verify_exported_versions
   if RELEASE_VERSION=0.1.1 BUILD_NUMBER=42 verify_exported_versions >"$TEST_ROOT/incorrect-export.log" 2>&1; then
     echo "The uploader accepted a mismatched release version." >&2
     exit 1

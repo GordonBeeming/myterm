@@ -28,8 +28,11 @@ def release(draft=False, assets=None, batch=None):
 
 
 class BetaReleaseTests(unittest.TestCase):
-    def test_new_beta_series_keeps_legacy_snapshot_versions(self):
-        for count, version in ((138, "0.0.138"), (139, "0.1.0"), (140, "0.1.1")):
+    def test_beta_series_keep_assigned_snapshot_versions(self):
+        for count, version in (
+            (138, "0.0.138"), (139, "0.1.0"), (140, "0.1.1"), (141, "0.1.2"),
+            (142, "0.1.3"), (143, "1.0.0"), (144, "1.0.1"),
+        ):
             with self.subTest(count=count), patch.object(beta_release, "git", return_value=str(count)):
                 self.assertEqual(beta_release.beta_version(SHA), version)
 
