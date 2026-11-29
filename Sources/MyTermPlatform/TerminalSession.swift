@@ -76,6 +76,7 @@ public struct TerminalRemoteGeometry: Equatable, Sendable {
 
 public enum TerminalRemoteSessionError: Error, Equatable, LocalizedError, Sendable {
     case unavailable
+    case inputTemporarilyUnavailable
     case notRunning
     case staleGeneration
     case invalidInput
@@ -84,6 +85,7 @@ public enum TerminalRemoteSessionError: Error, Equatable, LocalizedError, Sendab
     public var errorDescription: String? {
         switch self {
         case .unavailable: "This terminal engine does not support remote sessions."
+        case .inputTemporarilyUnavailable: "Terminal input is temporarily unavailable. Wait for the terminal to reconnect or check who controls it."
         case .notRunning: "The terminal process is not running."
         case .staleGeneration: "The terminal session has restarted. Attach again before sending input."
         case .invalidInput: "The terminal input or dimensions are invalid."
@@ -261,6 +263,7 @@ public enum TerminalSessionEvent: Equatable, Sendable {
     case idleShellStarted
     /// A server-owned terminal is attached and available for companion observation.
     case transportAttached
+    case transportInterrupted(String)
     /// The process in front of the pane's shell changed. `nil` means the shell has the pane
     /// back, which is the one thing an agent killed without its own hook cannot report.
     case foregroundProcessChanged(String?)

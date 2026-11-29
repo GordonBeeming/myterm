@@ -10,18 +10,26 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     public static var bundledExecutable: URL? { LocalRustTerminalEndpoint.bundledExecutable }
     private let backend: LocalRustWorkspaceBackend
 
-    public init(namespace: URL, executable: URL?) {
-        let connect: LocalRustWorkspaceBackend.Connect = { starting in
-            guard let executable else {
-                throw LocalRustTerminalError.launch("The Rust terminal server is missing from this app bundle.")
+    public init(namespace: URL, executable: URL?, selectedSocketPath: String? = nil,
+                allowBundledFrontendRecovery: @escaping @Sendable () -> Bool = { true }) {
+        let route = selectedSocketPath.map(LocalRustWorkspaceBackend.HandoffRoute.selected) ?? .bundled
+        backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route) { route, starting in
+            switch route {
+            case .selected(let path):
+                return try await LocalRustTerminalEndpoint.connect(toSelectedSocket: path)
+            case .bundled, nil:
+                return try await LocalRustTerminalEndpoint(namespace: namespace, bundledExecutable: executable,
+                    handoff: route != nil, allowFrontendRecovery: allowBundledFrontendRecovery).connect(starting: starting)
             }
-            return try await LocalRustTerminalEndpoint(namespace: namespace, bundledExecutable: executable).connect(starting: starting)
         }
-        backend = LocalRustWorkspaceBackend(namespace: namespace, connect: connect)
     }
 
     init(namespace: URL, connect: @escaping LocalRustWorkspaceBackend.Connect) {
         backend = LocalRustWorkspaceBackend(namespace: namespace, connect: connect)
+    }
+
+    init(backend: LocalRustWorkspaceBackend) {
+        self.backend = backend
     }
 
     public func makeSession(configuration: TerminalSessionConfiguration) throws -> any TerminalProcessSession {
@@ -56,9 +64,22 @@ public final class LocalRustWorkspaceRecovery {
 final class LocalRustWorkspaceBackend {
     typealias Connect = @Sendable (_ starting: Bool) async throws -> LocalRustTerminalConnection
 
+    enum HandoffRoute: Codable, Equatable, Sendable {
+        case bundled
+        case selected(String)
+    }
+
     struct Selection: Codable, Equatable, Sendable {
         let sessionID: UUID
         let clientID: UUID
+        // Saved selections without a route still belong to the pre-handoff profile socket.
+        let route: HandoffRoute?
+
+        init(sessionID: UUID, clientID: UUID, route: HandoffRoute? = nil) {
+            self.sessionID = sessionID
+            self.clientID = clientID
+            self.route = route
+        }
     }
 
     static var usesCheckpointProtocol: Bool {
@@ -69,12 +90,23 @@ final class LocalRustWorkspaceBackend {
         #endif
     }
 
-    let connect: Connect
+    private let connectToRoute: @Sendable (HandoffRoute?, Bool) async throws -> LocalRustTerminalConnection
     private let namespace: URL
+    private let newRoute: HandoffRoute?
 
-    init(namespace: URL, connect: @escaping Connect) {
+    init(namespace: URL, newRoute: HandoffRoute?,
+         connectToRoute: @escaping @Sendable (HandoffRoute?, Bool) async throws -> LocalRustTerminalConnection) {
         self.namespace = namespace
-        self.connect = connect
+        self.newRoute = newRoute
+        self.connectToRoute = connectToRoute
+    }
+
+    convenience init(namespace: URL, connect: @escaping Connect) {
+        self.init(namespace: namespace, newRoute: nil) { _, starting in try await connect(starting) }
+    }
+
+    func connect(_ selection: Selection, starting: Bool) async throws -> LocalRustTerminalConnection {
+        try await connectToRoute(selection.route, starting)
     }
 
     func selection(paneID: UUID) throws -> Selection? {
@@ -94,7 +126,7 @@ final class LocalRustWorkspaceBackend {
         guard try selection(paneID: paneID) == previous else {
             throw LocalRustTerminalError.controlChanged
         }
-        let selection = Selection(sessionID: UUID(), clientID: previous?.clientID ?? UUID())
+        let selection = Selection(sessionID: UUID(), clientID: previous?.clientID ?? UUID(), route: newRoute)
         try JSONEncoder().encode(selection).write(to: selectionURL(paneID: paneID), options: .atomic)
         return selection
     }
@@ -125,9 +157,9 @@ final class LocalRustWorkspaceBackend {
             controller = observed
             metadataConnection = nil
         } else {
-            let connection = try await connect(false)
+            let connection = try await connect(selection, starting: false)
             metadataConnection = connection
-            if Self.usesCheckpointProtocol {
+            if selection.route != nil || Self.usesCheckpointProtocol {
                 controller = try await connection.workspaceControl(sessionID: selection.sessionID, clientID: selection.clientID)
             } else {
                 try connection.beginWorkspace(sessionID: selection.sessionID, clientID: selection.clientID, launch: nil)
@@ -138,7 +170,7 @@ final class LocalRustWorkspaceBackend {
         guard controller.owner == selection.clientID else {
             throw TerminalSessionFailure(message: "The terminal is controlled by another client.")
         }
-        let stopConnection = try await connect(false)
+        let stopConnection = try await connect(selection, starting: false)
         defer { stopConnection.disconnect() }
         try await stopConnection.stopExistingWorkspace(sessionID: selection.sessionID, clientID: selection.clientID,
                                                         observed: controller)

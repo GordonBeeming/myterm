@@ -1702,3 +1702,245 @@ fn handoff_process_fixture() -> io::Result<()> {
         result
     }
 }
+
+#[test]
+fn replacement_replays_ordered_output_to_the_same_controller() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let gate = namespace.0.join("continue");
+    let done = namespace.0.join("done");
+    let owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut original = HandoffProcess::start("frontend", &path, owner.id())?;
+    let id = [61; 16];
+    let client = [62; 16];
+    let startup_token = "38e752bf-3652-4802-8221-a5d2975c1aeb";
+    let mut socket = original.connect(&path)?;
+    send(&mut socket, 16, b"terminal-replay-v1")?;
+    assert_eq!(
+        receive(&mut socket)?,
+        (0x89, b"terminal-replay-v1".to_vec())
+    );
+    let mut launch = [id, client].concat();
+    launch.extend(serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", r#"
+            /bin/stty raw -echo
+            printf 'before'
+            while [ ! -e "$1" ]; do /bin/sleep .02; done
+            printf 'during\033]7338;'
+            /bin/sleep .02
+            printf '%s\007\033[5n' "$MYTERM_STARTUP_TOKEN"
+            reply=$(/bin/dd bs=1 count=4 2>/dev/null)
+            [ "$reply" = "$(printf '\033[0n')" ] || exit 91
+            : > "$2"
+            /bin/dd bs=1 count=1 2>/dev/null
+            printf 'after'
+        "#, "sh", gate, done],
+        "environment": {"MYTERM_STARTUP_TOKEN": startup_token},
+        "columns": 20, "rows": 6, "cellWidth": 9, "cellHeight": 16,
+    }))?);
+    send(&mut socket, 17, &launch)?;
+    let (identity, controller, checkpoint, bytes) = receive_checkpoint_with_control(&mut socket)?;
+    if let Some(path) = std::env::var_os("MYTERM_HANDOFF_REPLAY_CHECKPOINT_FIXTURE") {
+        fs::write(path, bytes)?;
+    }
+    send(&mut socket, 13, &checkpoint.to_be_bytes())?;
+    let mut applied = checkpoint;
+    let mut before = Vec::new();
+    while before.len() < 6 {
+        let (kind, bytes) = receive(&mut socket)?;
+        assert_eq!(kind, 0x8a);
+        assert_eq!(&bytes[..8], &(applied + 1).to_be_bytes());
+        applied += 1;
+        before.extend_from_slice(&bytes[8..]);
+    }
+    assert_eq!(before, b"before");
+
+    original.child.kill()?;
+    original.child.wait()?;
+    fs::write(gate, [])?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !done.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut replacement = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut resumed = replacement.connect(&path)?;
+    let mut observer = replacement.connect(&path)?;
+    send(&mut observer, 16, b"terminal-replay-v1")?;
+    assert_eq!(receive(&mut observer)?.0, 0x89);
+    send(
+        &mut observer,
+        19,
+        &[&id[..], &[63; 16], &applied.to_be_bytes()].concat(),
+    )?;
+    let observer_start = applied;
+
+    send(&mut resumed, 16, b"terminal-replay-v1")?;
+    assert_eq!(receive(&mut resumed)?.0, 0x89);
+    send(
+        &mut resumed,
+        19,
+        &[&id[..], &client, &applied.to_be_bytes()].concat(),
+    )?;
+    let (kind, reattached) = receive(&mut resumed)?;
+    assert_eq!(kind, 0x81);
+    assert_eq!(&identity[4..8], &reattached[4..8]);
+    assert_eq!(
+        reattached[8], 3,
+        "remember shell readiness across replacement"
+    );
+    assert_eq!(receive(&mut resumed)?, (0x84, controller.clone()));
+
+    let mut replay = Vec::new();
+    loop {
+        let (kind, bytes) = receive(&mut resumed)?;
+        if kind == 0x8c {
+            assert_eq!(bytes, applied.to_be_bytes());
+            break;
+        }
+        assert_eq!(kind, 0x8a);
+        assert_eq!(&bytes[..8], &(applied + 1).to_be_bytes());
+        applied += 1;
+        replay.extend_from_slice(&bytes[8..]);
+    }
+    let (kind, observed_identity) = receive(&mut observer)?;
+    assert_eq!(kind, 0x81);
+    assert_eq!(observed_identity, reattached);
+    let (kind, observed_control) = receive(&mut observer)?;
+    assert_eq!(kind, 0x84);
+    assert_eq!(observed_control[..24], controller[..24]);
+    let mut observed = Vec::new();
+    let mut observed_sequence = observer_start;
+    loop {
+        let (kind, bytes) = receive(&mut observer)?;
+        if kind == 0x8c {
+            assert_eq!(bytes, applied.to_be_bytes());
+            break;
+        }
+        assert_eq!(kind, 0x8a);
+        observed_sequence += 1;
+        assert_eq!(&bytes[..8], &observed_sequence.to_be_bytes());
+        observed.extend_from_slice(&bytes[8..]);
+    }
+    assert_eq!(observed, replay);
+    send(&mut observer, 13, &applied.to_be_bytes())?;
+    send(&mut observer, 3, b"wrong")?;
+    assert_eq!(receive_frame(&mut observer, 0x84)?, controller);
+    assert_eq!(receive(&mut observer)?, (0x85, controller));
+
+    send(&mut resumed, 13, &applied.to_be_bytes())?;
+    send(&mut resumed, 3, b"x")?;
+    loop {
+        let (kind, bytes) = receive(&mut resumed)?;
+        if kind == 0x83 {
+            break;
+        }
+        assert_eq!(kind, 0x8a);
+        assert_eq!(&bytes[..8], &(applied + 1).to_be_bytes());
+        applied += 1;
+        replay.extend_from_slice(&bytes[8..]);
+    }
+    let expected = format!("during\x1b]7338;{startup_token}\x07\x1b[5nxafter");
+    assert_eq!(replay, expected.as_bytes());
+
+    let mut finished = replacement.connect(&path)?;
+    send(&mut finished, 16, b"terminal-replay-v1")?;
+    assert_eq!(receive(&mut finished)?.0, 0x89);
+    send(
+        &mut finished,
+        19,
+        &[&id[..], &client, &applied.to_be_bytes()].concat(),
+    )?;
+    let (kind, reason) = receive(&mut finished)?;
+    assert_eq!(kind, 0x83);
+    assert_eq!(reason, b"Terminal shell ended (exit status: 0)");
+    Ok(())
+}
+
+#[test]
+fn replay_window_exhaustion_is_explicit_and_does_not_restart_the_shell() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("socket");
+    let gate = namespace.0.join("continue");
+    let done = namespace.0.join("done");
+    let owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut original = HandoffProcess::start("frontend", &path, owner.id())?;
+    let ids = [[71_u8; 16], [72_u8; 16]].concat();
+    let mut launch = ids.clone();
+    launch.extend(serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", r#"
+            /bin/stty raw -echo
+            while [ ! -e "$1" ]; do /bin/sleep .02; done
+            /usr/bin/head -c 524288 /dev/zero
+            printf 'retained-last\033[5n'
+            reply=$(/bin/dd bs=1 count=4 2>/dev/null)
+            [ "$reply" = "$(printf '\033[0n')" ] || exit 91
+            : > "$2"
+            /bin/dd bs=1 count=1 2>/dev/null
+        "#, "sh", gate, done],
+        "columns": 20, "rows": 6, "cellWidth": 9, "cellHeight": 16,
+    }))?);
+    let mut socket = original.connect(&path)?;
+    send(&mut socket, 16, b"terminal-replay-v1")?;
+    assert_eq!(receive(&mut socket)?.0, 0x89);
+    send(&mut socket, 17, &launch)?;
+    let (identity, sequence, _) = receive_checkpoint(&mut socket)?;
+    send(&mut socket, 13, &sequence.to_be_bytes())?;
+
+    original.child.kill()?;
+    original.child.wait()?;
+    wait_for_handoff_disconnect(&mut socket)?;
+    fs::write(gate, [])?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !done.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut replacement = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut invalid = replacement.connect(&path)?;
+    send(&mut invalid, 16, b"future-replay")?;
+    assert_eq!(
+        receive(&mut invalid)?,
+        (0x83, b"Incompatible terminal replay capability".to_vec())
+    );
+    let mut replay = replacement.connect(&path)?;
+    send(&mut replay, 16, b"terminal-replay-v1")?;
+    assert_eq!(receive(&mut replay)?.0, 0x89);
+    send(
+        &mut replay,
+        19,
+        &[ids.as_slice(), &sequence.to_be_bytes()].concat(),
+    )?;
+    assert_eq!(
+        receive(&mut replay)?,
+        (0x83, b"Terminal output continuity is unavailable".to_vec())
+    );
+
+    let mut repeated_launch = replacement.connect(&path)?;
+    send(&mut repeated_launch, 16, b"terminal-replay-v1")?;
+    assert_eq!(receive(&mut repeated_launch)?.0, 0x89);
+    send(&mut repeated_launch, 17, &launch)?;
+    assert_eq!(
+        receive(&mut repeated_launch)?,
+        (
+            0x83,
+            b"A terminal session with this identifier is already running".to_vec()
+        )
+    );
+
+    // A compatible older client still gets the existing checkpoint envelope and original shell.
+    let mut existing = replacement.connect(&path)?;
+    send(&mut existing, 12, &ids)?;
+    let (restored, current, checkpoint) = receive_checkpoint(&mut existing)?;
+    assert_eq!(&restored[4..], &identity[4..]);
+    assert!(current > sequence);
+    assert!(!checkpoint.is_empty());
+    send(&mut existing, 13, &current.to_be_bytes())?;
+    send(&mut existing, 3, b"x")?;
+    receive_output(&mut existing, "x")?;
+    Ok(())
+}

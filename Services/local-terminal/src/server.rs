@@ -1,10 +1,12 @@
-use crate::checkpoint_stream::{LiveTerminalState, SnapshotDelivery};
+use crate::checkpoint_stream::{
+    LiveTerminalState, SnapshotDelivery, REPLAY_GAP, REPLAY_GEOMETRY, REPLAY_OUTPUT,
+};
 use crate::session::{check, LaunchOptions, Session, Shell, StoppingShell};
 use crate::socket::PeerEvents;
 #[cfg(test)]
 use crate::socket::Socket;
 use myterm_terminal_state::{Geometry, MAXIMUM_CHECKPOINT_BYTES};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -41,12 +43,19 @@ const CHECKPOINT_ATTACH: u8 = 12;
 const CHECKPOINT_APPLIED: u8 = 13;
 const STOP_SESSION: u8 = 14;
 const QUERY_CONTROL: u8 = 15;
+const CAPABILITIES: u8 = 16;
+const REPLAY_LAUNCH: u8 = 17;
+const REPLAY_ATTACH: u8 = 18;
+const RESUME: u8 = 19;
+const REPLAY_CAPABILITY: &[u8] = b"terminal-replay-v1";
 const READY: u8 = 0x81;
 const OUTPUT: u8 = 0x82;
 const END: u8 = 0x83;
 const CONTROL: u8 = 0x84;
 const CONTROL_REJECTED: u8 = 0x85;
 const GEOMETRY: u8 = 0x88;
+const CAPABILITIES_REPLY: u8 = 0x89;
+const SEQUENCE_SIZE: usize = 8;
 const GEOMETRY_FRAME_SIZE: usize = HEADER_SIZE + 4;
 const CONTROL_FRAME_SIZE: usize = HEADER_SIZE + 25;
 
@@ -58,7 +67,7 @@ pub struct Server {
     socket: Option<TestSocket>,
     shell: Shell,
     sessions: HashMap<Identifier, ManagedSession>,
-    used_identifiers: HashSet<Identifier>,
+    used_identifiers: HashMap<Identifier, Option<String>>,
     connections: BTreeMap<RawFd, Connection>,
     stopping_shells: Vec<StoppingShell>,
     descriptor_budget: usize,
@@ -93,7 +102,7 @@ impl Server {
             socket: None,
             shell,
             sessions: HashMap::new(),
-            used_identifiers: HashSet::new(),
+            used_identifiers: HashMap::new(),
             connections: BTreeMap::new(),
             stopping_shells: Vec::new(),
             accept_retry_at: None,
@@ -391,7 +400,34 @@ impl Server {
         if kind == QUERY_CONTROL {
             return self.query_control(client, payload);
         }
-        let (attachment, launch) = Attachment::parse(kind, payload)?;
+        if kind == CAPABILITIES {
+            if payload != REPLAY_CAPABILITY {
+                return Err(io::Error::other("Incompatible terminal replay capability"));
+            }
+            client.replay_negotiated = true;
+            client.queue(CAPABILITIES_REPLY, REPLAY_CAPABILITY);
+            return Ok(());
+        }
+        let (wire_kind, after, payload) = match kind {
+            REPLAY_LAUNCH | REPLAY_ATTACH | RESUME if !client.replay_negotiated => {
+                return Err(io::Error::other(
+                    "Negotiate terminal replay before attaching",
+                ));
+            }
+            REPLAY_LAUNCH => (CHECKPOINT_LAUNCH, None, payload),
+            REPLAY_ATTACH => (CHECKPOINT_ATTACH, None, payload),
+            RESUME if payload.len() == 32 + SEQUENCE_SIZE => {
+                let (ids, tail) = payload.split_at(32);
+                let sequence = tail
+                    .try_into()
+                    .map_err(|_| io::Error::other("Invalid terminal replay sequence"))?;
+                (CHECKPOINT_ATTACH, Some(u64::from_be_bytes(sequence)), ids)
+            }
+            RESUME => return Err(io::Error::other("Invalid terminal resume request")),
+            _ => (kind, None, payload),
+        };
+        let replay = matches!(kind, REPLAY_LAUNCH | REPLAY_ATTACH | RESUME);
+        let (attachment, launch) = Attachment::parse(wire_kind, payload)?;
         let id = attachment.session;
         // Reserve a separate command socket even when the workspace fills its
         // attachment budget and the controller's input queue is stalled.
@@ -407,7 +443,7 @@ impl Server {
                     "A terminal session with this identifier is already running",
                 ));
             }
-            if self.used_identifiers.contains(&id) {
+            if self.used_identifiers.contains_key(&id) {
                 return Err(io::Error::other(
                     "This terminal session identifier has already ended",
                 ));
@@ -428,6 +464,7 @@ impl Server {
                 .as_ref()
                 .map(|terminal| self.prepare_snapshot(terminal))
                 .transpose()?;
+            let readiness = options.readiness_marker().map(ShellReadiness::new);
             let pty = self.shell.start(options).map_err(|error| {
                 eprintln!("Could not start local terminal shell {id:x?}: {error}");
                 io::Error::other("Could not start terminal shell. Check the configured shell and working directory.")
@@ -440,13 +477,19 @@ impl Server {
                     pending_input: VecDeque::new(),
                     reply_overflow_logged: false,
                     state,
+                    readiness,
                 },
             );
-            self.used_identifiers.insert(id);
+            self.used_identifiers.insert(id, None);
             snapshot
         } else {
             None
         };
+        if after.is_some() {
+            if let Some(Some(reason)) = self.used_identifiers.get(&id) {
+                return Err(io::Error::other(reason.clone()));
+            }
+        }
         let session = self
             .sessions
             .get(&id)
@@ -454,8 +497,27 @@ impl Server {
                 session.controller.is_legacy() == attachment.client.is_none()
                     && session.state.is_some() == attachment.checkpoint
             })
-            .ok_or_else(|| io::Error::other("No live terminal session matches this identifier"))?;
-        let snapshot = if let Some(snapshot) = initial_snapshot {
+            .ok_or_else(|| {
+                io::Error::other(if after.is_some() {
+                    REPLAY_GAP
+                } else {
+                    "No live terminal session matches this identifier"
+                })
+            })?;
+        let replay_frames = if let Some(after) = after {
+            let mut frames = VecDeque::new();
+            let state = session
+                .state
+                .as_ref()
+                .ok_or_else(|| io::Error::other(REPLAY_GAP))?;
+            let sequence = state.queue_replay(after, &mut frames)?;
+            Some((sequence, frames))
+        } else {
+            None
+        };
+        let snapshot = if replay_frames.is_some() {
+            None
+        } else if let Some(snapshot) = initial_snapshot {
             Some(snapshot)
         } else {
             session
@@ -474,13 +536,28 @@ impl Server {
             self.connections.remove(&fd);
         }
         client.attachment = Some(attachment);
+        client.sequenced = replay;
         let mut identity = [0; 9];
         identity[..4].copy_from_slice(&client.server_pid.to_be_bytes());
         identity[4..8].copy_from_slice(&session.pty.child.id().to_be_bytes());
         identity[8] = u8::from(attachment.checkpoint);
+        if replay
+            && session
+                .readiness
+                .as_ref()
+                .is_some_and(ShellReadiness::complete)
+        {
+            identity[8] |= 2;
+        }
         client.queue(READY, &identity[..8 + usize::from(attachment.checkpoint)]);
         if attachment.client.is_some() {
             client.control(CONTROL, self.control_state(attachment, Some(client)));
+        }
+        if let Some((sequence, mut frames)) = replay_frames {
+            let mut delivery = std::mem::take(&mut client.outgoing);
+            delivery.append(&mut frames);
+            client.replay = delivery;
+            client.checkpoint_ack = Some((sequence, Instant::now() + CHECKPOINT_TIMEOUT));
         }
         if let Some((sequence, bytes)) = snapshot {
             client.snapshot = Some(SnapshotDelivery::new(
@@ -563,6 +640,7 @@ impl Server {
         if let Some((sequence, _)) = client.checkpoint_ack {
             if kind == CHECKPOINT_APPLIED
                 && client.snapshot.is_none()
+                && client.replay.is_empty()
                 && payload == sequence.to_be_bytes()
             {
                 client.checkpoint_ack = None;
@@ -619,10 +697,14 @@ impl Server {
                     geometry.columns * geometry.cell_width,
                     geometry.rows * geometry.cell_height,
                 )?;
-                state.resize(geometry)?;
-                client.queue_bounded(GEOMETRY, payload);
+                state.resize(geometry, payload)?;
+                let sequenced = state
+                    .last_event()
+                    .ok_or_else(|| io::Error::other(REPLAY_GAP))?
+                    .to_vec();
+                client.queue_checkpoint_geometry(payload, &sequenced);
                 for viewer in self.active_attachments(id) {
-                    viewer.queue_bounded(GEOMETRY, payload);
+                    viewer.queue_checkpoint_geometry(payload, &sequenced);
                 }
             }
             (TAKE_CONTROL | RELEASE_CONTROL, _, Some(requester)) => {
@@ -714,6 +796,9 @@ impl Server {
             match session.pty.master.read(&mut bytes[..capacity]) {
                 Ok(0) => return Ok(true),
                 Ok(count) => {
+                    if let Some(readiness) = &mut session.readiness {
+                        readiness.observe(&bytes[..count]);
+                    }
                     if let Some(state) = &mut session.state {
                         let budget = (MAX_QUEUE + MAX_PENDING_REPLIES)
                             .saturating_sub(session.pending_input.len());
@@ -727,8 +812,20 @@ impl Server {
                             session.reply_overflow_logged = true;
                         }
                     }
+                    let packet = &bytes[..count];
+                    let sequenced = session
+                        .state
+                        .as_ref()
+                        .and_then(LiveTerminalState::last_event);
                     for client in self.active_attachments(id) {
-                        let packet = &bytes[..count];
+                        let (kind, packet) = if client.sequenced {
+                            (
+                                REPLAY_OUTPUT,
+                                sequenced.ok_or_else(|| io::Error::other(REPLAY_GAP))?,
+                            )
+                        } else {
+                            (OUTPUT, packet)
+                        };
                         let reserve = if client
                             .attachment
                             .is_some_and(|active| active.client.is_some())
@@ -739,7 +836,7 @@ impl Server {
                         };
                         if client.outgoing.len() + HEADER_SIZE + packet.len() <= MAX_QUEUE - reserve
                         {
-                            client.queue(OUTPUT, packet);
+                            client.queue(kind, packet);
                         } else {
                             client.end("Local terminal output fell behind. Reattach to continue.");
                         }
@@ -774,7 +871,11 @@ impl Server {
                 } else {
                     MAX_QUEUE - CONTROL_RESERVE
                 };
-                READ_SIZE.min(ceiling.saturating_sub(client.outgoing.len() + HEADER_SIZE))
+                READ_SIZE.min(ceiling.saturating_sub(
+                    client.outgoing.len()
+                        + HEADER_SIZE
+                        + usize::from(client.sequenced) * SEQUENCE_SIZE,
+                ))
             })
     }
 
@@ -785,6 +886,9 @@ impl Server {
     }
 
     fn finish_session(&mut self, id: Identifier, message: &str) {
+        if let Some(ended) = self.used_identifiers.get_mut(&id) {
+            *ended = Some(message.to_owned());
+        }
         for client in self.active_attachments(id) {
             client.end(message);
         }
@@ -830,6 +934,38 @@ struct ManagedSession {
     pending_input: VecDeque<u8>,
     reply_overflow_logged: bool,
     state: Option<LiveTerminalState>,
+    readiness: Option<ShellReadiness>,
+}
+
+struct ShellReadiness {
+    marker: Vec<u8>,
+    matched: usize,
+}
+
+impl ShellReadiness {
+    fn new(marker: Vec<u8>) -> Self {
+        Self { marker, matched: 0 }
+    }
+
+    fn complete(&self) -> bool {
+        self.matched == self.marker.len()
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.complete() {
+            return;
+        }
+        for byte in bytes {
+            if *byte == self.marker[self.matched] {
+                self.matched += 1;
+                if self.complete() {
+                    return;
+                }
+            } else {
+                self.matched = usize::from(*byte == self.marker[0]);
+            }
+        }
+    }
 }
 
 struct Controller {
@@ -944,6 +1080,9 @@ struct Connection {
     observed_control: Option<[u8; 25]>,
     handshake_deadline: Instant,
     snapshot: Option<SnapshotDelivery>,
+    replay: VecDeque<u8>,
+    replay_negotiated: bool,
+    sequenced: bool,
     checkpoint_ack: Option<(u64, Instant)>,
     closing: Option<Instant>,
     tail_geometry: bool,
@@ -962,6 +1101,9 @@ impl Connection {
             observed_control: None,
             handshake_deadline: Instant::now() + HANDSHAKE_TIMEOUT,
             snapshot: None,
+            replay: VecDeque::new(),
+            replay_negotiated: false,
+            sequenced: false,
             checkpoint_ack: None,
             closing: None,
             tail_geometry: false,
@@ -980,7 +1122,7 @@ impl Connection {
     }
 
     fn has_pending_frames(&self) -> bool {
-        self.snapshot.is_some() || !self.outgoing.is_empty()
+        self.snapshot.is_some() || !self.replay.is_empty() || !self.outgoing.is_empty()
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -989,6 +1131,10 @@ impl Connection {
                 return Ok(());
             }
             self.snapshot = None;
+        }
+        flush(&mut self.replay, &mut self.stream)?;
+        if !self.replay.is_empty() {
+            return Ok(());
         }
         flush(&mut self.outgoing, &mut self.stream)
     }
@@ -1014,6 +1160,14 @@ impl Connection {
                 .truncate(self.outgoing.len() - GEOMETRY_FRAME_SIZE);
         }
         self.queue_bounded(GEOMETRY, geometry);
+    }
+
+    fn queue_checkpoint_geometry(&mut self, legacy: &[u8], sequenced: &[u8]) {
+        if self.sequenced {
+            self.queue_bounded(REPLAY_GEOMETRY, sequenced);
+        } else {
+            self.queue_bounded(GEOMETRY, legacy);
+        }
     }
 
     fn queue_bounded(&mut self, kind: u8, bytes: &[u8]) {

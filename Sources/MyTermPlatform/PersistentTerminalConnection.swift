@@ -5,6 +5,8 @@ import MyTermContinuity
 
 @MainActor
 final class PersistentTerminalConnection {
+    enum AttachError: Error { case noExistingHost }
+
     let attachment: SessionHostMessage
     let createdHost: Bool
     private var descriptor: Int32
@@ -15,7 +17,8 @@ final class PersistentTerminalConnection {
 
     nonisolated init(identifier: UUID, namespace: URL, shell: URL, arguments: [String],
          environment: [String], directory: URL, columns: Int, rows: Int, helperURL: URL? = nil,
-         imageGeometry: SessionHostImageGeometry? = nil, bundledHelperURL: URL? = nil) throws {
+         imageGeometry: SessionHostImageGeometry? = nil, bundledHelperURL: URL? = nil,
+         existingOnly: Bool = false) throws {
         let path = try Self.socketPath(identifier: identifier, namespace: namespace)
         var created = false
         var socket: Int32 = -1
@@ -32,9 +35,22 @@ final class PersistentTerminalConnection {
                 launchedProcess.terminate()
             }
         }
+        func connectExisting() throws -> Int32 {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while true {
+                do { return try SessionHostSocket.connect(path: path) }
+                catch SessionHostError.system("connect", let code) where existingOnly && (code == ENOENT || code == ECONNREFUSED) {
+                    guard try SessionHostSocket.ownershipIsHeld(path: path + ".lock") else {
+                        throw AttachError.noExistingHost
+                    }
+                    guard ContinuousClock.now < deadline else { throw SessionHostError.disconnected }
+                    usleep(20_000)
+                }
+            }
+        }
         do {
-            socket = try SessionHostSocket.connect(path: path)
-        } catch SessionHostError.system("connect", let code) where code == ENOENT || code == ECONNREFUSED {
+            socket = try connectExisting()
+        } catch SessionHostError.system("connect", let code) where !existingOnly && (code == ENOENT || code == ECONNREFUSED) {
             let source = helperURL ?? bundledHelperURL ?? SessionHostInstallation.bundledHelper()
             guard let source, FileManager.default.isExecutableFile(atPath: source.path) else {
                 throw TerminalSessionFailure(message: "MyTermSessionHost is missing. Rebuild or reinstall the complete MyTerm app bundle to start persistent terminals.")
@@ -96,7 +112,7 @@ final class PersistentTerminalConnection {
                 close(socket)
                 socket = -1
                 usleep(20_000)
-                socket = try SessionHostSocket.connect(path: path)
+                socket = try connectExisting()
                 try verifier.authenticate(socket)
                 created = false
             }
@@ -111,13 +127,13 @@ final class PersistentTerminalConnection {
 
     nonisolated static func connectAsync(identifier: UUID, namespace: URL, shell: URL, arguments: [String],
         environment: [String], directory: URL, columns: Int, rows: Int, helperURL: URL?,
-        imageGeometry: SessionHostImageGeometry? = nil) async -> Result<PersistentTerminalConnection, Error> {
+        imageGeometry: SessionHostImageGeometry? = nil, existingOnly: Bool = false) async -> Result<PersistentTerminalConnection, Error> {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: Result {
                     try PersistentTerminalConnection(identifier: identifier, namespace: namespace, shell: shell,
                         arguments: arguments, environment: environment, directory: directory, columns: columns,
-                        rows: rows, helperURL: helperURL, imageGeometry: imageGeometry)
+                        rows: rows, helperURL: helperURL, imageGeometry: imageGeometry, existingOnly: existingOnly)
                 })
             }
         }
@@ -368,8 +384,16 @@ final class PersistentTerminalConnection {
 /// Explicit pane deletion can happen before its workspace has created any terminal views.
 @MainActor
 public enum PersistentTerminalRuntime {
-    public static func stopExistingAsync(identifier: UUID, directory: URL, environment: [String: String] = [:], helperURL: URL? = nil) async throws {
-        try await PersistentTerminalConnection.stopExistingAsync(identifier: identifier, namespace: directory, environment: environment, helperURL: helperURL).get()
+    public static func stopExistingAsync(identifier: UUID, directory: URL, environment: [String: String] = [:],
+                                         helperURL: URL? = nil, waitsForExit: Bool = false) async throws {
+        try await PersistentTerminalConnection.stopExistingAsync(identifier: identifier, namespace: directory,
+            environment: environment, helperURL: helperURL, waitsForExit: waitsForExit).get()
+    }
+
+    public nonisolated static func hasActiveOwner(identifier: UUID, directory: URL) throws -> Bool {
+        let lock = PersistentTerminalConnection.socketDirectory(namespace: directory)
+            .appendingPathComponent(identifier.uuidString + ".sock.lock")
+        return try SessionHostSocket.ownershipIsHeld(path: lock.path)
     }
     public nonisolated static func stopExisting(identifier: UUID, directory: URL, environment: [String: String] = [:], helperURL: URL? = nil) throws {
         try PersistentTerminalConnection.stopExisting(identifier: identifier, namespace: directory, environment: environment, helperURL: helperURL)

@@ -7,7 +7,7 @@ import XCTest
 final class PersistentTerminalRuntimeTests: XCTestCase {
     #if DEBUG
     @MainActor
-    func testRustStartupRetiresOnlyTheRestoredPanesLegacyHost() async throws {
+    func testRustStartupAttachesToTheLiveLegacyHelperWithoutStartingRust() async throws {
         let helper = try Self.helperExecutable()
         let identifier = UUID()
         let otherIdentifier = UUID()
@@ -38,24 +38,27 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: otherPath))
 
         let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { _ in
-            XCTAssertFalse(FileManager.default.fileExists(atPath: path), "Retire the old helper before starting Rust")
-            XCTAssertTrue(FileManager.default.fileExists(atPath: otherPath), "Keep the other pane running")
-            throw LocalRustTerminalError.server("Test reached the Rust connection")
+            throw LocalRustTerminalError.server("Rust launch would replace the live legacy shell")
         }
         let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
             workingDirectory: FileManager.default.temporaryDirectory, environment: environment,
             continuityIdentifier: identifier, continuityDirectory: namespace, continuityHelperURL: helper
         )) as? SwiftTermTerminalSession)
-        let reachedRust = expectation(description: "the Rust startup reached its connection")
+        let migrationNotice = expectation(description: "the terminal reports that the legacy helper is still serving it")
         session.onEvent = { event in
-            if case .failed(let failure) = event, failure.localizedDescription == "Test reached the Rust connection" {
-                reachedRust.fulfill()
+            if case .runtimeNotice(let message) = event, message.contains("previous terminal host") {
+                migrationNotice.fulfill()
             }
+            if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
         }
         try session.start()
-        await fulfillment(of: [reachedRust], timeout: 8)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
-        XCTAssertTrue(hosts[1].isRunning)
+        await fulfillment(of: [migrationNotice], timeout: 8)
+        XCTAssertTrue(session.isRunning)
+        XCTAssertTrue(session.survivesApplicationTermination)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(hosts.allSatisfy(\.isRunning))
+        XCTAssertFalse(try engine.hasSavedSelection(paneID: identifier))
+        session.detach()
     }
 
     @MainActor
@@ -116,13 +119,15 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: namespace) }
         let identifier = UUID()
-        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID(), route: .bundled)
         let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
         try JSONEncoder().encode(selection).write(to: selectionFile)
-        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+        let backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: .bundled) { route, starting in
+            XCTAssertEqual(route, .bundled)
             if starting { throw LocalRustTerminalError.server("Test reached the new-shell launch") }
             throw LocalRustTerminalError.missingServer
         }
+        let engine = LocalRustWorkspaceTerminalEngine(backend: backend)
         let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
             shell: URL(fileURLWithPath: "/bin/zsh"), workingDirectory: namespace,
             continuityIdentifier: identifier
@@ -141,6 +146,7 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
                                                    from: Data(contentsOf: selectionFile))
         XCTAssertNotEqual(replacement.sessionID, selection.sessionID)
         XCTAssertEqual(replacement.clientID, selection.clientID)
+        XCTAssertEqual(replacement.route, .bundled)
     }
 
     @MainActor

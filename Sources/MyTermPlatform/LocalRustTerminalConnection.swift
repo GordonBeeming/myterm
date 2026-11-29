@@ -8,11 +8,12 @@ import os
 enum LocalRustTerminalError: LocalizedError {
     case missingServer, launch(String), invalidMessage, disconnected, backpressure, server(String)
     case frontendUnavailable, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
+    case incompatibleReplay, replayGap
 
     var errorDescription: String? {
         switch self {
         case .missingServer: "The local Rust server is unavailable. Start a new shell explicitly to restart it."
-        case .frontendUnavailable: "The session owner is still running. Reattach after the local server is available."
+        case .frontendUnavailable: "The MyTerm server is unavailable. Reattach when it is running again. The terminal session may still be running."
         case let .launch(message): "Could not start the local Rust server. \(message)"
         case .invalidMessage: "The local Rust server sent an invalid message."
         case .disconnected: "The local Rust server disconnected. Try reattaching to the saved shell."
@@ -21,6 +22,8 @@ enum LocalRustTerminalError: LocalizedError {
         case .missingSession: "The saved shell is no longer running. Start a new shell when you’re ready."
         case .checkpointUnavailable: "The server could not restore this terminal’s state. Its shell was left running."
         case .controlChanged: "Terminal control changed. Refresh and try again."
+        case .incompatibleReplay: "This MyTerm server cannot resume live terminal output. Use a compatible server and reattach."
+        case .replayGap: "MyTerm could not recover all terminal output. Reattach for the current screen if the shell is still running."
         }
     }
 }
@@ -50,17 +53,23 @@ struct LocalRustTerminalEndpoint: Sendable {
     private static let socketName = "terminal.sock"
     private static let ownerSocketName = ".o." + SHA256.hash(data: Data(socketName.utf8))
         .prefix(8).map { String(format: "%02x", $0) }.joined()
+    private static let frontendRecovery = NSLock()
     private static let serviceConnections = DispatchQueue(label: "myterm.rust-terminal.service", qos: .userInitiated)
     let namespace: URL
-    let bundledExecutable: URL
+    let bundledExecutable: URL?
     let socketDirectory: URL
     let serviceLabel: String
+    private let allowFrontendRecovery: (@Sendable () -> Bool)?
     private var serviceLog: URL { socketDirectory.appendingPathComponent("service.stderr") }
 
-    init(namespace: URL, bundledExecutable: URL) {
+    init(namespace: URL, bundledExecutable: URL?, handoff: Bool = false,
+         allowFrontendRecovery: @escaping @Sendable () -> Bool = { true }) {
+        self.allowFrontendRecovery = handoff ? allowFrontendRecovery : nil
         self.namespace = namespace
         self.bundledExecutable = bundledExecutable
-        let hash = SHA256.hash(data: Data(namespace.resolvingSymlinksInPath().path.utf8))
+        let profile = namespace.resolvingSymlinksInPath().path
+        let scope = handoff ? "handoff-v1:\(profile)" : profile
+        let hash = SHA256.hash(data: Data(scope.utf8))
             .prefix(12).map { String(format: "%02x", $0) }.joined()
         serviceLabel = "\(Self.appIdentifier).local-terminal.\(hash)"
         socketDirectory = URL(fileURLWithPath: "/private/tmp/myterm-rust-\(getuid())-\(hash)", isDirectory: true)
@@ -68,63 +77,84 @@ struct LocalRustTerminalEndpoint: Sendable {
 
     func connect(starting: Bool) async throws -> LocalRustTerminalConnection {
         try await withCheckedThrowingContinuation { continuation in
-            Self.serviceConnections.async {
+            let queue = starting ? Self.serviceConnections : DispatchQueue.global(qos: .userInitiated)
+            queue.async {
                 continuation.resume(with: Result { try connectOnWorker(starting: starting) })
+            }
+        }
+    }
+
+    static func connect(toSelectedSocket path: String) async throws -> LocalRustTerminalConnection {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    guard let connection = try Self.existingConnection(path, authenticatedPID: { descriptor in
+                        try SessionHostServerAuthentication.authenticateInstalledLocalRustPeer(descriptor, ownerUID: getuid())
+                    }) else { throw LocalRustTerminalError.frontendUnavailable }
+                    return connection
+                })
             }
         }
     }
 
     private func connectOnWorker(starting: Bool) throws -> LocalRustTerminalConnection {
         let verifier = try SessionHostServerAuthentication.localRustTerminalServer()
+        let authenticatedPID: (Int32) throws -> pid_t = { descriptor in
+            try verifier.authenticate(descriptor)
+            return try SessionHostSocket.peerProcessID(descriptor)
+        }
         try SessionHostSocket.prepareDirectory(socketDirectory)
         let path = socketDirectory.appendingPathComponent(Self.socketName).path
-        if let connection = try existingConnection(path, verifier: verifier) { return connection }
+        if let connection = try Self.existingConnection(path, authenticatedPID: authenticatedPID) { return connection }
         if starting {
+            if let allowFrontendRecovery, !allowFrontendRecovery() {
+                throw LocalRustTerminalError.frontendUnavailable
+            }
             try startService(path: path, verifier: verifier)
         } else {
-            let registration = try launchctl(["print", "gui/\(getuid())/\(serviceLabel)"])
-            if !registration.hasRunningProcess {
-                if registration.status == 0 || registration.output.contains("Could not find service") {
-                    if try ownerMayStillHoldSessions(verifier: verifier) {
-                        throw LocalRustTerminalError.frontendUnavailable
-                    }
-                    throw LocalRustTerminalError.missingServer
-                }
-                try registration.check()
-            }
+            try checkOrRecoverFrontend(authenticatedPID: authenticatedPID)
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         repeat {
-            if let connection = try existingConnection(path, verifier: verifier) { return connection }
+            if let connection = try Self.existingConnection(path, authenticatedPID: authenticatedPID) { return connection }
             Thread.sleep(forTimeInterval: 0.025)
         } while ProcessInfo.processInfo.systemUptime < deadline
+        guard starting else { throw LocalRustTerminalError.frontendUnavailable }
         throw LocalRustTerminalError.launch("The service did not open its local socket. See \(serviceLog.path).")
     }
 
-    private func ownerMayStillHoldSessions(verifier: SessionHostServerAuthentication) throws -> Bool {
-        let path = socketDirectory.appendingPathComponent(Self.ownerSocketName).path
-        if let probe = try existingConnection(path, verifier: verifier) {
-            probe.disconnect()
-            return true
+    private func checkOrRecoverFrontend(authenticatedPID: (Int32) throws -> pid_t) throws {
+        try Self.frontendRecovery.withLock {
+            let service = "gui/\(getuid())/\(serviceLabel)"
+            let ownerPath = socketDirectory.appendingPathComponent(Self.ownerSocketName).path
+            let ownerHoldsLock = try SessionHostSocket.ownershipIsHeld(path: ownerPath + ".lock")
+            if ownerHoldsLock && allowFrontendRecovery?() != true { throw LocalRustTerminalError.frontendUnavailable }
+            let registration = try launchctl(["print", service])
+            guard !registration.hasRunningProcess else { return }
+            if registration.status == 0 && ownerHoldsLock && allowFrontendRecovery?() == true {
+                // Recover only this already-registered frontend. Registration changes and
+                // instance creation belong to the installer or an explicit launch.
+                do { try launchctl(["kickstart", service]).check() }
+                catch {
+                    Logger(subsystem: Self.appIdentifier, category: "terminal-continuity")
+                        .notice("Could not recover the registered terminal server: \(error.localizedDescription, privacy: .public)")
+                    throw LocalRustTerminalError.frontendUnavailable
+                }
+                return
+            }
+            if ownerHoldsLock { throw LocalRustTerminalError.frontendUnavailable }
+            if let probe = try Self.existingConnection(ownerPath, authenticatedPID: authenticatedPID) {
+                probe.disconnect()
+                throw LocalRustTerminalError.frontendUnavailable
+            }
+            if registration.status == 0 || registration.output.contains("Could not find service") {
+                throw LocalRustTerminalError.missingServer
+            }
+            try registration.check()
         }
-        // A failed or unpublished listener does not release the running owner's lock.
-        let lock = open(path + ".lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard lock >= 0 else {
-            if errno == ENOENT { return false }
-            throw SessionHostError.system("inspect terminal owner lock", errno)
-        }
-        defer { close(lock) }
-        var info = stat()
-        guard fstat(lock, &info) == 0, info.st_uid == getuid(),
-              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0, info.st_nlink == 1 else {
-            throw SessionHostError.insecureDirectory
-        }
-        if flock(lock, LOCK_SH | LOCK_NB) == 0 { return false }
-        if errno == EWOULDBLOCK { return true }
-        throw SessionHostError.system("inspect terminal owner lock", errno)
     }
 
-    private func existingConnection(_ path: String, verifier: SessionHostServerAuthentication) throws -> LocalRustTerminalConnection? {
+    private static func existingConnection(_ path: String, authenticatedPID: (Int32) throws -> pid_t) throws -> LocalRustTerminalConnection? {
         let descriptor: Int32
         do {
             descriptor = try SessionHostSocket.connect(path: path)
@@ -132,8 +162,7 @@ struct LocalRustTerminalEndpoint: Sendable {
             return nil
         }
         do {
-            try verifier.authenticate(descriptor)
-            let pid = try SessionHostSocket.peerProcessID(descriptor)
+            let pid = try authenticatedPID(descriptor)
             return LocalRustTerminalConnection(descriptor: descriptor, peerPID: UInt32(pid))
         } catch {
             close(descriptor)
@@ -142,6 +171,9 @@ struct LocalRustTerminalEndpoint: Sendable {
     }
 
     private func startService(path: String, verifier: SessionHostServerAuthentication) throws {
+        guard let bundledExecutable else {
+            throw LocalRustTerminalError.launch("The terminal server is missing from this app bundle.")
+        }
         try SessionHostSocket.prepareDirectory(namespace)
         let executable = try SessionHostInstallation.stableHelper(
             for: bundledExecutable, namespace: namespace, verifier: verifier,
@@ -223,10 +255,12 @@ final class LocalRustTerminalConnection: Sendable {
         case workspaceLaunch = 5, workspaceAttach = 6, takeControl = 7
         case checkpointLaunch = 11, checkpointAttach = 12, checkpointApplied = 13
         case stopExisting = 14, readControl = 15
+        case capabilities = 16, replayLaunch = 17, replayAttach = 18, resume = 19
     }
 
     private enum Reply: UInt8 {
         case ready = 0x81, output, ended, control, controlRejected, checkpointBegin, checkpointChunk, geometry
+        case capabilities, sequencedOutput, sequencedGeometry, replayEnd
     }
 
     struct WorkspaceLaunch: Encodable, Sendable {
@@ -259,14 +293,22 @@ final class LocalRustTerminalConnection: Sendable {
 
     struct WorkspaceAttachment: Sendable {
         let shellPID: pid_t
+        let shellReady: Bool
         let control: Controller
         let checkpoint: Checkpoint?
     }
 
     enum WorkspaceEvent: Sendable {
+        case sequenced(sequence: UInt64, event: SequencedEvent)
+        case replayComplete(UInt64)
         case output(Data)
         case geometry(columns: Int, rows: Int, cellPixels: CellPixels?)
         case control(Controller, rejected: Bool)
+    }
+
+    enum SequencedEvent: Sendable {
+        case output(Data)
+        case geometry(columns: Int, rows: Int, cellPixels: CellPixels)
     }
 
     private struct WriteBudget {
@@ -300,43 +342,73 @@ final class LocalRustTerminalConnection: Sendable {
         }
     }
 
-    func beginWorkspace(sessionID: UUID, clientID: UUID, launch: WorkspaceLaunch?, checkpoint: Bool = false) throws {
+    func negotiateWorkspaceReplay() async throws {
+        try await receive { connection in
+            let capability = Data("terminal-replay-v1".utf8)
+            try connection.send(.capabilities, bytes: capability)
+            let (kind, payload) = try connection.readFrame()
+            if kind == .ended,
+               [Data("Start or attach to a terminal session first".utf8),
+                Data("Incompatible terminal replay capability".utf8)].contains(payload) {
+                throw LocalRustTerminalError.incompatibleReplay
+            }
+            if kind == .ended { throw Self.workspaceFailure(payload) }
+            guard kind == .capabilities, payload == capability else {
+                throw LocalRustTerminalError.incompatibleReplay
+            }
+        }
+    }
+
+    func beginWorkspace(sessionID: UUID, clientID: UUID, launch: WorkspaceLaunch?, checkpoint: Bool = false,
+                        replay: Bool = false, resumingAfter: UInt64? = nil) throws {
         var bytes = Self.uuidBytes(sessionID)
         bytes.append(Self.uuidBytes(clientID))
         if let launch { bytes.append(try JSONEncoder().encode(launch)) }
+        if let resumingAfter {
+            guard replay, launch == nil else { throw LocalRustTerminalError.invalidMessage }
+            var sequence = resumingAfter.bigEndian
+            withUnsafeBytes(of: &sequence) { bytes.append(contentsOf: $0) }
+        }
         guard bytes.count <= Self.maximumFrameLength else {
             throw LocalRustTerminalError.launch("The shell launch settings exceed the local protocol limit.")
         }
         let payload = bytes
         let request: Request
-        switch (launch != nil, checkpoint) {
-        case (true, false): request = .workspaceLaunch
-        case (false, false): request = .workspaceAttach
-        case (true, true): request = .checkpointLaunch
-        case (false, true): request = .checkpointAttach
+        if resumingAfter != nil {
+            request = .resume
+        } else if replay {
+            request = launch == nil ? .replayAttach : .replayLaunch
+        } else {
+            switch (launch != nil, checkpoint) {
+            case (true, false): request = .workspaceLaunch
+            case (false, false): request = .workspaceAttach
+            case (true, true): request = .checkpointLaunch
+            case (false, true): request = .checkpointAttach
+            }
         }
         guard enqueue(payload.count, write: { try $0.send(request, bytes: payload) }) else {
             throw LocalRustTerminalError.backpressure
         }
     }
 
-    func workspaceAttachment() async throws -> WorkspaceAttachment {
+    func workspaceAttachment(resuming: Bool = false) async throws -> WorkspaceAttachment {
         try await receive { connection in
             let (kind, ready) = try connection.readFrame()
             if kind == .ended { throw Self.workspaceFailure(ready) }
             guard kind == .ready, [8, 9].contains(ready.count),
                   Self.uint32(ready.prefix(4)) == connection.peerPID,
                   let shellPID = pid_t(exactly: Self.uint32(ready.dropFirst(4).prefix(4))), shellPID > 1,
-                  ready.count == 8 || ready.last == 1 else { throw LocalRustTerminalError.invalidMessage }
+                  ready.count == 8 || ready.last == 1 || ready.last == 3 else { throw LocalRustTerminalError.invalidMessage }
 
             let (controlKind, control) = try connection.readFrame()
             if controlKind == .ended { throw Self.workspaceFailure(control) }
             guard controlKind == .control else { throw LocalRustTerminalError.invalidMessage }
             let initialControl = try Self.controller(control)
-            let checkpoint = ready.count == 9 ? try connection.readCheckpoint() : nil
-            try connection.clearTimeout(SO_RCVTIMEO)
-            try connection.clearTimeout(SO_SNDTIMEO)
-            return WorkspaceAttachment(shellPID: shellPID, control: initialControl, checkpoint: checkpoint)
+            if resuming && ready.count != 9 { throw LocalRustTerminalError.incompatibleReplay }
+            let checkpoint = ready.count == 9 && !resuming ? try connection.readCheckpoint() : nil
+            if !resuming { try connection.finishWorkspaceHandshake() }
+            return WorkspaceAttachment(shellPID: shellPID, shellReady: ready.count == 9 && ready.last == 3,
+                                       control: initialControl, checkpoint: checkpoint)
         }
     }
 
@@ -346,23 +418,19 @@ final class LocalRustTerminalConnection: Sendable {
             switch kind {
             case .output where !data.isEmpty:
                 return .output(data)
-            case .geometry where data.count == 4 || data.count == 8:
-                let columns = Int(Self.uint32(data.prefix(2)))
-                let rows = Int(Self.uint32(data.dropFirst(2).prefix(2)))
-                guard (2...1_024).contains(columns), (1...1_024).contains(rows),
-                      columns * rows <= SessionHostGeometry.maximumCellsPerBuffer else {
-                    throw LocalRustTerminalError.invalidMessage
-                }
-                let cellPixels: CellPixels?
-                if data.count == 8 {
-                    let width = UInt16(Self.uint32(data.dropFirst(4).prefix(2)))
-                    let height = UInt16(Self.uint32(data.suffix(2)))
-                    guard width > 0, height > 0 else { throw LocalRustTerminalError.invalidMessage }
-                    cellPixels = CellPixels(width: width, height: height)
-                } else {
-                    cellPixels = nil
-                }
-                return .geometry(columns: columns, rows: rows, cellPixels: cellPixels)
+            case .geometry:
+                let (columns, rows, pixels) = try Self.geometry(data)
+                return .geometry(columns: columns, rows: rows, cellPixels: pixels)
+            case .sequencedOutput where data.count > 8:
+                return .sequenced(sequence: Self.uint64(data.prefix(8)), event: .output(Data(data.dropFirst(8))))
+            case .sequencedGeometry where data.count == 16:
+                let (columns, rows, pixels) = try Self.geometry(Data(data.dropFirst(8)))
+                guard let pixels else { throw LocalRustTerminalError.invalidMessage }
+                return .sequenced(sequence: Self.uint64(data.prefix(8)),
+                                  event: .geometry(columns: columns, rows: rows, cellPixels: pixels))
+            case .replayEnd where data.count == 8:
+                try connection.finishWorkspaceHandshake()
+                return .replayComplete(Self.uint64(data))
             case .control, .controlRejected:
                 return .control(try Self.controller(data), rejected: kind == .controlRejected)
             case .ended:
@@ -418,8 +486,11 @@ final class LocalRustTerminalConnection: Sendable {
     private static func workspaceFailure(_ data: Data) -> LocalRustTerminalError {
         let message = String(decoding: data, as: UTF8.self)
         if message == "No live terminal session matches this identifier" { return .missingSession }
+        if message == "Terminal output continuity is unavailable" { return .replayGap }
+        if message == "Local terminal output fell behind. Reattach to continue." { return .disconnected }
+
         if message == "Terminal control changed. Refresh and try again." { return .controlChanged }
-        if message == "Terminal session stopped" || message.hasPrefix("Terminal shell ended (") {
+        if message == "Terminal session stopped" || message == "Terminal session failed" || message.hasPrefix("Terminal shell ended (") {
             return .sessionEnded(message)
         }
         return .server(message)
@@ -430,12 +501,36 @@ final class LocalRustTerminalConnection: Sendable {
         return withUnsafeBytes(of: &bytes) { Data($0) }
     }
 
+    private static func geometry(_ data: Data) throws -> (Int, Int, CellPixels?) {
+        guard data.count == 4 || data.count == 8 else { throw LocalRustTerminalError.invalidMessage }
+        let columns = Int(uint32(data.prefix(2)))
+        let rows = Int(uint32(data.dropFirst(2).prefix(2)))
+        guard (2...1_024).contains(columns), (1...1_024).contains(rows),
+              columns * rows <= SessionHostGeometry.maximumCellsPerBuffer else {
+            throw LocalRustTerminalError.invalidMessage
+        }
+        if data.count == 4 { return (columns, rows, nil) }
+        let width = UInt16(uint32(data.dropFirst(4).prefix(2)))
+        let height = UInt16(uint32(data.suffix(2)))
+        guard width > 0, height > 0 else { throw LocalRustTerminalError.invalidMessage }
+        return (columns, rows, .init(width: width, height: height))
+    }
+
+    private func finishWorkspaceHandshake() throws {
+        try clearTimeout(SO_RCVTIMEO)
+        try clearTimeout(SO_SNDTIMEO)
+    }
+
+    private static func uint64(_ bytes: Data) -> UInt64 {
+        bytes.reduce(0) { ($0 << 8) | UInt64($1) }
+    }
+
     private static func controller(_ data: Data) throws -> Controller {
         guard data.count == 25, let connected = data.last, connected <= 1 else {
             throw LocalRustTerminalError.invalidMessage
         }
         let owner = data.prefix(16).withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-        let revision = data.dropFirst(16).prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        let revision = uint64(data.dropFirst(16).prefix(8))
         let unowned = data.prefix(16).allSatisfy { $0 == 0 }
         guard !unowned || connected == 0 else { throw LocalRustTerminalError.invalidMessage }
         return Controller(owner: unowned ? nil : owner, revision: revision, ownerConnected: connected == 1)
@@ -445,7 +540,7 @@ final class LocalRustTerminalConnection: Sendable {
         let (kind, header) = try readFrame()
         if kind == .ended { throw Self.workspaceFailure(header) }
         guard kind == .checkpointBegin, header.count == 12 else { throw LocalRustTerminalError.invalidMessage }
-        let sequence = header.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        let sequence = Self.uint64(header.prefix(8))
         let size = Int(Self.uint32(header.suffix(4)))
         guard (1...Self.maximumCheckpointLength).contains(size) else { throw LocalRustTerminalError.invalidMessage }
         var bytes = Data()

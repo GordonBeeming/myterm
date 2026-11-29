@@ -150,6 +150,22 @@ public enum SessionHostSocket {
         return descriptor
     }
 
+    public static func ownershipIsHeld(path: String) throws -> Bool {
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return false }
+            throw SessionHostError.system("inspect ownership lock", errno)
+        }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_uid == getuid(),
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0,
+              info.st_nlink == 1 else { throw SessionHostError.insecureDirectory }
+        if flock(descriptor, LOCK_SH | LOCK_NB) == 0 { return false }
+        if errno == EWOULDBLOCK { return true }
+        throw SessionHostError.system("inspect ownership lock", errno)
+    }
+
     public static func prepareDirectory(_ directory: URL) throws {
         try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(),
                                                withIntermediateDirectories: true)
