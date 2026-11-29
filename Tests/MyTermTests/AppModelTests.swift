@@ -8,6 +8,24 @@ import XCTest
 
 @MainActor
 final class AppModelTests: XCTestCase {
+    func testLegacyMigrationUsesOnlyTheObservedSubmissionAndItsFreshCompletion() throws {
+        let submission: (revision: UInt64, time: Double) = (4, 10)
+        let started = AgentActivityReport(agent: "codex", activity: .working, sessionID: "conversation",
+                                          turnID: "turn", beginsTurn: true, capturedAt: 12)
+        let turn = try XCTUnwrap(AppModel.LegacyAgentTurn(starting: started, submission: submission, inputRevision: 4))
+        XCTAssertNil(AppModel.LegacyAgentTurn(starting: started, submission: submission, inputRevision: 5))
+        XCTAssertNil(AppModel.LegacyAgentTurn(starting: started, submission: (4, 13), inputRevision: 4))
+        XCTAssertNil(AppModel.LegacyAgentTurn(starting: started, submission: nil, inputRevision: 4))
+        XCTAssertTrue(turn.matchesCompletion(.init(agent: "codex", activity: .finished, sessionID: "conversation",
+                                                    turnID: "turn", capturedAt: 13)))
+        XCTAssertFalse(turn.matchesCompletion(.init(agent: "codex", activity: .finished, sessionID: "conversation",
+                                                     turnID: "turn", capturedAt: 11)))
+        XCTAssertFalse(turn.matchesCompletion(.init(agent: "codex", activity: .finished, sessionID: "conversation",
+                                                     turnID: "previous-turn", capturedAt: 13)))
+        XCTAssertFalse(turn.matchesCompletion(.init(agent: "codex", activity: .finished, sessionID: "conversation",
+                                                     turnID: "turn", isStatusSnapshot: true, capturedAt: 13)))
+    }
+
     func testClosingTheLastWindowTerminatesTheApp() {
         XCTAssertTrue(
             MyTermApplicationDelegate().applicationShouldTerminateAfterLastWindowClosed(NSApplication.shared)

@@ -247,13 +247,35 @@ final class MacServerManagerTests: XCTestCase {
         let transaction = MacServerActivation(file: fixture.root.appendingPathComponent("restart.json"),
             uid: getuid(), runtime: live.runtime,
             verify: { XCTAssertEqual($0, generation) },
-            commit: { _ in XCTFail("Restart must preserve the selected generation") })
+            commit: { XCTAssertEqual($0, generation) })
 
         try transaction.restartFrontend(generation, owner: live.owner)
 
         XCTAssertEqual(live.frontendDuringPreflight, [installed.executable])
         XCTAssertEqual(live.selections, [installed.executable])
-        XCTAssertNil(try transaction.read())
+        XCTAssertEqual(try transaction.read()?.phase, .activated)
+    }
+
+    func testFailedRestartCanRecoverThePreviouslyUnselectedFrontend() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "restart")
+        live.frontend = installed.executable
+        live.unavailable = true
+        let generation = MacServerActivation.Generation(executable: installed.executable, manifest: nil)
+        let transaction = MacServerActivation(file: fixture.root.appendingPathComponent("restart.json"),
+            uid: getuid(), runtime: live.runtime, verify: { XCTAssertEqual($0, generation) },
+            commit: { XCTAssertEqual($0, generation) })
+
+        XCTAssertThrowsError(try transaction.restartFrontend(generation, owner: live.owner))
+        XCTAssertNil(live.frontend)
+        XCTAssertEqual(try transaction.read()?.phase, .repair)
+        XCTAssertEqual(try transaction.read()?.owner, live.owner)
+        XCTAssertEqual(try transaction.read()?.previous, generation)
+
+        live.unavailable = false
+        XCTAssertEqual(try transaction.recover()?.phase, .restored)
+        XCTAssertEqual(live.frontend, installed.executable)
     }
 
     func testReadinessFailureRetainsKeysAndRecoversPreviousFrontendWhenCompatible() throws {

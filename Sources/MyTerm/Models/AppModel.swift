@@ -739,6 +739,36 @@ final class AppModel {
 
     private var isMovingLegacyTerminal = false
     @ObservationIgnored private var automaticLegacyMoves: [TabID: AutomaticLegacyMove] = [:]
+    @ObservationIgnored private var legacyAgentTurns: [TabID: LegacyAgentTurn] = [:]
+
+    struct LegacyAgentTurn {
+        let agent: String
+        let conversation: String
+        let turnID: String?
+        let inputRevision: UInt64
+        let startedAt: Double
+
+        init?(starting report: AgentActivityReport, submission: (revision: UInt64, time: Double)?,
+              inputRevision: UInt64) {
+            // An idle report alone cannot tell us whether the prompt contains a draft.
+            guard report.activity == .working, report.beginsTurn, !report.isStatusSnapshot,
+                  let conversation = report.sessionID,
+                  let submission, submission.revision == inputRevision,
+                  let startedAt = report.capturedAt, startedAt >= submission.time else { return nil }
+            agent = report.agent
+            self.conversation = conversation
+            turnID = report.turnID
+            self.inputRevision = inputRevision
+            self.startedAt = startedAt
+        }
+
+        func matchesCompletion(_ report: AgentActivityReport) -> Bool {
+            report.activity == .finished && !report.isStatusSnapshot
+                && report.agent == agent && report.sessionID == conversation
+                && (turnID == nil || turnID == report.turnID)
+                && report.capturedAt.map { $0 >= startedAt } == true
+        }
+    }
 
     private struct AutomaticLegacyMove {
         let token: UUID
@@ -810,18 +840,44 @@ final class AppModel {
         automaticLegacyMoves.removeValue(forKey: tabID)?.task.cancel()
     }
 
+    func forgetLegacyMigrationState(forTab tabID: TabID) {
+        cancelAutomaticLegacyMove(forTab: tabID)
+        legacyAgentTurns.removeValue(forKey: tabID)
+    }
+
     #if DEBUG || MYTERM_RUST_WORKSPACES
-    private func scheduleAutomaticLegacyMove(_ report: AgentActivityReport, terminal location: LegacyTerminalLocation) {
-        guard report.activity == .ready || report.activity == .finished, let conversationID = report.sessionID,
+    private func observeLegacyAgentTurn(_ report: AgentActivityReport, terminal location: LegacyTerminalLocation) {
+        let tabID = location.tabID
+        guard let conversationID = report.sessionID,
               let process = terminalSessions[location.sessionID] as? SwiftTermTerminalSession,
               process.usesPreviousLocalServer else {
-            cancelAutomaticLegacyMove(forTab: location.tabID)
+            forgetLegacyMigrationState(forTab: tabID)
             return
         }
-        let revision = process.terminalInputRevision
-        if let scheduled = automaticLegacyMoves[location.tabID],
-           scheduled.agent == report.agent, scheduled.conversation == conversationID,
-           scheduled.inputRevision == revision { return }
+        switch report.activity {
+        case .working, .awaitingInput:
+            cancelAutomaticLegacyMove(forTab: tabID)
+            if let turn = legacyAgentTurns[tabID], turn.agent != report.agent || turn.conversation != conversationID {
+                legacyAgentTurns.removeValue(forKey: tabID)
+            }
+            guard report.activity == .working, report.beginsTurn else { return }
+            legacyAgentTurns[tabID] = LegacyAgentTurn(starting: report, submission: process.lastTerminalSubmission,
+                                                     inputRevision: process.terminalInputRevision)
+        case .finished:
+            guard let turn = legacyAgentTurns[tabID], turn.matchesCompletion(report) else { return }
+            legacyAgentTurns.removeValue(forKey: tabID)
+            guard process.terminalInputRevision == turn.inputRevision else { return }
+            scheduleAutomaticLegacyMove(turn, terminal: location, process: process)
+        case .ready, .exited:
+            forgetLegacyMigrationState(forTab: tabID)
+        }
+    }
+
+    private func scheduleAutomaticLegacyMove(_ turn: LegacyAgentTurn, terminal location: LegacyTerminalLocation,
+                                             process: SwiftTermTerminalSession) {
+        let revision = turn.inputRevision
+        let conversationID = turn.conversation
+        let agent = turn.agent
         cancelAutomaticLegacyMove(forTab: location.tabID)
         let token = UUID()
         let task = Task { @MainActor [weak self, weak process] in
@@ -839,17 +895,17 @@ final class AppModel {
                     guard self.terminalSessions[location.sessionID] === process,
                           process.usesPreviousLocalServer, process.terminalInputRevision == revision,
                           saved.id == location.sessionID, saved.agentSession?.sessionID == conversationID,
-                          saved.agentSession?.agent == report.agent,
+                          saved.agentSession?.agent == agent,
                           try self.store.resolvedSettings(for: location.workspaceID).restoresAgentSessions else { return }
                     if self.isMovingLegacyTerminal || self.updates.isPreparingRestart || self.updates.installation == .running
                         || self.isTabInFrontOfUser(workspaceID: location.workspaceID,
                         tabGroupID: location.groupID, tabID: location.tabID)
-                        || !process.canAutomaticallyMovePreviousServer(agent: report.agent) {
+                        || !process.canAutomaticallyMovePreviousServer(agent: agent) {
                         try await Task.sleep(for: .seconds(15))
                         continue
                     }
                     await self.moveLegacyTerminal(location, process: process,
-                        automaticallyResuming: (report.agent, conversationID, revision))
+                        automaticallyResuming: (agent, conversationID, revision))
                     return
                 }
             } catch is CancellationError {
@@ -858,7 +914,7 @@ final class AppModel {
                 self?.presentTerminalNotice(error.localizedDescription, kind: .notice, sessionID: location.sessionID)
             }
         }
-        automaticLegacyMoves[location.tabID] = .init(token: token, agent: report.agent, conversation: conversationID,
+        automaticLegacyMoves[location.tabID] = .init(token: token, agent: agent, conversation: conversationID,
                                                     inputRevision: revision, task: task)
     }
 
@@ -868,12 +924,16 @@ final class AppModel {
         guard !isMovingLegacyTerminal, let engine = terminalEngine as? LocalRustWorkspaceTerminalEngine else { return }
         isMovingLegacyTerminal = true
         defer { isMovingLegacyTerminal = false }
-        let events = process.onEvent
+        var events: (@MainActor (TerminalSessionEvent) -> Void)?
+        var bufferedEvents: [TerminalSessionEvent] = []
+        var termination: TerminalSessionEvent?
         var fenced = false
         defer {
             if fenced, terminalSessions[sessionID] === process {
                 process.onEvent = events
                 process.setLegacyMigrationInputFenced(false)
+                for event in bufferedEvents { events?(event) }
+                if let termination { events?(termination) }
             }
         }
         do {
@@ -890,10 +950,13 @@ final class AppModel {
                           self.agentAttention[tabID] != .working, self.agentAttention[tabID] != .awaitingInput,
                           let handle = saved.agentSession, handle.agent == automatic.agent,
                           handle.sessionID == automatic.conversation, AgentSessionResume.canResume(handle),
-                          try self.store.resolvedSettings(for: workspaceID).restoresAgentSessions,
                           let directory = handle.workingDirectory ?? saved.workingDirectory,
                           self.validDirectory(directory) != nil,
                           process.canAutomaticallyMovePreviousServer(agent: automatic.agent) else { throw CancellationError() }
+                    let settings = try self.store.resolvedSettings(for: workspaceID)
+                    guard settings.restoresAgentSessions,
+                          ["zsh", "bash", "fish"].contains(self.shellURL(for: settings.shell).lastPathComponent),
+                          self.agentResumeCommand(for: saved, name: nil, settings: settings) != nil else { throw CancellationError() }
                 }
                 guard !self.store.isPersistenceSuspended else {
                     throw TerminalSessionFailure(message: "Resolve the workspace recovery error before moving this terminal.")
@@ -902,7 +965,14 @@ final class AppModel {
                     recentText: process.contentSnapshot(maximumCharacters: TerminalSession.maximumRecentTextBytes))
                 try self.store.flush()
                 process.setLegacyMigrationInputFenced(true)
-                process.onEvent = nil
+                events = process.onEvent
+                process.onEvent = { event in
+                    if case .processTerminated = event { termination = event }
+                    else {
+                        if bufferedEvents.count == 64 { bufferedEvents.removeFirst() }
+                        bufferedEvents.append(event)
+                    }
+                }
                 fenced = true
             }
             guard rustTerminalsStopping.insert(sessionID).inserted else { return }
@@ -920,6 +990,7 @@ final class AppModel {
                                        tabID: tabID, message: "The terminal moved to the current local server.")
             terminalSnapshotTasks.removeValue(forKey: sessionID)?.cancel()
             terminalSessions.removeValue(forKey: sessionID)
+            process.onEvent = nil
             process.setContentChangeHandler(nil)
             process.detach()
             dismissTerminalNotice(sessionID: sessionID)
@@ -2124,6 +2195,9 @@ final class AppModel {
         to destinationTabGroupID: TabGroupID,
         at index: Int? = nil
     ) -> TabMovementResult {
+        if let failure = stoppingTerminalMovementFailure(workspaceID: workspaceID, groupID: sourceTabGroupID, tabID: tabID) {
+            return .failed(message: failure.localizedDescription)
+        }
         let previous = store.workspaces.first { $0.id == workspaceID }
         do {
             _ = try store.moveTab(
@@ -2181,6 +2255,9 @@ final class AppModel {
         beside targetTabGroupID: TabGroupID,
         edge: PaneEdge
     ) -> TabMovementResult {
+        if let failure = stoppingTerminalMovementFailure(workspaceID: workspaceID, groupID: sourceTabGroupID, tabID: tabID) {
+            return .failed(message: failure.localizedDescription)
+        }
         let previous = store.workspaces.first { $0.id == workspaceID }
         do {
             guard let createdGroupID = try store.moveTabToNewGroup(
@@ -3054,7 +3131,7 @@ final class AppModel {
             )
             #if DEBUG || MYTERM_RUST_WORKSPACES
             if !isRestoration && !report.isStatusSnapshot {
-                scheduleAutomaticLegacyMove(report, terminal: .init(workspaceID: workspaceID, groupID: tabGroupID,
+                observeLegacyAgentTurn(report, terminal: .init(workspaceID: workspaceID, groupID: tabGroupID,
                                                                      tabID: tabID, sessionID: sessionID))
             } else if report.activity != .ready && report.activity != .finished {
                 cancelAutomaticLegacyMove(forTab: tabID)
@@ -3848,6 +3925,9 @@ final class AppModel {
         index: Int?
     ) throws {
         try performCompanionMutation {
+            if let failure = stoppingTerminalMovementFailure(workspaceID: workspaceID, groupID: sourceGroupID, tabID: tabID) {
+                throw failure
+            }
             _ = try store.moveTab(
                 workspaceID: workspaceID,
                 sourceTabGroupID: sourceGroupID,
@@ -3874,6 +3954,9 @@ final class AppModel {
         edge: PaneEdge
     ) throws -> TabGroupID {
         try performCompanionMutation {
+            if let failure = stoppingTerminalMovementFailure(workspaceID: workspaceID, groupID: sourceGroupID, tabID: tabID) {
+                throw failure
+            }
             guard let created = try store.moveTabToNewGroup(
                 workspaceID: workspaceID,
                 sourceTabGroupID: sourceGroupID,
@@ -3888,6 +3971,13 @@ final class AppModel {
             rebindRuntimeCallbacks(for: moved, workspaceID: workspaceID, tabGroupID: created)
             return created
         }
+    }
+
+    private func stoppingTerminalMovementFailure(workspaceID: WorkspaceID, groupID: TabGroupID,
+                                                  tabID: TabID) -> TerminalSessionFailure? {
+        guard let id = tab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID)?.terminalSession?.id,
+              rustTerminalsStopping.contains(id) else { return nil }
+        return TerminalSessionFailure(message: "Wait for the terminal to finish changing servers, then move the tab.")
     }
 
     func applyCompanionSettings(_ payload: RemoteSettingsUpdatePayload) throws {

@@ -79,7 +79,7 @@ List environment secret names with `gh secret list --repo GordonBeeming/myterm -
 
    For a GitHub-signed squash commit, use GitHub's [public web-flow signing key](https://github.com/web-flow.gpg) in a temporary GPG keyring if the key is unavailable locally.
 
-2. Choose the next version from the latest published stable release. Review the changes from that release to the pinned SHA:
+2. Choose the next version from the latest published stable release. If the tag is absent locally, fetch it by name using the authenticated fetch procedure in the git-usage skill. Review the changes from that release to the pinned SHA:
 
    ```bash
    gh release list --repo GordonBeeming/myterm --limit 10
@@ -94,15 +94,20 @@ List environment secret names with `gh secret list --repo GordonBeeming/myterm -
    the last stable tag, stop and tell Gordon before publishing. Explain which running terminals
    will lose reattachment and record that in the release notes.
 
-4. Recheck that GitHub's `main` still resolves to the pinned SHA. If it moved, repeat the checks for the new commit. Publish against the verified SHA so the tag selects the tested source. The `release.published` event starts distribution.
+4. Recheck that GitHub's `main` still resolves to the pinned SHA. If it moved, repeat the checks for the new commit. Require a new tag, then verify the published tag resolves to the pinned SHA. The `release.published` event starts distribution.
 
    ```bash
-   test "$(gh api repos/GordonBeeming/myterm/branches/main --jq '.commit.sha')" = "$release_sha" &&
-     gh release create "vMAJOR.MINOR" \
+   release_tag=vMAJOR.MINOR
+   tag_count=$(gh api "repos/GordonBeeming/myterm/git/matching-refs/tags/$release_tag" |
+     jq -er --arg ref "refs/tags/$release_tag" '[.[] | select(.ref == $ref)] | length')
+   test "$tag_count" = 0 &&
+     test "$(gh api repos/GordonBeeming/myterm/branches/main --jq '.commit.sha')" = "$release_sha" &&
+     gh release create "$release_tag" \
        --repo GordonBeeming/myterm \
        --target "$release_sha" \
        --title "MyTerm vMAJOR.MINOR" \
-       --notes-file /path/to/release-notes.md
+       --notes-file /path/to/release-notes.md &&
+     test "$(gh api "repos/GordonBeeming/myterm/commits/$release_tag" --jq '.sha')" = "$release_sha"
    ```
 
 ## Watch the distribution workflow

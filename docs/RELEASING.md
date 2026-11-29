@@ -83,7 +83,7 @@ The dedicated deploy key is stored in the `ai-secrets` 1Password vault as `GitHu
 ## Publish
 
 1. Pin GitHub's `main` SHA and verify its signature. Run `swift test --parallel`, `make verify`, `actionlint .github/workflows/build.yml`, and `shellcheck run.sh script/*.sh Resources/myterm-browser` against a clean source tree that matches that commit.
-2. Confirm GitHub's `main` still points to the verified SHA. Publish the GitHub release with that SHA as its target and a tag in the form `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH`.
+2. Confirm GitHub's `main` still points to the verified SHA and the proposed tag is absent from GitHub. Publish the release with that SHA as its target and a fresh tag in the form `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH`. Confirm the published tag resolves to the verified SHA before accepting its artifacts.
 3. Watch **Build and Test**. The release job imports the certificate into a temporary keychain, signs/notarizes/staples the app, then separately signs/notarizes/staples the DMG, and validates both artifacts.
 4. Confirm the release contains `myterm-VERSION-aarch64.dmg`.
 5. Confirm `GordonBeeming/homebrew-tap/Casks/myterm.rb` was updated by a `myterm-release[bot]` commit.

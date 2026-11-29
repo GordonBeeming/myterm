@@ -158,6 +158,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private var remoteControllerActive = false
     private var legacyMigrationInputFenced = false
     public private(set) var terminalInputRevision: UInt64 = 0
+    public private(set) var lastTerminalSubmission: (revision: UInt64, time: Double)?
     private var reportedGeometryLimit = false
     private var workingDirectoryPoller: ProcessWorkingDirectoryPoller?
     private var lastReportedWorkingDirectory: URL?
@@ -559,18 +560,24 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(shell, PROC_PIDTBSDINFO, 0, &info, size) == size,
               let foreground = pid_t(exactly: info.e_tpgid), foreground > 0, foreground != getpgid(shell) else { return false }
-        let name = Self.rustForegroundProcess(group: foreground).name
-        guard name == agent || (agent == "codex" && CodexLauncher(rawValue: name) != nil) else { return false }
+        let owner = Self.rustForegroundProcess(group: foreground)
+        guard owner.name == agent || (agent == "codex" && CodexLauncher(rawValue: owner.name) != nil) else { return false }
 
-        // Shell jobs, including suspended jobs, can outlive an agent's idle report.
-        // A full or failed process listing leaves this session on its current owner.
-        let capacity = 64
-        var children = [pid_t](repeating: 0, count: capacity)
-        let count = Int(children.withUnsafeMutableBytes {
-            proc_listchildpids(shell, $0.baseAddress, Int32($0.count))
-        })
-        guard count > 0, count < capacity else { return false }
-        return children.prefix(count).allSatisfy { $0 > 0 && getpgid($0) == foreground }
+        // Allow only the foreground agent and any wrappers leading to it. A shell or
+        // agent can still own background work after an agent reports an idle prompt.
+        var parent = shell
+        for _ in 0..<16 {
+            var children = [pid_t](repeating: 0, count: 2)
+            errno = 0
+            let count = children.withUnsafeMutableBytes {
+                proc_listchildpids(parent, $0.baseAddress, Int32($0.count))
+            }
+            guard errno == 0 else { return false }
+            if parent == owner.pid { return count == 0 && getpgid(parent) == foreground }
+            guard count == 1, children[0] > 0, getpgid(children[0]) == foreground else { return false }
+            parent = children[0]
+        }
+        return false
     }
 
     public func setLegacyMigrationInputFenced(_ fenced: Bool) {
@@ -1345,10 +1352,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard isRunning else { throw TerminalRemoteSessionError.notRunning }
         guard !legacyMigrationInputFenced else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
         terminalInputRevision &+= 1
+        let submissionTime = bytes.count == 1 && (bytes.first == 13 || bytes.first == 10)
+            ? Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9 : nil
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
             guard rustMaySendInput, let rustConnection else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
             guard rustConnection.sendInput([UInt8](bytes)[...]) else { throw LocalRustTerminalError.backpressure }
+            if let submissionTime { lastTerminalSubmission = (terminalInputRevision, submissionTime) }
             return
         }
         #endif
@@ -1357,6 +1367,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         } else {
             terminal.process.send(data: [UInt8](bytes)[...])
         }
+        if let submissionTime { lastTerminalSubmission = (terminalInputRevision, submissionTime) }
     }
 
     private func applyAuthoritativeImageGeometry(_ geometry: SessionHostImageGeometry?) throws {

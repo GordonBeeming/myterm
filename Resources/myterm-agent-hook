@@ -16,7 +16,7 @@ report_agent() {
   # Grok also loads Claude's settings; only its dedicated MyTerm hooks report it.
   if [ -n "${GROK_HOOK_EVENT:-}" ] && [ "$agent" != grok ]; then return 0; fi
   captured=''
-  if [ "$agent" = antigravity ]; then
+  if [ "$agent" = antigravity ] || [ "$activity" = working ] || [ "$activity" = finished ]; then
     captured=${MYTERM_AGENT_CAPTURE_TIME:-}
     if [ "$activity" != status ] && [ -z "$captured" ]; then
       captured=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.9f", clock_gettime(CLOCK_MONOTONIC)')
@@ -31,6 +31,11 @@ report_agent() {
   snapshot=''
   work_start=''
   tool_call=''
+  if [ "$agent" = claude ] || [ "$agent" = codex ]; then
+    hook_event=$(printf '%s' "$input" | /usr/bin/plutil -extract hook_event_name raw -expect string -o - - 2>/dev/null) || hook_event=''
+    if [ "$hook_event" = UserPromptSubmit ]; then turn_start=1; fi
+    turn=$(fingerprint_field turn_id) || turn=''
+  fi
   if [ "$agent" = grok ] || [ "$agent" = antigravity ]; then
     input=$(printf '%s' "$input" | /usr/bin/osascript -l JavaScript "$MYTERM_RESOURCE_DIR/myterm-agent-normalize.js" "$agent" "$activity" "$captured") || return 0
     activity=$(printf '%s' "$input" | /usr/bin/plutil -extract activity raw -o - - 2>/dev/null) || return 0
