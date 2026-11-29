@@ -26,6 +26,8 @@ enum LocalRustTerminalError: LocalizedError {
 
 struct LocalRustTerminalEndpoint: Sendable {
     static let executableName = "myterm-local-terminal"
+    // The updater verifies the bundled filename. Use the readable name for the running copy.
+    private static let installedExecutableName = "MyTerm Terminal Server"
     static var appIdentifier: String {
         #if MYTERM_RUST_RELEASE_REHEARSAL
         "com.gordonbeeming.myterm.rust-rehearsal"
@@ -73,8 +75,17 @@ struct LocalRustTerminalEndpoint: Sendable {
         try SessionHostSocket.prepareDirectory(socketDirectory)
         let path = socketDirectory.appendingPathComponent("terminal.sock").path
         if let connection = try existingConnection(path, verifier: verifier) { return connection }
-        guard starting else { throw LocalRustTerminalError.missingServer }
-        try startService(path: path, verifier: verifier)
+        if starting {
+            try startService(path: path, verifier: verifier)
+        } else {
+            let registration = try launchctl(["print", "gui/\(getuid())/\(serviceLabel)"])
+            if !registration.hasRunningProcess {
+                if registration.status == 0 || registration.output.contains("Could not find service") {
+                    throw LocalRustTerminalError.missingServer
+                }
+                try registration.check()
+            }
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         repeat {
             if let connection = try existingConnection(path, verifier: verifier) { return connection }
@@ -104,7 +115,7 @@ struct LocalRustTerminalEndpoint: Sendable {
         try SessionHostSocket.prepareDirectory(namespace)
         let executable = try SessionHostInstallation.stableHelper(
             for: bundledExecutable, namespace: namespace, verifier: verifier,
-            directoryName: "rust-terminal-servers", executableName: Self.executableName)
+            directoryName: "rust-terminal-servers", executableName: Self.installedExecutableName)
         let domain = "gui/\(getuid())"
         let service = "\(domain)/\(serviceLabel)"
         let plist = socketDirectory.appendingPathComponent("service.plist")

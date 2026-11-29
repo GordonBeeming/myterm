@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "myterm-local-terminal"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
