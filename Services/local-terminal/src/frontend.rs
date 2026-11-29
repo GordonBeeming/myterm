@@ -12,6 +12,8 @@ const BUFFER: usize = 16 * 1024;
 const POLL_TIMEOUT: i32 = 100;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
+// The updater waits five seconds for the previous frontend to leave.
+const RETIRE_DRAIN: Duration = Duration::from_secs(3);
 const FAILURE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
 pub fn preflight() -> io::Result<()> {
@@ -35,8 +37,17 @@ pub fn run(
     let limit = MAX_CONNECTIONS.min(descriptor_budget()? / 2);
     let mut connections = BTreeMap::<RawFd, Forwarder>::new();
     let mut accept_retry: Option<Instant> = None;
-    while !stopping() {
-        let can_accept = accept_retry.is_none_or(|retry| Instant::now() >= retry);
+    let mut retire_at = None;
+    loop {
+        let now = Instant::now();
+        if stopping() {
+            retire_at.get_or_insert(now + RETIRE_DRAIN);
+        }
+        if retire_at.is_some_and(|deadline| connections.is_empty() || now >= deadline) {
+            return Ok(());
+        }
+        let retiring = retire_at.is_some();
+        let can_accept = !retiring && accept_retry.is_none_or(|retry| now >= retry);
         let mut readiness = vec![
             poll_entry(lease.as_raw_fd(), libc::POLLIN),
             poll_entry(
@@ -90,7 +101,7 @@ pub fn run(
                 if hangups.contains(&proxy.owner.as_raw_fd()) {
                     owner |= libc::POLLHUP;
                 }
-                match proxy.step(client, owner) {
+                match proxy.step_at(client, owner, now, retiring) {
                     Ok(true) => {}
                     Ok(false) => {
                         connections.remove(&key);
@@ -103,7 +114,7 @@ pub fn run(
             }
         }
 
-        if readiness[1].revents & libc::POLLIN != 0 {
+        if !stopping() && readiness[1].revents & libc::POLLIN != 0 {
             match public.listener.accept() {
                 Ok((client, _)) => {
                     if let Err(error) = client.set_nonblocking(true) {
@@ -141,7 +152,6 @@ pub fn run(
             }
         }
     }
-    Ok(())
 }
 
 struct Forwarder {
@@ -188,11 +198,13 @@ impl Forwarder {
         ]
     }
 
-    fn step(&mut self, client_events: i16, owner_events: i16) -> io::Result<bool> {
-        self.step_at(client_events, owner_events, Instant::now())
-    }
-
-    fn step_at(&mut self, client_events: i16, owner_events: i16, now: Instant) -> io::Result<bool> {
+    fn step_at(
+        &mut self,
+        client_events: i16,
+        owner_events: i16,
+        now: Instant,
+        retiring: bool,
+    ) -> io::Result<bool> {
         if (client_events | owner_events) & (libc::POLLERR | libc::POLLNVAL) != 0 {
             return Ok(false);
         }
@@ -201,13 +213,19 @@ impl Forwarder {
         let queued_before_read = self.to_owner.len();
         if !self.client_read_finished
             && !self.owner_write_finished
-            && (self.client_hangup || client_events & libc::POLLIN != 0)
+            && (retiring || self.client_hangup || client_events & libc::POLLIN != 0)
         {
-            self.client_read_finished = !read_into(&self.client, &mut self.to_owner)?;
+            // Once an existing client has no more bytes ready, half-close its
+            // owner stream after flushing. Keep the lease while the owner reads
+            // those requests, so it cannot fence them out during replacement.
+            let progress = read_into(&self.client, &mut self.to_owner)?;
+            self.client_read_finished =
+                progress == ReadProgress::Closed || retiring && progress == ReadProgress::Drained;
         }
         let queued_before_write = self.to_owner.len();
         if !self.owner_read_finished && (self.owner_hangup || owner_events & libc::POLLIN != 0) {
-            self.owner_read_finished = !read_into(&self.owner, &mut self.to_client)?;
+            self.owner_read_finished =
+                read_into(&self.owner, &mut self.to_client)? == ReadProgress::Closed;
         }
 
         if self.owner_read_finished {
@@ -268,19 +286,27 @@ fn flush_to_peer(queue: &mut VecDeque<u8>, mut stream: &UnixStream) -> io::Resul
     }
 }
 
-fn read_into(mut stream: &UnixStream, queue: &mut VecDeque<u8>) -> io::Result<bool> {
+#[derive(PartialEq, Eq)]
+enum ReadProgress {
+    Pending,
+    Drained,
+    Closed,
+}
+
+fn read_into(mut stream: &UnixStream, queue: &mut VecDeque<u8>) -> io::Result<ReadProgress> {
     let limit = BUFFER - queue.len();
     if limit == 0 {
-        return Ok(true);
+        return Ok(ReadProgress::Pending);
     }
     let mut bytes = [0; BUFFER];
     match stream.read(&mut bytes[..limit]) {
-        Ok(0) => Ok(false),
+        Ok(0) => Ok(ReadProgress::Closed),
         Ok(count) => {
             queue.extend(&bytes[..count]);
-            Ok(true)
+            Ok(ReadProgress::Pending)
         }
-        Err(error) if retryable(&error) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(ReadProgress::Drained),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(ReadProgress::Pending),
         Err(error) => Err(error),
     }
 }
@@ -328,14 +354,48 @@ mod tests {
         for (index, part) in [b"one", b"two", b"end"].into_iter().enumerate() {
             client_peer.write_all(part)?;
             let now = start + Duration::from_millis(index as u64 * 750);
-            assert!(proxy.step_at(libc::POLLHUP, libc::POLLOUT, now)?);
+            assert!(proxy.step_at(libc::POLLHUP, libc::POLLOUT, now, false)?);
             let mut received = [0; 3];
             owner_peer.read_exact(&mut received)?;
             assert_eq!(&received, part);
         }
         client_peer.shutdown(Shutdown::Write)?;
-        assert!(proxy.step_at(libc::POLLHUP, libc::POLLOUT, start + Duration::from_secs(2))?);
+        assert!(proxy.step_at(
+            libc::POLLHUP,
+            libc::POLLOUT,
+            start + Duration::from_secs(2),
+            false,
+        )?);
         assert_eq!(owner_peer.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_frontend_flushes_existing_input_and_waits_for_the_owner() -> io::Result<()> {
+        let (client, mut client_peer) = UnixStream::pair()?;
+        let (owner, mut owner_peer) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+        owner.set_nonblocking(true)?;
+        client_peer.set_read_timeout(Some(CLOSE_DRAIN))?;
+        owner_peer.set_read_timeout(Some(CLOSE_DRAIN))?;
+        let mut proxy = Forwarder::new(client, owner);
+        let now = Instant::now();
+        proxy.to_owner.extend(b"already ");
+        client_peer.write_all(b"queued")?;
+
+        assert!(proxy.step_at(0, libc::POLLOUT, now, true)?);
+        assert!(proxy.step_at(0, libc::POLLOUT, now, true)?);
+        let mut input = Vec::new();
+        owner_peer.read_to_end(&mut input)?;
+        assert_eq!(input, b"already queued");
+
+        owner_peer.write_all(b"saved")?;
+        owner_peer.shutdown(Shutdown::Write)?;
+        assert!(proxy.step_at(0, libc::POLLIN, now, true)?);
+        assert!(!proxy.step_at(0, libc::POLLIN, now, true)?);
+        let mut reply = [0; 5];
+        client_peer.read_exact(&mut reply)?;
+        assert_eq!(&reply, b"saved");
         Ok(())
     }
 }
