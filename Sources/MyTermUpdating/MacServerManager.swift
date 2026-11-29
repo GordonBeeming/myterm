@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import MyTermCore
+import OSLog
 
 public struct MacServerManager {
     enum Startup: String, Codable {
@@ -13,6 +14,8 @@ public struct MacServerManager {
         var managedRoot = URL(fileURLWithPath: "/Library/Application Support/MyTerm Server")
         var runtimeRoot: URL?
         var bundledApp: URL?
+        var activationRuntime: MacServerActivation.Runtime?
+        var checkActivationCredentials = true
         var launchctl: ([String]) throws -> Data = MacServerSupervisor.systemLaunchctl
     }
 
@@ -37,6 +40,8 @@ public struct MacServerManager {
         public let payloadSHA256: String
         public let automaticActivation: Bool
         public let pinnedVersion: String?
+        public let activationStatus: String?
+        public let failedAutomaticUpdateVersion: String?
     }
 
     private struct Installation: Codable {
@@ -46,13 +51,14 @@ public struct MacServerManager {
         let startup: Startup
         let automaticActivation: Bool
         let pinnedVersion: String?
-        let manifest: MacServerProvenance.Manifest
+        var manifest: MacServerProvenance.Manifest
         var enabled: Bool
         var installed: Bool
         var erased: Bool?
         var startupPending: Bool?
         var removalPending: Bool?
         var erasePending: Bool?
+        var usesGenerationDirectory: Bool?
     }
 
     struct Owner {
@@ -81,7 +87,9 @@ public struct MacServerManager {
         let root: URL
         let runtime: URL
         let label: String
+        var bundledNamespace: URL?
         var state: URL { root.appendingPathComponent("state") }
+        var activationJournal: URL { root.appendingPathComponent("activation.json") }
         var config: URL { root.appendingPathComponent("installation.json") }
         var payloads: URL { root.appendingPathComponent("payloads") }
         var publicSocket: URL { runtime.appendingPathComponent("terminal.sock") }
@@ -89,12 +97,13 @@ public struct MacServerManager {
         var managerUID: uid_t { managed ? 0 : owner.uid }
         var managerGID: gid_t { managed ? 0 : owner.gid }
 
-        func payload(_ manifest: MacServerProvenance.Manifest) -> URL {
-            payloads.appendingPathComponent(manifest.serverSHA256)
+        func payload(_ manifest: MacServerProvenance.Manifest, generationLayout: Bool) -> URL {
+            payloads.appendingPathComponent(generationLayout ? manifest.directoryName : manifest.serverSHA256)
         }
 
         func plist(_ startup: Startup, label: String) -> URL {
-            switch startup {
+            if bundledNamespace != nil { return runtime.appendingPathComponent("service.plist") }
+            return switch startup {
             case .manual: root.appendingPathComponent("\(label).plist")
             case .login: owner.home.appendingPathComponent("Library/LaunchAgents/\(label).plist")
             case .unattended: URL(fileURLWithPath: "/Library/LaunchDaemons/\(label).plist")
@@ -111,6 +120,27 @@ public struct MacServerManager {
         self.init(context: .init(), verifySource: MacServerProvenance.verifyDistributionApp,
                   verifyInstalled: MacServerProvenance.verifyInstalledServer,
                   verifyManager: { try MacServerProvenance.verifyExecutable($0, identifier: MacServerProvenance.managerIdentifier) })
+    }
+
+    /// Called by the installed personal update job. A successful poll can stage and activate
+    /// a release without the desktop application or a terminal process getting involved.
+    public static func pollForPersonalUpdate(instance: String) async throws -> Data? {
+        let current = try MacServerManager().personalStatus(for: instance)
+        guard current.automaticActivation, current.pinnedVersion == nil, current.installed,
+              current.frontendPID != nil, current.sessionOwnerPID != nil else { return nil }
+        var request = URLRequest(url: current.channel.endpoint)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw MacServerError("The server update feed was unavailable. The next scheduled check will retry.")
+        }
+        guard let release = try UpdateCheck.availability(currentVersion: current.version, latestReleaseJSON: data,
+            channel: current.channel, installedChannel: current.channel).release, release.asset != nil,
+              current.failedAutomaticUpdateVersion.flatMap(AppVersion.init) != release.version else { return nil }
+        return try await MacServerProvenance.withVerifiedReleaseApp(release) { app in
+            try MacServerManager().execute(["update", "--instance", instance, "--automatic", "--source-app", app.path])
+        }
     }
 
     public func personalStatus(for instance: String) throws -> Status {
@@ -132,6 +162,9 @@ public struct MacServerManager {
 
     public func execute(_ arguments: [String]) throws -> Data? {
         if arguments == ["--help"] || arguments == ["help"] { return Data(Options.usage.utf8) }
+        if arguments.first == "update-bundled" || arguments.first == "sync-bundled" {
+            return try updateBundled(Array(arguments.dropFirst()), packageManager: arguments.first == "sync-bundled")
+        }
         if arguments.first == "--service-entry" {
             try MacServerSupervisor.runEntry(Array(arguments.dropFirst()))
             return nil
@@ -151,10 +184,22 @@ public struct MacServerManager {
                 throw MacServerError("This MyTerm server instance is missing. Run install with a verified release.")
             }
             installation = previous
-            try operate(options, paths: paths, installation: &installation)
+            let activation = activation(for: installation, paths: paths)
+            if installation.installed, let record = try activation.recover() {
+                installation = try load(paths) ?? installation
+                if record.phase == .repair, !["status", "update"].contains(options.command) {
+                    throw MacServerError(record.message)
+                }
+            }
+            if options.command == "update" {
+                installation = try update(options, paths: paths, installation: installation)
+            } else {
+                try operate(options, paths: paths, installation: &installation)
+            }
         }
         let peers = installation.installed ? try supervisor(paths).peers() : .init()
-        let payload = paths.payload(installation.manifest)
+        let payload = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
+        let history = try activation(for: installation, paths: paths).read()
         let status = Status(instance: paths.instance, instanceID: installation.instanceID, ownerUID: paths.owner.uid,
                             startup: installation.startup.rawValue, enabled: installation.enabled,
                             installed: installation.installed, running: peers.running, frontendPID: peers.frontend,
@@ -165,10 +210,40 @@ public struct MacServerManager {
                             version: installation.manifest.version, build: installation.manifest.build,
                             channel: installation.manifest.channel, payloadSHA256: installation.manifest.serverSHA256,
                             automaticActivation: installation.automaticActivation,
-                            pinnedVersion: installation.pinnedVersion)
+                            pinnedVersion: installation.pinnedVersion,
+                            activationStatus: history?.message,
+                            failedAutomaticUpdateVersion: history?.failedCandidate?.version)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(status)
+    }
+
+    private func updateBundled(_ arguments: [String], packageManager: Bool) throws -> Data {
+        let usage = "Usage: MyTermServerManager update-bundled --namespace /path/to/workspaces --current-app /path/myterm.app --source-app /path/myterm.app [--channel stable|beta]"
+        var iterator = arguments.makeIterator()
+        var values: [String: String] = [:]
+        while let key = iterator.next() {
+            guard ["--namespace", "--current-app", "--source-app", "--channel"].contains(key),
+                  values[key] == nil, let value = iterator.next() else { throw MacServerError(usage) }
+            values[key] = value
+        }
+        guard let namespace = values["--namespace"], namespace.hasPrefix("/"),
+              let sourceApp = values["--source-app"], sourceApp.hasPrefix("/") else { throw MacServerError(usage) }
+        let current: MacServerProvenance.Manifest?
+        if packageManager {
+            current = nil
+        } else {
+            guard let currentPath = values["--current-app"], currentPath.hasPrefix("/") else { throw MacServerError(usage) }
+            current = try MacServerProvenance.verifyDistributionApp(URL(fileURLWithPath: currentPath))
+        }
+        let channel = values["--channel"].flatMap(UpdateCheck.Channel.init)
+        guard channel != nil || values["--channel"] == nil else { throw MacServerError(usage) }
+        let profile = URL(fileURLWithPath: namespace)
+        if packageManager, !(try MacServerFiles.exists(profile)) { return Data() }
+        let message = try BundledMacServer(namespace: profile).update(
+            from: URL(fileURLWithPath: sourceApp), current: current,
+            channel: packageManager ? .stable : (channel ?? current?.channel ?? .stable), automatic: packageManager)
+        return Data(message.utf8)
     }
 
     private func paths(for options: Options) throws -> Paths {
@@ -284,14 +359,18 @@ public struct MacServerManager {
         }
         let manifest = try provision(paths, from: options.values["--source-app"],
                                      expected: previous?.installed == true ? previous?.manifest : nil,
-                                     retained: retained?.manifest, pin: pin)
+                                     retained: retained?.manifest, pin: pin,
+                                     generationLayout: previous?.installed == true && previous?.usesGenerationDirectory == true)
         try prepareOwnerDirectory(paths.state, paths: paths)
         if paths.managed { try prepareOwnerDirectory(paths.runtime, paths: paths) }
         var result = Installation(instanceID: previous?.erased == true ? UUID() : (previous?.instanceID ?? UUID()),
                                   ownerUID: paths.owner.uid,
                                   startup: startup, automaticActivation: automatic, pinnedVersion: pin,
                                   manifest: manifest, enabled: startup != .manual, installed: true)
-        if let previous, previous.installed { result.enabled = previous.enabled }
+        if let previous, previous.installed {
+            result.enabled = previous.enabled
+            result.usesGenerationDirectory = previous.usesGenerationDirectory
+        }
         result.startupPending = result.enabled && (previous?.startupPending == true || previous?.installed != true)
         try save(result, paths: paths)
         if result.startupPending == true {
@@ -304,7 +383,8 @@ public struct MacServerManager {
 
     private func provision(_ paths: Paths, from source: String?, expected: MacServerProvenance.Manifest?,
                            retained: MacServerProvenance.Manifest? = nil, pin: String?,
-                           repair: Bool = false) throws -> MacServerProvenance.Manifest {
+                           repair: Bool = false, generationLayout: Bool = false,
+                           policy: ((MacServerProvenance.Manifest) throws -> Void)? = nil) throws -> MacServerProvenance.Manifest {
         let app = source.map { URL(fileURLWithPath: $0) } ?? context.bundledApp
             ?? Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             ?? Bundle.main.bundleURL
@@ -317,6 +397,7 @@ public struct MacServerManager {
             from: app, into: paths.payloads, fileMode: paths.managed ? 0o755 : 0o700,
             verifyApp: { snapshot in
                 let manifest = try verifySource(snapshot)
+                try policy?(manifest)
                 if let expected, expected != manifest {
                     throw MacServerError("Use the staged updater to change releases, or supply the currently installed release for repair.")
                 }
@@ -334,15 +415,128 @@ public struct MacServerManager {
                     throw MacServerError("The verified release does not match the pinned version.")
                 }
                 return manifest
-            }, verifyServer: verifyInstalled, verifyManager: verifyManager, authorizeRepair: authorizeRepair
+            }, verifyServer: verifyInstalled, verifyManager: verifyManager, authorizeRepair: authorizeRepair,
+            legacyLayout: !generationLayout
         )
         return payload.manifest
     }
 
+    private func activation(for installation: Installation, paths: Paths) -> MacServerActivation {
+        var runtime = context.activationRuntime ?? supervisor(paths).activationRuntime(startup: installation.startup, enabled: installation.enabled)
+        if runtime.coldStart == nil {
+            runtime.coldStart = { generation in
+                guard let manifest = generation.manifest else { throw MacServerError("The staged server manifest is missing.") }
+                var trial = installation
+                trial.manifest = manifest
+                trial.usesGenerationDirectory = generation.executable.deletingLastPathComponent().lastPathComponent == manifest.directoryName
+                try start(trial, paths: paths, persist: true)
+            }
+        }
+        return MacServerActivation(file: paths.activationJournal, uid: paths.managerUID, runtime: runtime,
+            verify: { generation in
+                guard let manifest = generation.manifest,
+                      [false, true].contains(where: {
+                          paths.payload(manifest, generationLayout: $0).appendingPathComponent(MacServerProvenance.serverName) == generation.executable
+                      }) else {
+                    throw MacServerError("The update journal points outside this instance’s verified payloads.")
+                }
+                let manager = generation.executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+                try checkPayload(generation.executable, paths: paths)
+                try checkPayload(manager, paths: paths)
+                try MacServerProvenance.checkDigest(generation.executable, manifest: manifest)
+                try verifyInstalled(generation.executable, manifest)
+                try MacServerProvenance.checkManagerDigest(manager, manifest: manifest)
+                try verifyManager(manager)
+            }, commit: { generation in
+                guard var saved = try load(paths), saved.instanceID == installation.instanceID,
+                      let manifest = generation.manifest else {
+                    throw MacServerError("The server installation record changed during activation.")
+                }
+                saved.manifest = manifest
+                saved.startupPending = false
+                saved.usesGenerationDirectory = generation.executable.deletingLastPathComponent().lastPathComponent == manifest.directoryName
+                try save(saved, paths: paths)
+            })
+    }
+
+    private func update(_ options: Options, paths: Paths, installation: Installation) throws -> Installation {
+        guard installation.installed else {
+            throw MacServerError("Run install with a verified release before updating this instance.")
+        }
+        let channel = try options.values["--channel"].map { value in
+            guard let channel = UpdateCheck.Channel(rawValue: value) else { throw MacServerError("Choose --channel stable or beta.") }
+            return channel
+        }
+        let automatic = options.flags.contains("--automatic")
+        let activate = activation(for: installation, paths: paths)
+        let history = try activate.read()
+        let repair = history.flatMap { $0.phase == .repair ? $0 : nil }
+        let previous = MacServerActivation.Generation(
+            executable: paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
+                .appendingPathComponent(MacServerProvenance.serverName), manifest: installation.manifest)
+        let manifest = try provision(paths, from: options.values["--source-app"], expected: nil,
+                                     pin: installation.pinnedVersion, generationLayout: true) { candidate in
+            try MacServerActivation.checkPolicy(current: installation.manifest, candidate: candidate,
+                automatic: automatic, automaticAllowed: installation.automaticActivation,
+                pin: installation.pinnedVersion, explicitChannel: channel)
+        }
+        if automatic, history?.failedCandidate == manifest {
+            throw MacServerError("This verified release needs a manual retry after a previous server update failed.")
+        }
+        guard manifest != installation.manifest || repair != nil else {
+            var selected = installation
+            if selected.startupPending == true {
+                try start(selected, paths: paths, persist: true)
+                selected.startupPending = false
+                try save(selected, paths: paths)
+            }
+            return selected
+        }
+        let candidate = MacServerActivation.Generation(
+            executable: paths.payload(manifest, generationLayout: true).appendingPathComponent(MacServerProvenance.serverName),
+            manifest: manifest)
+        if context.checkActivationCredentials {
+            try MacServerSupervisor.checkCredentials(in: paths.state, server: candidate.executable, fileKeysAllowed: !paths.managed)
+        }
+        let live = try activate.runtime.observe()
+        if let repair {
+            try activate.repair(candidate, using: repair)
+        } else if let owner = live.owner {
+            try activate.activate(candidate, replacing: previous, owner: owner)
+        } else {
+            guard live.frontend == nil else {
+                throw MacServerError("This server has legacy terminal sessions. Keep them on this release until they finish, then retry the server update.")
+            }
+            try activate.verify(candidate)
+            try MacServerSupervisor.requireSessionOwner(candidate.executable, managedOwner: paths.managed ? paths.owner.uid : nil)
+            if installation.enabled {
+                try activate.activateCold(candidate, replacing: previous)
+            } else {
+                // An inactive job must not later start a generation it no longer owns.
+                try supervisor(paths).removeInactiveFrontend(startup: installation.startup, enabled: installation.enabled)
+                try activate.commit(candidate)
+            }
+        }
+        let selected = try load(paths) ?? installation
+        if live.owner != nil, context.activationRuntime == nil {
+            try supervisor(paths).prepareFutureOwner(executable: candidate.executable, manifest: manifest,
+                                                     startup: selected.startup, enabled: selected.enabled)
+            scheduleAutomaticUpdates(selected, paths: paths)
+        }
+        return selected
+    }
+
     private func start(_ installation: Installation, paths: Paths, persist: Bool, enable: Bool = false) throws {
+        if let testStart = context.activationRuntime?.coldStart {
+            let folder = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
+            try testStart(.init(executable: folder.appendingPathComponent(MacServerProvenance.serverName),
+                               manifest: installation.manifest))
+            if installation.startup == .manual { scheduleAutomaticUpdates(installation, paths: paths) }
+            return
+        }
         try MacServerFiles.directory(paths.state, owner: paths.owner.uid, group: paths.owner.gid, create: false)
-        let server = paths.payload(installation.manifest).appendingPathComponent(MacServerProvenance.serverName)
-        let manager = paths.payload(installation.manifest).appendingPathComponent(MacServerProvenance.managerName)
+        let server = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.serverName)
+        let manager = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.managerName)
         try checkPayload(server, paths: paths)
         try checkPayload(manager, paths: paths)
         try verifyInstalled(server, installation.manifest)
@@ -354,6 +548,22 @@ public struct MacServerManager {
         }
         try supervisor(paths).start(executable: server, manifest: installation.manifest,
                                     startup: installation.startup, persist: persist, enable: enable)
+        scheduleAutomaticUpdates(installation, paths: paths)
+    }
+
+    private func scheduleAutomaticUpdates(_ installation: Installation, paths: Paths) {
+        guard installation.automaticActivation, installation.pinnedVersion == nil, !paths.managed else { return }
+        do {
+            let manager = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
+                .appendingPathComponent(MacServerProvenance.managerName)
+            try checkPayload(manager, paths: paths)
+            try MacServerProvenance.checkManagerDigest(manager, manifest: installation.manifest)
+            try verifyManager(manager)
+            try supervisor(paths).scheduleUpdatePolling(manager: manager, startup: installation.enabled ? installation.startup : .manual)
+        } catch {
+            Logger(subsystem: MacServerProvenance.appIdentifier, category: "server-updates")
+                .error("Automatic update startup failed for \(paths.instance, privacy: .public). \(error.localizedDescription, privacy: .private)")
+        }
     }
 
     private func checkPayload(_ url: URL, paths: Paths) throws {
@@ -382,8 +592,9 @@ public struct MacServerManager {
             guard installation.startup == .manual, !paths.managed else {
                 throw MacServerError("Foreground run is available only for a personal manual instance. Use start for a login or unattended instance.")
             }
-            let server = paths.payload(installation.manifest).appendingPathComponent(MacServerProvenance.serverName)
+            let server = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.serverName)
             try verifyInstalled(server, installation.manifest)
+            scheduleAutomaticUpdates(installation, paths: paths)
             try MacServerSupervisor.runEntry(supervisor.entryArguments(executable: server, manifest: installation.manifest,
                                                                        role: .foreground))
         case "start":
@@ -394,6 +605,9 @@ public struct MacServerManager {
             if options.command == "uninstall", !installation.installed, installation.removalPending != true,
                !options.flags.contains("--erase") { return }
             try supervisor.stop(startup: installation.startup, confirmed: options.flags.contains("--confirm-stop"))
+            if installation.automaticActivation {
+                try supervisor.stopUpdatePolling(startup: installation.startup, remove: options.command != "stop")
+            }
             if options.command != "stop" {
                 try supervisor.removeRegistration(startup: installation.startup)
                 installation.enabled = false
@@ -406,6 +620,7 @@ public struct MacServerManager {
                 try save(installation, paths: paths)
                 if options.command == "uninstall" {
                     try MacServerFiles.removeIfPresent(paths.payloads)
+                    try MacServerFiles.removeIfPresent(paths.activationJournal)
                     if installation.erasePending == true {
                         try eraseState(paths)
                         installation.erased = true
@@ -422,7 +637,8 @@ public struct MacServerManager {
             switch options.values["--action"] {
             case "payload":
                 _ = try provision(paths, from: options.values["--source-app"], expected: installation.manifest,
-                                  pin: installation.pinnedVersion, repair: true)
+                                  pin: installation.pinnedVersion, repair: true,
+                                  generationLayout: installation.usesGenerationDirectory == true)
             case "permissions":
                 try prepareOwnerDirectory(paths.state, paths: paths, repair: true)
                 if try MacServerFiles.exists(paths.runtime) {
@@ -435,7 +651,7 @@ public struct MacServerManager {
                 installation.startupPending = false
                 try save(installation, paths: paths)
             case "credentials":
-                let executable = paths.payload(installation.manifest).appendingPathComponent(MacServerProvenance.serverName)
+                let executable = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.serverName)
                 try checkPayload(executable, paths: paths)
                 try verifyInstalled(executable, installation.manifest)
                 try MacServerSupervisor.checkCredentials(in: paths.state, server: executable, fileKeysAllowed: !paths.managed)
@@ -466,12 +682,15 @@ public struct MacServerManager {
 
     struct Options {
         static let usage = """
-        Usage: MyTermServerManager <install|status|start|run|stop|disable|repair|uninstall> --instance NAME [--owner USER]
+        Usage: MyTermServerManager <install|update|status|start|run|stop|disable|repair|uninstall> --instance NAME [--owner USER]
           install [--source-app /path/myterm.app] [--startup manual|login|unattended] [--pin VERSION|--no-auto-update]
+          update [--source-app /path/myterm.app] [--channel stable|beta] [--automatic]
           run               Run a personal manual instance in the foreground.
           stop|disable      Add --confirm-stop to end any active terminal sessions.
           repair --action payload|permissions|startup|credentials [--source-app /path/myterm.app]
           uninstall [--confirm-stop] [--erase]  Retains state and enrollment keys unless explicitly erased.
+        MyTermServerManager update-bundled --namespace /path/to/workspaces --current-app /path/myterm.app --source-app /path/myterm.app [--channel stable|beta]
+        MyTermServerManager sync-bundled --namespace /path/to/workspaces --source-app /path/myterm.app
         """
         let command: String
         let instance: String
@@ -480,16 +699,18 @@ public struct MacServerManager {
 
         init(_ arguments: [String]) throws {
             guard let command = arguments.first,
-                  ["install", "status", "start", "run", "stop", "disable", "repair", "uninstall"].contains(command) else {
+                  ["install", "update", "status", "start", "run", "stop", "disable", "repair", "uninstall"].contains(command) else {
                 throw MacServerError(Self.usage)
             }
             let valueOptions: Set<String> = switch command {
             case "install": ["--startup", "--pin", "--source-app"]
+            case "update": ["--channel", "--source-app"]
             case "repair": ["--action", "--source-app"]
             default: []
             }
             let flagOptions: Set<String> = switch command {
             case "install": ["--no-auto-update"]
+            case "update": ["--automatic"]
             case "uninstall": ["--confirm-stop", "--erase"]
             case "stop", "disable": ["--confirm-stop"]
             default: []

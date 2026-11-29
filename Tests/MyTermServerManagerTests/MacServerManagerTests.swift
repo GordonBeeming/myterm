@@ -151,6 +151,199 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(launchAttempts, 2)
     }
 
+    func testVerifiedUpdateSelectsOneGenerationAndRetainsTheInstanceAndKeys() throws {
+        let capableServer = Data("#!/bin/sh\nprintf 'session-owner-v1\\n'\n".utf8)
+        let fixture = try Fixture(serverBytes: capableServer)
+        let before = try fixture.run("install", "--instance", "update")
+        let key = before.stateDirectory.appendingPathComponent("server-signing.key")
+        let identity = Data("saved identity".utf8)
+        try identity.write(to: key)
+        fixture.releaseVersion = "1.2.4"
+
+        let after = try fixture.run("update", "--instance", "update", "--automatic")
+        XCTAssertEqual(after.version, "1.2.4")
+        XCTAssertEqual(after.instanceID, before.instanceID)
+        XCTAssertEqual(after.socketPath, before.socketPath)
+        XCTAssertEqual(try Data(contentsOf: key), identity)
+        XCTAssertEqual(try fixture.run("update", "--instance", "update", "--automatic").version, after.version)
+    }
+
+    func testLiveUpdatePreflightsWhileThePreviousGenerationServesAndKeepsItsOwner() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "active")
+        live.frontend = installed.executable
+        fixture.releaseVersion = "1.2.4"
+
+        let activated = try fixture.run("update", "--instance", "active", "--automatic")
+        XCTAssertEqual(live.frontendDuringPreflight, [installed.executable])
+        XCTAssertEqual(live.frontend, activated.executable)
+        XCTAssertEqual(live.selections, [activated.executable])
+        XCTAssertEqual(activated.instanceID, installed.instanceID)
+        XCTAssertTrue(activated.activationStatus?.contains("activated") == true)
+        XCTAssertEqual(try fixture.run("update", "--instance", "active", "--automatic").executable, activated.executable)
+        XCTAssertEqual(live.selections, [activated.executable])
+    }
+
+    func testReadinessFailureRetainsKeysAndRecoversPreviousFrontendWhenCompatible() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "active")
+        let key = installed.stateDirectory.appendingPathComponent("server-signing.key")
+        try Data("enrollment".utf8).write(to: key)
+        live.frontend = installed.executable
+        live.unavailable = true
+        fixture.releaseVersion = "1.2.4"
+
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "active")) {
+            XCTAssertTrue($0.localizedDescription.contains("needs repair"))
+        }
+        let repair = try fixture.run("status", "--instance", "active")
+        XCTAssertTrue(repair.activationStatus?.contains("needs repair") == true)
+        XCTAssertEqual(repair.instanceID, installed.instanceID)
+        XCTAssertEqual(try Data(contentsOf: key), Data("enrollment".utf8))
+
+        live.unavailable = false
+        let restored = try fixture.run("status", "--instance", "active")
+        XCTAssertEqual(live.frontend, installed.executable)
+        XCTAssertEqual(restored.version, installed.version)
+        XCTAssertTrue(restored.activationStatus?.contains("previous server is serving") == true)
+    }
+
+    func testEndedOwnerDoesNotBlockAColdUpdateAndFailedAutomaticCandidateRequiresExplicitRetry() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(serverBytes: Data("#!/bin/sh\nprintf 'session-owner-v1\\n'\n".utf8),
+                                  activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "interrupted")
+        live.frontend = installed.executable
+        live.unavailable = true
+        fixture.releaseVersion = "1.2.4"
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "interrupted", "--automatic"))
+        live.ownerExited = true
+
+        let retired = try fixture.run("status", "--instance", "interrupted")
+        XCTAssertTrue(retired.activationStatus?.contains("owner exited") == true)
+        XCTAssertEqual(retired.failedAutomaticUpdateVersion, "1.2.4")
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "interrupted", "--automatic"))
+        let repaired = try fixture.run("update", "--instance", "interrupted")
+        XCTAssertEqual(repaired.version, "1.2.4")
+        XCTAssertEqual(repaired.instanceID, installed.instanceID)
+    }
+
+    func testColdLoginUpdateRestoresThePreviousReleaseWhenStartupFails() throws {
+        let live = LiveInstance()
+        live.ownerExited = true
+        var launches: [String] = []
+        var runtime = live.runtime
+        runtime.coldStart = { generation in
+            let version = try XCTUnwrap(generation.manifest?.version)
+            launches.append(version)
+            if version == "1.2.4" { throw MacServerError("fixture startup timed out") }
+            live.frontend = generation.executable
+            live.ownerExited = false
+        }
+        let fixture = try Fixture(serverBytes: Data("#!/bin/sh\nprintf 'session-owner-v1\\n'\n".utf8),
+                                  activationRuntime: runtime)
+        let installed = try fixture.run("install", "--instance", "cold", "--startup", "login")
+        live.frontend = nil
+        live.ownerExited = true
+        fixture.releaseVersion = "1.2.4"
+
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "cold"))
+        let restored = try fixture.run("status", "--instance", "cold")
+        XCTAssertEqual(launches, ["1.2.3", "1.2.4", "1.2.3"])
+        XCTAssertEqual(restored.version, installed.version)
+        XCTAssertEqual(restored.instanceID, installed.instanceID)
+        XCTAssertEqual(live.frontend, installed.executable)
+        XCTAssertEqual(restored.failedAutomaticUpdateVersion, "1.2.4")
+    }
+
+    func testTamperedManagerCannotActivateAnOtherwiseCompatibleRelease() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "tampered")
+        live.frontend = installed.executable
+        fixture.releaseVersion = "1.2.4"
+        let manager = fixture.app.appendingPathComponent("Contents/MacOS/MyTermServerManager")
+        try Data("altered manager".utf8).write(to: manager)
+
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "tampered", "--automatic")) {
+            XCTAssertTrue($0.localizedDescription.contains("SHA-256"))
+        }
+        XCTAssertEqual(live.frontend, installed.executable)
+        XCTAssertTrue(live.selections.isEmpty)
+        XCTAssertEqual(try fixture.run("status", "--instance", "tampered").version, installed.version)
+    }
+
+    func testStartingAPersonalInstanceSchedulesPollingOnlyWhenItsPolicyAllows() throws {
+        let live = LiveInstance()
+        var runtime = live.runtime
+        runtime.coldStart = { generation in live.frontend = generation.executable }
+        var jobs: [[String]] = []
+        let fixture = try Fixture(activationRuntime: runtime) { arguments in
+            guard arguments.first == "bootstrap" else { throw MacServerError("Could not find service") }
+            let data = try Data(contentsOf: URL(fileURLWithPath: arguments[2]))
+            let definition = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            XCTAssertEqual(definition["StartInterval"] as? Int, 3600)
+            jobs.append(try XCTUnwrap(definition["ProgramArguments"] as? [String]))
+            return Data()
+        }
+        let automatic = try fixture.run("install", "--instance", "personal")
+        let pinned = try fixture.run("install", "--instance", "pinned", "--pin", "1.2.3")
+        _ = try fixture.run("start", "--instance", automatic.instance)
+        _ = try fixture.run("start", "--instance", pinned.instance)
+
+        XCTAssertEqual(jobs, [[automatic.manager.path, "--poll-personal-updates", automatic.instance]])
+    }
+
+    func testPinnedAndOlderServerUpdatesNeverReachTheFrontend() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let pinned = try fixture.run("install", "--instance", "pinned", "--pin", "1.2.3")
+        let unpinned = try fixture.run("install", "--instance", "unpinned")
+        live.frontend = pinned.executable
+        fixture.releaseVersion = "1.2.4"
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "pinned", "--automatic")) {
+            XCTAssertTrue($0.localizedDescription.contains("disabled"))
+        }
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "pinned")) {
+            XCTAssertTrue($0.localizedDescription.contains("pinned version"))
+        }
+        fixture.releaseVersion = "1.2.2"
+        live.frontend = unpinned.executable
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "unpinned")) {
+            XCTAssertTrue($0.localizedDescription.contains("newer"))
+        }
+        XCTAssertTrue(live.selections.isEmpty)
+    }
+
+    private final class LiveInstance {
+        var frontend: URL?
+        var frontendDuringPreflight: [URL?] = []
+        var selections: [URL] = []
+        var unavailable = false
+        var ownerExited = false
+        private let owner = MacServerActivation.Owner(pid: 1701, startSeconds: 1234, startMicroseconds: 56)
+
+        var runtime: MacServerActivation.Runtime {
+            .init(observe: { .init(frontend: self.frontend, owner: self.ownerExited ? nil : self.owner) },
+                  ownerHasExited: { _ in self.ownerExited }, preflight: { _, owner, _ in
+                      XCTAssertEqual(owner, self.owner)
+                      self.frontendDuringPreflight.append(self.frontend)
+                      if self.unavailable && self.frontend == nil { throw MacServerError("fixture preflight failed") }
+                  },
+                  select: { generation, _, owner in
+                      XCTAssertEqual(owner, self.owner)
+                      self.selections.append(generation.executable)
+                      if self.unavailable {
+                          self.frontend = nil
+                          throw MacServerError("fixture readiness timed out")
+                      }
+                      self.frontend = generation.executable
+                  })
+        }
+    }
+
     private final class Fixture {
         static let serverBytes = Data("server fixture".utf8)
         static let managerBytes = Data("manager fixture".utf8)
@@ -165,7 +358,8 @@ final class MacServerManagerTests: XCTestCase {
         let server: URL
         let cli: MacServerManager
 
-        init(serverBytes: Data = serverBytes, launchctl: @escaping ([String]) throws -> Data = { _ in
+        init(serverBytes: Data = serverBytes, activationRuntime: MacServerActivation.Runtime? = nil,
+             launchctl: @escaping ([String]) throws -> Data = { _ in
             throw MacServerError("Could not find service")
         }) throws {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -182,7 +376,9 @@ final class MacServerManagerTests: XCTestCase {
             self.app = app
             self.server = server
             self.cli = MacServerManager(context: .init(personalRoot: root.appendingPathComponent("instances"),
-                                                       runtimeRoot: root, bundledApp: app, launchctl: launchctl),
+                                                       runtimeRoot: root, bundledApp: app,
+                                                       activationRuntime: activationRuntime, checkActivationCredentials: false,
+                                                       launchctl: launchctl),
                                         verifySource: { [release] _ in
                                             .init(schema: 1, version: release.version, build: "1", channel: .stable,
                                                   serverSHA256: hash, managerSHA256: managerHash)

@@ -129,6 +129,75 @@ final class UpdateControllerTests: XCTestCase {
         XCTAssertEqual(restored.skippedVersion, AppVersion("0.0.12"))
     }
 
+    func testUsualCheckActivatesThePersonalServerWithoutPreparingAnAppRestart() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let json = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        var activated: [String] = []
+        let controller = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in json },
+            serverActivation: { request in
+                guard case .download(let release, _) = request else { return nil }
+                activated.append(release.tag)
+                return "Local server 0.69 activated."
+            })
+        await controller.checkIfDue()
+        XCTAssertEqual(activated, ["v0.69"])
+        XCTAssertEqual(controller.serverUpdateStatus, "Local server 0.69 activated.")
+        XCTAssertFalse(controller.canRestartAfterUpdate)
+    }
+
+    func testFailedPersonalServerUpdateWaitsForExplicitRetry() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        let prefs = try defaults()
+        var attempts: [Bool] = []
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: prefs, now: { clock }, fetch: { _ in data },
+            serverActivation: { request in
+                guard case .download(_, let automatic) = request else { return nil }
+                attempts.append(automatic)
+                if automatic { throw CocoaError(.fileReadCorruptFile) }
+                return "Local server activated."
+            })
+        await updater.checkIfDue()
+        XCTAssertTrue(updater.canRetryServerUpdate)
+        clock += UpdateController.checkInterval + 1
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, [true])
+
+        await updater.retryServerUpdate()
+        XCTAssertEqual(attempts, [true, false])
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server activated.")
+    }
+
+    func testSelectingBetaDoesNotAutomaticallySwitchTheRunningServer() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69-beta/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        [{"tag_name":"v0.69-beta","prerelease":true,"draft":false,
+        "html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69-beta",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}]
+        """.utf8)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
+            serverActivation: { request in
+                if case .download = request { XCTFail("Changing feed selection must not change the running server") }
+                return nil
+            })
+        updater.selectChannel(.beta)
+        await updater.checkIfDue()
+        XCTAssertEqual(updater.status.release?.tag, "v0.69-beta")
+    }
+
     private func defaults() throws -> UserDefaults {
         let suite = "UpdateControllerTests.\(UUID().uuidString)"
         return try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -295,6 +295,13 @@ struct SettingsView: View {
                     Spacer()
                 }
 
+                if let serverStatus = model.updates.serverUpdateStatus {
+                    LabeledContent("Local server") { Text(serverStatus).textSelection(.enabled) }
+                }
+                if model.updates.canRetryServerUpdate {
+                    Button("Retry Server Update") { Task { await model.updates.retryServerUpdate() } }
+                }
+
                 Text(updatesFootnote)
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)

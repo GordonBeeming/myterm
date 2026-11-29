@@ -14,6 +14,16 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 const FAILURE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
+pub fn preflight() -> io::Result<()> {
+    PeerEvents::queue()?;
+    if descriptor_budget()? < 2 {
+        return Err(io::Error::other(
+            "No descriptors are available for terminal connections",
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(
     public: Socket,
     lease: UnixStream,

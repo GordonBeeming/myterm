@@ -19,8 +19,17 @@ pub struct Socket {
     _lock: File,
 }
 
+pub struct Reservation {
+    path: PathBuf,
+    lock: File,
+}
+
 impl Socket {
     pub fn bind(path: &Path) -> io::Result<Self> {
+        Self::reserve(path)?.publish()
+    }
+
+    pub fn reserve(path: &Path) -> io::Result<Reservation> {
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -61,7 +70,19 @@ impl Socket {
         check(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;
 
         clear_stale_socket(path, uid, &mut lock)?;
+        Ok(Reservation {
+            path: path.to_owned(),
+            lock,
+        })
+    }
+}
 
+impl Reservation {
+    pub fn publish(self) -> io::Result<Socket> {
+        let Self { path, mut lock } = self;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Local terminal socket directory is missing"))?;
         // Publish only after persisting the staged inode's identity. If the
         // process dies before publication, the advertised path stays empty.
         let staging = StagingSocket::new(parent)?;
@@ -73,10 +94,10 @@ impl Socket {
         lock.seek(SeekFrom::Start(0))?;
         lock.write_all(&identity)?;
         lock.sync_data()?;
-        staging.publish(path)?;
+        staging.publish(&path)?;
 
-        Ok(Self {
-            path: path.to_owned(),
+        Ok(Socket {
+            path,
             identity,
             listener,
             _lock: lock,

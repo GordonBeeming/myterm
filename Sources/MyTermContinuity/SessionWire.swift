@@ -150,7 +150,7 @@ public enum SessionHostSocket {
         return descriptor
     }
 
-    public static func ownershipIsHeld(path: String) throws -> Bool {
+    public static func ownershipIsHeld(path: String, ownerUID: uid_t = getuid()) throws -> Bool {
         let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard descriptor >= 0 else {
             if errno == ENOENT { return false }
@@ -158,7 +158,7 @@ public enum SessionHostSocket {
         }
         defer { close(descriptor) }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_uid == getuid(),
+        guard fstat(descriptor, &info) == 0, info.st_uid == ownerUID,
               info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0,
               info.st_nlink == 1 else { throw SessionHostError.insecureDirectory }
         if flock(descriptor, LOCK_SH | LOCK_NB) == 0 { return false }

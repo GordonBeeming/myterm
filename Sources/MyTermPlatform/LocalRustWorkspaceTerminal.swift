@@ -11,7 +11,8 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     private let backend: LocalRustWorkspaceBackend
 
     public init(namespace: URL, executable: URL?, selectedSocketPath: String? = nil,
-                allowBundledFrontendRecovery: @escaping @Sendable () -> Bool = { true }) {
+                allowBundledFrontendRecovery: @escaping @Sendable () -> Bool = { true },
+                selectedBundledExecutable: (@Sendable () throws -> URL?)? = nil) {
         let route = selectedSocketPath.map(LocalRustWorkspaceBackend.HandoffRoute.selected) ?? .bundled
         backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route) { route, starting in
             switch route {
@@ -19,7 +20,8 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
                 return try await LocalRustTerminalEndpoint.connect(toSelectedSocket: path)
             case .bundled, nil:
                 return try await LocalRustTerminalEndpoint(namespace: namespace, bundledExecutable: executable,
-                    handoff: route != nil, allowFrontendRecovery: allowBundledFrontendRecovery).connect(starting: starting)
+                    handoff: route != nil, allowFrontendRecovery: allowBundledFrontendRecovery,
+                    selectedExecutable: selectedBundledExecutable).connect(starting: starting)
             }
         }
     }

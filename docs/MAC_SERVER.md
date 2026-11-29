@@ -46,6 +46,21 @@ The JSON result contains the installed `manager`, `executable`, and `stateDirect
 
 Installation is local. Enrollment and connection paths are separate operations. Use the instance’s own state directory with the installed Rust executable’s `enrollment` commands. The `enrollment key-access` operation checks existing local credentials without revealing them.
 
+## Update a running instance
+
+Use the manager from the verified destination release. It stages the sealed payload, checks readiness against the running session owner, and replaces the frontend. Supported terminal sessions stay on their owner and reconnect automatically. Review the selected version and activation message with the new installed manager’s `status` command.
+
+```bash
+new_app="/Volumes/MyTerm/myterm.app"
+"$new_app/Contents/MacOS/MyTermServerManager" update --instance personal --source-app "$new_app"
+```
+
+Use `--channel beta` or `--channel stable` to switch channels. An older release needs an explicit channel switch and compatibility with the live owner. While a personal instance with automatic updates enabled is running, launchd checks its selected channel hourly. An update activates while its terminal sessions are busy. Pinned, managed, and `--no-auto-update` instances use the explicit update command. Legacy sessions stay on their existing server until they finish. A repair status means the manager could not safely restore the previous frontend. Keep the session owner running and retry `update` with a compatible verified release.
+
+Homebrew activates Stable server releases against a recorded bundled-server baseline. If it encounters an older live server with no recorded channel, use the desktop updater from that installed release or select a verified release explicitly. The existing server continues serving while its release is unknown.
+
+For a bundled workspace profile in a signed rehearsal, use the destination manager with `update-bundled --namespace "$workspace_profile" --current-app "$old_app" --source-app "$new_app"`. The workspace profile is the directory ending in `myterm/rust-terminal/workspaces`. Both apps must pass the production signature and notarization checks.
+
 ## Managed unattended setup
 
 Choose an existing non-root account that can access the workspace files. Verify and mount the DMG read-only as above. For administrator setup, run the manager from that verified mount. Keep the DMG mounted until setup completes.

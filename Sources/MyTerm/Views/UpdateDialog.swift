@@ -71,7 +71,7 @@ struct UpdateDialog: View {
                             Task { await model.prepareUpdate(release) }
                         }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(isChecking || installation == .running || (updates.needsStableConfigurationChoice && updates.stableConfigurationChoice == .restoreStable && !updates.hasStableConfiguration))
+                        .disabled(isChecking || installation == .running || updates.serverActivationInFlight || (updates.needsStableConfigurationChoice && updates.stableConfigurationChoice == .restoreStable && !updates.hasStableConfiguration))
                     }
                 }
             }
@@ -144,6 +144,12 @@ struct UpdateDialog: View {
         }
         if installation == .installed, let warning = model.updateRestartRecoveryWarning {
             Text(warning).font(.callout).foregroundStyle(.orange)
+        }
+        if let status = updates.serverUpdateStatus {
+            LabeledContent("Local server") { Text(status).textSelection(.enabled) }
+        }
+        if updates.canRetryServerUpdate {
+            Button("Retry Server Update") { Task { await updates.retryServerUpdate() } }
         }
         if let error = model.updateRestartError {
             Text(error).foregroundStyle(.red).textSelection(.enabled)

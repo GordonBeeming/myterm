@@ -26,6 +26,8 @@ pub fn run_owner(
 ) -> io::Result<()> {
     let (owner_path, hello) = endpoint(path)?;
     let listener = Socket::bind(&owner_path)?;
+    let probe_socket = Socket::bind(&probe_endpoint(&owner_path))?;
+    let mut probes = Vec::<PreflightProbe>::new();
     let mut server = Server::new(shell)?;
     let mut lease: Option<Lease> = None;
     let mut accept_retry_at = None;
@@ -92,12 +94,68 @@ pub fn run_owner(
                 }
             }
         }
+        probes.retain_mut(|probe| probe.advance(&hello, &authenticate_frontend));
+        if probes.len() < 8 {
+            if let Ok((stream, _)) = probe_socket.listener.accept() {
+                if let Ok(probe) = PreflightProbe::new(stream) {
+                    probes.push(probe);
+                }
+            }
+        }
         // A stream of new connections must leave room to advance each PTY.
         if lease_ready != 0 || listener_ready != 0 {
             server.step_with_control(0, [None, None])?;
         }
     }
     Ok(())
+}
+
+// A dedicated bounded endpoint lets a candidate authenticate the owner and
+// negotiate the instance and protocol while the active frontend keeps its lease.
+struct PreflightProbe {
+    stream: UnixStream,
+    hello: [u8; LEASE_HELLO_SIZE],
+    received: usize,
+    deadline: Instant,
+}
+
+impl PreflightProbe {
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            hello: [0; LEASE_HELLO_SIZE],
+            received: 0,
+            deadline: Instant::now() + OWNER_TIMEOUT,
+        })
+    }
+
+    fn advance(
+        &mut self,
+        expected: &[u8; LEASE_HELLO_SIZE],
+        authenticate: &impl Fn(&UnixStream) -> io::Result<u32>,
+    ) -> bool {
+        if Instant::now() >= self.deadline {
+            return false;
+        }
+        match self.stream.read(&mut self.hello[self.received..]) {
+            Ok(0) => return false,
+            Ok(count) => self.received += count,
+            Err(error) => return retryable(&error),
+        }
+        if self.received < self.hello.len() {
+            return true;
+        }
+        if authenticate(&self.stream).is_ok() {
+            let answer = if self.hello == *expected {
+                OWNER_PROTOCOL
+            } else {
+                WRONG_INSTANCE
+            };
+            let _ = self.stream.write_all(&[answer]);
+        }
+        false
+    }
 }
 
 struct Lease {
@@ -189,7 +247,7 @@ pub fn run_frontend(
 ) -> io::Result<()> {
     // Retaining the public socket lock prevents simultaneous frontends for one
     // instance. The owner also fences the previous lease before granting a new one.
-    let public = Socket::bind(path)?;
+    let reservation = Socket::reserve(path)?;
     let (owner_path, hello) = endpoint(path)?;
     let lease = connect_owner(&owner_path, &hello, start_owner, authenticate_owner)?;
     let owner = peer_audit_token(&lease)?;
@@ -203,7 +261,38 @@ pub fn run_frontend(
         }
         Ok(stream)
     };
-    frontend::run(public, lease, connect, authenticate_client, stopping)
+    // A public listener means the owner granted the lease to this frontend.
+    frontend::run(
+        reservation.publish()?,
+        lease,
+        connect,
+        authenticate_client,
+        stopping,
+    )
+}
+
+/// Authenticate the incumbent owner while its current frontend keeps the lease.
+pub(crate) fn probe_owner(
+    path: &Path,
+    authenticate: impl FnOnce(&UnixStream) -> io::Result<()>,
+) -> io::Result<u32> {
+    frontend::preflight()?;
+    let (owner, hello) = endpoint(path)?;
+    let mut peer = UnixStream::connect(probe_endpoint(&owner))?;
+    authenticate(&peer)?;
+    let pid = crate::socket::peer_pid(&peer)?;
+    peer.set_write_timeout(Some(OWNER_TIMEOUT))?;
+    peer.set_read_timeout(Some(OWNER_TIMEOUT))?;
+    peer.write_all(&hello)?;
+    let mut version = [0];
+    peer.read_exact(&mut version)?;
+    if version[0] != OWNER_PROTOCOL {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The local terminal owner did not confirm this instance and protocol",
+        ));
+    }
+    Ok(pid)
 }
 
 fn connect_owner(
@@ -304,6 +393,11 @@ fn endpoint(path: &Path) -> io::Result<(PathBuf, [u8; LEASE_HELLO_SIZE])> {
         path.with_file_name(format!(".o.{}", hex::encode(&digest[..8]))),
         hello,
     ))
+}
+
+fn probe_endpoint(owner: &Path) -> PathBuf {
+    let name = owner.file_name().expect("owner endpoint has a filename");
+    owner.with_file_name(format!(".p.{}", &name.to_string_lossy()[3..]))
 }
 
 fn retryable(error: &io::Error) -> bool {

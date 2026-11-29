@@ -60,19 +60,26 @@ struct LocalRustTerminalEndpoint: Sendable {
     let socketDirectory: URL
     let serviceLabel: String
     private let allowFrontendRecovery: (@Sendable () -> Bool)?
+    private let selectedExecutable: (@Sendable () throws -> URL?)?
+    private let location: LocalRustWorkspaceServerLocation
     private var serviceLog: URL { socketDirectory.appendingPathComponent("service.stderr") }
 
     init(namespace: URL, bundledExecutable: URL?, handoff: Bool = false,
-         allowFrontendRecovery: @escaping @Sendable () -> Bool = { true }) {
+         allowFrontendRecovery: @escaping @Sendable () -> Bool = { true },
+         selectedExecutable: (@Sendable () throws -> URL?)? = nil) {
         self.allowFrontendRecovery = handoff ? allowFrontendRecovery : nil
+        self.selectedExecutable = handoff ? selectedExecutable : nil
         self.namespace = namespace
         self.bundledExecutable = bundledExecutable
-        let profile = namespace.resolvingSymlinksInPath().path
-        let scope = handoff ? "handoff-v1:\(profile)" : profile
-        let hash = SHA256.hash(data: Data(scope.utf8))
-            .prefix(12).map { String(format: "%02x", $0) }.joined()
-        serviceLabel = "\(Self.appIdentifier).local-terminal.\(hash)"
-        socketDirectory = URL(fileURLWithPath: "/private/tmp/myterm-rust-\(getuid())-\(hash)", isDirectory: true)
+        location = .init(namespace: namespace, appIdentifier: Self.appIdentifier, handoff: handoff)
+        serviceLabel = location.label
+        socketDirectory = location.runtime
+    }
+
+    private func reserveFrontendRegistration() throws -> Int32? {
+        guard selectedExecutable != nil else { return nil }
+        do { return try location.reserveFrontendRegistration() }
+        catch { throw LocalRustTerminalError.frontendUnavailable }
     }
 
     func connect(starting: Bool) async throws -> LocalRustTerminalConnection {
@@ -106,13 +113,18 @@ struct LocalRustTerminalEndpoint: Sendable {
         try SessionHostSocket.prepareDirectory(socketDirectory)
         let path = socketDirectory.appendingPathComponent(Self.socketName).path
         if let connection = try Self.existingConnection(path, authenticatedPID: authenticatedPID) { return connection }
-        if starting {
-            if let allowFrontendRecovery, !allowFrontendRecovery() {
-                throw LocalRustTerminalError.frontendUnavailable
+        do {
+            let registration = try reserveFrontendRegistration()
+            defer { if let registration { close(registration) } }
+            if let connection = try Self.existingConnection(path, authenticatedPID: authenticatedPID) { return connection }
+            if starting {
+                if let allowFrontendRecovery, !allowFrontendRecovery() {
+                    throw LocalRustTerminalError.frontendUnavailable
+                }
+                try startService(path: path, verifier: verifier)
+            } else {
+                try checkOrRecoverFrontend(authenticatedPID: authenticatedPID)
             }
-            try startService(path: path, verifier: verifier)
-        } else {
-            try checkOrRecoverFrontend(authenticatedPID: authenticatedPID)
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         repeat {
@@ -128,7 +140,11 @@ struct LocalRustTerminalEndpoint: Sendable {
             let service = "gui/\(getuid())/\(serviceLabel)"
             let ownerPath = socketDirectory.appendingPathComponent(Self.ownerSocketName).path
             let ownerHoldsLock = try SessionHostSocket.ownershipIsHeld(path: ownerPath + ".lock")
-            if ownerHoldsLock && allowFrontendRecovery?() != true { throw LocalRustTerminalError.frontendUnavailable }
+            if ownerHoldsLock {
+                guard allowFrontendRecovery?() == true else { throw LocalRustTerminalError.frontendUnavailable }
+                do { _ = try selectedExecutable?() }
+                catch { throw LocalRustTerminalError.frontendUnavailable }
+            }
             let registration = try launchctl(["print", service])
             guard !registration.hasRunningProcess else { return }
             if registration.status == 0 && ownerHoldsLock && allowFrontendRecovery?() == true {
@@ -171,13 +187,19 @@ struct LocalRustTerminalEndpoint: Sendable {
     }
 
     private func startService(path: String, verifier: SessionHostServerAuthentication) throws {
-        guard let bundledExecutable else {
-            throw LocalRustTerminalError.launch("The terminal server is missing from this app bundle.")
+        let executable: URL
+        if let selected = try selectedExecutable?() {
+            try verifier.validateExecutable(selected)
+            executable = selected
+        } else {
+            guard let bundledExecutable else {
+                throw LocalRustTerminalError.launch("The terminal server is missing from this app bundle.")
+            }
+            try SessionHostSocket.prepareDirectory(namespace)
+            executable = try SessionHostInstallation.stableHelper(
+                for: bundledExecutable, namespace: namespace, verifier: verifier,
+                directoryName: "rust-terminal-servers", executableName: Self.installedExecutableName)
         }
-        try SessionHostSocket.prepareDirectory(namespace)
-        let executable = try SessionHostInstallation.stableHelper(
-            for: bundledExecutable, namespace: namespace, verifier: verifier,
-            directoryName: "rust-terminal-servers", executableName: Self.installedExecutableName)
         let domain = "gui/\(getuid())"
         let service = "\(domain)/\(serviceLabel)"
         let plist = socketDirectory.appendingPathComponent("service.plist")

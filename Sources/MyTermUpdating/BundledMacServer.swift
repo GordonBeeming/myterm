@@ -1,0 +1,208 @@
+import Darwin
+import Foundation
+import MyTermContinuity
+import MyTermCore
+
+/// Selects signed generations for the server that owns this desktop profile’s workspaces.
+public struct BundledMacServer: Sendable {
+    public let location: LocalRustWorkspaceServerLocation
+
+    public init(namespace: URL) {
+        location = .init(namespace: namespace, appIdentifier: MacServerProvenance.appIdentifier)
+    }
+
+    private var selection: URL { location.activationDirectory.appendingPathComponent("selected.json") }
+
+    private func paths() throws -> MacServerManager.Paths {
+        let owner = try MacServerManager.Owner(name: nil)
+        return .init(instance: "Local", owner: owner, managed: false, root: location.activationDirectory,
+                     runtime: location.runtime, label: location.label, bundledNamespace: location.namespace)
+    }
+
+    private func activation(_ paths: MacServerManager.Paths) -> MacServerActivation {
+        let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
+        return .init(file: paths.activationJournal, uid: paths.owner.uid,
+                     runtime: supervisor.activationRuntime(startup: .manual, enabled: false),
+                     verify: { generation in
+                         if let manifest = generation.manifest {
+                             let directory = paths.payload(manifest, generationLayout: true)
+                             let server = directory.appendingPathComponent(MacServerProvenance.serverName)
+                             let manager = directory.appendingPathComponent(MacServerProvenance.managerName)
+                             guard generation.executable == server else {
+                                 throw MacServerError("The local server update path does not match its verified generation.")
+                             }
+                             try MacServerFiles.directory(paths.payloads, owner: paths.owner.uid, group: paths.owner.gid, create: false)
+                             try MacServerFiles.directory(directory, owner: paths.owner.uid, group: paths.owner.gid, create: false)
+                             try MacServerFiles.payload(server, owner: paths.owner.uid, mode: 0o700)
+                             try MacServerFiles.payload(manager, owner: paths.owner.uid, mode: 0o700)
+                             try MacServerProvenance.verifyInstalledServer(server, manifest: manifest)
+                             try MacServerProvenance.verifyInstalledManager(manager, manifest: manifest)
+                         } else {
+                             guard supervisor.isLegacyBundledTool(generation.executable) else {
+                                 throw MacServerError("The previous local server path is outside this workspace profile.")
+                             }
+                             try MacServerProvenance.verifyExecutable(generation.executable, identifier: MacServerProvenance.serverIdentifier)
+                         }
+                     }, commit: { generation in
+                         try MacServerFiles.write(JSONEncoder().encode(generation), to: selection, mode: 0o600)
+                     })
+    }
+
+    private func selected() throws -> MacServerActivation.Generation? {
+        guard try MacServerFiles.exists(selection) else { return nil }
+        let info = try MacServerFiles.check(selection, owner: getuid(), type: S_IFREG, forbidden: 0o077)
+        guard info.st_size <= 8192,
+              let generation = try? JSONDecoder().decode(MacServerActivation.Generation.self, from: Data(contentsOf: selection)) else {
+            throw MacServerError("The local server selection needs repair. Check for a compatible verified update.")
+        }
+        return generation
+    }
+
+    /// Called while holding the frontend registration lock. A pending journal owns recovery.
+    public func activeExecutable() throws -> URL? {
+        let updater = try activation(paths())
+        if let journal = try updater.recover(), journal.phase == .repair {
+            throw MacServerError(journal.message)
+        }
+        guard let generation = try selected() else { return nil }
+        try updater.verify(generation)
+        return generation.executable
+    }
+
+    /// Recover on desktop startup even when no release check is due.
+    public func recover() throws -> String? {
+        let paths = try paths()
+        let transaction = activation(paths)
+        guard let current = try transaction.read() else { return nil }
+        guard current.phase == .switching || current.phase == .repair else { return current.message }
+        let lock = try location.reserveFrontendRegistration(waiting: 5)
+        defer { close(lock) }
+        let record = try transaction.recover()
+        if let record, record.phase == .repair { throw MacServerError(record.message) }
+        return record?.message
+    }
+
+    /// The acquisition path supplies an app, and this entry point always verifies the sealed
+    /// release and both immutable executables. It is also used by the signed manager CLI.
+    public func update(from sourceApp: URL, current: MacServerProvenance.Manifest?,
+                       expectedVersion: AppVersion? = nil, channel: UpdateCheck.Channel,
+                       automatic: Bool) throws -> String {
+        let paths = try paths()
+        try SessionHostSocket.prepareDirectory(location.namespace)
+        try SessionHostSocket.prepareDirectory(paths.root)
+        let updater = activation(paths)
+        func stage(authorizeRepair: (() throws -> Void)? = nil) throws -> MacServerProvenance.Payload {
+            try MacServerProvenance.stage(
+                from: sourceApp, into: paths.payloads, fileMode: 0o700,
+                verifyApp: { app in
+                    let manifest = try MacServerProvenance.verifyDistributionApp(app)
+                    guard manifest.channel == channel, expectedVersion == nil || expectedVersion == AppVersion(manifest.version) else {
+                        throw MacServerError("The verified server release does not match the selected version or channel.")
+                    }
+                    return manifest
+                }, verifyServer: MacServerProvenance.verifyInstalledServer,
+                verifyManager: { try MacServerProvenance.verifyExecutable($0, identifier: MacServerProvenance.managerIdentifier) },
+                authorizeRepair: authorizeRepair)
+        }
+        let staged = Result { try stage() }
+        let lock = try location.reserveFrontendRegistration(waiting: 5)
+        defer { close(lock) }
+        let candidate: MacServerProvenance.Payload
+        if case .failure = staged, !automatic {
+            candidate = try stage {
+                let live = try updater.runtime.observe()
+                guard live.frontend == nil, live.owner == nil else {
+                    throw MacServerError("The damaged payload could still belong to a live server. Keep the session owner running.")
+                }
+            }
+        } else {
+            candidate = try staged.get()
+        }
+        let history = try updater.recover()
+        let repair = history.flatMap { $0.phase == .repair ? $0 : nil }
+        let live = try updater.runtime.observe()
+        let initial: MacServerActivation.Generation?
+        do {
+            initial = try selected()
+        } catch {
+            if automatic { throw error }
+            initial = nil
+        }
+        let preferences = UserDefaults(suiteName: MacServerProvenance.appIdentifier)
+        let automaticAllowed = preferences?.object(forKey: "updates.automaticChecks") as? Bool ?? true
+        let pin = preferences?.string(forKey: "updates.serverPinnedVersion")
+        if automatic, history?.failedCandidate == candidate.manifest {
+            throw MacServerError("This verified release needs a manual retry after a previous server update failed.")
+        }
+        guard let baseline = initial?.manifest ?? current ?? (live.frontend == nil && live.owner == nil ? candidate.manifest : nil) else {
+            throw MacServerError("The running local server’s release channel could not be verified. Use the desktop updater or explicitly select a compatible release.")
+        }
+        try MacServerActivation.checkPolicy(current: baseline, candidate: candidate.manifest,
+            automatic: automatic, automaticAllowed: automaticAllowed, pin: pin,
+            explicitChannel: automatic ? nil : channel)
+        let next = MacServerActivation.Generation(executable: candidate.executable, manifest: candidate.manifest)
+        if repair == nil, next == initial, live.frontend == nil || live.frontend == next.executable {
+            return "Local server \(candidate.manifest.version) is ready."
+        }
+        let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
+        if initial == nil, repair == nil, current == candidate.manifest,
+           let frontend = live.frontend, supervisor.isLegacyBundledTool(frontend),
+           try ApplicationUpdate.digest(frontend) == candidate.manifest.serverSHA256 {
+            try updater.verify(next)
+            try updater.commit(next)
+            return "Local server \(candidate.manifest.version) is ready."
+        }
+        if let repair {
+            try updater.repair(next, using: repair)
+            return "Local server \(candidate.manifest.version) activated. Terminal sessions reconnect automatically."
+        }
+        if let owner = live.owner {
+            let serving = live.frontend.flatMap { executable -> MacServerActivation.Generation? in
+                if executable == initial?.executable { return initial }
+                if supervisor.isLegacyBundledTool(executable) { return .init(executable: executable, manifest: nil) }
+                return nil
+            }
+            guard let previous = serving ?? (live.frontend == nil ? initial : nil) else {
+                throw MacServerError("The previous frontend could not be identified. Keep the session owner running and check the server status.")
+            }
+            _ = try updater.activate(next, replacing: previous, owner: owner)
+            return "Local server \(candidate.manifest.version) activated. Terminal sessions reconnect automatically."
+        }
+        guard live.frontend == nil else {
+            return "Legacy terminal sessions stay on their current server. Retry after those sessions finish."
+        }
+        try updater.verify(next)
+        try MacServerSupervisor.requireSessionOwner(next.executable, managedOwner: nil)
+        try supervisor.removeInactiveFrontend(startup: .manual, enabled: false)
+        try updater.commit(next)
+        return "Local server \(candidate.manifest.version) is verified and ready for new sessions."
+    }
+
+    public func synchronizeInstalled(_ app: URL, current: MacServerProvenance.Manifest) throws -> String? {
+        if let selected = try selected()?.manifest {
+            guard selected.channel == current.channel,
+                  let installedVersion = AppVersion(current.version), let selectedVersion = AppVersion(selected.version),
+                  installedVersion > selectedVersion || installedVersion == selectedVersion
+                    && (UInt64(current.build) ?? 0) > (UInt64(selected.build) ?? 0) else { return nil }
+            return try update(from: app, current: selected, channel: current.channel, automatic: true)
+        }
+        // Record a verified baseline for future cask upgrades. An older untracked live
+        // executable can only establish that baseline when it matches this sealed bundle.
+        let updater = try activation(paths())
+        let live = try updater.runtime.observe()
+        if let frontend = live.frontend {
+            guard try ApplicationUpdate.digest(frontend) == current.serverSHA256 else { return nil }
+        } else if live.owner != nil {
+            return nil
+        }
+        return try update(from: app, current: current, channel: current.channel, automatic: true)
+    }
+
+    public func update(release: AppRelease, current: MacServerProvenance.Manifest,
+                       automatic: Bool) async throws -> String {
+        try await MacServerProvenance.withVerifiedReleaseApp(release) { app in
+            try update(from: app, current: current, expectedVersion: release.version,
+                       channel: release.channel, automatic: automatic)
+        }
+    }
+}

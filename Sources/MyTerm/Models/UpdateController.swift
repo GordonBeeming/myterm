@@ -41,6 +41,22 @@ final class UpdateController {
 
     typealias UpgradeRunner = @Sendable (String, @escaping @Sendable (Data) async -> Void) async throws -> Int32
 
+    enum ServerActivationRequest: Sendable {
+        case recover
+        case download(AppRelease, automatic: Bool)
+        case installed(URL, AppRelease)
+        case installedAtStartup(URL, automatic: Bool)
+        case confirmedChannel(app: URL, previous: MacServerProvenance.Manifest?, channel: UpdateCheck.Channel)
+    }
+
+    typealias ServerActivationRunner = @MainActor (ServerActivationRequest) async throws -> String?
+    private let serverActivation: ServerActivationRunner?
+    private(set) var serverActivationInFlight = false
+    private var serverStartupRecovery: Task<Void, Never>?
+    private(set) var serverUpdateStatus: String?
+    private var retryServerActivation: ServerActivationRequest?
+    var canRetryServerUpdate: Bool { retryServerActivation != nil && !serverActivationInFlight && installation != .running }
+
     private(set) var installation: Installation = .ready
     private(set) var installationOutput = ""
     private var outputData = Data()
@@ -56,6 +72,7 @@ final class UpdateController {
 
     private static let automaticChecksKey = "updates.automaticChecks"
     private static let lastCheckedAtKey = "updates.lastCheckedAt"
+    private static let attemptedServerReleaseKey = "updates.attemptedServerRelease"
     private static let knownReleaseTagKey = "updates.knownRelease.tag"
     private static let knownReleaseURLKey = "updates.knownRelease.url"
     private static let knownAssetURLKey = "updates.knownRelease.assetURL"
@@ -119,7 +136,8 @@ final class UpdateController {
         runUpgrade: UpgradeRunner? = nil,
         installedVersion: (@MainActor () throws -> String)? = nil,
         bundleURL: URL = Bundle.main.bundleURL,
-        configurationDirectory: URL? = nil
+        configurationDirectory: URL? = nil,
+        serverActivation: ServerActivationRunner? = nil
     ) {
         let injectedDefaults = defaults != nil
         let baseSuite = environment["MYTERM_USER_DEFAULTS_SUITE"] ?? channel.bundleIdentifier
@@ -137,6 +155,7 @@ final class UpdateController {
         self.installedChannel = releaseChannel
         self.selectedChannel = selected
         self.bundleURL = bundleURL
+        self.serverActivation = serverActivation
         self.configurationDirectory = configurationDirectory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/myterm", isDirectory: true)
         #if MYTERM_RUST_RELEASE_REHEARSAL
@@ -205,12 +224,15 @@ final class UpdateController {
                 installation = .failed("Could not restore the prepared update: \(error.localizedDescription)")
             }
         }
+        if serverActivation != nil {
+            serverStartupRecovery = Task { [weak self] in await self?.activateServer(.recover) }
+        }
         if automaticallyChecks { startPolling() }
     }
 
     /// Channel changes discard in-flight responses and caches from the previous feed.
     func selectChannel(_ channel: UpdateCheck.Channel) {
-        guard installation != .running, !isPreparingRestart, channel != selectedChannel else { return }
+        guard installation != .running, !serverActivationInFlight, !isPreparingRestart, channel != selectedChannel else { return }
         checkGeneration += 1
         inFlightCheck?.cancel()
         inFlightCheck = nil
@@ -225,6 +247,7 @@ final class UpdateController {
         preferenceRoot.removeObject(forKey: "updates.stagedManifest")
         verifiedInstalledVersion = nil
         installation = .ready
+        retryServerActivation = nil
         selectedChannel = channel
         if needsStableConfigurationChoice && !hasStableConfiguration { stableConfigurationChoice = .tryBeta }
         preferenceRoot.set(channel.rawValue, forKey: "updates.selectedChannel")
@@ -338,7 +361,7 @@ final class UpdateController {
 
     /// Installation is independent of checking: a timer cannot erase progress or enable a second brew.
     func install(release requestedRelease: AppRelease? = nil) async {
-        guard installation != .running, supportsInAppInstallation else { return }
+        guard installation != .running, !serverActivationInFlight, supportsInAppInstallation else { return }
         guard var release = requestedRelease ?? status.release else {
             installation = .failed("Check for an available update before installing.")
             return
@@ -383,6 +406,9 @@ final class UpdateController {
                     catch { installationOutput += "\nCould not discard unused prepared update: \(error.localizedDescription)" }
                     throw error
                 }
+                if release.channel == installedChannel {
+                    await activateServer(.installed(prepared.staged, release))
+                }
                 stagedUpdate = prepared
                 verifiedInstalledVersion = release.version
                 preferenceRoot.set(stagedUpdate?.manifestURL.path, forKey: "updates.stagedManifest")
@@ -401,10 +427,56 @@ final class UpdateController {
                 installation = .failed("Homebrew finished, but version \(release.version) is not installed yet. Try again once the cask is available.")
                 return
             }
+            await activateServer(.installed(bundleURL, release))
             verifiedInstalledVersion = version
             installation = .installed
         } catch {
             installation = .failed(error.localizedDescription)
+        }
+    }
+
+    private func activateServer(_ request: ServerActivationRequest) async {
+        switch request {
+        case .recover: break
+        case .download, .installed, .installedAtStartup, .confirmedChannel: await serverStartupRecovery?.value
+        }
+        guard let serverActivation, !serverActivationInFlight else { return }
+        serverActivationInFlight = true
+        retryServerActivation = nil
+        defer {
+            serverActivationInFlight = false
+            if case .download(let release, automatic: true) = request {
+                defaults.set(release.tag, forKey: Self.attemptedServerReleaseKey)
+            }
+        }
+        switch request {
+        case .recover: break
+        case .download, .installed, .confirmedChannel: serverUpdateStatus = "Preparing the local server update…"
+        case .installedAtStartup: break
+        }
+        do {
+            if let status = try await serverActivation(request) { serverUpdateStatus = status }
+        } catch {
+            serverUpdateStatus = "Local server update: \(error.localizedDescription)"
+            retryServerActivation = request
+        }
+    }
+
+    func confirmedServerStartup(channelChange: ApplicationUpdatePlan?, previousServer: MacServerProvenance.Manifest?) async {
+        if let channelChange, channelChange.sourceChannel != channelChange.channel {
+            await activateServer(.confirmedChannel(app: bundleURL, previous: previousServer, channel: channelChange.channel))
+        } else if automaticallyChecks && supportsInAppInstallation {
+            await activateServer(.installedAtStartup(bundleURL, automatic: true))
+        }
+        if supportsInAppInstallation { await checkIfDue() }
+    }
+
+    func retryServerUpdate() async {
+        guard canRetryServerUpdate, let retryServerActivation else { return }
+        switch retryServerActivation {
+        case .download(let release, _): await activateServer(.download(release, automatic: false))
+        case .installedAtStartup(let app, _): await activateServer(.installedAtStartup(app, automatic: false))
+        case .recover, .installed, .confirmedChannel: await activateServer(retryServerActivation)
         }
     }
 
@@ -495,7 +567,11 @@ final class UpdateController {
 
     func checkIfDue() async {
         guard automaticallyChecks, isDueForCheck else { return }
-        await check()
+        guard let release = (await check()).release, automaticallyChecks, supportsInAppInstallation,
+              selectedChannel == installedChannel, release.channel == installedChannel,
+              release.asset != nil, release.tag != defaults.string(forKey: Self.attemptedServerReleaseKey),
+              release.version != skippedVersion, installation != .running else { return }
+        await activateServer(.download(release, automatic: true))
     }
 
     /// Cache the release and its verified archive metadata for this channel across restarts.

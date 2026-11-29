@@ -42,6 +42,28 @@ fn run() -> io::Result<()> {
             handoff::OWNER_PROTOCOL
         );
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--activation-capabilities"))
+        && second.is_none()
+    {
+        return writeln!(io::stdout().lock(), "frontend-preflight-v1");
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--activation-probe")) {
+        let socket = second.filter(|_| args.next().is_none()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The server socket path is required",
+            )
+        })?;
+        let authentication = ClientAuthentication::new()?;
+        let pid = handoff::probe_owner(Path::new(&socket), |stream| {
+            authentication.authenticate_server(stream)
+        })?;
+        return writeln!(
+            io::stdout().lock(),
+            "session-owner-v{} {pid}",
+            handoff::OWNER_PROTOCOL
+        );
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());
         let directory = args.next();

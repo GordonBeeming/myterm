@@ -28,10 +28,19 @@ struct MacServerSupervisor {
         return paths.runtime.appendingPathComponent(".o." + hash)
     }
 
+    private var preflightSocket: URL {
+        paths.runtime.appendingPathComponent(".p." + ownerSocket.lastPathComponent.dropFirst(3))
+    }
+
+    private func ownerPeer() throws -> pid_t? {
+        if let owner = try peer(preflightSocket) { return owner }
+        return try peer(ownerSocket)
+    }
+
     func peers() throws -> Peers {
         guard try MacServerFiles.exists(paths.runtime) else { return .init() }
         try MacServerFiles.check(paths.runtime, owner: paths.owner.uid, type: S_IFDIR, forbidden: 0o077)
-        return Peers(frontend: try peer(paths.publicSocket), owner: try peer(ownerSocket))
+        return Peers(frontend: try peer(paths.publicSocket), owner: try ownerPeer())
     }
 
     private func peer(_ url: URL) throws -> pid_t? {
@@ -67,19 +76,133 @@ struct MacServerSupervisor {
             return nil
         }
         let location = URL(fileURLWithPath: executable)
-        guard location.lastPathComponent == MacServerProvenance.serverName,
-              location.deletingLastPathComponent().lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil,
-              location.deletingLastPathComponent().deletingLastPathComponent().path == paths.payloads.path else {
+        guard isInstalledTool(location, leaf: MacServerProvenance.serverName) || isLegacyBundledTool(location) else {
             throw MacServerError("A different server installation answered on this instance’s socket. Resolve the socket ownership before proceeding.")
         }
         return pid
     }
 
+    func activationRuntime(startup: MacServerManager.Startup, enabled: Bool) -> MacServerActivation.Runtime {
+        .init(observe: activationPeers, ownerHasExited: { owner in
+            let current = try processStart(owner.pid, requireOwner: false)
+            return current?.seconds != owner.startSeconds || current?.microseconds != owner.startMicroseconds
+        }, preflight: preflight,
+              select: { try replaceFrontend(with: $0, replacing: $1, owner: $2, startup: startup, enabled: enabled) })
+    }
+
+    private func activationPeers() throws -> MacServerActivation.Live {
+        let peers = try peers()
+        if peers.owner == nil, try SessionHostSocket.ownershipIsHeld(path: ownerSocket.path + ".lock", ownerUID: paths.owner.uid) {
+            throw MacServerError("The session owner still holds this instance. Keep it running and check server status.")
+        }
+        let frontend = try peers.frontend.map { URL(fileURLWithPath: try processPath($0)) }
+        let owner: MacServerActivation.Owner?
+        if let pid = peers.owner, let start = try processStart(pid) {
+            owner = .init(pid: pid, startSeconds: start.seconds, startMicroseconds: start.microseconds)
+        } else {
+            owner = nil
+        }
+        return .init(frontend: frontend, owner: owner)
+    }
+
+    private func preflight(_ generation: MacServerActivation.Generation, owner: MacServerActivation.Owner,
+                           allowPreviousProtocol: Bool) throws {
+        let current = try activationPeers()
+        guard current.owner == owner else {
+            throw MacServerError("The original session owner is unavailable. Keep it running and check server status.")
+        }
+        let ownerBinary = URL(fileURLWithPath: try processPath(owner.pid))
+        let managedOwner = paths.managed ? paths.owner.uid : nil
+        try Self.requireSessionOwner(ownerBinary, managedOwner: managedOwner)
+        try Self.requireSessionOwner(generation.executable, managedOwner: managedOwner)
+        let managed = try peer(preflightSocket)
+        let capabilities = try? Self.runAsOwner(generation.executable, ["--activation-capabilities"], managedOwner: managedOwner)
+        // Older signed v1 owners expose only the lease socket. The owner identity above is
+        // still authenticated by its audit token, with the same signed v1 capability on both binaries.
+        if managed == nil || (allowPreviousProtocol && capabilities == nil) {
+            guard try activationPeers().owner == owner else {
+                throw MacServerError("The original session owner changed during the compatibility check.")
+            }
+            return
+        }
+        guard capabilities == Data("frontend-preflight-v1\n".utf8) else {
+            throw MacServerError("This release cannot preflight the live session owner. Choose a compatible verified release.")
+        }
+        let output = try Self.runAsOwner(generation.executable, ["--activation-probe", paths.publicSocket.path],
+                                         managedOwner: managedOwner)
+        guard output == Data("session-owner-v1 \(owner.pid)\n".utf8),
+              try activationPeers().owner == owner else {
+            throw MacServerError("The verified frontend could not confirm the original session owner. Check server status and retry.")
+        }
+    }
+
+    private func replaceFrontend(with next: MacServerActivation.Generation, replacing previous: MacServerActivation.Generation,
+                                 owner: MacServerActivation.Owner, startup: MacServerManager.Startup, enabled: Bool) throws {
+        let original = try peers()
+        guard try activationPeers().owner == owner else {
+            throw MacServerError("The original session owner changed before the frontend could switch.")
+        }
+        let role: Role = startup == .manual ? .foreground : .frontend
+        let launchDomain = domain(for: role)
+        _ = try launchctl(["print", launchDomain])
+        let registration = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
+        if let pid = original.frontend, try processPath(pid) == next.executable.path { return }
+        let start = try original.frontend.flatMap { try processStart($0) }
+        if let pid = original.frontend {
+            guard try processPath(pid) == previous.executable.path else {
+                throw MacServerError("Another frontend is serving this instance. Check its startup registration.")
+            }
+        }
+        if try registered(role) {
+            if try MacServerFiles.exists(registration) { try validateRegistration(registration, role: role) }
+            try launch(["bootout", target(role)])
+        } else if let pid = original.frontend, let start, try processStart(pid) == start {
+            guard kill(pid, SIGTERM) == 0 || errno == ESRCH else {
+                throw MacServerFiles.system("replace the authenticated frontend")
+            }
+        }
+        if let pid = original.frontend, let start {
+            let deadline = ProcessInfo.processInfo.systemUptime + 5
+            while try processStart(pid) == start {
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    throw MacServerError("The old frontend did not release the instance. Check its startup registration and retry.")
+                }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+        }
+        guard try activationPeers().owner == owner else {
+            throw MacServerError("The original session owner changed while replacing the frontend.")
+        }
+        let arguments: [String]
+        if let manifest = next.manifest, paths.bundledNamespace == nil {
+            let manager = next.executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+            arguments = [manager.path, "--service-entry"] + entryArguments(executable: next.executable, manifest: manifest, role: role)
+        } else {
+            arguments = [next.executable.path, paths.publicSocket.path]
+        }
+        try writeRegistration(registration, arguments: arguments, role: role, persist: enabled)
+        try launch(["bootstrap", launchDomain, registration.path])
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        repeat {
+            let live = try activationPeers()
+            guard live.owner == owner else {
+                throw MacServerError("The original session owner changed while checking frontend readiness.")
+            }
+            if live.frontend == next.executable { return }
+            Thread.sleep(forTimeInterval: 0.025)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        throw MacServerError("The replacement frontend did not become ready.")
+    }
+
     enum Role: String {
-        case foreground, frontend, owner
+        case foreground, frontend, owner, updates
 
         func label(in paths: MacServerManager.Paths) -> String {
-            self == .owner ? paths.label + ".session-owner" : paths.label
+            switch self {
+            case .owner: paths.label + ".session-owner"
+            case .updates: paths.label + ".updates"
+            case .foreground, .frontend: paths.label
+            }
         }
     }
 
@@ -92,7 +215,7 @@ struct MacServerSupervisor {
         guard arguments.count == 8, let uid = uid_t(arguments[3]), uid != 0, uid == geteuid(),
               arguments[0].hasPrefix("/"), arguments[1].hasPrefix("/"), arguments[2].hasPrefix("/"),
               arguments[4].wholeMatch(of: /[0-9a-f]{64}/) != nil,
-              let role = Role(rawValue: arguments[5]), ["file", "keychain"].contains(arguments[6]),
+              let role = Role(rawValue: arguments[5]), role != .updates, ["file", "keychain"].contains(arguments[6]),
               arguments[7].wholeMatch(of: /[0-9a-f]{64}/) != nil else {
             throw MacServerError("The service entry must run under the configured non-root server owner.")
         }
@@ -143,18 +266,21 @@ struct MacServerSupervisor {
     static func requireSessionOwner(_ server: URL, managedOwner: uid_t?) throws {
         let output: Data
         do {
-            if let managedOwner {
-                output = try ApplicationUpdate.runOutput("/usr/bin/sudo", ["-n", "-u", "#\(managedOwner)", "--",
-                                                                            server.path, "--service-capabilities"], timeout: 5)
-            } else {
-                output = try ApplicationUpdate.runOutput(server.path, ["--service-capabilities"], timeout: 5)
-            }
+            output = try runAsOwner(server, ["--service-capabilities"], managedOwner: managedOwner)
         } catch {
             throw MacServerError("This release could not confirm session owner support. Install a verified release that supports supervised startup and retry.")
         }
         guard output == Data("session-owner-v1\n".utf8) else {
             throw MacServerError("This release does not support a supervised session owner. Use a compatible verified release for login or unattended startup.")
         }
+    }
+
+    private static func runAsOwner(_ server: URL, _ arguments: [String], managedOwner: uid_t?) throws -> Data {
+        if let managedOwner {
+            return try ApplicationUpdate.runOutput("/usr/bin/sudo",
+                ["-n", "-u", "#\(managedOwner)", "--", server.path] + arguments, timeout: 5)
+        }
+        return try ApplicationUpdate.runOutput(server.path, arguments, timeout: 5)
     }
 
     static func checkCredentials(in state: URL, server: URL, fileKeysAllowed: Bool) throws {
@@ -177,7 +303,14 @@ struct MacServerSupervisor {
         startup == .manual ? [.foreground] : [.owner, .frontend]
     }
 
-    private func target(_ role: Role) -> String { "\(paths.domain)/\(role.label(in: paths))" }
+    private func domain(for role: Role) -> String {
+        guard !paths.managed, paths.bundledNamespace == nil, role == .foreground || role == .updates else { return paths.domain }
+        // Manual foreground mode also runs over SSH without an Aqua login.
+        if (try? launchctl(["print", paths.domain])) != nil { return paths.domain }
+        return "user/\(paths.owner.uid)"
+    }
+
+    private func target(_ role: Role) -> String { "\(domain(for: role))/\(role.label(in: paths))" }
 
     func start(executable: URL, manifest: MacServerProvenance.Manifest, startup: MacServerManager.Startup,
                persist: Bool, enable: Bool) throws {
@@ -194,16 +327,26 @@ struct MacServerSupervisor {
             if enable { try launch(["enable", target(role)]) }
             let plist = paths.plist(persist ? startup : .manual, label: role.label(in: paths))
             let arguments = [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
-            if try registered(role) {
-                if persist, !(try MacServerFiles.exists(plist)) {
-                    try writeRegistration(plist, arguments: arguments, role: role, persist: persist)
+            let active = role == .owner ? running.owner : running.frontend
+            var registered = try registeredJob(role)
+            if let loaded = registered, active == nil, loaded.process == nil {
+                if role == .owner,
+                   try SessionHostSocket.ownershipIsHeld(path: ownerSocket.path + ".lock", ownerUID: paths.owner.uid) {
+                    throw MacServerError("The session owner still holds this instance. Keep it running and check server status.")
                 }
-                if (role == .owner ? running.owner : running.frontend) == nil {
-                    try launch(["kickstart", target(role)])
+                let previous = try MacServerFiles.exists(plist) ? validateRegistration(plist, role: role) : nil
+                if loaded.program != manager || (role == .foreground && previous?[7] == Role.frontend.rawValue) {
+                    try launch(["bootout", target(role)])
+                    registered = nil
                 }
-            } else {
-                try writeRegistration(plist, arguments: arguments, role: role, persist: persist)
-                try launch(["bootstrap", paths.domain, plist.path])
+            }
+            // Point future starts at the selected payload without reloading a healthy
+            // owner. Its current process continues to own all PTYs.
+            try writeRegistration(plist, arguments: arguments, role: role, persist: persist)
+            if registered == nil {
+                try launch(["bootstrap", domain(for: role), plist.path])
+            } else if active == nil {
+                try launch(["kickstart", target(role)])
             }
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
@@ -230,12 +373,67 @@ struct MacServerSupervisor {
             "Label": role.label(in: paths),
             "ProgramArguments": arguments,
             "RunAtLoad": true,
-            "KeepAlive": ["SuccessfulExit": false],
-            "ThrottleInterval": 10,
         ]
+        if role == .updates {
+            definition["RunAtLoad"] = false
+            definition["StartInterval"] = 60 * 60
+        } else if paths.bundledNamespace != nil {
+            definition["StandardErrorPath"] = paths.runtime.appendingPathComponent("service.stderr").path
+            definition["EnvironmentVariables"] = ["MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER": "1"]
+        } else {
+            definition["KeepAlive"] = ["SuccessfulExit": false]
+            definition["ThrottleInterval"] = 10
+        }
         if paths.managed { definition["UserName"] = paths.owner.name }
         let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
         try MacServerFiles.write(data, to: plist, mode: 0o644)
+    }
+
+    func prepareFutureOwner(executable: URL, manifest: MacServerProvenance.Manifest,
+                            startup: MacServerManager.Startup, enabled: Bool) throws {
+        guard startup != .manual else { return }
+        let role = Role.owner
+        let manager = executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+        let plist = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
+        let arguments = [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
+        try writeRegistration(plist, arguments: arguments, role: role, persist: enabled)
+    }
+
+    func scheduleUpdatePolling(manager: URL, startup: MacServerManager.Startup) throws {
+        guard !paths.managed, paths.bundledNamespace == nil, startup != .unattended else { return }
+        let role = Role.updates
+        let plist = paths.plist(startup, label: role.label(in: paths))
+        let loaded = try registered(role)
+        let arguments = [manager.path, "--poll-personal-updates", paths.instance]
+        try writeRegistration(plist, arguments: arguments, role: role, persist: startup == .login)
+        if !loaded { try launch(["bootstrap", domain(for: role), plist.path]) }
+    }
+
+    func stopUpdatePolling(startup: MacServerManager.Startup, remove: Bool) throws {
+        let role = Role.updates
+        let locations = Set([paths.plist(startup, label: role.label(in: paths)),
+                             paths.plist(.manual, label: role.label(in: paths))])
+        let existing = try locations.filter { try MacServerFiles.exists($0) }
+        for plist in existing { try validateRegistration(plist, role: role) }
+        if !existing.isEmpty, try registered(role) { try launch(["bootout", target(role)]) }
+        if remove {
+            for plist in existing { try MacServerFiles.removeIfPresent(plist) }
+        }
+    }
+
+    func removeInactiveFrontend(startup: MacServerManager.Startup, enabled: Bool) throws {
+        let role: Role = startup == .manual ? .foreground : .frontend
+        if try registered(role) {
+            guard !(try peers().running) else {
+                throw MacServerError("This server started during update preparation. Retry the live update.")
+            }
+            try launch(["bootout", target(role)])
+        }
+        let plist = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
+        if try MacServerFiles.exists(plist) {
+            try validateRegistration(plist, role: role)
+            try MacServerFiles.removeIfPresent(plist)
+        }
     }
 
     func stop(startup: MacServerManager.Startup, confirmed: Bool) throws {
@@ -247,10 +445,10 @@ struct MacServerSupervisor {
         for role in loaded { try launch(["bootout", target(role)]) }
         let deadline = ProcessInfo.processInfo.systemUptime + 10
         // A frontend can be running in the foreground without a launchd registration.
-        for socket in [paths.publicSocket, ownerSocket] {
-            guard let pid = try peer(socket) else { continue }
+        for readPeer in [{ try peer(paths.publicSocket) }, ownerPeer] {
+            guard let pid = try readPeer() else { continue }
             guard let started = try processStart(pid) else { continue }
-            if try peer(socket) == pid, try processStart(pid) == started,
+            if try readPeer() == pid, try processStart(pid) == started,
                kill(pid, SIGTERM) != 0, errno != ESRCH {
                 throw MacServerFiles.system("stop the selected server process")
             }
@@ -311,47 +509,83 @@ struct MacServerSupervisor {
         }
     }
 
-    private func validateRegistration(_ url: URL, role: Role) throws {
+    @discardableResult
+    private func validateRegistration(_ url: URL, role: Role) throws -> [String] {
         let info = try MacServerFiles.check(url, owner: paths.managerUID, type: S_IFREG, forbidden: 0o022)
         guard info.st_size <= 16_384,
               let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any],
               (plist["Label"] as? String) == role.label(in: paths),
-              let arguments = plist["ProgramArguments"] as? [String], arguments.count == 10,
-              let manager = jobManager(arguments[0]), arguments[1] == "--service-entry",
-              arguments[2] == manager.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.serverName).path,
-              arguments[3] == paths.publicSocket.path, arguments[4] == paths.state.path,
-              arguments[5] == String(paths.owner.uid), arguments[6] == manager.deletingLastPathComponent().lastPathComponent,
-              arguments[7] == role.rawValue, arguments[8] == (paths.managed ? "keychain" : "file"),
-              arguments[9].wholeMatch(of: /[0-9a-f]{64}/) != nil,
+              let arguments = plist["ProgramArguments"] as? [String],
+              registrationMatches(arguments, role: role),
               (plist["UserName"] as? String) == (paths.managed ? paths.owner.name : nil) else {
             throw MacServerError("A different service definition uses this instance’s launchd label. Check the startup registration.")
         }
+        return arguments
     }
 
-    private func jobManager(_ path: String) -> URL? {
-        let manager = URL(fileURLWithPath: path)
-        let generation = manager.deletingLastPathComponent()
-        guard manager.lastPathComponent == MacServerProvenance.managerName,
-              generation.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil,
-              generation.deletingLastPathComponent().path == paths.payloads.path else { return nil }
-        return manager
+    private func registrationMatches(_ arguments: [String], role: Role) -> Bool {
+        guard let program = arguments.first, let url = jobProgram(program) else { return false }
+        if role == .updates { return arguments.dropFirst() == ["--poll-personal-updates", paths.instance] }
+        if paths.bundledNamespace != nil {
+            return arguments.count == 2 && arguments[1] == paths.publicSocket.path
+        }
+        return arguments.count == 10 && arguments[1] == "--service-entry"
+            && arguments[2] == url.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.serverName).path
+            && arguments[3] == paths.publicSocket.path && arguments[4] == paths.state.path
+            && arguments[5] == String(paths.owner.uid)
+            && arguments[6].wholeMatch(of: /[0-9a-f]{64}/) != nil
+            && (arguments[7] == role.rawValue || role == .foreground && arguments[7] == Role.frontend.rawValue)
+            && arguments[8] == (paths.managed ? "keychain" : "file")
+            && arguments[9].wholeMatch(of: /[0-9a-f]{64}/) != nil
     }
 
-    private func registered(_ role: Role) throws -> Bool {
+    func isLegacyBundledTool(_ url: URL) -> Bool {
+        guard let namespace = paths.bundledNamespace else { return false }
+        let build = url.deletingLastPathComponent()
+        return url.lastPathComponent == "MyTerm Terminal Server"
+            && build.lastPathComponent.wholeMatch(of: /[0-9a-f]{40,64}/) != nil
+            && build.deletingLastPathComponent().path == namespace.appendingPathComponent("rust-terminal-servers").path
+    }
+
+    private func isInstalledTool(_ url: URL, leaf: String) -> Bool {
+        let build = url.deletingLastPathComponent()
+        return url.lastPathComponent == leaf
+            && build.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil
+            && build.deletingLastPathComponent().path == paths.payloads.path
+    }
+
+    private func jobProgram(_ path: String) -> URL? {
+        let url = URL(fileURLWithPath: path)
+        if isInstalledTool(url, leaf: paths.bundledNamespace == nil ? MacServerProvenance.managerName : MacServerProvenance.serverName)
+            || isLegacyBundledTool(url) { return url }
+        return nil
+    }
+
+    private struct RegisteredJob {
+        let program: URL
+        let process: pid_t?
+    }
+
+    private func registered(_ role: Role) throws -> Bool { try registeredJob(role) != nil }
+
+    private func registeredJob(_ role: Role) throws -> RegisteredJob? {
         do {
             let data = try launchctl(["print", target(role)])
-            let text = String(decoding: data, as: UTF8.self)
             let prefix = "program = "
-            guard text.split(separator: "\n").contains(where: {
-                let line = $0.trimmingCharacters(in: .whitespaces)
-                return line.hasPrefix(prefix) && jobManager(String(line.dropFirst(prefix.count))) != nil
-            }) else {
+            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            let program = lines.first { $0.hasPrefix(prefix) }
+            guard let program, let url = jobProgram(String(program.dropFirst(prefix.count))) else {
                 throw MacServerError("A different service uses this instance’s launchd label. Check the startup registration.")
             }
-            return true
+            let pidPrefix = "pid = "
+            let process = lines.first { $0.hasPrefix(pidPrefix) }.flatMap {
+                pid_t($0.dropFirst(pidPrefix.count))
+            }
+            return RegisteredJob(program: url, process: process)
         } catch {
             let reason = error.localizedDescription
-            if reason.contains("Could not find service") || reason.contains("Could not find domain") { return false }
+            if reason.contains("Could not find service") || reason.contains("Could not find domain") { return nil }
             throw error
         }
     }
@@ -377,7 +611,7 @@ struct MacServerSupervisor {
         let microseconds: UInt64
     }
 
-    private func processStart(_ pid: pid_t) throws -> ProcessStart? {
+    private func processStart(_ pid: pid_t, requireOwner: Bool = true) throws -> ProcessStart? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
@@ -385,7 +619,7 @@ struct MacServerSupervisor {
             if code == ESRCH || code == ENOENT { return nil }
             throw SessionHostError.system("read the server process identity", code)
         }
-        guard info.pbi_uid == paths.owner.uid else {
+        guard !requireOwner || info.pbi_uid == paths.owner.uid else {
             throw MacServerError("The running process changed during shutdown. Check status and try again.")
         }
         return ProcessStart(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)

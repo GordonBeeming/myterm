@@ -399,11 +399,46 @@ final class MyTermStartup {
 
     private func makeAppModel() throws -> AppModel {
         #if MYTERM_RUST_WORKSPACES
-        let engine = LocalRustWorkspaceTerminalEngine(
-            namespace: localRustTerminalNamespace.appendingPathComponent("workspaces", isDirectory: true),
-            executable: LocalRustWorkspaceTerminalEngine.bundledExecutable
-        )
+        let namespace = localRustTerminalNamespace.appendingPathComponent("workspaces", isDirectory: true)
+        #if MYTERM_PRODUCTION && !MYTERM_RUST_RELEASE_REHEARSAL
+        let server = BundledMacServer(namespace: namespace)
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace,
+            executable: LocalRustWorkspaceTerminalEngine.bundledExecutable,
+            selectedBundledExecutable: { try server.activeExecutable() })
+        let config = MyTermChannel.active.persistenceURL(applicationSupportDirectory: supportDirectory).deletingLastPathComponent()
+        let initial = try? MacServerProvenance.readManifest(Bundle.main.bundleURL)
+        let updates = UpdateController(configurationDirectory: config, serverActivation: { request in
+            switch request {
+            case .recover:
+                return try await Task.detached { try server.recover() }.value
+            case .download(let release, let automatic):
+                guard let initial else { return nil }
+                return try await server.update(release: release, current: initial, automatic: automatic)
+            case .installed(let app, let release):
+                guard let initial else { return nil }
+                return try await Task.detached {
+                    try server.update(from: app, current: initial, expectedVersion: release.version,
+                                      channel: release.channel, automatic: false)
+                }.value
+            case .installedAtStartup(let app, let automatic):
+                guard let initial else { return nil }
+                return try await Task.detached {
+                    if automatic { return try server.synchronizeInstalled(app, current: initial) }
+                    return try server.update(from: app, current: initial, channel: initial.channel, automatic: false)
+                }.value
+            case let .confirmedChannel(app, previous, channel):
+                return try await Task.detached {
+                    try server.update(from: app, current: previous, channel: channel, automatic: false)
+                }.value
+            }
+        })
+        return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
+                            terminalEngine: engine, updates: updates)
+        #else
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace,
+            executable: LocalRustWorkspaceTerminalEngine.bundledExecutable)
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory, terminalEngine: engine)
+        #endif
         #else
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory)
         #endif
@@ -423,6 +458,16 @@ final class MyTermStartup {
             catch { model?.errorDescription = "The update started, but cleanup metadata could not be saved: \(error.localizedDescription)" }
         }
         didConfirmStartup = true
+        #if MYTERM_PRODUCTION && MYTERM_RUST_WORKSPACES && !MYTERM_RUST_RELEASE_REHEARSAL
+        if let updates = model?.updates {
+            let previous = startupTrial.flatMap { plan in
+                plan.channel != plan.sourceChannel ? try? MacServerProvenance.readManifest(plan.staged) : nil
+            }
+            Task { [startupTrial] in
+                await updates.confirmedServerStartup(channelChange: startupTrial, previousServer: previous)
+            }
+        }
+        #endif
         if let notice = pendingUpdateNoticeURL {
             do { try FileManager.default.removeItem(at: notice); pendingUpdateNoticeURL = nil }
             catch { model?.errorDescription = (model?.errorDescription ?? "") + "\nCould not clear the update notice: \(error.localizedDescription)" }

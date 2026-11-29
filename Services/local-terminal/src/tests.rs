@@ -1377,6 +1377,24 @@ fn assert_checkpoint_history(checkpoint: &[u8], label: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn candidate_authenticates_live_owner_without_replacing_the_active_lease() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut active = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut client = active.connect(&path)?;
+    send(&mut client, 1, &[47; 16])?;
+    let (ready, identity) = receive(&mut client)?;
+    assert_eq!(ready, 0x81);
+    assert_eq!(identity[..4], active.id().to_be_bytes());
+
+    let mut candidate = HandoffProcess::start("candidate-probe", &path, owner.id())?;
+    assert!(candidate.child.wait()?.success());
+    send(&mut client, 3, b"printf 'preflight-preserved-lease\n'\n")?;
+    receive_output(&mut client, "preflight-preserved-lease\r\n")
+}
+
 fn decode_checkpoint_line(mut packed: &[u8]) -> io::Result<String> {
     const CELL_HEADER: usize = 13;
     let mut line = String::new();
@@ -1646,6 +1664,18 @@ fn handoff_process_fixture() -> io::Result<()> {
         .parse()
         .unwrap();
     let app = unsafe { libc::getppid() } as u32;
+    if role == "candidate-probe" {
+        let owner = handoff::probe_owner(&path, |stream| {
+            // Signature verification can outlast a rejected lease connection.
+            thread::sleep(Duration::from_millis(200));
+            if socket::peer_pid(stream)? != peer {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok(())
+        })?;
+        assert_eq!(owner, peer);
+        return Ok(());
+    }
     if role == "untrusted-app" {
         let mut stream = UnixStream::connect(&path)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;

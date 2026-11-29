@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import MyTermCore
@@ -12,13 +13,18 @@ public enum MacServerProvenance {
     public static let serverIdentifier = appIdentifier + ".local-terminal"
     public static let managerIdentifier = appIdentifier + ".server-manager"
 
-    public struct Manifest: Codable, Equatable {
+    public struct Manifest: Codable, Equatable, Sendable {
         public let schema: Int
         public let version: String
         public let build: String
         public let channel: UpdateCheck.Channel
         public let serverSHA256: String
         public let managerSHA256: String
+
+        var directoryName: String {
+            SHA256.hash(data: Data((serverSHA256 + managerSHA256).utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
 
         public init(schema: Int, version: String, build: String, channel: UpdateCheck.Channel,
                     serverSHA256: String, managerSHA256: String) {
@@ -53,6 +59,34 @@ public enum MacServerProvenance {
         try ApplicationUpdate.assessNotarized(dmg, diskImage: true)
     }
 
+    static func withVerifiedReleaseApp<T: Sendable>(
+        _ release: AppRelease, use: @escaping @Sendable (URL) throws -> T
+    ) async throws -> T {
+        guard let asset = release.asset else {
+            throw MacServerError("The release has no verified download yet. Check again when it is published.")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("myterm-server-update-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let dmg = directory.appendingPathComponent("update.dmg")
+        try await ReleaseDownload(url: asset.url, destination: dmg).download()
+        try Task.checkCancellation()
+        return try await Task.detached {
+            try verifyDistributionImage(dmg, sha256: asset.sha256)
+            let mount = directory.appendingPathComponent("volume")
+            try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: false)
+            try ApplicationUpdate.run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount.path, dmg.path])
+            defer { try? ApplicationUpdate.run("/usr/bin/hdiutil", ["detach", mount.path]) }
+            let app = mount.appendingPathComponent("myterm.app")
+            let manifest = try verifyDistributionApp(app)
+            guard AppVersion(manifest.version) == release.version, manifest.channel == release.channel else {
+                throw MacServerError("The signed server release does not match the version and channel in the update feed.")
+            }
+            return try use(app)
+        }.value
+    }
+
     public struct Payload {
         public let manifest: Manifest
         public let executable: URL
@@ -70,7 +104,7 @@ public enum MacServerProvenance {
     static func stage(from app: URL, into payloads: URL, fileMode: mode_t,
                       verifyApp: (URL) throws -> Manifest, verifyServer: (URL, Manifest) throws -> Void,
                       verifyManager: (URL) throws -> Void,
-                      authorizeRepair: (() throws -> Void)? = nil) throws -> Payload {
+                      authorizeRepair: (() throws -> Void)? = nil, legacyLayout: Bool = false) throws -> Payload {
         let files = FileManager.default
         let owner = geteuid()
         let group = owner == 0 ? 0 : getegid()
@@ -82,7 +116,7 @@ public enum MacServerProvenance {
         // An app swap cannot change the copy while the installer verifies the sealed resources.
         try ApplicationUpdate.run("/usr/bin/ditto", [app.path, snapshot.path])
         let manifest = try verifyApp(snapshot)
-        let destination = payloads.appendingPathComponent(manifest.serverSHA256)
+        let destination = payloads.appendingPathComponent(legacyLayout ? manifest.serverSHA256 : manifest.directoryName)
         try MacServerFiles.directory(destination, owner: owner, group: group, mode: fileMode)
         let server = destination.appendingPathComponent(serverName)
         let manager = destination.appendingPathComponent(managerName)
@@ -169,7 +203,7 @@ public enum MacServerProvenance {
         }
     }
 
-    static func readManifest(_ app: URL) throws -> Manifest {
+    public static func readManifest(_ app: URL) throws -> Manifest {
         let url = app.appendingPathComponent("Contents/Resources/MyTermServerManifest.json")
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }

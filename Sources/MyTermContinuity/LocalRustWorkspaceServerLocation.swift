@@ -1,0 +1,49 @@
+import CryptoKit
+import Foundation
+import Darwin
+
+/// The bundled server keeps the socket and launchd label used by existing saved selections.
+public struct LocalRustWorkspaceServerLocation: Sendable {
+    public let namespace: URL
+    public let runtime: URL
+    public let label: String
+
+    public init(namespace: URL, appIdentifier: String, handoff: Bool = true) {
+        self.namespace = namespace.resolvingSymlinksInPath()
+        let profile = self.namespace.path
+        let scope = handoff ? "handoff-v1:\(profile)" : profile
+        let hash = SHA256.hash(data: Data(scope.utf8)).prefix(12)
+            .map { String(format: "%02x", $0) }.joined()
+        label = "\(appIdentifier).local-terminal.\(hash)"
+        runtime = URL(fileURLWithPath: "/private/tmp/myterm-rust-\(getuid())-\(hash)", isDirectory: true)
+    }
+
+    public var activationDirectory: URL { namespace.appendingPathComponent("server-activation") }
+
+    /// Startup and reconnect recovery share this lock with the bundled updater.
+    public func reserveFrontendRegistration(waiting: TimeInterval = 0) throws -> Int32 {
+        try SessionHostSocket.prepareDirectory(runtime)
+        let descriptor = open(runtime.appendingPathComponent(".update.lock").path,
+                              O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw SessionHostError.system("open frontend registration lock", errno) }
+        var info = stat()
+        do {
+            guard fstat(descriptor, &info) == 0, info.st_uid == getuid(),
+                  info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0, info.st_nlink == 1 else {
+                throw SessionHostError.insecureDirectory
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + waiting
+            while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+                let error = errno
+                guard error == EWOULDBLOCK, ProcessInfo.processInfo.systemUptime < deadline else {
+                    throw SessionHostError.system("reserve frontend registration", error)
+                }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+            return descriptor
+        } catch {
+            close(descriptor)
+            throw error
+        }
+    }
+}
