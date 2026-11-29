@@ -37,7 +37,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             guard proc_pidinfo(shellPID, PROC_PIDTBSDINFO, 0, &info, expected) == expected,
                   let foreground = pid_t(exactly: info.e_tpgid), foreground > 0,
                   foreground != getpgid(shellPID) else { return nil }
-            return Self.processGroupName(foreground)
+            return Self.rustForegroundProcessName(group: foreground)
         }
         #endif
         if persistentConnection != nil {
@@ -68,6 +68,26 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             as: UTF8.self
         )
     }
+
+    #if DEBUG || MYTERM_RUST_WORKSPACES
+    /// A shell wrapper can lead the foreground group while its Codex child owns the input.
+    static func rustForegroundProcessName(group: pid_t) -> String {
+        let leader = processGroupName(group)
+        guard ["sh", "bash", "zsh", "fish"].contains(leader) else { return leader }
+
+        let stride = MemoryLayout<pid_t>.stride
+        var members = [pid_t](repeating: 0, count: 64)
+        let written = members.withUnsafeMutableBytes {
+            proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(group), $0.baseAddress, Int32($0.count))
+        }
+        guard written > 0, Int(written) < members.count * stride else { return leader }
+        for pid in members.prefix(Int(written) / stride) where pid > 0 && pid != group && getpgid(pid) == group {
+            let name = processGroupName(pid)
+            if CodexLauncher(rawValue: name) != nil { return name }
+        }
+        return leader
+    }
+    #endif
 
     public var foregroundClaudeConfiguration: ClaudeConfiguration? {
         guard isRunning else { return nil }

@@ -132,6 +132,8 @@ final class AppModel {
     var isAgentNotificationsPresented = false
     var isSessionJumpPresented = false
     var recentSessionTabIDs: [TabID] = []
+    private(set) var lastFocusedTerminalTabs: [WorkspaceID: TabID] = [:]
+    @ObservationIgnored private let terminalStatusFocusURL: URL
     var isSessionInboxPresented = false
     var isTerminalSnippetsPresented = false {
         didSet {
@@ -235,6 +237,15 @@ final class AppModel {
         }
         let loadedStore = try WorkspaceStore(persistenceURL: persistenceURL)
         store = loadedStore
+        let focusURL = continuityDirectory.appending(path: "workspace-terminal-focus.json", directoryHint: .notDirectory)
+        terminalStatusFocusURL = focusURL
+        if let data = try? Data(contentsOf: focusURL),
+           let savedTabs = try? JSONDecoder().decode([WorkspaceID: TabID].self, from: data) {
+            lastFocusedTerminalTabs = savedTabs.filter { workspaceID, tabID in
+                loadedStore.workspaces.first { $0.id == workspaceID }?
+                    .allTabs.contains { $0.id == tabID && $0.terminalSession != nil } == true
+            }
+        }
         var completedInitialization = false
         defer { if !completedInitialization { loadedStore.abandonPersistence() } }
         agentInboxURL = persistenceURL.deletingLastPathComponent()
@@ -2748,9 +2759,14 @@ final class AppModel {
                 forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
             }
         case .foregroundProcessChanged(let name):
-            foregroundAgentTabs[tabID] = name.flatMap {
+            let identity = name.flatMap {
                 AgentIdentity(agentName: $0 == CodexLauncher.statusline.rawValue ? "codex" : $0)
             }
+            foregroundAgentTabs[tabID] = identity
+            updateForegroundClaudeAccount(
+                identity == .claude ? terminalSessions[sessionID]?.foregroundClaudeConfiguration : nil,
+                forTab: tabID
+            )
             // The shell back in front of a pane that held an agent means the agent left without
             // its own hook saying so. Everything that hook would have retired is retired here.
             guard name == nil, liveAgentTabs[tabID] != nil else { return }
@@ -3348,8 +3364,18 @@ final class AppModel {
     }
 
     func perform(_ action: () throws -> Void) {
+        let previousWorkspace = store.selectedWorkspace
         do {
             try action()
+            if let tab = previousWorkspace.selectedTab, tab.terminalSession != nil,
+               lastFocusedTerminalTabs[previousWorkspace.id] != tab.id,
+               store.selectedWorkspaceID != previousWorkspace.id || store.selectedWorkspace.selectedTabID != tab.id {
+                lastFocusedTerminalTabs[previousWorkspace.id] = tab.id
+                if !store.isPersistenceSuspended,
+                   let data = try? JSONEncoder().encode(lastFocusedTerminalTabs) {
+                    try? data.write(to: terminalStatusFocusURL, options: .atomic)
+                }
+            }
             stateVersion += 1
         } catch {
             present(error)

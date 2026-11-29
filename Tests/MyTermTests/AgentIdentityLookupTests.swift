@@ -6,6 +6,38 @@ import XCTest
 
 @MainActor
 final class AgentIdentityLookupTests: XCTestCase {
+    func testBrowserSelectionKeepsLastTerminalInWorkspaceStatus() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-agent-focus-\(UUID().uuidString)", isDirectory: true)
+        let model = try makeModel(directory: directory)
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.focusedTabGroup)
+        let terminal = try model.store.addTerminalTab(
+            to: workspace.id, tabGroupID: group.id, selectsCreatedTab: false
+        )
+        let browser = try model.store.addBrowserTab(
+            to: workspace.id, tabGroupID: group.id,
+            url: XCTUnwrap(URL(string: "https://example.test"))
+        )
+        model.liveAgentTabs[group.selectedTabID] = "codex"
+        model.liveAgentTabs[terminal] = "claude"
+
+        XCTAssertEqual(model.workspaceStatusTerminal(for: workspace.id), group.selectedTabID)
+        XCTAssertEqual(model.agentIdentity(forWorkspace: workspace.id), .codex)
+
+        model.selectTab(terminal, in: group.id, focusContent: false)
+        model.selectTab(browser, in: group.id, focusContent: false)
+
+        XCTAssertEqual(model.selectedWorkspace.selectedTabID, browser)
+        XCTAssertEqual(model.workspaceStatusTerminal(for: workspace.id), terminal)
+        XCTAssertEqual(model.agentIdentity(forWorkspace: workspace.id), .claude)
+
+        try model.store.flush()
+        let reopened = try makeModel(directory: directory, cleansUp: false)
+        XCTAssertEqual(reopened.selectedWorkspace.selectedTabID, browser)
+        XCTAssertEqual(reopened.workspaceStatusTerminal(for: workspace.id), terminal)
+    }
+
     func testSavedSessionHasNoIdentityUntilLiveReportAndLosesItOnExit() throws {
         for identity in AgentIdentity.allCases {
             let model = try makeModel()
@@ -90,11 +122,13 @@ final class AgentIdentityLookupTests: XCTestCase {
         }
     }
 
-    private func makeModel() throws -> AppModel {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("myterm-agent-identity-\(UUID().uuidString)", isDirectory: true)
+    private func makeModel(directory: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("myterm-agent-identity-\(UUID().uuidString)", isDirectory: true),
+                           cleansUp: Bool = true) throws -> AppModel {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        if cleansUp {
+            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        }
         return try AppModel(
             channel: .development,
             applicationSupportDirectory: directory,

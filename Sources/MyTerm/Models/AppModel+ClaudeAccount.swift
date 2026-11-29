@@ -8,13 +8,17 @@ import MyTermCore
 /// which is also how a `/login` to someone else shows up.
 extension AppModel {
     func claudeAccount(forTab tabID: TabID) -> ClaudeAccount? {
-        guard liveAgentTabs[tabID] == AgentIdentity.claude.rawValue else { return nil }
+        guard agentIdentity(forTab: tabID) == .claude else { return nil }
         return claudeAccountTabs[tabID]
     }
 
+    func updateForegroundClaudeAccount(_ configuration: ClaudeConfiguration?, forTab tabID: TabID) {
+        guard liveAgentTabs[tabID] != AgentIdentity.claude.rawValue else { return }
+        claudeAccountTabs[tabID] = configuration.map(claudeAccount)
+    }
+
     func claudeAccount(forWorkspace workspaceID: WorkspaceID) -> ClaudeAccount? {
-        guard let tabID = store.workspaces.first(where: { $0.id == workspaceID })?
-            .focusedTabGroup?.selectedTabID else { return nil }
+        guard let tabID = workspaceStatusTerminal(for: workspaceID) else { return nil }
         return claudeAccount(forTab: tabID)
     }
 
