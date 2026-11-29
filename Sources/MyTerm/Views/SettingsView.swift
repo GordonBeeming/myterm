@@ -265,7 +265,8 @@ struct SettingsView: View {
                         Text(channel.title).tag(channel)
                     }
                 }
-                .disabled(model.updates.installation == .running || model.updates.isPreparingRestart)
+                .disabled(model.updates.installation == .running || model.updates.isPreparingRestart
+                          || model.updates.serverActivationInFlight)
                 .alert("Move to the Production relay first", isPresented: $showingProductionRelayRequirement) {
                     Button("Companion Settings") { section = .companion }
                     Button("Cancel", role: .cancel) {}
@@ -293,6 +294,13 @@ struct SettingsView: View {
                         ProgressView().controlSize(.small)
                     }
                     Spacer()
+                }
+
+                if let serverStatus = model.updates.serverUpdateStatus {
+                    LabeledContent("Local server") { Text(serverStatus).textSelection(.enabled) }
+                }
+                if model.updates.canRetryServerUpdate {
+                    Button("Retry Server Update") { Task { await model.updates.retryServerUpdate() } }
                 }
 
                 Text(updatesFootnote)

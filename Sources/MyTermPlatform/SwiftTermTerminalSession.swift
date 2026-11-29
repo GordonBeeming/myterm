@@ -22,7 +22,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     public var isStarting: Bool { persistentStartTask != nil }
     public var survivesApplicationTermination: Bool {
         #if DEBUG || MYTERM_RUST_WORKSPACES
-        if rustWorkspace != nil { return rustConnection != nil && isRunning }
+        if rustWorkspace != nil { return isRunning && rustShellPID != nil }
         #endif
         return persistentConnection != nil && isRunning
     }
@@ -115,16 +115,22 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private let terminal: MyTermLocalProcessTerminalView
     private var persistentConnection: PersistentTerminalConnection?
     #if DEBUG || MYTERM_RUST_WORKSPACES
-    private var rustWorkspace: (backend: LocalRustWorkspaceBackend, paneID: UUID)?
+    private typealias RustWorkspace = (backend: LocalRustWorkspaceBackend, paneID: UUID)
+    private var rustWorkspace: RustWorkspace?
+    private var migratedLegacyWorkspace: RustWorkspace?
     private enum RustStartup { case restore, reattach, replace }
     private var rustStartupRetry: RustStartup?
     public private(set) var rustRecovery: LocalRustWorkspaceRecovery?
     private var rustConnection: LocalRustTerminalConnection?
     private var rustShellPID: pid_t?
     private var rustController: LocalRustTerminalConnection.Controller?
-    private var rustClientID: UUID?
+    private var rustSelection: LocalRustWorkspaceBackend.Selection?
+    private var rustAppliedSequence: UInt64?
+    private var deferredRustStartupToken: String?
     private var rustReadTask: Task<Void, Never>?
     private var rustCheckpointAttached = false
+    private var rustInputDeliveryUncertain = false
+    private static let uncertainRustInputMessage = "Some input may not have reached this terminal before it disconnected. Check the shell before sending it again."
     private struct RustGeometry: Equatable {
         let columns: Int
         let rows: Int
@@ -132,7 +138,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
     private var rustRequestedGeometry: RustGeometry?
     private var rustMaySendInput: Bool {
-        rustController?.ownerConnected == true && rustController?.owner == rustClientID
+        rustConnection != nil && rustController?.ownerConnected == true && rustController?.owner == rustSelection?.clientID
     }
     #endif
     private var attachedShellPID: pid_t? {
@@ -228,15 +234,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
         terminal.onShellReady = { [weak self] token in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.startupToken == token else { return }
-                self.startupReadinessTimer?.invalidate()
-                self.startupReadinessTimer = nil
-                self.startupToken = nil
-                self.sendInitialCommand()
-                if self.startupCommandOverdue {
-                    self.startupCommandOverdue = false
-                    self.onEvent?(.initialCommandSentAfterDelay)
-                }
+                self?.receiveShellReadiness(token)
             }
         }
         terminal.autoresizingMask = [.width, .height]
@@ -254,7 +252,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard !isRunning, persistentStartTask == nil else { return }
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
-            try retireLegacyWorkspaceHost(then: .restore)
+            try startRustWorkspace(.restore)
             return
         }
         #endif
@@ -324,24 +322,15 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if let rustWorkspace {
-            let previous: LocalRustWorkspaceBackend.Selection?
+            let previous = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID)
             if let replacingLostRustSession {
-                previous = .init(sessionID: replacingLostRustSession.sessionID, clientID: replacingLostRustSession.clientID)
-            } else {
-                previous = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID)
+                guard previous?.sessionID == replacingLostRustSession.sessionID,
+                      previous?.clientID == replacingLostRustSession.clientID else {
+                    throw LocalRustTerminalError.controlChanged
+                }
             }
-            let selection = try rustWorkspace.backend.recordLaunch(paneID: rustWorkspace.paneID, replacing: previous)
-            let launchEnvironment = Self.processEnvironmentValues(overrides: environment)
-            let size = SessionHostGeometry.fit(columns: terminal.getTerminal().cols, rows: terminal.getTerminal().rows)
-            let useCheckpoint = LocalRustWorkspaceBackend.usesCheckpointProtocol
-            let cellPixels = useCheckpoint ? rustCellPixels : nil
-            let launch = LocalRustTerminalConnection.WorkspaceLaunch(
-                shell: configuration.shell.path, arguments: arguments,
-                cwd: configuration.workingDirectory.path, environment: launchEnvironment,
-                columns: size.columns, rows: size.rows, cellWidth: cellPixels?.width, cellHeight: cellPixels?.height,
-                scrollback: useCheckpoint ? min(runtimeConfiguration.scrollbackLines, 100_000) : nil)
-            startRustAttachment(selection: selection, launch: launch, startupFailure: startupFailure,
-                                runInitialCommand: runInitialCommand)
+            try launchRustWorkspace(pane: rustWorkspace, replacing: previous, environment: environment,
+                                    arguments: arguments, startupFailure: startupFailure, runInitialCommand: runInitialCommand)
             return
         }
         #endif
@@ -406,13 +395,34 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     #if DEBUG || MYTERM_RUST_WORKSPACES
+    private func launchRustWorkspace(pane: RustWorkspace,
+                                     replacing previous: LocalRustWorkspaceBackend.Selection?,
+                                     environment: [String: String], arguments: [String],
+                                     startupFailure: TerminalSessionFailure?, runInitialCommand: Bool) throws {
+        let selection = try pane.backend.recordLaunch(paneID: pane.paneID, replacing: previous)
+        let launchEnvironment = Self.processEnvironmentValues(overrides: environment)
+        let size = SessionHostGeometry.fit(columns: terminal.getTerminal().cols, rows: terminal.getTerminal().rows)
+        let useCheckpoint = selection.route != nil || LocalRustWorkspaceBackend.usesCheckpointProtocol
+        let cellPixels = useCheckpoint ? rustCellPixels : nil
+        let launch = LocalRustTerminalConnection.WorkspaceLaunch(
+            shell: configuration.shell.path, arguments: arguments,
+            cwd: configuration.workingDirectory.path, environment: launchEnvironment,
+            columns: size.columns, rows: size.rows, cellWidth: cellPixels?.width, cellHeight: cellPixels?.height,
+            scrollback: useCheckpoint ? min(runtimeConfiguration.scrollbackLines, 100_000) : nil)
+        startRustAttachment(selection: selection, launch: launch, startupFailure: startupFailure,
+                            runInitialCommand: runInitialCommand)
+    }
+
     private func startRustWorkspace(_ startup: RustStartup) throws {
         guard let rustWorkspace else { return }
+        rustStartupRetry = nil
         switch startup {
         case .restore:
             if let selection = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) {
-                startRustAttachment(selection: selection, launch: nil, startupFailure: nil,
-                                    runInitialCommand: false, restoresLostShell: true)
+                startRustAttachment(selection: selection, restoresLostShell: true)
+            } else if let identifier = configuration.continuityIdentifier,
+                      let directory = configuration.continuityDirectory {
+                attachLegacyWorkspaceHost(identifier: identifier, directory: directory)
             } else {
                 try startNewProcess(runInitialCommand: true)
             }
@@ -420,47 +430,72 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             guard let selection = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) else {
                 throw LocalRustTerminalError.missingSession
             }
-            startRustAttachment(selection: selection, launch: nil, startupFailure: nil, runInitialCommand: false)
+            startRustAttachment(selection: selection,
+                resuming: selection == rustSelection && rustAppliedSequence != nil && isRunning)
         case .replace:
             try startNewProcess(runInitialCommand: false)
         }
-        rustStartupRetry = nil
     }
 
-    /// Retire this pane's authenticated legacy helper before a Rust shell can resume its agent.
-    private func retireLegacyWorkspaceHost(then startup: RustStartup) throws {
-        guard let identifier = configuration.continuityIdentifier,
-              let directory = configuration.continuityDirectory else {
-            try startRustWorkspace(startup)
-            return
-        }
-        let socket = PersistentTerminalConnection.socketDirectory(namespace: directory)
-            .appendingPathComponent(identifier.uuidString + ".sock")
-        guard FileManager.default.fileExists(atPath: socket.path)
-                || FileManager.default.fileExists(atPath: socket.path + ".lock") else {
-            try startRustWorkspace(startup)
-            return
-        }
+    private func attachLegacyWorkspaceHost(identifier: UUID, directory: URL) {
         pendingStartDisposition = .attach
+        rustRecovery?.action = nil
         terminal.setConnectionPending(true)
         persistentStartTask = Task { @MainActor in
-            let result = await PersistentTerminalConnection.stopExistingAsync(identifier: identifier, namespace: directory,
-                environment: configuration.environment, helperURL: configuration.continuityHelperURL, waitsForExit: true)
+            let result = await connectToLegacyWorkspaceHost(identifier: identifier, directory: directory)
             persistentStartTask = nil
             terminal.setConnectionPending(false)
-            if pendingStartDisposition == .stop, let rustWorkspace {
-                stopRustWorkspace(rustWorkspace)
-            }
-            guard pendingStartDisposition == .attach else { return }
-            if case .failure(let error) = result {
-                rustStartupRetry = startup
-                rustRecovery?.action = .retryStartup
-                onEvent?(.failed(TerminalSessionFailure(message: "Could not stop the previous terminal session. \(error.localizedDescription)")))
+            guard pendingStartDisposition == .attach else {
+                if case .success(let connection) = result { connection.closeConnection() }
+                if pendingStartDisposition == .stop { await stopPersistentHost(identifier: identifier, directory: directory) }
                 return
             }
-            do { try startRustWorkspace(startup) }
-            catch { onEvent?(.failed(TerminalSessionFailure(message: error.localizedDescription))) }
+            do {
+                switch result {
+                case .success(let connection):
+                    try adoptLegacyWorkspaceConnection(connection)
+                    onEvent?(.transportAttached)
+                    onEvent?(.runtimeNotice("This terminal is still running on the previous terminal host. New terminals use the handoff-capable MyTerm server."))
+                case .failure(PersistentTerminalConnection.AttachError.noExistingHost):
+                    try startNewProcess(runInitialCommand: true)
+                case .failure(let error):
+                    throw error
+                }
+            } catch {
+                rustStartupRetry = .restore
+                rustRecovery?.action = .retryStartup
+                onEvent?(.failed(TerminalSessionFailure(message: error.localizedDescription)))
+            }
         }
+    }
+
+    private func connectToLegacyWorkspaceHost(identifier: UUID, directory: URL) async -> Result<PersistentTerminalConnection, Error> {
+        await PersistentTerminalConnection.connectAsync(identifier: identifier, namespace: directory,
+            shell: configuration.shell, arguments: [], environment: Self.processEnvironment(overrides: configuration.environment),
+            directory: configuration.workingDirectory, columns: terminal.getTerminal().cols,
+            rows: terminal.getTerminal().rows, helperURL: configuration.continuityHelperURL, existingOnly: true)
+    }
+
+    private func adoptLegacyWorkspaceConnection(_ connection: PersistentTerminalConnection) throws {
+        do {
+            try attachPersistentConnection(connection, startupFailure: nil)
+        } catch {
+            connection.closeConnection()
+            persistentConnection = nil
+            isRunning = false
+            throw error
+        }
+        if let rustWorkspace { migratedLegacyWorkspace = rustWorkspace }
+        rustWorkspace = nil
+        rustRecovery = nil
+        terminal.acceptsUserInput = !remoteControllerActive
+    }
+
+    private func restoreLegacyWorkspaceRecovery() {
+        guard let workspace = migratedLegacyWorkspace else { return }
+        useRustWorkspaceBackend(workspace.backend, paneID: workspace.paneID)
+        rustStartupRetry = .restore
+        rustRecovery?.action = .retryStartup
     }
 
     func useRustWorkspaceBackend(_ backend: LocalRustWorkspaceBackend, paneID: UUID) {
@@ -483,16 +518,16 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     public func performRustRecoveryAction() {
-        guard let rustWorkspace, let action = rustRecovery?.action, persistentStartTask == nil else { return }
+        guard rustWorkspace != nil, let action = rustRecovery?.action, persistentStartTask == nil else { return }
         do {
             switch action {
             case .reattach:
-                try retireLegacyWorkspaceHost(then: .reattach)
+                try startRustWorkspace(.reattach)
             case .startNewShell:
-                try retireLegacyWorkspaceHost(then: .replace)
+                try startRustWorkspace(.replace)
             case .retryStartup:
                 guard let rustStartupRetry else { return }
-                try retireLegacyWorkspaceHost(then: rustStartupRetry)
+                try startRustWorkspace(rustStartupRetry)
             case .takeControl:
                 guard let rustController, let rustConnection else { return }
                 try rustConnection.takeWorkspaceControl(observed: rustController)
@@ -508,125 +543,263 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         while let task = persistentStartTask { await task.value }
     }
 
+    public func stopAttachedLegacyWorkspace() async throws -> Bool {
+        guard migratedLegacyWorkspace != nil, let connection = persistentConnection,
+              let identifier = configuration.continuityIdentifier,
+              let directory = configuration.continuityDirectory else { return false }
+        terminal.acceptsUserInput = false
+        persistentConnection = nil
+        isRunning = false
+        stopWorkingDirectoryPolling()
+        do {
+            try await connection.stop()
+            return true
+        } catch {
+            connection.closeConnection()
+            switch await connectToLegacyWorkspaceHost(identifier: identifier, directory: directory) {
+            case .success(let replacement):
+                do { try adoptLegacyWorkspaceConnection(replacement) }
+                catch {
+                    restoreLegacyWorkspaceRecovery()
+                    onEvent?(.transportInterrupted(error.localizedDescription))
+                }
+            case .failure(PersistentTerminalConnection.AttachError.noExistingHost):
+                return true
+            case .failure(let failure):
+                restoreLegacyWorkspaceRecovery()
+                onEvent?(.transportInterrupted(failure.localizedDescription))
+            }
+            throw error
+        }
+    }
+
     private func startRustAttachment(selection: LocalRustWorkspaceBackend.Selection,
-                                     launch: LocalRustTerminalConnection.WorkspaceLaunch?,
-                                     startupFailure: TerminalSessionFailure?, runInitialCommand: Bool,
-                                     restoresLostShell: Bool = false) {
+                                     launch: LocalRustTerminalConnection.WorkspaceLaunch? = nil,
+                                     startupFailure: TerminalSessionFailure? = nil, runInitialCommand: Bool = false,
+                                     restoresLostShell: Bool = false, resuming: Bool = false) {
         guard let rustWorkspace else { return }
         pendingStartDisposition = .attach
         rustRecovery?.action = nil
-        terminal.setConnectionPending(true)
-        persistentStartTask = Task { @MainActor in
-            var pendingConnection: LocalRustTerminalConnection?
-            var restoreWithNewShell = false
+        terminal.setConnectionPending(true, reconnecting: resuming)
+        persistentStartTask = Task { @MainActor [self] in
+            var lostSavedShell = false
             defer {
-                pendingConnection?.disconnect()
-                self.persistentStartTask = nil
-                self.terminal.setConnectionPending(false)
-                self.updateRustInputAvailability()
-                if restoreWithNewShell, self.pendingStartDisposition == .attach {
+                persistentStartTask = nil
+                terminal.setConnectionPending(false)
+                updateRustInputAvailability()
+                if pendingStartDisposition == .stop {
+                    let observed = rustController
+                    closeRustAttachment()
+                    stopRustWorkspace(rustWorkspace, observed: observed)
+                } else if pendingStartDisposition == .detach {
+                    closeRustAttachment()
+                } else if lostSavedShell {
                     do {
-                        if try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) == selection {
-                            try self.startNewProcess(runInitialCommand: true,
-                                                     replacingLostRustSession: (selection.sessionID, selection.clientID))
+                        if try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) != selection {
+                            try startRustWorkspace(.reattach)
                         } else {
-                            try self.startRustWorkspace(.reattach)
+                            try startNewProcess(runInitialCommand: true,
+                                replacingLostRustSession: (selection.sessionID, selection.clientID))
                         }
-                    } catch { self.rustAttachmentFailed(error) }
+                    } catch { rustAttachmentFailed(error) }
                 }
             }
             do {
-                let connection = try await rustWorkspace.backend.connect(launch != nil)
-                pendingConnection = connection
-                if self.pendingStartDisposition == .stop {
-                    self.stopRustWorkspace(rustWorkspace)
+                let attached = try await openRustAttachment(
+                    selection: selection, on: rustWorkspace.backend, launch: launch, resuming: resuming)
+                guard pendingStartDisposition == .attach else {
+                    attached.connection.disconnect()
                     return
                 }
-                guard self.pendingStartDisposition == .attach else { return }
-                try connection.beginWorkspace(sessionID: selection.sessionID, clientID: selection.clientID, launch: launch,
-                                              checkpoint: LocalRustWorkspaceBackend.usesCheckpointProtocol)
-                let attachment = try await connection.workspaceAttachment()
-                if self.pendingStartDisposition == .stop {
-                    connection.disconnect()
-                    self.stopRustWorkspace(rustWorkspace, observed: attachment.control)
-                    return
+                if !resuming {
+                    try importRustAttachment(attached.state, from: attached.connection,
+                                             launch: attached.launched ? launch : nil, replay: selection.route != nil)
                 }
-                guard self.pendingStartDisposition == .attach else { return }
-
-                if let checkpoint = attachment.checkpoint {
-                    #if MYTERM_WEZTERM_CHECKPOINT
-                    try self.terminal.importWezTermCheckpoint(
-                        checkpoint.bytes, expectedSequence: checkpoint.sequence, adoptingServerGeometry: true
-                    )
-                    try connection.acknowledgeWorkspaceCheckpoint(sequence: checkpoint.sequence)
-                    #else
-                    _ = checkpoint
-                    throw LocalRustTerminalError.checkpointUnavailable
-                    #endif
-                } else {
-                    guard let launch, !LocalRustWorkspaceBackend.usesCheckpointProtocol else {
-                        throw LocalRustTerminalError.checkpointUnavailable
-                    }
-                    self.terminal.getTerminal().resetToInitialState()
-                    self.terminal.applyTerminalGeometry(columns: launch.columns, rows: launch.rows)
-                    try self.terminal.invalidateAfterCheckpointImport()
+                rustConnection = attached.connection
+                rustShellPID = attached.state.shellPID
+                rustSelection = selection
+                isRunning = true
+                applyRustController(attached.state.control)
+                onEvent?(.transportAttached)
+                if rustInputDeliveryUncertain {
+                    rustInputDeliveryUncertain = false
+                    onEvent?(.runtimeNotice(Self.uncertainRustInputMessage))
                 }
-                self.rustCheckpointAttached = attachment.checkpoint != nil
-                self.terminal.sendsTerminalResponses = !self.rustCheckpointAttached
-                self.terminal.apply(runtimeConfiguration: self.runtimeConfiguration)
-                self.remoteGeneration = UUID()
-                self.remoteSequence = 0
-                self.remoteReplayBuffer.removeAll(keepingCapacity: true)
-                self.remoteReplayHead = 0
-                self.remoteReplayBytes = 0
-                self.rustConnection = connection
-                self.rustShellPID = attachment.shellPID
-                self.rustClientID = selection.clientID
-                self.isRunning = true
-                self.applyRustController(attachment.control)
-                self.onEvent?(.transportAttached)
-                self.recordRemoteGeometry(columns: self.terminal.getTerminal().cols, rows: self.terminal.getTerminal().rows)
-                try self.finishStartup(startupFailure: startupFailure, runInitialCommand: runInitialCommand)
-                let currentSession: @MainActor () -> SwiftTermTerminalSession? = { [weak self = self] in self }
-                self.rustReadTask = Task { @MainActor in
-                    await Self.readRustEvents(connection, session: currentSession)
+                if let token = deferredRustStartupToken {
+                    deferredRustStartupToken = nil
+                    receiveShellReadiness(token)
                 }
-                pendingConnection = nil
-                if launch != nil, self.startupToken == nil, (!runInitialCommand || self.configuration.initialCommand == nil) {
-                    self.onEvent?(.idleShellStarted)
+                if !resuming {
+                    recordRemoteGeometry(columns: terminal.getTerminal().cols, rows: terminal.getTerminal().rows)
+                    try finishStartup(startupFailure: startupFailure, runInitialCommand: runInitialCommand && attached.launched)
+                    if attached.state.shellReady, let startupToken { receiveShellReadiness(startupToken) }
+                }
+                let currentSession: @MainActor () -> SwiftTermTerminalSession? = { [weak self] in self }
+                rustReadTask = Task { @MainActor in
+                    await Self.readRustEvents(attached.connection, session: currentSession)
+                }
+                if attached.launched, startupToken == nil, (!runInitialCommand || configuration.initialCommand == nil) {
+                    onEvent?(.idleShellStarted)
+                } else if selection.route == nil && !attached.launched {
+                    let migration = "This terminal is still running on the previous MyTerm server. New terminals use the handoff-capable server."
+                    let notice = attached.state.checkpoint == nil
+                        ? migration + " The previous server can only stream new output to this view."
+                        : migration
+                    onEvent?(.runtimeNotice(notice))
                 }
             } catch {
-                if self.pendingStartDisposition == .stop {
-                    pendingConnection?.disconnect()
-                    self.stopRustWorkspace(rustWorkspace)
-                } else if self.pendingStartDisposition == .attach {
-                    if restoresLostShell {
-                        switch error {
-                        case LocalRustTerminalError.missingServer:
-                            restoreWithNewShell = true
-                        case LocalRustTerminalError.missingSession:
-                            // Old servers report a missing session for incompatible attachments too.
-                            // Query control separately to distinguish an existing shell from a dead one.
-                            do {
-                                let probe = try await rustWorkspace.backend.connect(false)
-                                defer { probe.disconnect() }
-                                _ = try await probe.workspaceControl(sessionID: selection.sessionID, clientID: selection.clientID)
-                            } catch LocalRustTerminalError.missingSession, LocalRustTerminalError.missingServer {
-                                restoreWithNewShell = true
-                            } catch { }
-                        default: break
-                        }
-                    }
-                    if self.pendingStartDisposition == .stop {
-                        pendingConnection?.disconnect()
-                        self.stopRustWorkspace(rustWorkspace)
+                guard pendingStartDisposition == .attach else { return }
+                if resuming && Self.canRetryRustAttachment(error) {
+                    rustRecovery?.action = .reattach
+                    let unavailable = LocalRustTerminalError.frontendUnavailable.localizedDescription
+                    let message = rustInputDeliveryUncertain ? unavailable + " " + Self.uncertainRustInputMessage : unavailable
+                    onEvent?(.transportInterrupted(message))
+                    return
+                }
+                if restoresLostShell {
+                    do {
+                        lostSavedShell = try await isRestoreShellGone(selection, backend: rustWorkspace.backend, after: error)
+                    } catch {
+                        guard pendingStartDisposition == .attach else { return }
+                        rustAttachmentFailed(error)
                         return
                     }
-                    guard self.pendingStartDisposition == .attach, !restoreWithNewShell else { return }
-                    self.rustAttachmentFailed(error)
                 }
+                if pendingStartDisposition == .attach && !lostSavedShell { rustAttachmentFailed(error) }
             }
         }
+    }
+
+    private func isRestoreShellGone(_ selection: LocalRustWorkspaceBackend.Selection,
+                                   backend: LocalRustWorkspaceBackend, after error: Error) async throws -> Bool {
+        switch error {
+        case LocalRustTerminalError.missingServer:
+            return true
+        case LocalRustTerminalError.missingSession:
+            // Older servers can also report a missing session for a checkpoint mismatch.
+            do {
+                let probe = try await backend.connect(selection, starting: false)
+                defer { probe.disconnect() }
+                _ = try await probe.workspaceControl(sessionID: selection.sessionID, clientID: selection.clientID)
+            } catch LocalRustTerminalError.missingServer, LocalRustTerminalError.missingSession {
+                return true
+            }
+            throw LocalRustTerminalError.checkpointUnavailable
+        default:
+            return false
+        }
+    }
+
+    private struct RustAttachment {
+        let connection: LocalRustTerminalConnection
+        let state: LocalRustTerminalConnection.WorkspaceAttachment
+        let launched: Bool
+    }
+
+    private func openRustAttachment(selection: LocalRustWorkspaceBackend.Selection, on backend: LocalRustWorkspaceBackend,
+                                    launch: LocalRustTerminalConnection.WorkspaceLaunch?,
+                                    resuming: Bool) async throws -> RustAttachment {
+        let replay = selection.route != nil
+        var checkpoint = replay || LocalRustWorkspaceBackend.usesCheckpointProtocol
+        var triedLegacyFallback = false
+        let deadline = ContinuousClock.now.advanced(by: resuming ? .seconds(30) : .seconds(8))
+        var delay: Duration = .milliseconds(50)
+        var pendingLaunch = launch
+        while pendingStartDisposition == .attach {
+            var opened: LocalRustTerminalConnection?
+            do {
+                let connection = try await backend.connect(selection, starting: pendingLaunch != nil)
+                opened = connection
+                guard pendingStartDisposition == .attach else { throw CancellationError() }
+                if replay { try await connection.negotiateWorkspaceReplay() }
+                guard pendingStartDisposition == .attach else { throw CancellationError() }
+
+                let attemptedLaunch = pendingLaunch
+                let cursor = resuming ? rustAppliedSequence : nil
+                if resuming && cursor == nil { throw LocalRustTerminalError.replayGap }
+                try connection.beginWorkspace(sessionID: selection.sessionID, clientID: selection.clientID,
+                    launch: attemptedLaunch, checkpoint: checkpoint, replay: replay, resumingAfter: cursor)
+
+                // A submission that lost its response may already have started the shell.
+                // Every further attempt attaches to this identifier without replaying the launch.
+                pendingLaunch = nil
+                let attachment = try await connection.workspaceAttachment(resuming: resuming)
+                if resuming {
+                    guard attachment.shellPID == rustShellPID else { throw LocalRustTerminalError.replayGap }
+                    try await applyRustReplay(from: connection, before: deadline)
+                } else if replay && attachment.checkpoint == nil {
+                    throw LocalRustTerminalError.incompatibleReplay
+                }
+                return .init(connection: connection, state: attachment, launched: launch != nil)
+            } catch LocalRustTerminalError.missingSession where !replay && launch == nil && !triedLegacyFallback {
+                // Raw and checkpoint sessions share identifiers, but a mismatched attach
+                // opcode on the historical wire is indistinguishable from a missing ID.
+                opened?.disconnect()
+                triedLegacyFallback = true
+                checkpoint.toggle()
+            } catch {
+                opened?.disconnect()
+                guard replay, pendingStartDisposition == .attach, ContinuousClock.now < deadline,
+                      Self.canRetryRustAttachment(error) else { throw error }
+                try await Task.sleep(for: delay)
+                delay = min(.milliseconds(500), delay * 2)
+            }
+        }
+        throw CancellationError()
+    }
+
+    private static func canRetryRustAttachment(_ error: Error) -> Bool {
+        switch error {
+        case LocalRustTerminalError.disconnected, LocalRustTerminalError.frontendUnavailable,
+             SessionHostError.disconnected:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func importRustAttachment(_ attachment: LocalRustTerminalConnection.WorkspaceAttachment,
+                                      from connection: LocalRustTerminalConnection,
+                                      launch: LocalRustTerminalConnection.WorkspaceLaunch?, replay: Bool) throws {
+        if let checkpoint = attachment.checkpoint {
+            try terminal.importWezTermCheckpoint(
+                checkpoint.bytes, expectedSequence: checkpoint.sequence, adoptingServerGeometry: true
+            )
+            try connection.acknowledgeWorkspaceCheckpoint(sequence: checkpoint.sequence)
+        } else if let launch {
+            terminal.getTerminal().resetToInitialState()
+            terminal.applyTerminalGeometry(columns: launch.columns, rows: launch.rows)
+            try terminal.invalidateAfterCheckpointImport()
+        }
+        rustCheckpointAttached = attachment.checkpoint != nil
+        rustAppliedSequence = replay ? attachment.checkpoint?.sequence : nil
+        terminal.sendsTerminalResponses = !rustCheckpointAttached
+        terminal.apply(runtimeConfiguration: runtimeConfiguration)
+        remoteGeneration = UUID()
+        remoteSequence = 0
+        remoteReplayBuffer.removeAll(keepingCapacity: true)
+        remoteReplayHead = 0
+        remoteReplayBytes = 0
+    }
+
+    private func applyRustReplay(from connection: LocalRustTerminalConnection,
+                                 before deadline: ContinuousClock.Instant) async throws {
+        while pendingStartDisposition == .attach {
+            guard ContinuousClock.now < deadline else { throw LocalRustTerminalError.frontendUnavailable }
+            switch try await connection.nextWorkspaceEvent() {
+            case .sequenced(let sequence, let event):
+                guard pendingStartDisposition == .attach else { throw CancellationError() }
+                try applySequencedRustEvent(sequence, event: event)
+            case .replayComplete(let sequence):
+                guard pendingStartDisposition == .attach else { throw CancellationError() }
+                guard sequence == rustAppliedSequence else { throw LocalRustTerminalError.replayGap }
+                try connection.acknowledgeWorkspaceCheckpoint(sequence: sequence)
+                return
+            default:
+                throw LocalRustTerminalError.invalidMessage
+            }
+        }
+        throw CancellationError()
     }
 
     private static func readRustEvents(_ connection: LocalRustTerminalConnection,
@@ -635,41 +808,77 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             while !Task.isCancelled {
                 let event = try await connection.nextWorkspaceEvent()
                 guard let session = session(), session.rustConnection === connection else { return }
-                session.handleRustEvent(event)
+                try session.handleRustEvent(event)
             }
         } catch {
-            guard let session = session(), session.rustConnection === connection else { return }
-            session.rustAttachmentFailed(error)
+            guard !Task.isCancelled, let session = session(), session.rustConnection === connection else { return }
+            session.handleRustDisconnect(error)
         }
     }
 
-    private func handleRustEvent(_ event: LocalRustTerminalConnection.WorkspaceEvent) {
+    private func handleRustDisconnect(_ error: Error) {
+        guard let selection = rustSelection, selection.route != nil, rustAppliedSequence != nil,
+              Self.canRetryRustAttachment(error) else {
+            rustAttachmentFailed(error)
+            return
+        }
+        // The screen and Companion bridge remain on the same run. A write that lost
+        // its connection is never moved to the replacement stream.
+        if rustConnection?.disconnectWithUnacknowledgedInput() == true { rustInputDeliveryUncertain = true }
+        rustConnection = nil
+        rustReadTask = nil
+        rustRequestedGeometry = nil
+        updateRustInputAvailability()
+        startRustAttachment(selection: selection, resuming: true)
+    }
+
+    private func applySequencedRustEvent(_ sequence: UInt64, event: LocalRustTerminalConnection.SequencedEvent) throws {
+        guard let previous = rustAppliedSequence, previous < UInt64.max, sequence == previous + 1 else {
+            throw LocalRustTerminalError.replayGap
+        }
         switch event {
         case .output(let data):
             terminal.dataReceived(slice: [UInt8](data)[...])
-        case .geometry(let columns, let rows, let cellPixels):
-            guard (cellPixels != nil) == rustCheckpointAttached else {
-                rustAttachmentFailed(LocalRustTerminalError.invalidMessage)
-                return
-            }
-            if let cellPixels {
-                let scale = terminal.imageRenderingGeometry.displayScale
-                let width = CGFloat(cellPixels.width) / scale
-                let height = CGFloat(cellPixels.height) / scale
-                terminal.authoritativeImageGeometry = TerminalImageGeometry(
-                    cellSize: CGSize(width: width, height: height),
-                    viewportSize: CGSize(width: width * CGFloat(columns), height: height * CGFloat(rows)),
-                    displayScale: scale
-                )
-            }
-            terminal.applyTerminalGeometry(columns: columns, rows: rows)
-            recordRemoteGeometry(columns: columns, rows: rows)
+        case .geometry(let columns, let rows, let pixels):
+            try applyRustGeometry(columns: columns, rows: rows, cellPixels: pixels)
+        }
+        rustAppliedSequence = sequence
+    }
+
+    private func handleRustEvent(_ event: LocalRustTerminalConnection.WorkspaceEvent) throws {
+        switch event {
+        case .sequenced(let sequence, let event):
+            try applySequencedRustEvent(sequence, event: event)
+        case .replayComplete:
+            throw LocalRustTerminalError.invalidMessage
+        case .output(let data):
+            guard rustAppliedSequence == nil else { throw LocalRustTerminalError.invalidMessage }
+            terminal.dataReceived(slice: [UInt8](data)[...])
+        case .geometry(let columns, let rows, let pixels):
+            guard rustAppliedSequence == nil else { throw LocalRustTerminalError.invalidMessage }
+            try applyRustGeometry(columns: columns, rows: rows, cellPixels: pixels)
         case .control(let controller, let rejected):
             applyRustController(controller)
             if rejected {
                 onEvent?(.runtimeNotice("Terminal control changed before the request was accepted."))
             }
         }
+    }
+
+    private func applyRustGeometry(columns: Int, rows: Int, cellPixels: LocalRustTerminalConnection.CellPixels?) throws {
+        guard (cellPixels != nil) == rustCheckpointAttached else { throw LocalRustTerminalError.invalidMessage }
+        if let cellPixels {
+            let scale = terminal.imageRenderingGeometry.displayScale
+            let width = CGFloat(cellPixels.width) / scale
+            let height = CGFloat(cellPixels.height) / scale
+            terminal.authoritativeImageGeometry = TerminalImageGeometry(
+                cellSize: CGSize(width: width, height: height),
+                viewportSize: CGSize(width: width * CGFloat(columns), height: height * CGFloat(rows)),
+                displayScale: scale
+            )
+        }
+        terminal.applyTerminalGeometry(columns: columns, rows: rows)
+        recordRemoteGeometry(columns: columns, rows: rows)
     }
 
     private func applyRustController(_ controller: LocalRustTerminalConnection.Controller) {
@@ -713,6 +922,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func rustAttachmentFailed(_ error: Error) {
+        let uncertainInput = rustInputDeliveryUncertain
         closeRustAttachment()
         switch error {
         case LocalRustTerminalError.missingServer, LocalRustTerminalError.missingSession:
@@ -724,7 +934,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         default:
             rustRecovery?.action = .reattach
         }
-        onEvent?(.failed(TerminalSessionFailure(message: error.localizedDescription)))
+        let message = uncertainInput ? error.localizedDescription + " " + Self.uncertainRustInputMessage : error.localizedDescription
+        onEvent?(.failed(TerminalSessionFailure(message: message)))
     }
 
     private func closeRustAttachment() {
@@ -735,13 +946,17 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         rustReadTask = nil
         rustShellPID = nil
         rustController = nil
+        rustSelection = nil
+        rustAppliedSequence = nil
+        deferredRustStartupToken = nil
         rustCheckpointAttached = false
+        rustInputDeliveryUncertain = false
         rustRequestedGeometry = nil
         isRunning = false
         updateRustInputAvailability()
     }
 
-    private func stopRustWorkspace(_ workspace: (backend: LocalRustWorkspaceBackend, paneID: UUID),
+    private func stopRustWorkspace(_ workspace: RustWorkspace,
                                    observed: LocalRustTerminalConnection.Controller? = nil) {
         Task { @MainActor in
             do { try await workspace.backend.stopExisting(paneID: workspace.paneID, observed: observed) }
@@ -799,6 +1014,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             guard let self else { return }
             self.stopWorkingDirectoryPolling()
             self.isRunning = false
+            #if DEBUG || MYTERM_RUST_WORKSPACES
+            if self.migratedLegacyWorkspace != nil {
+                self.persistentConnection = nil
+                self.restoreLegacyWorkspaceRecovery()
+            }
+            #endif
             self.onEvent?(.failed(TerminalSessionFailure(message: error.localizedDescription)))
         }
         if !connection.createdHost {
@@ -826,6 +1047,24 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         try finishStartup(startupFailure: startupFailure)
         if connection.createdHost, configuration.initialCommand == nil {
             onEvent?(.idleShellStarted)
+        }
+    }
+
+    private func receiveShellReadiness(_ token: String) {
+        guard isRunning, startupToken == token else { return }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if rustWorkspace != nil, rustConnection == nil {
+            deferredRustStartupToken = token
+            return
+        }
+        #endif
+        startupReadinessTimer?.invalidate()
+        startupReadinessTimer = nil
+        startupToken = nil
+        let sent = sendInitialCommand()
+        if startupCommandOverdue {
+            startupCommandOverdue = false
+            if sent { onEvent?(.initialCommandSentAfterDelay) }
         }
     }
 
@@ -871,11 +1110,23 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startForegroundProcessPolling()
     }
 
-    private func sendInitialCommand() {
-        if let command = configuration.initialCommand, !command.isEmpty {
-            let cleanup = configuration.shell.lastPathComponent == "bash" ? " _myterm_finish_startup 2>/dev/null; " : ""
-            terminal.send(txt: cleanup + command + "\n")
+    @discardableResult
+    private func sendInitialCommand() -> Bool {
+        guard let command = configuration.initialCommand, !command.isEmpty else { return false }
+        let cleanup = configuration.shell.lastPathComponent == "bash" ? " _myterm_finish_startup 2>/dev/null; " : ""
+        let input = cleanup + command + "\n"
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if rustWorkspace != nil {
+            do { try sendProcessInput(Data(input.utf8)) }
+            catch {
+                onEvent?(.initialCommandFailed(TerminalSessionFailure(message: error.localizedDescription)))
+                return false
+            }
+            return true
         }
+        #endif
+        terminal.send(txt: input)
+        return true
     }
 
     /// Asks the kernel who is in front of the shell, on the same cadence as the working directory.
@@ -1049,7 +1300,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard isRunning else { throw TerminalRemoteSessionError.notRunning }
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
-            guard rustMaySendInput, let rustConnection else { throw TerminalRemoteSessionError.unavailable }
+            guard rustMaySendInput, let rustConnection else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
             guard rustConnection.sendInput([UInt8](bytes)[...]) else { throw LocalRustTerminalError.backpressure }
             return
         }
@@ -1247,6 +1498,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard (2...1_024).contains(columns), (1...1_024).contains(rows) else {
             throw TerminalRemoteSessionError.invalidInput
         }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if rustWorkspace != nil, !rustMaySendInput { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
+        #endif
         resize(columns: columns, rows: rows)
     }
 
@@ -1255,6 +1509,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             throw TerminalRemoteSessionError.staleGeneration
         }
         guard isRunning else { throw TerminalRemoteSessionError.notRunning }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if rustWorkspace != nil, !rustMaySendInput { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
+        #endif
         switch payload.contentType {
         case .png:
             guard payload.bytes.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) else {
@@ -1450,11 +1707,11 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         installAgentActivityHandler()
     }
 
-    func setConnectionPending(_ pending: Bool) {
+    func setConnectionPending(_ pending: Bool, reconnecting: Bool = false) {
         connectionPendingLabel?.removeFromSuperview()
         connectionPendingLabel = nil
         guard pending else { return }
-        let label = NSTextField(labelWithString: "Connecting terminal…")
+        let label = NSTextField(labelWithString: reconnecting ? "Reconnecting terminal…" : "Connecting terminal…")
         label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         label.textColor = .secondaryLabelColor
         label.backgroundColor = .windowBackgroundColor

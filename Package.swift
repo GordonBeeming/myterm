@@ -15,6 +15,7 @@ let package = Package(
         .executable(name: "MyTerm", targets: ["MyTerm"]),
         .executable(name: "MyTermSessionHost", targets: ["MyTermSessionHost"]),
         .executable(name: "MyTermUpdateAgent", targets: ["MyTermUpdateAgent"]),
+        .executable(name: "MyTermServerManager", targets: ["MyTermServerManager"]),
     ],
     dependencies: [
         .package(path: "Vendor/SwiftTerm"),
@@ -22,9 +23,12 @@ let package = Package(
     ],
     targets: [
         .target(name: "MyTermCore"),
-        .target(name: "MyTermUpdating", dependencies: ["MyTermCore"]),
+        .target(name: "MyTermUpdating", dependencies: ["MyTermCore", "MyTermContinuity"]),
         .executableTarget(name: "MyTermUpdateAgent", dependencies: ["MyTermCore", "MyTermUpdating"]),
-        .target(name: "MyTermContinuity", dependencies: ["MyTermCore"]),
+        .executableTarget(name: "MyTermServerManager", dependencies: ["MyTermUpdating"]),
+        .target(name: "MyTermContinuity", dependencies: ["MyTermCore"], linkerSettings: [
+            .linkedLibrary("bsm", .when(platforms: [.macOS])),
+        ]),
         .executableTarget(name: "MyTermSessionHost", dependencies: [
             "MyTermContinuity", .product(name: "SwiftTerm", package: "SwiftTerm"),
         ]),
@@ -46,6 +50,7 @@ let package = Package(
             ]
         ),
         .testTarget(name: "MyTermCoreTests", dependencies: ["MyTermCore"]),
+        .testTarget(name: "MyTermServerManagerTests", dependencies: ["MyTermUpdating"]),
         .testTarget(name: "MyTermContinuityTests", dependencies: [
             "MyTermContinuity", "MyTermSessionHost",
             .product(name: "SwiftTerm", package: "SwiftTerm"),

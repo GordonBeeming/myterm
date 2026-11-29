@@ -1,0 +1,254 @@
+import CryptoKit
+import Darwin
+import Foundation
+import MyTermCore
+import OSLog
+import Security
+
+/// Contents/Resources/MyTermServerManifest.json is sealed by the Developer ID app signature.
+/// Read it only after Apple validates the containing bundle, then verify the copied payload too.
+public enum MacServerProvenance {
+    public static let serverName = "myterm-local-terminal"
+    public static let managerName = "MyTermServerManager"
+    public static let appIdentifier = "com.gordonbeeming.myterm"
+    public static let serverIdentifier = appIdentifier + ".local-terminal"
+    public static let managerIdentifier = appIdentifier + ".server-manager"
+
+    public struct Manifest: Codable, Equatable, Sendable {
+        public let schema: Int
+        public let version: String
+        public let build: String
+        public let channel: UpdateCheck.Channel
+        public let serverSHA256: String
+        public let managerSHA256: String
+
+        var directoryName: String {
+            SHA256.hash(data: Data((serverSHA256 + managerSHA256).utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
+
+        public init(schema: Int, version: String, build: String, channel: UpdateCheck.Channel,
+                    serverSHA256: String, managerSHA256: String) {
+            self.schema = schema
+            self.version = version
+            self.build = build
+            self.channel = channel
+            self.serverSHA256 = serverSHA256
+            self.managerSHA256 = managerSHA256
+        }
+    }
+
+    public static func verifyDistributionApp(_ app: URL) throws -> Manifest {
+        var arm64: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard #available(macOS 26.0, *), sysctlbyname("hw.optional.arm64", &arm64, &size, nil, 0) == 0, arm64 == 1 else {
+            throw MacServerError("Standalone MyTerm server releases require Apple silicon and macOS 26 or later.")
+        }
+        try ApplicationUpdate.verifySignature(app, identifier: appIdentifier)
+        try ApplicationUpdate.assessNotarized(app, diskImage: false)
+        let manifest = try readManifest(app)
+        try verifyInstalledServer(executable(serverName, in: app), manifest: manifest)
+        try verifyInstalledManager(executable(managerName, in: app), manifest: manifest)
+        return manifest
+    }
+
+    public static func verifyDistributionImage(_ dmg: URL, sha256: String) throws {
+        guard sha256 == (try ApplicationUpdate.digest(dmg)) else {
+            throw MacServerError("The server download failed its SHA-256 check. Download it again from the release.")
+        }
+        try ApplicationUpdate.verifySignature(dmg, identifier: appIdentifier + ".dmg", deep: false)
+        try ApplicationUpdate.assessNotarized(dmg, diskImage: true)
+    }
+
+    static func withVerifiedReleaseApp<T: Sendable>(
+        _ release: AppRelease, use: @escaping @Sendable (URL) throws -> T
+    ) async throws -> T {
+        guard let asset = release.asset else {
+            throw MacServerError("The release has no verified download yet. Check again when it is published.")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("myterm-server-update-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let mount = directory.appendingPathComponent("volume")
+        defer {
+            do {
+                // An unsuccessful detach can leave the image mounted below this directory.
+                // rmdir verifies it is unmounted and empty before removing the download.
+                if try MacServerFiles.exists(mount), rmdir(mount.path) != 0 {
+                    throw MacServerFiles.system("remove the server update mountpoint")
+                }
+                try FileManager.default.removeItem(at: directory)
+            } catch {
+                logCleanup("remove the downloaded server update", path: directory, error: error)
+            }
+        }
+        let dmg = directory.appendingPathComponent("update.dmg")
+        try await ReleaseDownload(url: asset.url, destination: dmg).download()
+        try Task.checkCancellation()
+        return try await Task.detached {
+            try verifyDistributionImage(dmg, sha256: asset.sha256)
+            try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: false)
+            try ApplicationUpdate.run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount.path, dmg.path])
+            defer {
+                do { try ApplicationUpdate.run("/usr/bin/hdiutil", ["detach", mount.path], timeout: 15) }
+                catch { logCleanup("detach the server update image", path: mount, error: error) }
+            }
+            let app = mount.appendingPathComponent("myterm.app")
+            let manifest = try verifyDistributionApp(app)
+            guard AppVersion(manifest.version) == release.version, manifest.channel == release.channel else {
+                throw MacServerError("The signed server release does not match the version and channel in the update feed.")
+            }
+            return try use(app)
+        }.value
+    }
+
+    static func logCleanup(_ operation: String, path: URL, error: Error) {
+        Logger(subsystem: appIdentifier, category: "server-updates")
+            .error("Could not \(operation, privacy: .public). \(path.path, privacy: .private) \(error.localizedDescription, privacy: .private)")
+    }
+
+    public struct Payload {
+        public let manifest: Manifest
+        public let executable: URL
+        public let manager: URL
+    }
+
+    /// Stage verified bytes at an immutable launch path. The caller owns activation and
+    /// must retain previous payload directories while any frontend or session owner uses them.
+    public static func stageVerifiedPayload(from app: URL, into payloads: URL) throws -> Payload {
+        try stage(from: app, into: payloads, fileMode: 0o700,
+                  verifyApp: verifyDistributionApp, verifyServer: verifyInstalledServer,
+                  verifyManager: { try verifyExecutable($0, identifier: managerIdentifier) })
+    }
+
+    static func stage(from app: URL, into payloads: URL, fileMode: mode_t,
+                      verifyApp: (URL) throws -> Manifest, verifyServer: (URL, Manifest) throws -> Void,
+                      verifyManager: (URL) throws -> Void,
+                      authorizeRepair: (() throws -> Void)? = nil, legacyLayout: Bool = false) throws -> Payload {
+        let files = FileManager.default
+        let owner = geteuid()
+        let group = owner == 0 ? 0 : getegid()
+        try MacServerFiles.directory(payloads, owner: owner, group: group, mode: fileMode)
+        let stage = payloads.appendingPathComponent(".install-\(UUID().uuidString)")
+        try MacServerFiles.directory(stage, owner: owner, group: group)
+        defer {
+            do { try files.removeItem(at: stage) }
+            catch { logCleanup("remove the staged server update snapshot", path: stage, error: error) }
+        }
+        let snapshot = stage.appendingPathComponent("myterm.app")
+        // An app swap cannot change the copy while the installer verifies the sealed resources.
+        try ApplicationUpdate.run("/usr/bin/ditto", [app.path, snapshot.path])
+        let manifest = try verifyApp(snapshot)
+        let destination = payloads.appendingPathComponent(legacyLayout ? manifest.serverSHA256 : manifest.directoryName)
+        try MacServerFiles.directory(destination, owner: owner, group: group, mode: fileMode)
+        let server = destination.appendingPathComponent(serverName)
+        let manager = destination.appendingPathComponent(managerName)
+        for target in [server, manager] {
+            func verify(_ file: URL) throws {
+                try MacServerFiles.payload(file, owner: owner, mode: fileMode)
+                if target == server {
+                    try checkDigest(file, manifest: manifest)
+                    try verifyServer(file, manifest)
+                } else {
+                    try checkManagerDigest(file, manifest: manifest)
+                    try verifyManager(file)
+                }
+            }
+            var replace = false
+            if try MacServerFiles.exists(target) {
+                do {
+                    try verify(target)
+                    continue
+                } catch {
+                    guard let authorizeRepair else { throw error }
+                    try authorizeRepair()
+                    replace = true
+                }
+            }
+            let candidate = stage.appendingPathComponent(target.lastPathComponent)
+            try MacServerFiles.copyExecutable(from: executable(target.lastPathComponent, in: snapshot),
+                                              to: candidate, mode: fileMode)
+            try verify(candidate)
+            let options: UInt32 = replace ? 0 : UInt32(RENAME_EXCL)
+            if renamex_np(candidate.path, target.path, options) != 0 {
+                guard !replace, errno == EEXIST else { throw MacServerFiles.system("publish the verified payload") }
+                try verify(target)
+            }
+        }
+        try MacServerFiles.syncDirectory(destination)
+        try MacServerFiles.syncDirectory(payloads)
+        return Payload(manifest: manifest, executable: server, manager: manager)
+    }
+
+    public static func executable(_ name: String, in app: URL) -> URL {
+        app.appendingPathComponent("Contents/MacOS").appendingPathComponent(name)
+    }
+
+    public static func verifyInstalledServer(_ url: URL, manifest: Manifest) throws {
+        try checkDigest(url, manifest: manifest)
+        try verifyExecutable(url, identifier: serverIdentifier)
+    }
+
+    public static func verifyInstalledManager(_ url: URL, manifest: Manifest) throws {
+        try checkManagerDigest(url, manifest: manifest)
+        try verifyExecutable(url, identifier: managerIdentifier)
+    }
+
+    static func checkManagerDigest(_ url: URL, manifest: Manifest) throws {
+        guard try ApplicationUpdate.digest(url) == manifest.managerSHA256 else {
+            throw MacServerError("The server manager failed its SHA-256 check. Use a verified copy of the same release.")
+        }
+    }
+
+    static func checkDigest(_ url: URL, manifest: Manifest) throws {
+        guard try ApplicationUpdate.digest(url) == manifest.serverSHA256 else {
+            throw MacServerError("The server payload failed its SHA-256 check. Use a verified copy of the release.")
+        }
+    }
+
+    static func verifyExecutable(_ executable: URL, identifier: String) throws {
+        let file = executable.standardizedFileURL
+        guard file.path == file.resolvingSymlinksInPath().path,
+              try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+              FileManager.default.isExecutableFile(atPath: file.path),
+              try ApplicationUpdate.containsArm64(file) else {
+            throw MacServerError("The release must contain a regular Apple silicon executable.")
+        }
+        try ApplicationUpdate.verifySignature(file, identifier: identifier)
+        var code: SecStaticCode?
+        var information: CFDictionary?
+        guard SecStaticCodeCreateWithPath(file as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+              let info = information as? [String: Any],
+              let flags = info[kSecCodeInfoFlags as String] as? NSNumber,
+              flags.uint32Value & SecCodeSignatureFlags.runtime.rawValue != 0 else {
+            throw MacServerError("The native server tools must be signed with the hardened runtime.")
+        }
+    }
+
+    public static func readManifest(_ app: URL) throws -> Manifest {
+        let url = app.appendingPathComponent("Contents/Resources/MyTermServerManifest.json")
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let infoData = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+        guard let data = try handle.read(upToCount: 4097), data.count <= 4096,
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+              manifest.schema == 1, AppVersion(manifest.version) != nil,
+              let build = UInt64(manifest.build), build > 0,
+              let info = try PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any],
+              manifest.version == (info["CFBundleShortVersionString"] as? String),
+              manifest.build == (info["CFBundleVersion"] as? String),
+              manifest.channel.rawValue == (info["MyTermReleaseChannel"] as? String),
+              manifest.serverSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+              manifest.managerSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+            throw MacServerError("The signed server manifest does not describe this release.")
+        }
+        return manifest
+    }
+}
+
+struct MacServerError: LocalizedError {
+    let description: String
+    init(_ description: String) { self.description = description }
+    var errorDescription: String? { description }
+}

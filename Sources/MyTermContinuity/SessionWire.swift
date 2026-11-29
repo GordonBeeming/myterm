@@ -150,6 +150,22 @@ public enum SessionHostSocket {
         return descriptor
     }
 
+    public static func ownershipIsHeld(path: String, ownerUID: uid_t = getuid()) throws -> Bool {
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return false }
+            throw SessionHostError.system("inspect ownership lock", errno)
+        }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_uid == ownerUID,
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0,
+              info.st_nlink == 1 else { throw SessionHostError.insecureDirectory }
+        if flock(descriptor, LOCK_SH | LOCK_NB) == 0 { return false }
+        if errno == EWOULDBLOCK { return true }
+        throw SessionHostError.system("inspect ownership lock", errno)
+    }
+
     public static func prepareDirectory(_ directory: URL) throws {
         try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(),
                                                withIntermediateDirectories: true)
@@ -174,7 +190,7 @@ public enum SessionHostSocket {
         return address
     }
 
-    public static func connect(path: String) throws -> Int32 {
+    public static func connect(path: String, ownerUID: uid_t = getuid()) throws -> Int32 {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw SessionHostError.system("socket", errno) }
         do {
@@ -186,7 +202,7 @@ public enum SessionHostSocket {
                 }
             }
             guard result == 0 else { throw SessionHostError.system("connect", errno) }
-            try authenticate(descriptor)
+            try authenticate(descriptor, ownerUID: ownerUID)
             return descriptor
         } catch {
             close(descriptor)
@@ -208,14 +224,18 @@ public enum SessionHostSocket {
         guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else { throw SessionHostError.system("close-on-exec", errno) }
     }
 
-    public static func authenticate(_ descriptor: Int32) throws {
+    public static func authenticate(_ descriptor: Int32, ownerUID: uid_t = getuid()) throws {
         var uid: uid_t = 0; var gid: gid_t = 0
-        guard getpeereid(descriptor, &uid, &gid) == 0 else { throw SessionHostError.disconnected }
-        guard uid == getuid() else { throw SessionHostError.insecureDirectory }
+        guard getpeereid(descriptor, &uid, &gid) == 0 else {
+            let code = errno
+            if code == ENOTCONN { throw SessionHostError.disconnected }
+            throw SessionHostError.system("read peer credentials", code)
+        }
+        guard uid == ownerUID else { throw SessionHostError.insecureDirectory }
     }
 
-    public static func peerProcessID(_ descriptor: Int32) throws -> pid_t {
-        try authenticate(descriptor)
+    public static func peerProcessID(_ descriptor: Int32, ownerUID: uid_t = getuid()) throws -> pid_t {
+        try authenticate(descriptor, ownerUID: ownerUID)
         var pid: pid_t = 0
         var size = socklen_t(MemoryLayout.size(ofValue: pid))
         guard getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0,

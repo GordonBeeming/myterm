@@ -19,8 +19,17 @@ pub struct Socket {
     _lock: File,
 }
 
+pub struct Reservation {
+    path: PathBuf,
+    lock: File,
+}
+
 impl Socket {
     pub fn bind(path: &Path) -> io::Result<Self> {
+        Self::reserve(path)?.publish()
+    }
+
+    pub fn reserve(path: &Path) -> io::Result<Reservation> {
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -61,7 +70,19 @@ impl Socket {
         check(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;
 
         clear_stale_socket(path, uid, &mut lock)?;
+        Ok(Reservation {
+            path: path.to_owned(),
+            lock,
+        })
+    }
+}
 
+impl Reservation {
+    pub fn publish(self) -> io::Result<Socket> {
+        let Self { path, mut lock } = self;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Local terminal socket directory is missing"))?;
         // Publish only after persisting the staged inode's identity. If the
         // process dies before publication, the advertised path stays empty.
         let staging = StagingSocket::new(parent)?;
@@ -73,10 +94,10 @@ impl Socket {
         lock.seek(SeekFrom::Start(0))?;
         lock.write_all(&identity)?;
         lock.sync_data()?;
-        staging.publish(path)?;
+        staging.publish(&path)?;
 
-        Ok(Self {
-            path: path.to_owned(),
+        Ok(Socket {
+            path,
             identity,
             listener,
             _lock: lock,
@@ -190,10 +211,20 @@ pub struct PeerEvents(OwnedFd);
 
 impl PeerEvents {
     pub fn new(stream: &UnixStream) -> io::Result<Self> {
+        let queue = Self::queue()?;
+        queue.watch(stream)?;
+        Ok(queue)
+    }
+
+    pub fn queue() -> io::Result<Self> {
         let descriptor = unsafe { libc::kqueue() };
         check(descriptor)?;
         let queue = unsafe { OwnedFd::from_raw_fd(descriptor) };
         check(unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        Ok(Self(queue))
+    }
+
+    pub fn watch(&self, stream: &UnixStream) -> io::Result<()> {
         let source = libc::kevent {
             ident: stream.as_raw_fd() as libc::uintptr_t,
             filter: libc::EVFILT_READ,
@@ -202,11 +233,24 @@ impl PeerEvents {
             data: 0,
             udata: ptr::null_mut(),
         };
-        check(unsafe { libc::kevent(descriptor, &source, 1, ptr::null_mut(), 0, ptr::null()) })?;
-        Ok(Self(queue))
+        check(unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                &source,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            )
+        })?;
+        Ok(())
     }
 
     pub fn closed(&self) -> io::Result<bool> {
+        Ok(self.next()?.is_some_and(|(_, closed)| closed))
+    }
+
+    pub fn next(&self) -> io::Result<Option<(libc::c_int, bool)>> {
         // Darwin poll can hide a disconnect when reads are paused. EV_EOF also
         // reports it when the socket still contains bytes from the closed peer.
         let ready_now = libc::timespec {
@@ -227,18 +271,65 @@ impl PeerEvents {
         if count == -1 {
             let error = io::Error::last_os_error();
             return if error.kind() == io::ErrorKind::Interrupted {
-                Ok(false)
+                Ok(None)
             } else {
                 Err(error)
             };
         }
         if count == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let event = unsafe { event.assume_init() };
         if event.flags & libc::EV_ERROR != 0 {
             return Err(io::Error::from_raw_os_error(event.data as i32));
         }
-        Ok(event.flags & libc::EV_EOF != 0)
+        Ok(Some((
+            event.ident as libc::c_int,
+            event.flags & libc::EV_EOF != 0,
+        )))
     }
+}
+
+pub fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut length = size_of_val(&pid) as libc::socklen_t;
+    check(unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    })?;
+    if length as usize != size_of_val(&pid) || pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid local terminal peer PID",
+        ));
+    }
+    Ok(pid as u32)
+}
+
+pub type PeerAuditToken = [u32; 8];
+
+pub fn peer_audit_token(stream: &UnixStream) -> io::Result<PeerAuditToken> {
+    let mut token = PeerAuditToken::default();
+    let mut length = size_of_val(&token) as libc::socklen_t;
+    check(unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERTOKEN,
+            token.as_mut_ptr().cast(),
+            &mut length,
+        )
+    })?;
+    if length as usize != size_of_val(&token) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid local terminal peer audit token",
+        ));
+    }
+    Ok(token)
 }

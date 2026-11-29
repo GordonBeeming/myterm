@@ -1,16 +1,21 @@
-use crate::checkpoint_stream::{LiveTerminalState, SnapshotDelivery};
+use crate::checkpoint_stream::{
+    LiveTerminalState, SnapshotDelivery, REPLAY_GAP, REPLAY_GEOMETRY, REPLAY_OUTPUT,
+};
 use crate::session::{check, LaunchOptions, Session, Shell, StoppingShell};
-use crate::socket::{PeerEvents, Socket};
+use crate::socket::PeerEvents;
+#[cfg(test)]
+use crate::socket::Socket;
 use myterm_terminal_state::{Geometry, MAXIMUM_CHECKPOINT_BYTES};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+#[cfg(test)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const MAX_SESSIONS: usize = 64;
-const MAX_CONNECTIONS: usize = 128;
+pub(crate) const MAX_CONNECTIONS: usize = 128;
 const FD_HEADROOM: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_USED_IDENTIFIERS: usize = 65_536;
@@ -38,70 +43,96 @@ const CHECKPOINT_ATTACH: u8 = 12;
 const CHECKPOINT_APPLIED: u8 = 13;
 const STOP_SESSION: u8 = 14;
 const QUERY_CONTROL: u8 = 15;
+const CAPABILITIES: u8 = 16;
+const REPLAY_LAUNCH: u8 = 17;
+const REPLAY_ATTACH: u8 = 18;
+const RESUME: u8 = 19;
+const REPLAY_CAPABILITY: &[u8] = b"terminal-replay-v1";
 const READY: u8 = 0x81;
 const OUTPUT: u8 = 0x82;
 const END: u8 = 0x83;
 const CONTROL: u8 = 0x84;
 const CONTROL_REJECTED: u8 = 0x85;
 const GEOMETRY: u8 = 0x88;
+const CAPABILITIES_REPLY: u8 = 0x89;
+const SEQUENCE_SIZE: usize = 8;
 const GEOMETRY_FRAME_SIZE: usize = HEADER_SIZE + 4;
 const CONTROL_FRAME_SIZE: usize = HEADER_SIZE + 25;
 
 type Identifier = [u8; 16];
 const NO_OWNER: Identifier = [0; 16];
 
-pub struct Server<Authenticate> {
-    socket: Socket,
-    authenticate: Authenticate,
+pub struct Server {
+    #[cfg(test)]
+    socket: Option<TestSocket>,
     shell: Shell,
     sessions: HashMap<Identifier, ManagedSession>,
-    used_identifiers: HashSet<Identifier>,
+    used_identifiers: HashMap<Identifier, Option<EndedSession>>,
     connections: BTreeMap<RawFd, Connection>,
     stopping_shells: Vec<StoppingShell>,
     descriptor_budget: usize,
     accept_retry_at: Option<Instant>,
 }
 
-impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
-    pub fn bind(path: &Path, authenticate: Authenticate, shell: Shell) -> io::Result<Self> {
+struct EndedSession {
+    reason: String,
+    final_sequence: Option<u64>,
+}
+
+#[cfg(test)]
+struct TestSocket {
+    socket: Socket,
+    authenticate: Box<dyn Fn(&UnixStream) -> io::Result<()> + Send>,
+}
+
+impl Server {
+    #[cfg(test)]
+    pub fn bind(
+        path: &Path,
+        authenticate: impl Fn(&UnixStream) -> io::Result<()> + Send + 'static,
+        shell: Shell,
+    ) -> io::Result<Self> {
+        let mut server = Self::new(shell)?;
+        server.socket = Some(TestSocket {
+            socket: Socket::bind(path)?,
+            authenticate: Box::new(authenticate),
+        });
+        Ok(server)
+    }
+
+    pub fn new(shell: Shell) -> io::Result<Self> {
         Ok(Self {
             descriptor_budget: descriptor_budget()?,
-            socket: Socket::bind(path)?,
-            authenticate,
+            #[cfg(test)]
+            socket: None,
             shell,
             sessions: HashMap::new(),
-            used_identifiers: HashSet::new(),
+            used_identifiers: HashMap::new(),
             connections: BTreeMap::new(),
             stopping_shells: Vec::new(),
             accept_retry_at: None,
         })
     }
 
-    pub fn run(&mut self, stopping: impl Fn() -> bool) -> io::Result<()> {
-        while !stopping() {
-            let wait = if self.connections.is_empty()
-                && self.sessions.is_empty()
-                && self.stopping_shells.is_empty()
-            {
-                // Bound the missed wakeup if a signal arrives just before poll.
-                1_000
-            } else {
-                100
-            };
-            self.step(wait)?;
-        }
-        Ok(())
+    #[cfg(test)]
+    pub fn step(&mut self, wait: libc::c_int) -> io::Result<()> {
+        self.step_with_control(wait, [None, None]).map(|_| ())
     }
 
-    pub fn step(&mut self, wait: libc::c_int) -> io::Result<()> {
-        let (listener, wait) = match self.accept_retry_at {
-            Some(retry) if retry > Instant::now() => {
-                let delay = retry.saturating_duration_since(Instant::now());
-                (-1, wait.min(delay.as_millis() as i32 + 1))
-            }
-            _ => (self.socket.listener.as_raw_fd(), wait),
-        };
-        let mut descriptors = vec![poll_descriptor(listener, libc::POLLIN)];
+    pub fn step_with_control(
+        &mut self,
+        wait: libc::c_int,
+        controls: [Option<RawFd>; 2],
+    ) -> io::Result<[i16; 2]> {
+        #[cfg(test)]
+        let listener = self.test_listener();
+        #[cfg(not(test))]
+        let listener = -1;
+        let mut descriptors = vec![
+            poll_descriptor(listener, libc::POLLIN),
+            poll_descriptor(controls[0].unwrap_or(-1), libc::POLLIN),
+            poll_descriptor(controls[1].unwrap_or(-1), libc::POLLIN),
+        ];
         let connections: Vec<_> = self.connections.keys().copied().collect();
         descriptors.extend(self.connections.values().map(Connection::poll_descriptor));
         let session_offset = descriptors.len();
@@ -132,12 +163,17 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
             )
         }) {
             if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(());
+                return Ok([0, 0]);
             }
             return Err(error);
         }
 
-        for (fd, descriptor) in connections.into_iter().zip(&descriptors[1..session_offset]) {
+        // Process the frontend lease before servicing any borrowed sockets.
+        let controls = [descriptors[1].revents, descriptors[2].revents];
+        if controls != [0, 0] {
+            return Ok(controls);
+        }
+        for (fd, descriptor) in connections.into_iter().zip(&descriptors[3..session_offset]) {
             if let Some(mut client) = self.connections.remove(&fd) {
                 match self.update_connection(&mut client, descriptor.revents) {
                     Ok(true) => {
@@ -158,7 +194,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                     Ok(false) => {}
                     Err(error) => {
                         eprintln!("Local terminal session {id:x?} failed: {error}");
-                        self.finish_session(id, "Terminal session failed");
+                        self.finish_session(id, "Terminal session failed", None);
                         self.stopping_shells.push(session.pty.begin_stop());
                     }
                 }
@@ -166,51 +202,93 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         }
         reap_shells(&mut self.stopping_shells);
 
-        if descriptors[0].revents & libc::POLLIN != 0 {
-            self.accept()?;
+        #[cfg(test)]
+        self.accept_test_client(descriptors[0].revents)?;
+        Ok([0, 0])
+    }
+
+    #[cfg(test)]
+    fn test_listener(&self) -> RawFd {
+        if !self.accepts_connections() {
+            return -1;
         }
-        if descriptors[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        self.socket
+            .as_ref()
+            .map_or(-1, |test| test.socket.listener.as_raw_fd())
+    }
+
+    #[cfg(test)]
+    fn accept_test_client(&mut self, events: i16) -> io::Result<()> {
+        if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             return Err(io::Error::other("Local terminal listener failed"));
+        }
+        if events & libc::POLLIN != 0 {
+            if let Some(test) = &self.socket {
+                match test.socket.listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(error) = (test.authenticate)(&stream) {
+                            eprintln!("Rejected local terminal peer: {error}");
+                            send_rejection(stream, "Untrusted local terminal client");
+                        } else {
+                            self.admit(stream, std::process::id());
+                        }
+                    }
+                    Err(error) => self.accept_error(error)?,
+                }
+            }
         }
         Ok(())
     }
 
-    fn accept(&mut self) -> io::Result<()> {
-        let (stream, _) = match self.socket.listener.accept() {
-            Ok(pair) => pair,
-            Err(error) => return self.accept_error(error),
-        };
+    pub fn is_idle(&self) -> bool {
+        self.sessions.is_empty() && self.stopping_shells.is_empty() && self.connections.is_empty()
+    }
+
+    pub fn disconnect_clients(&mut self) {
+        self.connections.clear();
+    }
+
+    pub fn accepts_connections(&self) -> bool {
+        self.accept_retry_at
+            .is_none_or(|retry| Instant::now() >= retry)
+    }
+
+    pub fn defer_accept(&mut self) {
+        self.accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+    }
+
+    pub fn admit(&mut self, stream: UnixStream, server_pid: u32) {
         if let Err(error) = stream.set_nonblocking(true) {
             eprintln!("Could not configure local terminal client socket: {error}");
-            return Ok(());
-        }
-        if let Err(error) = (self.authenticate)(&stream) {
-            eprintln!("Rejected local terminal peer: {error}");
-            send_rejection(stream, "Untrusted local terminal client");
-            return Ok(());
+            return;
         }
         if !self.can_admit(self.sessions.len(), self.connections.len() + 1) {
             send_rejection(stream, "Local terminal connection limit reached");
-            return Ok(());
+            return;
         }
         let fd = stream.as_raw_fd();
-        match Connection::new(stream) {
+        match Connection::new(stream, server_pid) {
             Ok(client) => {
                 self.accept_retry_at = None;
                 self.connections.insert(fd, client);
             }
-            Err(error) if descriptor_exhausted(&error) => self.accept_error(error)?,
+            Err(error) if descriptor_exhausted(&error) => {
+                // The descriptor budget normally reserves space for this queue.
+                // A lower kernel limit may still reject the connection.
+                self.defer_accept();
+                eprintln!("Local terminal listener is temporarily out of descriptors: {error}");
+            }
             Err(error) => eprintln!("Could not initialize local terminal client: {error}"),
         }
-        Ok(())
     }
 
+    #[cfg(test)]
     fn accept_error(&mut self, error: io::Error) -> io::Result<()> {
         if descriptor_exhausted(&error) {
             if self.accept_retry_at.is_none() {
                 eprintln!("Local terminal listener is temporarily out of descriptors: {error}");
             }
-            self.accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+            self.defer_accept();
             return Ok(());
         }
         if retryable(&error) || error.kind() == io::ErrorKind::ConnectionAborted {
@@ -224,7 +302,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
     }
 
     fn update_connection(&mut self, client: &mut Connection, events: i16) -> io::Result<bool> {
-        if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+        if events & (libc::POLLERR | libc::POLLNVAL) != 0
             || (client.input_blocked && client.peer_events.closed()?)
         {
             return Ok(false);
@@ -240,7 +318,10 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                 return Ok(false);
             }
             self.parse_messages(client);
-            if !client.input_blocked && client.closing.is_none() && events & libc::POLLIN != 0 {
+            if !client.input_blocked
+                && client.closing.is_none()
+                && events & (libc::POLLIN | libc::POLLHUP) != 0
+            {
                 let mut bytes = [0; READ_SIZE];
                 match client.stream.read(&mut bytes) {
                     Ok(0) => return Ok(false),
@@ -330,7 +411,34 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         if kind == QUERY_CONTROL {
             return self.query_control(client, payload);
         }
-        let (attachment, launch) = Attachment::parse(kind, payload)?;
+        if kind == CAPABILITIES {
+            if payload != REPLAY_CAPABILITY {
+                return Err(io::Error::other("Incompatible terminal replay capability"));
+            }
+            client.replay_negotiated = true;
+            client.queue(CAPABILITIES_REPLY, REPLAY_CAPABILITY);
+            return Ok(());
+        }
+        let (wire_kind, after, payload) = match kind {
+            REPLAY_LAUNCH | REPLAY_ATTACH | RESUME if !client.replay_negotiated => {
+                return Err(io::Error::other(
+                    "Negotiate terminal replay before attaching",
+                ));
+            }
+            REPLAY_LAUNCH => (CHECKPOINT_LAUNCH, None, payload),
+            REPLAY_ATTACH => (CHECKPOINT_ATTACH, None, payload),
+            RESUME if payload.len() == 32 + SEQUENCE_SIZE => {
+                let (ids, tail) = payload.split_at(32);
+                let sequence = tail
+                    .try_into()
+                    .map_err(|_| io::Error::other("Invalid terminal replay sequence"))?;
+                (CHECKPOINT_ATTACH, Some(u64::from_be_bytes(sequence)), ids)
+            }
+            RESUME => return Err(io::Error::other("Invalid terminal resume request")),
+            _ => (kind, None, payload),
+        };
+        let replay = matches!(kind, REPLAY_LAUNCH | REPLAY_ATTACH | RESUME);
+        let (attachment, launch) = Attachment::parse(wire_kind, payload)?;
         let id = attachment.session;
         // Reserve a separate command socket even when the workspace fills its
         // attachment budget and the controller's input queue is stalled.
@@ -346,7 +454,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                     "A terminal session with this identifier is already running",
                 ));
             }
-            if self.used_identifiers.contains(&id) {
+            if self.used_identifiers.contains_key(&id) {
                 return Err(io::Error::other(
                     "This terminal session identifier has already ended",
                 ));
@@ -367,6 +475,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                 .as_ref()
                 .map(|terminal| self.prepare_snapshot(terminal))
                 .transpose()?;
+            let readiness = options.readiness_marker().map(ShellReadiness::new);
             let pty = self.shell.start(options).map_err(|error| {
                 eprintln!("Could not start local terminal shell {id:x?}: {error}");
                 io::Error::other("Could not start terminal shell. Check the configured shell and working directory.")
@@ -379,13 +488,24 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                     pending_input: VecDeque::new(),
                     reply_overflow_logged: false,
                     state,
+                    readiness,
                 },
             );
-            self.used_identifiers.insert(id);
+            self.used_identifiers.insert(id, None);
             snapshot
         } else {
             None
         };
+        if let Some(after) = after {
+            if let Some(Some(ended)) = self.used_identifiers.get(&id) {
+                // The owner retains exit metadata, but releases the output ring with the PTY.
+                return Err(io::Error::other(if ended.final_sequence == Some(after) {
+                    ended.reason.as_str()
+                } else {
+                    REPLAY_GAP
+                }));
+            }
+        }
         let session = self
             .sessions
             .get(&id)
@@ -393,8 +513,27 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                 session.controller.is_legacy() == attachment.client.is_none()
                     && session.state.is_some() == attachment.checkpoint
             })
-            .ok_or_else(|| io::Error::other("No live terminal session matches this identifier"))?;
-        let snapshot = if let Some(snapshot) = initial_snapshot {
+            .ok_or_else(|| {
+                io::Error::other(if after.is_some() {
+                    REPLAY_GAP
+                } else {
+                    "No live terminal session matches this identifier"
+                })
+            })?;
+        let replay_frames = if let Some(after) = after {
+            let mut frames = VecDeque::new();
+            let state = session
+                .state
+                .as_ref()
+                .ok_or_else(|| io::Error::other(REPLAY_GAP))?;
+            let sequence = state.queue_replay(after, &mut frames)?;
+            Some((sequence, frames))
+        } else {
+            None
+        };
+        let snapshot = if replay_frames.is_some() {
+            None
+        } else if let Some(snapshot) = initial_snapshot {
             Some(snapshot)
         } else {
             session
@@ -413,13 +552,28 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
             self.connections.remove(&fd);
         }
         client.attachment = Some(attachment);
+        client.sequenced = replay;
         let mut identity = [0; 9];
-        identity[..4].copy_from_slice(&std::process::id().to_be_bytes());
+        identity[..4].copy_from_slice(&client.server_pid.to_be_bytes());
         identity[4..8].copy_from_slice(&session.pty.child.id().to_be_bytes());
         identity[8] = u8::from(attachment.checkpoint);
+        if replay
+            && session
+                .readiness
+                .as_ref()
+                .is_some_and(ShellReadiness::complete)
+        {
+            identity[8] |= 2;
+        }
         client.queue(READY, &identity[..8 + usize::from(attachment.checkpoint)]);
         if attachment.client.is_some() {
             client.control(CONTROL, self.control_state(attachment, Some(client)));
+        }
+        if let Some((sequence, mut frames)) = replay_frames {
+            let mut delivery = std::mem::take(&mut client.outgoing);
+            delivery.append(&mut frames);
+            client.replay = delivery;
+            client.checkpoint_ack = Some((sequence, Instant::now() + CHECKPOINT_TIMEOUT));
         }
         if let Some((sequence, bytes)) = snapshot {
             client.snapshot = Some(SnapshotDelivery::new(
@@ -485,10 +639,12 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
     }
 
     fn stop_session(&mut self, client: &mut Connection, id: Identifier) {
+        let mut final_sequence = None;
         if let Some(session) = self.sessions.remove(&id) {
+            final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
             self.stopping_shells.push(session.pty.begin_stop());
         }
-        self.finish_session(id, "Terminal session stopped");
+        self.finish_session(id, "Terminal session stopped", final_sequence);
         client.end("Terminal session stopped");
     }
 
@@ -502,6 +658,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         if let Some((sequence, _)) = client.checkpoint_ack {
             if kind == CHECKPOINT_APPLIED
                 && client.snapshot.is_none()
+                && client.replay.is_empty()
                 && payload == sequence.to_be_bytes()
             {
                 client.checkpoint_ack = None;
@@ -558,10 +715,14 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                     geometry.columns * geometry.cell_width,
                     geometry.rows * geometry.cell_height,
                 )?;
-                state.resize(geometry)?;
-                client.queue_bounded(GEOMETRY, payload);
+                state.resize(geometry, payload)?;
+                let sequenced = state
+                    .last_event()
+                    .ok_or_else(|| io::Error::other(REPLAY_GAP))?
+                    .to_vec();
+                client.queue_checkpoint_geometry(payload, &sequenced);
                 for viewer in self.active_attachments(id) {
-                    viewer.queue_bounded(GEOMETRY, payload);
+                    viewer.queue_checkpoint_geometry(payload, &sequenced);
                 }
             }
             (TAKE_CONTROL | RELEASE_CONTROL, _, Some(requester)) => {
@@ -636,7 +797,12 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 || status.is_some() {
             let drained = self.read_output(id, session)?;
             if let Some(status) = status.filter(|_| drained) {
-                self.finish_session(id, &format!("Terminal shell ended ({status})"));
+                let final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
+                self.finish_session(
+                    id,
+                    &format!("Terminal shell ended ({status})"),
+                    final_sequence,
+                );
                 return Ok(false);
             }
         }
@@ -653,6 +819,9 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
             match session.pty.master.read(&mut bytes[..capacity]) {
                 Ok(0) => return Ok(true),
                 Ok(count) => {
+                    if let Some(readiness) = &mut session.readiness {
+                        readiness.observe(&bytes[..count]);
+                    }
                     if let Some(state) = &mut session.state {
                         let budget = (MAX_QUEUE + MAX_PENDING_REPLIES)
                             .saturating_sub(session.pending_input.len());
@@ -666,8 +835,20 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                             session.reply_overflow_logged = true;
                         }
                     }
+                    let packet = &bytes[..count];
+                    let sequenced = session
+                        .state
+                        .as_ref()
+                        .and_then(LiveTerminalState::last_event);
                     for client in self.active_attachments(id) {
-                        let packet = &bytes[..count];
+                        let (kind, packet) = if client.sequenced {
+                            (
+                                REPLAY_OUTPUT,
+                                sequenced.ok_or_else(|| io::Error::other(REPLAY_GAP))?,
+                            )
+                        } else {
+                            (OUTPUT, packet)
+                        };
                         let reserve = if client
                             .attachment
                             .is_some_and(|active| active.client.is_some())
@@ -678,7 +859,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                         };
                         if client.outgoing.len() + HEADER_SIZE + packet.len() <= MAX_QUEUE - reserve
                         {
-                            client.queue(OUTPUT, packet);
+                            client.queue(kind, packet);
                         } else {
                             client.end("Local terminal output fell behind. Reattach to continue.");
                         }
@@ -713,7 +894,11 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                 } else {
                     MAX_QUEUE - CONTROL_RESERVE
                 };
-                READ_SIZE.min(ceiling.saturating_sub(client.outgoing.len() + HEADER_SIZE))
+                READ_SIZE.min(ceiling.saturating_sub(
+                    client.outgoing.len()
+                        + HEADER_SIZE
+                        + usize::from(client.sequenced) * SEQUENCE_SIZE,
+                ))
             })
     }
 
@@ -723,14 +908,20 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         })
     }
 
-    fn finish_session(&mut self, id: Identifier, message: &str) {
+    fn finish_session(&mut self, id: Identifier, message: &str, final_sequence: Option<u64>) {
+        if let Some(ended) = self.used_identifiers.get_mut(&id) {
+            *ended = Some(EndedSession {
+                reason: message.to_owned(),
+                final_sequence,
+            });
+        }
         for client in self.active_attachments(id) {
             client.end(message);
         }
     }
 }
 
-impl<Authenticate> Drop for Server<Authenticate> {
+impl Drop for Server {
     fn drop(&mut self) {
         self.stopping_shells.extend(
             self.sessions
@@ -746,7 +937,7 @@ impl<Authenticate> Drop for Server<Authenticate> {
     }
 }
 
-fn descriptor_budget() -> io::Result<usize> {
+pub(crate) fn descriptor_budget() -> io::Result<usize> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) })?;
     let limit = unsafe { limit.assume_init() };
@@ -769,6 +960,38 @@ struct ManagedSession {
     pending_input: VecDeque<u8>,
     reply_overflow_logged: bool,
     state: Option<LiveTerminalState>,
+    readiness: Option<ShellReadiness>,
+}
+
+struct ShellReadiness {
+    marker: Vec<u8>,
+    matched: usize,
+}
+
+impl ShellReadiness {
+    fn new(marker: Vec<u8>) -> Self {
+        Self { marker, matched: 0 }
+    }
+
+    fn complete(&self) -> bool {
+        self.matched == self.marker.len()
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.complete() {
+            return;
+        }
+        for byte in bytes {
+            if *byte == self.marker[self.matched] {
+                self.matched += 1;
+                if self.complete() {
+                    return;
+                }
+            } else {
+                self.matched = usize::from(*byte == self.marker[0]);
+            }
+        }
+    }
 }
 
 struct Controller {
@@ -874,6 +1097,7 @@ impl Attachment {
 
 struct Connection {
     stream: UnixStream,
+    server_pid: u32,
     peer_events: PeerEvents,
     incoming: Vec<u8>,
     outgoing: VecDeque<u8>,
@@ -882,16 +1106,20 @@ struct Connection {
     observed_control: Option<[u8; 25]>,
     handshake_deadline: Instant,
     snapshot: Option<SnapshotDelivery>,
+    replay: VecDeque<u8>,
+    replay_negotiated: bool,
+    sequenced: bool,
     checkpoint_ack: Option<(u64, Instant)>,
     closing: Option<Instant>,
     tail_geometry: bool,
 }
 
 impl Connection {
-    fn new(stream: UnixStream) -> io::Result<Self> {
+    fn new(stream: UnixStream, server_pid: u32) -> io::Result<Self> {
         Ok(Self {
             peer_events: PeerEvents::new(&stream)?,
             stream,
+            server_pid,
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
             input_blocked: false,
@@ -899,6 +1127,9 @@ impl Connection {
             observed_control: None,
             handshake_deadline: Instant::now() + HANDSHAKE_TIMEOUT,
             snapshot: None,
+            replay: VecDeque::new(),
+            replay_negotiated: false,
+            sequenced: false,
             checkpoint_ack: None,
             closing: None,
             tail_geometry: false,
@@ -917,7 +1148,7 @@ impl Connection {
     }
 
     fn has_pending_frames(&self) -> bool {
-        self.snapshot.is_some() || !self.outgoing.is_empty()
+        self.snapshot.is_some() || !self.replay.is_empty() || !self.outgoing.is_empty()
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -926,6 +1157,10 @@ impl Connection {
                 return Ok(());
             }
             self.snapshot = None;
+        }
+        flush(&mut self.replay, &mut self.stream)?;
+        if !self.replay.is_empty() {
+            return Ok(());
         }
         flush(&mut self.outgoing, &mut self.stream)
     }
@@ -953,6 +1188,14 @@ impl Connection {
         self.queue_bounded(GEOMETRY, geometry);
     }
 
+    fn queue_checkpoint_geometry(&mut self, legacy: &[u8], sequenced: &[u8]) {
+        if self.sequenced {
+            self.queue_bounded(REPLAY_GEOMETRY, sequenced);
+        } else {
+            self.queue_bounded(GEOMETRY, legacy);
+        }
+    }
+
     fn queue_bounded(&mut self, kind: u8, bytes: &[u8]) {
         if self.outgoing.len() + HEADER_SIZE + bytes.len() > MAX_QUEUE {
             self.end("Local terminal output fell behind. Reattach to continue.");
@@ -974,7 +1217,7 @@ impl Connection {
     }
 }
 
-fn send_rejection(mut stream: UnixStream, message: &str) {
+pub(crate) fn send_rejection(mut stream: UnixStream, message: &str) {
     let mut outgoing = VecDeque::new();
     queue_frame(&mut outgoing, END, message.as_bytes());
     if let Err(error) = flush(&mut outgoing, &mut stream) {

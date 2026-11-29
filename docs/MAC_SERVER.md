@@ -1,0 +1,142 @@
+# Install a standalone MyTerm server on macOS
+
+The standalone server targets Apple silicon Macs running macOS 26 or later. The manager copies the signed server and its own executable to the selected instance’s installation directory. You can remove the app or unmount the DMG after installation. A separate name gives each instance its own local socket, state directory, and enrollment identity.
+
+## Get the installer
+
+Homebrew verifies the release DMG against the SHA-256 in the MyTerm cask. If you already installed MyTerm this way, the manager is at `/Applications/myterm.app/Contents/MacOS/MyTermServerManager`.
+
+For a Mac without the app, download its Apple silicon DMG from [MyTerm releases](https://github.com/GordonBeeming/myterm/releases). Verify its signature against the pinned MyTerm publisher and check Gatekeeper’s verdict before mounting it. Gatekeeper should report `source=Notarized Developer ID`.
+
+```bash
+dmg="$PWD/myterm-VERSION-aarch64.dmg"
+publisher='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "89DBN36T4T"'
+
+/usr/bin/codesign --verify --strict -R "=$publisher and identifier \"com.gordonbeeming.myterm.dmg\"" "$dmg" &&
+  /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg" &&
+  /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen "$dmg"
+```
+
+Use the mount path printed by `hdiutil` when setting `app`. Verify the app’s signing identity and notarization before running its manager.
+
+```bash
+app="/Volumes/MyTerm/myterm.app"
+/usr/bin/codesign --verify --deep --strict -R "=$publisher and identifier \"com.gordonbeeming.myterm\"" "$app" &&
+  /usr/sbin/spctl --assess --type execute --verbose=2 "$app"
+```
+
+The app’s signed manifest records the release version, build, channel, and SHA-256 of the server and manager. The installer checks both copied executables against those hashes and their Developer ID signatures.
+
+## Personal setup
+
+Run these commands as the account that will own the server. Use `--startup login` to run from login to logout. For manual startup, run the server in the foreground, including from an SSH session, or use `start` from a logged-in desktop.
+
+```bash
+installer="$app/Contents/MacOS/MyTermServerManager"
+installation="$("$installer" install --instance personal --startup manual)"
+manager="$(python3 -c '
+import json
+import sys
+from urllib.parse import unquote, urlsplit
+
+print(unquote(urlsplit(json.load(sys.stdin)["manager"]).path))
+' <<< "$installation")"
+printf '%s\n' "$manager"
+```
+
+The JSON result contains the installed manager, server executable, state directory, and local socket. The example uses Python 3 to decode the manager’s file URL into a path. In each new terminal, set `manager` to the path printed by the example.
+
+```bash
+"$manager" run --instance personal
+# In another terminal
+"$manager" status --instance personal
+```
+
+Installation is local. Enrollment and connection paths are separate operations. Use the instance’s own state directory with the installed Rust executable’s `enrollment` commands. The `enrollment key-access` operation checks existing local credentials without revealing them.
+
+## Update a running instance
+
+Use the manager from the verified destination release. It stages the sealed payload, checks readiness against the running session owner, and replaces the frontend. Supported terminal sessions stay on their owner and reconnect automatically. Review the selected version and activation message with the new installed manager’s `status` command.
+
+```bash
+new_app="/Volumes/MyTerm/myterm.app"
+"$new_app/Contents/MacOS/MyTermServerManager" update --instance personal --source-app "$new_app"
+```
+
+Use `--channel beta` or `--channel stable` to switch channels. An older release needs an explicit channel switch and compatibility with the live owner. While a personal instance with automatic updates enabled is running, launchd checks its selected channel hourly. An update activates while its terminal sessions are busy. Pinned, managed, and `--no-auto-update` instances use the explicit update command. Legacy sessions stay on their existing server until they finish. A repair status means the manager could not safely restore the previous frontend. Keep the session owner running and retry `update` with a compatible verified release.
+
+Homebrew activates Stable server releases against a recorded bundled-server baseline. If it encounters an older live server with no recorded channel, use the desktop updater from that installed release or select a verified release explicitly. The existing server continues serving while its release is unknown.
+
+For a bundled workspace profile in a signed rehearsal, use the destination manager with `update-bundled --namespace "$workspace_profile" --current-app "$old_app" --source-app "$new_app"`. The workspace profile is the directory ending in `myterm/rust-terminal/workspaces`. Both apps must pass the production signature and notarization checks.
+
+## Managed unattended setup
+
+Choose an existing non-root account that can access the workspace files. Verify and mount the DMG read-only as above. For administrator setup, run the manager from that verified mount. Keep the DMG mounted until setup completes.
+
+```bash
+installer="$app/Contents/MacOS/MyTermServerManager"
+manifest="$app/Contents/Resources/MyTermServerManifest.json"
+manager_sha="$(/usr/bin/shasum -a 256 "$installer")"
+test "${manager_sha%% *}" = "$(/usr/bin/plutil -extract managerSHA256 raw "$manifest")" &&
+  /usr/bin/codesign --verify --strict -R "=$publisher and identifier \"com.gordonbeeming.myterm.server-manager\"" "$installer" &&
+  sudo -n "$installer" install --owner serveruser --instance build --startup unattended
+```
+
+Use `--owner serveruser` on subsequent administrator commands for that instance. An unattended server starts from system launchd under the selected account. The Mac must be awake and the required storage unlocked. Managed automatic activation is disabled. To pin the instance, add `--pin VERSION` and use the version of the verified release being installed.
+
+Managed unattended startup currently supports local operation. Use of enrolled credentials in this mode requires a supported noninteractive Keychain backend. Startup fails with a credential repair message when file-backed enrollment keys are present.
+
+## Stop, repair, or remove an instance
+
+| Action | Command |
+| --- | --- |
+| Stop until the next start or scheduled startup | `stop --instance personal` |
+| Turn off automatic startup | `disable --instance personal` |
+| Restore a missing or damaged payload from the same verified release | `repair --instance personal --action payload --source-app "$app"` |
+| Restore private permissions on the instance’s state and socket directories | `repair --instance personal --action permissions` |
+| Enable and retry a startup registration | `repair --instance personal --action startup` |
+| Recheck access after restoring the original credentials | `repair --instance personal --action credentials` |
+| Remove the server and keep its state and keys | `uninstall --instance personal` |
+| Remove the server and erase its state and keys | `uninstall --instance personal --erase` |
+
+Use the installed manager while its payload is available. Stop the instance before repairing an existing damaged executable. A running server can have live terminals, so stop, disable, and uninstall require `--confirm-stop` before ending them.
+
+To retry an interrupted uninstall or erase state after uninstall removed the payload, use the manager from a verified release outside the instance directory. Use the original instance name. Reinstalling with retained keys requires the same channel and a release at least as recent as the one removed. Finish any interrupted erase before reinstalling.
+
+Reinstalling with retained state also preserves the prior update policy unless you pass a policy option. Use `install --reset-update-policy` to clear the previous pin and restore the default. Automatic activation is enabled for personal instances and disabled for managed instances. Pass the reset flag on its own, without `--pin` or `--no-auto-update`.
+
+## Verification
+
+Run `swift test --filter MacServerManagerTests` from the repository for isolated installation, state retention, and repair checks. With a signed, notarized release DMG, run `bash script/test_macos_server_install.sh /absolute/path/to/release.dmg`. The script installs two disposable instances, unmounts the DMG before startup, and checks the process identities, update pin, and state retention. For managed startup, also verify the selected non-root execution UID, logout, and reboot on the target macOS version.
+
+### Signed headless upgrade rehearsal
+
+Use a non-root test account on an Apple silicon Mac and two independently signed, notarized releases that support terminal handoff. Set `old_app` and `new_app` to the verified app paths. The first command installs two disposable manual instances and compiles a test client with the primary instance’s socket path built in.
+
+```bash
+trial="$(mktemp -d)/upgrade"
+python3 script/test_macos_headless_upgrade.py prepare "$trial" "$old_app"
+```
+
+Have the release signer inspect the generated `main.swift` and sign its `probe` executable for the printed disposable socket. Set `signing_identity` to MyTerm’s Developer ID Application identity. Keep the signed probe in the private trial directory.
+
+```bash
+/usr/bin/codesign --force --sign "$signing_identity" --identifier com.gordonbeeming.myterm \
+  --options runtime "$trial/probe"
+python3 script/test_macos_headless_upgrade.py run "$trial" "$old_app" "$new_app"
+```
+
+The test launches a foreground counter in a real PTY. To test rollback, it briefly pauses the original frontend while the updater reaches the switching phase, denies execute permission to the staged candidate manager, then resumes the frontend. The session owner and its PTY continue running. The test clears the startup fault before retrying the upgrade. On exit it removes the signed probe and uninstalls both test instances. If the rehearsal stops before cleanup finishes, run `python3 script/test_macos_headless_upgrade.py cleanup "$trial" "$old_app"`. The private trial record identifies the frontend and ACL so cleanup can resume.
+
+`evidence.json` records process identities, ordered replay, a native scrollback checkpoint, input acknowledgment and the neighboring instance’s pin. Enrollment evidence covers locally generated authority keys and key access. The rehearsal uses the signed native socket, manual startup, and same-user policy settings. Administrator-owned unattended startup and live account enrollment require separate checks.
+
+### Signed Homebrew upgrade rehearsal
+
+On an Apple silicon Mac with Homebrew, Xcode command-line tools, and a logged-in user, use two independently signed and notarized Stable releases that support bundled server activation. This runs the production cask’s postflight in a disposable Homebrew prefix and workspace profile. The postflight reads the account’s real MyTerm update preferences. Use a test account with automatic checks enabled and no server pin. The rehearsal checks that policy without changing it.
+
+```bash
+bash script/test_homebrew_upgrade.sh --live-server \
+  "$previous_version" "$previous_dmg" "$candidate_version" "$candidate_dmg"
+```
+
+The test alters a copy of the candidate’s sealed manifest and checks that the signed updater rejects it. It then verifies that Homebrew starts the new frontend and keeps the original session owner running. This test runs the server without desktop clients or terminal sessions. Open `signed-live.log` in the printed temporary directory for the versions and PIDs. The Homebrew logs and any failure details are in the same directory. Omit `--live-server` to verify package replacement and state retention from the published legacy DMG.

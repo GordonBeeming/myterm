@@ -1,6 +1,7 @@
 @testable import MyTerm
 import Foundation
 import MyTermCore
+import MyTermUpdating
 import XCTest
 
 @MainActor
@@ -127,6 +128,160 @@ final class UpdateControllerTests: XCTestCase {
                                         environment: ["MYTERM_USER_DEFAULTS_SUITE": suite])
         XCTAssertEqual(restored.lastCheckedAt, beta.lastCheckedAt)
         XCTAssertEqual(restored.skippedVersion, AppVersion("0.0.12"))
+    }
+
+    func testUsualCheckActivatesThePersonalServerWithoutPreparingAnAppRestart() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let json = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        var activated: [String] = []
+        let controller = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in json },
+            serverActivation: { request in
+                guard case .download(let release, _) = request else { return nil }
+                activated.append(release.tag)
+                return "Local server 0.69 activated."
+            })
+        await controller.checkIfDue()
+        XCTAssertEqual(activated, ["v0.69"])
+        XCTAssertEqual(controller.serverUpdateStatus, "Local server 0.69 activated.")
+        XCTAssertFalse(controller.canRestartAfterUpdate)
+    }
+
+    func testFailedPersonalServerUpdateWaitsForExplicitRetry() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        let prefs = try defaults()
+        var attempts: [Bool] = []
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: prefs, now: { clock }, fetch: { _ in data },
+            serverActivation: { request in
+                guard case .download(_, let automatic) = request else { return nil }
+                attempts.append(automatic)
+                if automatic { throw MacServerActivationRejection("The verified release failed startup.") }
+                return "Local server activated."
+            })
+        await updater.checkIfDue()
+        XCTAssertTrue(updater.canRetryServerUpdate)
+        clock += UpdateController.checkInterval + 1
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, [true])
+
+        await updater.retryServerUpdate()
+        XCTAssertEqual(attempts, [true, false])
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server activated.")
+    }
+
+    func testTransientServerDownloadRetriesOnTheNextHourlyPoll() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        let prefs = try defaults()
+        var attempts: [Bool] = []
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: prefs, now: { clock }, fetch: { _ in data },
+            serverActivation: { request in
+                guard case .download(_, let automatic) = request else { return nil }
+                attempts.append(automatic)
+                if attempts.count == 1 { throw URLError(.timedOut) }
+                return "Local server activated."
+            })
+        await updater.checkIfDue()
+        XCTAssertTrue(updater.canRetryServerUpdate)
+        clock += 60 * 60 - 1
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, [true])
+
+        clock += 2
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, [true, true])
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server activated.")
+    }
+
+    func testSelectingBetaDoesNotAutomaticallySwitchTheRunningServer() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69-beta/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        [{"tag_name":"v0.69-beta","prerelease":true,"draft":false,
+        "html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69-beta",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}]
+        """.utf8)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
+            serverActivation: { request in
+                if case .download = request { XCTFail("Changing feed selection must not change the running server") }
+                return nil
+            })
+        updater.selectChannel(.beta)
+        await updater.checkIfDue()
+        XCTAssertEqual(updater.status.release?.tag, "v0.69-beta")
+    }
+
+    func testStartupSynchronizationKeepsAnUnresolvedRecoveryRetry() async throws {
+        let data = releaseJSON(tag: "v0.68")
+        var recoveryAttempts = 0
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
+            serverActivation: { request in
+                guard case .recover = request else { return nil }
+                recoveryAttempts += 1
+                if recoveryAttempts == 1 { throw CocoaError(.fileReadCorruptFile) }
+                return "Local server recovered."
+            })
+
+        await updater.confirmedServerStartup(channelChange: nil, previousServer: nil)
+        XCTAssertTrue(updater.canRetryServerUpdate)
+        await updater.retryServerUpdate()
+        XCTAssertEqual(recoveryAttempts, 2)
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server recovered.")
+        XCTAssertFalse(updater.canRetryServerUpdate)
+    }
+
+    func testBusyServerDefersAnEligibleAutomaticReleaseUntilTheNextPoll() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        let startup = Gate()
+        let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var attempts = 0
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), now: { clock }, fetch: { _ in data },
+            serverActivation: { request in
+                switch request {
+                case .installedAtStartup:
+                    entered.continuation.yield(())
+                    await startup.wait()
+                case .download: attempts += 1
+                default: break
+                }
+                return nil
+            })
+        let synchronization = Task { await updater.confirmedServerStartup(channelChange: nil, previousServer: nil) }
+        var events = entered.stream.makeAsyncIterator()
+        _ = await events.next()
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, 0)
+        await startup.open()
+        await synchronization.value
+        clock += 60 * 60 + 1
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, 1)
     }
 
     private func defaults() throws -> UserDefaults {

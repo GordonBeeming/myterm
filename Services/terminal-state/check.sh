@@ -5,6 +5,7 @@ service="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$service/../.." && pwd)"
 scratch="$(mktemp -d)"
 trap 'rm -r "$scratch"' EXIT
+export MYTERM_HANDOFF_REPLAY_CHECKPOINT_FIXTURE="$scratch/handoff-replay-checkpoint.json"
 export MYTERM_PTY_CHECKPOINT_FIXTURE="$scratch/pty-checkpoint.json"
 export MYTERM_PTY_OUTPUT_FIXTURE="$scratch/pty-continuation.bin"
 export MYTERM_DENSE_CHECKPOINT_FIXTURE="$scratch/dense-terminal-checkpoint.json"
@@ -18,4 +19,4 @@ python3 "$service/dependencies/prepare.py"
 export CARGO_TARGET_DIR="$service/target"
 cargo +1.99.1 test --locked --manifest-path "$service/Cargo.toml"
 cargo +1.99.1 test --locked --manifest-path "$root/Services/local-terminal/Cargo.toml" -- --test-threads=1
-swift test --package-path "$root" --filter 'TerminalCheckpointTests|WezTermCheckpointTests'
+swift test --package-path "$root" --filter 'TerminalCheckpointTests|WezTermCheckpointTests|LocalRustTerminalConnectionTests'

@@ -142,19 +142,50 @@ public final class SessionHostServerAuthentication {
     }
 
     public func authenticate(_ descriptor: Int32) throws {
+        _ = try authenticateAndIdentify(descriptor)
+    }
+
+    public func authenticateAndIdentify(_ descriptor: Int32) throws -> pid_t {
         do {
-            try SessionHostSocket.authenticate(descriptor)
-            let token = try SessionHostClientAuthentication.peerAuditToken(descriptor)
-            var peer: SecCode?
-            guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit as String: token] as CFDictionary,
-                    [], &peer) == errSecSuccess, let peer,
-                  SecCodeCheckValidity(peer, [], requirement) == errSecSuccess else { throw SessionHostError.untrustedHost }
-            if requiresHardenedRuntime { try SessionHostClientAuthentication.validateHardenedRuntime(peer) }
+            return try Self.authenticatePeer(descriptor, ownerUID: getuid(), requirement: requirement,
+                                             requiresHardenedRuntime: requiresHardenedRuntime)
         } catch SessionHostError.disconnected {
-            // No peer credentials were obtained: the connection vanished, rather than proving
-            // a mismatched identity. Callers may retry, but must authenticate the fresh socket.
             throw SessionHostError.disconnected
-        } catch { throw SessionHostError.untrustedHost }
+        } catch {
+            throw SessionHostError.untrustedHost
+        }
+    }
+
+    /// The service manager may supervise an administrator-selected account. Pin native
+    /// distribution trust independently of the manager's own bundle location.
+    public static func authenticateInstalledLocalRustPeer(_ descriptor: Int32, ownerUID: uid_t) throws -> pid_t {
+        try authenticatePeer(descriptor, ownerUID: ownerUID,
+                             requirement: SessionHostClientAuthentication.installedLocalRustRequirement(),
+                             requiresHardenedRuntime: true, rejectSelf: true)
+    }
+
+    private static func authenticatePeer(_ descriptor: Int32, ownerUID: uid_t, requirement: SecRequirement,
+                                         requiresHardenedRuntime: Bool, rejectSelf: Bool = false) throws -> pid_t {
+        var identity = try SessionHostClientAuthentication.peerAuditIdentity(descriptor)
+        let pid = audit_token_to_pid(identity)
+        guard audit_token_to_euid(identity) == ownerUID, pid > 1, !rejectSelf || pid != getpid() else {
+            throw SessionHostError.untrustedHost
+        }
+        // Authenticate and identify the same audit token. Querying the socket again
+        // after the signature check can race a frontend exiting during cutover.
+        let token = withUnsafeBytes(of: &identity) { Data($0) }
+        var peer: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit as String: token] as CFDictionary,
+                [], &peer) == errSecSuccess, let peer,
+              SecCodeCheckValidity(peer, [], requirement) == errSecSuccess else {
+            var byte: UInt8 = 0
+            if (kill(pid, 0) == -1 && errno == ESRCH) || recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0 {
+                throw SessionHostError.disconnected
+            }
+            throw SessionHostError.untrustedHost
+        }
+        if requiresHardenedRuntime { try SessionHostClientAuthentication.validateHardenedRuntime(peer) }
+        return pid
     }
 
     private static func designatedRequirement(of url: URL, expectedIdentifier: String?) throws -> SecRequirement {

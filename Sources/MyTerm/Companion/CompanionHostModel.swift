@@ -1534,6 +1534,11 @@ final class CompanionHostModel {
                  message: "You no longer control this terminal. Request control to type or resize.",
                  retryable: false)), to: peer)
             broadcastControlState(target: target)
+        } catch TerminalRemoteSessionError.inputTemporarilyUnavailable
+            where message.kind == .input || message.kind == .resize {
+            send(.error(messageMetadata, ErrorParameters(code: "terminal_input_unavailable",
+                message: TerminalRemoteSessionError.inputTemporarilyUnavailable.localizedDescription,
+                retryable: false)), to: peer)
         } catch let error as TerminalRemoteSessionError where isAttach {
             // One session's attach going wrong is that session's problem. Letting it out of here
             // reaches the catch that drops the whole transport, so a single busy terminal took the

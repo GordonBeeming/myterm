@@ -68,6 +68,18 @@ impl LaunchOptions {
         Ok(options)
     }
 
+    pub fn readiness_marker(&self) -> Option<Vec<u8>> {
+        let token = self.environment.as_ref()?.get("MYTERM_STARTUP_TOKEN")?;
+        if token.len() != 36
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return None;
+        }
+        Some(format!("\x1b]7338;{token}\x07").into_bytes())
+    }
+
     pub fn checkpoint_settings(&self, enabled: bool) -> io::Result<Option<(Geometry, usize)>> {
         if !enabled {
             if self.cell_width.is_some() || self.cell_height.is_some() || self.scrollback.is_some()

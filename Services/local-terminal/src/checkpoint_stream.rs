@@ -4,12 +4,27 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+pub const REPLAY_OUTPUT: u8 = 0x8a;
+pub const REPLAY_GEOMETRY: u8 = 0x8b;
+pub const REPLAY_END: u8 = 0x8c;
+pub const REPLAY_GAP: &str = "Terminal output continuity is unavailable";
+const MAX_REPLAY_BYTES: usize = 256 * 1024;
+const MAX_REPLAY_EVENTS: usize = 4_096;
+
 const CHECKPOINT_BEGIN: u8 = 0x86;
 const CHECKPOINT_CHUNK: u8 = 0x87;
 
 pub struct LiveTerminalState {
     terminal: TerminalState,
     sequence: u64,
+    replay: VecDeque<ReplayFrame>,
+    replay_bytes: usize,
+}
+
+struct ReplayFrame {
+    sequence: u64,
+    kind: u8,
+    bytes: Vec<u8>,
 }
 
 impl LiveTerminalState {
@@ -17,6 +32,8 @@ impl LiveTerminalState {
         Ok(Self {
             terminal: TerminalState::with_scrollback(geometry, scrollback)?,
             sequence: 0,
+            replay: VecDeque::new(),
+            replay_bytes: 0,
         })
     }
 
@@ -34,15 +51,58 @@ impl LiveTerminalState {
             self.terminal.advance_with_reply_budget(bytes, reply_budget)
         }))
         .map_err(|_| io::Error::other("Terminal output parser panicked"))??;
-        self.sequence = sequence;
+        self.record(sequence, REPLAY_OUTPUT, bytes);
         Ok(replies)
     }
 
-    pub fn resize(&mut self, geometry: Geometry) -> io::Result<()> {
+    pub fn resize(&mut self, geometry: Geometry, wire_geometry: &[u8]) -> io::Result<()> {
         let sequence = self.next_sequence()?;
         self.terminal.resize(geometry)?;
-        self.sequence = sequence;
+        self.record(sequence, REPLAY_GEOMETRY, wire_geometry);
         Ok(())
+    }
+
+    fn record(&mut self, sequence: u64, kind: u8, payload: &[u8]) {
+        let mut bytes = Vec::with_capacity(8 + payload.len());
+        bytes.extend_from_slice(&sequence.to_be_bytes());
+        bytes.extend_from_slice(payload);
+        self.sequence = sequence;
+        self.replay_bytes += bytes.len() + 5;
+        self.replay.push_back(ReplayFrame {
+            sequence,
+            kind,
+            bytes,
+        });
+        while self.replay_bytes > MAX_REPLAY_BYTES || self.replay.len() > MAX_REPLAY_EVENTS {
+            if let Some(removed) = self.replay.pop_front() {
+                self.replay_bytes -= removed.bytes.len() + 5;
+            }
+        }
+    }
+
+    pub fn last_event(&self) -> Option<&[u8]> {
+        self.replay.back().map(|event| event.bytes.as_slice())
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub fn queue_replay(&self, after: u64, frames: &mut VecDeque<u8>) -> io::Result<u64> {
+        if after > self.sequence
+            || (after < self.sequence
+                && self
+                    .replay
+                    .front()
+                    .is_none_or(|event| after < event.sequence - 1))
+        {
+            return Err(io::Error::other(REPLAY_GAP));
+        }
+        for event in self.replay.iter().filter(|event| event.sequence > after) {
+            queue_frame(frames, event.kind, &event.bytes);
+        }
+        queue_frame(frames, REPLAY_END, &self.sequence.to_be_bytes());
+        Ok(self.sequence)
     }
 
     pub fn snapshot(&self) -> io::Result<(u64, Vec<u8>)> {

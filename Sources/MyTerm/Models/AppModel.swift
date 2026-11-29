@@ -728,7 +728,9 @@ final class AppModel {
             }
             switch await updates.check() {
             case .available(let release): presentUpdateAvailable(release)
-            case .upToDate(let version): presentUpToDate(version)
+            case .upToDate(let version):
+                if updates.canRetryServerUpdate { presentUpdateDialog() }
+                else { presentUpToDate(version) }
             case .failed(let reason): errorDescription = reason
             case .idle, .checking: break
             }
@@ -800,6 +802,10 @@ final class AppModel {
             }
             return
         }
+        presentUpdateDialog(release: release)
+    }
+
+    private func presentUpdateDialog(release: AppRelease? = nil) {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 568, height: 420),
             styleMask: [.titled, .resizable], backing: .buffered, defer: false
@@ -2725,10 +2731,13 @@ final class AppModel {
                 message: error.localizedDescription
             )
         case .transportAttached:
+            if terminalNotices[sessionID]?.kind == .reconnecting { dismissTerminalNotice(sessionID: sessionID) }
             guard let remote = terminalSessions[sessionID] as? any TerminalRemoteSession else { return }
             companionHost.observe(session: remote, workspaceID: workspaceID, groupID: tabGroupID,
                                   tabID: tabID, sessionID: sessionID)
             companionHost.workspaceDidChange()
+        case .transportInterrupted(let message):
+            presentTerminalNotice(message, kind: .reconnecting, sessionID: sessionID)
         case .idleShellStarted:
             guard liveAgentTabs[tabID] == nil else { return }
             forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
@@ -2878,10 +2887,14 @@ final class AppModel {
         defer { rustTerminalsStopping.subtract(ids) }
         // Preserve the pane and its saved selection if the server cannot stop its shell.
         for id in ids {
-            if let session = terminalSessions[id] as? SwiftTermTerminalSession {
-                await session.waitForPendingRustWorkspaceStart()
+            let session = terminalSessions[id] as? SwiftTermTerminalSession
+            await session?.waitForPendingRustWorkspaceStart()
+            if try engine.hasSavedSelection(paneID: id.rawValue) {
+                try await engine.stopExisting(paneID: id.rawValue)
+            } else if try await session?.stopAttachedLegacyWorkspace() != true {
+                try await PersistentTerminalRuntime.stopExistingAsync(identifier: id.rawValue,
+                    directory: terminalContinuityDirectory, waitsForExit: true)
             }
-            try await engine.stopExisting(paneID: id.rawValue)
         }
         #endif
     }
@@ -2991,7 +3004,8 @@ final class AppModel {
             Task { @MainActor [weak self] in
                 do {
                     #if DEBUG || MYTERM_RUST_WORKSPACES
-                    if let engine = self?.terminalEngine as? LocalRustWorkspaceTerminalEngine {
+                    if let engine = self?.terminalEngine as? LocalRustWorkspaceTerminalEngine,
+                       try engine.hasSavedSelection(paneID: sessionID.rawValue) {
                         try await engine.stopExisting(paneID: sessionID.rawValue)
                         return
                     }
@@ -3307,11 +3321,11 @@ final class AppModel {
             processNames: tabs.flatMap(activeProcessNames(in:)),
             title: title,
             confirmButtonTitle: confirmButtonTitle,
-            hasUnverifiedTerminals: tabs.contains(where: hasUnverifiedSavedRustShell(in:))
+            hasUnverifiedTerminals: tabs.contains(where: hasUnverifiedSavedShell(in:))
         )
     }
 
-    private func hasUnverifiedSavedRustShell(in tab: Tab) -> Bool {
+    private func hasUnverifiedSavedShell(in tab: Tab) -> Bool {
         #if DEBUG || MYTERM_RUST_WORKSPACES
         guard let sessionID = tab.terminalSession?.id,
               let rustEngine = terminalEngine as? LocalRustWorkspaceTerminalEngine else { return false }
@@ -3321,8 +3335,10 @@ final class AppModel {
         }
         // Closing can stop a server-owned shell even when this pane has
         // no runtime object. A saved selection only establishes the identity.
-        do { return try rustEngine.hasSavedSelection(paneID: sessionID.rawValue) }
-        catch { return true }
+        do {
+            return try rustEngine.hasSavedSelection(paneID: sessionID.rawValue)
+                || PersistentTerminalRuntime.hasActiveOwner(identifier: sessionID.rawValue, directory: terminalContinuityDirectory)
+        } catch { return true }
         #else
         return false
         #endif
@@ -3595,7 +3611,7 @@ final class AppModel {
 
     private func companionCloseProcessNames(in tabs: [Tab]) -> [String] {
         tabs.flatMap { tab in
-            if hasUnverifiedSavedRustShell(in: tab) {
+            if hasUnverifiedSavedShell(in: tab) {
                 return ["Saved terminal shell (foreground activity unknown)"]
             }
             return activeProcessNames(in: tab)
@@ -3797,7 +3813,7 @@ final class AppModel {
 }
 
 struct TerminalPaneNotice: Equatable {
-    enum Kind: Equatable { case error, notice }
+    enum Kind: Equatable { case error, notice, reconnecting }
     let message: String
     let kind: Kind
 }

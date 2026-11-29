@@ -1,4 +1,7 @@
-use super::storage::{install_json, prepare_state_directory, read_bounded, read_json, signing_key};
+use super::storage::{
+    install_json, prepare_state_directory, read_bounded, read_json, signing_key,
+    validate_state_directory,
+};
 use super::{
     AccountGenesis, Authority, Credential, CredentialStatus, EnrollmentRequest, Error, HolderProof,
     Result, Signed, SigningIdentity,
@@ -139,17 +142,39 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
             }
         }
         "prepare-server" => output(&prepare_server(input()?, directory)?),
+        "key-access" => {
+            validate_state_directory(directory)?;
+            for name in [
+                "provisioned-account.json",
+                "prepared-server.json",
+                "server-signing.key",
+            ] {
+                if exists(&directory.join(name))? {
+                    saved_server(directory)?;
+                    break;
+                }
+            }
+            let binding = match existing_binding(&directory.join("account.json"))? {
+                Some(binding) => Some(binding),
+                None => existing_binding(&directory.join("pending-account.json"))?,
+            };
+            let authority_key = directory.join("authority-signing.key");
+            if let Some(binding) = binding {
+                let signer = signing_key(&authority_key, false)?;
+                let genesis: AccountGenesis = binding.genesis.read()?;
+                if AccountGenesis::anchor(&binding.genesis)? != binding.anchor
+                    || genesis.authority != SigningIdentity::from_key(&signer)
+                {
+                    return Err(Error::IdentityConflict);
+                }
+            } else if exists(&authority_key)? {
+                signing_key(&authority_key, false)?;
+            }
+            Ok(())
+        }
         "provisioning-status" => {
             prepare_state_directory(directory)?;
-            let binding: AccountBinding =
-                read_json(&directory.join("provisioned-account.json"), MAX_INPUT)?;
-            let presentation: EnrollmentPresentation =
-                read_json(&directory.join("prepared-server.json"), MAX_INPUT)?;
-            let (credential, request) = validate_presentation(&binding, &presentation)?;
-            let signer = signing_key(&directory.join("server-signing.key"), false)?;
-            if SigningIdentity::from_key(&signer) != request.server {
-                return Err(Error::IdentityConflict);
-            }
+            let (credential, request, presentation) = saved_server(directory)?;
             output(&ProvisioningStatus {
                 server: request.server,
                 expiry_warning: credential.status(now()?).into(),
@@ -158,6 +183,28 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
         }
         _ => Err(Error::InvalidArtifact),
     }
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn saved_server(
+    directory: &Path,
+) -> Result<(Credential, EnrollmentRequest, EnrollmentPresentation)> {
+    let binding: AccountBinding =
+        read_json(&directory.join("provisioned-account.json"), MAX_INPUT)?;
+    let presentation = read_json(&directory.join("prepared-server.json"), MAX_INPUT)?;
+    let (credential, request) = validate_presentation(&binding, &presentation)?;
+    let signer = signing_key(&directory.join("server-signing.key"), false)?;
+    if SigningIdentity::from_key(&signer) != request.server {
+        return Err(Error::IdentityConflict);
+    }
+    Ok((credential, request, presentation))
 }
 
 fn configure_authority(binding: AccountBinding, directory: &Path) -> Result<String> {

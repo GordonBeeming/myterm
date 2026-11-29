@@ -8,7 +8,7 @@ struct UpdateDialog: View {
     @State private var release: AppRelease?
     @State private var advanced = false
 
-    init(model: AppModel, release: AppRelease, close: @escaping () -> Void) {
+    init(model: AppModel, release: AppRelease?, close: @escaping () -> Void) {
         self.model = model
         self.close = close
         _release = State(initialValue: release)
@@ -47,6 +47,12 @@ struct UpdateDialog: View {
                 }
 
                 if release != nil { releaseDetails }
+                if let status = updates.serverUpdateStatus {
+                    LabeledContent("Local server") { Text(status).textSelection(.enabled) }
+                }
+                if updates.canRetryServerUpdate {
+                    Button("Retry Server Update") { Task { await updates.retryServerUpdate() } }
+                }
                 HStack {
                     if let release {
                         Link("Release Notes", destination: release.releaseURL)
@@ -71,7 +77,7 @@ struct UpdateDialog: View {
                             Task { await model.prepareUpdate(release) }
                         }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(isChecking || installation == .running || (updates.needsStableConfigurationChoice && updates.stableConfigurationChoice == .restoreStable && !updates.hasStableConfiguration))
+                        .disabled(isChecking || installation == .running || updates.serverActivationInFlight || (updates.needsStableConfigurationChoice && updates.stableConfigurationChoice == .restoreStable && !updates.hasStableConfiguration))
                     }
                 }
             }

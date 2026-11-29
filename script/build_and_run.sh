@@ -67,6 +67,7 @@ if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
   fi
   LOCAL_RUST_TERMINAL=1
   RUST_WORKSPACES=1
+  MIN_SYSTEM_VERSION="26.0"
 fi
 
 if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
@@ -163,6 +164,10 @@ if [[ "$MODE" == "--print-plan" ]]; then
   if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then printf 'rust_release_rehearsal=1\n'; fi
   if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then printf 'ship_rust_workspaces=1\n'; fi
   if [[ "$LOCAL_RUST_TERMINAL" == "1" ]]; then printf 'rust_server=%s\n' "$APP_MACOS/myterm-local-terminal"; fi
+  if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
+    printf 'server_manager=%s\n' "$APP_MACOS/MyTermServerManager"
+    printf 'server_manifest=%s\n' "$APP_RESOURCES/MyTermServerManifest.json"
+  fi
   exit 0
 fi
 
@@ -201,6 +206,9 @@ cd "$ROOT_DIR"
 swift build --product MyTerm "${BUILD_ARGS[@]}"
 swift build --product MyTermSessionHost "${BUILD_ARGS[@]}"
 swift build --product MyTermUpdateAgent "${BUILD_ARGS[@]}"
+if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
+  swift build --product MyTermServerManager "${BUILD_ARGS[@]}"
+fi
 BUILD_BINARY="$(swift build --show-bin-path "${BUILD_ARGS[@]}")/MyTerm"
 RESOURCE_BUNDLE="$(dirname "$BUILD_BINARY")/SwiftTerm_SwiftTerm.bundle"
 if [[ ! -d "$RESOURCE_BUNDLE" ]]; then
@@ -260,6 +268,9 @@ cp "$ROOT_DIR/Packaging/Info.plist" "$INFO_PLIST"
 if [[ "$RUST_RELEASE_REHEARSAL" == "1" || "$SHIP_RUST_WORKSPACES" == "1" ]]; then
   /usr/libexec/PlistBuddy -c 'Add :MyTermRustWorkspaces bool true' "$INFO_PLIST"
 fi
+if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
+  /usr/libexec/PlistBuddy -c 'Add :MyTermServerManifestVersion integer 1' "$INFO_PLIST"
+fi
 if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
   bash "$ROOT_DIR/script/configure_url_handlers.sh" development "$BUNDLE_ID" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c 'Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 myterm-rust-rehearsal' "$INFO_PLIST"
@@ -299,6 +310,17 @@ if [[ "$LOCAL_RUST_TERMINAL" == "1" ]]; then
   RUST_CODESIGN_ARGS=(--force --sign "$SIGNING_IDENTITY" --identifier "$BUNDLE_ID.local-terminal" --options runtime)
   if [[ "$DISTRIBUTION" == "1" ]]; then RUST_CODESIGN_ARGS+=(--timestamp); fi
   codesign "${RUST_CODESIGN_ARGS[@]}" "$APP_MACOS/myterm-local-terminal"
+fi
+if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
+  cp "$(dirname "$BUILD_BINARY")/MyTermServerManager" "$APP_MACOS/MyTermServerManager"
+  codesign --force --sign "$SIGNING_IDENTITY" --identifier "$BUNDLE_ID.server-manager" \
+    --options runtime --timestamp "$APP_MACOS/MyTermServerManager"
+  SERVER_SHA256="$(/usr/bin/shasum -a 256 "$APP_MACOS/myterm-local-terminal")"
+  SERVER_SHA256="${SERVER_SHA256%% *}"
+  MANAGER_SHA256="$(/usr/bin/shasum -a 256 "$APP_MACOS/MyTermServerManager")"
+  MANAGER_SHA256="${MANAGER_SHA256%% *}"
+  printf '{"schema":1,"version":"%s","build":"%s","channel":"%s","serverSHA256":"%s","managerSHA256":"%s"}\n' \
+    "$VERSION" "$BUILD_NUMBER" "$RELEASE_CHANNEL" "$SERVER_SHA256" "$MANAGER_SHA256" > "$APP_RESOURCES/MyTermServerManifest.json"
 fi
 codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE"
 

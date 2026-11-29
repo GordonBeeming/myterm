@@ -1,4 +1,5 @@
 use crate::session::check;
+use crate::socket::peer_audit_token;
 use std::ffi::{c_char, c_void, CStr};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -24,6 +25,7 @@ const NUMBER_I64: i32 = 4;
 
 pub struct ClientAuthentication {
     requirement: OwnedCf,
+    server_requirement: OwnedCf,
 }
 
 impl ClientAuthentication {
@@ -49,10 +51,19 @@ impl ClientAuthentication {
     pub fn for_team(team: &str) -> io::Result<Self> {
         Ok(Self {
             requirement: requirement(APP_IDENTIFIER, team)?,
+            server_requirement: requirement(SERVER_IDENTIFIER, team)?,
         })
     }
 
     pub fn authenticate(&self, stream: &UnixStream) -> io::Result<()> {
+        Self::authenticate_peer(stream, &self.requirement)
+    }
+
+    pub fn authenticate_server(&self, stream: &UnixStream) -> io::Result<()> {
+        Self::authenticate_peer(stream, &self.server_requirement)
+    }
+
+    fn authenticate_peer(stream: &UnixStream, requirement: &OwnedCf) -> io::Result<()> {
         let descriptor = stream.as_raw_fd();
         let mut uid = 0;
         let mut gid = 0;
@@ -64,23 +75,15 @@ impl ClientAuthentication {
         }
 
         // The Darwin audit token pins the peer's process incarnation. A PID can be recycled.
-        let mut token = [0u32; 8];
-        let mut length = size_of_val(&token) as libc::socklen_t;
-        check(unsafe {
-            libc::getsockopt(
-                descriptor,
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERTOKEN,
-                token.as_mut_ptr().cast(),
-                &mut length,
-            )
-        })?;
-        if length as usize != size_of_val(&token) {
-            return Err(untrusted("Invalid local terminal client audit token"));
-        }
-
+        let audit_token = peer_audit_token(stream)?;
         let token = OwnedCf::new(
-            unsafe { CFDataCreate(ptr::null(), token.as_ptr().cast(), length as isize) },
+            unsafe {
+                CFDataCreate(
+                    ptr::null(),
+                    audit_token.as_ptr().cast(),
+                    size_of_val(&audit_token) as isize,
+                )
+            },
             "Could not copy local terminal client audit token",
         )?;
         let attributes = OwnedCf::new(
@@ -99,7 +102,7 @@ impl ClientAuthentication {
         let peer = copy_security_object("identify local terminal client", |out| unsafe {
             SecCodeCopyGuestWithAttributes(ptr::null(), attributes.as_ref(), 0, out)
         })?;
-        validate_code(&peer, &self.requirement)?;
+        validate_code(&peer, requirement)?;
         validate_runtime(&signing_information(&peer)?)
     }
 }
