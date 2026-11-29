@@ -239,11 +239,17 @@ final class AppModel {
         store = loadedStore
         let focusURL = continuityDirectory.appending(path: "workspace-terminal-focus.json", directoryHint: .notDirectory)
         terminalStatusFocusURL = focusURL
-        if let data = try? Data(contentsOf: focusURL),
-           let savedTabs = try? JSONDecoder().decode([WorkspaceID: TabID].self, from: data) {
-            lastFocusedTerminalTabs = savedTabs.filter { workspaceID, tabID in
-                loadedStore.workspaces.first { $0.id == workspaceID }?
-                    .allTabs.contains { $0.id == tabID && $0.terminalSession != nil } == true
+        if FileManager.default.fileExists(atPath: focusURL.path) {
+            do {
+                let data = try Data(contentsOf: focusURL)
+                let savedTabs = try JSONDecoder().decode([WorkspaceID: TabID].self, from: data)
+                let workspacesByID = Dictionary(uniqueKeysWithValues: loadedStore.workspaces.map { ($0.id, $0) })
+                lastFocusedTerminalTabs = savedTabs.filter { workspaceID, tabID in
+                    workspacesByID[workspaceID]?.allTabs.contains { $0.id == tabID && $0.terminalSession != nil } == true
+                }
+            } catch {
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "workspace-focus")
+                    .notice("Could not read the remembered terminal selection: \(error.localizedDescription, privacy: .private)")
             }
         }
         var completedInitialization = false
@@ -3369,11 +3375,16 @@ final class AppModel {
             try action()
             if let tab = previousWorkspace.selectedTab, tab.terminalSession != nil,
                lastFocusedTerminalTabs[previousWorkspace.id] != tab.id,
-               store.selectedWorkspaceID != previousWorkspace.id || store.selectedWorkspace.selectedTabID != tab.id {
+               store.selectedWorkspaceID != previousWorkspace.id || store.selectedWorkspace.selectedTabID != tab.id,
+               store.workspaces.first(where: { $0.id == previousWorkspace.id })?.groupID(containing: tab.id) != nil {
                 lastFocusedTerminalTabs[previousWorkspace.id] = tab.id
-                if !store.isPersistenceSuspended,
-                   let data = try? JSONEncoder().encode(lastFocusedTerminalTabs) {
-                    try? data.write(to: terminalStatusFocusURL, options: .atomic)
+                if !store.isPersistenceSuspended {
+                    do {
+                        try JSONEncoder().encode(lastFocusedTerminalTabs).write(to: terminalStatusFocusURL, options: .atomic)
+                    } catch {
+                        Logger(subsystem: "com.gordonbeeming.myterm", category: "workspace-focus")
+                            .notice("Could not save the remembered terminal selection: \(error.localizedDescription, privacy: .private)")
+                    }
                 }
             }
             stateVersion += 1

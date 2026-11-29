@@ -13,6 +13,10 @@ enum ClaudeProcessConfiguration {
     /// A bound on the processes inspected, so a pane running a large build stays cheap to ask.
     static let maximumProcesses = 512
 
+    static func isClaudeProcess(_ processID: pid_t) -> Bool {
+        arguments(of: processID)?.isClaude == true
+    }
+
     /// The configuration of the outermost `claude` below `shellProcessID` that is in the terminal's
     /// foreground process group. A Claude started from inside another one belongs to that
     /// conversation, not to the pane, which the hook also ignores; a background Claude may run under
