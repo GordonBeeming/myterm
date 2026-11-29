@@ -238,6 +238,71 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(live.selections, [activated.executable])
     }
 
+    func testRestartPreflightsTheRunningGenerationAndRetainsTheSameOwner() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "restart")
+        live.frontend = installed.executable
+        let generation = MacServerActivation.Generation(executable: installed.executable, manifest: nil)
+        let transaction = MacServerActivation(file: fixture.root.appendingPathComponent("restart.json"),
+            uid: getuid(), runtime: live.runtime,
+            verify: { XCTAssertEqual($0, generation) },
+            commit: { XCTAssertEqual($0, generation) })
+
+        try transaction.restartFrontend(generation, owner: live.owner)
+
+        XCTAssertEqual(live.frontendDuringPreflight, [installed.executable])
+        XCTAssertEqual(live.selections, [installed.executable])
+        XCTAssertEqual(try transaction.read()?.phase, .activated)
+    }
+
+    func testFailedRestartCanRecoverThePreviouslyUnselectedFrontend() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "restart")
+        live.frontend = installed.executable
+        live.unavailable = true
+        let generation = MacServerActivation.Generation(executable: installed.executable, manifest: nil)
+        let transaction = MacServerActivation(file: fixture.root.appendingPathComponent("restart.json"),
+            uid: getuid(), runtime: live.runtime, verify: { XCTAssertEqual($0, generation) },
+            commit: { XCTAssertEqual($0, generation) })
+
+        XCTAssertThrowsError(try transaction.restartFrontend(generation, owner: live.owner))
+        XCTAssertNil(live.frontend)
+        XCTAssertEqual(try transaction.read()?.phase, .repair)
+        XCTAssertEqual(try transaction.read()?.owner, live.owner)
+        XCTAssertEqual(try transaction.read()?.previous, generation)
+
+        live.unavailable = false
+        XCTAssertEqual(try transaction.recover()?.phase, .restored)
+        XCTAssertEqual(live.frontend, installed.executable)
+    }
+
+    func testVerifiedUpdateCanTakeOverRecoveryFromAFailedRestart() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "restart")
+        let replacement = try fixture.run("install", "--instance", "replacement")
+        let previous = MacServerActivation.Generation(executable: installed.executable, manifest: nil)
+        let next = MacServerActivation.Generation(executable: replacement.executable, manifest: nil)
+        live.frontend = previous.executable
+        live.unavailable = true
+        let restart = MacServerActivation(file: fixture.root.appendingPathComponent("restart.json"),
+            uid: getuid(), runtime: live.runtime, verify: { _ in }, commit: { _ in })
+        XCTAssertThrowsError(try restart.restartFrontend(previous, owner: live.owner))
+        let failedRestart = try XCTUnwrap(restart.read())
+        XCTAssertEqual(failedRestart.phase, .repair)
+
+        live.unavailable = false
+        let update = MacServerActivation(file: fixture.root.appendingPathComponent("activation.json"),
+            uid: getuid(), runtime: live.runtime, verify: { XCTAssertEqual($0, next) },
+            commit: { XCTAssertEqual($0, next) })
+        XCTAssertEqual(try update.repair(next, using: failedRestart, adoptingJournal: restart.file).phase, .activated)
+        XCTAssertNil(try restart.read())
+        XCTAssertEqual(live.frontend, next.executable)
+        XCTAssertEqual(try update.read()?.owner, live.owner)
+    }
+
     func testReadinessFailureRetainsKeysAndRecoversPreviousFrontendWhenCompatible() throws {
         let live = LiveInstance()
         let fixture = try Fixture(activationRuntime: live.runtime)

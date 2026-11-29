@@ -14,6 +14,7 @@ public struct BundledMacServer: Sendable {
     }
 
     private var selection: URL { location.activationDirectory.appendingPathComponent("selected.json") }
+    private var restartJournal: URL { location.activationDirectory.appendingPathComponent("restart.json") }
 
     private func paths() throws -> MacServerManager.Paths {
         let owner = try MacServerManager.Owner(name: nil)
@@ -21,10 +22,12 @@ public struct BundledMacServer: Sendable {
                      runtime: location.runtime, label: location.label, bundledNamespace: location.namespace)
     }
 
-    private func activation(_ paths: MacServerManager.Paths) -> MacServerActivation {
+    private func activation(_ paths: MacServerManager.Paths, forRestart: Bool = false,
+                            restarting: Bool = false) -> MacServerActivation {
         let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
-        return .init(file: paths.activationJournal, uid: paths.owner.uid,
-                     runtime: supervisor.activationRuntime(startup: .manual, enabled: false),
+        let journal = forRestart ? restartJournal : paths.activationJournal
+        return .init(file: journal, uid: paths.owner.uid,
+                     runtime: supervisor.activationRuntime(startup: .manual, enabled: false, restarting: restarting),
                      verify: { generation in
                          if let manifest = generation.manifest {
                              let directory = paths.payload(manifest, generationLayout: true)
@@ -46,8 +49,19 @@ public struct BundledMacServer: Sendable {
                              try MacServerProvenance.verifyExecutable(generation.executable, identifier: MacServerProvenance.serverIdentifier)
                          }
                      }, commit: { generation in
+                         guard !forRestart else { return }
                          try MacServerFiles.write(JSONEncoder().encode(generation), to: selection, mode: 0o600)
                      })
+    }
+
+    private func recoverRestart(_ paths: MacServerManager.Paths, allowingUpdateRepair: Bool = false) throws -> MacServerActivation.Record? {
+        let transaction = activation(paths, forRestart: true)
+        guard let current = try transaction.read(), current.phase == .switching || current.phase == .repair else { return nil }
+        let recovered = try transaction.recover()
+        if recovered?.phase == .repair, !allowingUpdateRepair {
+            throw MacServerError("The local server frontend restart could not recover. Keep the session owner running and try again or check for a server update.")
+        }
+        return recovered
     }
 
     private func selected() throws -> MacServerActivation.Generation? {
@@ -62,11 +76,17 @@ public struct BundledMacServer: Sendable {
 
     /// Called while holding the frontend registration lock. A pending journal owns recovery.
     public func activeExecutable() throws -> URL? {
-        let updater = try activation(paths())
+        let paths = try paths()
+        let restart = try recoverRestart(paths)
+        let updater = activation(paths)
         if let journal = try updater.recover(), journal.phase == .repair {
             throw MacServerError(journal.message)
         }
-        guard let generation = try selected() else { return nil }
+        let live = try restart.map { _ in try updater.runtime.observe() }
+        let restarted = restart.flatMap { record in
+            record.owner == live?.owner && record.previous.matches(live?.frontend) ? record.previous : nil
+        }
+        guard let generation = try restarted ?? selected() else { return nil }
         try updater.verify(generation)
         return generation.executable
     }
@@ -75,13 +95,51 @@ public struct BundledMacServer: Sendable {
     public func recover() throws -> String? {
         let paths = try paths()
         let transaction = activation(paths)
-        guard let current = try transaction.read() else { return nil }
-        guard current.phase == .switching || current.phase == .repair else { return current.message }
+        let current = try transaction.read()
+        let restart = try activation(paths, forRestart: true).read()
+        guard current?.phase == .switching || current?.phase == .repair
+                || restart?.phase == .switching || restart?.phase == .repair else { return current?.message }
         let lock = try location.reserveFrontendRegistration(waiting: 5)
         defer { close(lock) }
+        let recoveredRestart = try recoverRestart(paths)
         let record = try transaction.recover()
         if let record, record.phase == .repair { throw MacServerError(record.message) }
+        if recoveredRestart?.phase == .activated || recoveredRestart?.phase == .restored {
+            return "Local server frontend recovered. Terminal sessions reconnect automatically."
+        }
         return record?.message
+    }
+
+    public func restartFrontend() throws -> String {
+        let lock = try location.reserveFrontendRegistration(waiting: 5)
+        defer { close(lock) }
+        let paths = try paths()
+        let recovered = try recoverRestart(paths)
+        let history = try activation(paths).recover()
+        if let history, history.phase == .repair { throw MacServerError(history.message) }
+
+        let updater = activation(paths, forRestart: true, restarting: true)
+        let live = try updater.runtime.observe()
+        guard let owner = live.owner else {
+            throw MacServerError("Open a terminal on the current local server before restarting its frontend.")
+        }
+        let selection = try selected()
+        let generation: MacServerActivation.Generation
+        if let executable = live.frontend {
+            let known = [selection, history?.candidate, history?.previous].compactMap { $0 }
+            generation = known.first { $0.matches(executable) } ?? .init(executable: executable, manifest: nil)
+        } else if let selection {
+            generation = selection
+        } else {
+            throw MacServerError("The verified frontend to restart could not be identified.")
+        }
+        if recovered?.owner == owner, recovered?.previous == generation {
+            return "Local server frontend recovered. Terminal sessions reconnect automatically."
+        }
+        try SessionHostSocket.prepareDirectory(location.namespace)
+        try SessionHostSocket.prepareDirectory(paths.root)
+        try updater.restartFrontend(generation, owner: owner)
+        return "Local server frontend restarted. Terminal sessions reconnect automatically."
     }
 
     /// The acquisition path supplies an app, and this entry point always verifies the sealed
@@ -112,6 +170,7 @@ public struct BundledMacServer: Sendable {
         let staged = Result { try stage() }
         let lock = try location.reserveFrontendRegistration(waiting: 5)
         defer { close(lock) }
+        let restart = try recoverRestart(paths, allowingUpdateRepair: true)
         let candidate: MacServerProvenance.Payload
         if case .failure = staged, !automatic {
             candidate = try stage {
@@ -124,7 +183,9 @@ public struct BundledMacServer: Sendable {
             candidate = try staged.get()
         }
         let history = try updater.recover()
-        let repair = history.flatMap { $0.phase == .repair ? $0 : nil }
+        let updateRepair = history.flatMap { $0.phase == .repair ? $0 : nil }
+        let restartRepair = restart.flatMap { $0.phase == .repair ? $0 : nil }
+        let repair = updateRepair ?? restartRepair
         let live = try updater.runtime.observe()
         let initial: MacServerActivation.Generation?
         do {
@@ -177,7 +238,7 @@ public struct BundledMacServer: Sendable {
             return "Local server \(candidate.manifest.version) is ready."
         }
         if let repair {
-            try updater.repair(next, using: repair)
+            try updater.repair(next, using: repair, adoptingJournal: updateRepair == nil ? restartJournal : nil)
             pruneAfterSelection()
             return "Local server \(candidate.manifest.version) activated. Terminal sessions reconnect automatically."
         }

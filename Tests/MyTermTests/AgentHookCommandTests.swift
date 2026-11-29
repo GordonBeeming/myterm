@@ -102,6 +102,22 @@ final class AgentHookCommandTests: XCTestCase {
         XCTAssertEqual(report.agent, "claude")
         XCTAssertEqual(report.activity, .finished)
         XCTAssertEqual(report.sessionID, "9d9a9523-ab12-4c3d-8e4f-000000000001")
+        XCTAssertNotNil(report.capturedAt)
+        XCTAssertFalse(report.beginsTurn)
+    }
+
+    func testPromptSubmitAndToolCompletionReportDifferentTurnBoundaries() throws {
+        for agent in ["claude", "codex"] {
+            let start = try XCTUnwrap(report(in: run(.working, agent: agent, stdin:
+                #"{"session_id":"abc","hook_event_name":"UserPromptSubmit","turn_id":"turn-2"}"#)))
+            let tool = try XCTUnwrap(report(in: run(.working, agent: agent, stdin:
+                #"{"session_id":"abc","hook_event_name":"PostToolUse","turn_id":"turn-2"}"#)))
+            XCTAssertTrue(start.beginsTurn)
+            XCTAssertFalse(tool.beginsTurn)
+            XCTAssertNotNil(start.capturedAt)
+            XCTAssertNotNil(start.turnID)
+            XCTAssertEqual(start.turnID, tool.turnID)
+        }
     }
 
     func testCodexTurnAndNestedSessionIdentifiersCannotReplaceTheConversation() throws {

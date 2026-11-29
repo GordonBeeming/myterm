@@ -156,6 +156,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private var pendingStartDisposition = PendingStartDisposition.attach
     private var persistentForegroundProcessName: String?
     private var remoteControllerActive = false
+    private var legacyMigrationInputFenced = false
+    public private(set) var terminalInputRevision: UInt64 = 0
+    public private(set) var lastTerminalSubmission: (revision: UInt64, time: Double)?
     private var reportedGeometryLimit = false
     private var workingDirectoryPoller: ProcessWorkingDirectoryPoller?
     private var lastReportedWorkingDirectory: URL?
@@ -543,6 +546,54 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         while let task = persistentStartTask { await task.value }
     }
 
+    public var usesPreviousLocalServer: Bool {
+        isRunning && (migratedLegacyWorkspace != nil || rustSelection.map { $0.route == nil } == true)
+    }
+
+    public var canMoveToCurrentLocalServer: Bool {
+        usesPreviousLocalServer && !isStarting && !remoteControllerActive
+    }
+
+    public func canAutomaticallyMovePreviousServer(agent: String) -> Bool {
+        guard canMoveToCurrentLocalServer, let shell = attachedShellPID else { return false }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(shell, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              let foreground = pid_t(exactly: info.e_tpgid), foreground > 0, foreground != getpgid(shell) else { return false }
+        let owner = Self.rustForegroundProcess(group: foreground)
+        guard owner.name == agent || (agent == "codex" && CodexLauncher(rawValue: owner.name) != nil) else { return false }
+
+        // Allow only the foreground agent and any wrappers leading to it. A shell or
+        // agent can still own background work after an agent reports an idle prompt.
+        var parent = shell
+        for _ in 0..<16 {
+            var children = [pid_t](repeating: 0, count: 2)
+            errno = 0
+            let count = children.withUnsafeMutableBytes {
+                proc_listchildpids(parent, $0.baseAddress, Int32($0.count))
+            }
+            guard errno == 0 else { return false }
+            if parent == owner.pid { return count == 0 && getpgid(parent) == foreground }
+            guard count == 1, children[0] > 0, getpgid(children[0]) == foreground else { return false }
+            parent = children[0]
+        }
+        return false
+    }
+
+    public func setLegacyMigrationInputFenced(_ fenced: Bool) {
+        legacyMigrationInputFenced = fenced
+        if rustWorkspace != nil { updateRustInputAvailability() }
+        else { terminal.acceptsUserInput = isRunning && !isStarting && !remoteControllerActive && !fenced }
+    }
+
+    public func startOnCurrentLocalServer() throws {
+        guard !isRunning, persistentStartTask == nil, let rustWorkspace,
+              try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) == nil else {
+            throw TerminalSessionFailure(message: "This terminal still has a saved server attachment.")
+        }
+        try startNewProcess(runInitialCommand: true)
+    }
+
     public func stopAttachedLegacyWorkspace() async throws -> Bool {
         guard migratedLegacyWorkspace != nil, let connection = persistentConnection,
               let identifier = configuration.continuityIdentifier,
@@ -918,6 +969,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     private func updateRustInputAvailability() {
         terminal.acceptsUserInput = isRunning && !isStarting && rustMaySendInput && !remoteControllerActive
+            && !legacyMigrationInputFenced
         terminal.automaticallyResizesTerminal = !remoteControllerActive && rustMaySendInput
     }
 
@@ -1298,10 +1350,15 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // It is a no-op, not a terminal protocol message.
         guard !bytes.isEmpty else { return }
         guard isRunning else { throw TerminalRemoteSessionError.notRunning }
+        guard !legacyMigrationInputFenced else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
+        terminalInputRevision &+= 1
+        let submissionTime = bytes.count == 1 && (bytes.first == 13 || bytes.first == 10)
+            ? Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9 : nil
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
             guard rustMaySendInput, let rustConnection else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
             guard rustConnection.sendInput([UInt8](bytes)[...]) else { throw LocalRustTerminalError.backpressure }
+            if let submissionTime { lastTerminalSubmission = (terminalInputRevision, submissionTime) }
             return
         }
         #endif
@@ -1310,6 +1367,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         } else {
             terminal.process.send(data: [UInt8](bytes)[...])
         }
+        if let submissionTime { lastTerminalSubmission = (terminalInputRevision, submissionTime) }
     }
 
     private func applyAuthoritativeImageGeometry(_ geometry: SessionHostImageGeometry?) throws {
@@ -1509,6 +1567,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             throw TerminalRemoteSessionError.staleGeneration
         }
         guard isRunning else { throw TerminalRemoteSessionError.notRunning }
+        guard !legacyMigrationInputFenced else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil, !rustMaySendInput { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
         #endif
@@ -1545,7 +1604,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             return
         }
         #endif
-        terminal.acceptsUserInput = !active && !isStarting
+        terminal.acceptsUserInput = !active && !isStarting && !legacyMigrationInputFenced
         terminal.automaticallyResizesTerminal = !active
         terminal.setRemoteControlBanner(active: active) { [weak self] in
             self?.remoteTakeControlHandler?()

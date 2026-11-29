@@ -43,6 +43,7 @@ final class UpdateController {
 
     enum ServerActivationRequest: Sendable {
         case recover
+        case restart
         case download(AppRelease, automatic: Bool)
         case installed(URL, AppRelease)
         case installedAtStartup(URL, automatic: Bool)
@@ -52,6 +53,9 @@ final class UpdateController {
     typealias ServerActivationRunner = @MainActor (ServerActivationRequest) async throws -> String?
     private let serverActivation: ServerActivationRunner?
     private(set) var serverActivationInFlight = false
+    var canManageLocalServer: Bool {
+        serverActivation != nil && !serverActivationInFlight && installation != .running && !isPreparingRestart
+    }
     private var serverStartupRecovery: Task<Void, Never>?
     private(set) var serverUpdateStatus: String?
     private var retryServerActivation: ServerActivationRequest?
@@ -445,9 +449,10 @@ final class UpdateController {
     private func activateServer(_ request: ServerActivationRequest) async {
         switch request {
         case .recover: break
-        case .download, .installed, .installedAtStartup, .confirmedChannel: await serverStartupRecovery?.value
+        case .restart, .download, .installed, .installedAtStartup, .confirmedChannel: await serverStartupRecovery?.value
         }
         guard let serverActivation else { return }
+        if case .restart = request, !canManageLocalServer { return }
         if case .download(let release, automatic: true) = request {
             guard automaticallyChecks, selectedChannel == installedChannel,
                   release.channel == installedChannel, installation != .running,
@@ -466,6 +471,7 @@ final class UpdateController {
         else { release = nil }
         switch request {
         case .recover: break
+        case .restart: serverUpdateStatus = "Restarting the local server frontend…"
         case .download, .installed, .confirmedChannel: serverUpdateStatus = "Preparing the local server update…"
         case .installedAtStartup: break
         }
@@ -512,7 +518,34 @@ final class UpdateController {
         switch retryServerActivation {
         case .download(let release, _): await activateServer(.download(release, automatic: false))
         case .installedAtStartup(let app, _): await activateServer(.installedAtStartup(app, automatic: false))
-        case .recover, .installed, .confirmedChannel: await activateServer(retryServerActivation)
+        case .recover, .restart, .installed, .confirmedChannel: await activateServer(retryServerActivation)
+        }
+    }
+
+    func restartLocalServerFrontend() async {
+        guard canManageLocalServer else { return }
+        await activateServer(.restart)
+    }
+
+    func updateLocalServer() async {
+        guard canManageLocalServer else { return }
+        guard selectedChannel == installedChannel else {
+            serverUpdateStatus = "Install the selected release channel in MyTerm before updating its local server."
+            return
+        }
+        let result = await check()
+        guard canManageLocalServer, selectedChannel == installedChannel else { return }
+        switch result {
+        case .available(let release) where release.channel == installedChannel && release.asset != nil:
+            await activateServer(.download(release, automatic: false))
+        case .upToDate:
+            await activateServer(.installedAtStartup(bundleURL, automatic: false))
+        case .failed(let reason):
+            serverUpdateStatus = "Local server update: \(reason)"
+        case .available:
+            serverUpdateStatus = "A verified download for the installed channel is unavailable."
+        case .idle, .checking:
+            break
         }
     }
 

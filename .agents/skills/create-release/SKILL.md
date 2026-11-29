@@ -13,9 +13,8 @@ Use `docs/RELEASING.md` as the repository release reference and keep its trust c
 
 Stop before publishing unless all of these are true:
 
-- Work in a clean plain-Git checkout on `main`; this repository is not GitButler-managed.
-- Local `main` is fast-forwarded to `origin/main` with no uncommitted or untracked release changes.
-- The release head commit is signed locally and GitHub reports it verified.
+- Resolve the release SHA from GitHub's `main` branch. Keep the current checkout and branch in place.
+- Verify that exact commit's signature locally and confirm GitHub reports it verified.
 - The public repository is `GordonBeeming/myterm`.
 - The GitHub `prod` environment contains these secret names:
   - `APPLE_ID`
@@ -24,7 +23,7 @@ Stop before publishing unless all of these are true:
   - `DEVELOPER_ID_CERTIFICATE`
   - `DEVELOPER_ID_PASSWORD`
   - `HOMEBREW_TAP_DEPLOY_KEY`
-- Local verification passes:
+- Local verification passes for the pinned SHA. Run the checks from a clean source tree that matches its Git tree, on any branch. Reuse passing local checks on an identical Git tree if you verified that source was clean when checked. Fetch the commit if its object is missing, following the git-usage skill. If you need a separate checkout to run tests, follow the session's checkout authorization rules.
 
   ```bash
   swift test --parallel
@@ -68,47 +67,47 @@ List environment secret names with `gh secret list --repo GordonBeeming/myterm -
 
 ## Publish
 
-1. Synchronize and inspect the checkout:
+1. Pin GitHub's `main` commit and verify its signature:
 
    ```bash
-   git fetch origin
-   git switch main
-   git pull --ff-only origin main
-   git status --short --branch
-   git log -1 --show-signature
+   release_sha=$(gh api repos/GordonBeeming/myterm/branches/main --jq '.commit.sha')
+   test -n "$release_sha" &&
+     gh api "repos/GordonBeeming/myterm/commits/$release_sha" |
+       jq -e --arg sha "$release_sha" 'select(.sha == $sha and .commit.verification.verified == true) | {sha, verified: .commit.verification.verified}' &&
+     git verify-commit "$release_sha"
    ```
 
-2. Confirm GitHub verifies the exact head:
+   For a GitHub-signed squash commit, use GitHub's [public web-flow signing key](https://github.com/web-flow.gpg) in a temporary GPG keyring if the key is unavailable locally.
 
-   ```bash
-   HEAD_SHA=$(git rev-parse HEAD)
-   gh api "repos/GordonBeeming/myterm/commits/${HEAD_SHA}" \
-     --jq '{sha, verified: .commit.verification.verified, reason: .commit.verification.reason}'
-   ```
-
-3. List existing releases, choose the next version using the convention above, and review every change since the last tag:
+2. Choose the next version from the latest published stable release. If the tag is absent locally, fetch it by name using the authenticated fetch procedure in the git-usage skill. Review the changes from that release to the pinned SHA:
 
    ```bash
    gh release list --repo GordonBeeming/myterm --limit 10
-   LAST_TAG=$(gh release list --repo GordonBeeming/myterm --limit 1 --json tagName --jq '.[0].tagName // empty')
-   if [[ -n "$LAST_TAG" ]]; then git log "${LAST_TAG}..HEAD" --oneline; else git log --oneline; fi
+   last_stable_tag=$(gh release view --repo GordonBeeming/myterm --json tagName --jq .tagName)
+   git log "$last_stable_tag..$release_sha" --oneline
    ```
 
-4. Write concise release notes from the actual commits. Include the Homebrew install command and any real compatibility or entitlement limitation.
+3. Write concise release notes from the actual commits. Include the Homebrew install command and any real compatibility or entitlement limitation.
 
    An update must keep attaching to terminals the previous build started. If
-   `SessionHostMessage.protocolVersion` or the attachment or checkpoint format changed since the
-   last tag, stop and tell Gordon before publishing: running terminals will not reattach after
-   the update, and the notes have to say so.
+   `SessionHostMessage.protocolVersion` or an existing attachment or checkpoint format changed since
+   the last stable tag, stop and tell Gordon before publishing. Explain which running terminals
+   will lose reattachment and record that in the release notes.
 
-5. Create a published release targeting `main`. Do not use `--draft`: the `release.published` event is what starts the distribution job.
+4. Recheck that GitHub's `main` still resolves to the pinned SHA. If it moved, repeat the checks for the new commit. Require a new tag, then verify the published tag resolves to the pinned SHA. The `release.published` event starts distribution.
 
    ```bash
-   gh release create "vMAJOR.MINOR" \
-     --repo GordonBeeming/myterm \
-     --target main \
-     --title "MyTerm vMAJOR.MINOR" \
-     --notes-file /path/to/release-notes.md
+   release_tag=vMAJOR.MINOR
+   tag_count=$(gh api "repos/GordonBeeming/myterm/git/matching-refs/tags/$release_tag" |
+     jq -er --arg ref "refs/tags/$release_tag" '[.[] | select(.ref == $ref)] | length')
+   test "$tag_count" = 0 &&
+     test "$(gh api repos/GordonBeeming/myterm/branches/main --jq '.commit.sha')" = "$release_sha" &&
+     gh release create "$release_tag" \
+       --repo GordonBeeming/myterm \
+       --target "$release_sha" \
+       --title "MyTerm vMAJOR.MINOR" \
+       --notes-file /path/to/release-notes.md &&
+     test "$(gh api "repos/GordonBeeming/myterm/commits/$release_tag" --jq '.sha')" = "$release_sha"
    ```
 
 ## Watch the distribution workflow
@@ -140,11 +139,12 @@ On failure, inspect `gh run view RUN_ID --log-failed`, report the exact failed g
 
 ## Verify the published result
 
-1. Confirm the release is published and contains exactly the expected DMG asset:
+1. Confirm the release is published, its tag resolves to the pinned SHA, and it contains the expected DMG asset:
 
    ```bash
    gh release view "vMAJOR.MINOR" --repo GordonBeeming/myterm \
      --json url,isDraft,isPrerelease,tagName,targetCommitish,assets
+   gh api repos/GordonBeeming/myterm/commits/vMAJOR.MINOR --jq .sha
    ```
 
 2. Download the asset into a temporary directory and verify the DMG independently:

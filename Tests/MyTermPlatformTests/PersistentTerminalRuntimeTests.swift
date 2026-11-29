@@ -55,6 +55,21 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         await fulfillment(of: [migrationNotice], timeout: 8)
         XCTAssertTrue(session.isRunning)
         XCTAssertTrue(session.survivesApplicationTermination)
+        XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: "codex"),
+                       "A legacy terminal with an unrelated foreground job must stay on its owner")
+        let revision = session.terminalInputRevision
+        try session.sendRemoteInput(Data(" ".utf8), generation: session.remoteGeneration)
+        XCTAssertEqual(session.terminalInputRevision, revision + 1)
+        XCTAssertNil(session.lastTerminalSubmission)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        XCTAssertEqual(session.lastTerminalSubmission?.revision, revision + 2)
+        try session.sendRemoteInput(Data("draft".utf8), generation: session.remoteGeneration)
+        XCTAssertEqual(session.terminalInputRevision, revision + 3)
+        XCTAssertEqual(session.lastTerminalSubmission?.revision, revision + 2)
+        session.setLegacyMigrationInputFenced(true)
+        XCTAssertThrowsError(try session.sendRemoteInput(Data(" ".utf8), generation: session.remoteGeneration))
+        XCTAssertEqual(session.terminalInputRevision, revision + 3)
+        session.setLegacyMigrationInputFenced(false)
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         XCTAssertTrue(hosts.allSatisfy(\.isRunning))
         XCTAssertFalse(try engine.hasSavedSelection(paneID: identifier))
@@ -94,6 +109,36 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         close(ownership)
         ownership = -1
         await fulfillment(of: [reachedRust], timeout: 6)
+    }
+
+    @MainActor
+    func testExplicitMoveStartsOnCurrentServerWhileThePreviousHostIsStillExiting() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let identifier = UUID()
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let ownership = try SessionHostSocket.acquireOwnership(path: path + ".lock")
+        defer {
+            close(ownership)
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: namespace)
+        }
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            XCTAssertTrue(starting)
+            throw LocalRustTerminalError.server("Reached the current server launch")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: FileManager.default.temporaryDirectory,
+            continuityIdentifier: identifier, continuityDirectory: namespace
+        )) as? SwiftTermTerminalSession)
+        let reachedCurrentServer = expectation(description: "launch on the current server")
+        session.onEvent = { event in
+            if case .failed(let failure) = event, failure.localizedDescription == "Reached the current server launch" {
+                reachedCurrentServer.fulfill()
+            }
+        }
+        try session.startOnCurrentLocalServer()
+        await fulfillment(of: [reachedCurrentServer], timeout: 4)
+        XCTAssertTrue(try engine.hasSavedSelection(paneID: identifier))
     }
 
     @MainActor

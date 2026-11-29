@@ -411,6 +411,8 @@ final class MyTermStartup {
             switch request {
             case .recover:
                 return try await Task.detached { try server.recover() }.value
+            case .restart:
+                return try await Task.detached { try server.restartFrontend() }.value
             case .download(let release, let automatic):
                 guard let initial else { return nil }
                 return try await server.update(release: release, current: initial, automatic: automatic)

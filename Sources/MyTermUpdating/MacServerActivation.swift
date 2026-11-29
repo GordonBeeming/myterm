@@ -175,7 +175,7 @@ struct MacServerActivation {
     }
 
     @discardableResult
-    func repair(_ candidate: Generation, using record: Record) throws -> Record {
+    func repair(_ candidate: Generation, using record: Record, adoptingJournal: URL? = nil) throws -> Record {
         let live = try runtime.observe()
         guard record.phase == .repair, let owner = record.owner, live.owner == owner else {
             throw MacServerError(record.message)
@@ -183,7 +183,21 @@ struct MacServerActivation {
         let previous = record.candidate.matches(live.frontend) ? record.candidate : record.previous
         try verify(candidate)
         try runtime.preflight(candidate, owner)
+        if let adoptingJournal {
+            // The update now owns recovery. Move the restart record atomically so
+            // a crash can never leave both journals trying to select a frontend.
+            guard rename(adoptingJournal.path, file.path) == 0 else {
+                throw MacServerFiles.system("adopt the interrupted server restart")
+            }
+            try MacServerFiles.syncDirectory(file.deletingLastPathComponent())
+        }
         return try switchFrontend(to: candidate, replacing: previous, owner: owner)
+    }
+
+    func restartFrontend(_ generation: Generation, owner: Owner) throws {
+        try verify(generation)
+        try runtime.preflight(generation, owner)
+        _ = try switchFrontend(to: generation, replacing: generation, owner: owner)
     }
 
     private func switchFrontend(to candidate: Generation, replacing previous: Generation, owner: Owner) throws -> Record {
