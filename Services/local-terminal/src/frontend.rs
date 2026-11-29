@@ -264,7 +264,8 @@ impl Forwarder {
                 self.owner_write_finished = true;
             }
         }
-        if !self.owner_write_finished
+        if !retiring
+            && !self.owner_write_finished
             && !self.owner_hangup
             && (self.client_hangup || self.client_read_finished || self.client_write_finished)
         {
@@ -460,6 +461,31 @@ mod tests {
         let mut reply = [0; 5];
         client_peer.read_exact(&mut reply)?;
         assert_eq!(&reply, b"saved");
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_frontend_keeps_the_lease_while_input_is_backpressured() -> io::Result<()> {
+        let (client, client_peer) = UnixStream::pair()?;
+        let (mut owner, _owner_peer) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+        owner.set_nonblocking(true)?;
+        loop {
+            match owner.write(&[0; BUFFER]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        let mut proxy = Forwarder::new(client, owner);
+        proxy.to_owner.extend(b"queued");
+        client_peer.shutdown(Shutdown::Write)?;
+        let now = Instant::now();
+        assert!(proxy.step_at(libc::POLLIN, 0, now, true)?);
+        assert!(proxy.step_at(libc::POLLIN, 0, now + CLOSE_DRAIN * 2, true)?);
+        assert_eq!(proxy.to_owner.len(), 6);
+        assert!(!proxy.owner_write_finished);
         Ok(())
     }
 }
