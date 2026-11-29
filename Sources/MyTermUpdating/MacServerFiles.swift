@@ -2,6 +2,20 @@ import Darwin
 import Foundation
 
 enum MacServerFiles {
+    /// Compare paths returned by Darwin with paths retained by Foundation and launchd.
+    /// Only macOS's system aliases are equivalent. Other symlinks and parent paths stay distinct.
+    static func comparisonPath(_ path: String) -> String {
+        for alias in ["/private/tmp", "/private/var", "/private/etc"]
+            where path == alias || path.hasPrefix(alias + "/") {
+            return String(path.dropFirst("/private".count))
+        }
+        return path
+    }
+
+    static func samePath(_ lhs: String, _ rhs: String) -> Bool {
+        comparisonPath(lhs) == comparisonPath(rhs)
+    }
+
     static func exists(_ url: URL) throws -> Bool {
         var info = stat()
         if lstat(url.path, &info) == 0 { return true }

@@ -6,9 +6,11 @@ import MyTermCore
 /// Selects signed generations for the server that owns this desktop profile’s workspaces.
 public struct BundledMacServer: Sendable {
     public let location: LocalRustWorkspaceServerLocation
+    private let preferencesDomain: String
 
-    public init(namespace: URL) {
+    public init(namespace: URL, preferencesDomain: String = MacServerProvenance.appIdentifier) {
         location = .init(namespace: namespace, appIdentifier: MacServerProvenance.appIdentifier)
+        self.preferencesDomain = preferencesDomain
     }
 
     private var selection: URL { location.activationDirectory.appendingPathComponent("selected.json") }
@@ -28,7 +30,7 @@ public struct BundledMacServer: Sendable {
                              let directory = paths.payload(manifest, generationLayout: true)
                              let server = directory.appendingPathComponent(MacServerProvenance.serverName)
                              let manager = directory.appendingPathComponent(MacServerProvenance.managerName)
-                             guard generation.executable == server else {
+                             guard generation.matches(server) else {
                                  throw MacServerError("The local server update path does not match its verified generation.")
                              }
                              try MacServerFiles.directory(paths.payloads, owner: paths.owner.uid, group: paths.owner.gid, create: false)
@@ -128,9 +130,9 @@ public struct BundledMacServer: Sendable {
             if automatic { throw error }
             initial = nil
         }
-        let preferences = UserDefaults(suiteName: MacServerProvenance.appIdentifier)
-        let automaticAllowed = preferences?.object(forKey: "updates.automaticChecks") as? Bool ?? true
-        let pin = preferences?.string(forKey: "updates.serverPinnedVersion")
+        let preferences = UserDefaults.standard.persistentDomain(forName: preferencesDomain)
+        let automaticAllowed = preferences?["updates.automaticChecks"] as? Bool ?? true
+        let pin = preferences?["updates.serverPinnedVersion"] as? String
         if automatic, history?.failedCandidate == candidate.manifest {
             throw MacServerError("This verified release needs a manual retry after a previous server update failed.")
         }
@@ -141,7 +143,8 @@ public struct BundledMacServer: Sendable {
             automatic: automatic, automaticAllowed: automaticAllowed, pin: pin,
             explicitChannel: automatic ? nil : channel)
         let next = MacServerActivation.Generation(executable: candidate.executable, manifest: candidate.manifest)
-        if repair == nil, next == initial, live.frontend == nil || live.frontend == next.executable {
+        if repair == nil, next.manifest == initial?.manifest, next.matches(initial?.executable),
+           live.frontend == nil || next.matches(live.frontend) {
             return "Local server \(candidate.manifest.version) is ready."
         }
         let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
@@ -158,7 +161,7 @@ public struct BundledMacServer: Sendable {
         }
         if let owner = live.owner {
             let serving = live.frontend.flatMap { executable -> MacServerActivation.Generation? in
-                if executable == initial?.executable { return initial }
+                if initial?.matches(executable) == true { return initial }
                 if supervisor.isLegacyBundledTool(executable) { return .init(executable: executable, manifest: nil) }
                 return nil
             }

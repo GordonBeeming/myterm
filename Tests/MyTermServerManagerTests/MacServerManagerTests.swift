@@ -4,6 +4,23 @@ import XCTest
 @testable import MyTermUpdating
 
 final class MacServerManagerTests: XCTestCase {
+    func testBundledSupervisorAcceptsTheKernelTemporaryPathAliasForTheExactWorkspaceProfile() throws {
+        let owner = try MacServerManager.Owner(name: nil)
+        let namespace = URL(fileURLWithPath: "/tmp/myterm-alias-fixture/workspaces")
+        let paths = MacServerManager.Paths(instance: "Local", owner: owner, managed: false,
+            root: namespace.appendingPathComponent("server-activation"),
+            runtime: URL(fileURLWithPath: "/private/tmp/myterm-alias-runtime"),
+            label: "com.gordonbeeming.myterm.local-terminal.fixture", bundledNamespace: namespace)
+        let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
+        let localPath = "/private/tmp/myterm-alias-fixture/workspaces/rust-terminal-servers/"
+            + String(repeating: "a", count: 40) + "/MyTerm Terminal Server"
+        XCTAssertTrue(supervisor.isLegacyBundledTool(URL(fileURLWithPath: localPath)))
+        XCTAssertFalse(supervisor.isLegacyBundledTool(URL(fileURLWithPath: localPath.replacingOccurrences(
+            of: "/workspaces/", with: "/other-workspaces/"))))
+        XCTAssertFalse(supervisor.isLegacyBundledTool(URL(fileURLWithPath: localPath.replacingOccurrences(
+            of: "MyTerm Terminal Server", with: "Another Executable"))))
+    }
+
     func testManualInstallSurvivesSourceRemovalAndRetainsOnlySelectedInstancesState() throws {
         let fixture = try Fixture()
         let alpha = try fixture.run("install", "--instance", "alpha", "--startup", "manual")

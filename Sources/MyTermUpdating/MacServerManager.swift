@@ -436,7 +436,7 @@ public struct MacServerManager {
             verify: { generation in
                 guard let manifest = generation.manifest,
                       [false, true].contains(where: {
-                          paths.payload(manifest, generationLayout: $0).appendingPathComponent(MacServerProvenance.serverName) == generation.executable
+                          generation.matches(paths.payload(manifest, generationLayout: $0).appendingPathComponent(MacServerProvenance.serverName))
                       }) else {
                     throw MacServerError("The update journal points outside this instance’s verified payloads.")
                 }

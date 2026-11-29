@@ -146,10 +146,10 @@ struct MacServerSupervisor {
         let launchDomain = domain(for: role)
         _ = try launchctl(["print", launchDomain])
         let registration = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
-        if let pid = original.frontend, try processPath(pid) == next.executable.path { return }
+        if let pid = original.frontend, try MacServerFiles.samePath(processPath(pid), next.executable.path) { return }
         let start = try original.frontend.flatMap { try processStart($0) }
         if let pid = original.frontend {
-            guard try processPath(pid) == previous.executable.path else {
+            guard try MacServerFiles.samePath(processPath(pid), previous.executable.path) else {
                 throw MacServerError("Another frontend is serving this instance. Check its startup registration.")
             }
         }
@@ -188,7 +188,7 @@ struct MacServerSupervisor {
             guard live.owner == owner else {
                 throw MacServerError("The original session owner changed while checking frontend readiness.")
             }
-            if live.frontend == next.executable { return }
+            if next.matches(live.frontend) { return }
             Thread.sleep(forTimeInterval: 0.025)
         } while ProcessInfo.processInfo.systemUptime < deadline
         throw MacServerError("The replacement frontend did not become ready.")
@@ -315,7 +315,7 @@ struct MacServerSupervisor {
     func start(executable: URL, manifest: MacServerProvenance.Manifest, startup: MacServerManager.Startup,
                persist: Bool, enable: Bool) throws {
         if let pid = try peers().frontend {
-            guard try processPath(pid) == executable.path else {
+            guard try MacServerFiles.samePath(processPath(pid), executable.path) else {
                 throw MacServerError("A different server generation is running. Use the staged updater to switch releases.")
             }
         }
@@ -335,7 +335,7 @@ struct MacServerSupervisor {
                     throw MacServerError("The session owner still holds this instance. Keep it running and check server status.")
                 }
                 let previous = try MacServerFiles.exists(plist) ? validateRegistration(plist, role: role) : nil
-                if loaded.program != manager || (role == .foreground && previous?[7] == Role.frontend.rawValue) {
+                if !MacServerFiles.samePath(loaded.program.path, manager.path) || (role == .foreground && previous?[7] == Role.frontend.rawValue) {
                     try launch(["bootout", target(role)])
                     registered = nil
                 }
@@ -352,7 +352,7 @@ struct MacServerSupervisor {
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         repeat {
             let serving = try peers()
-            if let pid = serving.frontend, try processPath(pid) == executable.path,
+            if let pid = serving.frontend, try MacServerFiles.samePath(processPath(pid), executable.path),
                startup == .manual || serving.owner != nil { return }
             Thread.sleep(forTimeInterval: 0.05)
         } while ProcessInfo.processInfo.systemUptime < deadline
@@ -481,14 +481,14 @@ struct MacServerSupervisor {
         guard byteCount >= 0, Int(byteCount) < pids.count * MemoryLayout<pid_t>.size else {
             throw MacServerError("The owner’s process list changed during shutdown. Retry before removing the payload.")
         }
-        let prefix = paths.payloads.path + "/"
+        let prefix = MacServerFiles.comparisonPath(paths.payloads.path) + "/"
         for pid in pids.prefix(Int(byteCount) / MemoryLayout<pid_t>.size) where pid > 1 {
             let path: String
             do { path = try processPath(pid) }
             catch SessionHostError.system("identify the running server payload", let code) where code == ESRCH || code == ENOENT {
                 continue
             }
-            if path.hasPrefix(prefix), path.hasSuffix("/" + MacServerProvenance.serverName) { return true }
+            if MacServerFiles.comparisonPath(path).hasPrefix(prefix), path.hasSuffix("/" + MacServerProvenance.serverName) { return true }
         }
         return false
     }
@@ -527,11 +527,12 @@ struct MacServerSupervisor {
         guard let program = arguments.first, let url = jobProgram(program) else { return false }
         if role == .updates { return arguments.dropFirst() == ["--poll-personal-updates", paths.instance] }
         if paths.bundledNamespace != nil {
-            return arguments.count == 2 && arguments[1] == paths.publicSocket.path
+            return arguments.count == 2 && MacServerFiles.samePath(arguments[1], paths.publicSocket.path)
         }
         return arguments.count == 10 && arguments[1] == "--service-entry"
-            && arguments[2] == url.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.serverName).path
-            && arguments[3] == paths.publicSocket.path && arguments[4] == paths.state.path
+            && MacServerFiles.samePath(arguments[2], url.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.serverName).path)
+            && MacServerFiles.samePath(arguments[3], paths.publicSocket.path)
+            && MacServerFiles.samePath(arguments[4], paths.state.path)
             && arguments[5] == String(paths.owner.uid)
             && arguments[6].wholeMatch(of: /[0-9a-f]{64}/) != nil
             && (arguments[7] == role.rawValue || role == .foreground && arguments[7] == Role.frontend.rawValue)
@@ -544,14 +545,14 @@ struct MacServerSupervisor {
         let build = url.deletingLastPathComponent()
         return url.lastPathComponent == "MyTerm Terminal Server"
             && build.lastPathComponent.wholeMatch(of: /[0-9a-f]{40,64}/) != nil
-            && build.deletingLastPathComponent().path == namespace.appendingPathComponent("rust-terminal-servers").path
+            && MacServerFiles.samePath(build.deletingLastPathComponent().path, namespace.appendingPathComponent("rust-terminal-servers").path)
     }
 
     private func isInstalledTool(_ url: URL, leaf: String) -> Bool {
         let build = url.deletingLastPathComponent()
         return url.lastPathComponent == leaf
             && build.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil
-            && build.deletingLastPathComponent().path == paths.payloads.path
+            && MacServerFiles.samePath(build.deletingLastPathComponent().path, paths.payloads.path)
     }
 
     private func jobProgram(_ path: String) -> URL? {

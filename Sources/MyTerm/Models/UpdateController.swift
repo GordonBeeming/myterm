@@ -141,10 +141,10 @@ final class UpdateController {
     ) {
         let injectedDefaults = defaults != nil
         let baseSuite = environment["MYTERM_USER_DEFAULTS_SUITE"] ?? channel.bundleIdentifier
-        let root = defaults ?? UserDefaults(suiteName: baseSuite) ?? .standard
+        let root = defaults ?? Self.preferences(in: baseSuite)
         let selected = root.string(forKey: "updates.selectedChannel").flatMap(UpdateCheck.Channel.init) ?? releaseChannel
         let suiteName = baseSuite + (selected == .beta ? ".beta-updates" : "")
-        let defaults = defaults ?? UserDefaults(suiteName: suiteName) ?? .standard
+        let defaults = defaults ?? Self.preferences(in: suiteName)
         self.preferenceRoot = root
         self.stableConfigurationChoice = root.string(forKey: "updates.stableConfigurationChoice")
             .flatMap(ChannelConfigurationStore.StableChoice.init) ?? .restoreStable
@@ -230,6 +230,11 @@ final class UpdateController {
         if automaticallyChecks { startPolling() }
     }
 
+    private static func preferences(in domain: String) -> UserDefaults {
+        if domain == Bundle.main.bundleIdentifier { return .standard }
+        return UserDefaults(suiteName: domain) ?? .standard
+    }
+
     /// Channel changes discard in-flight responses and caches from the previous feed.
     func selectChannel(_ channel: UpdateCheck.Channel) {
         guard installation != .running, !serverActivationInFlight, !isPreparingRestart, channel != selectedChannel else { return }
@@ -252,7 +257,7 @@ final class UpdateController {
         if needsStableConfigurationChoice && !hasStableConfiguration { stableConfigurationChoice = .tryBeta }
         preferenceRoot.set(channel.rawValue, forKey: "updates.selectedChannel")
         if !usesInjectedDefaults {
-            defaults = UserDefaults(suiteName: suiteName + (channel == .beta ? ".beta-updates" : "")) ?? .standard
+            defaults = Self.preferences(in: suiteName + (channel == .beta ? ".beta-updates" : ""))
         }
         lastCheckedAt = nil
         skippedVersion = nil

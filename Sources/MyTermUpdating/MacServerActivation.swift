@@ -8,6 +8,11 @@ struct MacServerActivation {
     struct Generation: Codable, Equatable {
         let executable: URL
         let manifest: MacServerProvenance.Manifest?
+
+        func matches(_ path: URL?) -> Bool {
+            guard let path else { return false }
+            return MacServerFiles.samePath(executable.path, path.path)
+        }
     }
 
     struct Owner: Codable, Equatable {
@@ -111,7 +116,7 @@ struct MacServerActivation {
             try write(record)
             return record
         }
-        if let live, live.owner == owner, live.frontend == record.candidate.executable {
+        if let live, live.owner == owner, record.candidate.matches(live.frontend) {
             do {
                 try verify(record.candidate)
                 try runtime.preflight(record.candidate, owner, false)
@@ -131,7 +136,7 @@ struct MacServerActivation {
             try runtime.preflight(candidate, owner, false)
         } catch {
             let current = try runtime.observe()
-            if current.owner == owner, current.frontend == previous.executable {
+            if current.owner == owner, previous.matches(current.frontend) {
                 try write(Record(schema: 1, previous: previous, candidate: candidate, owner: owner, phase: .restored))
             }
             throw error
@@ -145,7 +150,7 @@ struct MacServerActivation {
         guard record.phase == .repair, let owner = record.owner, live.owner == owner else {
             throw MacServerError(record.message)
         }
-        let previous = live.frontend == record.candidate.executable ? record.candidate : record.previous
+        let previous = record.candidate.matches(live.frontend) ? record.candidate : record.previous
         try verify(candidate)
         try runtime.preflight(candidate, owner, false)
         return try switchFrontend(to: candidate, replacing: previous, owner: owner)
@@ -153,7 +158,7 @@ struct MacServerActivation {
 
     private func switchFrontend(to candidate: Generation, replacing previous: Generation, owner: Owner) throws -> Record {
         let current = try runtime.observe()
-        guard current.owner == owner, current.frontend == previous.executable || current.frontend == nil else {
+        guard current.owner == owner, previous.matches(current.frontend) || current.frontend == nil else {
             throw MacServerError("The server changed during update preparation. Check its status and retry.")
         }
         var record = Record(schema: 1, previous: previous, candidate: candidate, owner: owner, phase: .switching)
@@ -161,7 +166,7 @@ struct MacServerActivation {
         do {
             try runtime.select(candidate, previous, owner)
             let live = try runtime.observe()
-            guard live.owner == owner, live.frontend == candidate.executable else {
+            guard live.owner == owner, candidate.matches(live.frontend) else {
                 throw MacServerError("The replacement frontend did not report ready.")
             }
         } catch {
@@ -194,11 +199,11 @@ struct MacServerActivation {
     private func recoverCold(_ record: inout Record) throws -> Record {
         do {
             let live = try runtime.observe()
-            if live.frontend == record.candidate.executable {
+            if record.candidate.matches(live.frontend) {
                 try verify(record.candidate)
                 return try finish(&record)
             }
-            guard live.frontend == nil || live.frontend == record.previous.executable,
+            guard live.frontend == nil || record.previous.matches(live.frontend),
                   let start = runtime.coldStart else { throw MacServerError(record.message) }
             try verify(record.previous)
             if live.frontend == nil { try start(record.previous) }
@@ -225,12 +230,12 @@ struct MacServerActivation {
                 throw MacServerError("The original session owner could not be reached.")
             }
             try verify(record.previous)
-            if live.frontend != record.previous.executable {
+            if !record.previous.matches(live.frontend) {
                 try runtime.preflight(record.previous, owner, true)
                 try runtime.select(record.previous, record.candidate, owner)
             }
             let restored = try runtime.observe()
-            guard restored.owner == owner, restored.frontend == record.previous.executable else {
+            guard restored.owner == owner, record.previous.matches(restored.frontend) else {
                 throw MacServerError("The previous frontend did not report ready.")
             }
             try commit(record.previous)

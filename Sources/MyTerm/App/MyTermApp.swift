@@ -401,7 +401,7 @@ final class MyTermStartup {
         #if MYTERM_RUST_WORKSPACES
         let namespace = localRustTerminalNamespace.appendingPathComponent("workspaces", isDirectory: true)
         #if MYTERM_PRODUCTION && !MYTERM_RUST_RELEASE_REHEARSAL
-        let server = BundledMacServer(namespace: namespace)
+        let server = BundledMacServer(namespace: namespace, preferencesDomain: preferencesDomain)
         let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace,
             executable: LocalRustWorkspaceTerminalEngine.bundledExecutable,
             selectedBundledExecutable: { try server.activeExecutable() })
