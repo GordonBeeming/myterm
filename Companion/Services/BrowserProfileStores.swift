@@ -163,8 +163,12 @@ final class BrowserProfileStores {
         hostID: UUID,
         standDown: @escaping () async -> Void
     ) async -> WKWebsiteDataStore {
-        if let removal = removals[identifier] { await removal.value }
-        if let previous = holders[identifier], previous.owner != owner {
+        while true {
+            if let removal = removals[identifier] {
+                await removal.value
+                continue
+            }
+            guard let previous = holders[identifier], previous.owner != owner else { break }
             holders.removeValue(forKey: identifier)
             await previous.standDown()
         }
