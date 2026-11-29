@@ -96,3 +96,24 @@ Run each action with the installed manager. Stop the instance before repairing a
 ## Verification
 
 Run `swift test --filter MacServerManagerTests` from the repository for isolated installation, state retention, and repair checks. With a signed, notarized release DMG, run `bash script/test_macos_server_install.sh /absolute/path/to/release.dmg`. The script installs two disposable instances, unmounts the DMG before startup, and checks the process identities, update pin, and state retention. For managed startup, also verify the selected non-root execution UID, logout, and reboot on the target macOS version.
+
+### Signed headless upgrade rehearsal
+
+Use a non-root test account on an Apple silicon Mac and two independently signed, notarized releases that support terminal handoff. Set `old_app` and `new_app` to the verified app paths. The first command installs two disposable manual instances and compiles a test client with the primary instance’s socket path built in.
+
+```bash
+trial="$(mktemp -d)/upgrade"
+python3 script/test_macos_headless_upgrade.py prepare "$trial" "$old_app"
+```
+
+Have the release signer inspect the generated `main.swift` and sign its `probe` executable for the printed disposable socket. Set `signing_identity` to MyTerm’s Developer ID Application identity. Keep the signed probe in the private trial directory.
+
+```bash
+/usr/bin/codesign --force --sign "$signing_identity" --identifier com.gordonbeeming.myterm \
+  --options runtime "$trial/probe"
+python3 script/test_macos_headless_upgrade.py run "$trial" "$old_app" "$new_app"
+```
+
+The test launches a foreground counter in a real PTY. To test rollback, it briefly pauses the original frontend while the updater reaches the switching phase, denies execute permission to the staged candidate manager, then resumes the frontend. The session owner and its PTY continue running. The test removes the ACL before retrying the upgrade and uninstalls both disposable instances on exit. If the rehearsal is cancelled after `prepare`, run `python3 script/test_macos_headless_upgrade.py cleanup "$trial" "$old_app"`.
+
+`evidence.json` records process identities, ordered replay, a native scrollback checkpoint, input acknowledgment and the neighboring instance’s pin. Enrollment evidence covers locally generated authority keys and key access. The rehearsal uses the signed native socket, manual startup, and same-user policy settings. Administrator-owned unattended startup and live account enrollment require separate checks.
