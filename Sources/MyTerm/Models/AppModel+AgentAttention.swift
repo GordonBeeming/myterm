@@ -74,6 +74,7 @@ extension AppModel {
             .first(where: { $0.id == workspaceID })?
             .tab(groupID: tabGroupID, tabID: tabID)?
             .terminalSession?.id {
+            recordTerminalActivity([sessionID])
             companionHost.publishAgentActivity(
                 report,
                 workspaceID: workspaceID,

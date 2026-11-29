@@ -3743,6 +3743,29 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(relaunched.configurations.first?.initialCommand, "claude --resume 'exec-session'")
     }
 
+    func testRelaunchStartsTheSelectedWorkspaceThenTheMostRecentlyUsedTerminals() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try AppModel(channel: .development, applicationSupportDirectory: directory,
+                                 terminalEngine: CapturingTerminalEngine(), startsTerminalProcesses: true)
+        model.createWorkspace()
+        model.createWorkspace()
+        let sidebar = model.workspaces.map(\.id)
+        XCTAssertEqual(sidebar.count, 3)
+        // The newest workspace was used last; going back to the oldest makes it the selected one.
+        model.selectWorkspace(sidebar[0])
+        model.persistTerminalSnapshots()
+        model.persistWorkspaceStore()
+        let sessionIDs = model.workspaces.map { $0.allTabs.compactMap(\.terminalSession?.id.rawValue) }
+
+        let relaunched = CapturingTerminalEngine()
+        _ = try AppModel(channel: .development, applicationSupportDirectory: directory,
+                         terminalEngine: relaunched, startsTerminalProcesses: true)
+
+        XCTAssertEqual(relaunched.configurations.compactMap(\.continuityIdentifier),
+                       [sessionIDs[0], sessionIDs[2], sessionIDs[1]].flatMap { $0 })
+    }
+
     func testAnAgentThatStoppedLeavesNothingToResume() throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
