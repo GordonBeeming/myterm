@@ -68,6 +68,7 @@ PY
 frontend_peer() {
   python3 - "$SOCKET" "$1" <<'PY'
 import ctypes
+import errno
 import os
 import socket
 import struct
@@ -81,7 +82,15 @@ while time.monotonic() < deadline:
         with socket.socket(socket.AF_UNIX) as stream:
             stream.connect(sys.argv[1])
             # Darwin SOL_LOCAL and LOCAL_PEERPID identify the kernel's socket peer.
-            pid, = struct.unpack('i', stream.getsockopt(0, 2, 4))
+            try:
+                pid, = struct.unpack('i', stream.getsockopt(0, 2, 4))
+            except OSError as error:
+                if error.errno != errno.ENOTCONN:
+                    raise
+                pid = 0
+        if not pid:
+            time.sleep(0.05)
+            continue
         path = ctypes.create_string_buffer(4096)
         if libproc.proc_pidpath(pid, path, len(path)) and os.path.realpath(os.fsdecode(path.value)) == os.path.realpath(sys.argv[2]):
             print(pid)
@@ -118,28 +127,85 @@ if preferences?["updates.automaticChecks"] as? Bool == false
 SWIFT
 }
 
-stop_trial_child() {
-  local pid="$1" i
-  [[ -n "$pid" ]] || return 0
-  if jobs -p | /usr/bin/grep -qx "$pid"; then
-    kill -TERM "$pid" 2>/dev/null || true
-    for ((i=0; i<50; i++)); do
-      jobs -p | /usr/bin/grep -qx "$pid" || break
-      sleep 0.1
-    done
-    if jobs -p | /usr/bin/grep -qx "$pid"; then
-      kill -KILL "$pid" 2>/dev/null || true
-      for ((i=0; i<50; i++)); do
-        jobs -p | /usr/bin/grep -qx "$pid" || break
-        sleep 0.1
-      done
+run_trial_children() {
+  python3 - "$TRIAL" "$TRIAL_HOME" "$OLD_BINARY" "$SOCKET" <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+trial = Path(sys.argv[1])
+env = dict(os.environ, HOME=sys.argv[2])
+binary, socket = sys.argv[3:]
+children = []
+interrupted = False
+
+def interrupt(_signum, _frame):
+    global interrupted
+    interrupted = True
+
+def stopping():
+    return interrupted or (trial / "children.stop").exists()
+
+def record(name, value):
+    target = trial / name
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(value + "\n")
+    temporary.replace(target)
+
+for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(sig, interrupt)
+
+try:
+    if not stopping():
+        with (trial / "owner.log").open("w") as log:
+            owner = subprocess.Popen([binary, "session-owner", socket], env=env,
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            children.append(owner)
+        with (trial / "frontend.log").open("w") as log:
+            frontend = subprocess.Popen([binary, socket], env=dict(env, MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER="1"),
+                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            children.append(frontend)
+        record("children.pids", f"{owner.pid} {frontend.pid}")
+    while not stopping():
+        # Reaping the outgoing frontend lets the updater observe its actual exit.
+        if None not in [child.poll() for child in children]:
+            break
+        time.sleep(0.05)
+finally:
+    errors = []
+    # Popen reaps completed children and signals only processes it still owns.
+    for child in reversed(children):
+        try:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            errors.append(f"{child.pid}: {error}")
+    record("children.done", "stopped" if not errors else "; ".join(errors))
+PY
+}
+
+stop_trial_children() {
+  local i
+  touch "$TRIAL/children.stop" || return 1
+  [[ -n "${TRIAL_SUPERVISOR_PID:-}" ]] || return 0
+  for ((i=0; i<220; i++)); do
+    if [[ -f "$TRIAL/children.done" ]]; then
+      if [[ "$(cat "$TRIAL/children.done")" == stopped ]]; then return 0; fi
+      cat "$TRIAL/children.done" >&2
+      return 1
     fi
-  fi
-  if jobs -p | /usr/bin/grep -qx "$pid"; then
-    echo "Disposable child $pid did not stop. Inspect $TRIAL." >&2
-    return 1
-  fi
-  wait "$pid" 2>/dev/null || true
+    sleep 0.1
+  done
+  echo "The disposable children did not finish cleanup. Inspect $TRIAL." >&2
+  return 1
 }
 
 cleanup_live_server() {
@@ -149,8 +215,7 @@ cleanup_live_server() {
   if /bin/launchctl print "$SERVICE" >/dev/null 2>&1; then
     /bin/launchctl bootout "$SERVICE" || cleaned=0
   fi
-  stop_trial_child "${FRONTEND_PID:-}" || cleaned=0
-  stop_trial_child "${OWNER_PID:-}" || cleaned=0
+  stop_trial_children || cleaned=0
   if [[ "$cleaned" == 1 && -e "$RUNTIME" ]]; then
     if [[ -d "$RUNTIME" && -O "$RUNTIME" && ! -L "$RUNTIME" ]]; then
       /bin/rm -rf -- "$RUNTIME" || cleaned=0
@@ -252,10 +317,16 @@ check_state() {
 if [[ "$LIVE_SERVER" == 1 ]]; then
   OLD_BINARY="$(selected_executable "$1")"
   mkdir -m 700 "$TRIAL/candidate-volume"
-  env HOME="$TRIAL_HOME" "$OLD_BINARY" session-owner "$SOCKET" >"$TRIAL/owner.log" 2>&1 &
-  OWNER_PID=$!
-  env HOME="$TRIAL_HOME" MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER=1 "$OLD_BINARY" "$SOCKET" >"$TRIAL/frontend.log" 2>&1 &
-  FRONTEND_PID=$!
+  run_trial_children &
+  TRIAL_SUPERVISOR_PID=$!
+  for ((i=0; i<100; i++)); do
+    [[ -s "$TRIAL/children.pids" || -f "$TRIAL/children.done" ]] && break
+    sleep 0.1
+  done
+  if ! read -r OWNER_PID FRONTEND_PID < "$TRIAL/children.pids"; then
+    echo "The disposable children did not report their PIDs. Inspect $TRIAL." >&2
+    exit 1
+  fi
   verify_live_server "$OLD_BINARY" "$FRONTEND_PID"
 
   /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$TRIAL/candidate-volume" "$4" >/dev/null
