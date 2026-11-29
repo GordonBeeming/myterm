@@ -26,7 +26,8 @@ const MAX_PENDING_REPLIES: usize = 256 * 1024;
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_RESERVE: usize = 512;
 const READ_SIZE: usize = 16 * 1024;
-const HEADER_SIZE: usize = 5;
+pub(crate) const HEADER_SIZE: usize = 5;
+const INPUT_CLOSE_DRAIN: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const START: u8 = 1;
 const ATTACH: u8 = 2;
@@ -302,8 +303,19 @@ impl Server {
     }
 
     fn update_connection(&mut self, client: &mut Connection, events: i16) -> io::Result<bool> {
-        if events & (libc::POLLERR | libc::POLLNVAL) != 0
-            || (client.input_blocked && client.peer_events.closed()?)
+        if events & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Ok(false);
+        }
+        if client.input_blocked && client.peer_events.closed()? {
+            // A retiring frontend half-closes its writer after forwarding its
+            // last frame. Backpressure must not drop those buffered frames.
+            client
+                .input_close_deadline
+                .get_or_insert(Instant::now() + INPUT_CLOSE_DRAIN);
+        }
+        if client
+            .input_close_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return Ok(false);
         }
@@ -324,7 +336,13 @@ impl Server {
             {
                 let mut bytes = [0; READ_SIZE];
                 match client.stream.read(&mut bytes) {
-                    Ok(0) => return Ok(false),
+                    Ok(0) => {
+                        client.closing = Some(
+                            client
+                                .input_close_deadline
+                                .unwrap_or_else(|| Instant::now() + INPUT_CLOSE_DRAIN),
+                        );
+                    }
                     Ok(count) => client.incoming.extend_from_slice(&bytes[..count]),
                     Err(error) if retryable(&error) => {}
                     Err(error) => return Err(error),
@@ -1102,6 +1120,7 @@ struct Connection {
     incoming: Vec<u8>,
     outgoing: VecDeque<u8>,
     input_blocked: bool,
+    input_close_deadline: Option<Instant>,
     attachment: Option<Attachment>,
     observed_control: Option<[u8; 25]>,
     handshake_deadline: Instant,
@@ -1123,6 +1142,7 @@ impl Connection {
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
             input_blocked: false,
+            input_close_deadline: None,
             attachment: None,
             observed_control: None,
             handshake_deadline: Instant::now() + HANDSHAKE_TIMEOUT,

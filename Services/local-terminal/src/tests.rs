@@ -1283,8 +1283,10 @@ fn graceful_replacement_keeps_partial_terminal_input_on_the_same_shell() -> io::
     send(&mut old, 13, &sequence.to_be_bytes())?;
     collect_live_body(&mut old, b"input-ready", 8192)?;
 
-    send(&mut old, 3, b"ab")?;
+    old.write_all(b"\x03\x00\x00\x00\x02a")?;
     session::check(unsafe { libc::kill(original.id() as libc::pid_t, libc::SIGTERM) })?;
+    thread::sleep(Duration::from_millis(350));
+    old.write_all(b"b")?;
     assert!(original.child.wait()?.success());
     assert!(owner.child.try_wait()?.is_none());
 

@@ -56,7 +56,7 @@ Installation is local. Enrollment and connection paths are separate operations. 
 
 ## Update a running instance
 
-Use the manager from the verified destination release. It stages the sealed payload, checks readiness against the running session owner, and replaces the frontend. Supported terminal sessions stay on their owner and reconnect automatically. Review the selected version and activation message with the new installed manager’s `status` command.
+Use the manager from the verified destination release. It stages the sealed payload, checks readiness against the running session owner, and replaces the frontend. The retiring frontend stops accepting connections and gets a bounded window to forward pending input before releasing its lease. Supported terminal sessions stay on their owner and reconnect automatically. Review the selected version and activation message with the new installed manager’s `status` command.
 
 ```bash
 new_app="/Volumes/MyTerm/myterm.app"

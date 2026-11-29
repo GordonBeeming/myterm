@@ -1,4 +1,4 @@
-use crate::server::{descriptor_budget, flush, send_rejection, MAX_CONNECTIONS};
+use crate::server::{descriptor_budget, flush, send_rejection, HEADER_SIZE, MAX_CONNECTIONS};
 use crate::session::check;
 use crate::socket::{PeerEvents, Socket};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -14,6 +14,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 // The updater waits five seconds for the previous frontend to leave.
 const RETIRE_DRAIN: Duration = Duration::from_secs(3);
+const RETIRE_QUIET: Duration = Duration::from_millis(200);
 const FAILURE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
 pub fn preflight() -> io::Result<()> {
@@ -167,6 +168,8 @@ struct Forwarder {
     response_drain_until: Option<Instant>,
     owner_read_finished: bool,
     owner_write_finished: bool,
+    client_frame: FrameBoundary,
+    client_quiet_since: Option<Instant>,
 }
 
 impl Forwarder {
@@ -184,6 +187,8 @@ impl Forwarder {
             response_drain_until: None,
             owner_read_finished: false,
             owner_write_finished: false,
+            client_frame: FrameBoundary::default(),
+            client_quiet_since: None,
         }
     }
 
@@ -218,14 +223,24 @@ impl Forwarder {
             // Once an existing client has no more bytes ready, half-close its
             // owner stream after flushing. Keep the lease while the owner reads
             // those requests, so it cannot fence them out during replacement.
-            let progress = read_into(&self.client, &mut self.to_owner)?;
-            self.client_read_finished =
-                progress == ReadProgress::Closed || retiring && progress == ReadProgress::Drained;
+            let progress = read_into(&self.client, &mut self.to_owner, |bytes| {
+                self.client_frame.observe(bytes)
+            })?;
+            self.client_read_finished = match progress {
+                ReadProgress::Closed => true,
+                ReadProgress::Drained if retiring && self.client_frame.is_at_boundary() => {
+                    now.duration_since(*self.client_quiet_since.get_or_insert(now)) >= RETIRE_QUIET
+                }
+                _ => {
+                    self.client_quiet_since = None;
+                    false
+                }
+            };
         }
         let queued_before_write = self.to_owner.len();
         if !self.owner_read_finished && (self.owner_hangup || owner_events & libc::POLLIN != 0) {
             self.owner_read_finished =
-                read_into(&self.owner, &mut self.to_client)? == ReadProgress::Closed;
+                read_into(&self.owner, &mut self.to_client, |_| {})? == ReadProgress::Closed;
         }
 
         if self.owner_read_finished {
@@ -261,7 +276,8 @@ impl Forwarder {
             if now >= *self.input_drain_until.get_or_insert(now + CLOSE_DRAIN) {
                 return Ok(false);
             }
-        } else if (self.owner_write_finished || self.owner_hangup)
+        } else if !retiring
+            && (self.owner_write_finished || self.owner_hangup)
             && now >= *self.response_drain_until.get_or_insert(now + CLOSE_DRAIN)
         {
             return Ok(false);
@@ -293,7 +309,44 @@ enum ReadProgress {
     Closed,
 }
 
-fn read_into(mut stream: &UnixStream, queue: &mut VecDeque<u8>) -> io::Result<ReadProgress> {
+#[derive(Default)]
+struct FrameBoundary {
+    header: [u8; HEADER_SIZE],
+    header_len: usize,
+    remaining: usize,
+}
+
+impl FrameBoundary {
+    fn observe(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.remaining != 0 {
+                let consumed = bytes.len().min(self.remaining);
+                self.remaining -= consumed;
+                bytes = &bytes[consumed..];
+                continue;
+            }
+            let consumed = bytes.len().min(self.header.len() - self.header_len);
+            self.header[self.header_len..self.header_len + consumed]
+                .copy_from_slice(&bytes[..consumed]);
+            self.header_len += consumed;
+            bytes = &bytes[consumed..];
+            if self.header_len == self.header.len() {
+                self.remaining = u32::from_be_bytes(self.header[1..].try_into().unwrap()) as usize;
+                self.header_len = 0;
+            }
+        }
+    }
+
+    fn is_at_boundary(&self) -> bool {
+        self.header_len == 0 && self.remaining == 0
+    }
+}
+
+fn read_into(
+    mut stream: &UnixStream,
+    queue: &mut VecDeque<u8>,
+    observe: impl FnOnce(&[u8]),
+) -> io::Result<ReadProgress> {
     let limit = BUFFER - queue.len();
     if limit == 0 {
         return Ok(ReadProgress::Pending);
@@ -302,6 +355,7 @@ fn read_into(mut stream: &UnixStream, queue: &mut VecDeque<u8>) -> io::Result<Re
     match stream.read(&mut bytes[..limit]) {
         Ok(0) => Ok(ReadProgress::Closed),
         Ok(count) => {
+            observe(&bytes[..count]);
             queue.extend(&bytes[..count]);
             Ok(ReadProgress::Pending)
         }
@@ -380,19 +434,29 @@ mod tests {
         owner_peer.set_read_timeout(Some(CLOSE_DRAIN))?;
         let mut proxy = Forwarder::new(client, owner);
         let now = Instant::now();
-        proxy.to_owner.extend(b"already ");
-        client_peer.write_all(b"queued")?;
-
+        let frame = [b"\x03\x00\x00\x00\x06".as_slice(), b"queued"].concat();
+        client_peer.write_all(&frame[..7])?;
         assert!(proxy.step_at(0, libc::POLLOUT, now, true)?);
-        assert!(proxy.step_at(0, libc::POLLOUT, now, true)?);
+        let later = now + RETIRE_QUIET * 2;
+        assert!(proxy.step_at(0, libc::POLLOUT, later, true)?);
+        assert!(!proxy.owner_write_finished, "the first frame is incomplete");
+        client_peer.write_all(&frame[7..])?;
+        assert!(proxy.step_at(0, libc::POLLOUT, later, true)?);
+        assert!(proxy.step_at(0, libc::POLLOUT, later, true)?);
+        assert!(proxy.step_at(0, libc::POLLOUT, later + RETIRE_QUIET, true)?);
         let mut input = Vec::new();
         owner_peer.read_to_end(&mut input)?;
-        assert_eq!(input, b"already queued");
+        assert_eq!(input, frame);
+
+        // The overall retirement deadline, rather than the normal response
+        // timeout, owns a slow client's drain.
+        let delayed = later + RETIRE_QUIET + CLOSE_DRAIN * 2;
+        assert!(proxy.step_at(0, 0, delayed, true)?);
 
         owner_peer.write_all(b"saved")?;
         owner_peer.shutdown(Shutdown::Write)?;
-        assert!(proxy.step_at(0, libc::POLLIN, now, true)?);
-        assert!(!proxy.step_at(0, libc::POLLIN, now, true)?);
+        assert!(proxy.step_at(0, libc::POLLIN, delayed, true)?);
+        assert!(!proxy.step_at(0, libc::POLLIN, delayed, true)?);
         let mut reply = [0; 5];
         client_peer.read_exact(&mut reply)?;
         assert_eq!(&reply, b"saved");
