@@ -62,7 +62,7 @@ The first checks the real app and both signed helpers. The second uses that buil
 
 ## Release security chain
 
-- Release source commits are SSH-signed. Confirm the release head is shown as verified on GitHub and with `git log -1 --show-signature` before publishing.
+- Release source commits must have a valid signature. Resolve the commit from GitHub's `main` branch, confirm GitHub marks it verified, and run `git verify-commit` on that SHA. GitHub signs squash merges with its web-flow key.
 - `myterm.app` is signed with a Developer ID Application certificate, hardened runtime, and a secure timestamp. The workflow verifies the signature, submits the app to Apple, staples the ticket, and validates it.
 - The generated DMG is then signed with the Developer ID identity and secure timestamp as a separate artifact. It receives a separate notarization submission and stapled ticket before `codesign`, `hdiutil`, and Gatekeeper validation.
 - The Homebrew tap update is committed and pushed as `myterm-release[bot]` through the dedicated tap deploy key, without commit signing.
@@ -82,8 +82,8 @@ The dedicated deploy key is stored in the `ai-secrets` 1Password vault as `GitHu
 
 ## Publish
 
-1. Confirm the release head has a valid signature, then run `swift test --parallel`, `make verify`, `actionlint .github/workflows/build.yml`, and `shellcheck run.sh script/*.sh Resources/myterm-browser`.
-2. Create and publish a GitHub release tagged `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH`, for example `v0.1.0`.
+1. Pin GitHub's `main` SHA and verify its signature. Run `swift test --parallel`, `make verify`, `actionlint .github/workflows/build.yml`, and `shellcheck run.sh script/*.sh Resources/myterm-browser` against a clean source tree that matches that commit.
+2. Confirm GitHub's `main` still points to the verified SHA. Publish the GitHub release with that SHA as its target and a tag in the form `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH`.
 3. Watch **Build and Test**. The release job imports the certificate into a temporary keychain, signs/notarizes/staples the app, then separately signs/notarizes/staples the DMG, and validates both artifacts.
 4. Confirm the release contains `myterm-VERSION-aarch64.dmg`.
 5. Confirm `GordonBeeming/homebrew-tap/Casks/myterm.rb` was updated by a `myterm-release[bot]` commit.
