@@ -14,6 +14,30 @@ private final class InMemorySecretStore: SecretStore, @unchecked Sendable {
 }
 
 final class MachineNavigationTests: XCTestCase {
+    @MainActor
+    func testRemovingTheOnlyPairingWhileItsConnectionIsPendingClearsTheSelection() async throws {
+        let secrets = InMemorySecretStore()
+        let host = try host(named: "Only Mac")
+        let catalog = HostCatalog(secrets: secrets)
+        try await catalog.save(host, worker: WorkerHostRoute(anchor: "", endpointPrivateKey: Data(),
+                                                             serverSigningKey: Data()))
+        let services = CompanionServices(secrets: secrets)
+        await services.load()
+        XCTAssertEqual(services.savedHosts, [host])
+
+        let scene = SceneModel()
+        scene.selectedConnectionID = host.connectionID
+        await scene.disconnect(ifConnectedTo: host.connectionID)
+        await services.remove(host)
+
+        XCTAssertNil(scene.selectedConnectionID)
+        XCTAssertTrue(services.savedHosts.isEmpty)
+        let relaunched = CompanionServices(secrets: secrets)
+        await relaunched.load()
+        XCTAssertFalse(relaunched.isLoading)
+        XCTAssertTrue(relaunched.savedHosts.isEmpty)
+    }
+
     func testSavingAndRemovingAWorkerRoutePreservesExistingGoPairing() async throws {
         let secrets = InMemorySecretStore()
         let legacy = try host(named: "Legacy Mac")

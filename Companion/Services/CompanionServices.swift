@@ -223,6 +223,7 @@ final class CompanionServices {
     private(set) var hostStatuses: [SavedConnectionID: ConnectionPhase] = [:]
     private(set) var machinePreferences: [String: MachinePreference] = [:]
     private(set) var isLoading = true
+    private(set) var hasLoadedHostCatalog = false
     var errorMessage: String?
     var notificationEnrollment = NotificationEnrollmentModel()
 
@@ -328,6 +329,7 @@ final class CompanionServices {
         let records = try await hostCatalog.load()
         workerHosts = Set(records.compactMap { $0.worker == nil ? nil : $0.host.connectionID })
         savedHosts = records.map(\.host).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        hasLoadedHostCatalog = true
     }
 
     func usesWorkerRelay(_ host: SavedHostDescriptor) -> Bool {
