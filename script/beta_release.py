@@ -13,6 +13,7 @@ import urllib.request
 
 
 LAST_LEGACY_BETA_COMMIT_COUNT = 138
+FIRST_1_0_BETA_COMMIT_COUNT = 143
 
 
 def github(path, payload=None):
@@ -40,11 +41,13 @@ def git(*args):
 
 
 def beta_version(sha):
-    """Start the new architecture's beta series without renumbering old snapshots."""
+    """Use the matching release series without renumbering old snapshots."""
     count = int(git("rev-list", "--count", sha))
     if count <= LAST_LEGACY_BETA_COMMIT_COUNT:
         return f"0.0.{count}"
-    return f"0.1.{count - LAST_LEGACY_BETA_COMMIT_COUNT - 1}"
+    if count < FIRST_1_0_BETA_COMMIT_COUNT:
+        return f"0.1.{count - LAST_LEGACY_BETA_COMMIT_COUNT - 1}"
+    return f"1.0.{count - FIRST_1_0_BETA_COMMIT_COUNT}"
 
 
 def find_release(tag):

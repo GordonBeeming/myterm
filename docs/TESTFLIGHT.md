@@ -60,7 +60,7 @@ The deploy job:
 2. Imports the distribution certificate into a new runner-only keychain.
 3. Installs the app and notification service profiles after validating their names and bundle IDs.
 4. Generates an isolated Release project and archives both targets with manual signing.
-5. Uses the same release version and build number as the macOS Beta from that batch. For example, the Companion app and its notification extension both use `0.1.0` when the Mac release is `v0.1.0-beta`.
+5. Uses the same release version and build number as the macOS Beta from that batch. For example, the Companion app and its notification extension both use `1.0.0` when the Mac release is `v1.0.0-beta`. The 1.0 series also advances the marketing version past the older Companion `0.33` releases.
 6. Exports the IPA, checks both bundles report the expected version and build, runs `altool --validate-app`, and uploads it.
 7. Uploads the exported IPA as a 90-day GitHub artifact, including when App Store validation or upload fails after export.
 8. Removes the temporary key, certificate, profiles, and keychain on every exit path.
