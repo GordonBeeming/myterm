@@ -114,6 +114,7 @@ public struct BundledMacServer: Sendable {
         let lock = try location.reserveFrontendRegistration(waiting: 5)
         defer { close(lock) }
         let paths = try paths()
+        try SessionHostSocket.prepareDirectory(paths.root)
         let recovered = try recoverRestart(paths)
         let history = try activation(paths).recover()
         if let history, history.phase == .repair { throw MacServerError(history.message) }
