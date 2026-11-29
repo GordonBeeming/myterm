@@ -263,6 +263,7 @@ public enum TerminalSessionEvent: Equatable, Sendable {
     case idleShellStarted
     /// The shell has returned to a prompt after this locally observed input.
     case shellPromptReady(inputRevision: UInt64)
+    case shellCommandStarted
     /// A server-owned terminal is attached and available for companion observation.
     case transportAttached
     case transportInterrupted(String)

@@ -7,6 +7,10 @@ import OSLog
 @preconcurrency import SwiftTerm
 import UniformTypeIdentifiers
 
+private enum ShellActivity: String {
+    case prompt, busy
+}
+
 @MainActor
 public final class SwiftTermTerminalEngine: TerminalEngine {
     public init() {}
@@ -241,10 +245,16 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             }
         }
         #if DEBUG || MYTERM_RUST_WORKSPACES
-        terminal.onShellPrompt = { [weak self] in
-            guard let self, self.lastTerminalSubmission?.revision == self.terminalInputRevision,
-                  self.canAutomaticallyMovePreviousServer(agent: nil) else { return }
-            self.onEvent?(.shellPromptReady(inputRevision: self.terminalInputRevision))
+        terminal.onShellActivity = { [weak self] activity in
+            guard let self, self.usesPreviousLocalServer else { return }
+            switch activity {
+            case .prompt:
+                guard self.lastTerminalSubmission?.revision == self.terminalInputRevision,
+                      self.canAutomaticallyMovePreviousServer(agent: nil) else { return }
+                self.onEvent?(.shellPromptReady(inputRevision: self.terminalInputRevision))
+            case .busy:
+                self.onEvent?(.shellCommandStarted)
+            }
         }
         #endif
         terminal.autoresizingMask = [.width, .height]
@@ -1743,7 +1753,7 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     var onOpenWebURL: ((URL) -> Void)?
     var onContentChanged: (() -> Void)?
     var onAgentActivity: ((AgentActivityReport) -> Void)?
-    var onShellPrompt: (() -> Void)?
+    fileprivate var onShellActivity: ((ShellActivity) -> Void)?
     var onShellReady: ((String) -> Void)?
     var onRawOutput: ((Data) -> Void)?
     var currentWorkingDirectory: URL?
@@ -1800,8 +1810,9 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
     private func installAgentActivityHandler() {
         getTerminal().registerOscHandler(code: 7339) { [weak self] payload in
-            guard String(bytes: payload, encoding: .utf8) == "prompt" else { return }
-            self?.onShellPrompt?()
+            guard let value = String(bytes: payload, encoding: .utf8),
+                  let activity = ShellActivity(rawValue: value) else { return }
+            self?.onShellActivity?(activity)
         }
         getTerminal().registerOscHandler(code: 7338) { [weak self] payload in
             guard let token = String(bytes: payload, encoding: .utf8) else { return }

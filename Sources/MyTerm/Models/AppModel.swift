@@ -3012,6 +3012,8 @@ final class AppModel {
                 terminal: .init(workspaceID: workspaceID, groupID: tabGroupID, tabID: tabID, sessionID: sessionID),
                 process: process)
             #endif
+        case .shellCommandStarted:
+            cancelAutomaticLegacyMove(forTab: tabID)
         case .runtimeNotice(let message):
             presentTerminalNotice(message, kind: .notice, sessionID: sessionID)
         case .initialCommandFailed(let error):

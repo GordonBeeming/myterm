@@ -118,9 +118,11 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         defer { session.detach() }
         let attached = expectation(description: "legacy shell attached")
         var promptRevisions: [UInt64] = []
+        var commandsStarted = 0
         session.onEvent = { event in
             if case .transportAttached = event { attached.fulfill() }
             if case .shellPromptReady(let revision) = event { promptRevisions.append(revision) }
+            if case .shellCommandStarted = event { commandsStarted += 1 }
             if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
         }
         try session.start()
@@ -149,6 +151,25 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertTrue(session.contentSnapshot(maximumCharacters: 5000).contains("myterm-prompt-completed"))
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(promptRevisions, [firstPrompt], "An editor started with a restored draft is not idle")
+
+        try session.sendRemoteInput(Data([0x15]), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data("sleep 0.4".utf8), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data("read answer".utf8), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let queuedDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while commandsStarted < 3, ContinuousClock.now < queuedDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(commandsStarted, 3, "The queued shell builtin must report that it started")
+        XCTAssertEqual(promptRevisions, [firstPrompt], "The prompt with queued type-ahead is not idle")
+
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let cleanDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while promptRevisions.count < 2, ContinuousClock.now < cleanDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(promptRevisions, [firstPrompt, session.terminalInputRevision])
     }
 
     @MainActor
