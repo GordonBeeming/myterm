@@ -114,7 +114,6 @@ public struct BundledMacServer: Sendable {
         let lock = try location.reserveFrontendRegistration(waiting: 5)
         defer { close(lock) }
         let paths = try paths()
-        try SessionHostSocket.prepareDirectory(paths.root)
         let recovered = try recoverRestart(paths)
         let history = try activation(paths).recover()
         if let history, history.phase == .repair { throw MacServerError(history.message) }
@@ -137,6 +136,8 @@ public struct BundledMacServer: Sendable {
         if recovered?.owner == owner, recovered?.previous == generation {
             return "Local server frontend recovered. Terminal sessions reconnect automatically."
         }
+        try SessionHostSocket.prepareDirectory(location.namespace)
+        try SessionHostSocket.prepareDirectory(paths.root)
         try updater.restartFrontend(generation, owner: owner)
         return "Local server frontend restarted. Terminal sessions reconnect automatically."
     }
