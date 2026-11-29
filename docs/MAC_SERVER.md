@@ -114,13 +114,13 @@ Have the release signer inspect the generated `main.swift` and sign its `probe` 
 python3 script/test_macos_headless_upgrade.py run "$trial" "$old_app" "$new_app"
 ```
 
-The test launches a foreground counter in a real PTY. To test rollback, it briefly pauses the original frontend while the updater reaches the switching phase, denies execute permission to the staged candidate manager, then resumes the frontend. The session owner and its PTY continue running. The test removes the ACL before retrying the upgrade and uninstalls both disposable instances on exit. If the rehearsal is cancelled after `prepare`, run `python3 script/test_macos_headless_upgrade.py cleanup "$trial" "$old_app"`.
+The test launches a foreground counter in a real PTY. To test rollback, it briefly pauses the original frontend while the updater reaches the switching phase, denies execute permission to the staged candidate manager, then resumes the frontend. The session owner and its PTY continue running. The test clears the startup fault before retrying the upgrade. On exit it removes the signed probe and uninstalls both test instances. If the rehearsal stops before cleanup finishes, run `python3 script/test_macos_headless_upgrade.py cleanup "$trial" "$old_app"`. The private trial record identifies the frontend and ACL so cleanup can resume.
 
 `evidence.json` records process identities, ordered replay, a native scrollback checkpoint, input acknowledgment and the neighboring instance’s pin. Enrollment evidence covers locally generated authority keys and key access. The rehearsal uses the signed native socket, manual startup, and same-user policy settings. Administrator-owned unattended startup and live account enrollment require separate checks.
 
 ### Signed Homebrew upgrade rehearsal
 
-On an Apple silicon Mac with Homebrew, Xcode command-line tools, and a logged-in user, use two independently signed and notarized Stable releases that support bundled server activation. This runs the production cask’s postflight in a disposable Homebrew prefix and workspace profile.
+On an Apple silicon Mac with Homebrew, Xcode command-line tools, and a logged-in user, use two independently signed and notarized Stable releases that support bundled server activation. This runs the production cask’s postflight in a disposable Homebrew prefix and workspace profile. The postflight reads the account’s real MyTerm update preferences. Use a test account with automatic checks enabled and no server pin. The rehearsal checks that policy without changing it.
 
 ```bash
 bash script/test_homebrew_upgrade.sh --live-server \

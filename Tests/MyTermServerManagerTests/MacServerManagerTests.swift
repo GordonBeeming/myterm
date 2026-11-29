@@ -1,9 +1,25 @@
 import Darwin
 import Foundation
+import MyTermContinuity
 import XCTest
 @testable import MyTermUpdating
 
 final class MacServerManagerTests: XCTestCase {
+    func testActivationSocketNamesMatchTheRustSessionOwner() {
+        let frontend = URL(fileURLWithPath: "/tmp/profile/terminal.sock")
+        XCTAssertEqual(LocalRustWorkspaceServerLocation.ownerSocket(for: frontend).path, "/tmp/profile/.o.01f06b8e9a7ba6b1")
+        XCTAssertEqual(LocalRustWorkspaceServerLocation.preflightSocket(for: frontend).path, "/tmp/profile/.p.01f06b8e9a7ba6b1")
+    }
+
+    func testGenerationAcceptsOnlyLocalFileURLsAndExactSystemAliases() throws {
+        let generation = MacServerActivation.Generation(executable: URL(fileURLWithPath: "/private/var/tmp/myterm/tool"), manifest: nil)
+        XCTAssertTrue(generation.matches(URL(fileURLWithPath: "/var/tmp/myterm/tool")))
+        XCTAssertFalse(generation.matches(try XCTUnwrap(URL(string: "https://example.com/var/tmp/myterm/tool"))))
+        XCTAssertFalse(generation.matches(try XCTUnwrap(URL(string: "file://example.com/var/tmp/myterm/tool"))))
+        let nearAlias = MacServerActivation.Generation(executable: URL(fileURLWithPath: "/private/tmpx/myterm/tool"), manifest: nil)
+        XCTAssertFalse(nearAlias.matches(URL(fileURLWithPath: "/tmpx/myterm/tool")))
+    }
+
     func testBundledSupervisorAcceptsTheKernelTemporaryPathAliasForTheExactWorkspaceProfile() throws {
         let owner = try MacServerManager.Owner(name: nil)
         let namespace = URL(fileURLWithPath: "/tmp/myterm-alias-fixture/workspaces")
@@ -275,6 +291,138 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(restored.failedAutomaticUpdateVersion, "1.2.4")
     }
 
+    func testColdRepairCanRetryAVerifiedReleaseAfterBothGenerationsExit() throws {
+        let live = LiveInstance()
+        live.ownerExited = true
+        var canStart = true
+        var runtime = live.runtime
+        runtime.coldStart = { generation in
+            guard canStart else { throw MacServerError("fixture startup timed out") }
+            live.frontend = generation.executable
+            live.ownerExited = false
+        }
+        let fixture = try Fixture(serverBytes: Data("#!/bin/sh\nprintf 'session-owner-v1\\n'\n".utf8),
+                                  activationRuntime: runtime)
+        let installed = try fixture.run("install", "--instance", "cold-repair", "--startup", "login")
+        let key = installed.stateDirectory.appendingPathComponent("server-signing.key")
+        try Data("unchanged enrollment".utf8).write(to: key)
+        live.frontend = nil
+        live.ownerExited = true
+        canStart = false
+        fixture.releaseVersion = "1.2.4"
+
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "cold-repair"))
+        live.generationsExited = false
+        let repairing = try fixture.run("status", "--instance", "cold-repair")
+        XCTAssertTrue(repairing.activationStatus?.contains("needs repair") == true)
+        XCTAssertThrowsError(try fixture.run("start", "--instance", "cold-repair"))
+        live.generationsExited = true
+        let retired = try fixture.run("status", "--instance", "cold-repair")
+        XCTAssertEqual(retired.version, "1.2.3")
+        XCTAssertTrue(retired.activationStatus?.contains("startup processes exited") == true)
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "cold-repair", "--automatic"))
+
+        try FileManager.default.removeItem(at: installed.executable)
+        canStart = true
+        let repaired = try fixture.run("update", "--instance", "cold-repair")
+        XCTAssertEqual(repaired.version, "1.2.4")
+        XCTAssertEqual(repaired.instanceID, installed.instanceID)
+        XCTAssertEqual(try Data(contentsOf: key), Data("unchanged enrollment".utf8))
+    }
+
+    func testColdRetirementValidatesAllJobsBeforeReplacingAHistoricalOwner() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = try MacServerManager.Owner(name: nil)
+        let paths = MacServerManager.Paths(instance: "recover", owner: owner, managed: false,
+            root: root, runtime: root.appendingPathComponent("runtime"), label: "com.gordonbeeming.myterm.fixture")
+        let historical = paths.payloads.appendingPathComponent(String(repeating: "a", count: 64))
+        let previous = paths.payloads.appendingPathComponent(String(repeating: "b", count: 64))
+        let candidate = paths.payloads.appendingPathComponent(String(repeating: "c", count: 64))
+        try FileManager.default.createDirectory(at: historical, withIntermediateDirectories: true)
+        let manager = historical.appendingPathComponent(MacServerProvenance.managerName)
+        try Data("verified manager".utf8).write(to: manager)
+        XCTAssertEqual(chmod(manager.path, 0o700), 0)
+        var jobs: [String: [String]] = [:]
+        let frontendLabel = paths.domain + "/" + paths.label
+        let ownerLabel = frontendLabel + ".session-owner"
+        var removed: [String] = []
+        var verified: [URL] = []
+        let supervisor = MacServerSupervisor(paths, launchctl: { command in
+            let label = command[1]
+            if command[0] == "bootout" {
+                removed.append(label)
+                jobs[label] = nil
+                return Data()
+            }
+            guard let job = jobs[label], let program = job.first else { throw MacServerError("Could not find service") }
+            return Data((["program = \(program)", "arguments = {"] + job + ["}"]).joined(separator: "\n").utf8)
+        }, verifyManager: { verified.append($0) })
+        let manifest = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "1", channel: .stable,
+            serverSHA256: String(repeating: "a", count: 64), managerSHA256: try ApplicationUpdate.digest(manager))
+        let previousServer = previous.appendingPathComponent(MacServerProvenance.serverName)
+        let candidateServer = candidate.appendingPathComponent(MacServerProvenance.serverName)
+        jobs[frontendLabel] = [previous.appendingPathComponent(MacServerProvenance.managerName).path, "--service-entry"]
+            + supervisor.entryArguments(executable: previousServer, manifest: manifest, role: .frontend)
+        let ownerEntry = [manager.path, "--service-entry"] + supervisor.entryArguments(
+            executable: historical.appendingPathComponent(MacServerProvenance.serverName), manifest: manifest, role: .owner)
+        var foreign = ownerEntry
+        foreign[3] = root.appendingPathComponent("foreign.sock").path
+        jobs[ownerLabel] = foreign
+        let runtime = supervisor.activationRuntime(startup: .login, enabled: true)
+        let before = MacServerActivation.Generation(executable: previousServer, manifest: manifest)
+        let after = MacServerActivation.Generation(executable: candidateServer, manifest: manifest)
+
+        XCTAssertThrowsError(try runtime.retireColdJobs(before, after))
+        XCTAssertEqual(removed, [])
+        jobs[ownerLabel] = ownerEntry
+        try runtime.retireColdJobs(before, after)
+        XCTAssertEqual(verified, [manager])
+        XCTAssertEqual(removed, [frontendLabel, ownerLabel])
+    }
+
+    func testOnlyConfirmedStopClearsRepairAfterADifferentOwnerStarts() throws {
+        let live = LiveInstance()
+        var registered: URL?
+        var bootouts = 0
+        let fixture = try Fixture(activationRuntime: live.runtime) { args in
+            if args.first == "bootout" {
+                bootouts += 1
+                registered = nil
+                live.ownerExited = true
+                live.frontend = nil
+                return Data()
+            }
+            if args.first == "print", let registered, args.last?.contains(".local-terminal.") == true,
+               args.last?.hasSuffix(".updates") == false {
+                return Data("program = \(registered.path)\n".utf8)
+            }
+            throw MacServerError("Could not find service")
+        }
+        let installed = try fixture.run("install", "--instance", "restarted-owner")
+        let key = installed.stateDirectory.appendingPathComponent("server-signing.key")
+        try Data("retained key".utf8).write(to: key)
+        live.frontend = installed.executable
+        live.unavailable = true
+        fixture.releaseVersion = "1.2.4"
+        XCTAssertThrowsError(try fixture.run("update", "--instance", "restarted-owner"))
+        live.owner = .init(pid: 1702, startSeconds: 1237, startMicroseconds: 0)
+        live.frontend = installed.executable
+        registered = installed.manager
+
+        let status = try fixture.run("status", "--instance", "restarted-owner")
+        XCTAssertTrue(status.activationStatus?.contains("needs repair") == true)
+        XCTAssertThrowsError(try fixture.run("stop", "--instance", "restarted-owner"))
+        XCTAssertEqual(bootouts, 0)
+        let stopped = try fixture.run("stop", "--instance", "restarted-owner", "--confirm-stop")
+        XCTAssertEqual(bootouts, 1)
+        XCTAssertTrue(stopped.activationStatus?.contains("owner exited") == true)
+        XCTAssertEqual(stopped.instanceID, installed.instanceID)
+        XCTAssertEqual(try Data(contentsOf: key), Data("retained key".utf8))
+    }
+
     func testTamperedManagerCannotActivateAnOtherwiseCompatibleRelease() throws {
         let live = LiveInstance()
         let fixture = try Fixture(activationRuntime: live.runtime)
@@ -313,6 +461,62 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(jobs, [[automatic.manager.path, "--poll-personal-updates", automatic.instance]])
     }
 
+    func testUpdatePrunesOnlyPayloadsWithNoInstallationOrLaunchJobReference() throws {
+        let live = LiveInstance()
+        var referencedManager: URL?
+        let fixture = try Fixture(activationRuntime: live.runtime) { command in
+            if command.first == "print", command.last?.hasSuffix(".updates") == true,
+               let referencedManager {
+                return Data("program = \(referencedManager.path)\n".utf8)
+            }
+            throw MacServerError("Could not find service")
+        }
+        let installed = try fixture.run("install", "--instance", "prune")
+        live.frontend = installed.executable
+        let payloads = installed.executable.deletingLastPathComponent().deletingLastPathComponent()
+        let orphan = payloads.appendingPathComponent(String(repeating: "a", count: 64))
+        let registered = payloads.appendingPathComponent(String(repeating: "b", count: 64))
+        for folder in [orphan, registered] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        referencedManager = registered.appendingPathComponent(MacServerProvenance.managerName)
+        fixture.releaseVersion = "1.2.4"
+        let updated = try fixture.run("update", "--instance", "prune")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: registered.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installed.executable.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: updated.executable.path))
+    }
+
+    func testStartingRefreshesAnIdlePollerButKeepsTheRunningJob() throws {
+        let live = LiveInstance()
+        var runtime = live.runtime
+        runtime.coldStart = { live.frontend = $0.executable }
+        var old: URL?
+        var running = true
+        var mutations: [String] = []
+        let fixture = try Fixture(activationRuntime: runtime) { arguments in
+            if arguments.first == "bootstrap" || arguments.first == "bootout" {
+                mutations.append(arguments[0])
+                return Data()
+            }
+            if arguments.first == "print", arguments.last?.hasSuffix(".updates") == true, let old {
+                return Data("program = \(old.path)\n\(running ? "pid = 42\n" : "")".utf8)
+            }
+            throw MacServerError("Could not find service")
+        }
+        let installed = try fixture.run("install", "--instance", "poll-refresh")
+        let payloads = installed.manager.deletingLastPathComponent().deletingLastPathComponent()
+        old = payloads.appendingPathComponent(String(repeating: "a", count: 64))
+            .appendingPathComponent(MacServerProvenance.managerName)
+        _ = try fixture.run("start", "--instance", "poll-refresh")
+        XCTAssertEqual(mutations, [])
+        running = false
+        _ = try fixture.run("start", "--instance", "poll-refresh")
+        XCTAssertEqual(mutations, ["bootout", "bootstrap"])
+    }
+
     func testPinnedAndOlderServerUpdatesNeverReachTheFrontend() throws {
         let live = LiveInstance()
         let fixture = try Fixture(activationRuntime: live.runtime)
@@ -340,11 +544,12 @@ final class MacServerManagerTests: XCTestCase {
         var selections: [URL] = []
         var unavailable = false
         var ownerExited = false
-        private let owner = MacServerActivation.Owner(pid: 1701, startSeconds: 1234, startMicroseconds: 56)
+        var generationsExited = true
+        var owner = MacServerActivation.Owner(pid: 1701, startSeconds: 1234, startMicroseconds: 56)
 
         var runtime: MacServerActivation.Runtime {
             .init(observe: { .init(frontend: self.frontend, owner: self.ownerExited ? nil : self.owner) },
-                  ownerHasExited: { _ in self.ownerExited }, preflight: { _, owner, _ in
+                  ownerHasExited: { recorded in self.ownerExited || self.owner != recorded }, preflight: { _, owner in
                       XCTAssertEqual(owner, self.owner)
                       self.frontendDuringPreflight.append(self.frontend)
                       if self.unavailable && self.frontend == nil { throw MacServerError("fixture preflight failed") }
@@ -357,6 +562,8 @@ final class MacServerManagerTests: XCTestCase {
                           throw MacServerError("fixture readiness timed out")
                       }
                       self.frontend = generation.executable
+                  }, retireColdJobs: { _, _ in
+                      if !self.generationsExited { throw MacServerError("fixture startup has not exited") }
                   })
         }
     }

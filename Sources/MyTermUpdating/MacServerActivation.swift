@@ -1,6 +1,14 @@
 import Darwin
 import Foundation
 import MyTermCore
+import OSLog
+
+/// A verified release failed an activation trial or was previously rejected for this instance.
+public struct MacServerActivationRejection: LocalizedError {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
 
 /// The owner provides the session fence. This journal coordinates replacement of its one
 /// frontend and records enough information to retry after the installer exits unexpectedly.
@@ -10,7 +18,9 @@ struct MacServerActivation {
         let manifest: MacServerProvenance.Manifest?
 
         func matches(_ path: URL?) -> Bool {
-            guard let path else { return false }
+            guard let path, executable.isFileURL, path.isFileURL,
+                  executable.host(percentEncoded: false)?.isEmpty != false,
+                  path.host(percentEncoded: false)?.isEmpty != false else { return false }
             return MacServerFiles.samePath(executable.path, path.path)
         }
     }
@@ -29,9 +39,10 @@ struct MacServerActivation {
     struct Runtime {
         var observe: () throws -> Live
         var ownerHasExited: (Owner) throws -> Bool
-        var preflight: (Generation, Owner, Bool) throws -> Void
+        var preflight: (Generation, Owner) throws -> Void
         var select: (Generation, Generation, Owner) throws -> Void
         var coldStart: ((Generation) throws -> Void)?
+        var retireColdJobs: (Generation, Generation) throws -> Void
     }
 
     enum Phase: String, Codable {
@@ -57,7 +68,10 @@ struct MacServerActivation {
             case .switching, .coldStarting: "Resuming an interrupted server update."
             case .activated: "Server update activated. Terminal sessions reconnect automatically."
             case .restored: "The server update could not start. The previous server is serving. Retry with a compatible verified release."
-            case .retired: "The interrupted update was cleared after the previous session owner exited. Start the server to use its selected release."
+            case .retired:
+                owner == nil
+                    ? "The interrupted update was cleared after both startup processes exited. Start the selected release or retry the update."
+                    : "The interrupted update was cleared after the previous session owner exited. Start the server to use its selected release."
             case .repair: "The server update needs repair. Keep the session owner running and retry the update with a compatible verified release."
             }
         }
@@ -90,7 +104,9 @@ struct MacServerActivation {
         }
     }
 
-    func read() throws -> Record? {
+    func read() throws -> Record? { try Self.read(file: file, uid: uid) }
+
+    static func read(file: URL, uid: uid_t) throws -> Record? {
         guard try MacServerFiles.exists(file) else { return nil }
         let info = try MacServerFiles.check(file, owner: uid, type: S_IFREG, forbidden: 0o077)
         guard info.st_size <= 16_384,
@@ -112,14 +128,19 @@ struct MacServerActivation {
         guard let owner = record.owner else { return try recoverCold(&record) }
         let live = try? runtime.observe()
         if let live, live.owner == nil, live.frontend == nil, try runtime.ownerHasExited(owner) {
-            record.phase = .retired
+            do {
+                try runtime.retireColdJobs(record.previous, record.candidate)
+                record.phase = .retired
+            } catch {
+                recordRecoveryFailure(error, in: &record)
+            }
             try write(record)
             return record
         }
         if let live, live.owner == owner, record.candidate.matches(live.frontend) {
             do {
                 try verify(record.candidate)
-                try runtime.preflight(record.candidate, owner, false)
+                try runtime.preflight(record.candidate, owner)
             } catch {
                 return try restore(&record)
             }
@@ -128,12 +149,18 @@ struct MacServerActivation {
         return try restore(&record)
     }
 
+    func canStopForRepair(_ record: Record) throws -> Bool {
+        guard record.phase == .repair, let previous = record.owner, try runtime.ownerHasExited(previous),
+              let replacement = try runtime.observe().owner else { return false }
+        return replacement != previous
+    }
+
     @discardableResult
     func activate(_ candidate: Generation, replacing previous: Generation, owner: Owner) throws -> Record {
         do {
             try verify(previous)
             try verify(candidate)
-            try runtime.preflight(candidate, owner, false)
+            try runtime.preflight(candidate, owner)
         } catch {
             let current = try runtime.observe()
             if current.owner == owner, previous.matches(current.frontend) {
@@ -152,7 +179,7 @@ struct MacServerActivation {
         }
         let previous = record.candidate.matches(live.frontend) ? record.candidate : record.previous
         try verify(candidate)
-        try runtime.preflight(candidate, owner, false)
+        try runtime.preflight(candidate, owner)
         return try switchFrontend(to: candidate, replacing: previous, owner: owner)
     }
 
@@ -177,13 +204,14 @@ struct MacServerActivation {
     }
 
     @discardableResult
-    func activateCold(_ candidate: Generation, replacing previous: Generation) throws -> Record {
+    func activateCold(_ candidate: Generation, replacing previous: Generation, recoveringRetiredUpdate: Bool = false) throws -> Record {
         try verify(candidate)
-        try verify(previous)
+        if !recoveringRetiredUpdate { try verify(previous) }
         let live = try runtime.observe()
         guard live.frontend == nil, live.owner == nil, let start = runtime.coldStart else {
             throw MacServerError("The server started during update preparation. Retry the live update.")
         }
+        if recoveringRetiredUpdate { try runtime.retireColdJobs(previous, candidate) }
         var record = Record(schema: 1, previous: previous, candidate: candidate, owner: nil, phase: .coldStarting)
         try write(record)
         do {
@@ -199,21 +227,37 @@ struct MacServerActivation {
     private func recoverCold(_ record: inout Record) throws -> Record {
         do {
             let live = try runtime.observe()
-            if record.candidate.matches(live.frontend) {
+            if live.owner != nil, record.candidate.matches(live.frontend) {
                 try verify(record.candidate)
                 return try finish(&record)
             }
-            guard live.frontend == nil || record.previous.matches(live.frontend),
+            if live.frontend == nil, live.owner == nil {
+                try runtime.retireColdJobs(record.previous, record.candidate)
+                if record.phase == .repair {
+                    record.phase = .retired
+                    try write(record)
+                    return record
+                }
+            }
+            guard (live.owner != nil && record.previous.matches(live.frontend)) ||
+                  (live.frontend == nil && live.owner == nil),
                   let start = runtime.coldStart else { throw MacServerError(record.message) }
             try verify(record.previous)
             if live.frontend == nil { try start(record.previous) }
             try commit(record.previous)
             record.phase = .restored
         } catch {
-            record.phase = .repair
+            recordRecoveryFailure(error, in: &record)
         }
         try write(record)
         return record
+    }
+
+    private func recordRecoveryFailure(_ error: Error, in record: inout Record) {
+        let phase = record.phase.rawValue
+        Logger(subsystem: MacServerProvenance.appIdentifier, category: "server-updates")
+            .error("Server update recovery failed in \(phase, privacy: .public). \(error.localizedDescription, privacy: .private)")
+        record.phase = .repair
     }
 
     private func finish(_ record: inout Record) throws -> Record {
@@ -231,7 +275,7 @@ struct MacServerActivation {
             }
             try verify(record.previous)
             if !record.previous.matches(live.frontend) {
-                try runtime.preflight(record.previous, owner, true)
+                try runtime.preflight(record.previous, owner)
                 try runtime.select(record.previous, record.candidate, owner)
             }
             let restored = try runtime.observe()
@@ -241,7 +285,7 @@ struct MacServerActivation {
             try commit(record.previous)
             record.phase = .restored
         } catch {
-            record.phase = .repair
+            recordRecoveryFailure(error, in: &record)
         }
         try write(record)
         return record

@@ -147,7 +147,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         let checkpoint = try Data(contentsOf: URL(fileURLWithPath: path))
         let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: namespace) }
-        let (first, firstPeer) = try makeConnection()
+        let (first, firstPeer) = try makeConnection(sendBuffer: 4_096)
         let (replacement, replacementPeer) = try makeConnection()
         let server = ReplayServerFixture(first: first, replacement: replacement)
         let backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: .selected("/fixture.sock")) { route, starting in
@@ -164,6 +164,10 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
             replacement.disconnect()
         }
         session.setRemoteCaptureEnabled(true)
+        var notices: [String] = []
+        session.onEvent = { event in
+            if case .runtimeNotice(let message) = event { notices.append(message) }
+        }
 
         let original = Task.detached {
             try Self.replyToReplayProbe(firstPeer)
@@ -181,6 +185,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
                 if kind == 3 {
                     XCTAssertEqual(bytes, Data("once".utf8))
                     shutdown(firstPeer.fileDescriptor, SHUT_RDWR)
+                    try firstPeer.close()
                     return ids
                 }
                 XCTAssertEqual(kind, 4)
@@ -192,6 +197,9 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         }
         let generation = session.remoteGeneration
         try session.sendRemoteInput(Data("once".utf8), generation: generation)
+        // The old peer reads one frame, then closes. The next paste cannot drain
+        // into its socket before cutoff, and must never be replayed to the new peer.
+        try session.sendRemoteInput(Data(repeating: 0x78, count: 1_024 * 1_024), generation: generation)
         let ids = try await original.value
         try await Self.until("the terminal is reconnecting") { session.isStarting }
         XCTAssertTrue(session.isRunning)
@@ -243,6 +251,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         XCTAssertEqual(session.remoteGeneration, generation)
         XCTAssertEqual(try session.remoteReplay(after: 0).map(\.bytes), ["before", "during", "after"].map { Data($0.utf8) })
         XCTAssertTrue(session.contentSnapshot(maximumCharacters: 100).contains("beforeduringafter"))
+        XCTAssertTrue(notices.contains { $0.contains("Some input may not have reached this terminal") })
         try session.sendRemoteInput(Data("new".utf8), generation: generation)
         try await next.value
     }
@@ -384,7 +393,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         }
     }
 
-    private func makeConnection() throws -> (LocalRustTerminalConnection, FileHandle) {
+    private func makeConnection(sendBuffer: Int32? = nil) throws -> (LocalRustTerminalConnection, FileHandle) {
         var descriptors: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
             throw SessionHostError.system("create terminal test socket", errno)
@@ -393,6 +402,9 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         let connection = LocalRustTerminalConnection(descriptor: descriptors[0], peerPID: 12)
         try SessionHostSocket.configure(descriptors[0])
         try SessionHostSocket.configure(descriptors[1])
+        if var sendBuffer {
+            XCTAssertEqual(setsockopt(descriptors[0], SOL_SOCKET, SO_SNDBUF, &sendBuffer, socklen_t(MemoryLayout<Int32>.size)), 0)
+        }
         return (connection, peer)
     }
 

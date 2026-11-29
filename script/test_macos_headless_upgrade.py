@@ -2,11 +2,13 @@
 """Exercise Developer ID builds with two disposable, same-user server instances."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import pwd
 import re
 import shutil
@@ -48,7 +50,12 @@ def success(*args, timeout=45):
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    temporary = path.with_suffix(".new")
+    with temporary.open("w") as output:
+        output.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    temporary.replace(path)
 
 
 def url_path(value):
@@ -63,6 +70,46 @@ def app_manager(app):
 
 def manifest(app):
     return json.loads((app / MANIFEST).read_text())
+
+
+def verify_app(app):
+    tool = app_manager(app)
+    success("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", "=" + REQUIREMENT, app)
+    verdict = success("/usr/sbin/spctl", "--assess", "--raw", "--type", "execute", app)
+    assessment = plistlib.loads(verdict.strip().encode())
+    check(assessment["assessment:verdict"]
+          and assessment["assessment:authority"]["assessment:authority:source"] == "Notarized Developer ID",
+          "Gatekeeper did not confirm Apple notarization for the rehearsal app.")
+    requirement = REQUIREMENT.replace('identifier "com.gordonbeeming.myterm"',
+                                      'identifier "com.gordonbeeming.myterm.server-manager"')
+    success("/usr/bin/codesign", "--verify", "--strict", "-R", "=" + requirement, tool)
+    check(executable_digest(tool) == manifest(app)["managerSHA256"],
+          "The rehearsal manager does not match the notarized app's sealed manifest.")
+
+
+@contextmanager
+def cleanup_after(cleanup):
+    try:
+        yield
+    except BaseException:
+        try:
+            cleanup()
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print(f"Cleanup also failed: {error}", file=sys.stderr)
+        raise
+    else:
+        cleanup()
+
+
+def stop_child(child):
+    if child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
 
 
 def executable_digest(path):
@@ -89,8 +136,8 @@ class Trial:
         check(os.geteuid() != 0, "Run as a non-root macOS test user.")
         self.directory = directory
         self.baseline = baseline
-        self.install_root = Path(pwd.getpwuid(os.geteuid()).pw_dir) / INSTALL_ROOT
-        self.acl = None
+        self.install_root = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve() / INSTALL_ROOT
+        self.fault_path = directory / "fault.json"
 
     def manager(self, executable, action, instance, *options, failure=None):
         check(re.fullmatch(r"upgrade-[0-9a-f]{12}(?:-pin)?", instance), "Unexpected trial instance.")
@@ -150,20 +197,30 @@ class Trial:
             success("/usr/bin/xcrun", "swiftc", "-lbsm", "-o", probe, source, timeout=90)
             print(f"Socket {primary['socketPath']}\nSource {source}\nExecutable {probe}", flush=True)
         except BaseException:
-            self.cleanup()
+            try:
+                self.cleanup()
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                print(f"Cleanup also failed: {error}", file=sys.stderr)
             raise
 
     def cleanup(self):
-        self.remove_fault()
         errors = []
+        for action in (self.remove_fault, lambda: (self.directory / "probe").unlink(missing_ok=True)):
+            try:
+                action()
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                errors.append(str(error))
         for instance in (self.primary, self.pinned):
             root = self.install_root / instance
             if not (root / "installation.json").exists():
+                if root.exists():
+                    errors.append(f"{instance}: partial installation has no receipt at {root}. Inspect the trial directory before removing it.")
                 continue
             try:
                 status = self.status(instance)
                 if hasattr(self, "descriptor"):
-                    expected = next(item for item in self.descriptor.values() if item["instance"] == instance)
+                    expected = next(self.descriptor[role] for role in ("primary", "pinned")
+                                    if self.descriptor[role]["instance"] == instance)
                     check(status["instanceID"] == expected["instanceID"], "Cleanup found a different installation identity.")
                 if status["installed"]:
                     result = self.manager(app_manager(self.baseline), "uninstall", instance, "--confirm-stop", "--erase")
@@ -172,10 +229,47 @@ class Trial:
                 errors.append(f"{instance}: {error}")
         check(not errors, "Trial cleanup needs attention: " + "; ".join(errors))
 
+    def resume_frontend(self, fault):
+        pid = fault["pid"]
+        check(isinstance(pid, int) and pid > 1, "Unexpected recorded frontend PID.")
+        result = command("/usr/bin/env", "TZ=UTC", "/bin/ps", "-p", str(pid), "-o", "lstart=", timeout=5)
+        if result.returncode != 0 or result.stdout.strip() != fault["started"]:
+            return
+        executable = self.install_root / self.primary / "payloads" / fault["generation"] / SERVER
+        check(re.fullmatch(r"[0-9a-f]{64}", fault["generation"])
+              and process_executable(pid).resolve() == executable.resolve(),
+              "The recorded frontend PID now belongs to a different executable.")
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError:
+            return
+
     def remove_fault(self):
-        if self.acl is not None:
-            success("/bin/chmod", "-a#", "0", self.acl)
-            self.acl = None
+        if not self.fault_path.exists():
+            return
+        fault = json.loads(self.fault_path.read_text())
+        errors = []
+        try:
+            self.resume_frontend(fault)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+        try:
+            if candidate := fault.get("aclGeneration"):
+                check(re.fullmatch(r"[0-9a-f]{64}", candidate), "Unexpected recorded candidate generation.")
+                manager = self.install_root / self.primary / "payloads" / candidate / TOOL
+                if manager.is_file():
+                    check(manager.resolve() == manager and not manager.is_symlink()
+                          and executable_digest(manager) == fault["managerSHA256"],
+                          "The recorded candidate manager no longer matches its sealed bytes.")
+                    owner = pwd.getpwuid(os.geteuid()).pw_name
+                    acl = f"user:{owner} deny execute"
+                    listing = success("/bin/ls", "-lde", manager, timeout=5)
+                    if any(line.split(": ", 1)[-1].strip() == acl for line in listing.splitlines()[1:]):
+                        success("/bin/chmod", "-a", acl, manager, timeout=5)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+        check(not errors, "Could not clear the startup fault: " + "; ".join(errors))
+        self.fault_path.unlink()
 
     def identity(self, status, create=False):
         executable = url_path(status["executable"])
@@ -228,8 +322,12 @@ class Trial:
         # the staged manager loses execute access. Its verified bytes stay intact.
         arguments = [app_manager(candidate), "update", "--instance", self.primary, "--source-app", candidate]
         with (self.directory / "fault-update.log").open("x+") as diagnostic:
-            os.kill(pid, signal.SIGSTOP)
+            fault = {"pid": pid, "started": initial_start,
+                     "generation": url_path(before["executable"]).parent.name}
+            write_json(self.fault_path, fault)
             update = None
+            injected = False
+            os.kill(pid, signal.SIGSTOP)
             try:
                 update = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=diagnostic, stderr=subprocess.STDOUT)
                 deadline = time.monotonic() + 15
@@ -242,8 +340,11 @@ class Trial:
                                   "The activation journal refers to a different owner or payload.")
                             check(executable_digest(manager) == signed["managerSHA256"],
                                   "The candidate manager was not staged intact.")
-                            success("/bin/chmod", "+a#", "0", f"user:{owner} deny execute", manager)
-                            self.acl = manager
+                            fault["aclGeneration"] = generation
+                            fault["managerSHA256"] = signed["managerSHA256"]
+                            write_json(self.fault_path, fault)
+                            success("/bin/chmod", "+a#", "0", f"user:{owner} deny execute", manager, timeout=5)
+                            injected = True
                             write_json(self.directory / "switching.json", {
                                 "phase": record["phase"], "sessionOwnerPID": before["sessionOwnerPID"],
                                 "frontendPID": pid, "candidateVersion": signed["version"],
@@ -251,21 +352,21 @@ class Trial:
                             })
                             break
                     time.sleep(0.015)
-            finally:
+            except BaseException:
+                with cleanup_after(lambda: stop_child(update) if update is not None else None):
+                    with cleanup_after(lambda: self.resume_frontend(fault)):
+                        raise
+            else:
                 try:
-                    if original.returncode is None:
-                        os.kill(pid, signal.SIGCONT)
-                finally:
+                    self.resume_frontend(fault)
                     if update is not None:
-                        try:
-                            result = update.wait(timeout=30)
-                        except subprocess.TimeoutExpired:
-                            update.terminate()
-                            update.wait(timeout=10)
-                            raise
+                        result = update.wait(timeout=30)
+                except BaseException:
+                    with cleanup_after(lambda: stop_child(update) if update is not None else None):
+                        raise
             diagnostic.seek(0)
             message = diagnostic.read().strip()
-            check(self.acl is not None, f"The updater did not reach the startup fault boundary. {message}")
+            check(injected, f"The updater did not reach the startup fault boundary. {message}")
             check(result != 0 and "The previous server is serving" in message, message)
             check(executable_digest(manager) == signed["managerSHA256"], "The fault changed the sealed manager bytes.")
         return "The previous server is serving"
@@ -309,7 +410,7 @@ def process_identity(attachment, foreground):
 
 
 def run_trial(trial, candidate):
-    prepared = trial.load()
+    prepared = trial.descriptor
     probe = trial.directory / "probe"
     success("/usr/bin/codesign", "--verify", "--strict", "-R", "=" + REQUIREMENT, probe)
     app = app_manager(trial.baseline)
@@ -326,70 +427,65 @@ def run_trial(trial, candidate):
     check(identity != pinned_identity, "The two installations share enrollment identity.")
 
     with (trial.directory / "probe.jsonl").open("x") as log, (trial.directory / "probe.stderr").open("x") as error:
-        with subprocess.Popen([probe], stdin=subprocess.DEVNULL, stdout=log, stderr=error) as client:
-            try:
-                wait = lambda condition, what: wait_for_probe(client, trial.directory, condition, what)
-                events = wait(lambda stream: any(item["event"] == "foreground" for item in stream)
-                              and sum(item["event"] == "counter" for item in stream) >= 12,
-                              "the foreground process and twelve counter lines")
-                attachment = next(item for item in events if item["event"] == "attached")
-                foreground = next(item for item in events if item["event"] == "foreground")
-                check(attachment["frontendPID"] == previous["frontendPID"], "The probe attached to a different frontend.")
-                original_processes = process_identity(attachment, foreground)
+        client = subprocess.Popen([probe], stdin=subprocess.DEVNULL, stdout=log, stderr=error)
+        with cleanup_after(lambda: stop_child(client)):
+            wait = lambda condition, what: wait_for_probe(client, trial.directory, condition, what)
+            events = wait(lambda stream: any(item["event"] == "foreground" for item in stream)
+                          and sum(item["event"] == "counter" for item in stream) >= 12,
+                          "the foreground process and twelve counter lines")
+            attachment = next(item for item in events if item["event"] == "attached")
+            foreground = next(item for item in events if item["event"] == "foreground")
+            check(attachment["frontendPID"] == previous["frontendPID"], "The probe attached to a different frontend.")
+            original_processes = process_identity(attachment, foreground)
 
-                pin_error = trial.manager(app_manager(candidate), "update", trial.pinned, "--source-app", candidate,
-                                          failure="pinned version")
-                check(not pinned["automaticActivation"] and pinned["pinnedVersion"] == pinned["version"],
-                      "The pinned installation enabled automatic activation.")
-                automatic_error = trial.activate(candidate, failure="Automatic server updates are disabled", options=("--automatic",))
+            pin_error = trial.manager(app_manager(candidate), "update", trial.pinned, "--source-app", candidate,
+                                      failure="pinned version")
+            check(not pinned["automaticActivation"] and pinned["pinnedVersion"] == pinned["version"],
+                  "The pinned installation enabled automatic activation.")
+            automatic_error = trial.activate(candidate, failure="Automatic server updates are disabled", options=("--automatic",))
 
-                tampered_app = trial.directory / "tampered.app"
-                success("/usr/bin/ditto", candidate, tampered_app)
-                with (tampered_app / MANIFEST).open("ab") as output:
-                    output.write(b"\n")
-                tamper_error = trial.activate(candidate, source=tampered_app, failure="codesign failed")
-                check(trial.status(trial.primary)["frontendPID"] == previous["frontendPID"],
-                      "A policy or provenance refusal interrupted the live service.")
+            tampered_app = trial.directory / "tampered.app"
+            success("/usr/bin/ditto", candidate, tampered_app)
+            with (tampered_app / MANIFEST).open("ab") as output:
+                output.write(b"\n")
+            tamper_error = trial.activate(candidate, source=tampered_app, failure="codesign failed")
+            check(trial.status(trial.primary)["frontendPID"] == previous["frontendPID"],
+                  "A policy or provenance refusal interrupted the live service.")
 
-                try:
-                    rollback_error = trial.activate_with_startup_fault(candidate, previous, original, original_start)
-                    restored = trial.status(trial.primary)
-                    same_instance(previous, restored)
-                    check(restored["version"] == previous["version"]
-                          and restored["frontendPID"] != previous["frontendPID"]
-                          and rollback_error in restored.get("activationStatus", ""),
-                          "The previous signed executable did not come back after failed startup.")
-                    wait(lambda stream: any(item["event"] == "resumed" and item["frontendPID"] == restored["frontendPID"]
-                                            for item in stream), "continuous replay on the rolled-back frontend")
-                    check(process_identity(attachment, foreground) == original_processes and trial.identity(restored) == identity,
-                          "Rollback changed the shell, foreground process, PTY or enrollment identity.")
-                finally:
-                    trial.remove_fault()
+            with cleanup_after(trial.remove_fault):
+                rollback_error = trial.activate_with_startup_fault(candidate, previous, original, original_start)
+                restored = trial.status(trial.primary)
+                same_instance(previous, restored)
+                check(restored["version"] == previous["version"]
+                      and restored["frontendPID"] != previous["frontendPID"]
+                      and rollback_error in restored.get("activationStatus", ""),
+                      "The previous signed executable did not come back after failed startup.")
+                wait(lambda stream: any(item["event"] == "resumed" and item["frontendPID"] == restored["frontendPID"]
+                                        for item in stream), "continuous replay on the rolled-back frontend")
+                check(process_identity(attachment, foreground) == original_processes and trial.identity(restored) == identity,
+                      "Rollback changed the shell, foreground process, PTY or enrollment identity.")
 
-                current = trial.activate(candidate)
-                same_instance(previous, current)
-                expected = manifest(candidate)
-                check(current["version"] == expected["version"] and current["build"] == expected["build"]
-                      and current["frontendPID"] not in (previous["frontendPID"], restored["frontendPID"])
-                      and executable_digest(url_path(current["executable"])) == expected["serverSHA256"],
-                      "The selected upgrade did not run the signed destination payload.")
-                wait(lambda stream: any(item["event"] == "resumed" and item["frontendPID"] == current["frontendPID"]
-                                        for item in stream), "continuous replay on the upgraded frontend")
-                (trial.directory / "input").touch(exist_ok=False)
-                events = wait(lambda stream: any(item["event"] == "scrollback" for item in stream),
-                              "post-update input and scrollback")
-                final_processes = process_identity(attachment, foreground)
-                check(final_processes == original_processes and trial.identity(current) == identity,
-                      "Activation changed the shell, foreground process, PTY or enrollment identity.")
-                isolated = trial.status(trial.pinned)
-                same_instance(pinned, isolated)
-                check(isolated["frontendPID"] == pinned["frontendPID"] and isolated["version"] == pinned["version"]
-                      and trial.identity(isolated) == pinned_identity, "Updating the first instance changed its neighbor.")
-                (trial.directory / "finish").touch(exist_ok=False)
-                check(client.wait(timeout=5) == 0, "The post-update probe exited unsuccessfully.")
-            finally:
-                if client.poll() is None:
-                    client.terminate()
+            current = trial.activate(candidate)
+            same_instance(previous, current)
+            expected = manifest(candidate)
+            check(current["version"] == expected["version"] and current["build"] == expected["build"]
+                  and current["frontendPID"] not in (previous["frontendPID"], restored["frontendPID"])
+                  and executable_digest(url_path(current["executable"])) == expected["serverSHA256"],
+                  "The selected upgrade did not run the signed destination payload.")
+            wait(lambda stream: any(item["event"] == "resumed" and item["frontendPID"] == current["frontendPID"]
+                                    for item in stream), "continuous replay on the upgraded frontend")
+            (trial.directory / "input").touch(exist_ok=False)
+            events = wait(lambda stream: any(item["event"] == "scrollback" for item in stream),
+                          "post-update input and scrollback")
+            final_processes = process_identity(attachment, foreground)
+            check(final_processes == original_processes and trial.identity(current) == identity,
+                  "Activation changed the shell, foreground process, PTY or enrollment identity.")
+            isolated = trial.status(trial.pinned)
+            same_instance(pinned, isolated)
+            check(isolated["frontendPID"] == pinned["frontendPID"] and isolated["version"] == pinned["version"]
+                  and trial.identity(isolated) == pinned_identity, "Updating the first instance changed its neighbor.")
+            (trial.directory / "finish").touch(exist_ok=False)
+            check(client.wait(timeout=5) == 0, "The post-update probe exited unsuccessfully.")
     write_json(trial.directory / "evidence.json", {
         "clientPID": client.pid,
         "processes": original_processes,
@@ -415,6 +511,7 @@ def main():
     parser.add_argument("candidate", type=Path, nargs="?")
     args = parser.parse_args()
     trial = Trial(args.trial.resolve(), args.baseline.resolve())
+    verify_app(trial.baseline)
     if args.stage == "prepare":
         trial.prepare()
     elif args.stage == "cleanup":
@@ -422,15 +519,24 @@ def main():
         trial.cleanup()
     else:
         check(args.candidate is not None, "Pass the verified destination release app.")
-        try:
-            run_trial(trial, args.candidate.resolve())
-        finally:
-            if hasattr(trial, "descriptor"):
-                trial.cleanup()
+        candidate = args.candidate.resolve()
+        with cleanup_after(lambda: trial.cleanup() if hasattr(trial, "descriptor") else None):
+            trial.load()
+            verify_app(candidate)
+            run_trial(trial, candidate)
         print(f"Headless signed upgrade and rollback passed. Evidence: {trial.directory / 'evidence.json'}")
 
 
+def interrupt(signum, _frame):
+    # A second signal must not interrupt bounded cleanup of an injected fault.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    raise RuntimeError(f"Rehearsal interrupted by {signal.Signals(signum).name}.")
+
+
 if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, interrupt)
     try:
         main()
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:

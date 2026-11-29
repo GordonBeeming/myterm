@@ -94,10 +94,10 @@ pub fn run_owner(
                 }
             }
         }
-        probes.retain_mut(|probe| probe.advance(&hello, &authenticate_frontend));
+        probes.retain_mut(|probe| probe.advance(&hello));
         if probes.len() < 8 {
             if let Ok((stream, _)) = probe_socket.listener.accept() {
-                if let Ok(probe) = PreflightProbe::new(stream) {
+                if let Ok(probe) = PreflightProbe::new(stream, &authenticate_frontend) {
                     probes.push(probe);
                 }
             }
@@ -120,7 +120,11 @@ struct PreflightProbe {
 }
 
 impl PreflightProbe {
-    fn new(stream: UnixStream) -> io::Result<Self> {
+    fn new(
+        stream: UnixStream,
+        authenticate: &impl Fn(&UnixStream) -> io::Result<u32>,
+    ) -> io::Result<Self> {
+        authenticate(&stream)?;
         stream.set_nonblocking(true)?;
         Ok(Self {
             stream,
@@ -130,11 +134,7 @@ impl PreflightProbe {
         })
     }
 
-    fn advance(
-        &mut self,
-        expected: &[u8; LEASE_HELLO_SIZE],
-        authenticate: &impl Fn(&UnixStream) -> io::Result<u32>,
-    ) -> bool {
+    fn advance(&mut self, expected: &[u8; LEASE_HELLO_SIZE]) -> bool {
         if Instant::now() >= self.deadline {
             return false;
         }
@@ -146,14 +146,12 @@ impl PreflightProbe {
         if self.received < self.hello.len() {
             return true;
         }
-        if authenticate(&self.stream).is_ok() {
-            let answer = if self.hello == *expected {
-                OWNER_PROTOCOL
-            } else {
-                WRONG_INSTANCE
-            };
-            let _ = self.stream.write_all(&[answer]);
-        }
+        let answer = if self.hello == *expected {
+            OWNER_PROTOCOL
+        } else {
+            WRONG_INSTANCE
+        };
+        let _ = self.stream.write_all(&[answer]);
         false
     }
 }

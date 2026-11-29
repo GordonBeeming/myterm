@@ -1,5 +1,4 @@
 #if DEBUG || MYTERM_RUST_WORKSPACES
-import CryptoKit
 import Darwin
 import Foundation
 import MyTermContinuity
@@ -50,9 +49,6 @@ struct LocalRustTerminalEndpoint: Sendable {
         return executable
     }
 
-    private static let socketName = "terminal.sock"
-    private static let ownerSocketName = ".o." + SHA256.hash(data: Data(socketName.utf8))
-        .prefix(8).map { String(format: "%02x", $0) }.joined()
     private static let frontendRecovery = NSLock()
     private static let serviceConnections = DispatchQueue(label: "myterm.rust-terminal.service", qos: .userInitiated)
     let namespace: URL
@@ -107,11 +103,10 @@ struct LocalRustTerminalEndpoint: Sendable {
     private func connectOnWorker(starting: Bool) throws -> LocalRustTerminalConnection {
         let verifier = try SessionHostServerAuthentication.localRustTerminalServer()
         let authenticatedPID: (Int32) throws -> pid_t = { descriptor in
-            try verifier.authenticate(descriptor)
-            return try SessionHostSocket.peerProcessID(descriptor)
+            try verifier.authenticateAndIdentify(descriptor)
         }
         try SessionHostSocket.prepareDirectory(socketDirectory)
-        let path = socketDirectory.appendingPathComponent(Self.socketName).path
+        let path = socketDirectory.appendingPathComponent(LocalRustWorkspaceServerLocation.socketName).path
         if let connection = try Self.existingConnection(path, authenticatedPID: authenticatedPID) { return connection }
         do {
             let registration = try reserveFrontendRegistration()
@@ -123,7 +118,7 @@ struct LocalRustTerminalEndpoint: Sendable {
                 }
                 try startService(path: path, verifier: verifier)
             } else {
-                try checkOrRecoverFrontend(authenticatedPID: authenticatedPID)
+                try checkOrRecoverFrontend(path: path, authenticatedPID: authenticatedPID)
             }
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 3
@@ -135,10 +130,10 @@ struct LocalRustTerminalEndpoint: Sendable {
         throw LocalRustTerminalError.launch("The service did not open its local socket. See \(serviceLog.path).")
     }
 
-    private func checkOrRecoverFrontend(authenticatedPID: (Int32) throws -> pid_t) throws {
+    private func checkOrRecoverFrontend(path: String, authenticatedPID: (Int32) throws -> pid_t) throws {
         try Self.frontendRecovery.withLock {
             let service = "gui/\(getuid())/\(serviceLabel)"
-            let ownerPath = socketDirectory.appendingPathComponent(Self.ownerSocketName).path
+            let ownerPath = LocalRustWorkspaceServerLocation.ownerSocket(for: URL(fileURLWithPath: path)).path
             let ownerHoldsLock = try SessionHostSocket.ownershipIsHeld(path: ownerPath + ".lock")
             if ownerHoldsLock {
                 guard allowFrontendRecovery?() == true else { throw LocalRustTerminalError.frontendUnavailable }
@@ -176,10 +171,15 @@ struct LocalRustTerminalEndpoint: Sendable {
             descriptor = try SessionHostSocket.connect(path: path)
         } catch SessionHostError.system("connect", let code) where code == ENOENT || code == ECONNREFUSED {
             return nil
+        } catch SessionHostError.disconnected {
+            return nil
         }
         do {
             let pid = try authenticatedPID(descriptor)
             return LocalRustTerminalConnection(descriptor: descriptor, peerPID: UInt32(pid))
+        } catch SessionHostError.disconnected {
+            close(descriptor)
+            return nil
         } catch {
             close(descriptor)
             throw error
@@ -336,6 +336,8 @@ final class LocalRustTerminalConnection: Sendable {
     private struct WriteBudget {
         var bytes = 0
         var requests = 0
+        var pendingInput = 0
+        var inputWriteFailed = false
     }
 
     private static let maximumFrameLength = 65_536
@@ -589,7 +591,7 @@ final class LocalRustTerminalConnection: Sendable {
 
     func sendInput(_ data: ArraySlice<UInt8>) -> Bool {
         guard !data.isEmpty else { return true }
-        return enqueue(data.count) { connection in
+        return enqueue(data.count, input: true) { connection in
             var cursor = data.startIndex
             while cursor < data.endIndex {
                 let end = data.index(cursor, offsetBy: min(Self.maximumFrameLength, data.endIndex - cursor))
@@ -627,6 +629,12 @@ final class LocalRustTerminalConnection: Sendable {
 
     func disconnect() { shutdown(descriptor, SHUT_RDWR) }
 
+    func disconnectWithPendingInput() -> Bool {
+        let uncertain = writeBudget.withLock { $0.pendingInput > 0 || $0.inputWriteFailed }
+        disconnect()
+        return uncertain
+    }
+
     // Read one frame per request. If SwiftTerm is still applying output, the
     // socket supplies backpressure instead of building an application queue.
     func nextEvent(expectingReady: Bool) async throws -> Event {
@@ -637,11 +645,12 @@ final class LocalRustTerminalConnection: Sendable {
         }
     }
 
-    private func enqueue(_ size: Int, write: @escaping @Sendable (LocalRustTerminalConnection) throws -> Void) -> Bool {
+    private func enqueue(_ size: Int, input: Bool = false, write: @escaping @Sendable (LocalRustTerminalConnection) throws -> Void) -> Bool {
         let reserved = writeBudget.withLock { budget in
             guard budget.requests < 64, size <= Self.maximumQueuedInputBytes - budget.bytes else { return false }
             budget.requests += 1
             budget.bytes += size
+            if input { budget.pendingInput += 1 }
             return true
         }
         guard reserved else { return false }
@@ -650,10 +659,14 @@ final class LocalRustTerminalConnection: Sendable {
                 self.writeBudget.withLock { budget in
                     budget.requests -= 1
                     budget.bytes -= size
+                    if input { budget.pendingInput -= 1 }
                 }
             }
             do { try write(self) }
-            catch { self.disconnect() }
+            catch {
+                if input { self.writeBudget.withLock { $0.inputWriteFailed = true } }
+                self.disconnect()
+            }
         }
         return true
     }

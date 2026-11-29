@@ -1380,10 +1380,20 @@ fn assert_checkpoint_history(checkpoint: &[u8], label: &str) -> io::Result<()> {
 #[test]
 fn candidate_authenticates_live_owner_without_replacing_the_active_lease() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
-    let path = namespace.0.join("s");
+    let path = namespace.0.join("terminal.sock");
     let owner = HandoffProcess::start("owner", &path, std::process::id())?;
     let mut active = HandoffProcess::start("frontend", &path, owner.id())?;
     let mut client = active.connect(&path)?;
+    assert!(namespace.0.join(".o.01f06b8e9a7ba6b1").exists());
+    let probe_path = namespace.0.join(".p.01f06b8e9a7ba6b1");
+    let mut untrusted = UnixStream::connect(probe_path)?;
+    untrusted.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut response = [0];
+    match untrusted.read(&mut response) {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        other => panic!("unauthenticated preflight did not close without a response: {other:?}"),
+    }
     send(&mut client, 1, &[47; 16])?;
     let (ready, identity) = receive(&mut client)?;
     assert_eq!(ready, 0x81);

@@ -93,6 +93,9 @@ public struct BundledMacServer: Sendable {
         try SessionHostSocket.prepareDirectory(location.namespace)
         try SessionHostSocket.prepareDirectory(paths.root)
         let updater = activation(paths)
+        let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
+        let payloadLock = try MacServerFiles.lock(paths.root.appendingPathComponent("payload.lock"), owner: paths.owner.uid)
+        defer { close(payloadLock) }
         func stage(authorizeRepair: (() throws -> Void)? = nil) throws -> MacServerProvenance.Payload {
             try MacServerProvenance.stage(
                 from: sourceApp, into: paths.payloads, fileMode: 0o700,
@@ -134,7 +137,7 @@ public struct BundledMacServer: Sendable {
         let automaticAllowed = preferences?["updates.automaticChecks"] as? Bool ?? true
         let pin = preferences?["updates.serverPinnedVersion"] as? String
         if automatic, history?.failedCandidate == candidate.manifest {
-            throw MacServerError("This verified release needs a manual retry after a previous server update failed.")
+            throw MacServerActivationRejection("This verified release needs a manual retry after a previous server update failed.")
         }
         guard let baseline = initial?.manifest ?? current ?? (live.frontend == nil && live.owner == nil ? candidate.manifest : nil) else {
             throw MacServerError("The running local server’s release channel could not be verified. Use the desktop updater or explicitly select a compatible release.")
@@ -147,16 +150,27 @@ public struct BundledMacServer: Sendable {
            live.frontend == nil || next.matches(live.frontend) {
             return "Local server \(candidate.manifest.version) is ready."
         }
-        let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
+        func pruneAfterSelection() {
+            do {
+                guard let selected = try selected() else { return }
+                let history = try updater.read()
+                try supervisor.prunePayloads(retaining: [selected] + (history.map { [$0.previous, $0.candidate] } ?? []),
+                                             startup: .manual)
+            } catch {
+                MacServerProvenance.logCleanup("inspect obsolete local server payloads", path: paths.payloads, error: error)
+            }
+        }
         if initial == nil, repair == nil, current == candidate.manifest,
            let frontend = live.frontend, supervisor.isLegacyBundledTool(frontend),
            try ApplicationUpdate.digest(frontend) == candidate.manifest.serverSHA256 {
             try updater.verify(next)
             try updater.commit(next)
+            pruneAfterSelection()
             return "Local server \(candidate.manifest.version) is ready."
         }
         if let repair {
             try updater.repair(next, using: repair)
+            pruneAfterSelection()
             return "Local server \(candidate.manifest.version) activated. Terminal sessions reconnect automatically."
         }
         if let owner = live.owner {
@@ -168,16 +182,25 @@ public struct BundledMacServer: Sendable {
             guard let previous = serving ?? (live.frontend == nil ? initial : nil) else {
                 throw MacServerError("The previous frontend could not be identified. Keep the session owner running and check the server status.")
             }
-            _ = try updater.activate(next, replacing: previous, owner: owner)
+            do {
+                _ = try updater.activate(next, replacing: previous, owner: owner)
+            } catch {
+                if try updater.read()?.failedCandidate == candidate.manifest {
+                    throw MacServerActivationRejection(error.localizedDescription)
+                }
+                throw error
+            }
+            pruneAfterSelection()
             return "Local server \(candidate.manifest.version) activated. Terminal sessions reconnect automatically."
         }
         guard live.frontend == nil else {
-            return "Legacy terminal sessions stay on their current server. Retry after those sessions finish."
+            throw MacServerError("Legacy terminal sessions stay on their current server. Retry after those sessions finish.")
         }
         try updater.verify(next)
         try MacServerSupervisor.requireSessionOwner(next.executable, managedOwner: nil)
         try supervisor.removeInactiveFrontend(startup: .manual, enabled: false)
         try updater.commit(next)
+        pruneAfterSelection()
         return "Local server \(candidate.manifest.version) is verified and ready for new sessions."
     }
 

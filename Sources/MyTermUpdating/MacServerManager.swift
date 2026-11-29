@@ -122,12 +122,81 @@ public struct MacServerManager {
                   verifyManager: { try MacServerProvenance.verifyExecutable($0, identifier: MacServerProvenance.managerIdentifier) })
     }
 
+    /// launchd can retain the manager from a live handoff. On its next owner start,
+    /// resolve the private installation receipt again before executing verified bytes.
+    static func selectedOwnerStartup(state: URL, registered: URL, uid: uid_t, managed: Bool) throws -> MacServerActivation.Generation? {
+        // Managed receipts stay root-private; the system manager reconciles their
+        // startup registration. A login owner can resolve its own selection directly.
+        guard !managed else { return nil }
+        let root = state.deletingLastPathComponent()
+        let payloads = root.appendingPathComponent("payloads")
+        let payload = registered.deletingLastPathComponent()
+        guard state.lastPathComponent == "state", registered.lastPathComponent == MacServerProvenance.serverName,
+              payload.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+              MacServerFiles.samePath(payload.deletingLastPathComponent().path, payloads.path) else {
+            throw MacServerError("The session owner registration points outside the installed instance.")
+        }
+        let receipt = root.appendingPathComponent("installation.json")
+        let info = try MacServerFiles.check(receipt, owner: uid, type: S_IFREG, forbidden: 0o077)
+        guard info.st_size <= 8192,
+              let saved = try? JSONDecoder().decode(Installation.self, from: Data(contentsOf: receipt)),
+              saved.schema == 1, saved.ownerUID == uid, saved.installed, saved.erased != true,
+              saved.startup == .login else {
+            throw MacServerError("The session owner cannot read the selected installation. Run repair --action startup.")
+        }
+        let journal = try MacServerActivation.read(file: root.appendingPathComponent("activation.json"), uid: uid)
+        if let journal, journal.phase == .coldStarting,
+           journal.previous.matches(registered) || journal.candidate.matches(registered) {
+            // An in-progress cold trial or rollback supplies its own verified launch arguments.
+            return nil
+        }
+        let manifest = saved.manifest
+        let name = saved.usesGenerationDirectory == true ? manifest.directoryName : manifest.serverSHA256
+        guard name.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+            throw MacServerError("The selected session owner payload identifier is invalid.")
+        }
+        let folder = payloads.appendingPathComponent(name)
+        let server = folder.appendingPathComponent(MacServerProvenance.serverName)
+        let manager = folder.appendingPathComponent(MacServerProvenance.managerName)
+        try MacServerFiles.directory(payloads, owner: uid, group: getegid(), create: false)
+        try MacServerFiles.directory(folder, owner: uid, group: getegid(), create: false)
+        try MacServerFiles.payload(server, owner: uid, mode: 0o700)
+        try MacServerFiles.payload(manager, owner: uid, mode: 0o700)
+        try MacServerProvenance.verifyInstalledServer(server, manifest: manifest)
+        try MacServerProvenance.verifyInstalledManager(manager, manifest: manifest)
+        return .init(executable: server, manifest: manifest)
+    }
+
     /// Called by the installed personal update job. A successful poll can stage and activate
     /// a release without the desktop application or a terminal process getting involved.
     public static func pollForPersonalUpdate(instance: String) async throws -> Data? {
         let current = try MacServerManager().personalStatus(for: instance)
         guard current.automaticActivation, current.pinnedVersion == nil, current.installed,
               current.frontendPID != nil, current.sessionOwnerPID != nil else { return nil }
+        if let invoked = Bundle.main.executableURL, invoked.lastPathComponent == MacServerProvenance.managerName,
+           !MacServerFiles.samePath(invoked.path, current.manager.path) {
+            // An already loaded timer may keep its old Program after the receipt
+            // changes. The next invocation runs the selected signed manager in place.
+            let manager = MacServerManager()
+            let config = try manager.paths(for: Options(["status", "--instance", instance]))
+            guard let saved = try manager.load(config), saved.instanceID == current.instanceID,
+                  MacServerFiles.samePath(config.payload(saved.manifest, generationLayout: saved.usesGenerationDirectory == true)
+                    .appendingPathComponent(MacServerProvenance.managerName).path, current.manager.path) else {
+                throw MacServerError("The selected update poller changed. The next scheduled check will retry.")
+            }
+            try MacServerFiles.payload(current.manager, owner: config.owner.uid, mode: 0o700)
+            try MacServerProvenance.verifyInstalledManager(current.manager, manifest: saved.manifest)
+            try current.manager.path.withCString { program in
+                try "--poll-personal-updates".withCString { poll in
+                    try instance.withCString { name in
+                        var argv = [UnsafeMutablePointer(mutating: program), UnsafeMutablePointer(mutating: poll),
+                                    UnsafeMutablePointer(mutating: name), nil]
+                        _ = execv(program, &argv)
+                        throw MacServerFiles.system("run the selected automatic update poller")
+                    }
+                }
+            }
+        }
         var request = URLRequest(url: current.channel.endpoint)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
@@ -185,16 +254,23 @@ public struct MacServerManager {
             }
             installation = previous
             let activation = activation(for: installation, paths: paths)
+            var confirmsRepairStop = false
             if installation.installed, let record = try activation.recover() {
                 installation = try load(paths) ?? installation
                 if record.phase == .repair, !["status", "update"].contains(options.command) {
-                    throw MacServerError(record.message)
+                    guard options.command == "stop", options.flags.contains("--confirm-stop"),
+                          try activation.canStopForRepair(record) else { throw MacServerError(record.message) }
+                    confirmsRepairStop = true
+                }
+                if options.command == "status", [.activated, .restored].contains(record.phase) {
+                    reconcileRestartGeneration(installation, paths: paths)
                 }
             }
             if options.command == "update" {
                 installation = try update(options, paths: paths, installation: installation)
             } else {
                 try operate(options, paths: paths, installation: &installation)
+                if confirmsRepairStop { try activation.recover() }
             }
         }
         let peers = installation.installed ? try supervisor(paths).peers() : .init()
@@ -327,7 +403,7 @@ public struct MacServerManager {
     }
 
     private func supervisor(_ paths: Paths) -> MacServerSupervisor {
-        MacServerSupervisor(paths, launchctl: context.launchctl)
+        MacServerSupervisor(paths, launchctl: context.launchctl, verifyManager: verifyManager)
     }
 
     private func install(_ options: Options, paths: Paths, previous: Installation?) throws -> Installation {
@@ -455,6 +531,11 @@ public struct MacServerManager {
                 saved.manifest = manifest
                 saved.startupPending = false
                 saved.usesGenerationDirectory = generation.executable.deletingLastPathComponent().lastPathComponent == manifest.directoryName
+                if context.activationRuntime == nil {
+                    try supervisor(paths).prepareFutureOwner(executable: generation.executable, manifest: manifest,
+                                                             startup: saved.startup, enabled: saved.enabled)
+                    try writeAutomaticUpdateJob(saved, paths: paths, startMissing: false)
+                }
                 try save(saved, paths: paths)
             })
     }
@@ -510,7 +591,7 @@ public struct MacServerManager {
             try activate.verify(candidate)
             try MacServerSupervisor.requireSessionOwner(candidate.executable, managedOwner: paths.managed ? paths.owner.uid : nil)
             if installation.enabled {
-                try activate.activateCold(candidate, replacing: previous)
+                try activate.activateCold(candidate, replacing: previous, recoveringRetiredUpdate: history?.phase == .retired)
             } else {
                 // An inactive job must not later start a generation it no longer owns.
                 try supervisor(paths).removeInactiveFrontend(startup: installation.startup, enabled: installation.enabled)
@@ -519,9 +600,14 @@ public struct MacServerManager {
         }
         let selected = try load(paths) ?? installation
         if live.owner != nil, context.activationRuntime == nil {
-            try supervisor(paths).prepareFutureOwner(executable: candidate.executable, manifest: manifest,
-                                                     startup: selected.startup, enabled: selected.enabled)
             scheduleAutomaticUpdates(selected, paths: paths)
+        }
+        do {
+            let history = try activate.read()
+            try supervisor(paths).prunePayloads(retaining: [candidate, previous] + (history.map { [$0.previous, $0.candidate] } ?? []),
+                                                startup: selected.startup)
+        } catch {
+            MacServerProvenance.logCleanup("inspect obsolete server payloads", path: paths.payloads, error: error)
         }
         return selected
     }
@@ -551,15 +637,33 @@ public struct MacServerManager {
         scheduleAutomaticUpdates(installation, paths: paths)
     }
 
-    private func scheduleAutomaticUpdates(_ installation: Installation, paths: Paths) {
-        guard installation.automaticActivation, installation.pinnedVersion == nil, !paths.managed else { return }
+    private func reconcileRestartGeneration(_ installation: Installation, paths: Paths) {
+        guard context.activationRuntime == nil else { return }
         do {
-            let manager = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
-                .appendingPathComponent(MacServerProvenance.managerName)
-            try checkPayload(manager, paths: paths)
-            try MacServerProvenance.checkManagerDigest(manager, manifest: installation.manifest)
-            try verifyManager(manager)
-            try supervisor(paths).scheduleUpdatePolling(manager: manager, startup: installation.enabled ? installation.startup : .manual)
+            let executable = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
+                .appendingPathComponent(MacServerProvenance.serverName)
+            try supervisor(paths).reconcileInactiveOwner(executable: executable, startup: installation.startup, enabled: installation.enabled)
+            try writeAutomaticUpdateJob(installation, paths: paths, startMissing: false)
+        } catch {
+            Logger(subsystem: MacServerProvenance.appIdentifier, category: "server-updates")
+                .error("Could not reconcile startup for \(paths.instance, privacy: .public). \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    private func writeAutomaticUpdateJob(_ installation: Installation, paths: Paths, startMissing: Bool) throws {
+        guard installation.automaticActivation, installation.pinnedVersion == nil, !paths.managed else { return }
+        let manager = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
+            .appendingPathComponent(MacServerProvenance.managerName)
+        try checkPayload(manager, paths: paths)
+        try MacServerProvenance.checkManagerDigest(manager, manifest: installation.manifest)
+        try verifyManager(manager)
+        try supervisor(paths).scheduleUpdatePolling(manager: manager, startup: installation.enabled ? installation.startup : .manual,
+                                                    startMissing: startMissing)
+    }
+
+    private func scheduleAutomaticUpdates(_ installation: Installation, paths: Paths) {
+        do {
+            try writeAutomaticUpdateJob(installation, paths: paths, startMissing: true)
         } catch {
             Logger(subsystem: MacServerProvenance.appIdentifier, category: "server-updates")
                 .error("Automatic update startup failed for \(paths.instance, privacy: .public). \(error.localizedDescription, privacy: .private)")

@@ -103,27 +103,73 @@ verify_live_server() {
   fi
 }
 
-cleanup_live_server() {
-  local result=$?
-  trap - EXIT
-  if /bin/launchctl print "$SERVICE" >/dev/null 2>&1; then
-    /bin/launchctl bootout "$SERVICE" || result=1
-  fi
-  local pid
-  for pid in "${FRONTEND_PID:-}" "${OWNER_PID:-}"; do
-    if [[ -n "$pid" ]] && jobs -p | /usr/bin/grep -qx "$pid"; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
+check_activation_preferences() {
+  swift - <<'SWIFT'
+import Foundation
+let preferences = UserDefaults.standard.persistentDomain(forName: "com.gordonbeeming.myterm")
+if preferences?["updates.automaticChecks"] as? Bool == false
+    || preferences?["updates.serverPinnedVersion"] is String {
+    FileHandle.standardError.write(Data("""
+    The signed Homebrew rehearsal requires automatic checks enabled and no server pin in the
+    real MyTerm preferences. Run under a test account with that policy. No preferences were changed.
+    """.utf8))
+    exit(1)
+}
+SWIFT
+}
+
+stop_trial_child() {
+  local pid="$1" i
+  [[ -n "$pid" ]] || return 0
+  if jobs -p | /usr/bin/grep -qx "$pid"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((i=0; i<50; i++)); do
+      jobs -p | /usr/bin/grep -qx "$pid" || break
+      sleep 0.1
+    done
+    if jobs -p | /usr/bin/grep -qx "$pid"; then
+      kill -KILL "$pid" 2>/dev/null || true
+      for ((i=0; i<50; i++)); do
+        jobs -p | /usr/bin/grep -qx "$pid" || break
+        sleep 0.1
+      done
     fi
-  done
-  if [[ "$MOUNTED" == 1 ]]; then
-    /usr/bin/hdiutil detach "$TRIAL/candidate-volume" >/dev/null || result=1
   fi
+  if jobs -p | /usr/bin/grep -qx "$pid"; then
+    echo "Disposable child $pid did not stop. Inspect $TRIAL." >&2
+    return 1
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup_live_server() {
+  local result=$? cleaned=1
+  trap - EXIT
+  trap '' HUP INT TERM
+  if /bin/launchctl print "$SERVICE" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$SERVICE" || cleaned=0
+  fi
+  stop_trial_child "${FRONTEND_PID:-}" || cleaned=0
+  stop_trial_child "${OWNER_PID:-}" || cleaned=0
+  if [[ "$cleaned" == 1 && -e "$RUNTIME" ]]; then
+    if [[ -d "$RUNTIME" && -O "$RUNTIME" && ! -L "$RUNTIME" ]]; then
+      /bin/rm -rf -- "$RUNTIME" || cleaned=0
+    else
+      echo "Unexpected disposable runtime directory at $RUNTIME." >&2
+      cleaned=0
+    fi
+  fi
+  if [[ "$MOUNTED" == 1 ]]; then
+    /usr/bin/hdiutil detach "$TRIAL/candidate-volume" >/dev/null || cleaned=0
+  fi
+  if [[ "$result" == 0 && "$cleaned" == 0 ]]; then result=1; fi
   exit "$result"
 }
 
 if [[ "$LIVE_SERVER" == 1 ]]; then
   test "$1" != "$3"
+  check_activation_preferences
+  HOME="$TRIAL_HOME" check_activation_preferences
   verify_dmg "$2"
   verify_dmg "$4"
   mkdir -p "$(dirname "$WORKSPACES")"
@@ -146,6 +192,9 @@ SWIFT
     exit 1
   fi
   trap cleanup_live_server EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 fi
 
 render_local_cask() {

@@ -129,6 +129,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private var deferredRustStartupToken: String?
     private var rustReadTask: Task<Void, Never>?
     private var rustCheckpointAttached = false
+    private var rustInputDeliveryUncertain = false
+    private static let uncertainRustInputMessage = "Some input may not have reached this terminal before it disconnected. Check the shell before sending it again."
     private struct RustGeometry: Equatable {
         let columns: Int
         let rows: Int
@@ -619,6 +621,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 isRunning = true
                 applyRustController(attached.state.control)
                 onEvent?(.transportAttached)
+                if rustInputDeliveryUncertain {
+                    rustInputDeliveryUncertain = false
+                    onEvent?(.runtimeNotice(Self.uncertainRustInputMessage))
+                }
                 if let token = deferredRustStartupToken {
                     deferredRustStartupToken = nil
                     receiveShellReadiness(token)
@@ -645,7 +651,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 guard pendingStartDisposition == .attach else { return }
                 if resuming && Self.canRetryRustAttachment(error) {
                     rustRecovery?.action = .reattach
-                    onEvent?(.transportInterrupted(LocalRustTerminalError.frontendUnavailable.localizedDescription))
+                    let unavailable = LocalRustTerminalError.frontendUnavailable.localizedDescription
+                    let message = rustInputDeliveryUncertain ? unavailable + " " + Self.uncertainRustInputMessage : unavailable
+                    onEvent?(.transportInterrupted(message))
                     return
                 }
                 if restoresLostShell {
@@ -816,7 +824,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
         // The screen and Companion bridge remain on the same run. A write that lost
         // its connection is never moved to the replacement stream.
-        rustConnection?.disconnect()
+        if rustConnection?.disconnectWithPendingInput() == true { rustInputDeliveryUncertain = true }
         rustConnection = nil
         rustReadTask = nil
         rustRequestedGeometry = nil
@@ -914,6 +922,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func rustAttachmentFailed(_ error: Error) {
+        let uncertainInput = rustInputDeliveryUncertain
         closeRustAttachment()
         switch error {
         case LocalRustTerminalError.missingServer, LocalRustTerminalError.missingSession:
@@ -925,7 +934,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         default:
             rustRecovery?.action = .reattach
         }
-        onEvent?(.failed(TerminalSessionFailure(message: error.localizedDescription)))
+        let message = uncertainInput ? error.localizedDescription + " " + Self.uncertainRustInputMessage : error.localizedDescription
+        onEvent?(.failed(TerminalSessionFailure(message: message)))
     }
 
     private func closeRustAttachment() {
@@ -940,6 +950,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         rustAppliedSequence = nil
         deferredRustStartupToken = nil
         rustCheckpointAttached = false
+        rustInputDeliveryUncertain = false
         rustRequestedGeometry = nil
         isRunning = false
         updateRustInputAvailability()

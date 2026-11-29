@@ -72,7 +72,9 @@ final class UpdateController {
 
     private static let automaticChecksKey = "updates.automaticChecks"
     private static let lastCheckedAtKey = "updates.lastCheckedAt"
-    private static let attemptedServerReleaseKey = "updates.attemptedServerRelease"
+    private static let completedServerReleaseKey = "updates.completedServerRelease"
+    private static let serverRetryReleaseKey = "updates.serverRetryRelease"
+    private static let serverRetryAtKey = "updates.serverRetryAt"
     private static let knownReleaseTagKey = "updates.knownRelease.tag"
     private static let knownReleaseURLKey = "updates.knownRelease.url"
     private static let knownAssetURLKey = "updates.knownRelease.assetURL"
@@ -448,23 +450,41 @@ final class UpdateController {
         guard let serverActivation, !serverActivationInFlight else { return }
         serverActivationInFlight = true
         retryServerActivation = nil
-        defer {
-            serverActivationInFlight = false
-            if case .download(let release, automatic: true) = request {
-                defaults.set(release.tag, forKey: Self.attemptedServerReleaseKey)
-            }
-        }
+        defer { serverActivationInFlight = false }
+        let release: AppRelease?
+        if case .download(let download, _) = request { release = download }
+        else { release = nil }
         switch request {
         case .recover: break
         case .download, .installed, .confirmedChannel: serverUpdateStatus = "Preparing the local server update…"
         case .installedAtStartup: break
         }
         do {
-            if let status = try await serverActivation(request) { serverUpdateStatus = status }
+            if let status = try await serverActivation(request) {
+                serverUpdateStatus = status
+                if let release { completeServerUpdate(release) }
+            } else if let release {
+                deferServerUpdate(release)
+            }
         } catch {
+            if let release {
+                if error is MacServerActivationRejection { completeServerUpdate(release) }
+                else { deferServerUpdate(release) }
+            }
             serverUpdateStatus = "Local server update: \(error.localizedDescription)"
             retryServerActivation = request
         }
+    }
+
+    private func completeServerUpdate(_ release: AppRelease) {
+        defaults.set(release.tag, forKey: Self.completedServerReleaseKey)
+        defaults.removeObject(forKey: Self.serverRetryReleaseKey)
+        defaults.removeObject(forKey: Self.serverRetryAtKey)
+    }
+
+    private func deferServerUpdate(_ release: AppRelease) {
+        defaults.set(release.tag, forKey: Self.serverRetryReleaseKey)
+        defaults.set(now().addingTimeInterval(Self.pollInterval), forKey: Self.serverRetryAtKey)
     }
 
     func confirmedServerStartup(channelChange: ApplicationUpdatePlan?, previousServer: MacServerProvenance.Manifest?) async {
@@ -571,11 +591,18 @@ final class UpdateController {
     }
 
     func checkIfDue() async {
-        guard automaticallyChecks, isDueForCheck else { return }
-        guard let release = (await check()).release, automaticallyChecks, supportsInAppInstallation,
+        guard automaticallyChecks else { return }
+        let latest = isDueForCheck ? await check().release : nil
+        let cached = Self.restoredStatus(currentVersion: currentVersion, defaults: defaults,
+                                         channel: selectedChannel, installedChannel: installedChannel).release
+        let retry = cached?.tag == defaults.string(forKey: Self.serverRetryReleaseKey) ? cached : nil
+        let release = latest ?? retry
+        guard let release, automaticallyChecks, supportsInAppInstallation,
               selectedChannel == installedChannel, release.channel == installedChannel,
-              release.asset != nil, release.tag != defaults.string(forKey: Self.attemptedServerReleaseKey),
+              release.asset != nil, release.tag != defaults.string(forKey: Self.completedServerReleaseKey),
               release.version != skippedVersion, installation != .running else { return }
+        if release.tag == defaults.string(forKey: Self.serverRetryReleaseKey),
+           let retryAt = defaults.object(forKey: Self.serverRetryAtKey) as? Date, now() < retryAt { return }
         await activateServer(.download(release, automatic: true))
     }
 

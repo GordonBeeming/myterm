@@ -18,6 +18,19 @@ public struct LocalRustWorkspaceServerLocation: Sendable {
         runtime = URL(fileURLWithPath: "/private/tmp/myterm-rust-\(getuid())-\(hash)", isDirectory: true)
     }
 
+    public static let socketName = "terminal.sock"
+
+    public static func ownerSocket(for frontend: URL) -> URL { privateSocket(".o.", for: frontend) }
+
+    public static func preflightSocket(for frontend: URL) -> URL { privateSocket(".p.", for: frontend) }
+
+    // The Rust owner uses the first eight SHA-256 bytes of the public socket basename.
+    private static func privateSocket(_ prefix: String, for frontend: URL) -> URL {
+        let hash = SHA256.hash(data: Data(frontend.lastPathComponent.utf8)).prefix(8)
+            .map { String(format: "%02x", $0) }.joined()
+        return frontend.deletingLastPathComponent().appendingPathComponent(prefix + hash)
+    }
+
     public var activationDirectory: URL { namespace.appendingPathComponent("server-activation") }
 
     /// Startup and reconnect recovery share this lock with the bundled updater.

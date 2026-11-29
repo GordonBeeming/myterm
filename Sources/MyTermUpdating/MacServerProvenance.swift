@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import MyTermCore
+import OSLog
 import Security
 
 /// Contents/Resources/MyTermServerManifest.json is sealed by the Developer ID app signature.
@@ -68,16 +69,30 @@ public enum MacServerProvenance {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("myterm-server-update-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let mount = directory.appendingPathComponent("volume")
+        defer {
+            do {
+                // An unsuccessful detach can leave the image mounted below this directory.
+                // rmdir verifies it is unmounted and empty before removing the download.
+                if try MacServerFiles.exists(mount), rmdir(mount.path) != 0 {
+                    throw MacServerFiles.system("remove the server update mountpoint")
+                }
+                try FileManager.default.removeItem(at: directory)
+            } catch {
+                logCleanup("remove the downloaded server update", path: directory, error: error)
+            }
+        }
         let dmg = directory.appendingPathComponent("update.dmg")
         try await ReleaseDownload(url: asset.url, destination: dmg).download()
         try Task.checkCancellation()
         return try await Task.detached {
             try verifyDistributionImage(dmg, sha256: asset.sha256)
-            let mount = directory.appendingPathComponent("volume")
             try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: false)
             try ApplicationUpdate.run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount.path, dmg.path])
-            defer { try? ApplicationUpdate.run("/usr/bin/hdiutil", ["detach", mount.path]) }
+            defer {
+                do { try ApplicationUpdate.run("/usr/bin/hdiutil", ["detach", mount.path], timeout: 15) }
+                catch { logCleanup("detach the server update image", path: mount, error: error) }
+            }
             let app = mount.appendingPathComponent("myterm.app")
             let manifest = try verifyDistributionApp(app)
             guard AppVersion(manifest.version) == release.version, manifest.channel == release.channel else {
@@ -85,6 +100,11 @@ public enum MacServerProvenance {
             }
             return try use(app)
         }.value
+    }
+
+    static func logCleanup(_ operation: String, path: URL, error: Error) {
+        Logger(subsystem: appIdentifier, category: "server-updates")
+            .error("Could not \(operation, privacy: .public). \(path.path, privacy: .private) \(error.localizedDescription, privacy: .private)")
     }
 
     public struct Payload {
@@ -111,7 +131,10 @@ public enum MacServerProvenance {
         try MacServerFiles.directory(payloads, owner: owner, group: group, mode: fileMode)
         let stage = payloads.appendingPathComponent(".install-\(UUID().uuidString)")
         try MacServerFiles.directory(stage, owner: owner, group: group)
-        defer { try? files.removeItem(at: stage) }
+        defer {
+            do { try files.removeItem(at: stage) }
+            catch { logCleanup("remove the staged server update snapshot", path: stage, error: error) }
+        }
         let snapshot = stage.appendingPathComponent("myterm.app")
         // An app swap cannot change the copy while the installer verifies the sealed resources.
         try ApplicationUpdate.run("/usr/bin/ditto", [app.path, snapshot.path])

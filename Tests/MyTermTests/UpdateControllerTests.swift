@@ -1,6 +1,7 @@
 @testable import MyTerm
 import Foundation
 import MyTermCore
+import MyTermUpdating
 import XCTest
 
 @MainActor
@@ -165,7 +166,7 @@ final class UpdateControllerTests: XCTestCase {
             serverActivation: { request in
                 guard case .download(_, let automatic) = request else { return nil }
                 attempts.append(automatic)
-                if automatic { throw CocoaError(.fileReadCorruptFile) }
+                if automatic { throw MacServerActivationRejection("The verified release failed startup.") }
                 return "Local server activated."
             })
         await updater.checkIfDue()
@@ -176,6 +177,36 @@ final class UpdateControllerTests: XCTestCase {
 
         await updater.retryServerUpdate()
         XCTAssertEqual(attempts, [true, false])
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server activated.")
+    }
+
+    func testTransientServerDownloadRetriesOnTheNextHourlyPoll() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        let prefs = try defaults()
+        var attempts: [Bool] = []
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: prefs, now: { clock }, fetch: { _ in data },
+            serverActivation: { request in
+                guard case .download(_, let automatic) = request else { return nil }
+                attempts.append(automatic)
+                if attempts.count == 1 { throw URLError(.timedOut) }
+                return "Local server activated."
+            })
+        await updater.checkIfDue()
+        XCTAssertTrue(updater.canRetryServerUpdate)
+        clock += 60 * 60 - 1
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, [true])
+
+        clock += 2
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, [true, true])
         XCTAssertEqual(updater.serverUpdateStatus, "Local server activated.")
     }
 

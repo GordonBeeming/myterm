@@ -184,7 +184,7 @@ public final class SessionHostClientAuthentication {
         var size = socklen_t(MemoryLayout.size(ofValue: token))
         guard getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0 else {
             let code = errno
-            if code == ENOTCONN { throw SessionHostError.disconnected }
+            if code == ENOTCONN || code == ECONNRESET { throw SessionHostError.disconnected }
             throw SessionHostError.system("read peer audit token", code)
         }
         guard size == MemoryLayout.size(ofValue: token) else { throw SessionHostError.untrustedController }

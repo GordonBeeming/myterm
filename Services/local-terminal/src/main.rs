@@ -45,6 +45,7 @@ fn run() -> io::Result<()> {
     if first.as_deref() == Some(std::ffi::OsStr::new("--activation-capabilities"))
         && second.is_none()
     {
+        frontend::preflight()?;
         return writeln!(io::stdout().lock(), "frontend-preflight-v1");
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--activation-probe")) {
