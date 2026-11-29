@@ -1,16 +1,21 @@
 mod authentication;
 mod checkpoint_stream;
+mod frontend;
+mod handoff;
 mod server;
 mod session;
 mod socket;
 
 use authentication::ClientAuthentication;
+#[cfg(test)]
 use server::Server;
 use session::Shell;
-use std::io;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +34,14 @@ fn run() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let second = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--service-capabilities")) && second.is_none()
+    {
+        return writeln!(
+            io::stdout().lock(),
+            "session-owner-v{}",
+            handoff::OWNER_PROTOCOL
+        );
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());
         let directory = args.next();
@@ -44,8 +57,9 @@ fn run() -> io::Result<()> {
             "Usage: myterm-local-terminal enrollment <operation> <state-directory>",
         ));
     }
-    let path = match (first, second) {
-        (Some(path), None) => PathBuf::from(path),
+    let (path, owns_sessions) = match (first, second, args.next()) {
+        (Some(path), None, None) => (PathBuf::from(path), false),
+        (Some(mode), Some(path), None) if mode == "session-owner" => (PathBuf::from(path), true),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -54,14 +68,53 @@ fn run() -> io::Result<()> {
         }
     };
     let authentication = ClientAuthentication::new()?;
-    let shell = Shell::for_user()?;
     install_shutdown_handler()?;
-    Server::bind(
-        &path,
-        move |socket| authentication.authenticate(socket),
-        shell,
-    )?
-    .run(|| STOPPING.load(Ordering::Relaxed))
+    let stopping = || STOPPING.load(Ordering::Relaxed);
+    if owns_sessions {
+        let idle_grace = std::env::var_os("MYTERM_SESSION_OWNER_RETIRE_WHEN_IDLE")
+            .is_some_and(|value| value == "1")
+            .then_some(Duration::from_secs(30));
+        handoff::run_owner(
+            &path,
+            Shell::for_user()?,
+            idle_grace,
+            |stream| {
+                authentication.authenticate_server(stream)?;
+                socket::peer_pid(stream)
+            },
+            stopping,
+        )
+    } else {
+        let externally_managed = std::env::var_os("MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER")
+            .is_some_and(|value| value == "1");
+        handoff::run_frontend(
+            &path,
+            (!externally_managed).then_some(|| start_owner(&path)),
+            |stream| authentication.authenticate_server(stream),
+            |stream| authentication.authenticate(stream),
+            stopping,
+        )
+    }
+}
+
+fn start_owner(path: &Path) -> io::Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("session-owner")
+        .arg(path)
+        .env("MYTERM_SESSION_OWNER_RETIRE_WHEN_IDLE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    // launchd cleans up a stopped job's process group. The owner has its own
+    // group and must survive even an abrupt replacement of that job.
+    unsafe {
+        command.pre_exec(|| {
+            session::check(libc::setsid())?;
+            Ok(())
+        });
+    }
+    command.spawn()?;
+    Ok(())
 }
 
 static STOPPING: AtomicBool = AtomicBool::new(false);

@@ -7,11 +7,12 @@ import os
 
 enum LocalRustTerminalError: LocalizedError {
     case missingServer, launch(String), invalidMessage, disconnected, backpressure, server(String)
-    case missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
+    case frontendUnavailable, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
 
     var errorDescription: String? {
         switch self {
         case .missingServer: "The local Rust server is unavailable. Start a new shell explicitly to restart it."
+        case .frontendUnavailable: "The session owner is still running. Reattach after the local server is available."
         case let .launch(message): "Could not start the local Rust server. \(message)"
         case .invalidMessage: "The local Rust server sent an invalid message."
         case .disconnected: "The local Rust server disconnected. Try reattaching to the saved shell."
@@ -46,6 +47,9 @@ struct LocalRustTerminalEndpoint: Sendable {
         return executable
     }
 
+    private static let socketName = "terminal.sock"
+    private static let ownerSocketName = ".o." + SHA256.hash(data: Data(socketName.utf8))
+        .prefix(8).map { String(format: "%02x", $0) }.joined()
     private static let serviceConnections = DispatchQueue(label: "myterm.rust-terminal.service", qos: .userInitiated)
     let namespace: URL
     let bundledExecutable: URL
@@ -73,7 +77,7 @@ struct LocalRustTerminalEndpoint: Sendable {
     private func connectOnWorker(starting: Bool) throws -> LocalRustTerminalConnection {
         let verifier = try SessionHostServerAuthentication.localRustTerminalServer()
         try SessionHostSocket.prepareDirectory(socketDirectory)
-        let path = socketDirectory.appendingPathComponent("terminal.sock").path
+        let path = socketDirectory.appendingPathComponent(Self.socketName).path
         if let connection = try existingConnection(path, verifier: verifier) { return connection }
         if starting {
             try startService(path: path, verifier: verifier)
@@ -81,6 +85,9 @@ struct LocalRustTerminalEndpoint: Sendable {
             let registration = try launchctl(["print", "gui/\(getuid())/\(serviceLabel)"])
             if !registration.hasRunningProcess {
                 if registration.status == 0 || registration.output.contains("Could not find service") {
+                    if try ownerMayStillHoldSessions(verifier: verifier) {
+                        throw LocalRustTerminalError.frontendUnavailable
+                    }
                     throw LocalRustTerminalError.missingServer
                 }
                 try registration.check()
@@ -92,6 +99,29 @@ struct LocalRustTerminalEndpoint: Sendable {
             Thread.sleep(forTimeInterval: 0.025)
         } while ProcessInfo.processInfo.systemUptime < deadline
         throw LocalRustTerminalError.launch("The service did not open its local socket. See \(serviceLog.path).")
+    }
+
+    private func ownerMayStillHoldSessions(verifier: SessionHostServerAuthentication) throws -> Bool {
+        let path = socketDirectory.appendingPathComponent(Self.ownerSocketName).path
+        if let probe = try existingConnection(path, verifier: verifier) {
+            probe.disconnect()
+            return true
+        }
+        // A failed or unpublished listener does not release the running owner's lock.
+        let lock = open(path + ".lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard lock >= 0 else {
+            if errno == ENOENT { return false }
+            throw SessionHostError.system("inspect terminal owner lock", errno)
+        }
+        defer { close(lock) }
+        var info = stat()
+        guard fstat(lock, &info) == 0, info.st_uid == getuid(),
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0, info.st_nlink == 1 else {
+            throw SessionHostError.insecureDirectory
+        }
+        if flock(lock, LOCK_SH | LOCK_NB) == 0 { return false }
+        if errno == EWOULDBLOCK { return true }
+        throw SessionHostError.system("inspect terminal owner lock", errno)
     }
 
     private func existingConnection(_ path: String, verifier: SessionHostServerAuthentication) throws -> LocalRustTerminalConnection? {

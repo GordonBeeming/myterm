@@ -190,10 +190,20 @@ pub struct PeerEvents(OwnedFd);
 
 impl PeerEvents {
     pub fn new(stream: &UnixStream) -> io::Result<Self> {
+        let queue = Self::queue()?;
+        queue.watch(stream)?;
+        Ok(queue)
+    }
+
+    pub fn queue() -> io::Result<Self> {
         let descriptor = unsafe { libc::kqueue() };
         check(descriptor)?;
         let queue = unsafe { OwnedFd::from_raw_fd(descriptor) };
         check(unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        Ok(Self(queue))
+    }
+
+    pub fn watch(&self, stream: &UnixStream) -> io::Result<()> {
         let source = libc::kevent {
             ident: stream.as_raw_fd() as libc::uintptr_t,
             filter: libc::EVFILT_READ,
@@ -202,11 +212,24 @@ impl PeerEvents {
             data: 0,
             udata: ptr::null_mut(),
         };
-        check(unsafe { libc::kevent(descriptor, &source, 1, ptr::null_mut(), 0, ptr::null()) })?;
-        Ok(Self(queue))
+        check(unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                &source,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            )
+        })?;
+        Ok(())
     }
 
     pub fn closed(&self) -> io::Result<bool> {
+        Ok(self.next()?.is_some_and(|(_, closed)| closed))
+    }
+
+    pub fn next(&self) -> io::Result<Option<(libc::c_int, bool)>> {
         // Darwin poll can hide a disconnect when reads are paused. EV_EOF also
         // reports it when the socket still contains bytes from the closed peer.
         let ready_now = libc::timespec {
@@ -227,18 +250,65 @@ impl PeerEvents {
         if count == -1 {
             let error = io::Error::last_os_error();
             return if error.kind() == io::ErrorKind::Interrupted {
-                Ok(false)
+                Ok(None)
             } else {
                 Err(error)
             };
         }
         if count == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let event = unsafe { event.assume_init() };
         if event.flags & libc::EV_ERROR != 0 {
             return Err(io::Error::from_raw_os_error(event.data as i32));
         }
-        Ok(event.flags & libc::EV_EOF != 0)
+        Ok(Some((
+            event.ident as libc::c_int,
+            event.flags & libc::EV_EOF != 0,
+        )))
     }
+}
+
+pub fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut length = size_of_val(&pid) as libc::socklen_t;
+    check(unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    })?;
+    if length as usize != size_of_val(&pid) || pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid local terminal peer PID",
+        ));
+    }
+    Ok(pid as u32)
+}
+
+pub type PeerAuditToken = [u32; 8];
+
+pub fn peer_audit_token(stream: &UnixStream) -> io::Result<PeerAuditToken> {
+    let mut token = PeerAuditToken::default();
+    let mut length = size_of_val(&token) as libc::socklen_t;
+    check(unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERTOKEN,
+            token.as_mut_ptr().cast(),
+            &mut length,
+        )
+    })?;
+    if length as usize != size_of_val(&token) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid local terminal peer audit token",
+        ));
+    }
+    Ok(token)
 }

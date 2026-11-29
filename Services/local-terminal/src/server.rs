@@ -1,16 +1,19 @@
 use crate::checkpoint_stream::{LiveTerminalState, SnapshotDelivery};
 use crate::session::{check, LaunchOptions, Session, Shell, StoppingShell};
-use crate::socket::{PeerEvents, Socket};
+use crate::socket::PeerEvents;
+#[cfg(test)]
+use crate::socket::Socket;
 use myterm_terminal_state::{Geometry, MAXIMUM_CHECKPOINT_BYTES};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+#[cfg(test)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const MAX_SESSIONS: usize = 64;
-const MAX_CONNECTIONS: usize = 128;
+pub(crate) const MAX_CONNECTIONS: usize = 128;
 const FD_HEADROOM: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_USED_IDENTIFIERS: usize = 65_536;
@@ -50,9 +53,9 @@ const CONTROL_FRAME_SIZE: usize = HEADER_SIZE + 25;
 type Identifier = [u8; 16];
 const NO_OWNER: Identifier = [0; 16];
 
-pub struct Server<Authenticate> {
-    socket: Socket,
-    authenticate: Authenticate,
+pub struct Server {
+    #[cfg(test)]
+    socket: Option<TestSocket>,
     shell: Shell,
     sessions: HashMap<Identifier, ManagedSession>,
     used_identifiers: HashSet<Identifier>,
@@ -62,12 +65,32 @@ pub struct Server<Authenticate> {
     accept_retry_at: Option<Instant>,
 }
 
-impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
-    pub fn bind(path: &Path, authenticate: Authenticate, shell: Shell) -> io::Result<Self> {
+#[cfg(test)]
+struct TestSocket {
+    socket: Socket,
+    authenticate: Box<dyn Fn(&UnixStream) -> io::Result<()> + Send>,
+}
+
+impl Server {
+    #[cfg(test)]
+    pub fn bind(
+        path: &Path,
+        authenticate: impl Fn(&UnixStream) -> io::Result<()> + Send + 'static,
+        shell: Shell,
+    ) -> io::Result<Self> {
+        let mut server = Self::new(shell)?;
+        server.socket = Some(TestSocket {
+            socket: Socket::bind(path)?,
+            authenticate: Box::new(authenticate),
+        });
+        Ok(server)
+    }
+
+    pub fn new(shell: Shell) -> io::Result<Self> {
         Ok(Self {
             descriptor_budget: descriptor_budget()?,
-            socket: Socket::bind(path)?,
-            authenticate,
+            #[cfg(test)]
+            socket: None,
             shell,
             sessions: HashMap::new(),
             used_identifiers: HashSet::new(),
@@ -77,31 +100,25 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         })
     }
 
-    pub fn run(&mut self, stopping: impl Fn() -> bool) -> io::Result<()> {
-        while !stopping() {
-            let wait = if self.connections.is_empty()
-                && self.sessions.is_empty()
-                && self.stopping_shells.is_empty()
-            {
-                // Bound the missed wakeup if a signal arrives just before poll.
-                1_000
-            } else {
-                100
-            };
-            self.step(wait)?;
-        }
-        Ok(())
+    #[cfg(test)]
+    pub fn step(&mut self, wait: libc::c_int) -> io::Result<()> {
+        self.step_with_control(wait, [None, None]).map(|_| ())
     }
 
-    pub fn step(&mut self, wait: libc::c_int) -> io::Result<()> {
-        let (listener, wait) = match self.accept_retry_at {
-            Some(retry) if retry > Instant::now() => {
-                let delay = retry.saturating_duration_since(Instant::now());
-                (-1, wait.min(delay.as_millis() as i32 + 1))
-            }
-            _ => (self.socket.listener.as_raw_fd(), wait),
-        };
-        let mut descriptors = vec![poll_descriptor(listener, libc::POLLIN)];
+    pub fn step_with_control(
+        &mut self,
+        wait: libc::c_int,
+        controls: [Option<RawFd>; 2],
+    ) -> io::Result<[i16; 2]> {
+        #[cfg(test)]
+        let listener = self.test_listener();
+        #[cfg(not(test))]
+        let listener = -1;
+        let mut descriptors = vec![
+            poll_descriptor(listener, libc::POLLIN),
+            poll_descriptor(controls[0].unwrap_or(-1), libc::POLLIN),
+            poll_descriptor(controls[1].unwrap_or(-1), libc::POLLIN),
+        ];
         let connections: Vec<_> = self.connections.keys().copied().collect();
         descriptors.extend(self.connections.values().map(Connection::poll_descriptor));
         let session_offset = descriptors.len();
@@ -132,12 +149,17 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
             )
         }) {
             if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(());
+                return Ok([0, 0]);
             }
             return Err(error);
         }
 
-        for (fd, descriptor) in connections.into_iter().zip(&descriptors[1..session_offset]) {
+        // Process the frontend lease before servicing any borrowed sockets.
+        let controls = [descriptors[1].revents, descriptors[2].revents];
+        if controls != [0, 0] {
+            return Ok(controls);
+        }
+        for (fd, descriptor) in connections.into_iter().zip(&descriptors[3..session_offset]) {
             if let Some(mut client) = self.connections.remove(&fd) {
                 match self.update_connection(&mut client, descriptor.revents) {
                     Ok(true) => {
@@ -166,45 +188,81 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         }
         reap_shells(&mut self.stopping_shells);
 
-        if descriptors[0].revents & libc::POLLIN != 0 {
-            self.accept()?;
+        #[cfg(test)]
+        self.accept_test_client(descriptors[0].revents)?;
+        Ok([0, 0])
+    }
+
+    #[cfg(test)]
+    fn test_listener(&self) -> RawFd {
+        if self
+            .accept_retry_at
+            .is_some_and(|retry| retry > Instant::now())
+        {
+            return -1;
         }
-        if descriptors[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        self.socket
+            .as_ref()
+            .map_or(-1, |test| test.socket.listener.as_raw_fd())
+    }
+
+    #[cfg(test)]
+    fn accept_test_client(&mut self, events: i16) -> io::Result<()> {
+        if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             return Err(io::Error::other("Local terminal listener failed"));
+        }
+        if events & libc::POLLIN != 0 {
+            if let Some(test) = &self.socket {
+                match test.socket.listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(error) = (test.authenticate)(&stream) {
+                            eprintln!("Rejected local terminal peer: {error}");
+                            send_rejection(stream, "Untrusted local terminal client");
+                        } else {
+                            self.admit(stream, std::process::id());
+                        }
+                    }
+                    Err(error) => self.accept_error(error)?,
+                }
+            }
         }
         Ok(())
     }
 
-    fn accept(&mut self) -> io::Result<()> {
-        let (stream, _) = match self.socket.listener.accept() {
-            Ok(pair) => pair,
-            Err(error) => return self.accept_error(error),
-        };
+    pub fn is_idle(&self) -> bool {
+        self.sessions.is_empty() && self.stopping_shells.is_empty() && self.connections.is_empty()
+    }
+
+    pub fn disconnect_clients(&mut self) {
+        self.connections.clear();
+    }
+
+    pub fn admit(&mut self, stream: UnixStream, server_pid: u32) {
         if let Err(error) = stream.set_nonblocking(true) {
             eprintln!("Could not configure local terminal client socket: {error}");
-            return Ok(());
-        }
-        if let Err(error) = (self.authenticate)(&stream) {
-            eprintln!("Rejected local terminal peer: {error}");
-            send_rejection(stream, "Untrusted local terminal client");
-            return Ok(());
+            return;
         }
         if !self.can_admit(self.sessions.len(), self.connections.len() + 1) {
             send_rejection(stream, "Local terminal connection limit reached");
-            return Ok(());
+            return;
         }
         let fd = stream.as_raw_fd();
-        match Connection::new(stream) {
+        match Connection::new(stream, server_pid) {
             Ok(client) => {
                 self.accept_retry_at = None;
                 self.connections.insert(fd, client);
             }
-            Err(error) if descriptor_exhausted(&error) => self.accept_error(error)?,
+            Err(error) if descriptor_exhausted(&error) => {
+                // The descriptor budget normally reserves space for this queue.
+                // A lower kernel limit may still reject the connection.
+                self.accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+                eprintln!("Local terminal listener is temporarily out of descriptors: {error}");
+            }
             Err(error) => eprintln!("Could not initialize local terminal client: {error}"),
         }
-        Ok(())
     }
 
+    #[cfg(test)]
     fn accept_error(&mut self, error: io::Error) -> io::Result<()> {
         if descriptor_exhausted(&error) {
             if self.accept_retry_at.is_none() {
@@ -224,7 +282,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
     }
 
     fn update_connection(&mut self, client: &mut Connection, events: i16) -> io::Result<bool> {
-        if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+        if events & (libc::POLLERR | libc::POLLNVAL) != 0
             || (client.input_blocked && client.peer_events.closed()?)
         {
             return Ok(false);
@@ -240,7 +298,10 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
                 return Ok(false);
             }
             self.parse_messages(client);
-            if !client.input_blocked && client.closing.is_none() && events & libc::POLLIN != 0 {
+            if !client.input_blocked
+                && client.closing.is_none()
+                && events & (libc::POLLIN | libc::POLLHUP) != 0
+            {
                 let mut bytes = [0; READ_SIZE];
                 match client.stream.read(&mut bytes) {
                     Ok(0) => return Ok(false),
@@ -414,7 +475,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
         }
         client.attachment = Some(attachment);
         let mut identity = [0; 9];
-        identity[..4].copy_from_slice(&std::process::id().to_be_bytes());
+        identity[..4].copy_from_slice(&client.server_pid.to_be_bytes());
         identity[4..8].copy_from_slice(&session.pty.child.id().to_be_bytes());
         identity[8] = u8::from(attachment.checkpoint);
         client.queue(READY, &identity[..8 + usize::from(attachment.checkpoint)]);
@@ -730,7 +791,7 @@ impl<Authenticate: Fn(&UnixStream) -> io::Result<()>> Server<Authenticate> {
     }
 }
 
-impl<Authenticate> Drop for Server<Authenticate> {
+impl Drop for Server {
     fn drop(&mut self) {
         self.stopping_shells.extend(
             self.sessions
@@ -746,7 +807,7 @@ impl<Authenticate> Drop for Server<Authenticate> {
     }
 }
 
-fn descriptor_budget() -> io::Result<usize> {
+pub(crate) fn descriptor_budget() -> io::Result<usize> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) })?;
     let limit = unsafe { limit.assume_init() };
@@ -874,6 +935,7 @@ impl Attachment {
 
 struct Connection {
     stream: UnixStream,
+    server_pid: u32,
     peer_events: PeerEvents,
     incoming: Vec<u8>,
     outgoing: VecDeque<u8>,
@@ -888,10 +950,11 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(stream: UnixStream) -> io::Result<Self> {
+    fn new(stream: UnixStream, server_pid: u32) -> io::Result<Self> {
         Ok(Self {
             peer_events: PeerEvents::new(&stream)?,
             stream,
+            server_pid,
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
             input_blocked: false,
@@ -974,7 +1037,7 @@ impl Connection {
     }
 }
 
-fn send_rejection(mut stream: UnixStream, message: &str) {
+pub(crate) fn send_rejection(mut stream: UnixStream, message: &str) {
     let mut outgoing = VecDeque::new();
     queue_frame(&mut outgoing, END, message.as_bytes());
     if let Err(error) = flush(&mut outgoing, &mut stream) {

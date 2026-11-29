@@ -144,6 +144,44 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testRustFrontendOutagePreservesTheSavedSessionDuringRestoreAndStop() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let identifier = UUID()
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+        let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
+        try JSONEncoder().encode(selection).write(to: selectionFile)
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            XCTAssertFalse(starting)
+            throw LocalRustTerminalError.frontendUnavailable
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, continuityIdentifier: identifier
+        )) as? SwiftTermTerminalSession)
+        let failed = expectation(description: "frontend outage is presented as retryable")
+        session.onEvent = { event in
+            if case .failed(let failure) = event,
+               failure.localizedDescription == LocalRustTerminalError.frontendUnavailable.localizedDescription {
+                failed.fulfill()
+            }
+        }
+
+        try session.start()
+        await fulfillment(of: [failed], timeout: 6)
+        XCTAssertEqual(session.rustRecovery?.action, .reattach)
+        do {
+            try await engine.stopExisting(paneID: identifier)
+            XCTFail("Stop must report that it did not reach the live owner")
+        } catch LocalRustTerminalError.frontendUnavailable {
+            XCTAssertTrue(try engine.hasSavedSelection(paneID: identifier))
+        }
+        XCTAssertEqual(try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                from: Data(contentsOf: selectionFile)), selection)
+    }
+
+    @MainActor
     func testRustStartupTriesTheSavedShellAndRetryDoesNotReplaceAMissingSelection() async throws {
         let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)

@@ -634,11 +634,18 @@ fn viewer_requires_explicit_current_revision_to_control_and_resize() -> io::Resu
 }
 
 fn receive_checkpoint(client: &mut UnixStream) -> io::Result<(Vec<u8>, u64, Vec<u8>)> {
+    let (identity, _, sequence, checkpoint) = receive_checkpoint_with_control(client)?;
+    Ok((identity, sequence, checkpoint))
+}
+
+fn receive_checkpoint_with_control(
+    client: &mut UnixStream,
+) -> io::Result<(Vec<u8>, Vec<u8>, u64, Vec<u8>)> {
     let (kind, identity) = receive(client)?;
     assert_eq!(kind, 0x81);
     assert_eq!(identity.len(), 9);
     assert_eq!(identity[8], 1);
-    assert_eq!(receive(client)?.0, 0x84);
+    let controls = receive_frame(client, 0x84)?;
     let (kind, begin) = receive(client)?;
     assert_eq!(kind, 0x86);
     assert_eq!(begin.len(), 12);
@@ -652,7 +659,7 @@ fn receive_checkpoint(client: &mut UnixStream) -> io::Result<(Vec<u8>, u64, Vec<
         assert!(!bytes.is_empty() && bytes.len() <= length - checkpoint.len());
         checkpoint.extend(bytes);
     }
-    Ok((identity, sequence, checkpoint))
+    Ok((identity, controls, sequence, checkpoint))
 }
 
 #[test]
@@ -1077,7 +1084,11 @@ fn reply_budget_keeps_complete_replies_and_recovers_after_multipart_overflow() -
     assert!(batch.overflow);
     assert_eq!(batch.bytes, b"\x1b[0n");
     let recovered = terminal.advance_with_reply_budget(b"\x1b[5n", 4)?;
-    assert!(!recovered.overflow, "recovered data {:#x?}", recovered.bytes);
+    assert!(
+        !recovered.overflow,
+        "recovered data {:#x?}",
+        recovered.bytes
+    );
     assert_eq!(recovered.bytes, b"\x1b[0n");
     Ok(())
 }
@@ -1117,4 +1128,577 @@ fn out_of_band_stop_remains_available_during_checkpoint_output_backpressure() ->
     }
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     Ok(())
+}
+
+#[test]
+fn replacement_preserves_two_live_sessions_and_bounded_checkpoints() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let mut owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut original = HandoffProcess::start("frontend", &path, owner.id())?;
+    let job = namespace.0.join("job.sh");
+    fs::write(
+        &job,
+        r#"
+        /bin/stty raw -echo
+        i=0
+        while [ "$i" -lt 30 ]; do
+            printf 'history-%02d\r\n' "$i"
+            i=$((i + 1))
+        done
+        printf 'foreground=%s\r\n' "$$"
+        while [ ! -e "$1" ]; do /bin/sleep 0.02; done
+        printf 'during-01\r\nduring-02\r\nscreen-%s\r\n\033[1;1H\033[6n' "$3"
+        # The reply proves the owner processed every preceding byte without a frontend.
+        reply=$(/bin/dd bs=1 count=6 2>/dev/null)
+        [ "$reply" = "$(printf '\033[1;1R')" ] || exit 91
+        : > "$2"
+        input=$(/bin/dd bs=1 count=1 2>/dev/null)
+        [ "$input" = x ] || exit 92
+        printf 'continued-%s=%s\r\n' "$3" "$$"
+        "#,
+    )?;
+    let gate = namespace.0.join("resume");
+    let mut terminals = Vec::new();
+    for (session, label) in [(41, "alpha"), (42, "beta")] {
+        let mut socket = original.connect(&path)?;
+        let id = [[session; 16], [51; 16]].concat();
+        let mut launch = id.clone();
+        launch.extend(serde_json::to_vec(&serde_json::json!({
+            "shell": "/bin/sh", "arguments": ["-i"],
+            "columns": 60, "rows": 8, "cellWidth": 9, "cellHeight": 16, "scrollback": 16,
+            "environment": {"PATH": "/bin:/usr/bin", "PS1": ""},
+        }))?);
+        send(&mut socket, 11, &launch)?;
+        let (identity, controls, sequence, _) = handoff_result(
+            receive_checkpoint_with_control(&mut socket),
+            "launch checkpoint",
+            label,
+        )?;
+        let shell = u32::from_be_bytes(identity[4..8].try_into().unwrap());
+        assert_eq!(identity[..4], original.id().to_be_bytes());
+        assert_eq!(socket::peer_pid(&socket)?, original.id());
+        assert_eq!(controls, control([51; 16], 1, true));
+        send(&mut socket, 13, &sequence.to_be_bytes())?;
+        send(&mut socket, 8, &controls[..24])?;
+        let released = handoff_result(receive_frame(&mut socket, 0x84), "release", label)?;
+        assert_eq!(released, control([0; 16], 2, false));
+        send(&mut socket, 7, &released[..24])?;
+        assert_eq!(
+            handoff_result(receive_frame(&mut socket, 0x84), "take control", label)?,
+            control([51; 16], 3, true)
+        );
+
+        let ready = namespace.0.join(label);
+        let command = format!(
+            concat!(
+                r#"/bin/sh '{}' '{}' '{}' '{}'; status=$?; printf 'shell=%s status=%s' "$$" "$status""#,
+                "\n"
+            ),
+            job.display(),
+            gate.display(),
+            ready.display(),
+            label
+        );
+        send(&mut socket, 3, command.as_bytes())?;
+        let foreground =
+            handoff_result(receive_foreground(&mut socket), "foreground command", label)?;
+        assert_ne!(shell, foreground);
+        assert_eq!(foreground_group(shell)?, foreground);
+        terminals.push((socket, id, shell, foreground, ready, label, sequence));
+    }
+
+    original.child.kill()?;
+    original.child.wait()?;
+    for (socket, ..) in &mut terminals {
+        wait_for_handoff_disconnect(socket)?;
+    }
+    assert!(owner.child.try_wait()?.is_none());
+    fs::write(&gate, [])?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while terminals
+        .iter()
+        .any(|(_, _, _, _, ready, _, _)| !ready.exists())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "foreground did not receive a reply while detached"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut replacement = HandoffProcess::start("frontend", &path, owner.id())?;
+    for (mut stale, id, shell, foreground, _, label, previous_sequence) in terminals {
+        let mut socket = replacement.connect(&path)?;
+        send(&mut socket, 12, &id)?;
+        let (identity, controls, sequence, checkpoint) = handoff_result(
+            receive_checkpoint_with_control(&mut socket),
+            "reattach checkpoint",
+            label,
+        )?;
+        assert_eq!(identity[..4], replacement.id().to_be_bytes());
+        assert_eq!(socket::peer_pid(&socket)?, replacement.id());
+        assert_eq!(identity[4..8], shell.to_be_bytes());
+        assert_eq!(foreground_group(shell)?, foreground);
+        assert_eq!(controls, control([51; 16], 3, true));
+        assert!(sequence > previous_sequence);
+        assert!(checkpoint.len() <= myterm_terminal_state::MAXIMUM_CHECKPOINT_BYTES);
+        assert_checkpoint_history(&checkpoint, label)?;
+
+        assert!(
+            send(&mut stale, 3, b"y").is_err(),
+            "stale frontend still accepts input"
+        );
+        send(&mut socket, 13, &sequence.to_be_bytes())?;
+        send(&mut socket, 3, b"x")?;
+        let last = format!("shell={shell} status=0");
+        let live = handoff_result(
+            collect_live_body(&mut socket, last.as_bytes(), 8192),
+            "continued output",
+            label,
+        )?;
+        let expected = format!("continued-{label}={foreground}\r\n{last}");
+        assert_eq!(live, expected.as_bytes());
+        assert_ne!(foreground_group(shell)?, foreground);
+    }
+    Ok(())
+}
+
+fn handoff_result<T>(value: io::Result<T>, operation: &str, terminal: &str) -> io::Result<T> {
+    value.map_err(|error| {
+        io::Error::new(error.kind(), format!("{operation} for {terminal}: {error}"))
+    })
+}
+
+fn receive_foreground(socket: &mut UnixStream) -> io::Result<u32> {
+    let mut output = Vec::new();
+    loop {
+        let (kind, bytes) = receive(socket)?;
+        assert_eq!(kind, 0x82);
+        output.extend(bytes);
+        assert!(output.len() < 65_536);
+        let text = String::from_utf8_lossy(&output);
+        if let Some((_, rest)) = text.split_once("foreground=") {
+            if let Some((pid, _)) = rest.split_once("\r\n") {
+                return pid.parse().map_err(|error| {
+                    io::Error::other(format!("invalid foreground PID {pid:?}: {error}"))
+                });
+            }
+        }
+    }
+}
+
+fn foreground_group(shell: u32) -> io::Result<u32> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-p", &shell.to_string(), "-o", "tpgid="])
+        .output()?;
+    assert!(output.status.success(), "shell {shell} no longer exists");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(io::Error::other)
+}
+
+fn wait_for_handoff_disconnect(socket: &mut UnixStream) -> io::Result<()> {
+    let mut drained = 0;
+    loop {
+        match receive(socket) {
+            Ok((_, bytes)) => {
+                drained += bytes.len();
+                assert!(
+                    drained < 65_536,
+                    "disconnected frontend still forwards data"
+                );
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn assert_checkpoint_history(checkpoint: &[u8], label: &str) -> io::Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let checkpoint: serde_json::Value = serde_json::from_slice(checkpoint)?;
+    let normal = &checkpoint["state"]["normal"];
+    let lines = normal["lines"]
+        .as_array()
+        .expect("checkpoint contains the normal screen");
+    assert!(
+        lines.len() <= 16 + 8,
+        "checkpoint exceeded the requested scrollback and viewport"
+    );
+    let contents = lines
+        .iter()
+        .map(|line| {
+            let packed = STANDARD
+                .decode(line["cells"].as_str().expect("encoded cells"))
+                .map_err(io::Error::other)?;
+            decode_checkpoint_line(&packed)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let position = |marker: &str| {
+        let mut matches = contents
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(marker));
+        let (index, _) = matches
+            .next()
+            .unwrap_or_else(|| panic!("checkpoint is missing {marker}"));
+        assert!(matches.next().is_none(), "checkpoint duplicated {marker}");
+        index
+    };
+    let history = position("history-18");
+    let first = position("during-01");
+    let second = position("during-02");
+    let screen = position(&format!("screen-{label}"));
+    let viewport = contents.len() - 8;
+    assert!(
+        history < viewport,
+        "retained text must extend beyond the viewport"
+    );
+    assert!(
+        screen >= viewport,
+        "the current screen must contain its last marker"
+    );
+    assert!(
+        !contents.iter().any(|line| line.contains("history-00")),
+        "old history was not evicted"
+    );
+    assert!(history < first && first < second && second < screen);
+    assert_eq!(normal["cursor"], serde_json::json!([0, 0]));
+    Ok(())
+}
+
+fn decode_checkpoint_line(mut packed: &[u8]) -> io::Result<String> {
+    const CELL_HEADER: usize = 13;
+    let mut line = String::new();
+    while !packed.is_empty() {
+        let header = packed.first_chunk::<CELL_HEADER>().expect("cell header");
+        let repeat = u16::from_be_bytes(header[2..4].try_into().unwrap());
+        let size = u32::from_be_bytes(header[9..13].try_into().unwrap()) as usize;
+        let text = std::str::from_utf8(&packed[CELL_HEADER..CELL_HEADER + size])
+            .map_err(io::Error::other)?;
+        for _ in 0..repeat {
+            line.push_str(text);
+        }
+        packed = &packed[CELL_HEADER + size..];
+    }
+    Ok(line)
+}
+
+#[test]
+fn public_and_owner_sockets_reject_untrusted_processes_and_other_instances() -> io::Result<()> {
+    let home = TestDirectory::new()?;
+    let other = TestDirectory::new()?;
+    let path = home.0.join("s");
+    let private_name = ".o.043a718774c572bd"; // SHA-256 prefix of the public socket basename.
+    let private = home.0.join(private_name);
+    let other_public = other.0.join("s");
+    let mut owner = HandoffProcess::start("owner", &path, std::process::id())?;
+
+    // The fixture app is an authorized terminal client but cannot get an owner lease.
+    let mut direct = owner.connect(&private)?;
+    wait_for_handoff_disconnect(&mut direct)?;
+
+    // Even an authenticated frontend from another instance cannot adopt this
+    // owner, including when a private endpoint has been redirected to it.
+    std::os::unix::fs::symlink(&private, other.0.join(private_name))?;
+    let mut foreign = HandoffProcess::start("foreign-frontend", &other_public, owner.id())?;
+    assert!(
+        foreign.child.wait()?.success(),
+        "expected explicit cross-instance rejection"
+    );
+    assert!(owner.child.try_wait()?.is_none());
+
+    let mut frontend = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut valid = frontend.connect(&path)?;
+    let id = [41; 16];
+    send(&mut valid, 1, &id)?;
+    let (ready, identity) = receive(&mut valid)?;
+    assert_eq!(ready, 0x81);
+    assert_eq!(identity[..4], frontend.id().to_be_bytes());
+    let mut probe = owner.connect(&private)?;
+    assert_eq!(socket::peer_pid(&probe)?, owner.id());
+    wait_for_handoff_disconnect(&mut probe)?;
+    let mut denied = HandoffProcess::start("untrusted-app", &path, 0)?;
+    assert!(
+        denied.child.wait()?.success(),
+        "an untrusted process gained public terminal access"
+    );
+    send(&mut valid, 3, b"printf 'still-running\\n'\n")?;
+    receive_output(&mut valid, "still-running\r\n")?;
+    Ok(())
+}
+
+#[test]
+fn a_stalled_reader_is_disconnected_when_its_attachment_is_replaced() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut frontend = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut stalled = frontend.connect(&path)?;
+    let session_id = [63; 16];
+    send(&mut stalled, 1, &session_id)?;
+    assert_eq!(receive(&mut stalled)?.0, 0x81);
+    let peer_events = socket::PeerEvents::new(&stalled)?;
+    send(
+        &mut stalled,
+        3,
+        b"printf 'started\\n'; /usr/bin/head -c 8388608 /dev/zero\n",
+    )?;
+    receive_output(&mut stalled, "started\r\n")?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut available = 0;
+        session::check(unsafe {
+            libc::ioctl(stalled.as_raw_fd(), libc::FIONREAD, &mut available)
+        })?;
+        if available > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "terminal did not fill the public receive queue"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(100));
+
+    let mut replacement = frontend.connect(&path)?;
+    send(&mut replacement, 2, &session_id)?;
+    assert_eq!(receive(&mut replacement)?.0, 0x81);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !peer_events.closed()? {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stalled attachment retained its frontend slot"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_a_client_drains_its_last_terminal_input() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut frontend = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut client = frontend.connect(&path)?;
+    let session_id = [61; 16];
+    send(&mut client, 1, &session_id)?;
+    let identity = receive_frame(&mut client, 0x81)?;
+    let marker = namespace.0.join("final-input");
+    let staged_marker = namespace.0.join("final-input.tmp");
+    let input = format!(
+        "printf delivered > '{}' && /bin/mv '{}' '{}'\n",
+        staged_marker.display(),
+        staged_marker.display(),
+        marker.display()
+    );
+    send(&mut client, 3, input.as_bytes())?;
+    drop(client);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "closing client discarded its final input"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(marker)?, b"delivered");
+    let mut attachment = frontend.connect(&path)?;
+    send(&mut attachment, 2, &session_id)?;
+    assert_eq!(receive_frame(&mut attachment, 0x81)?, identity);
+    Ok(())
+}
+
+#[test]
+fn only_an_idle_detached_owner_retires() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let mut owner = HandoffProcess::start("idle-retiring-owner", &path, std::process::id())?;
+    let mut frontend = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut client = frontend.connect(&path)?;
+    let launch = [[64; 16], [65; 16]].concat();
+    send(&mut client, 5, &launch)?;
+    let identity = receive_frame(&mut client, 0x81)?;
+    frontend.child.kill()?;
+    frontend.child.wait()?;
+    wait_for_handoff_disconnect(&mut client)?;
+
+    thread::sleep(Duration::from_millis(650));
+    assert!(
+        owner.child.try_wait()?.is_none(),
+        "a live shell kept no session owner"
+    );
+    let mut replacement = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut client = replacement.connect(&path)?;
+    send(&mut client, 6, &launch)?;
+    assert_eq!(receive_frame(&mut client, 0x81)?[4..], identity[4..]);
+    assert_eq!(
+        receive_frame(&mut client, 0x84)?,
+        control([65; 16], 1, true)
+    );
+    send(&mut client, 9, &[])?;
+    assert_eq!(
+        receive_frame(&mut client, 0x83)?,
+        b"Terminal session stopped"
+    );
+    replacement.child.kill()?;
+    replacement.child.wait()?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while owner.child.try_wait()?.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "empty detached owner did not retire"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(owner.child.wait()?.success());
+    let mut managed = HandoffProcess::start("owner", &path, std::process::id())?;
+    thread::sleep(Duration::from_millis(650));
+    assert!(
+        managed.child.try_wait()?.is_none(),
+        "a managed owner retired without its supervisor"
+    );
+    Ok(())
+}
+
+struct HandoffProcess {
+    child: std::process::Child,
+}
+
+impl HandoffProcess {
+    fn start(role: &str, path: &std::path::Path, peer: u32) -> io::Result<Self> {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::handoff_process_fixture",
+                "--nocapture",
+            ])
+            .env("MYTERM_TEST_HANDOFF_ROLE", role)
+            .env("MYTERM_TEST_HANDOFF_PATH", path)
+            .env("MYTERM_TEST_HANDOFF_PEER", peer.to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        Ok(Self { child })
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn connect(&mut self, path: &std::path::Path) -> io::Result<UnixStream> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match UnixStream::connect(path) {
+                Ok(client) => {
+                    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    return Ok(client);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) && self.child.try_wait()?.is_none()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for HandoffProcess {
+    fn drop(&mut self) {
+        if self.child.try_wait().is_ok_and(|status| status.is_none()) {
+            // Request the owner's normal PTY cleanup before reaping the test process.
+            unsafe { libc::kill(self.id() as libc::pid_t, libc::SIGTERM) };
+        }
+        self.child.wait().expect("reap handoff test process");
+    }
+}
+
+#[test]
+#[ignore = "subprocess fixture for session-owner integration tests"]
+fn handoff_process_fixture() -> io::Result<()> {
+    let Some(role) = std::env::var_os("MYTERM_TEST_HANDOFF_ROLE") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(std::env::var_os("MYTERM_TEST_HANDOFF_PATH").unwrap());
+    let peer: u32 = std::env::var("MYTERM_TEST_HANDOFF_PEER")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let app = unsafe { libc::getppid() } as u32;
+    if role == "untrusted-app" {
+        let mut stream = UnixStream::connect(&path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        send(&mut stream, 2, &[41; 16])?;
+        assert_eq!(
+            receive(&mut stream)?,
+            (0x83, b"Untrusted local terminal client".to_vec())
+        );
+        return Ok(());
+    }
+    install_shutdown_handler()?;
+    let stopping = || STOPPING.load(Ordering::Relaxed);
+    if role == "owner" || role == "idle-retiring-owner" {
+        handoff::run_owner(
+            &path,
+            Shell::for_test(),
+            (role == "idle-retiring-owner").then_some(Duration::from_millis(400)),
+            |stream| {
+                let pid = socket::peer_pid(stream)?;
+                if pid == peer {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(pid)
+            },
+            stopping,
+        )
+    } else {
+        let result = handoff::run_frontend(
+            &path,
+            None::<fn() -> io::Result<()>>,
+            |stream| {
+                if socket::peer_pid(stream)? != peer {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+            |stream| {
+                if socket::peer_pid(stream)? != app {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+            stopping,
+        );
+        if role == "foreign-frontend" {
+            let error = result.expect_err("a foreign frontend adopted the owner");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                error.to_string(),
+                "Local terminal session owner belongs to a different server instance"
+            );
+            return Ok(());
+        }
+        result
+    }
 }

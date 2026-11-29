@@ -108,7 +108,7 @@ final class LocalRustWorkspaceBackend {
                 try await stop(selection, observed: nil)
             }
         } catch LocalRustTerminalError.missingServer {
-            // A stopped daemon cannot retain an in-memory session.
+            // Neither the frontend nor an owner could still hold this session.
         } catch LocalRustTerminalError.missingSession {
             // The live daemon has no session with this identity.
         }
