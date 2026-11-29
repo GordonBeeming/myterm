@@ -32,7 +32,7 @@ cask "myterm" do
   desc "Native macOS workspaces for terminal and browser tabs"
   homepage "https://github.com/GordonBeeming/myterm"
 
-  depends_on macos: :sonoma
+  depends_on macos: :tahoe
   depends_on arch: :arm64
 
   app "myterm.app"
@@ -40,6 +40,7 @@ cask "myterm" do
   caveats do
     <<~EOS
       Uninstalling the app keeps your MyTerm configuration and local server data.
+      For standalone server setup, see https://github.com/GordonBeeming/myterm/blob/main/docs/MAC_SERVER.md
     EOS
   end
 end

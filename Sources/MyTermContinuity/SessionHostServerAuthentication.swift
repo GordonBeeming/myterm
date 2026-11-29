@@ -157,6 +157,21 @@ public final class SessionHostServerAuthentication {
         } catch { throw SessionHostError.untrustedHost }
     }
 
+    /// The service manager may supervise an administrator-selected account. Pin native
+    /// distribution trust independently of the manager's own bundle location.
+    public static func authenticateInstalledLocalRustPeer(_ descriptor: Int32, ownerUID: uid_t) throws {
+        try SessionHostSocket.authenticate(descriptor, ownerUID: ownerUID)
+        let token = try SessionHostClientAuthentication.peerAuditToken(descriptor)
+        let requirement = try SessionHostClientAuthentication.signingRequirement(
+            identifier: "com.gordonbeeming.myterm.local-terminal", team: "89DBN36T4T", production: true,
+            requiresDeveloperIDIntermediate: true)
+        var peer: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit as String: token] as CFDictionary,
+                [], &peer) == errSecSuccess, let peer,
+              SecCodeCheckValidity(peer, [], requirement) == errSecSuccess else { throw SessionHostError.untrustedHost }
+        try SessionHostClientAuthentication.validateHardenedRuntime(peer)
+    }
+
     private static func designatedRequirement(of url: URL, expectedIdentifier: String?) throws -> SecRequirement {
         var code: SecStaticCode?
         var rawInfo: CFDictionary?

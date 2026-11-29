@@ -10,8 +10,8 @@ It is not a terminal framework, an agent dashboard, a cross-platform Electron ap
 
 ## Requirements
 
-- macOS 14 or later
-- Apple silicon for the current downloadable release
+- Apple silicon and macOS 26 or later for releases with the standalone MyTerm server
+- macOS 14 or later for development builds
 - Xcode's Swift toolchain when building from source
 
 ## Install
@@ -24,6 +24,8 @@ open -a myterm
 ```
 
 The cask installs the signed, notarized, and stapled Apple silicon release. MyTerm quits when its last window closes; launching it again restores the saved workspace layout.
+
+The release DMG includes the same app and server payload. For a named server that runs independently of the app, see [Install a standalone MyTerm server on macOS](docs/MAC_SERVER.md).
 
 When MyTerm upgrades legacy workspace state, it keeps the original file in an adjacent v1 backup before writing the migrated layout. If recovery has to discard a malformed element, it likewise preserves the original bytes in an adjacent recovery backup before committing the repaired state.
 

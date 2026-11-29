@@ -174,7 +174,7 @@ public enum SessionHostSocket {
         return address
     }
 
-    public static func connect(path: String) throws -> Int32 {
+    public static func connect(path: String, ownerUID: uid_t = getuid()) throws -> Int32 {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw SessionHostError.system("socket", errno) }
         do {
@@ -186,7 +186,7 @@ public enum SessionHostSocket {
                 }
             }
             guard result == 0 else { throw SessionHostError.system("connect", errno) }
-            try authenticate(descriptor)
+            try authenticate(descriptor, ownerUID: ownerUID)
             return descriptor
         } catch {
             close(descriptor)
@@ -208,14 +208,14 @@ public enum SessionHostSocket {
         guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else { throw SessionHostError.system("close-on-exec", errno) }
     }
 
-    public static func authenticate(_ descriptor: Int32) throws {
+    public static func authenticate(_ descriptor: Int32, ownerUID: uid_t = getuid()) throws {
         var uid: uid_t = 0; var gid: gid_t = 0
         guard getpeereid(descriptor, &uid, &gid) == 0 else { throw SessionHostError.disconnected }
-        guard uid == getuid() else { throw SessionHostError.insecureDirectory }
+        guard uid == ownerUID else { throw SessionHostError.insecureDirectory }
     }
 
-    public static func peerProcessID(_ descriptor: Int32) throws -> pid_t {
-        try authenticate(descriptor)
+    public static func peerProcessID(_ descriptor: Int32, ownerUID: uid_t = getuid()) throws -> pid_t {
+        try authenticate(descriptor, ownerUID: ownerUID)
         var pid: pid_t = 0
         var size = socklen_t(MemoryLayout.size(ofValue: pid))
         guard getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0,

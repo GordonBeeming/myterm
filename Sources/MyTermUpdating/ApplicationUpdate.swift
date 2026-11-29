@@ -416,6 +416,13 @@ public enum ApplicationUpdate {
               [bundleIdentifier, bundleIdentifier + ".rust-rehearsal"].contains(appIdentifier) else {
             throw invalid("The staged app's local Rust server declaration is invalid.")
         }
+        if info["MyTermServerManifestVersion"] != nil {
+            guard info["MyTermServerManifestVersion"] as? Int == 1, appIdentifier == bundleIdentifier else {
+                throw invalid("The staged app declares an unsupported server manifest.")
+            }
+            _ = try MacServerProvenance.verifyDistributionApp(app)
+            return
+        }
         let server = app.appendingPathComponent("Contents/MacOS/myterm-local-terminal")
         let files = FileManager.default
         guard files.isExecutableFile(atPath: server.path),
@@ -466,9 +473,10 @@ public enum ApplicationUpdate {
     }
 
     /// The fixed Developer ID requirement prevents a valid signature from another publisher passing.
-    public static func verifySignature(_ url: URL, identifier: String) throws {
+    public static func verifySignature(_ url: URL, identifier: String, deep: Bool = true) throws {
         let requirement = requirement(identifier: identifier)
-        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", requirement, url.path])
+        let nested = deep ? ["--deep"] : []
+        try run("/usr/bin/codesign", ["--verify"] + nested + ["--strict", "-R", requirement, url.path])
     }
 
     /// Old shells can write completion caches inside their original bundle. The destination's

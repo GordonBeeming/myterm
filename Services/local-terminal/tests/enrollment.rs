@@ -4,6 +4,51 @@ use myterm_local_terminal::enrollment::{
     IssueCredential, ManagementRequest, MembershipOperation, Signed, SigningIdentity,
 };
 use rand::rngs::OsRng;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[test]
+fn credential_repair_checks_the_saved_authority_without_replacing_its_missing_key() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("instance");
+    let command = |operation: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_myterm-local-terminal"));
+        command.arg("enrollment").arg(operation).arg(&state);
+        command
+    };
+    let identity = command("authority-identity").output().unwrap();
+    assert!(identity.status.success());
+    let signer = SigningKey::generate(&mut OsRng);
+    let mut genesis = AccountGenesis::new(&signer, &SigningKey::generate(&mut OsRng), &mut OsRng);
+    genesis.authority = serde_json::from_slice(&identity.stdout).unwrap();
+    let genesis = Signed::sign(&signer, &genesis).unwrap();
+    let anchor = AccountGenesis::anchor(&genesis).unwrap();
+    let binding =
+        serde_json::to_vec(&serde_json::json!({ "anchor": anchor, "genesis": genesis })).unwrap();
+    let mut configure = command("configure-authority")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    configure.stdin.take().unwrap().write_all(&binding).unwrap();
+    assert!(configure.wait_with_output().unwrap().status.success());
+
+    let accessible = command("key-access").output().unwrap();
+    assert!(accessible.status.success());
+    assert!(accessible.stdout.is_empty());
+    let key = state.join("authority-signing.key");
+    std::fs::remove_file(&key).unwrap();
+    let missing = command("key-access").output().unwrap();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(!key.exists());
+    let still_bound = command("account-binding").output().unwrap();
+    assert!(still_bound.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&still_bound.stdout).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&binding).unwrap()
+    );
+}
 
 #[test]
 fn single_use_redemption_is_bound_to_one_identity_and_retries_after_restart() {
