@@ -35,8 +35,24 @@ struct MacServerSupervisor {
     }
 
     private func peer(_ url: URL) throws -> pid_t? {
-        guard try MacServerFiles.exists(url) else { return nil }
-        try MacServerFiles.check(url, owner: paths.owner.uid, type: S_IFSOCK, forbidden: 0o077)
+        for attempt in 0..<6 {
+            do { return try probePeer(url) }
+            catch SessionHostError.disconnected where attempt < 5 {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        throw SessionHostError.disconnected
+    }
+
+    private func probePeer(_ url: URL) throws -> pid_t? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            let code = errno
+            if code == ENOENT { return nil }
+            throw SessionHostError.system("inspect the server socket", code)
+        }
+        guard info.st_uid == paths.owner.uid, info.st_mode & S_IFMT == S_IFSOCK,
+              info.st_mode & 0o077 == 0 else { throw SessionHostError.insecureDirectory }
         let fd: Int32
         do {
             fd = try SessionHostSocket.connect(path: url.path, ownerUID: paths.owner.uid)
@@ -44,9 +60,12 @@ struct MacServerSupervisor {
             return nil
         }
         defer { close(fd) }
-        try SessionHostServerAuthentication.authenticateInstalledLocalRustPeer(fd, ownerUID: paths.owner.uid)
-        let pid = try SessionHostSocket.peerProcessID(fd, ownerUID: paths.owner.uid)
-        let executable = try processPath(pid)
+        let pid = try SessionHostServerAuthentication.authenticateInstalledLocalRustPeer(fd, ownerUID: paths.owner.uid)
+        let executable: String
+        do { executable = try processPath(pid) }
+        catch SessionHostError.system("identify the running server payload", let code) where code == ESRCH || code == ENOENT {
+            return nil
+        }
         let location = URL(fileURLWithPath: executable)
         guard location.lastPathComponent == MacServerProvenance.serverName,
               location.deletingLastPathComponent().lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil,
@@ -230,12 +249,14 @@ struct MacServerSupervisor {
         // A frontend can be running in the foreground without a launchd registration.
         for socket in [paths.publicSocket, ownerSocket] {
             guard let pid = try peer(socket) else { continue }
-            let started = try processStart(pid)
+            guard let started = try processStart(pid) else { continue }
             if try peer(socket) == pid, try processStart(pid) == started,
                kill(pid, SIGTERM) != 0, errno != ESRCH {
                 throw MacServerFiles.system("stop the selected server process")
             }
-            while try peer(socket) != nil, ProcessInfo.processInfo.systemUptime < deadline {
+            // A confirmed shutdown can invalidate the running code while its socket
+            // still exists. Wait for the already authenticated process incarnation.
+            while try processStart(pid) == started, ProcessInfo.processInfo.systemUptime < deadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
         }
@@ -266,9 +287,8 @@ struct MacServerSupervisor {
         for pid in pids.prefix(Int(byteCount) / MemoryLayout<pid_t>.size) where pid > 1 {
             let path: String
             do { path = try processPath(pid) }
-            catch {
-                if errno == ESRCH || errno == ENOENT { continue }
-                throw error
+            catch SessionHostError.system("identify the running server payload", let code) where code == ESRCH || code == ENOENT {
+                continue
             }
             if path.hasPrefix(prefix), path.hasSuffix("/" + MacServerProvenance.serverName) { return true }
         }
@@ -347,17 +367,27 @@ struct MacServerSupervisor {
     private func processPath(_ pid: pid_t) throws -> String {
         var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         guard proc_pidpath(pid, &bytes, UInt32(bytes.count)) > 0 else {
-            throw MacServerFiles.system("identify the running server payload")
+            throw SessionHostError.system("identify the running server payload", errno)
         }
         return String(decoding: bytes.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
-    private func processStart(_ pid: pid_t) throws -> (UInt64, UInt64) {
+    private struct ProcessStart: Equatable {
+        let seconds: UInt64
+        let microseconds: UInt64
+    }
+
+    private func processStart(_ pid: pid_t) throws -> ProcessStart? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_uid == paths.owner.uid else {
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+            let code = errno
+            if code == ESRCH || code == ENOENT { return nil }
+            throw SessionHostError.system("read the server process identity", code)
+        }
+        guard info.pbi_uid == paths.owner.uid else {
             throw MacServerError("The running process changed during shutdown. Check status and try again.")
         }
-        return (info.pbi_start_tvsec, info.pbi_start_tvusec)
+        return ProcessStart(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
     }
 }

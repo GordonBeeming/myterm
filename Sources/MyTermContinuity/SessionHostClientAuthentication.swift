@@ -130,6 +130,18 @@ public final class SessionHostClientAuthentication {
               !team.isEmpty, team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
             throw SessionHostError.untrustedController
         }
+        return try makeSigningRequirement(identifier: identifier, team: team, production: production,
+                                          requiresDeveloperIDIntermediate: requiresDeveloperIDIntermediate)
+    }
+
+    static func installedLocalRustRequirement() throws -> SecRequirement {
+        try makeSigningRequirement(identifier: "com.gordonbeeming.myterm.local-terminal",
+                                   team: "89DBN36T4T", production: true,
+                                   requiresDeveloperIDIntermediate: true)
+    }
+
+    private static func makeSigningRequirement(identifier: String, team: String, production: Bool,
+                                               requiresDeveloperIDIntermediate: Bool) throws -> SecRequirement {
         var expression = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
         if production { expression += " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" }
         if requiresDeveloperIDIntermediate {
@@ -163,13 +175,20 @@ public final class SessionHostClientAuthentication {
     }
 
     static func peerAuditToken(_ descriptor: Int32) throws -> Data {
+        var token = try peerAuditIdentity(descriptor)
+        return withUnsafeBytes(of: &token) { Data($0) }
+    }
+
+    static func peerAuditIdentity(_ descriptor: Int32) throws -> audit_token_t {
         var token = audit_token_t()
         var size = socklen_t(MemoryLayout.size(ofValue: token))
         guard getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0 else {
-            throw SessionHostError.disconnected
+            let code = errno
+            if code == ENOTCONN { throw SessionHostError.disconnected }
+            throw SessionHostError.system("read peer audit token", code)
         }
         guard size == MemoryLayout.size(ofValue: token) else { throw SessionHostError.untrustedController }
-        return withUnsafeBytes(of: &token) { Data($0) }
+        return token
     }
 
     /// Test targets explicitly pass this to unbundled Debug helpers. Release and

@@ -26,7 +26,9 @@ let package = Package(
         .target(name: "MyTermUpdating", dependencies: ["MyTermCore", "MyTermContinuity"]),
         .executableTarget(name: "MyTermUpdateAgent", dependencies: ["MyTermCore", "MyTermUpdating"]),
         .executableTarget(name: "MyTermServerManager", dependencies: ["MyTermUpdating"]),
-        .target(name: "MyTermContinuity", dependencies: ["MyTermCore"]),
+        .target(name: "MyTermContinuity", dependencies: ["MyTermCore"], linkerSettings: [
+            .linkedLibrary("bsm", .when(platforms: [.macOS])),
+        ]),
         .executableTarget(name: "MyTermSessionHost", dependencies: [
             "MyTermContinuity", .product(name: "SwiftTerm", package: "SwiftTerm"),
         ]),

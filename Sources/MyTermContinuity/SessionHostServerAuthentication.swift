@@ -159,17 +159,25 @@ public final class SessionHostServerAuthentication {
 
     /// The service manager may supervise an administrator-selected account. Pin native
     /// distribution trust independently of the manager's own bundle location.
-    public static func authenticateInstalledLocalRustPeer(_ descriptor: Int32, ownerUID: uid_t) throws {
-        try SessionHostSocket.authenticate(descriptor, ownerUID: ownerUID)
-        let token = try SessionHostClientAuthentication.peerAuditToken(descriptor)
-        let requirement = try SessionHostClientAuthentication.signingRequirement(
-            identifier: "com.gordonbeeming.myterm.local-terminal", team: "89DBN36T4T", production: true,
-            requiresDeveloperIDIntermediate: true)
+    public static func authenticateInstalledLocalRustPeer(_ descriptor: Int32, ownerUID: uid_t) throws -> pid_t {
+        var identity = try SessionHostClientAuthentication.peerAuditIdentity(descriptor)
+        let pid = audit_token_to_pid(identity)
+        guard audit_token_to_euid(identity) == ownerUID, pid > 1, pid != getpid() else {
+            throw SessionHostError.untrustedHost
+        }
+        // The peer may close the socket during signature verification. Take the PID
+        // from the same authenticated token instead of querying the socket again.
+        let token = withUnsafeBytes(of: &identity) { Data($0) }
+        let requirement = try SessionHostClientAuthentication.installedLocalRustRequirement()
         var peer: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit as String: token] as CFDictionary,
                 [], &peer) == errSecSuccess, let peer,
-              SecCodeCheckValidity(peer, [], requirement) == errSecSuccess else { throw SessionHostError.untrustedHost }
+              SecCodeCheckValidity(peer, [], requirement) == errSecSuccess else {
+            if kill(pid, 0) == -1, errno == ESRCH { throw SessionHostError.disconnected }
+            throw SessionHostError.untrustedHost
+        }
         try SessionHostClientAuthentication.validateHardenedRuntime(peer)
+        return pid
     }
 
     private static func designatedRequirement(of url: URL, expectedIdentifier: String?) throws -> SecRequirement {

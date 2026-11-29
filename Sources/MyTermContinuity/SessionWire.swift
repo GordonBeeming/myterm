@@ -210,7 +210,11 @@ public enum SessionHostSocket {
 
     public static func authenticate(_ descriptor: Int32, ownerUID: uid_t = getuid()) throws {
         var uid: uid_t = 0; var gid: gid_t = 0
-        guard getpeereid(descriptor, &uid, &gid) == 0 else { throw SessionHostError.disconnected }
+        guard getpeereid(descriptor, &uid, &gid) == 0 else {
+            let code = errno
+            if code == ENOTCONN { throw SessionHostError.disconnected }
+            throw SessionHostError.system("read peer credentials", code)
+        }
         guard uid == ownerUID else { throw SessionHostError.insecureDirectory }
     }
 

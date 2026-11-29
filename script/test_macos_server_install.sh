@@ -16,20 +16,50 @@ INSTANCES="$HOME/Library/Application Support/MyTerm Server"
 PUBLISHER='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "89DBN36T4T"'
 MOUNTED=0
 
+manager_command() {
+  local attempt result
+  local error="$TRIAL/manager.stderr"
+  for ((attempt=0; attempt<40; attempt++)); do
+    if "$@" 2>"$error"; then
+      return 0
+    else
+      result=$?
+    fi
+    if [[ "$(<"$error")" != *"Another operation is using this server instance. Wait and try again."* ]]; then
+      cat "$error" >&2
+      return "$result"
+    fi
+    sleep 0.1
+  done
+  echo "Timed out waiting for the server manager to release the instance lock." >&2
+  cat "$error" >&2
+  return "$result"
+}
+
 cleanup() {
-  local result=$?
+  local result=$? instance
   trap - EXIT
   if [[ -x "$BOOTSTRAP_MANAGER" ]]; then
     for instance in "$FIRST" "$SECOND"; do
       if [[ -f "$INSTANCES/$instance/installation.json" ]]; then
-        "$BOOTSTRAP_MANAGER" uninstall --instance "$instance" --confirm-stop --erase >/dev/null || result=1
+        if ! manager_command "$BOOTSTRAP_MANAGER" uninstall --instance "$instance" --confirm-stop --erase >/dev/null; then
+          echo "Cleanup failed for disposable instance $instance." >&2
+          result=1
+        fi
       fi
     done
   fi
   if [[ "$MOUNTED" == 1 ]]; then
-    /usr/bin/hdiutil detach "$MOUNT" >/dev/null || exit 1
+    if ! /usr/bin/hdiutil detach "$MOUNT" >/dev/null; then
+      echo "Could not unmount the test DMG at $MOUNT." >&2
+      result=1
+    fi
   fi
-  rm -rf "$TRIAL"
+  if [[ "$result" != 0 ]]; then
+    echo "Kept verification logs and the cleanup manager at $TRIAL." >&2
+  else
+    rm -rf "$TRIAL"
+  fi
   exit "$result"
 }
 trap cleanup EXIT
@@ -79,7 +109,7 @@ MOUNTED=0
 "$manager" run --instance "$FIRST" >"$TRIAL/service.log" 2>&1 &
 running=""
 for ((attempt=0; attempt<60; attempt++)); do
-  status="$("$manager" status --instance "$FIRST")"
+  status="$(manager_command "$manager" status --instance "$FIRST")"
   if [[ "$(field running <<<"$status")" == true ]] &&
      pid="$(field frontendPID <<<"$status" 2>/dev/null)" &&
      owner="$(field sessionOwnerPID <<<"$status" 2>/dev/null)" &&
@@ -89,20 +119,30 @@ for ((attempt=0; attempt<60; attempt++)); do
   fi
   sleep 0.1
 done
-[[ -n "$running" ]] || { cat "$TRIAL/service.log" >&2; exit 1; }
+[[ -n "$running" ]] || {
+  echo "Timed out waiting for the foreground server and session owner." >&2
+  cat "$TRIAL/service.log" >&2
+  exit 1
+}
 [[ "$(field ownerUID <<<"$running")" == "$(id -u)" ]]
 [[ "$(field payloadSHA256 <<<"$running")" == "$sha" ]]
 
-if "$manager" uninstall --instance "$FIRST" >"$TRIAL/uninstall.log" 2>&1; then
+for ((attempt=0; attempt<10; attempt++)); do
+  status="$(manager_command "$manager" status --instance "$FIRST")"
+  [[ "$(field frontendPID <<<"$status")" == "$pid" ]]
+  [[ "$(field sessionOwnerPID <<<"$status")" == "$owner" ]]
+done
+
+if manager_command "$manager" uninstall --instance "$FIRST" >"$TRIAL/uninstall.log" 2>&1; then
   echo "A running instance was removed without confirmation." >&2
   exit 1
 fi
 [[ "$(<"$TRIAL/uninstall.log")" == *--confirm-stop* ]]
-"$manager" stop --instance "$FIRST" --confirm-stop >/dev/null
+manager_command "$manager" stop --instance "$FIRST" --confirm-stop >/dev/null
 [[ "$("$server" enrollment authority-identity "$STATE")" == "$identity" ]]
-"$manager" uninstall --instance "$FIRST" >/dev/null
+manager_command "$manager" uninstall --instance "$FIRST" >/dev/null
 [[ ! -e "$server" && -f "$STATE/authority-signing.key" ]]
-"$BOOTSTRAP_MANAGER" uninstall --instance "$FIRST" --erase >/dev/null
+manager_command "$BOOTSTRAP_MANAGER" uninstall --instance "$FIRST" --erase >/dev/null
 [[ ! -e "$STATE" ]]
 untouched="$("$BOOTSTRAP_MANAGER" status --instance "$SECOND")"
 [[ "$(field instanceID <<<"$untouched")" == "$(field instanceID <<<"$beta")" ]]
