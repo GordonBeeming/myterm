@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+LIVE_SERVER=0
+if [[ "${1:-}" == --live-server ]]; then
+  LIVE_SERVER=1
+  shift
+fi
 if [[ "$#" -ne 4 ]]; then
-  echo "usage: $0 <previous-version> <previous-dmg> <candidate-version> <candidate-dmg>" >&2
+  echo "usage: $0 [--live-server] <previous-version> <previous-dmg> <candidate-version> <candidate-dmg>" >&2
   exit 2
 fi
 
@@ -22,6 +27,8 @@ ditto "$BREW_REPOSITORY/Library/Homebrew" "$PREFIX/Library/Homebrew"
 
 # Homebrew must never install into a real prefix or expand the cask's paths in the real home.
 TRIAL_HOME="$TRIAL/home"
+STATE="$TRIAL_HOME/Library/Application Support/myterm"
+WORKSPACES="$STATE/rust-terminal/workspaces"
 export HOMEBREW_CACHE="$TRIAL/cache" HOMEBREW_LOGS="$TRIAL/logs" HOMEBREW_TEMP="$TRIAL/temp"
 export XDG_CACHE_HOME="$TRIAL/xdg-cache" XDG_CONFIG_HOME="$TRIAL/xdg-config" XDG_DATA_HOME="$TRIAL/xdg-data"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_INSTALL_CLEANUP=1
@@ -30,7 +37,116 @@ export HOMEBREW_NO_AUTOREMOVE=1
 trial_brew() {
   env HOME="$TRIAL_HOME" "$BREW" "$@"
 }
-[[ "$(trial_brew --prefix)" == "$PREFIX" ]]
+test "$(trial_brew --prefix)" = "$PREFIX"
+
+publisher='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "89DBN36T4T"'
+verify_dmg() {
+  /usr/bin/codesign --verify --strict -R "=$publisher and identifier \"com.gordonbeeming.myterm.dmg\"" "$1"
+  local verdict
+  verdict="$(/usr/sbin/spctl --assess --raw --type open --context context:primary-signature "$1" |
+    /usr/bin/plutil -extract assessment:authority.assessment:authority:source raw -o - -)"
+  test "$verdict" = "Notarized Developer ID"
+}
+
+field() { /usr/bin/plutil -extract "$1" raw -o - "$2"; }
+
+selected_executable() {
+  if [[ ! -f "$SELECTION" || "$(field manifest.version "$SELECTION")" != "$1" ]]; then
+    echo "The Homebrew postflight did not select bundled server version $1. See the cask logs." >&2
+    return 1
+  fi
+  python3 - "$(field executable "$SELECTION")" <<'PY'
+from urllib.parse import unquote, urlparse
+import sys
+
+url = urlparse(sys.argv[1])
+assert url.scheme == 'file' and not url.netloc
+print(unquote(url.path))
+PY
+}
+
+frontend_peer() {
+  python3 - "$SOCKET" "$1" <<'PY'
+import ctypes
+import os
+import socket
+import struct
+import sys
+import time
+
+libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+deadline = time.monotonic() + 8
+while time.monotonic() < deadline:
+    try:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.connect(sys.argv[1])
+            # Darwin SOL_LOCAL and LOCAL_PEERPID identify the kernel's socket peer.
+            pid, = struct.unpack('i', stream.getsockopt(0, 2, 4))
+        path = ctypes.create_string_buffer(4096)
+        if libproc.proc_pidpath(pid, path, len(path)) and os.path.realpath(os.fsdecode(path.value)) == os.path.realpath(sys.argv[2]):
+            print(pid)
+            sys.exit(0)
+    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+        pass
+    time.sleep(0.05)
+sys.exit('The expected signed frontend never served the disposable profile socket.')
+PY
+}
+
+verify_live_server() {
+  local binary="$1" expected_frontend="$2" frontend owner
+  frontend="$(frontend_peer "$binary")"
+  owner="$("$binary" --activation-probe "$SOCKET")"
+  if [[ "$frontend" != "$expected_frontend" || "$owner" != "session-owner-v1 $OWNER_PID" ]]; then
+    echo "The disposable server did not retain the expected frontend and session owner." >&2
+    return 1
+  fi
+}
+
+cleanup_live_server() {
+  local result=$?
+  trap - EXIT
+  if /bin/launchctl print "$SERVICE" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$SERVICE" || result=1
+  fi
+  local pid
+  for pid in "${FRONTEND_PID:-}" "${OWNER_PID:-}"; do
+    if [[ -n "$pid" ]] && jobs -p | /usr/bin/grep -qx "$pid"; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  if [[ "$MOUNTED" == 1 ]]; then
+    /usr/bin/hdiutil detach "$TRIAL/candidate-volume" >/dev/null || result=1
+  fi
+  exit "$result"
+}
+
+if [[ "$LIVE_SERVER" == 1 ]]; then
+  test "$1" != "$3"
+  verify_dmg "$2"
+  verify_dmg "$4"
+  mkdir -p "$(dirname "$WORKSPACES")"
+  mkdir -m 700 "$WORKSPACES"
+  # Match Foundation's canonical namespace, which can differ from `pwd -P` on macOS.
+  PROFILE_PATH="$(swift - "$WORKSPACES" <<'SWIFT'
+import Foundation
+print(URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath().path)
+SWIFT
+)"
+  PROFILE_HASH="$(printf 'handoff-v1:%s' "$PROFILE_PATH" | /usr/bin/shasum -a 256 | cut -c 1-24)"
+  SERVICE="gui/$(id -u)/com.gordonbeeming.myterm.local-terminal.$PROFILE_HASH"
+  RUNTIME="/private/tmp/myterm-rust-$(id -u)-$PROFILE_HASH"
+  SOCKET="$RUNTIME/terminal.sock"
+  SELECTION="$WORKSPACES/server-activation/selected.json"
+  MOUNTED=0
+  test ! -e "$RUNTIME"
+  if /bin/launchctl print "$SERVICE" >/dev/null 2>&1; then
+    echo "The disposable service label is unexpectedly registered." >&2
+    exit 1
+  fi
+  trap cleanup_live_server EXIT
+fi
 
 render_local_cask() {
   local version="$1" dmg="$2" variant="$3" checksum
@@ -64,10 +180,10 @@ APP="$APPS/myterm.app"
 app_version() {
   /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"
 }
-[[ "$(app_version)" == "$1" ]]
+test "$(app_version)" = "$1"
 
-STATE="$TRIAL_HOME/Library/Application Support/myterm"
-mkdir -p "$STATE/rust-terminal/workspaces" "$TRIAL_HOME/Library/Preferences" "$TRIAL_HOME/Library/WebKit/com.gordonbeeming.myterm"
+install -d -m 700 "$WORKSPACES"
+mkdir -p "$TRIAL_HOME/Library/Preferences" "$TRIAL_HOME/Library/WebKit/com.gordonbeeming.myterm"
 printf '{"fixture":"workspace configuration"}\n' > "$STATE/workspace-state.json"
 printf '{"fixture":"terminal ownership"}\n' > "$STATE/rust-terminal/workspaces/selection.json"
 printf 'Fixture preferences\n' > "$TRIAL_HOME/Library/Preferences/com.gordonbeeming.myterm.plist"
@@ -84,22 +200,61 @@ check_state() {
   (cd "$TRIAL_HOME" && shasum -a 256 -c "$TRIAL/state.sha256")
 }
 
+if [[ "$LIVE_SERVER" == 1 ]]; then
+  OLD_BINARY="$(selected_executable "$1")"
+  mkdir -m 700 "$TRIAL/candidate-volume"
+  env HOME="$TRIAL_HOME" "$OLD_BINARY" session-owner "$SOCKET" >"$TRIAL/owner.log" 2>&1 &
+  OWNER_PID=$!
+  env HOME="$TRIAL_HOME" MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER=1 "$OLD_BINARY" "$SOCKET" >"$TRIAL/frontend.log" 2>&1 &
+  FRONTEND_PID=$!
+  verify_live_server "$OLD_BINARY" "$FRONTEND_PID"
+
+  /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$TRIAL/candidate-volume" "$4" >/dev/null
+  MOUNTED=1
+  TAMPERED_APP="$TRIAL/tampered/myterm.app"
+  /usr/bin/ditto "$TRIAL/candidate-volume/myterm.app" "$TAMPERED_APP"
+  /usr/bin/hdiutil detach "$TRIAL/candidate-volume" >/dev/null
+  MOUNTED=0
+  printf '{}\n' > "$TAMPERED_APP/Contents/Resources/MyTermServerManifest.json"
+  if "$APP/Contents/MacOS/MyTermServerManager" update-bundled --namespace "$WORKSPACES" \
+    --current-app "$APP" --source-app "$TAMPERED_APP" >"$TRIAL/tampered.log" 2>&1; then
+    echo "The signed updater accepted a tampered candidate." >&2
+    exit 1
+  fi
+  /usr/bin/grep -Eq 'sealed resource|MyTermServerManifest\.json' "$TRIAL/tampered.log"
+  test "$(selected_executable "$1")" = "$OLD_BINARY"
+  verify_live_server "$OLD_BINARY" "$FRONTEND_PID"
+  printf 'Tampered candidate rejected. Frontend %s and owner %s still serve version %s.\n' \
+    "$FRONTEND_PID" "$OWNER_PID" "$1" | tee "$TRIAL/signed-live.log"
+fi
+
 render_local_cask "$3" "$4" candidate
 trial_brew upgrade --cask --no-quit --no-ask rehearsal/local/myterm | tee "$TRIAL/upgrade.log"
-[[ "$(app_version)" == "$3" ]]
+test "$(app_version)" = "$3"
 bash "$ROOT_DIR/script/verify_rust_workspace_bundle.sh" "$APP" com.gordonbeeming.myterm
 check_state
 
+if [[ "$LIVE_SERVER" == 1 ]]; then
+  NEW_BINARY="$(selected_executable "$3")"
+  NEW_PID="$(frontend_peer "$NEW_BINARY")"
+  test "$NEW_BINARY" != "$OLD_BINARY"
+  test "$NEW_PID" != "$FRONTEND_PID"
+  verify_live_server "$NEW_BINARY" "$NEW_PID"
+  /usr/bin/cmp -s "$NEW_BINARY" "$APP/Contents/MacOS/myterm-local-terminal"
+  printf 'Homebrew activated %s → %s. Frontend %s → %s, owner %s retained.\n' \
+    "$1" "$3" "$FRONTEND_PID" "$NEW_PID" "$OWNER_PID" | tee -a "$TRIAL/signed-live.log"
+fi
+
 # Exercise zap immediately after upgrading the installed metadata from the previous cask.
 trial_brew uninstall --cask --zap rehearsal/local/myterm | tee "$TRIAL/zap.log"
-[[ ! -e "$APP" ]]
+test ! -e "$APP"
 check_state
 
 trial_brew install --cask --appdir="$APPS" rehearsal/local/myterm | tee "$TRIAL/reinstall.log"
-[[ "$(app_version)" == "$3" ]]
+test "$(app_version)" = "$3"
 check_state
 
 trial_brew uninstall --cask rehearsal/local/myterm | tee "$TRIAL/uninstall.log"
-[[ ! -e "$APP" ]]
+test ! -e "$APP"
 check_state
 echo "Verified Homebrew upgrade, installed signatures, and state retention after uninstall."

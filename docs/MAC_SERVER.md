@@ -117,3 +117,14 @@ python3 script/test_macos_headless_upgrade.py run "$trial" "$old_app" "$new_app"
 The test launches a foreground counter in a real PTY. To test rollback, it briefly pauses the original frontend while the updater reaches the switching phase, denies execute permission to the staged candidate manager, then resumes the frontend. The session owner and its PTY continue running. The test removes the ACL before retrying the upgrade and uninstalls both disposable instances on exit. If the rehearsal is cancelled after `prepare`, run `python3 script/test_macos_headless_upgrade.py cleanup "$trial" "$old_app"`.
 
 `evidence.json` records process identities, ordered replay, a native scrollback checkpoint, input acknowledgment and the neighboring instance’s pin. Enrollment evidence covers locally generated authority keys and key access. The rehearsal uses the signed native socket, manual startup, and same-user policy settings. Administrator-owned unattended startup and live account enrollment require separate checks.
+
+### Signed Homebrew upgrade rehearsal
+
+On an Apple silicon Mac with Homebrew, Xcode command-line tools, and a logged-in user, use two independently signed and notarized Stable releases that support bundled server activation. This runs the production cask’s postflight in a disposable Homebrew prefix and workspace profile.
+
+```bash
+bash script/test_homebrew_upgrade.sh --live-server \
+  "$previous_version" "$previous_dmg" "$candidate_version" "$candidate_dmg"
+```
+
+The test alters a copy of the candidate’s sealed manifest and checks that the signed updater rejects it. It then verifies that Homebrew starts the new frontend and keeps the original session owner running. This test runs the server without desktop clients or terminal sessions. Open `signed-live.log` in the printed temporary directory for the versions and PIDs. The Homebrew logs and any failure details are in the same directory. Omit `--live-server` to verify package replacement and state retention from the published legacy DMG.
