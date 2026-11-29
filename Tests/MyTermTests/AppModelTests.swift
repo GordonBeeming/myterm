@@ -3752,18 +3752,40 @@ final class AppModelTests: XCTestCase {
         model.createWorkspace()
         let sidebar = model.workspaces.map(\.id)
         XCTAssertEqual(sidebar.count, 3)
-        // The newest workspace was used last; going back to the oldest makes it the selected one.
-        model.selectWorkspace(sidebar[0])
+        model.selectWorkspace(sidebar[1])
         model.persistTerminalSnapshots()
         model.persistWorkspaceStore()
-        let sessionIDs = model.workspaces.map { $0.allTabs.compactMap(\.terminalSession?.id.rawValue) }
+        let sessionIDs = model.workspaces.map { $0.allTabs.compactMap(\.terminalSession?.id) }
+        // The top workspace was used after the bottom one. Sidebar order would give 0, 1, 2 and
+        // the fallback for terminals with no stamp would give 1, 2, 0; only the saved stamps give 1, 0, 2.
+        var activity = TerminalActivity()
+        activity.record(sessionIDs[0][0], at: Date(timeIntervalSince1970: 2_000))
+        activity.record(sessionIDs[2][0], at: Date(timeIntervalSince1970: 1_000))
+        let activityURL = MyTermChannel.development.persistenceURL(applicationSupportDirectory: directory)
+            .deletingLastPathComponent().appending(path: "terminal-activity.json", directoryHint: .notDirectory)
+        try JSONEncoder().encode(activity).write(to: activityURL, options: .atomic)
 
         let relaunched = CapturingTerminalEngine()
         _ = try AppModel(channel: .development, applicationSupportDirectory: directory,
                          terminalEngine: relaunched, startsTerminalProcesses: true)
 
         XCTAssertEqual(relaunched.configurations.compactMap(\.continuityIdentifier),
-                       [sessionIDs[0], sessionIDs[2], sessionIDs[1]].flatMap { $0 })
+                       [sessionIDs[1], sessionIDs[0], sessionIDs[2]].flatMap { $0 }.map(\.rawValue))
+    }
+
+    func testSelectingATerminalSavesWhenItWasUsed() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try AppModel(channel: .development, applicationSupportDirectory: directory,
+                                 terminalEngine: CapturingTerminalEngine(), startsTerminalProcesses: true)
+        let first = try XCTUnwrap(model.selectedWorkspace.selectedTab?.terminalSession?.id)
+        model.createWorkspace()
+        let second = try XCTUnwrap(model.selectedWorkspace.selectedTab?.terminalSession?.id)
+
+        let activityURL = MyTermChannel.development.persistenceURL(applicationSupportDirectory: directory)
+            .deletingLastPathComponent().appending(path: "terminal-activity.json", directoryHint: .notDirectory)
+        let saved = try JSONDecoder().decode(TerminalActivity.self, from: Data(contentsOf: activityURL))
+        XCTAssertEqual(Set(saved.lastActive.keys), [first, second])
     }
 
     func testAnAgentThatStoppedLeavesNothingToResume() throws {

@@ -26,6 +26,14 @@ extension AppModel {
         tabID: TabID,
         isRestoration: Bool = false
     ) {
+        // Before the duplicate checks: a long turn that repeats itself is still a terminal in use.
+        // A restoration report replays old state, so it must not make a terminal look recent.
+        if !isRestoration, let sessionID = store.workspaces
+            .first(where: { $0.id == workspaceID })?
+            .tab(groupID: tabGroupID, tabID: tabID)?
+            .terminalSession?.id {
+            recordTerminalActivity([sessionID])
+        }
         if report.agent == "antigravity" || report.agent == "grok" {
             let previous = nativeAgentLastActivityReports.updateValue(report, forKey: tabID)
             if previous?.agent == report.agent, previous?.sessionID == report.sessionID,
@@ -74,7 +82,6 @@ extension AppModel {
             .first(where: { $0.id == workspaceID })?
             .tab(groupID: tabGroupID, tabID: tabID)?
             .terminalSession?.id {
-            recordTerminalActivity([sessionID])
             companionHost.publishAgentActivity(
                 report,
                 workspaceID: workspaceID,

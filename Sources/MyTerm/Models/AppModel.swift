@@ -2193,6 +2193,10 @@ final class AppModel {
                 at: index
             )
             rememberDepartingTerminal(in: previous)
+            // A move in a workspace in the background does not change the terminal in front.
+            if store.selectedWorkspaceID == workspaceID {
+                recordTerminalSelection(departing: previous)
+            }
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: destinationTabGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
@@ -2257,6 +2261,10 @@ final class AppModel {
                 return .failed(message: message)
             }
             rememberDepartingTerminal(in: previous)
+            // A move in a workspace in the background does not change the terminal in front.
+            if store.selectedWorkspaceID == workspaceID {
+                recordTerminalSelection(departing: previous)
+            }
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: createdGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
