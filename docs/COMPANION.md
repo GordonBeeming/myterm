@@ -43,7 +43,7 @@ Automatic signing must provision the Debug app and extension IDs and the `group.
 
 If an older Debug build replaced the TestFlight app, reinstall production from TestFlight, then install the updated Debug build from Xcode. The new identities allow both apps to coexist; reinstalling cannot undo any data changes made by the older shared-identity build.
 
-Run the native protocol tests and the phone/tablet suites:
+PR and Beta CI run Companion unit tests on iPhone, iPad, and iPhone Duo. Use `bash script/test_companion.sh --unit-only` to match CI locally. Run the native protocol tests and the full Companion suites, including UI tests, with:
 
 ```sh
 swift test --package-path Packages/MyTermRemote

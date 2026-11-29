@@ -1,6 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
+if [[ $# -gt 0 ]]; then
+  if [[ $# -ne 1 || "$1" != "--unit-only" ]]; then
+    echo "Usage: bash script/test_companion.sh [--unit-only]" >&2
+    exit 2
+  fi
+  set -- -only-testing:MyTermCompanionTests
+fi
+
 script_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_directory=$(cd -- "$script_directory/.." && pwd)
 cd "$repo_directory"
@@ -42,4 +50,5 @@ xcodebuild test \
   -scheme MyTermCompanion \
   -destination "platform=iOS Simulator,id=$device_id" \
   -resultBundlePath "$result_path" \
+  "$@" \
   CODE_SIGNING_ALLOWED=NO

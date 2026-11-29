@@ -1264,6 +1264,45 @@ fn replacement_preserves_two_live_sessions_and_bounded_checkpoints() -> io::Resu
     Ok(())
 }
 
+#[test]
+fn graceful_replacement_keeps_partial_terminal_input_on_the_same_shell() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let mut owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut original = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut old = original.connect(&path)?;
+    let id = [[43; 16], [51; 16]].concat();
+    let mut launch = id.clone();
+    launch.extend(serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", "/bin/stty raw -echo; printf 'input-ready'; input=$(/bin/dd bs=1 count=4 2>/dev/null); printf 'combined=%s' \"$input\""],
+        "columns": 60, "rows": 8, "cellWidth": 9, "cellHeight": 16, "scrollback": 16,
+    }))?);
+    send(&mut old, 11, &launch)?;
+    let (old_identity, _, sequence, _) = receive_checkpoint_with_control(&mut old)?;
+    send(&mut old, 13, &sequence.to_be_bytes())?;
+    collect_live_body(&mut old, b"input-ready", 8192)?;
+
+    old.write_all(b"\x03\x00\x00\x00\x02a")?;
+    session::check(unsafe { libc::kill(original.id() as libc::pid_t, libc::SIGTERM) })?;
+    thread::sleep(Duration::from_millis(350));
+    old.write_all(b"b")?;
+    assert!(original.child.wait()?.success());
+    assert!(owner.child.try_wait()?.is_none());
+
+    let mut replacement = HandoffProcess::start("frontend", &path, owner.id())?;
+    let mut current = replacement.connect(&path)?;
+    send(&mut current, 12, &id)?;
+    let (new_identity, _, sequence, _) = receive_checkpoint_with_control(&mut current)?;
+    assert_ne!(&old_identity[..4], &new_identity[..4]);
+    assert_eq!(&old_identity[4..8], &new_identity[4..8], "same live shell");
+    assert_eq!(socket::peer_pid(&current)?, replacement.id());
+    send(&mut current, 13, &sequence.to_be_bytes())?;
+    send(&mut current, 3, b"cd")?;
+    collect_live_body(&mut current, b"combined=abcd", 8192)?;
+    Ok(())
+}
+
 fn handoff_result<T>(value: io::Result<T>, operation: &str, terminal: &str) -> io::Result<T> {
     value.map_err(|error| {
         io::Error::new(error.kind(), format!("{operation} for {terminal}: {error}"))

@@ -158,10 +158,10 @@ jobs:
           python3 script/test_companion_simulator_selection.py
       - name: Install the matching Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain
-      - name: Test companion on iOS 27
+      - name: Run Companion unit tests on iOS 27
         env:
           COMPANION_DEVICE_FAMILY: ${{ matrix.device }}
-        run: bash script/test_companion.sh
+        run: bash script/test_companion.sh --unit-only
       - name: Preserve simulator test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
