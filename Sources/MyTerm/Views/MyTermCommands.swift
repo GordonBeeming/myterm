@@ -141,6 +141,22 @@ struct MyTermCommands: Commands {
                 .disabled(startup.model?.canFindInSelectedTab != true)
         }
 
+        CommandMenu("Servers") {
+            Menu("Current Local Server") {
+                Button("Check for Server Update…") { startup.model?.manageCurrentLocalServer(restart: false) }
+                Button("Restart Frontend…") { startup.model?.manageCurrentLocalServer(restart: true) }
+            }
+            .disabled(startup.model?.updates.canManageLocalServer != true)
+            if let model = startup.model, model.previousLocalServerTerminalCount > 0 {
+                Menu("Previous Local Server") {
+                    let count = model.previousLocalServerTerminalCount
+                    Text("\(count) attached \(count == 1 ? "terminal" : "terminals")")
+                    Button("Move Selected Terminal…") { model.moveSelectedTerminalToCurrentServer() }
+                        .disabled(!model.canMoveSelectedTerminalToCurrentServer)
+                }
+            }
+        }
+
         CommandMenu("Workspace") {
             Button("Jump to a Tab…") { startup.model?.isSessionJumpPresented = true }
                 .shortcut(MyTermCommandShortcuts.quickJump)

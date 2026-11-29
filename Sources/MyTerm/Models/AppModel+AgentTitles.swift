@@ -62,6 +62,7 @@ extension AppModel {
     }
 
     func forgetAgentPresence(forTab tabID: TabID) {
+        cancelAutomaticLegacyMove(forTab: tabID)
         liveAgentTabs.removeValue(forKey: tabID)
         forgetClaudeAccount(forTab: tabID)
         foregroundAgentTabs.removeValue(forKey: tabID)

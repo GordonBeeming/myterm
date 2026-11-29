@@ -47,8 +47,12 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
         try backend.selection(paneID: paneID) != nil
     }
 
-    public func stopExisting(paneID: UUID) async throws {
-        try await backend.stopExisting(paneID: paneID)
+    public func stopExisting(paneID: UUID, beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
+        try await backend.stopExisting(paneID: paneID, beforeStopping: beforeStopping)
+    }
+
+    public func checkServerForNewSessions() async throws {
+        try await backend.checkServerForNewSessions()
     }
 }
 
@@ -111,6 +115,12 @@ final class LocalRustWorkspaceBackend {
         try await connectToRoute(selection.route, starting)
     }
 
+    func checkServerForNewSessions() async throws {
+        let connection = try await connectToRoute(newRoute, true)
+        defer { connection.disconnect() }
+        if newRoute != nil { try await connection.negotiateWorkspaceReplay() }
+    }
+
     func selection(paneID: UUID) throws -> Selection? {
         do {
             return try JSONDecoder().decode(Selection.self, from: Data(contentsOf: selectionURL(paneID: paneID)))
@@ -133,13 +143,14 @@ final class LocalRustWorkspaceBackend {
         return selection
     }
 
-    func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil) async throws {
+    func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil,
+                      beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
         guard let selection = try selection(paneID: paneID) else { return }
         do {
             do {
-                try await stop(selection, observed: observed)
+                try await stop(selection, observed: observed, beforeStopping: beforeStopping)
             } catch LocalRustTerminalError.controlChanged where observed != nil {
-                try await stop(selection, observed: nil)
+                try await stop(selection, observed: nil, beforeStopping: beforeStopping)
             }
         } catch LocalRustTerminalError.missingServer {
             // Neither the frontend nor an owner could still hold this session.
@@ -152,7 +163,8 @@ final class LocalRustWorkspaceBackend {
         try FileManager.default.removeItem(at: selectionURL(paneID: paneID))
     }
 
-    private func stop(_ selection: Selection, observed: LocalRustTerminalConnection.Controller?) async throws {
+    private func stop(_ selection: Selection, observed: LocalRustTerminalConnection.Controller?,
+                      beforeStopping: (@MainActor () throws -> Void)?) async throws {
         let controller: LocalRustTerminalConnection.Controller
         let metadataConnection: LocalRustTerminalConnection?
         if let observed {
@@ -174,6 +186,7 @@ final class LocalRustWorkspaceBackend {
         }
         let stopConnection = try await connect(selection, starting: false)
         defer { stopConnection.disconnect() }
+        try beforeStopping?()
         try await stopConnection.stopExistingWorkspace(sessionID: selection.sessionID, clientID: selection.clientID,
                                                         observed: controller)
     }

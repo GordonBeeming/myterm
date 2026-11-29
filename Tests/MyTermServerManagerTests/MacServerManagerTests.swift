@@ -238,6 +238,24 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(live.selections, [activated.executable])
     }
 
+    func testRestartPreflightsTheRunningGenerationAndRetainsTheSameOwner() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let installed = try fixture.run("install", "--instance", "restart")
+        live.frontend = installed.executable
+        let generation = MacServerActivation.Generation(executable: installed.executable, manifest: nil)
+        let transaction = MacServerActivation(file: fixture.root.appendingPathComponent("restart.json"),
+            uid: getuid(), runtime: live.runtime,
+            verify: { XCTAssertEqual($0, generation) },
+            commit: { _ in XCTFail("Restart must preserve the selected generation") })
+
+        try transaction.restartFrontend(generation, owner: live.owner)
+
+        XCTAssertEqual(live.frontendDuringPreflight, [installed.executable])
+        XCTAssertEqual(live.selections, [installed.executable])
+        XCTAssertNil(try transaction.read())
+    }
+
     func testReadinessFailureRetainsKeysAndRecoversPreviousFrontendWhenCompatible() throws {
         let live = LiveInstance()
         let fixture = try Fixture(activationRuntime: live.runtime)

@@ -80,12 +80,14 @@ struct MacServerSupervisor {
         return pid
     }
 
-    func activationRuntime(startup: MacServerManager.Startup, enabled: Bool) -> MacServerActivation.Runtime {
+    func activationRuntime(startup: MacServerManager.Startup, enabled: Bool,
+                           restarting: Bool = false) -> MacServerActivation.Runtime {
         .init(observe: activationPeers, ownerHasExited: { owner in
             let current = try processStart(owner.pid, requireOwner: false)
             return current?.seconds != owner.startSeconds || current?.microseconds != owner.startMicroseconds
         }, preflight: preflight,
-              select: { try replaceFrontend(with: $0, replacing: $1, owner: $2, startup: startup, enabled: enabled) },
+              select: { try replaceFrontend(with: $0, replacing: $1, owner: $2, startup: startup, enabled: enabled,
+                                            restarting: restarting) },
               retireColdJobs: { try retireColdJobs($0, $1, startup: startup) })
     }
 
@@ -145,7 +147,8 @@ struct MacServerSupervisor {
     }
 
     private func replaceFrontend(with next: MacServerActivation.Generation, replacing previous: MacServerActivation.Generation,
-                                 owner: MacServerActivation.Owner, startup: MacServerManager.Startup, enabled: Bool) throws {
+                                 owner: MacServerActivation.Owner, startup: MacServerManager.Startup, enabled: Bool,
+                                 restarting: Bool) throws {
         let original = try peers()
         guard try activationPeers().owner == owner else {
             throw MacServerError("The original session owner changed before the frontend could switch.")
@@ -154,7 +157,8 @@ struct MacServerSupervisor {
         let launchDomain = domain(for: role)
         _ = try launchctl(["print", launchDomain])
         let registration = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
-        if let pid = original.frontend, try MacServerFiles.samePath(processPath(pid), next.executable.path) { return }
+        if !restarting, let pid = original.frontend,
+           try MacServerFiles.samePath(processPath(pid), next.executable.path) { return }
         let start = try original.frontend.flatMap { try processStart($0) }
         if let pid = original.frontend {
             guard try MacServerFiles.samePath(processPath(pid), previous.executable.path) else {

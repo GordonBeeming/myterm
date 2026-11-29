@@ -21,10 +21,10 @@ public struct BundledMacServer: Sendable {
                      runtime: location.runtime, label: location.label, bundledNamespace: location.namespace)
     }
 
-    private func activation(_ paths: MacServerManager.Paths) -> MacServerActivation {
+    private func activation(_ paths: MacServerManager.Paths, restarting: Bool = false) -> MacServerActivation {
         let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
         return .init(file: paths.activationJournal, uid: paths.owner.uid,
-                     runtime: supervisor.activationRuntime(startup: .manual, enabled: false),
+                     runtime: supervisor.activationRuntime(startup: .manual, enabled: false, restarting: restarting),
                      verify: { generation in
                          if let manifest = generation.manifest {
                              let directory = paths.payload(manifest, generationLayout: true)
@@ -82,6 +82,32 @@ public struct BundledMacServer: Sendable {
         let record = try transaction.recover()
         if let record, record.phase == .repair { throw MacServerError(record.message) }
         return record?.message
+    }
+
+    public func restartFrontend() throws -> String {
+        let lock = try location.reserveFrontendRegistration(waiting: 5)
+        defer { close(lock) }
+        let paths = try paths()
+        let history = try activation(paths).recover()
+        if let history, history.phase == .repair { throw MacServerError(history.message) }
+
+        let updater = activation(paths, restarting: true)
+        let live = try updater.runtime.observe()
+        guard let owner = live.owner else {
+            throw MacServerError("Open a terminal on the current local server before restarting its frontend.")
+        }
+        let selection = try selected()
+        let generation: MacServerActivation.Generation
+        if let executable = live.frontend {
+            let known = [selection, history?.candidate, history?.previous].compactMap { $0 }
+            generation = known.first { $0.matches(executable) } ?? .init(executable: executable, manifest: nil)
+        } else if let selection {
+            generation = selection
+        } else {
+            throw MacServerError("The verified frontend to restart could not be identified.")
+        }
+        try updater.restartFrontend(generation, owner: owner)
+        return "Local server frontend restarted. Terminal sessions reconnect automatically."
     }
 
     /// The acquisition path supplies an app, and this entry point always verifies the sealed

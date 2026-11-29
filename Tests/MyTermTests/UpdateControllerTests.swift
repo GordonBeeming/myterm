@@ -229,6 +229,36 @@ final class UpdateControllerTests: XCTestCase {
         XCTAssertEqual(updater.status.release?.tag, "v0.69-beta")
     }
 
+    func testManualServerRestartAndUpdateDoNotInstallOrRestartTheApp() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        var operations: [String] = []
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
+            serverActivation: { request in
+                switch request {
+                case .restart: operations.append("restart")
+                case .download(let release, let automatic):
+                    XCTAssertFalse(automatic)
+                    operations.append(release.tag)
+                default: return nil
+                }
+                return "Local server ready."
+            })
+
+        await updater.restartLocalServerFrontend()
+        await updater.updateLocalServer()
+
+        XCTAssertEqual(operations, ["restart", "v0.69"])
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server ready.")
+        XCTAssertEqual(updater.installation, .ready)
+        XCTAssertFalse(updater.canRestartAfterUpdate)
+    }
+
     func testStartupSynchronizationKeepsAnUnresolvedRecoveryRetry() async throws {
         let data = releaseJSON(tag: "v0.68")
         var recoveryAttempts = 0

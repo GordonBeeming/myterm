@@ -186,6 +186,20 @@ struct MacServerActivation {
         return try switchFrontend(to: candidate, replacing: previous, owner: owner)
     }
 
+    func restartFrontend(_ generation: Generation, owner: Owner) throws {
+        try verify(generation)
+        try runtime.preflight(generation, owner)
+        let live = try runtime.observe()
+        guard live.owner == owner, live.frontend == nil || generation.matches(live.frontend) else {
+            throw MacServerError("The server changed before restart. Try again.")
+        }
+        try runtime.select(generation, generation, owner)
+        let restarted = try runtime.observe()
+        guard restarted.owner == owner, generation.matches(restarted.frontend) else {
+            throw MacServerError("The restarted frontend did not report ready.")
+        }
+    }
+
     private func switchFrontend(to candidate: Generation, replacing previous: Generation, owner: Owner) throws -> Record {
         let current = try runtime.observe()
         guard current.owner == owner, previous.matches(current.frontend) || current.frontend == nil else {

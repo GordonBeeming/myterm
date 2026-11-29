@@ -174,7 +174,7 @@ extension AppModel {
     /// In front of the user means the app is active, the workspace is selected, the pane is on
     /// screen, and so is the tab. A finished turn behind another window is still news, even in the
     /// selected tab.
-    private func isTabInFrontOfUser(
+    func isTabInFrontOfUser(
         workspaceID: WorkspaceID,
         tabGroupID: TabGroupID,
         tabID: TabID
