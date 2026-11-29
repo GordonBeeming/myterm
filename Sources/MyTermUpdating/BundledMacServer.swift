@@ -133,13 +133,21 @@ public struct BundledMacServer: Sendable {
             if automatic { throw error }
             initial = nil
         }
+        let journalServing: MacServerActivation.Generation?
+        if initial == nil, let history, let frontend = live.frontend {
+            let generations = history.phase == .activated ? [history.candidate, history.previous] : [history.previous, history.candidate]
+            journalServing = generations.first { $0.matches(frontend) }
+            if let journalServing { try updater.verify(journalServing) }
+        } else {
+            journalServing = nil
+        }
         let preferences = UserDefaults.standard.persistentDomain(forName: preferencesDomain)
         let automaticAllowed = preferences?["updates.automaticChecks"] as? Bool ?? true
         let pin = preferences?["updates.serverPinnedVersion"] as? String
         if automatic, history?.failedCandidate == candidate.manifest {
             throw MacServerActivationRejection("This verified release needs a manual retry after a previous server update failed.")
         }
-        guard let baseline = initial?.manifest ?? current ?? (live.frontend == nil && live.owner == nil ? candidate.manifest : nil) else {
+        guard let baseline = initial?.manifest ?? journalServing?.manifest ?? current ?? (live.frontend == nil && live.owner == nil ? candidate.manifest : nil) else {
             throw MacServerError("The running local server’s release channel could not be verified. Use the desktop updater or explicitly select a compatible release.")
         }
         try MacServerActivation.checkPolicy(current: baseline, candidate: candidate.manifest,
@@ -176,6 +184,7 @@ public struct BundledMacServer: Sendable {
         if let owner = live.owner {
             let serving = live.frontend.flatMap { executable -> MacServerActivation.Generation? in
                 if initial?.matches(executable) == true { return initial }
+                if let journalServing { return journalServing }
                 if supervisor.isLegacyBundledTool(executable) { return .init(executable: executable, manifest: nil) }
                 return nil
             }

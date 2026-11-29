@@ -84,6 +84,10 @@ impl LiveTerminalState {
         self.replay.back().map(|event| event.bytes.as_slice())
     }
 
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub fn queue_replay(&self, after: u64, frames: &mut VecDeque<u8>) -> io::Result<u64> {
         if after > self.sequence
             || (after < self.sequence

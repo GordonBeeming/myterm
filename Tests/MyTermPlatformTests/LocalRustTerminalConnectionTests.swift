@@ -63,6 +63,21 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         }
     }
 
+    func testWrittenInputRemainsUncertainWithoutAnOwnerAcknowledgment() throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let input = Data("still unacknowledged".utf8)
+        XCTAssertTrue(connection.sendInput(Array(input)[...]))
+        connection.resize(columns: 80, rows: 24)
+        let (kind, payload) = try Self.readFrame(peer)
+        XCTAssertEqual(kind, 3)
+        XCTAssertEqual(payload, input)
+        // The serial write queue sends the resize only after completing the input write.
+        let (operation, _) = try Self.readFrame(peer)
+        XCTAssertEqual(operation, 4)
+        XCTAssertTrue(connection.disconnectWithUnacknowledgedInput())
+    }
+
     func testWorkspaceAttachmentReceivesControllerAndAuthoritativeGeometry() async throws {
         let (connection, peer) = try makeConnection()
         defer { connection.disconnect() }

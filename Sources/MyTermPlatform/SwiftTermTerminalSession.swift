@@ -824,7 +824,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
         // The screen and Companion bridge remain on the same run. A write that lost
         // its connection is never moved to the replacement stream.
-        if rustConnection?.disconnectWithPendingInput() == true { rustInputDeliveryUncertain = true }
+        if rustConnection?.disconnectWithUnacknowledgedInput() == true { rustInputDeliveryUncertain = true }
         rustConnection = nil
         rustReadTask = nil
         rustRequestedGeometry = nil
@@ -1061,10 +1061,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startupReadinessTimer?.invalidate()
         startupReadinessTimer = nil
         startupToken = nil
-        sendInitialCommand()
+        let sent = sendInitialCommand()
         if startupCommandOverdue {
             startupCommandOverdue = false
-            onEvent?(.initialCommandSentAfterDelay)
+            if sent { onEvent?(.initialCommandSentAfterDelay) }
         }
     }
 
@@ -1110,18 +1110,23 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startForegroundProcessPolling()
     }
 
-    private func sendInitialCommand() {
-        guard let command = configuration.initialCommand, !command.isEmpty else { return }
+    @discardableResult
+    private func sendInitialCommand() -> Bool {
+        guard let command = configuration.initialCommand, !command.isEmpty else { return false }
         let cleanup = configuration.shell.lastPathComponent == "bash" ? " _myterm_finish_startup 2>/dev/null; " : ""
         let input = cleanup + command + "\n"
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
             do { try sendProcessInput(Data(input.utf8)) }
-            catch { onEvent?(.initialCommandFailed(TerminalSessionFailure(message: error.localizedDescription))) }
-            return
+            catch {
+                onEvent?(.initialCommandFailed(TerminalSessionFailure(message: error.localizedDescription)))
+                return false
+            }
+            return true
         }
         #endif
         terminal.send(txt: input)
+        return true
     }
 
     /// Asks the kernel who is in front of the shell, on the same cadence as the working directory.

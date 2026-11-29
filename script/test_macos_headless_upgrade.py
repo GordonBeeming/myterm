@@ -64,6 +64,19 @@ def url_path(value):
     return Path(unquote(parsed.path))
 
 
+def swift_string_literal(value):
+    escaped = []
+    for character in value:
+        codepoint = ord(character)
+        if character in ('"', '\\'):
+            escaped.append('\\' + character)
+        elif codepoint < 0x20 or codepoint >= 0x7f:
+            escaped.append(f"\\u{{{codepoint:x}}}")
+        else:
+            escaped.append(character)
+    return '"' + ''.join(escaped) + '"'
+
+
 def app_manager(app):
     return app / "Contents/MacOS" / TOOL
 
@@ -164,14 +177,20 @@ class Trial:
         directory = self.directory.stat()
         check(self.directory.is_dir() and directory.st_uid == os.geteuid() and directory.st_mode & 0o077 == 0,
               "The trial directory must be private and owned by the current user.")
-        self.descriptor = json.loads((self.directory / "trial.json").read_text())
-        primary = self.descriptor["primary"]
-        self.primary = primary["instance"]
-        self.pinned = self.descriptor["pinned"]["instance"]
-        check(re.fullmatch(r"upgrade-[0-9a-f]{12}", self.primary) and self.pinned == self.primary + "-pin",
+        descriptor = json.loads((self.directory / "trial.json").read_text())
+        primary = descriptor["primary"]
+        instance = primary["instance"]
+        pinned = descriptor["pinned"]["instance"]
+        check(re.fullmatch(r"upgrade-[0-9a-f]{12}", instance) and pinned == instance + "-pin",
               "Invalid disposable instance pair.")
-        check(primary["version"] == manifest(self.baseline)["version"], "Supply the original baseline app.")
-        return self.descriptor
+        signed = manifest(self.baseline)
+        check((primary["version"], primary["build"], primary["payloadSHA256"])
+              == (signed["version"], signed["build"], signed["serverSHA256"]),
+              "Supply the original baseline app.")
+        self.primary = instance
+        self.pinned = pinned
+        self.descriptor = descriptor
+        return descriptor
 
     def prepare(self):
         self.directory.mkdir(mode=0o700)
@@ -191,8 +210,8 @@ class Trial:
             source = self.directory / "main.swift"
             template = Path(__file__).with_name("macos_headless_upgrade_probe.swift").read_text()
             source.write_text(
-                f'let trialSocket = {json.dumps(primary["socketPath"])}\n'
-                f'let trialDirectory = {json.dumps(str(self.directory))}\n' + template)
+                f'let trialSocket = {swift_string_literal(primary["socketPath"])}\n'
+                f'let trialDirectory = {swift_string_literal(str(self.directory))}\n' + template)
             probe = self.directory / "probe"
             success("/usr/bin/xcrun", "swiftc", "-lbsm", "-o", probe, source, timeout=90)
             print(f"Socket {primary['socketPath']}\nSource {source}\nExecutable {probe}", flush=True)
@@ -222,9 +241,8 @@ class Trial:
                     expected = next(self.descriptor[role] for role in ("primary", "pinned")
                                     if self.descriptor[role]["instance"] == instance)
                     check(status["instanceID"] == expected["instanceID"], "Cleanup found a different installation identity.")
-                if status["installed"]:
-                    result = self.manager(app_manager(self.baseline), "uninstall", instance, "--confirm-stop", "--erase")
-                    check(not result["installed"] and not (root / "state").exists(), "Disposable state was not removed.")
+                result = self.manager(app_manager(self.baseline), "uninstall", instance, "--confirm-stop", "--erase")
+                check(not result["installed"] and not (root / "state").exists(), "Disposable state was not removed.")
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
                 errors.append(f"{instance}: {error}")
         check(not errors, "Trial cleanup needs attention: " + "; ".join(errors))
@@ -424,7 +442,7 @@ def run_trial(trial, candidate):
           "The installed payload differs from the signed baseline manifest.")
     identity = trial.identity(previous, create=True)
     pinned_identity = trial.identity(pinned, create=True)
-    check(identity != pinned_identity, "The two installations share enrollment identity.")
+    check(identity[0] != pinned_identity[0], "The two installations share enrollment identity.")
 
     with (trial.directory / "probe.jsonl").open("x") as log, (trial.directory / "probe.stderr").open("x") as error:
         client = subprocess.Popen([probe], stdin=subprocess.DEVNULL, stdout=log, stderr=error)

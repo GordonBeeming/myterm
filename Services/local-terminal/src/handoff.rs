@@ -30,7 +30,6 @@ pub fn run_owner(
     let mut probes = Vec::<PreflightProbe>::new();
     let mut server = Server::new(shell)?;
     let mut lease: Option<Lease> = None;
-    let mut accept_retry_at = None;
     let mut idle_since = None;
     let mut listener_available = true;
     while !stopping() {
@@ -44,9 +43,8 @@ pub fn run_owner(
                 idle_since = None;
             }
         }
-        let listener_fd = (listener_available
-            && accept_retry_at.is_none_or(|retry| Instant::now() >= retry))
-        .then(|| listener.listener.as_raw_fd());
+        let listener_fd = (listener_available && server.accepts_connections())
+            .then(|| listener.listener.as_raw_fd());
         let lease_fd = lease.as_ref().map(|current| current.stream.as_raw_fd());
         let [lease_ready, listener_ready] =
             server.step_with_control(POLL_TIMEOUT, [lease_fd, listener_fd])?;
@@ -90,7 +88,7 @@ pub fn run_owner(
                     if retryable(&error) || error.kind() == io::ErrorKind::ConnectionAborted => {}
                 Err(error) => {
                     eprintln!("Could not accept local terminal frontend: {error}");
-                    accept_retry_at = Some(Instant::now() + Duration::from_millis(250));
+                    server.defer_accept();
                 }
             }
         }

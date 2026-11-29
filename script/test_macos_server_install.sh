@@ -7,12 +7,17 @@ if [[ "$#" != 1 || "$1" != /* || ! -f "$1" || "$(id -u)" == 0 ]]; then
 fi
 
 DMG="$1"
+ACCOUNT_HOME="$(/usr/bin/id -P "$(/usr/bin/id -u)" | /usr/bin/awk -F: '{print $(NF-1)}')"
+if [[ "$ACCOUNT_HOME" != /* || ! -d "$ACCOUNT_HOME" ]]; then
+  echo "Could not find the current macOS account's home directory." >&2
+  exit 1
+fi
 TRIAL="$(mktemp -d)"
 MOUNT="$TRIAL/volume"
 BOOTSTRAP_MANAGER="$TRIAL/MyTermServerManager"
 FIRST="install-$(uuidgen | tr '[:upper:]' '[:lower:]' | cut -c 1-12)"
 SECOND="$FIRST-second"
-INSTANCES="$HOME/Library/Application Support/MyTerm Server"
+INSTANCES="$ACCOUNT_HOME/Library/Application Support/MyTerm Server"
 PUBLISHER='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "89DBN36T4T"'
 MOUNTED=0
 

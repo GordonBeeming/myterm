@@ -257,6 +257,45 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testExplicitStopWaitsForAnOwnedLegacySocketToBePublished() async throws {
+        let helper = try Self.helperExecutable()
+        let identifier = UUID()
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let unpublished = try PersistentTerminalConnection.socketPath(identifier: UUID(), namespace: namespace)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+        var ownership = try SessionHostSocket.acquireOwnership(path: path + ".lock")
+        defer { if ownership >= 0 { close(ownership) } }
+        let environment = try PersistentTerminalTestEnvironment.make()
+        let host = Process()
+        host.executableURL = helper
+        host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, value in value }
+        host.arguments = [unpublished, "/bin/sh", NSTemporaryDirectory(), "80", "25", "-c", "sleep 20"]
+        host.standardOutput = FileHandle.nullDevice
+        host.standardError = FileHandle.nullDevice
+        try host.run()
+        defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
+        let publishDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !FileManager.default.fileExists(atPath: unpublished), ContinuousClock.now < publishDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let stop = Task {
+            try await PersistentTerminalRuntime.stopExistingAsync(identifier: identifier, directory: namespace,
+                environment: environment, helperURL: helper, waitsForExit: true)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try FileManager.default.moveItem(atPath: unpublished, toPath: path)
+        let stopDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while host.isRunning, ContinuousClock.now < stopDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(host.isRunning)
+        close(ownership)
+        ownership = -1
+        try await stop.value
+    }
+
     func testSameUIDImpostorHostCannotSupplyCheckpointOrReceiveStop() async throws {
         try await MainActor.run {
             let helper = try Self.helperExecutable()

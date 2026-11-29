@@ -1867,7 +1867,9 @@ fn replacement_replays_ordered_output_to_the_same_controller() -> io::Result<()>
     assert_eq!(observed, replay);
     send(&mut observer, 13, &applied.to_be_bytes())?;
     send(&mut observer, 3, b"wrong")?;
-    assert_eq!(receive_frame(&mut observer, 0x84)?, controller);
+    if observed_control[24] == 0 {
+        assert_eq!(receive_frame(&mut observer, 0x84)?, controller);
+    }
     assert_eq!(receive(&mut observer)?, (0x85, controller));
 
     send(&mut resumed, 13, &applied.to_be_bytes())?;
@@ -1896,6 +1898,22 @@ fn replacement_replays_ordered_output_to_the_same_controller() -> io::Result<()>
     let (kind, reason) = receive(&mut finished)?;
     assert_eq!(kind, 0x83);
     assert_eq!(reason, b"Terminal shell ended (exit status: 0)");
+
+    let mut behind = replacement.connect(&path)?;
+    send(&mut behind, 16, b"terminal-replay-v1")?;
+    assert_eq!(receive(&mut behind)?.0, 0x89);
+    send(
+        &mut behind,
+        19,
+        &[&id[..], &client, &(applied - 1).to_be_bytes()].concat(),
+    )?;
+    assert_eq!(
+        receive(&mut behind)?,
+        (
+            0x83,
+            crate::checkpoint_stream::REPLAY_GAP.as_bytes().to_vec()
+        )
+    );
     Ok(())
 }
 

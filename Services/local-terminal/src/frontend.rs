@@ -153,7 +153,8 @@ struct Forwarder {
     client_write_finished: bool,
     client_hangup: bool,
     owner_hangup: bool,
-    drain_until: Option<Instant>,
+    input_drain_until: Option<Instant>,
+    response_drain_until: Option<Instant>,
     owner_read_finished: bool,
     owner_write_finished: bool,
 }
@@ -169,7 +170,8 @@ impl Forwarder {
             client_write_finished: false,
             client_hangup: false,
             owner_hangup: false,
-            drain_until: None,
+            input_drain_until: None,
+            response_drain_until: None,
             owner_read_finished: false,
             owner_write_finished: false,
         }
@@ -187,23 +189,23 @@ impl Forwarder {
     }
 
     fn step(&mut self, client_events: i16, owner_events: i16) -> io::Result<bool> {
+        self.step_at(client_events, owner_events, Instant::now())
+    }
+
+    fn step_at(&mut self, client_events: i16, owner_events: i16, now: Instant) -> io::Result<bool> {
         if (client_events | owner_events) & (libc::POLLERR | libc::POLLNVAL) != 0 {
             return Ok(false);
         }
         self.client_hangup |= client_events & libc::POLLHUP != 0;
         self.owner_hangup |= owner_events & libc::POLLHUP != 0;
-        if self
-            .drain_until
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Ok(false);
-        }
+        let queued_before_read = self.to_owner.len();
         if !self.client_read_finished
             && !self.owner_write_finished
             && (self.client_hangup || client_events & libc::POLLIN != 0)
         {
             self.client_read_finished = !read_into(&self.client, &mut self.to_owner)?;
         }
+        let queued_before_write = self.to_owner.len();
         if !self.owner_read_finished && (self.owner_hangup || owner_events & libc::POLLIN != 0) {
             self.owner_read_finished = !read_into(&self.owner, &mut self.to_client)?;
         }
@@ -229,14 +231,22 @@ impl Forwarder {
                 self.owner_write_finished = true;
             }
         }
-        if self.client_hangup
-            || self.owner_hangup
-            || self.client_read_finished
-            || self.client_write_finished
-            || self.owner_write_finished
+        if !self.owner_write_finished
+            && !self.owner_hangup
+            && (self.client_hangup || self.client_read_finished || self.client_write_finished)
         {
-            self.drain_until
-                .get_or_insert_with(|| Instant::now() + CLOSE_DRAIN);
+            // A closing client may still have a complete request in the bridge or kernel buffers.
+            if queued_before_read < queued_before_write || self.to_owner.len() < queued_before_write
+            {
+                self.input_drain_until = Some(now + CLOSE_DRAIN);
+            }
+            if now >= *self.input_drain_until.get_or_insert(now + CLOSE_DRAIN) {
+                return Ok(false);
+            }
+        } else if (self.owner_write_finished || self.owner_hangup)
+            && now >= *self.response_drain_until.get_or_insert(now + CLOSE_DRAIN)
+        {
+            return Ok(false);
         }
         Ok(!self.owner_read_finished || !self.to_client.is_empty())
     }
@@ -297,4 +307,35 @@ fn retryable(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn closing_input_keeps_draining_while_forwarding_progresses() -> io::Result<()> {
+        let (client, mut client_peer) = UnixStream::pair()?;
+        let (owner, mut owner_peer) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+        owner.set_nonblocking(true)?;
+        owner_peer.set_read_timeout(Some(CLOSE_DRAIN))?;
+        let mut proxy = Forwarder::new(client, owner);
+        let start = Instant::now();
+
+        // Darwin can report a hangup ahead of the last bytes in the client's receive buffer.
+        for (index, part) in [b"one", b"two", b"end"].into_iter().enumerate() {
+            client_peer.write_all(part)?;
+            let now = start + Duration::from_millis(index as u64 * 750);
+            assert!(proxy.step_at(libc::POLLHUP, libc::POLLOUT, now)?);
+            let mut received = [0; 3];
+            owner_peer.read_exact(&mut received)?;
+            assert_eq!(&received, part);
+        }
+        client_peer.shutdown(Shutdown::Write)?;
+        assert!(proxy.step_at(libc::POLLHUP, libc::POLLOUT, start + Duration::from_secs(2))?);
+        assert_eq!(owner_peer.read(&mut [0])?, 0);
+        Ok(())
+    }
 }

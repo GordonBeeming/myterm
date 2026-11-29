@@ -229,6 +229,61 @@ final class UpdateControllerTests: XCTestCase {
         XCTAssertEqual(updater.status.release?.tag, "v0.69-beta")
     }
 
+    func testStartupSynchronizationKeepsAnUnresolvedRecoveryRetry() async throws {
+        let data = releaseJSON(tag: "v0.68")
+        var recoveryAttempts = 0
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
+            serverActivation: { request in
+                guard case .recover = request else { return nil }
+                recoveryAttempts += 1
+                if recoveryAttempts == 1 { throw CocoaError(.fileReadCorruptFile) }
+                return "Local server recovered."
+            })
+
+        await updater.confirmedServerStartup(channelChange: nil, previousServer: nil)
+        XCTAssertTrue(updater.canRetryServerUpdate)
+        await updater.retryServerUpdate()
+        XCTAssertEqual(recoveryAttempts, 2)
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server recovered.")
+        XCTAssertFalse(updater.canRetryServerUpdate)
+    }
+
+    func testBusyServerDefersAnEligibleAutomaticReleaseUntilTheNextPoll() async throws {
+        let url = "https://github.com/GordonBeeming/myterm/releases/download/v0.69/myterm-0.69-aarch64.dmg"
+        let hash = String(repeating: "a", count: 64)
+        let data = Data("""
+        {"tag_name":"v0.69","html_url":"https://github.com/GordonBeeming/myterm/releases/tag/v0.69",
+        "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
+        """.utf8)
+        let startup = Gate()
+        let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var attempts = 0
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
+            upgradeRoute: .native, defaults: try defaults(), now: { clock }, fetch: { _ in data },
+            serverActivation: { request in
+                switch request {
+                case .installedAtStartup:
+                    entered.continuation.yield(())
+                    await startup.wait()
+                case .download: attempts += 1
+                default: break
+                }
+                return nil
+            })
+        let synchronization = Task { await updater.confirmedServerStartup(channelChange: nil, previousServer: nil) }
+        var events = entered.stream.makeAsyncIterator()
+        _ = await events.next()
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, 0)
+        await startup.open()
+        await synchronization.value
+        clock += 60 * 60 + 1
+        await updater.checkIfDue()
+        XCTAssertEqual(attempts, 1)
+    }
+
     private func defaults() throws -> UserDefaults {
         let suite = "UpdateControllerTests.\(UUID().uuidString)"
         return try XCTUnwrap(UserDefaults(suiteName: suite))

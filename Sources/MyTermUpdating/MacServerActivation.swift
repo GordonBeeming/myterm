@@ -72,7 +72,10 @@ struct MacServerActivation {
                 owner == nil
                     ? "The interrupted update was cleared after both startup processes exited. Start the selected release or retry the update."
                     : "The interrupted update was cleared after the previous session owner exited. Start the server to use its selected release."
-            case .repair: "The server update needs repair. Keep the session owner running and retry the update with a compatible verified release."
+            case .repair:
+                owner == nil
+                    ? "The server update needs repair. Run stop --confirm-stop to stop the partial startup, then retry with a compatible verified release."
+                    : "The server update needs repair. Keep the session owner running and retry the update with a compatible verified release."
             }
         }
     }

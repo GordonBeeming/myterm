@@ -728,7 +728,9 @@ final class AppModel {
             }
             switch await updates.check() {
             case .available(let release): presentUpdateAvailable(release)
-            case .upToDate(let version): presentUpToDate(version)
+            case .upToDate(let version):
+                if updates.canRetryServerUpdate { presentUpdateDialog() }
+                else { presentUpToDate(version) }
             case .failed(let reason): errorDescription = reason
             case .idle, .checking: break
             }
@@ -800,6 +802,10 @@ final class AppModel {
             }
             return
         }
+        presentUpdateDialog(release: release)
+    }
+
+    private func presentUpdateDialog(release: AppRelease? = nil) {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 568, height: 420),
             styleMask: [.titled, .resizable], backing: .buffered, defer: false

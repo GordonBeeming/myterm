@@ -33,10 +33,18 @@ Run these commands as the account that will own the server. Use `--startup login
 
 ```bash
 installer="$app/Contents/MacOS/MyTermServerManager"
-"$installer" install --instance personal --startup manual
+installation="$("$installer" install --instance personal --startup manual)"
+manager="$(python3 -c '
+import json
+import sys
+from urllib.parse import unquote, urlsplit
+
+print(unquote(urlsplit(json.load(sys.stdin)["manager"]).path))
+' <<< "$installation")"
+printf '%s\n' "$manager"
 ```
 
-The JSON result contains the installed `manager`, `executable`, and `stateDirectory` paths and the local socket path. Use the installed manager for later commands.
+The JSON result contains the installed manager, server executable, state directory, and local socket. The example uses Python 3 to decode the manager’s file URL into a path. In each new terminal, set `manager` to the path printed by the example.
 
 ```bash
 "$manager" run --instance personal
@@ -71,10 +79,10 @@ manifest="$app/Contents/Resources/MyTermServerManifest.json"
 manager_sha="$(/usr/bin/shasum -a 256 "$installer")"
 test "${manager_sha%% *}" = "$(/usr/bin/plutil -extract managerSHA256 raw "$manifest")" &&
   /usr/bin/codesign --verify --strict -R "=$publisher and identifier \"com.gordonbeeming.myterm.server-manager\"" "$installer" &&
-  sudo -n "$installer" install --owner serveruser --instance build --startup unattended --pin 1.2.3
+  sudo -n "$installer" install --owner serveruser --instance build --startup unattended
 ```
 
-Use `--owner serveruser` on subsequent administrator commands for that instance. An unattended server starts from system launchd under the selected account. The Mac must be awake and the required storage unlocked. The installer keeps managed automatic activation disabled. An optional pin additionally requires the release to match the specified version.
+Use `--owner serveruser` on subsequent administrator commands for that instance. An unattended server starts from system launchd under the selected account. The Mac must be awake and the required storage unlocked. Managed automatic activation is disabled. To pin the instance, add `--pin VERSION` and use the version of the verified release being installed.
 
 Managed unattended startup currently supports local operation. Use of enrolled credentials in this mode requires a supported noninteractive Keychain backend. Startup fails with a credential repair message when file-backed enrollment keys are present.
 
@@ -91,7 +99,11 @@ Managed unattended startup currently supports local operation. Use of enrolled c
 | Remove the server and keep its state and keys | `uninstall --instance personal` |
 | Remove the server and erase its state and keys | `uninstall --instance personal --erase` |
 
-Run each action with the installed manager. Stop the instance before repairing an existing damaged executable. A running server can have live terminals, so stop, disable, and uninstall require `--confirm-stop` before ending them. Use the same instance name if you later erase saved state or reinstall. Reinstalling with retained keys requires the same channel and a release at least as recent as the one removed. If an erase was interrupted, run uninstall again before reinstalling.
+Use the installed manager while its payload is available. Stop the instance before repairing an existing damaged executable. A running server can have live terminals, so stop, disable, and uninstall require `--confirm-stop` before ending them.
+
+To retry an interrupted uninstall or erase state after uninstall removed the payload, use the manager from a verified release outside the instance directory. Use the original instance name. Reinstalling with retained keys requires the same channel and a release at least as recent as the one removed. Finish any interrupted erase before reinstalling.
+
+Reinstalling with retained state also preserves the prior update policy unless you pass a policy option. Use `install --reset-update-policy` to clear the previous pin and restore the default. Automatic activation is enabled for personal instances and disabled for managed instances. Pass the reset flag on its own, without `--pin` or `--no-auto-update`.
 
 ## Verification
 

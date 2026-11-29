@@ -336,8 +336,7 @@ final class LocalRustTerminalConnection: Sendable {
     private struct WriteBudget {
         var bytes = 0
         var requests = 0
-        var pendingInput = 0
-        var inputWriteFailed = false
+        var unacknowledgedInput = false
     }
 
     private static let maximumFrameLength = 65_536
@@ -629,8 +628,9 @@ final class LocalRustTerminalConnection: Sendable {
 
     func disconnect() { shutdown(descriptor, SHUT_RDWR) }
 
-    func disconnectWithPendingInput() -> Bool {
-        let uncertain = writeBudget.withLock { $0.pendingInput > 0 || $0.inputWriteFailed }
+    func disconnectWithUnacknowledgedInput() -> Bool {
+        // A successful write only confirms that the frontend socket accepted the bytes.
+        let uncertain = writeBudget.withLock { $0.unacknowledgedInput }
         disconnect()
         return uncertain
     }
@@ -650,7 +650,7 @@ final class LocalRustTerminalConnection: Sendable {
             guard budget.requests < 64, size <= Self.maximumQueuedInputBytes - budget.bytes else { return false }
             budget.requests += 1
             budget.bytes += size
-            if input { budget.pendingInput += 1 }
+            if input { budget.unacknowledgedInput = true }
             return true
         }
         guard reserved else { return false }
@@ -659,14 +659,10 @@ final class LocalRustTerminalConnection: Sendable {
                 self.writeBudget.withLock { budget in
                     budget.requests -= 1
                     budget.bytes -= size
-                    if input { budget.pendingInput -= 1 }
                 }
             }
             do { try write(self) }
-            catch {
-                if input { self.writeBudget.withLock { $0.inputWriteFailed = true } }
-                self.disconnect()
-            }
+            catch { self.disconnect() }
         }
         return true
     }

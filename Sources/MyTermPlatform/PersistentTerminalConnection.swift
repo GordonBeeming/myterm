@@ -145,7 +145,8 @@ final class PersistentTerminalConnection {
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: Result {
                     let path = try socketPath(identifier: identifier, namespace: namespace)
-                    try requestStop(path: path, environment: environment, helperURL: helperURL)
+                    try requestStop(path: path, environment: environment, helperURL: helperURL,
+                                    waitsForSocket: waitsForExit)
                     if waitsForExit { try waitForOwnershipRelease(path + ".lock") }
                 })
             }
@@ -187,20 +188,33 @@ final class PersistentTerminalConnection {
         }
     }
 
-    nonisolated private static func requestStop(path: String, environment: [String: String], helperURL: URL?) throws {
-        let deadline = Date().addingTimeInterval(1)
+    nonisolated private static func requestStop(path: String, environment: [String: String], helperURL: URL?,
+                                               waitsForSocket: Bool = false) throws {
+        let clock = ContinuousClock()
+        let socketDeadline = clock.now.advanced(by: .seconds(5))
+        var handshakeDeadline: ContinuousClock.Instant?
         var authentication: SessionHostServerAuthentication?
         while true {
             let descriptor: Int32
             do { descriptor = try SessionHostSocket.connect(path: path) }
             catch SessionHostError.system("connect", let code) where code == ENOENT || code == ECONNREFUSED {
-                return
+                guard waitsForSocket,
+                      try SessionHostSocket.ownershipIsHeld(path: path + ".lock") else { return }
+                guard clock.now < socketDeadline else {
+                    throw SessionHostError.system("wait for terminal host socket", ETIMEDOUT)
+                }
+                usleep(20_000)
+                continue
             } catch SessionHostError.disconnected {
                 // Peer credentials can disappear before connect's UID query completes too.
-                guard Date() < deadline else { throw SessionHostError.disconnected }
+                let deadline = handshakeDeadline ?? clock.now.advanced(by: .seconds(1))
+                handshakeDeadline = deadline
+                guard clock.now < deadline else { throw SessionHostError.disconnected }
                 usleep(20_000)
                 continue
             }
+            let deadline = handshakeDeadline ?? clock.now.advanced(by: .seconds(1))
+            handshakeDeadline = deadline
             do {
                 defer { close(descriptor) }
                 if authentication == nil {
@@ -219,7 +233,7 @@ final class PersistentTerminalConnection {
             } catch {
                 // An EOF from the previous app attachment can be queued just behind this
                 // accept. Wait briefly for it to drain before retrying the explicit stop.
-                guard Date() < deadline else { throw error }
+                guard clock.now < deadline else { throw error }
                 usleep(20_000)
             }
         }

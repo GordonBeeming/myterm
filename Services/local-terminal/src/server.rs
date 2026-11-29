@@ -67,11 +67,16 @@ pub struct Server {
     socket: Option<TestSocket>,
     shell: Shell,
     sessions: HashMap<Identifier, ManagedSession>,
-    used_identifiers: HashMap<Identifier, Option<String>>,
+    used_identifiers: HashMap<Identifier, Option<EndedSession>>,
     connections: BTreeMap<RawFd, Connection>,
     stopping_shells: Vec<StoppingShell>,
     descriptor_budget: usize,
     accept_retry_at: Option<Instant>,
+}
+
+struct EndedSession {
+    reason: String,
+    final_sequence: Option<u64>,
 }
 
 #[cfg(test)]
@@ -189,7 +194,7 @@ impl Server {
                     Ok(false) => {}
                     Err(error) => {
                         eprintln!("Local terminal session {id:x?} failed: {error}");
-                        self.finish_session(id, "Terminal session failed");
+                        self.finish_session(id, "Terminal session failed", None);
                         self.stopping_shells.push(session.pty.begin_stop());
                     }
                 }
@@ -204,10 +209,7 @@ impl Server {
 
     #[cfg(test)]
     fn test_listener(&self) -> RawFd {
-        if self
-            .accept_retry_at
-            .is_some_and(|retry| retry > Instant::now())
-        {
+        if !self.accepts_connections() {
             return -1;
         }
         self.socket
@@ -246,6 +248,15 @@ impl Server {
         self.connections.clear();
     }
 
+    pub fn accepts_connections(&self) -> bool {
+        self.accept_retry_at
+            .is_none_or(|retry| Instant::now() >= retry)
+    }
+
+    pub fn defer_accept(&mut self) {
+        self.accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+    }
+
     pub fn admit(&mut self, stream: UnixStream, server_pid: u32) {
         if let Err(error) = stream.set_nonblocking(true) {
             eprintln!("Could not configure local terminal client socket: {error}");
@@ -264,7 +275,7 @@ impl Server {
             Err(error) if descriptor_exhausted(&error) => {
                 // The descriptor budget normally reserves space for this queue.
                 // A lower kernel limit may still reject the connection.
-                self.accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+                self.defer_accept();
                 eprintln!("Local terminal listener is temporarily out of descriptors: {error}");
             }
             Err(error) => eprintln!("Could not initialize local terminal client: {error}"),
@@ -277,7 +288,7 @@ impl Server {
             if self.accept_retry_at.is_none() {
                 eprintln!("Local terminal listener is temporarily out of descriptors: {error}");
             }
-            self.accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+            self.defer_accept();
             return Ok(());
         }
         if retryable(&error) || error.kind() == io::ErrorKind::ConnectionAborted {
@@ -485,9 +496,14 @@ impl Server {
         } else {
             None
         };
-        if after.is_some() {
-            if let Some(Some(reason)) = self.used_identifiers.get(&id) {
-                return Err(io::Error::other(reason.clone()));
+        if let Some(after) = after {
+            if let Some(Some(ended)) = self.used_identifiers.get(&id) {
+                // The owner retains exit metadata, but releases the output ring with the PTY.
+                return Err(io::Error::other(if ended.final_sequence == Some(after) {
+                    ended.reason.as_str()
+                } else {
+                    REPLAY_GAP
+                }));
             }
         }
         let session = self
@@ -623,10 +639,12 @@ impl Server {
     }
 
     fn stop_session(&mut self, client: &mut Connection, id: Identifier) {
+        let mut final_sequence = None;
         if let Some(session) = self.sessions.remove(&id) {
+            final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
             self.stopping_shells.push(session.pty.begin_stop());
         }
-        self.finish_session(id, "Terminal session stopped");
+        self.finish_session(id, "Terminal session stopped", final_sequence);
         client.end("Terminal session stopped");
     }
 
@@ -779,7 +797,12 @@ impl Server {
         if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 || status.is_some() {
             let drained = self.read_output(id, session)?;
             if let Some(status) = status.filter(|_| drained) {
-                self.finish_session(id, &format!("Terminal shell ended ({status})"));
+                let final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
+                self.finish_session(
+                    id,
+                    &format!("Terminal shell ended ({status})"),
+                    final_sequence,
+                );
                 return Ok(false);
             }
         }
@@ -885,9 +908,12 @@ impl Server {
         })
     }
 
-    fn finish_session(&mut self, id: Identifier, message: &str) {
+    fn finish_session(&mut self, id: Identifier, message: &str, final_sequence: Option<u64>) {
         if let Some(ended) = self.used_identifiers.get_mut(&id) {
-            *ended = Some(message.to_owned());
+            *ended = Some(EndedSession {
+                reason: message.to_owned(),
+                final_sequence,
+            });
         }
         for client in self.active_attachments(id) {
             client.end(message);

@@ -447,9 +447,19 @@ final class UpdateController {
         case .recover: break
         case .download, .installed, .installedAtStartup, .confirmedChannel: await serverStartupRecovery?.value
         }
-        guard let serverActivation, !serverActivationInFlight else { return }
+        guard let serverActivation else { return }
+        if case .download(let release, automatic: true) = request {
+            guard automaticallyChecks, selectedChannel == installedChannel,
+                  release.channel == installedChannel, installation != .running,
+                  release.version != skippedVersion,
+                  release.tag != defaults.string(forKey: Self.completedServerReleaseKey) else { return }
+            if serverActivationInFlight {
+                deferServerUpdate(release)
+                return
+            }
+        }
+        guard !serverActivationInFlight else { return }
         serverActivationInFlight = true
-        retryServerActivation = nil
         defer { serverActivationInFlight = false }
         let release: AppRelease?
         if case .download(let download, _) = request { release = download }
@@ -462,6 +472,7 @@ final class UpdateController {
         do {
             if let status = try await serverActivation(request) {
                 serverUpdateStatus = status
+                retryServerActivation = nil
                 if let release { completeServerUpdate(release) }
             } else if let release {
                 deferServerUpdate(release)

@@ -36,7 +36,7 @@ if [[ "$BUNDLE_ID" == com.gordonbeeming.myterm ]]; then
   [[ -x "$MANAGER" ]]
   verify_runtime_signature "$MANAGER" "$BUNDLE_ID.server-manager"
   [[ "$(plutil -extract MyTermServerManifestVersion raw "$INFO_PLIST")" == 1 ]]
-  [[ "$(plutil -extract schema raw "$MANIFEST")" == 1 ]]
+  [[ "$(plutil -extract schema raw -expect integer "$MANIFEST")" == 1 ]]
   [[ "$(plutil -extract version raw "$MANIFEST")" == "$(plutil -extract CFBundleShortVersionString raw "$INFO_PLIST")" ]]
   [[ "$(plutil -extract build raw "$MANIFEST")" == "$(plutil -extract CFBundleVersion raw "$INFO_PLIST")" ]]
   [[ "$(plutil -extract channel raw "$MANIFEST")" == "$(plutil -extract MyTermReleaseChannel raw "$INFO_PLIST")" ]]
