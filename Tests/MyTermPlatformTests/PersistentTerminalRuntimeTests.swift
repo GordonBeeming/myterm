@@ -44,16 +44,16 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
             workingDirectory: FileManager.default.temporaryDirectory, environment: environment,
             continuityIdentifier: identifier, continuityDirectory: namespace, continuityHelperURL: helper
         )) as? SwiftTermTerminalSession)
-        let migrationNotice = expectation(description: "the terminal reports that the legacy helper is still serving it")
+        let attached = expectation(description: "the terminal attaches to the legacy helper")
         session.onEvent = { event in
-            if case .runtimeNotice(let message) = event, message.contains("previous terminal host") {
-                migrationNotice.fulfill()
-            }
+            if case .transportAttached = event { attached.fulfill() }
+            if case .runtimeNotice(let message) = event { XCTFail("Unexpected attachment notice: \(message)") }
             if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
         }
         try session.start()
-        await fulfillment(of: [migrationNotice], timeout: 8)
+        await fulfillment(of: [attached], timeout: 8)
         XCTAssertTrue(session.isRunning)
+        XCTAssertTrue(session.usesPreviousLocalServer)
         XCTAssertTrue(session.survivesApplicationTermination)
         XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: "codex"),
                        "A legacy terminal with an unrelated foreground job must stay on its owner")

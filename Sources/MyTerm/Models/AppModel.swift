@@ -787,7 +787,7 @@ final class AppModel {
 
     var previousLocalServerTerminalCount: Int {
         #if DEBUG || MYTERM_RUST_WORKSPACES
-        _ = terminalNotices
+        _ = stateVersion
         return terminalSessions.values.filter { ($0 as? SwiftTermTerminalSession)?.usesPreviousLocalServer == true }.count
         #else
         return 0
@@ -3013,6 +3013,7 @@ final class AppModel {
             }
             open(url, in: workspaceID, besideTabID: tabID, paneID: tab.paneID)
         case .failed(let error):
+            stateVersion += 1
             presentTerminalNotice(error.localizedDescription, kind: .error, sessionID: sessionID)
             companionHost.sessionEnded(
                 sessionID: sessionID,
@@ -3022,6 +3023,7 @@ final class AppModel {
                 message: error.localizedDescription
             )
         case .transportAttached:
+            stateVersion += 1
             if terminalNotices[sessionID]?.kind == .reconnecting { dismissTerminalNotice(sessionID: sessionID) }
             guard let remote = terminalSessions[sessionID] as? any TerminalRemoteSession else { return }
             companionHost.observe(session: remote, workspaceID: workspaceID, groupID: tabGroupID,
@@ -3039,6 +3041,7 @@ final class AppModel {
         case .initialCommandSentAfterDelay:
             dismissTerminalNotice(sessionID: sessionID)
         case .processTerminated(let exitCode):
+            stateVersion += 1
             if let exitCode, exitCode != 0 {
                 presentTerminalNotice("Terminal exited with status \(exitCode).", kind: .error, sessionID: sessionID)
             }

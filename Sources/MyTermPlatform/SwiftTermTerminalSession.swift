@@ -458,7 +458,6 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 case .success(let connection):
                     try adoptLegacyWorkspaceConnection(connection)
                     onEvent?(.transportAttached)
-                    onEvent?(.runtimeNotice("This terminal is still running on the previous terminal host. New terminals use the handoff-capable MyTerm server."))
                 case .failure(PersistentTerminalConnection.AttachError.noExistingHost):
                     try startNewProcess(runInitialCommand: true)
                 case .failure(let error):
@@ -691,12 +690,6 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
                 if attached.launched, startupToken == nil, (!runInitialCommand || configuration.initialCommand == nil) {
                     onEvent?(.idleShellStarted)
-                } else if selection.route == nil && !attached.launched {
-                    let migration = "This terminal is still running on the previous MyTerm server. New terminals use the handoff-capable server."
-                    let notice = attached.state.checkpoint == nil
-                        ? migration + " The previous server can only stream new output to this view."
-                        : migration
-                    onEvent?(.runtimeNotice(notice))
                 }
             } catch {
                 guard pendingStartDisposition == .attach else { return }
