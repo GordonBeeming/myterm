@@ -31,13 +31,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     public var activeForegroundProcessName: String? {
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
-            guard isRunning, let shellPID = rustShellPID else { return nil }
-            var info = proc_bsdinfo()
-            let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(shellPID, PROC_PIDTBSDINFO, 0, &info, expected) == expected,
-                  let foreground = pid_t(exactly: info.e_tpgid), foreground > 0,
-                  foreground != getpgid(shellPID) else { return nil }
-            return Self.processGroupName(foreground)
+            return rustForegroundProcess()?.name
         }
         #endif
         if persistentConnection != nil {
@@ -68,6 +62,42 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             as: UTF8.self
         )
     }
+
+    #if DEBUG || MYTERM_RUST_WORKSPACES
+    private func rustForegroundProcess() -> (name: String, pid: pid_t)? {
+        guard isRunning, let shellPID = rustShellPID else { return nil }
+        var info = proc_bsdinfo()
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(shellPID, PROC_PIDTBSDINFO, 0, &info, expected) == expected,
+              let foreground = pid_t(exactly: info.e_tpgid), foreground > 0,
+              foreground != getpgid(shellPID) else { return nil }
+        return Self.rustForegroundProcess(group: foreground)
+    }
+
+    /// A shell wrapper can lead the foreground group while its agent child owns the input.
+    private static func rustForegroundProcess(group: pid_t) -> (name: String, pid: pid_t) {
+        let leader = processGroupName(group)
+        if isVersionedClaude(name: leader, pid: group) { return ("claude", group) }
+        guard ["sh", "bash", "zsh", "fish"].contains(leader) else { return (leader, group) }
+
+        let stride = MemoryLayout<pid_t>.stride
+        var members = [pid_t](repeating: 0, count: 64)
+        let written = members.withUnsafeMutableBytes {
+            proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(group), $0.baseAddress, Int32($0.count))
+        }
+        guard written > 0, Int(written) < members.count * stride else { return (leader, group) }
+        for pid in members.prefix(Int(written) / stride) where pid > 0 && pid != group && getpgid(pid) == group {
+            let name = processGroupName(pid)
+            if CodexLauncher(rawValue: name) != nil { return (name, pid) }
+            if name == "claude" || isVersionedClaude(name: name, pid: pid) { return ("claude", pid) }
+        }
+        return (leader, group)
+    }
+
+    private static func isVersionedClaude(name: String, pid: pid_t) -> Bool {
+        name.first?.isNumber == true && name.contains(".") && ClaudeProcessConfiguration.isClaudeProcess(pid)
+    }
+    #endif
 
     public var foregroundClaudeConfiguration: ClaudeConfiguration? {
         guard isRunning else { return nil }
@@ -125,6 +155,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private var lastReportedWorkingDirectory: URL?
     private var foregroundProcessTimer: Timer?
     private var lastReportedForegroundProcessName: String?
+    private var lastReportedForegroundProcessID: pid_t?
     private var didTerminate = false
     private var startupToken: String?
     private var startupReadinessTimer: Timer?
@@ -853,6 +884,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// holds an agent. The shell coming back to the front is the one signal that survives a kill.
     private func startForegroundProcessPolling() {
         lastReportedForegroundProcessName = nil
+        lastReportedForegroundProcessID = nil
         pollForegroundProcess()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollForegroundProcess() }
@@ -863,9 +895,22 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     private func pollForegroundProcess() {
         guard isRunning else { return }
-        let name = activeForegroundProcessName
-        guard name != lastReportedForegroundProcessName else { return }
+        let name: String?
+        var processID: pid_t? = nil
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if rustWorkspace != nil {
+            let process = rustForegroundProcess()
+            name = process?.name
+            processID = process?.pid
+        } else {
+            name = activeForegroundProcessName
+        }
+        #else
+        name = activeForegroundProcessName
+        #endif
+        guard name != lastReportedForegroundProcessName || processID != lastReportedForegroundProcessID else { return }
         lastReportedForegroundProcessName = name
+        lastReportedForegroundProcessID = processID
         onEvent?(.foregroundProcessChanged(name))
     }
 

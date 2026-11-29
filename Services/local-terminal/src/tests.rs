@@ -662,7 +662,7 @@ fn real_pty_checkpoint_preserves_the_shell_and_the_server_alone_replies() -> io:
     let gate = server.path.with_file_name("resume");
     let script = r#"
         /bin/stty raw -echo
-        printf 'original\033[?1049h\033[Halternate\033[6'
+        printf 'original\033[?1049h\033[H\033[<u\033[>5u\033[>4;2malternate\033[6'
         while [ ! -e "$1" ]; do /bin/sleep 0.02; done
         printf n
         reply=$(/bin/dd bs=1 count=7 2>/dev/null)
@@ -707,6 +707,7 @@ fn real_pty_checkpoint_preserves_the_shell_and_the_server_alone_replies() -> io:
     let value: serde_json::Value = serde_json::from_slice(&checkpoint)?;
     assert_eq!(value["sequence"], sequence);
     assert_eq!(value["state"]["alternateActive"], true);
+    assert_eq!(value["state"]["keyboard"][1]["flags"], 5);
     assert_eq!(value["pending"], serde_json::json!([27, 91, 54]));
 
     // The shell finishes its query before the new client acknowledges import.

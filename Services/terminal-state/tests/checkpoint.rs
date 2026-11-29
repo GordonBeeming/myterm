@@ -71,6 +71,16 @@ fn checkpoint_preserves_osc8_hyperlink_parameters() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn checkpoint_keeps_live_screen_when_modify_other_keys_is_enabled(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut terminal = TerminalState::new(GEOMETRY)?;
+    terminal.advance(b"\x1b[>4;2magent")?;
+    let snapshot: Value = from_slice(&terminal.checkpoint(1)?)?;
+    assert_eq!(first_cell(&snapshot, "normal")?, b'a');
+    Ok(())
+}
+
+#[test]
 fn unrepresented_palette_rejects_export_without_stopping_terminal(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = TerminalState::new(GEOMETRY)?;

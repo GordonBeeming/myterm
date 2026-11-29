@@ -1894,7 +1894,7 @@
                  self.cursor = Default::default();
 --- /dev/null
 +++ b/term/src/terminalstate/prototype-checkpoint.rs
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,368 @@
 +use base64::Engine;
 +use std::convert::TryFrom;
 +use serde_json::{json, Value as BridgeValue};
@@ -2219,8 +2219,9 @@
 +        let normal_positions = self.prototype_kitty_positions(false);
 +        let alternate_positions = self.prototype_kitty_positions(true);
 +        let kitty = self.kitty_img.prototype_checkpoint(omitted, &normal_positions, &alternate_positions)?;
-+        anyhow::ensure!(!self.reverse_video_mode && !self.enable_conpty_quirks
-+            && self.modify_other_keys.is_none() && !self.dec_ansi_mode
++        // The checkpoint projects the display. Modified xterm keys only affect WezTerm's
++        // key encoder. The server forwards raw input, and SwiftTerm ignores this mode.
++        anyhow::ensure!(!self.reverse_video_mode && !self.enable_conpty_quirks && !self.dec_ansi_mode
 +            && self.unicode_version_stack.is_empty() && self.bidi_enabled.is_none()
 +            && self.bidi_hint.is_none(), "unsupported extended terminal state");
 +        anyhow::ensure!(self.pen.hyperlink().is_none(), "unsupported open hyperlink");

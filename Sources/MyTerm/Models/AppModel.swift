@@ -132,6 +132,8 @@ final class AppModel {
     var isAgentNotificationsPresented = false
     var isSessionJumpPresented = false
     var recentSessionTabIDs: [TabID] = []
+    private(set) var lastFocusedTerminalTabs: [WorkspaceID: TabID] = [:]
+    @ObservationIgnored private let terminalStatusFocusURL: URL
     var isSessionInboxPresented = false
     var isTerminalSnippetsPresented = false {
         didSet {
@@ -235,6 +237,21 @@ final class AppModel {
         }
         let loadedStore = try WorkspaceStore(persistenceURL: persistenceURL)
         store = loadedStore
+        let focusURL = continuityDirectory.appending(path: "workspace-terminal-focus.json", directoryHint: .notDirectory)
+        terminalStatusFocusURL = focusURL
+        if FileManager.default.fileExists(atPath: focusURL.path) {
+            do {
+                let data = try Data(contentsOf: focusURL)
+                let savedTabs = try JSONDecoder().decode([WorkspaceID: TabID].self, from: data)
+                let workspacesByID = Dictionary(uniqueKeysWithValues: loadedStore.workspaces.map { ($0.id, $0) })
+                lastFocusedTerminalTabs = savedTabs.filter { workspaceID, tabID in
+                    workspacesByID[workspaceID]?.allTabs.contains { $0.id == tabID && $0.terminalSession != nil } == true
+                }
+            } catch {
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "workspace-focus")
+                    .notice("Could not read the remembered terminal selection: \(error.localizedDescription, privacy: .private)")
+            }
+        }
         var completedInitialization = false
         defer { if !completedInitialization { loadedStore.abandonPersistence() } }
         agentInboxURL = persistenceURL.deletingLastPathComponent()
@@ -1899,6 +1916,7 @@ final class AppModel {
         to destinationTabGroupID: TabGroupID,
         at index: Int? = nil
     ) -> TabMovementResult {
+        let previous = store.workspaces.first { $0.id == workspaceID }
         do {
             _ = try store.moveTab(
                 workspaceID: workspaceID,
@@ -1907,6 +1925,7 @@ final class AppModel {
                 to: destinationTabGroupID,
                 at: index
             )
+            rememberDepartingTerminal(in: previous)
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: destinationTabGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
@@ -1954,6 +1973,7 @@ final class AppModel {
         beside targetTabGroupID: TabGroupID,
         edge: PaneEdge
     ) -> TabMovementResult {
+        let previous = store.workspaces.first { $0.id == workspaceID }
         do {
             guard let createdGroupID = try store.moveTabToNewGroup(
                 workspaceID: workspaceID,
@@ -1966,6 +1986,7 @@ final class AppModel {
                 errorDescription = message
                 return .failed(message: message)
             }
+            rememberDepartingTerminal(in: previous)
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: createdGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
@@ -2748,9 +2769,14 @@ final class AppModel {
                 forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
             }
         case .foregroundProcessChanged(let name):
-            foregroundAgentTabs[tabID] = name.flatMap {
+            let identity = name.flatMap {
                 AgentIdentity(agentName: $0 == CodexLauncher.statusline.rawValue ? "codex" : $0)
             }
+            foregroundAgentTabs[tabID] = identity
+            updateForegroundClaudeAccount(
+                identity == .claude ? terminalSessions[sessionID]?.foregroundClaudeConfiguration : nil,
+                forTab: tabID
+            )
             // The shell back in front of a pane that held an agent means the agent left without
             // its own hook saying so. Everything that hook would have retired is retired here.
             guard name == nil, liveAgentTabs[tabID] != nil else { return }
@@ -3348,11 +3374,29 @@ final class AppModel {
     }
 
     func perform(_ action: () throws -> Void) {
+        let previousWorkspace = store.selectedWorkspace
         do {
             try action()
+            rememberDepartingTerminal(in: previousWorkspace)
             stateVersion += 1
         } catch {
             present(error)
+        }
+    }
+
+    private func rememberDepartingTerminal(in previous: Workspace?) {
+        guard let previous, let tab = previous.selectedTab, tab.terminalSession != nil,
+              lastFocusedTerminalTabs[previous.id] != tab.id,
+              let current = store.workspaces.first(where: { $0.id == previous.id }),
+              current.selectedTabID != tab.id || store.selectedWorkspaceID != previous.id,
+              current.groupID(containing: tab.id) != nil else { return }
+        lastFocusedTerminalTabs[previous.id] = tab.id
+        guard !store.isPersistenceSuspended else { return }
+        do {
+            try JSONEncoder().encode(lastFocusedTerminalTabs).write(to: terminalStatusFocusURL, options: .atomic)
+        } catch {
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "workspace-focus")
+                .notice("Could not save the remembered terminal selection: \(error.localizedDescription, privacy: .private)")
         }
     }
 
