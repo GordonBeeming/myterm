@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import beta_release
 
 SHA = "a" * 40
-VERSION = "0.0.123"
+VERSION = "1.3.0"
 TAG = f"v{VERSION}-beta"
 DIGEST = hashlib.sha256(b"fixture").hexdigest()
 BATCH = dict(sha=SHA, version=VERSION, tag=TAG, build="1007", run_id="1234", sha256=DIGEST)
@@ -28,13 +28,23 @@ def release(draft=False, assets=None, batch=None):
 
 
 class BetaReleaseTests(unittest.TestCase):
-    def test_beta_series_keep_assigned_snapshot_versions(self):
-        for count, version in (
-            (138, "0.0.138"), (139, "0.1.0"), (140, "0.1.1"), (141, "0.1.2"),
-            (142, "0.1.3"), (143, "1.0.0"), (144, "1.0.1"),
-        ):
-            with self.subTest(count=count), patch.object(beta_release, "git", return_value=str(count)):
-                self.assertEqual(beta_release.beta_version(SHA), version)
+    def test_first_new_snapshot_uses_the_minor_after_stable(self):
+        with patch.object(beta_release, "git", return_value=""), \
+                patch.object(beta_release, "github", return_value={"tag_name": "v1.2"}):
+            self.assertEqual(beta_release.beta_version(SHA), "1.3.0")
+
+    def test_stable_hotfix_keeps_incrementing_the_existing_beta_series(self):
+        tags = "v1.3.2-beta\nv1.3.10-beta\nv1.3.example-beta"
+        with patch.object(beta_release, "git", side_effect=["", tags]) as git, \
+                patch.object(beta_release, "github", return_value={"tag_name": "v1.2.1"}):
+            self.assertEqual(beta_release.beta_version(SHA), "1.3.11")
+            self.assertEqual(git.call_args.args, ("tag", "--list", "v1.3.*-beta"))
+
+    def test_existing_snapshot_keeps_its_version_when_stable_advances(self):
+        with patch.object(beta_release, "git", return_value="v1.0.3-beta"), \
+                patch.object(beta_release, "github") as api:
+            self.assertEqual(beta_release.beta_version(SHA), "1.0.3")
+            api.assert_not_called()
 
     def test_dispatch_accepts_the_api_no_content_response(self):
         """Workflow dispatch returns HTTP 204 rather than the JSON used by other endpoints."""
@@ -46,10 +56,11 @@ class BetaReleaseTests(unittest.TestCase):
 
     def test_source_reserves_its_immutable_tag_before_building(self):
         """Late workflow edits must not require a broader publishing token."""
-        with patch.object(beta_release, "git", side_effect=[SHA, "123"]), \
+        with patch.object(beta_release, "git", side_effect=[SHA, "", ""]), \
                 patch.object(beta_release, "verify_tag", side_effect=[False, True]), \
                 patch.object(beta_release, "github", side_effect=[
-                    {"object": {"sha": SHA}}, {"commit": {"verification": {"verified": True}}}, {}]) as api:
+                    {"object": {"sha": SHA}}, {"commit": {"verification": {"verified": True}}},
+                    {"tag_name": "v1.2"}, {}]) as api:
             self.assertEqual(beta_release.reserve_source(), (SHA, VERSION, TAG))
             self.assertEqual(api.call_args.args, ("git/refs", {"ref": f"refs/tags/{TAG}", "sha": SHA}))
 
@@ -65,11 +76,11 @@ class BetaReleaseTests(unittest.TestCase):
     def test_workflow_change_racing_tag_creation_skips_before_building(self):
         """A permission race must not spend platform builds on an obsolete workflow snapshot."""
         error = urllib.error.HTTPError("https://api.github.com", 403, "workflow scope", {}, None)
-        with patch.object(beta_release, "git", side_effect=[SHA, "123"]), \
+        with patch.object(beta_release, "git", side_effect=[SHA, "", ""]), \
                 patch.object(beta_release, "verify_tag", return_value=False), \
                 patch.object(beta_release, "github", side_effect=[
                     {"object": {"sha": SHA}}, {"commit": {"verification": {"verified": True}}},
-                    error, {"object": {"sha": "b" * 40}}]):
+                    {"tag_name": "v1.2"}, error, {"object": {"sha": "b" * 40}}]):
             self.assertIsNone(beta_release.reserve_source())
 
     def test_stale_events_dispatch_current_main_without_starting_platforms(self):
@@ -113,7 +124,7 @@ class BetaReleaseTests(unittest.TestCase):
 
     def test_prepare_rejects_a_mismatched_tag_before_platform_outputs(self):
         """Release target_commitish cannot prove the actual Git tag identity."""
-        with patch.object(beta_release, "git", side_effect=[SHA, "123"]), \
+        with patch.object(beta_release, "git", side_effect=[SHA, f"v{VERSION}-beta"]), \
                 patch.object(beta_release, "github", side_effect=[
                     {"object": {"sha": SHA}}, {"commit": {"verification": {"verified": True}}},
                     {"object": {"type": "commit", "sha": "b" * 40}}]), \
@@ -129,7 +140,7 @@ class BetaReleaseTests(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_RUN_NUMBER": "8",
                                          "GITHUB_RUN_ID": "5678", "GITHUB_EVENT_NAME": "workflow_dispatch",
                                          "REBUILD_COMPANION": "true", "REQUESTED_SOURCE_SHA": SHA}), \
-                    patch.object(beta_release, "git", side_effect=["", "123"]) as git, \
+                    patch.object(beta_release, "git", side_effect=["", f"v{VERSION}-beta"]) as git, \
                     patch.object(beta_release, "github", return_value={"commit": {"verification": {"verified": True}}}), \
                     patch.object(beta_release, "find_release", return_value=release()), \
                     patch.object(beta_release, "verify_tag"):

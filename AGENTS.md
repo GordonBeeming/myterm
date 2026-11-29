@@ -1,5 +1,9 @@
 # MyTerm
 
+## Product design principle
+
+Choose the safest default that keeps the user's workflow seamless and predictable. Preserve their work and keep routine maintenance automatic when MyTerm can verify that it will preserve their state. When safety is uncertain, keep the user's work running and ask for a decision only when it matters.
+
 ## Agent skills
 
 ### Issue tracker
