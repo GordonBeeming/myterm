@@ -38,6 +38,28 @@ final class AgentIdentityLookupTests: XCTestCase {
         XCTAssertEqual(reopened.workspaceStatusTerminal(for: workspace.id), terminal)
     }
 
+    func testDraggingBrowserToNewPaneKeepsDepartingTerminalInWorkspaceStatus() throws {
+        let model = try makeModel()
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.focusedTabGroup)
+        let terminal = try model.store.addTerminalTab(
+            to: workspace.id, tabGroupID: group.id, selectsCreatedTab: false
+        )
+        let browser = try model.store.addBrowserTab(
+            to: workspace.id, tabGroupID: group.id,
+            url: XCTUnwrap(URL(string: "https://example.test")), selectsCreatedTab: false
+        )
+        model.selectTab(terminal, in: group.id, focusContent: false)
+
+        let result = model.moveTabToNewGroup(
+            sourceTabGroupID: group.id, tabID: browser, beside: group.id, edge: .right
+        )
+
+        guard case .moved = result else { return XCTFail("Browser tab did not move") }
+        XCTAssertEqual(model.selectedWorkspace.selectedTabID, browser)
+        XCTAssertEqual(model.workspaceStatusTerminal(for: workspace.id), terminal)
+    }
+
     func testSavedSessionHasNoIdentityUntilLiveReportAndLosesItOnExit() throws {
         for identity in AgentIdentity.allCases {
             let model = try makeModel()

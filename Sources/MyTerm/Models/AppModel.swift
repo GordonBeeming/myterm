@@ -1916,6 +1916,7 @@ final class AppModel {
         to destinationTabGroupID: TabGroupID,
         at index: Int? = nil
     ) -> TabMovementResult {
+        let previous = store.workspaces.first { $0.id == workspaceID }
         do {
             _ = try store.moveTab(
                 workspaceID: workspaceID,
@@ -1924,6 +1925,7 @@ final class AppModel {
                 to: destinationTabGroupID,
                 at: index
             )
+            rememberDepartingTerminal(in: previous)
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: destinationTabGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
@@ -1971,6 +1973,7 @@ final class AppModel {
         beside targetTabGroupID: TabGroupID,
         edge: PaneEdge
     ) -> TabMovementResult {
+        let previous = store.workspaces.first { $0.id == workspaceID }
         do {
             guard let createdGroupID = try store.moveTabToNewGroup(
                 workspaceID: workspaceID,
@@ -1983,6 +1986,7 @@ final class AppModel {
                 errorDescription = message
                 return .failed(message: message)
             }
+            rememberDepartingTerminal(in: previous)
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: createdGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
@@ -3373,23 +3377,26 @@ final class AppModel {
         let previousWorkspace = store.selectedWorkspace
         do {
             try action()
-            if let tab = previousWorkspace.selectedTab, tab.terminalSession != nil,
-               lastFocusedTerminalTabs[previousWorkspace.id] != tab.id,
-               store.selectedWorkspaceID != previousWorkspace.id || store.selectedWorkspace.selectedTabID != tab.id,
-               store.workspaces.first(where: { $0.id == previousWorkspace.id })?.groupID(containing: tab.id) != nil {
-                lastFocusedTerminalTabs[previousWorkspace.id] = tab.id
-                if !store.isPersistenceSuspended {
-                    do {
-                        try JSONEncoder().encode(lastFocusedTerminalTabs).write(to: terminalStatusFocusURL, options: .atomic)
-                    } catch {
-                        Logger(subsystem: "com.gordonbeeming.myterm", category: "workspace-focus")
-                            .notice("Could not save the remembered terminal selection: \(error.localizedDescription, privacy: .private)")
-                    }
-                }
-            }
+            rememberDepartingTerminal(in: previousWorkspace)
             stateVersion += 1
         } catch {
             present(error)
+        }
+    }
+
+    private func rememberDepartingTerminal(in previous: Workspace?) {
+        guard let previous, let tab = previous.selectedTab, tab.terminalSession != nil,
+              lastFocusedTerminalTabs[previous.id] != tab.id,
+              let current = store.workspaces.first(where: { $0.id == previous.id }),
+              current.selectedTabID != tab.id || store.selectedWorkspaceID != previous.id,
+              current.groupID(containing: tab.id) != nil else { return }
+        lastFocusedTerminalTabs[previous.id] = tab.id
+        guard !store.isPersistenceSuspended else { return }
+        do {
+            try JSONEncoder().encode(lastFocusedTerminalTabs).write(to: terminalStatusFocusURL, options: .atomic)
+        } catch {
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "workspace-focus")
+                .notice("Could not save the remembered terminal selection: \(error.localizedDescription, privacy: .private)")
         }
     }
 
