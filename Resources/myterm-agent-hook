@@ -16,7 +16,7 @@ report_agent() {
   # Grok also loads Claude's settings; only its dedicated MyTerm hooks report it.
   if [ -n "${GROK_HOOK_EVENT:-}" ] && [ "$agent" != grok ]; then return 0; fi
   captured=''
-  if [ "$agent" = antigravity ] || [ "$activity" = working ] || [ "$activity" = finished ]; then
+  if [ "$agent" = antigravity ] || [ "$activity" = working ] || [ "$activity" = finished ] || [ "$activity" = ready ]; then
     captured=${MYTERM_AGENT_CAPTURE_TIME:-}
     if [ "$activity" != status ] && [ -z "$captured" ]; then
       captured=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.9f", clock_gettime(CLOCK_MONOTONIC)')

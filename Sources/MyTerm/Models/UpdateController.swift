@@ -471,7 +471,7 @@ final class UpdateController {
         else { release = nil }
         switch request {
         case .recover: break
-        case .restart: serverUpdateStatus = "Restarting the local server frontend…"
+        case .restart: serverUpdateStatus = "Restarting the local server…"
         case .download, .installed, .confirmedChannel: serverUpdateStatus = "Preparing the local server update…"
         case .installedAtStartup: break
         }

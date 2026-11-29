@@ -240,6 +240,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 self?.receiveShellReadiness(token)
             }
         }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        terminal.onShellPrompt = { [weak self] in
+            guard let self, self.lastTerminalSubmission?.revision == self.terminalInputRevision,
+                  self.canAutomaticallyMovePreviousServer(agent: nil) else { return }
+            self.onEvent?(.shellPromptReady(inputRevision: self.terminalInputRevision))
+        }
+        #endif
         terminal.autoresizingMask = [.width, .height]
         terminal.apply(runtimeConfiguration: configuration.runtimeConfiguration)
         if let restoredOutput = configuration.restoredOutput {
@@ -553,12 +560,19 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         usesPreviousLocalServer && !isStarting && !remoteControllerActive
     }
 
-    public func canAutomaticallyMovePreviousServer(agent: String) -> Bool {
+    public func canAutomaticallyMovePreviousServer(agent: String?) -> Bool {
         guard canMoveToCurrentLocalServer, let shell = attachedShellPID else { return false }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let shellGroup = getpgid(shell)
         guard proc_pidinfo(shell, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              let foreground = pid_t(exactly: info.e_tpgid), foreground > 0, foreground != getpgid(shell) else { return false }
+              let foreground = pid_t(exactly: info.e_tpgid), foreground > 0, shellGroup > 0 else { return false }
+        guard let agent else {
+            // A process that replaced the shell with exec can still have its PID and group.
+            return foreground == shellGroup && ["zsh", "bash", "fish", "sh"].contains(Self.processGroupName(shell))
+                && Self.childProcesses(of: shell) == []
+        }
+        guard foreground != shellGroup else { return false }
         let owner = Self.rustForegroundProcess(group: foreground)
         guard owner.name == agent || (agent == "codex" && CodexLauncher(rawValue: owner.name) != nil) else { return false }
 
@@ -566,17 +580,22 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // agent can still own background work after an agent reports an idle prompt.
         var parent = shell
         for _ in 0..<16 {
-            var children = [pid_t](repeating: 0, count: 2)
-            errno = 0
-            let count = children.withUnsafeMutableBytes {
-                proc_listchildpids(parent, $0.baseAddress, Int32($0.count))
-            }
-            guard errno == 0 else { return false }
-            if parent == owner.pid { return count == 0 && getpgid(parent) == foreground }
-            guard count == 1, children[0] > 0, getpgid(children[0]) == foreground else { return false }
-            parent = children[0]
+            guard let children = Self.childProcesses(of: parent) else { return false }
+            if parent == owner.pid { return children.isEmpty && getpgid(parent) == foreground }
+            guard children.count == 1, let child = children.first, child > 0, getpgid(child) == foreground else { return false }
+            parent = child
         }
         return false
+    }
+
+    private static func childProcesses(of parent: pid_t) -> [pid_t]? {
+        var children = [pid_t](repeating: 0, count: 2)
+        errno = 0
+        let count = children.withUnsafeMutableBytes {
+            proc_listchildpids(parent, $0.baseAddress, Int32($0.count))
+        }
+        guard errno == 0, count >= 0, count < children.count else { return nil }
+        return Array(children.prefix(Int(count)))
     }
 
     public func setLegacyMigrationInputFenced(_ fenced: Bool) {
@@ -1724,6 +1743,7 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     var onOpenWebURL: ((URL) -> Void)?
     var onContentChanged: (() -> Void)?
     var onAgentActivity: ((AgentActivityReport) -> Void)?
+    var onShellPrompt: (() -> Void)?
     var onShellReady: ((String) -> Void)?
     var onRawOutput: ((Data) -> Void)?
     var currentWorkingDirectory: URL?
@@ -1779,6 +1799,11 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     }
 
     private func installAgentActivityHandler() {
+        getTerminal().registerOscHandler(code: 133) { [weak self] payload in
+            // FinalTerm's B marker ends the prompt and starts the editable command line.
+            guard String(bytes: payload, encoding: .utf8)?.split(separator: ";").first == "B" else { return }
+            self?.onShellPrompt?()
+        }
         getTerminal().registerOscHandler(code: 7338) { [weak self] payload in
             guard let token = String(bytes: payload, encoding: .utf8) else { return }
             self?.onShellReady?(token)

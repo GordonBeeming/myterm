@@ -50,3 +50,12 @@ fi
 if (( $+functions[_myterm_register_readiness] )); then
   precmd_functions+=( _myterm_register_readiness )
 fi
+
+if [[ -n ${MYTERM_PANE_ID:-} && -o interactive && -o zle ]]; then
+  _myterm_prompt_ready() {
+    [[ $CONTEXT == start ]] || return 0
+    builtin printf '\033]133;B\007'
+  }
+  autoload -Uz add-zle-hook-widget
+  add-zle-hook-widget line-init _myterm_prompt_ready
+fi

@@ -57,6 +57,8 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertTrue(session.survivesApplicationTermination)
         XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: "codex"),
                        "A legacy terminal with an unrelated foreground job must stay on its owner")
+        XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: nil),
+                       "A foreground job is not a shell waiting at its prompt")
         let revision = session.terminalInputRevision
         try session.sendRemoteInput(Data(" ".utf8), generation: session.remoteGeneration)
         XCTAssertEqual(session.terminalInputRevision, revision + 1)
@@ -74,6 +76,60 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertTrue(hosts.allSatisfy(\.isRunning))
         XCTAssertFalse(try engine.hasSavedSelection(paneID: identifier))
         session.detach()
+    }
+
+    @MainActor
+    func testLegacyShellPromptIsReportedOnlyAfterObservedInput() async throws {
+        let helper = try Self.helperExecutable()
+        let identifier = UUID()
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try SessionHostSocket.prepareDirectory(namespace)
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let environment = try PersistentTerminalTestEnvironment.make().merging(["ZDOTDIR": namespace.path]) { _, new in new }
+        try #"precmd() { printf '\033]133;B\007'; }"#.write(
+            to: namespace.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        let host = Process()
+        host.executableURL = helper
+        host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        host.arguments = [path, "/bin/zsh", namespace.path, "80", "25", "-di"]
+        host.standardOutput = FileHandle.nullDevice
+        host.standardError = FileHandle.nullDevice
+        try host.run()
+        defer {
+            if host.isRunning { host.terminate(); host.waitUntilExit() }
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: namespace)
+        }
+        let deadline = Date().addingTimeInterval(4)
+        while !FileManager.default.fileExists(atPath: path), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { _ in
+            throw LocalRustTerminalError.server("The existing shell should stay attached")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, environment: environment, continuityIdentifier: identifier,
+            continuityDirectory: namespace, continuityHelperURL: helper
+        )) as? SwiftTermTerminalSession)
+        defer { session.detach() }
+        let attached = expectation(description: "legacy shell attached")
+        var promptRevisions: [UInt64] = []
+        session.onEvent = { event in
+            if case .transportAttached = event { attached.fulfill() }
+            if case .shellPromptReady(let revision) = event { promptRevisions.append(revision) }
+            if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
+        }
+        try session.start()
+        await fulfillment(of: [attached], timeout: 6)
+        XCTAssertTrue(promptRevisions.isEmpty)
+
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let promptDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while promptRevisions.isEmpty, ContinuousClock.now < promptDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(promptRevisions, [session.terminalInputRevision])
+        XCTAssertTrue(session.canAutomaticallyMovePreviousServer(agent: nil))
     }
 
     @MainActor
