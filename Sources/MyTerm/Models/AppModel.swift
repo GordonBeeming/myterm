@@ -134,6 +134,8 @@ final class AppModel {
     var recentSessionTabIDs: [TabID] = []
     private(set) var lastFocusedTerminalTabs: [WorkspaceID: TabID] = [:]
     @ObservationIgnored private let terminalStatusFocusURL: URL
+    @ObservationIgnored private var terminalActivity = TerminalActivity()
+    @ObservationIgnored private let terminalActivityURL: URL
     var isSessionInboxPresented = false
     var isTerminalSnippetsPresented = false {
         didSet {
@@ -250,6 +252,18 @@ final class AppModel {
             } catch {
                 Logger(subsystem: "com.gordonbeeming.myterm", category: "workspace-focus")
                     .notice("Could not read the remembered terminal selection: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+        let activityURL = continuityDirectory.appending(path: "terminal-activity.json", directoryHint: .notDirectory)
+        terminalActivityURL = activityURL
+        if FileManager.default.fileExists(atPath: activityURL.path) {
+            do {
+                var saved = try JSONDecoder().decode(TerminalActivity.self, from: Data(contentsOf: activityURL))
+                saved.retain(only: Set(loadedStore.workspaces.flatMap(\.terminalSessions).map(\.id)))
+                terminalActivity = saved
+            } catch {
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-activity")
+                    .notice("Could not read when terminals were last used: \(error.localizedDescription, privacy: .private)")
             }
         }
         var completedInitialization = false
@@ -2179,6 +2193,10 @@ final class AppModel {
                 at: index
             )
             rememberDepartingTerminal(in: previous)
+            // A move in a workspace in the background does not change the terminal in front.
+            if store.selectedWorkspaceID == workspaceID {
+                recordTerminalSelection(departing: previous)
+            }
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: destinationTabGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
@@ -2243,6 +2261,10 @@ final class AppModel {
                 return .failed(message: message)
             }
             rememberDepartingTerminal(in: previous)
+            // A move in a workspace in the background does not change the terminal in front.
+            if store.selectedWorkspaceID == workspaceID {
+                recordTerminalSelection(departing: previous)
+            }
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: createdGroupID)
             if let movedTab = tab(
                 workspaceID: workspaceID,
@@ -2511,8 +2533,20 @@ final class AppModel {
     }
 
     private func restoreRuntimeObjects() {
-        for workspace in store.workspaces {
-            restoreTerminalSessions(in: workspace)
+        // The local server refuses shells past its cap, so the order decides which tabs go without one.
+        let entries = terminalActivity.restoreOrder(of: store.workspaces, selectedWorkspaceID: store.selectedWorkspaceID)
+        for entry in entries {
+            do {
+                try restoreTerminalSession(
+                    entry.session,
+                    workspaceID: entry.workspaceID,
+                    tabGroupID: entry.tabGroupID,
+                    tabID: entry.tabID,
+                    initialCommand: pendingStartupCommands.removeValue(forKey: entry.session.id)
+                )
+            } catch {
+                presentTerminalNotice(error.localizedDescription, kind: .error, sessionID: entry.session.id)
+            }
         }
         restoreBrowserControllers(in: store.selectedWorkspace)
     }
@@ -3675,9 +3709,31 @@ final class AppModel {
         do {
             try action()
             rememberDepartingTerminal(in: previousWorkspace)
+            recordTerminalSelection(departing: previousWorkspace)
             stateVersion += 1
         } catch {
             present(error)
+        }
+    }
+
+    /// Stamp the terminal the user left and the one they arrived at, so the next launch starts them first.
+    private func recordTerminalSelection(departing previous: Workspace?) {
+        let departed = previous?.selectedTab?.terminalSession?.id
+        let arrived = store.selectedWorkspace.selectedTab?.terminalSession?.id
+        guard departed != arrived else { return }
+        recordTerminalActivity([departed, arrived].compactMap { $0 })
+    }
+
+    func recordTerminalActivity(_ sessionIDs: [TerminalSessionID]) {
+        let now = Date()
+        var changed = false
+        for sessionID in sessionIDs where terminalActivity.record(sessionID, at: now) { changed = true }
+        guard changed, !store.isPersistenceSuspended else { return }
+        do {
+            try JSONEncoder().encode(terminalActivity).write(to: terminalActivityURL, options: .atomic)
+        } catch {
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-activity")
+                .notice("Could not save when terminals were last used: \(error.localizedDescription, privacy: .private)")
         }
     }
 
