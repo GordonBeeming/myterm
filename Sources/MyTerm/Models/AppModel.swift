@@ -843,12 +843,8 @@ final class AppModel {
             scheduleAutomaticLegacyMove(.agent(name: report.agent, conversation: conversationID),
                 inputRevision: turn.inputRevision, terminal: location, process: process)
         case .ready:
-            forgetLegacyMigrationState(forTab: tabID)
-            guard let submission = process.lastTerminalSubmission,
-                  submission.revision == process.terminalInputRevision,
-                  let reportedAt = report.capturedAt, reportedAt >= submission.time else { return }
-            scheduleAutomaticLegacyMove(.agent(name: report.agent, conversation: conversationID),
-                inputRevision: submission.revision, terminal: location, process: process)
+            // Some agents report SessionStart during compaction, while the turn is still running.
+            cancelAutomaticLegacyMove(forTab: tabID)
         case .exited:
             forgetLegacyMigrationState(forTab: tabID)
         }
@@ -881,8 +877,10 @@ final class AppModel {
                         try await Task.sleep(for: .seconds(15))
                         continue
                     }
-                    await self.moveLegacyTerminal(location, process: process, target: target, inputRevision: revision)
-                    return
+                    if await self.moveLegacyTerminal(location, process: process, target: target, inputRevision: revision) {
+                        return
+                    }
+                    try await Task.sleep(for: .seconds(15))
                 }
             } catch is CancellationError {
                 // A fresh activity report or a closing pane superseded this attempt.
@@ -894,9 +892,9 @@ final class AppModel {
     }
 
     private func moveLegacyTerminal(_ location: LegacyTerminalLocation, process: SwiftTermTerminalSession,
-                                    target: LegacyMoveTarget, inputRevision: UInt64) async {
+                                    target: LegacyMoveTarget, inputRevision: UInt64) async -> Bool {
         let (workspaceID, groupID, tabID, sessionID) = (location.workspaceID, location.groupID, location.tabID, location.sessionID)
-        guard !isMovingLegacyTerminal, let engine = terminalEngine as? LocalRustWorkspaceTerminalEngine else { return }
+        guard !isMovingLegacyTerminal, let engine = terminalEngine as? LocalRustWorkspaceTerminalEngine else { return false }
         isMovingLegacyTerminal = true
         defer { isMovingLegacyTerminal = false }
         var events: (@MainActor (TerminalSessionEvent) -> Void)?
@@ -911,8 +909,9 @@ final class AppModel {
                 if let termination { events?(termination) }
             }
         }
+        do { try await engine.checkServerForNewSessions() }
+        catch { return false }
         do {
-            try await engine.checkServerForNewSessions()
             let beforeStopping: @MainActor () throws -> Void = {
                 try Task.checkCancellation()
                 guard self.terminalSessions[sessionID] === process, process.canMoveToCurrentLocalServer,
@@ -949,17 +948,17 @@ final class AppModel {
                 }
                 fenced = true
             }
-            guard rustTerminalsStopping.insert(sessionID).inserted else { return }
+            guard rustTerminalsStopping.insert(sessionID).inserted else { return false }
             defer { rustTerminalsStopping.remove(sessionID) }
             if try engine.hasSavedSelection(paneID: sessionID.rawValue) {
                 try await engine.stopExisting(paneID: sessionID.rawValue, beforeStopping: beforeStopping)
             } else {
                 try beforeStopping()
-                guard try await process.stopAttachedLegacyWorkspace() else { return }
+                guard try await process.stopAttachedLegacyWorkspace() else { return true }
             }
             guard fenced, terminalSessions[sessionID] === process,
                   let saved = tab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID)?.terminalSession,
-                  saved.id == sessionID else { return }
+                  saved.id == sessionID else { return true }
             companionHost.sessionEnded(sessionID: sessionID, workspaceID: workspaceID, groupID: groupID,
                                        tabID: tabID, message: "The terminal is restarting after a server update.")
             terminalSnapshotTasks.removeValue(forKey: sessionID)?.cancel()
@@ -973,10 +972,12 @@ final class AppModel {
                                        startOnCurrentLocalServer: true)
         } catch is CancellationError {
             // Input, activity or the attached session changed before the stop was sent.
+            return false
         } catch {
             presentTerminalNotice("Could not update this terminal automatically. \(error.localizedDescription)",
                                   kind: .notice, sessionID: sessionID)
         }
+        return true
     }
     #endif
 

@@ -85,9 +85,13 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try SessionHostSocket.prepareDirectory(namespace)
         let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
-        let environment = try PersistentTerminalTestEnvironment.make().merging(["ZDOTDIR": namespace.path]) { _, new in new }
-        try #"precmd() { printf '\033]133;B\007'; }"#.write(
-            to: namespace.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+        let environment = try PersistentTerminalTestEnvironment.make().merging([
+            "HOME": namespace.path, "ZDOTDIR": resources.appendingPathComponent("zsh").path,
+            "MYTERM_ORIGINAL_ZDOTDIR": namespace.path, "MYTERM_RESOURCE_DIR": resources.path,
+            "MYTERM_PANE_ID": identifier.uuidString, "TERM": "xterm-256color"
+        ]) { _, new in new }
         let host = Process()
         host.executableURL = helper
         host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
@@ -130,6 +134,21 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(promptRevisions, [session.terminalInputRevision])
         XCTAssertTrue(session.canAutomaticallyMovePreviousServer(agent: nil))
+        let firstPrompt = session.terminalInputRevision
+
+        try session.sendRemoteInput(
+            Data(#"print -z draft-to-keep; printf '%s%s\n' myterm- prompt-completed"#.utf8),
+            generation: session.remoteGeneration
+        )
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let draftDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !session.contentSnapshot(maximumCharacters: 5000).contains("myterm-prompt-completed"),
+              ContinuousClock.now < draftDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(session.contentSnapshot(maximumCharacters: 5000).contains("myterm-prompt-completed"))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(promptRevisions, [firstPrompt], "An editor started with a restored draft is not idle")
     }
 
     @MainActor

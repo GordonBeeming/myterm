@@ -1799,9 +1799,8 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     }
 
     private func installAgentActivityHandler() {
-        getTerminal().registerOscHandler(code: 133) { [weak self] payload in
-            // FinalTerm's B marker ends the prompt and starts the editable command line.
-            guard String(bytes: payload, encoding: .utf8)?.split(separator: ";").first == "B" else { return }
+        getTerminal().registerOscHandler(code: 7339) { [weak self] payload in
+            guard String(bytes: payload, encoding: .utf8) == "prompt" else { return }
             self?.onShellPrompt?()
         }
         getTerminal().registerOscHandler(code: 7338) { [weak self] payload in
