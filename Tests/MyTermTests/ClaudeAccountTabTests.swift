@@ -107,9 +107,9 @@ final class ClaudeAccountTabTests: XCTestCase {
 
         model.updateGlobalSettings { $0.showsDefaultClaudeAccount = true }
         let account = try XCTUnwrap(model.showsClaudeAccountBadge(forWorkspace: workspace.id))
-        XCTAssertEqual(model.claudeAccountLabel(for: account), "Home Org")
+        XCTAssertEqual(model.claudeAccountLabel(for: account), "default")
         model.updateGlobalSettings { $0.claudeAccountLabel = .profile }
-        XCTAssertEqual(model.claudeAccountLabel(for: account), "Default")
+        XCTAssertEqual(model.claudeAccountLabel(for: account), "default")
 
         model.updateGlobalSettings { $0.showsClaudeAccount = false }
         XCTAssertNil(model.showsClaudeAccountBadge(forWorkspace: workspace.id), "the main switch still hides every badge")

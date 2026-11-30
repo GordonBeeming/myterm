@@ -126,7 +126,7 @@ public struct ClaudeAccount: Equatable, Hashable, Sendable {
     public var profileName: String {
         switch configuration {
         case .standard:
-            return "Default"
+            return "default"
         case .directory(let directory):
             let folder = directory.lastPathComponent
             let name = folder.hasPrefix(".") ? String(folder.dropFirst()) : folder
@@ -135,7 +135,8 @@ public struct ClaudeAccount: Equatable, Hashable, Sendable {
     }
 
     public func label(_ style: ClaudeAccountLabel) -> String {
-        switch style {
+        if isDefault { return profileName }
+        return switch style {
         case .organization: shortName
         case .profile: profileName
         }
