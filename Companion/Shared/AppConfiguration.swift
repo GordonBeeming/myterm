@@ -83,6 +83,15 @@ enum UITestConfiguration {
         false
         #endif
     }
+
+    static var showsWorkspaceSidebarFixture: Bool {
+        #if DEBUG
+        isIsolated && showsMachineFixture
+            && ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceSidebarFixture")
+        #else
+        false
+        #endif
+    }
 }
 
 extension Notification.Name {
