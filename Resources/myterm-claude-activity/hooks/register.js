@@ -34,12 +34,15 @@ export function register(on) {
   on("turn.start", async ($, event, next) => {
     if (!event.agentId) {
       if (prompt && typeof event.turnId === "string") {
-        turn = { ...prompt, id: event.turnId, calls: new Map(), permissions: [] };
+        turn = { ...prompt, id: event.turnId, calls: new Map(), unknownPermission: false, group: null, groups: 0 };
         prompt = undefined;
         await report($, turn, "start");
-      } else if (!warned) {
-        warned = true;
-        reportUnavailable($);
+      } else {
+        turn = undefined;
+        if (!warned) {
+          warned = true;
+          reportUnavailable($);
+        }
       }
     }
     return next(event);
@@ -47,16 +50,16 @@ export function register(on) {
 
   on("classic.PermissionRequest", ($, event, next) => {
     const context = turn;
-    if (context && !event.agent_id && event.session_id === context.session &&
-        event.prompt_id === context.promptID && event.tool_input && typeof event.tool_input === "object" &&
-        context.permissions.length < 4096) {
-      const matches = [...context.calls.values()].filter(call =>
-        !call.permissionRequested && call.event.tool === event.tool_name &&
-        Object.entries(event.tool_input).every(([key, value]) =>
-          JSON.stringify(call.event[key]) === JSON.stringify(value)));
-      const call = matches.length === 1 ? matches[0] : null;
-      if (call) call.permissionRequested = true;
-      context.permissions.push(call);
+    if (context && event.session_id === context.session &&
+        (event.agent_id || event.prompt_id === undefined || event.prompt_id === context.promptID)) {
+      const matches = !event.agent_id && event.tool_input && typeof event.tool_input === "object"
+        ? [...context.calls.values()].filter(call =>
+          call.event.tool === event.tool_name &&
+          Object.entries(event.tool_input).every(([key, value]) =>
+            JSON.stringify(call.event[key]) === JSON.stringify(value)))
+        : [];
+      if (matches.length === 0) context.unknownPermission = true;
+      for (const call of matches) call.permissionRequested = true;
     }
     return next(event);
   });
@@ -65,10 +68,26 @@ export function register(on) {
     const context = turn;
     if (context && !event.agent_id && event.session_id === context.session &&
         (event.prompt_id === undefined || event.prompt_id === context.promptID)) {
-      if (event.notification_type === "permission_prompt" && context.permissions.length > 0) {
-        const call = context.permissions.shift();
-        if (call) call.waiting = true;
-        await report($, context, "waiting", call?.event.tool_use_id);
+      if (event.notification_type === "permission_prompt") {
+        const candidates = [...context.calls.values()].filter(call => call.permissionRequested && !call.waiting);
+        if (context.unknownPermission) {
+          context.unknownPermission = false;
+          await report($, context, "waiting");
+        } else if (candidates.length === 1 && !context.group) {
+          candidates[0].waiting = true;
+          await report($, context, "waiting", candidates[0].event.tool_use_id);
+        } else if (candidates.length > 0) {
+          // The notification has no call ID. An automatically approved tool may
+          // still be running alongside the one that opened the dialog.
+          const previouslyReported = context.group !== null;
+          const group = context.group ?? { id: "permission-group:" + (++context.groups), calls: new Set() };
+          context.group = group;
+          for (const call of candidates) {
+            call.waiting = true;
+            group.calls.add(call);
+          }
+          if (!previouslyReported) await report($, context, "waiting", group.id);
+        }
       } else if (event.notification_type === "elicitation_dialog") {
         await report($, context, "waiting");
       }
@@ -88,12 +107,18 @@ export function register(on) {
       return await next(event);
     } finally {
       context.calls.delete(id);
-      const queued = context.permissions.indexOf(call);
-      if (queued >= 0) context.permissions.splice(queued, 1);
       // Claude may abandon tool callbacks on cancellation, including their
       // ability to start reporting processes. The native turn owns settlement.
       if (call.waiting && context === turn && !next.signal?.aborted) {
-        await report($, context, "resolved", id);
+        if (context.group?.calls.delete(call)) {
+          if (context.group.calls.size === 0) {
+            const group = context.group;
+            context.group = null;
+            await report($, context, "resolved", group.id);
+          }
+        } else {
+          await report($, context, "resolved", id);
+        }
       }
     }
   });

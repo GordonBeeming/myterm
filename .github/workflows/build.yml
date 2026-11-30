@@ -87,6 +87,13 @@ jobs:
           bash script/zsh_shim_test.sh
           bash script/codex_shim_test.sh
 
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+
+      - name: Run Claude Code observer replays
+        run: node --test script/test_claude_activity.mjs
+
       - name: Verify competing callback routing and channel isolation
         run: |
           bash script/test_callback_routing.sh

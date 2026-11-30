@@ -68,6 +68,35 @@ final class AgentReportFilterTests: XCTestCase {
         XCTAssertNil(restored.process(event(.awaitingInput, native: false)))
     }
 
+    func testAStopHookCanContinueTheSameTurnButNativeCompletionIsFinal() {
+        for agent in ["claude", "codex"] {
+            var filter = AgentReportFilter()
+            func report(_ activity: AgentActivity, at time: Double, start: Bool = false, native: Bool = true) -> AgentActivityReport {
+                .init(agent: agent, activity: activity, sessionID: "session", turnID: "turn",
+                      beginsTurn: start, capturedAt: time, isNativeClaudeEvent: agent == "claude" && native)
+            }
+            _ = filter.process(report(.working, at: 1, start: true))
+            _ = filter.process(report(.finished, at: 3, native: false))
+            XCTAssertNil(filter.process(report(.awaitingInput, at: 2)))
+            XCTAssertEqual(filter.process(report(.awaitingInput, at: 4))?.activity, .awaitingInput)
+            let terminal: AgentActivity = agent == "claude" ? .finished : .ready
+            XCTAssertEqual(filter.process(report(terminal, at: 5))?.activity, terminal)
+            XCTAssertNil(filter.process(report(.awaitingInput, at: 6)))
+        }
+    }
+
+    func testClaudeClassicWaitStillWorksWhenTheObserverDoesNotCoverTheTurn() {
+        var filter = AgentReportFilter()
+        _ = filter.process(.init(agent: "claude", activity: .working, sessionID: "session", turnID: "one",
+                                 beginsTurn: true, capturedAt: 1, isNativeClaudeEvent: true))
+        _ = filter.process(.init(agent: "claude", activity: .finished, sessionID: "session", turnID: "one",
+                                 capturedAt: 2, isNativeClaudeEvent: true))
+        XCTAssertEqual(filter.process(.init(agent: "claude", activity: .awaitingInput, sessionID: "session",
+                                            capturedAt: 3))?.activity, .awaitingInput)
+        XCTAssertEqual(filter.process(.init(agent: "claude", activity: .finished, sessionID: "session",
+                                            capturedAt: 4))?.activity, .finished)
+    }
+
     func testQuestionSurvivesStatusUpdatesAndAnotherApprovalCompleting() {
         var filter = AgentReportFilter()
         let question = String(repeating: "a", count: 64)

@@ -107,3 +107,23 @@ test("permission hooks can approve a tool without making it wait for the user", 
   await send("classic.Notification", { session_id: "session", notification_type: "idle_prompt" });
   assert.deepEqual(reports.map(fields => fields[0]), ["start"]);
 });
+
+test("an earlier automatic approval cannot clear a different unanswered dialog", async () => {
+  const { send, start, requestPermission, ask, reports } = harness();
+  await start();
+  const finishes = {};
+  const run = (id) => send("tool.call", { tool: "Bash", tool_use_id: id, command: "echo " + id },
+    () => new Promise(resolve => { finishes[id] = resolve; }));
+  const first = run("first");
+  const second = run("second");
+  await requestPermission("Bash", { command: "echo first" });
+  await ask("Bash", { command: "echo second" });
+  finishes.first({ result: "one" });
+  await first;
+  assert.deepEqual(reports.map(fields => fields[0]), ["start", "waiting"]);
+  finishes.second({ result: "two" });
+  await second;
+  assert.deepEqual(reports.map(fields => [fields[0], fields[4]]), [
+    ["start", ""], ["waiting", "permission-group:1"], ["resolved", "permission-group:1"],
+  ]);
+});

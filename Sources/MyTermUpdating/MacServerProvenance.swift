@@ -193,8 +193,8 @@ public enum MacServerProvenance {
         let directory = MacServerPermissionIdentity.installationDirectory(managed: managed)
         let installed = MacServerPermissionIdentity.bundle(in: directory)
         do {
+            guard try MacServerFiles.exists(source) else { return }
             let exists = try MacServerFiles.exists(installed)
-            guard try exists || MacServerFiles.exists(source) else { return }
             let uid = geteuid()
             let gid = uid == 0 ? 0 : getegid()
             try MacServerFiles.directory(directory, owner: uid, group: gid,

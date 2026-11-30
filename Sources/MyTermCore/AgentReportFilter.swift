@@ -14,6 +14,7 @@ public struct AgentReportFilter: Sendable {
     private var latestWorkStartAt: Double?
     private var turnWaits: [AgentActivityReport] = []
     private var completedCalls: Set<String> = []
+    private var canContinueAfterStop = false
 
     public init() {}
 
@@ -139,9 +140,14 @@ public struct AgentReportFilter: Sendable {
         guard session == report.sessionID || report.activity == .ready || report.beginsTurn else { return nil }
         switch report.activity {
         case .awaitingInput:
-            // Once the mod has reported the turn, it owns its permission
-            // events. The standard notification can arrive after resolution.
-            return nil
+            // An observer report replaces the duplicate classic notification.
+            // Other turns and notifications outside the observer still use the classic hook.
+            if !turnWaits.isEmpty { return nil }
+            if settled && !canContinueAfterStop && report.capturedAt == nil { return nil }
+            if !settled || canContinueAfterStop {
+                return processIdentifiedTurn(report.replacingTurnID(turn))
+            }
+            self = Self()
         case .finished:
             guard !settled else { return nil }
             return processIdentifiedTurn(report.replacingTurnID(turn))
@@ -177,6 +183,7 @@ public struct AgentReportFilter: Sendable {
             latestWorkStartAt = report.capturedAt ?? latestWorkStartAt
             settled = false
             settledAt = nil
+            canContinueAfterStop = false
             turnWaits.removeAll()
             completedCalls.removeAll()
         } else if turn == nil {
@@ -184,6 +191,11 @@ public struct AgentReportFilter: Sendable {
             if turn != nil { latestWorkStartAt = report.capturedAt ?? latestWorkStartAt }
         }
 
+        if settled && (report.activity == .working || report.activity == .awaitingInput),
+           canContinueAfterStop, let captured = report.capturedAt, let settledAt, captured > settledAt {
+            settled = false
+            canContinueAfterStop = false
+        }
         switch report.activity {
         case .awaitingInput:
             guard !settled, turnWaits.count < 4096 else { return nil }
@@ -207,10 +219,14 @@ public struct AgentReportFilter: Sendable {
             }
             guard turnWaits.isEmpty else { return nil }
         case .ready, .finished, .exited:
-            if settled, report.turnID != nil, report.activity != .exited { return nil }
+            if settled, report.turnID != nil, report.activity != .exited {
+                if report.isNativeClaudeEvent || report.activity == .ready { canContinueAfterStop = false }
+                return nil
+            }
             turnWaits.removeAll()
             settled = !startsSession
             settledAt = report.capturedAt
+            canContinueAfterStop = report.activity == .finished && !report.isNativeClaudeEvent
         }
         return report
     }
