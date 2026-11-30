@@ -348,6 +348,38 @@ impl Authority {
         receipts.map(|receipt| unpack(receipt?)).collect()
     }
 
+    pub(super) fn events_after_checkpoint(
+        &self,
+        sequence: i64,
+        account: &str,
+        digest: &str,
+    ) -> Result<Vec<Signed>> {
+        if account != self.account {
+            return Err(Error::WrongAccount);
+        }
+        if !valid_id(digest, 64) || sequence < 0 {
+            return Err(Error::InvalidArtifact);
+        }
+        let checkpoint = if sequence == 0 {
+            self.account.clone()
+        } else {
+            let receipt: Vec<u8> = self
+                .connection
+                .query_row(
+                    "SELECT receipt FROM events WHERE sequence = ?1",
+                    [sequence],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Error::InvalidArtifact)?;
+            unpack(receipt)?.digest::<MembershipEvent>()?
+        };
+        if digest != checkpoint {
+            return Err(Error::InvalidArtifact);
+        }
+        self.events_after(sequence)
+    }
+
     fn check_request(&self, account: &str, operation: &str) -> Result<()> {
         if account != self.account {
             return Err(Error::WrongAccount);

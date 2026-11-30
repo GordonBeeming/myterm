@@ -9,6 +9,7 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
     case identityConflict
     case identityRemoved
     case invalidCheckpoint
+    case membershipCatchUpRequired
     case localAuthorityFailed
 
     public var errorDescription: String? {
@@ -20,6 +21,7 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
         case .identityConflict: "This server identity is already bound to a different enrollment."
         case .identityRemoved: "This MyTerm server was removed from the personal account."
         case .invalidCheckpoint: "MyTerm could not verify the order of the membership update."
+        case .membershipCatchUpRequired: "Membership updates are still being applied. Try signing in again to continue."
         case .localAuthorityFailed: "The local MyTerm enrollment authority could not complete the request."
         }
     }
@@ -253,7 +255,7 @@ public struct ServerEnrollmentRequest: AccountEnrollmentStatement, Equatable {
 
     func validate() throws {
         guard credential.isEnrollmentHex(byteCount: 32),
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              name.unicodeScalars.contains(where: { !$0.properties.isWhitespace }),
               name.utf8.count <= 160,
               !name.unicodeScalars.contains(where: { (0x00...0x1F).contains($0.value) || (0x7F...0x9F).contains($0.value) }) else {
             throw AccountEnrollmentError.invalidArtifact

@@ -17,8 +17,16 @@ public struct EnrolledServer: Codable, Equatable, Sendable {
     let enrollmentDigest: String
 }
 
+public struct EnrollmentCredentialSummary: Equatable, Sendable {
+    public let credential: ServerEnrollmentCredential
+    public let expiration: EnrollmentCredentialStatus
+    public let revoked: Bool
+}
+
 public actor EnrollmentMembershipStore {
     private static let persistenceLock = NSLock()
+    private static let pageSize = 128
+    private static let catchUpPageLimit = 8
 
     private struct State: Codable {
         var checkpoint: EnrollmentMembershipCheckpoint
@@ -34,8 +42,8 @@ public actor EnrollmentMembershipStore {
     private let binding: EnrollmentAccountBinding
     private let authority: EnrollmentSigningIdentity
     private let firstClient: EnrollmentSigningIdentity
-    private let openedAt = ContinuousClock.now
-    private let clockFloor: Int64
+    private var clockReference = ContinuousClock.now
+    private var clockFloor: Int64
     private var state: State
     private var snapshot: Data?
 
@@ -61,9 +69,43 @@ public actor EnrollmentMembershipStore {
         return state.servers.sorted { $0.key < $1.key }.map(\.value)
     }
 
+    public func credentials() throws -> [EnrollmentCredentialSummary] {
+        try requireCurrentSnapshot()
+        let now = try currentTime()
+        let summaries = state.credentials.sorted { $0.key < $1.key }.map { id, credential in
+            EnrollmentCredentialSummary(credential: credential, expiration: credential.status(at: now),
+                                        revoked: state.revoked.contains(id))
+        }
+        // Keep a reported warning from moving backwards after a clock change or restart.
+        if summaries.contains(where: { $0.expiration != $0.credential.status(at: state.observedTime) }) {
+            var next = state
+            next.observedTime = now
+            try persist(next)
+        }
+        return summaries
+    }
+
+    #if os(macOS)
+    /// Verifies the local authority through its current head. A catch-up retry resumes from persisted progress.
+    public func refresh(from authority: LocalEnrollmentAuthorityClient) async throws -> EnrollmentMembershipCheckpoint {
+        for index in 0...Self.catchUpPageLimit {
+            try Task.checkCancellation()
+            try requireCurrentSnapshot()
+            let previous = state.checkpoint
+            let page = try await authority.events(after: previous, pinnedAnchor: binding.anchor)
+            try Task.checkCancellation()
+            guard state.checkpoint == previous else { continue }
+            if index == Self.catchUpPageLimit, !page.isEmpty { break }
+            try apply(page)
+            if page.count < Self.pageSize { return state.checkpoint }
+        }
+        throw AccountEnrollmentError.membershipCatchUpRequired
+    }
+    #endif
+
     public func apply(_ page: [SignedAccountEnrollment]) throws {
         try requireCurrentSnapshot()
-        guard page.count <= 128 else { throw AccountEnrollmentError.invalidCheckpoint }
+        guard page.count <= Self.pageSize else { throw AccountEnrollmentError.invalidCheckpoint }
         var next = state
         for signed in page {
             let event = try signed.verify(EnrollmentMembershipEvent.self, signer: authority)
@@ -81,10 +123,20 @@ public actor EnrollmentMembershipStore {
     }
 
     public func observe(_ presentation: ServerEnrollmentPresentation) throws -> EnrolledServer {
-        let elapsed = openedAt.duration(to: .now).components.seconds
+        try observe(presentation, at: currentTime())
+    }
+
+    private func currentTime() throws -> Int64 {
+        let instant = ContinuousClock.now
+        let elapsed = clockReference.duration(to: instant).components.seconds
         let (projected, overflow) = clockFloor.addingReportingOverflow(elapsed)
         guard !overflow else { throw AccountEnrollmentError.invalidArtifact }
-        return try observe(presentation, at: max(projected, Int64(Date().timeIntervalSince1970)))
+        let observedTime = max(state.observedTime, Int64(Date().timeIntervalSince1970))
+        if observedTime > projected {
+            clockFloor = observedTime
+            clockReference = instant
+        }
+        return max(projected, observedTime)
     }
 
     func observe(_ presentation: ServerEnrollmentPresentation, at now: Int64) throws -> EnrolledServer {
@@ -163,7 +215,8 @@ public actor EnrollmentMembershipStore {
             } else if next.revoked.contains(request.credential) {
                 throw AccountEnrollmentError.invalidCheckpoint
             }
-            if let prior = next.servers[id], prior.enrollmentDigest != admission.enrollmentDigest {
+            if let prior = next.servers[id], prior.membership == .canonical,
+               prior.enrollmentDigest != admission.enrollmentDigest {
                 throw AccountEnrollmentError.identityConflict
             }
             next.servers[id] = EnrolledServer(request: request, membership: .canonical,

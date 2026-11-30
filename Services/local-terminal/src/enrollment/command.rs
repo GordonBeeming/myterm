@@ -36,7 +36,15 @@ enum AuthorityRequest {
     },
     Events {
         after: i64,
+        scope: Option<MembershipEventScope>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MembershipEventScope {
+    account: String,
+    digest: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -138,7 +146,17 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
                     &presentation.request,
                     &presentation.possession,
                 )?),
-                AuthorityRequest::Events { after } => output(&authority.events_after(after)?),
+                AuthorityRequest::Events { after, scope } => {
+                    let events = match scope {
+                        Some(scope) => authority.events_after_checkpoint(
+                            after,
+                            &scope.account,
+                            &scope.digest,
+                        )?,
+                        None => authority.events_after(after)?,
+                    };
+                    output(&events)
+                }
             }
         }
         "prepare-server" => output(&prepare_server(input()?, directory)?),

@@ -75,6 +75,59 @@ final class CompanionHostTests: XCTestCase {
         XCTAssertTrue(restored.hasLinkedRelay)
     }
 
+    func testWorkerLinkPreparationRejectsAnOlderAuthoritySnapshot() async throws {
+        guard let binary = ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] else {
+            throw XCTSkip("Set MYTERM_ENROLLMENT_RUST_BINARY to the compiled native enrollment authority")
+        }
+        let executable = URL(fileURLWithPath: binary)
+        let temporary = FileManager.default.temporaryDirectory.appending(path: "myterm-worker-link-\(UUID())")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+        defer {
+            do { try FileManager.default.removeItem(at: temporary) }
+            catch { XCTFail("Could not remove temporary worker link state: \(error)") }
+        }
+        let directory = temporary.appending(path: "worker-authorities")
+        let links = CompanionWorkerLinkStore(secrets: MemorySecrets(), authorityDirectory: directory)
+        let relay = try RelayEndpoint(XCTUnwrap(URL(string: "https://relay.example.test")))
+        let accountID = UUID()
+        let link = try await links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+        let partition = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        let approver = try link.approver
+        let anchor = try link.account.anchor
+        let actor = EnrollmentSigningIdentity(approver.publicKey)
+        let request = IssueEnrollmentCredential(account: anchor, creator: actor,
+            holder: EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey), mode: .reusable)
+        let authority = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: partition)
+        let signed = try await authority.issue(SignedAccountEnrollment(request, signer: approver))
+        let binding = try await authority.bootstrap(firstClient: approver)
+        let credential = try ServerEnrollmentCredential.verified(signed, binding: binding, pinnedAnchor: anchor)
+        for _ in 1..<128 {
+            let target = EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey)
+            let removal = ManageServerEnrollment(account: anchor, actor: actor, change: .removeIdentity(target))
+            _ = try await authority.manage(SignedAccountEnrollment(removal, signer: approver))
+        }
+        let backup = temporary.appending(path: "backup")
+        try FileManager.default.copyItem(at: partition, to: backup)
+
+        let revocation = ManageServerEnrollment(account: anchor, actor: actor, change: .revokeCredential(credential.id))
+        _ = try await authority.manage(SignedAccountEnrollment(revocation, signer: approver))
+        async let first = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+        async let second = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+        let prepared = try await [first, second]
+        XCTAssertEqual(prepared.map(\.anchor), [anchor, anchor])
+
+        try FileManager.default.moveItem(at: partition, to: temporary.appending(path: "current"))
+        try FileManager.default.moveItem(at: backup, to: partition)
+        do {
+            _ = try await links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+            XCTFail("Expected rollback to prevent preparation of the worker link")
+        } catch {
+            XCTAssertEqual(error as? AccountEnrollmentError, .localAuthorityFailed)
+        }
+        let saved = try await links.load(relay: relay, accountID: accountID)
+        XCTAssertEqual(saved?.anchor, link.anchor)
+    }
+
     private final class MemorySecrets: SecretStore, @unchecked Sendable {
         private let lock = NSLock()
         private var values: [String: Data] = [:]

@@ -33,6 +33,7 @@ struct CompanionWorkerLink: Codable, Sendable {
 actor CompanionWorkerLinkStore {
     private let secrets: any SecretStore
     private let authorityDirectory: URL
+    private var pendingPreparations: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     init(secrets: any SecretStore, authorityDirectory: URL) {
         self.secrets = secrets
@@ -49,6 +50,21 @@ actor CompanionWorkerLinkStore {
     }
 
     func prepare(relay: RelayEndpoint, accountID: UUID, authorityExecutable: URL) async throws -> CompanionWorkerLink {
+        let partition = partition(relay: relay, accountID: accountID)
+        if pendingPreparations[partition] != nil {
+            await withCheckedContinuation { pendingPreparations[partition, default: []].append($0) }
+        } else {
+            pendingPreparations[partition] = []
+        }
+        defer {
+            if let next = pendingPreparations[partition]?.first {
+                pendingPreparations[partition]?.removeFirst()
+                next.resume()
+            } else {
+                pendingPreparations[partition] = nil
+            }
+        }
+        try Task.checkCancellation()
         var link: CompanionWorkerLink
         if let saved = try load(relay: relay, accountID: accountID) {
             link = saved
@@ -60,11 +76,14 @@ actor CompanionWorkerLinkStore {
         }
         try FileManager.default.createDirectory(at: authorityDirectory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let directory = authorityDirectory.appendingPathComponent(partition(relay: relay, accountID: accountID),
-                                                                  isDirectory: true)
-        let binding = try await LocalEnrollmentAuthorityClient(executable: authorityExecutable, stateDirectory: directory)
-            .bootstrap(firstClient: link.approver)
+        let directory = authorityDirectory.appendingPathComponent(partition, isDirectory: true)
+        let authority = LocalEnrollmentAuthorityClient(executable: authorityExecutable, stateDirectory: directory)
+        let binding = try await authority.bootstrap(firstClient: link.approver)
         guard link.anchor == nil || link.anchor == binding.anchor else { throw RemoteError.wrongPeer }
+        let membership = try EnrollmentMembershipStore(secrets: secrets, binding: binding,
+                                                       pinnedAnchor: link.anchor ?? binding.anchor)
+        _ = try await membership.refresh(from: authority)
+        try Task.checkCancellation()
         link.anchor = binding.anchor
         try save(link)
         return link
