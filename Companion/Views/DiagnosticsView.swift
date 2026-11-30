@@ -99,7 +99,7 @@ struct DiagnosticsView: View {
                         await reload()
                     }
                 }
-                .disabled(entries.isEmpty)
+                .disabled(!collectDiagnostics && entries.isEmpty && exportURL == nil)
                 .accessibilityIdentifier("clear-diagnostics")
             }
         }

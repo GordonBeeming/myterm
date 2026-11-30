@@ -1518,9 +1518,14 @@ final class SceneModel {
         }
         // A compact screen remembers the secondary route after detaching its surface.
         if let secondaryTerminal, secondaryTerminal.connectionID == selectedConnectionID {
-            self.secondaryTerminal = terminalRoute(sessionID: secondaryTerminal.sessionID,
-                                                   connectionID: secondaryTerminal.connectionID,
-                                                   projection: projection)
+            let updated = terminalRoute(sessionID: secondaryTerminal.sessionID,
+                                        connectionID: secondaryTerminal.connectionID,
+                                        projection: projection)
+            self.secondaryTerminal = updated
+            if updated == nil {
+                recentTerminalStates.removeValue(forKey: secondaryTerminal.id)
+                recentTerminalOrder.removeAll { $0 == secondaryTerminal.id }
+            }
         }
         if !removed.isEmpty {
             for id in removed { terminalStates.removeValue(forKey: id) }

@@ -52,10 +52,12 @@ struct WorkspaceTabOverview: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done", systemImage: "checkmark") { dismiss() }
                         .accessibilityIdentifier("dismiss-tab-overview")
+                        .disabled(operationInFlight)
                 }
             }
         }
         .presentationSizing(.page)
+        .interactiveDismissDisabled(operationInFlight)
         .onChange(of: workspace.groups.contains { !$0.tabs.isEmpty }) { _, hasTabs in
             if !hasTabs { dismiss() }
         }
@@ -166,6 +168,7 @@ struct WorkspaceTabOverview: View {
         .accessibilityLabel(tab.title)
         .accessibilityIdentifier("workspace-tab-card")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .disabled(operationInFlight)
         .accessibilityAction(named: "Close tab", close)
         .contextMenu {
             if let route {
