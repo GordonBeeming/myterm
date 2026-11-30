@@ -12,6 +12,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const MAX_RECORD: usize = 16 * 1024;
+const MAX_PENDING_DIRECT: usize = 8;
 const ALPN: &[u8] = b"myterm-direct-terminal/1";
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
@@ -30,6 +31,11 @@ impl DirectListener {
         private_key: &Path,
         credential: &Path,
     ) -> io::Result<Self> {
+        if pending_limit(crate::server::descriptor_budget()?) == 0 {
+            return Err(io::Error::other(
+                "No descriptors are available for Direct admission",
+            ));
+        }
         let mut secret = Zeroizing::new([0u8; 32]);
         let mut file = open_secret(credential)?;
         file.read_exact(secret.as_mut())?;
@@ -110,6 +116,10 @@ impl DirectListener {
     }
 }
 
+pub(crate) fn pending_limit(budget: usize) -> usize {
+    MAX_PENDING_DIRECT.min(budget / 4)
+}
+
 pub struct PendingDirect {
     stream: TlsStream,
     pub source: IpAddr,
@@ -166,6 +176,10 @@ struct RecordReader {
 }
 
 impl DirectStream {
+    pub fn is_at_record_boundary(&self) -> bool {
+        self.reader.received == 0 && self.reader.remaining == 0
+    }
+
     pub fn wants_write(&self) -> bool {
         self.health_queued || self.sent != self.pending.len() || self.stream.conn.wants_write()
     }

@@ -1,4 +1,4 @@
-use crate::direct::{DirectListener, DirectStream, PendingDirect};
+use crate::direct::{self, DirectListener, DirectStream, PendingDirect};
 use crate::server::{descriptor_budget, flush, send_rejection, HEADER_SIZE, MAX_CONNECTIONS};
 use crate::session::check;
 use crate::socket::{PeerEvents, Socket};
@@ -9,7 +9,6 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-const MAX_PENDING_DIRECT: usize = 8;
 const MAX_PENDING_PER_ADDRESS: usize = 4;
 const BUFFER: usize = 16 * 1024;
 const POLL_TIMEOUT: i32 = 100;
@@ -43,7 +42,7 @@ pub fn run(
     let peers = PeerEvents::queue()?;
     let budget = descriptor_budget()?;
     let pending_limit = if direct.is_some() {
-        MAX_PENDING_DIRECT.min(budget / 4)
+        direct::pending_limit(budget)
     } else {
         0
     };
@@ -274,6 +273,13 @@ impl ClientStream {
         matches!(self, Self::Direct(_))
     }
 
+    fn is_at_record_boundary(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Direct(stream) => stream.is_at_record_boundary(),
+        }
+    }
+
     fn expired(&mut self, blocked: bool, now: Instant) -> bool {
         match self {
             Self::Local(_) => false,
@@ -419,6 +425,7 @@ impl Forwarder {
                 ReadProgress::Drained
                     if retiring
                         && self.client_frame.is_at_boundary()
+                        && self.client.is_at_record_boundary()
                         && !self.has_buffered_input() =>
                 {
                     now.duration_since(*self.client_quiet_since.get_or_insert(now)) >= RETIRE_QUIET
@@ -654,6 +661,7 @@ mod tests {
         let credential = std::fs::read(credential)?;
 
         let (sent, receipt) = mpsc::channel();
+        let (complete_fragment, wait_for_retirement) = mpsc::channel();
         let (drained, keep_connection) = mpsc::channel();
         let client = thread::spawn(move || -> io::Result<()> {
             let socket = TcpStream::connect(address)?;
@@ -670,7 +678,17 @@ mod tests {
             let mut admitted = [0];
             stream.read_exact(&mut admitted)?;
             assert_eq!(admitted, [1]);
-            for record in sent_request.chunks(16 * 1024) {
+            let mut records = sent_request.chunks(16 * 1024);
+            let first = records.next().unwrap();
+            let header = (first.len() as u16).to_be_bytes();
+            stream.write_all(&header[..1])?;
+            stream.flush()?;
+            wait_for_retirement
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(io::Error::other)?;
+            stream.write_all(&header[1..])?;
+            stream.write_all(first)?;
+            for record in records {
                 stream.write_all(&(record.len() as u16).to_be_bytes())?;
                 stream.write_all(record)?;
             }
@@ -717,6 +735,25 @@ mod tests {
         })?;
         let mut proxy =
             Forwarder::new(ClientStream::Direct(Box::new(pending.into_stream())), owner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proxy.client.is_at_record_boundary() {
+            assert!(
+                Instant::now() < deadline,
+                "the Direct header did not arrive"
+            );
+            let mut ready = proxy.poll_entries();
+            check(unsafe { libc::poll(ready.as_mut_ptr(), 2, 1) })?;
+            assert!(proxy.step_at(ready[0].revents, ready[1].revents, Instant::now(), false)?);
+        }
+        let quiet = Instant::now();
+        assert!(proxy.step_at(0, 0, quiet, true)?);
+        assert!(proxy.step_at(0, 0, quiet + RETIRE_QUIET * 2, true)?);
+        assert!(
+            !proxy.owner_write_finished,
+            "the Direct header is incomplete"
+        );
+        complete_fragment.send(()).map_err(io::Error::other)?;
+
         let mut sent = false;
         let mut outbound_closed = false;
         let mut recovered = Vec::new();
