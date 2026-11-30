@@ -10,7 +10,7 @@ final class InteractionBehaviorTests: XCTestCase {
         let bounds = NSRect(x: 0, y: 0, width: 136, height: 26)
 
         XCTAssertTrue(
-            MiddleClickTabInteraction.shouldClose(
+            MiddleClickInteraction.shouldClose(
                 buttonNumber: 2,
                 eventWindowNumber: 7,
                 viewWindowNumber: 7,
@@ -19,7 +19,7 @@ final class InteractionBehaviorTests: XCTestCase {
             )
         )
         XCTAssertFalse(
-            MiddleClickTabInteraction.shouldClose(
+            MiddleClickInteraction.shouldClose(
                 buttonNumber: 0,
                 eventWindowNumber: 7,
                 viewWindowNumber: 7,
@@ -28,7 +28,7 @@ final class InteractionBehaviorTests: XCTestCase {
             )
         )
         XCTAssertFalse(
-            MiddleClickTabInteraction.shouldClose(
+            MiddleClickInteraction.shouldClose(
                 buttonNumber: 2,
                 eventWindowNumber: 7,
                 viewWindowNumber: 8,
@@ -37,7 +37,7 @@ final class InteractionBehaviorTests: XCTestCase {
             )
         )
         XCTAssertFalse(
-            MiddleClickTabInteraction.shouldClose(
+            MiddleClickInteraction.shouldClose(
                 buttonNumber: 2,
                 eventWindowNumber: 7,
                 viewWindowNumber: 7,
@@ -45,6 +45,22 @@ final class InteractionBehaviorTests: XCTestCase {
                 viewBounds: bounds
             )
         )
+    }
+
+    func testMiddleClickResolvesOneRenderedTabAndIgnoresOverlaps() {
+        let bravo = TabID()
+        let charlie = TabID()
+        var frames = [
+            bravo: CGRect(x: 0, y: 0, width: 136, height: 28),
+            charlie: CGRect(x: 140, y: 0, width: 136, height: 28),
+        ]
+
+        XCTAssertEqual(MiddleClickInteraction.target(at: CGPoint(x: 68, y: 14), in: frames), bravo)
+        XCTAssertEqual(MiddleClickInteraction.target(at: CGPoint(x: 180, y: 14), in: frames), charlie)
+        XCTAssertNil(MiddleClickInteraction.target(at: CGPoint(x: 138, y: 14), in: frames))
+
+        frames[charlie] = CGRect(x: 100, y: 0, width: 136, height: 28)
+        XCTAssertNil(MiddleClickInteraction.target(at: CGPoint(x: 110, y: 14), in: frames))
     }
 
     func testLocalEventMonitorLifecycleInstallsAndRemovesExactlyOnce() {
