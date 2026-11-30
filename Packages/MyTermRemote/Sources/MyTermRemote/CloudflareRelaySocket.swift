@@ -67,8 +67,7 @@ public actor CloudflareRelaySocket {
         }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("Bearer \(ticket.ticket)", forHTTPHeaderField: "Authorization")
-        let task = session.webSocketTask(with: request)
-        task.maximumMessageSize = 65_536 + 48
+        let task = Self.makeWebSocketTask(session: session, request: request)
         socket = task
         let (stream, continuation) = AsyncThrowingStream<CloudflareRelayEvent, Error>.makeStream(
             bufferingPolicy: .bufferingOldest(24)
@@ -80,6 +79,14 @@ public actor CloudflareRelaySocket {
         task.resume()
         reader = Task { [weak self] in await self?.read(task, attempt: attempt) }
         return stream
+    }
+
+    static func makeWebSocketTask(session: URLSession, request: URLRequest) -> URLSessionWebSocketTask {
+        let task = session.webSocketTask(with: request)
+        // URLSession can apply this limit before decompression. Encrypted frames can grow
+        // under permessage-deflate, so leave headroom and validate the decoded frame separately.
+        task.maximumMessageSize = 128 * 1_024
+        return task
     }
 
     public func send(destination: String, ciphertext: Data) async throws {
