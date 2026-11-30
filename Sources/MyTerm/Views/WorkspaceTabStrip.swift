@@ -455,7 +455,7 @@ private struct WorkspaceTabItem: View {
         .frame(width: tabWidth, height: WorkspaceTabStripMetrics.tabHeight)
         .contentShape(Rectangle())
         .overlay {
-            MiddleClickTabHandler(close: close).allowsHitTesting(false)
+            MiddleClickCloseHandler(close: close).allowsHitTesting(false)
         }
         .onHover { isHovering = $0 }
         .onDisappear(perform: dragCancelled)
@@ -490,7 +490,7 @@ private struct WorkspaceTabItem: View {
     private var iconName: String { tab.isBrowser ? "globe" : "terminal" }
 }
 
-private struct MiddleClickTabHandler: NSViewRepresentable {
+struct MiddleClickCloseHandler: NSViewRepresentable {
     let close: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(close: close) }
@@ -522,14 +522,14 @@ private struct MiddleClickTabHandler: NSViewRepresentable {
             monitorLifecycle.start {
                 NSEvent.addLocalMonitorForEvents(matching: .otherMouseDown) { [weak self] event in
                     let shouldClose = MainActor.assumeIsolated {
-                        guard let self, let view = self.view else { return false }
+                        guard let self, let view = self.view, !view.isHiddenOrHasHiddenAncestor else { return false }
                         let location = view.convert(event.locationInWindow, from: nil)
                         guard MiddleClickTabInteraction.shouldClose(
                             buttonNumber: event.buttonNumber,
                             eventWindowNumber: event.windowNumber,
                             viewWindowNumber: view.window?.windowNumber,
                             locationInView: location,
-                            viewBounds: view.bounds
+                            viewBounds: view.visibleRect
                         ) else { return false }
                         self.close()
                         return true
