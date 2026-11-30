@@ -88,7 +88,7 @@ final class TerminalRemoteSessionTests: XCTestCase {
         let button = view.subviews
             .flatMap(\.subviews)
             .compactMap { $0 as? NSButton }
-            .first { $0.title == "Take Control" }
+            .first { $0.title == "Request control" }
         XCTAssertNotNil(button)
         button?.performClick(nil)
         XCTAssertEqual(takeControlRequests, 1)

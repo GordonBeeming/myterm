@@ -730,6 +730,11 @@ private enum SidebarRowMetrics {
     static let disclosureSpacing: CGFloat = 8
     static let folderIconWidth: CGFloat = 16
 
+    // The native sidebar selection extends into the list's padding around the row content.
+    static let selectionHorizontalOverhang: CGFloat = 6
+    static let selectionVerticalOverhang: CGFloat = 4
+    static let selectionCornerRadius: CGFloat = 5
+
     static let filedWorkspaceIndent = disclosureWidth + disclosureSpacing + folderIconWidth + disclosureSpacing
 }
 
@@ -830,8 +835,10 @@ private struct WorkspaceSidebarRow: View {
                 .fill(workspaceBackgroundColor)
                 .overlay {
                     if isHovering && !isSelected && activeDragItem == nil {
-                        RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous)
+                        RoundedRectangle(cornerRadius: SidebarRowMetrics.selectionCornerRadius, style: .continuous)
                             .fill(Theme.hoverFill)
+                            .padding(.horizontal, -SidebarRowMetrics.selectionHorizontalOverhang)
+                            .padding(.vertical, -SidebarRowMetrics.selectionVerticalOverhang)
                     }
                 }
                 .allowsHitTesting(false)

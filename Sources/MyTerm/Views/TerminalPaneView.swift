@@ -86,7 +86,7 @@ struct TerminalPaneView: View {
         case .reattach: "Saved shell disconnected"
         case .startNewShell: "Saved shell unavailable"
         case .retryStartup: "Terminal startup needs attention"
-        case .takeControl: "Viewing terminal"
+        case .takeControl: "View only. Requesting control switches input and resizing to this Mac."
         }
     }
 
@@ -95,7 +95,7 @@ struct TerminalPaneView: View {
         case .reattach: "Reconnect"
         case .startNewShell: "Start New Shell"
         case .retryStartup: "Retry Terminal Startup"
-        case .takeControl: "Take Terminal Control"
+        case .takeControl: "Request control"
         }
     }
     #endif
