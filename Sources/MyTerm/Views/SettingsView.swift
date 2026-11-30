@@ -474,7 +474,7 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(!model.store.globalSettings.showsClaudeAccount)
-                Text("Profile name uses the CLAUDE_CONFIG_DIR folder, which tells apart two sign-ins in the same organization. The default sign-in is called Default.")
+                Text("Profile name uses the CLAUDE_CONFIG_DIR folder, which tells apart two sign-ins in the same organization. Both label styles show the standard sign-in as “default”.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
                 HStack(spacing: 8) {

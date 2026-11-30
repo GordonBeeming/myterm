@@ -729,6 +729,7 @@ private enum SidebarRowMetrics {
     static let disclosureWidth: CGFloat = 16
     static let disclosureSpacing: CGFloat = 8
     static let folderIconWidth: CGFloat = 16
+    static let minimumBadgedTitleWidth: CGFloat = 44
 
     // The native sidebar selection extends into the list's padding around the row content.
     static let selectionHorizontalOverhang: CGFloat = 6
@@ -781,30 +782,35 @@ private struct WorkspaceSidebarRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if let emoji = workspace.emoji, !emoji.isEmpty {
-                Text(emoji)
-                    .frame(width: 18)
+            HStack(spacing: 6) {
+                if let emoji = workspace.emoji, !emoji.isEmpty {
+                    Text(emoji)
+                        .frame(width: 18)
+                }
+                Text(workspace.title)
+                    .font(Theme.Font.ui(13, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? Theme.textStrong : Theme.textPrimary.opacity(0.85))
+                    .lineLimit(1)
+                    .frame(minWidth: claudeAccount == nil ? nil : SidebarRowMetrics.minimumBadgedTitleWidth,
+                           alignment: .leading)
+                if workspace.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textTertiary)
+                        .accessibilityHidden(true)
+                }
+                if hasTerminalNotice {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .help("A terminal in this workspace needs attention")
+                        .accessibilityHidden(true)
+                }
             }
-            Text(workspace.title)
-                .font(Theme.Font.ui(13, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? Theme.textStrong : Theme.textPrimary.opacity(0.85))
-                .lineLimit(1)
-            if workspace.isPinned {
-                Image(systemName: "pin.fill")
-                    .font(.caption2)
-                    .foregroundStyle(Theme.textTertiary)
-                    .accessibilityHidden(true)
-            }
-            if hasTerminalNotice {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .help("A terminal in this workspace needs attention")
-                    .accessibilityHidden(true)
-            }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let claudeAccount {
                 ClaudeAccountBadge(account: claudeAccount, label: model.claudeAccountLabel(for: claudeAccount))
+                    .layoutPriority(1)
             }
             AgentSlot(
                 attention: agentAttention,
