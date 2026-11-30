@@ -1,3 +1,4 @@
+use crate::direct::DirectListener;
 use crate::frontend;
 use crate::server::Server;
 use crate::session::Shell;
@@ -239,6 +240,7 @@ pub fn run_frontend(
     start_owner: Option<impl FnOnce() -> io::Result<()>>,
     authenticate_owner: impl FnOnce(&UnixStream) -> io::Result<()>,
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
+    direct: Option<DirectListener>,
     stopping: impl Fn() -> bool,
 ) -> io::Result<()> {
     // Retaining the public socket lock prevents simultaneous frontends for one
@@ -263,6 +265,7 @@ pub fn run_frontend(
         lease,
         connect,
         authenticate_client,
+        direct,
         stopping,
     )
 }

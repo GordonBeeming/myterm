@@ -1,5 +1,6 @@
 mod authentication;
 mod checkpoint_stream;
+mod direct;
 mod frontend;
 mod handoff;
 mod server;
@@ -7,6 +8,7 @@ mod session;
 mod socket;
 
 use authentication::ClientAuthentication;
+use direct::DirectListener;
 #[cfg(test)]
 use server::Server;
 use session::Shell;
@@ -80,15 +82,30 @@ fn run() -> io::Result<()> {
             "Usage: myterm-local-terminal enrollment <operation> <state-directory>",
         ));
     }
-    let (path, owns_sessions) = match (first, second, args.next()) {
-        (Some(path), None, None) => (PathBuf::from(path), false),
-        (Some(mode), Some(path), None) if mode == "session-owner" => (PathBuf::from(path), true),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Usage: myterm-local-terminal <socket-path>",
-            ))
+    let (path, owns_sessions, direct_config) = match (first, second) {
+        (Some(path), None) => (PathBuf::from(path), false, None),
+        (Some(mode), Some(path)) if mode == "session-owner" && args.next().is_none() => {
+            (PathBuf::from(path), true, None)
         }
+        (Some(path), Some(flag)) if flag == "--direct" && !cfg!(feature = "production") => {
+            let address = args
+                .next()
+                .and_then(|address| address.into_string().ok())
+                .and_then(|address| address.parse().ok())
+                .ok_or_else(usage)?;
+            let certificate = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let key = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let credential = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            (
+                PathBuf::from(path),
+                false,
+                Some((address, certificate, key, credential)),
+            )
+        }
+        _ => return Err(usage()),
     };
     let authentication = ClientAuthentication::new()?;
     install_shutdown_handler()?;
@@ -110,14 +127,33 @@ fn run() -> io::Result<()> {
     } else {
         let externally_managed = std::env::var_os("MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER")
             .is_some_and(|value| value == "1");
+        let direct = direct_config.and_then(|(address, certificate, key, credential)| {
+            match DirectListener::bind(address, &certificate, &key, &credential) {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    eprintln!("Could not start the Direct listener: {error}. The local socket remains available.");
+                    None
+                }
+            }
+        });
         handoff::run_frontend(
             &path,
             (!externally_managed).then_some(|| start_owner(&path)),
             |stream| authentication.authenticate_server(stream),
             |stream| authentication.authenticate(stream),
+            direct,
             stopping,
         )
     }
+}
+
+fn usage() -> io::Error {
+    let syntax = if cfg!(feature = "production") {
+        "Usage: myterm-local-terminal <socket-path>"
+    } else {
+        "Usage: myterm-local-terminal <socket-path> [--direct <ip:port> <server.pem> <key.pem> <client-credential-file>]"
+    };
+    io::Error::new(io::ErrorKind::InvalidInput, syntax)
 }
 
 fn start_owner(path: &Path) -> io::Result<()> {

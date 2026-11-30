@@ -123,6 +123,97 @@ func enrollmentSwiftAndRustAgreeAcrossPrivateLocalProvisioning() async throws {
     #expect(!FileManager.default.fileExists(atPath: database.path))
 }
 
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] != nil))
+func trustedClientRefreshesEnrollmentWarningsAndOrderedRevocationFromRustAuthority() async throws {
+    let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
+    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+    defer {
+        do { try FileManager.default.removeItem(at: temporary) }
+        catch { Issue.record("Could not remove temporary enrollment state: \(error)") }
+    }
+    let executable = URL(fileURLWithPath: binary)
+    let directory = temporary.appendingPathComponent("authority", isDirectory: true)
+    let endpoint = Curve25519.Signing.PrivateKey()
+    let creator = EnrollmentSigningIdentity(endpoint.publicKey)
+    let authority = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: directory)
+    let binding = try await authority.bootstrap(firstClient: endpoint)
+    let secrets = EnrollmentTestSecretStore()
+    let membership = try EnrollmentMembershipStore(secrets: secrets, binding: binding, pinnedAnchor: binding.anchor)
+
+    let otherAuthority = LocalEnrollmentAuthorityClient(executable: executable,
+        stateDirectory: temporary.appendingPathComponent("other-account", isDirectory: true))
+    _ = try await otherAuthority.bootstrap(firstClient: endpoint)
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        try await membership.refresh(from: otherAuthority)
+    }
+    #expect(await membership.checkpoint.sequence == 0)
+
+    func issue(_ lifetime: Int64, holder: Curve25519.Signing.PrivateKey) async throws -> SignedAccountEnrollment {
+        let request = IssueEnrollmentCredential(account: binding.anchor, creator: creator,
+            holder: EnrollmentSigningIdentity(holder.publicKey), mode: .reusable, lifetimeSeconds: lifetime)
+        return try await authority.issue(SignedAccountEnrollment(request, signer: endpoint))
+    }
+    let originalHolder = Curve25519.Signing.PrivateKey()
+    let original = try await issue(2 * 86_400, holder: originalHolder)
+    let replacement = try await issue(12 * 3_600, holder: Curve25519.Signing.PrivateKey())
+    let originalCredential = try ServerEnrollmentCredential.verified(original, binding: binding, pinnedAnchor: binding.anchor)
+    let replacementCredential = try ServerEnrollmentCredential.verified(replacement, binding: binding, pinnedAnchor: binding.anchor)
+    #expect(try await membership.refresh(from: authority).sequence == 2)
+    let overlap = try await membership.credentials()
+    #expect(overlap.count == 2)
+    #expect(overlap.first { $0.credential == originalCredential }?.expiration == .expiresWithinSevenDays)
+    #expect(overlap.first { $0.credential == replacementCredential }?.expiration == .expiresWithinOneDay)
+    #expect(overlap.allSatisfy { !$0.revoked })
+
+    let restoredDirectory = temporary.appendingPathComponent("old-authority-backup", isDirectory: true)
+    try FileManager.default.copyItem(at: directory, to: restoredDirectory)
+    let offlineAuthority = temporary.appendingPathComponent("offline-authority", isDirectory: true)
+    try FileManager.default.moveItem(at: directory, to: offlineAuthority)
+    let input = ProvisioningInput(binding: binding, pinnedAnchor: binding.anchor, credential: original,
+        name: "\u{200B}", holderSeed: base64URL(originalHolder.rawRepresentation))
+    let serverDirectory = temporary.appendingPathComponent("server", isDirectory: true)
+    let server: ProvisioningStatus = try runEnrollment(binary, "prepare-server", serverDirectory, input: input)
+    let provisional = try await membership.observe(server.presentation)
+    #expect(provisional.membership == .provisional)
+    #expect(!provisional.request.relayAccess)
+    try FileManager.default.moveItem(at: offlineAuthority, to: directory)
+
+    let revoke = ManageServerEnrollment(account: binding.anchor, actor: creator,
+        change: .revokeCredential(originalCredential.id))
+    _ = try await authority.manage(SignedAccountEnrollment(revoke, signer: endpoint))
+    #expect(try await membership.refresh(from: authority).sequence == 3)
+    let reopened = try EnrollmentMembershipStore(secrets: secrets, binding: binding, pinnedAnchor: binding.anchor)
+    #expect(try await reopened.refresh(from: authority).sequence == 3)
+    let statuses = try await reopened.credentials()
+    #expect(statuses.first { $0.credential == originalCredential }?.revoked == true)
+    #expect(statuses.first { $0.credential == replacementCredential }?.revoked == false)
+    #expect(try await reopened.servers().first?.membership == .freshApprovalRequired)
+
+    let approval = ManageServerEnrollment(account: binding.anchor, actor: creator,
+        change: .freshApprove(server.presentation.request))
+    _ = try await authority.manage(SignedAccountEnrollment(approval, signer: endpoint))
+    #expect(try await reopened.refresh(from: authority).sequence == 4)
+    let admission = try #require(try await reopened.servers().first)
+    #expect(admission.membership == .canonical)
+    #expect(admission.request.server == server.server)
+    #expect(admission.request.name == "\u{200B}")
+
+    let restored = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: restoredDirectory)
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        try await reopened.refresh(from: restored)
+    }
+    for _ in 0..<2 {
+        let divergent = IssueEnrollmentCredential(account: binding.anchor, creator: creator,
+            holder: EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey), mode: .reusable)
+        _ = try await restored.issue(SignedAccountEnrollment(divergent, signer: endpoint))
+    }
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        try await reopened.refresh(from: restored)
+    }
+    #expect(await reopened.checkpoint.sequence == 4)
+}
+
 private struct ProvisioningInput: Encodable {
     let binding: EnrollmentAccountBinding
     let pinnedAnchor: String
@@ -226,10 +317,11 @@ private final class EnrollmentTestSecretStore: SecretStore, Sendable {
                                                 creator: genesis.firstClient, holder: EnrollmentSigningIdentity(holder.publicKey),
                                                 mode: .reusable, issuedAt: 100, expiresAt: 200)
     let certificate = try SignedAccountEnrollment(credential, signer: authority)
-    func prepare() throws -> ServerEnrollmentPresentation {
-        let server = Curve25519.Signing.PrivateKey()
+    func prepare(
+        server: Curve25519.Signing.PrivateKey = .init(), name: String = "Build Mac"
+    ) throws -> ServerEnrollmentPresentation {
         let enrollment = ServerEnrollmentRequest(account: binding.anchor, credential: credential.id,
-                                                 server: EnrollmentSigningIdentity(server.publicKey), name: "Build Mac",
+                                                 server: EnrollmentSigningIdentity(server.publicKey), name: name,
                                                  relayAccess: false)
         let request = try SignedAccountEnrollment(enrollment, signer: server)
         let proof = try EnrollmentHolderProof(enrollmentDigest: request.digest(ServerEnrollmentRequest.self))
@@ -244,7 +336,9 @@ private final class EnrollmentTestSecretStore: SecretStore, Sendable {
     let store = EnrollmentTestSecretStore()
     let membership = try EnrollmentMembershipStore(secrets: store, binding: binding, pinnedAnchor: binding.anchor)
     let stale = try EnrollmentMembershipStore(secrets: store, binding: binding, pinnedAnchor: binding.anchor)
-    let canonical = try prepare()
+    let canonicalServer = Curve25519.Signing.PrivateKey()
+    let priorObservation = try prepare(server: canonicalServer, name: "Earlier Build Mac")
+    let canonical = try prepare(server: canonicalServer)
     let provisional = try prepare()
     let late = try prepare()
     let canonicalRequest = try ServerEnrollmentRequest.verified(canonical.request, pinnedAnchor: binding.anchor)
@@ -253,7 +347,7 @@ private final class EnrollmentTestSecretStore: SecretStore, Sendable {
         request: canonicalRequest, enrollmentDigest: canonical.request.digest(ServerEnrollmentRequest.self), confirmedBy: nil
     )))
     #expect(try await membership.observe(provisional, at: 150).membership == .provisional)
-    #expect(try await membership.observe(canonical, at: 151).membership == .provisional)
+    #expect(try await membership.observe(priorObservation, at: 151).membership == .provisional)
     try await membership.apply([issue, confirmation])
     await #expect(throws: AccountEnrollmentError.invalidCheckpoint) {
         try await stale.apply([issue])
@@ -267,9 +361,19 @@ private final class EnrollmentTestSecretStore: SecretStore, Sendable {
     await #expect(throws: AccountEnrollmentError.invalidCheckpoint) {
         try await membership.observe(provisional, at: 202)
     }
+    let conflictingAdmission = try event(3, after: confirmation, .admit(ServerEnrollmentAdmission(
+        request: ServerEnrollmentRequest.verified(priorObservation.request, pinnedAnchor: binding.anchor),
+        enrollmentDigest: priorObservation.request.digest(ServerEnrollmentRequest.self), confirmedBy: nil
+    )))
+    await #expect(throws: AccountEnrollmentError.identityConflict) {
+        try await restarted.apply([conflictingAdmission])
+    }
     let revocation = try event(3, after: confirmation, .revokeCredential(credential.id))
     try await restarted.apply([revocation])
     #expect(try await restarted.observe(canonical, at: 203).membership == .canonical)
+    await #expect(throws: AccountEnrollmentError.identityConflict) {
+        try await restarted.observe(priorObservation, at: 203)
+    }
     #expect(try await restarted.observe(provisional, at: 204).membership == .freshApprovalRequired)
     let request = try ServerEnrollmentRequest.verified(provisional.request, pinnedAnchor: binding.anchor)
     let approval = try event(4, after: revocation, .admit(ServerEnrollmentAdmission(

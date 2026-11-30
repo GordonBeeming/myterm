@@ -18,6 +18,8 @@ ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 hex = "0.4"
 rand = "0.8"
 rusqlite = "0.39"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 sha2 = "0.10"
+subtle = "2.6"
 tempfile = "3"
 zeroize = "1"

@@ -1649,7 +1649,13 @@ struct HandoffProcess {
 
 impl HandoffProcess {
     fn start(role: &str, path: &std::path::Path, peer: u32) -> io::Result<Self> {
-        let child = std::process::Command::new(std::env::current_exe()?)
+        let child = Self::command(role, path, peer)?.spawn()?;
+        Ok(Self { child })
+    }
+
+    fn command(role: &str, path: &std::path::Path, peer: u32) -> io::Result<std::process::Command> {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -1659,9 +1665,8 @@ impl HandoffProcess {
             .env("MYTERM_TEST_HANDOFF_ROLE", role)
             .env("MYTERM_TEST_HANDOFF_PATH", path)
             .env("MYTERM_TEST_HANDOFF_PEER", peer.to_string())
-            .stdout(std::process::Stdio::null())
-            .spawn()?;
-        Ok(Self { child })
+            .stdout(std::process::Stdio::null());
+        Ok(command)
     }
 
     fn id(&self) -> u32 {
@@ -1752,6 +1757,26 @@ fn handoff_process_fixture() -> io::Result<()> {
             stopping,
         )
     } else {
+        let direct = if role == "direct-frontend" {
+            let directory = path.parent().unwrap();
+            let address = std::env::var("MYTERM_TEST_DIRECT_ADDRESS")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let listener = crate::direct::DirectListener::bind(
+                address,
+                &directory.join("server.pem"),
+                &directory.join("key.pem"),
+                &directory.join("credential"),
+            )?;
+            std::fs::write(
+                directory.join("direct-address"),
+                listener.listener.local_addr()?.to_string(),
+            )?;
+            Some(listener)
+        } else {
+            None
+        };
         let result = handoff::run_frontend(
             &path,
             None::<fn() -> io::Result<()>>,
@@ -1767,6 +1792,7 @@ fn handoff_process_fixture() -> io::Result<()> {
                 }
                 Ok(())
             },
+            direct,
             stopping,
         );
         if role == "foreign-frontend" {
@@ -2040,4 +2066,75 @@ fn replay_window_exhaustion_is_explicit_and_does_not_restart_the_shell() -> io::
     send(&mut existing, 3, b"x")?;
     receive_output(&mut existing, "x")?;
     Ok(())
+}
+
+#[test]
+#[ignore = "launch through script/test_rust_direct.sh"]
+fn serves_swift_direct_integration_fixture() -> io::Result<()> {
+    let Some(directory) = std::env::var_os("MYTERM_DIRECT_FIXTURE_DIR").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let socket = directory.join("s");
+    let mut owner = HandoffProcess::start("owner", &socket, 0)?;
+    let owner_id = owner.id();
+    let mut frontend = start_direct_fixture_frontend(&socket, owner_id, "127.0.0.1:0")?;
+    let address = std::fs::read_to_string(directory.join("direct-address"))?;
+    let address: std::net::SocketAddr = address.parse().map_err(io::Error::other)?;
+    write_direct_fixture_ready(&directory, "ready", frontend.id(), owner_id, address.port())?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(75);
+    while std::time::Instant::now() < deadline && !directory.join("stop").exists() {
+        if directory.join("replace").exists() && !directory.join("replacement").exists() {
+            let previous = frontend.id();
+            assert_eq!(
+                unsafe { libc::kill(previous as libc::pid_t, libc::SIGTERM) },
+                0
+            );
+            assert!(frontend.child.wait()?.success());
+            assert!(
+                owner.child.try_wait()?.is_none(),
+                "frontend exit killed the PTY owner"
+            );
+            frontend = start_direct_fixture_frontend(&socket, owner_id, &address.to_string())?;
+            assert_ne!(frontend.id(), previous);
+            write_direct_fixture_ready(
+                &directory,
+                "replacement",
+                frontend.id(),
+                owner_id,
+                address.port(),
+            )?;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        directory.join("stop").exists(),
+        "Direct Swift fixture exceeded its lifetime"
+    );
+    Ok(())
+}
+
+fn start_direct_fixture_frontend(
+    socket: &std::path::Path,
+    owner_id: u32,
+    address: &str,
+) -> io::Result<HandoffProcess> {
+    let child = HandoffProcess::command("direct-frontend", socket, owner_id)?
+        .env("MYTERM_TEST_DIRECT_ADDRESS", address)
+        .spawn()?;
+    let mut frontend = HandoffProcess { child };
+    drop(frontend.connect(socket)?);
+    Ok(frontend)
+}
+
+fn write_direct_fixture_ready(
+    directory: &std::path::Path,
+    name: &str,
+    frontend: u32,
+    owner: u32,
+    port: u16,
+) -> io::Result<()> {
+    let temporary = directory.join("ready.tmp");
+    std::fs::write(&temporary, format!("{frontend} {owner} {port}\n"))?;
+    std::fs::rename(temporary, directory.join(name))
 }

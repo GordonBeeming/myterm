@@ -95,7 +95,7 @@ export async function post(path, body, bearer) {
   return result;
 }
 
-export async function verifyPasskey(options, registering, route, bearer) {
+export async function passkeyResponse(options, registering) {
   const { challenge, user, excludeCredentials, allowCredentials, ...rest } = options;
   const publicKey = { ...rest, challenge: toBytes(challenge) };
   if (user) publicKey.user = { ...user, id: toBytes(user.id) };
@@ -112,17 +112,21 @@ export async function verifyPasskey(options, registering, route, bearer) {
     response.signature = toBase64(credential.response.signature);
     if (credential.response.userHandle) response.userHandle = toBase64(credential.response.userHandle);
   }
-  return post(route + "/finish", {
+  return {
     challenge,
     credential: { id: credential.id, rawId: toBase64(credential.rawId), type: credential.type, response },
-  }, bearer);
+  };
+}
+
+export async function verifyPasskey(options, registering, route, bearer) {
+  return post(route + "/finish", await passkeyResponse(options, registering), bearer);
 }
 `, { headers: moduleHeaders });
 }
 
 export function passkeyScript(): Response {
   return new Response(`
-import { post, verifyPasskey } from "/auth/webauthn.js";
+import { passkeyResponse, post } from "/auth/webauthn.js";
 const query = new URLSearchParams(location.search);
 const fragment = new URLSearchParams(location.hash.slice(1));
 const invitation = fragment.get("invitation") || fragment.get("bootstrap_token");
@@ -131,32 +135,51 @@ const registering = location.pathname === "/auth/register";
 const route = registering ? "/v1/passkeys/register" : "/v1/passkeys/login";
 const button = document.querySelector("button");
 const status = document.querySelector("[role=status]");
+const passkeyAction = button.textContent;
 const authorization = { redirectUri: query.get("redirect_uri"), codeChallenge: query.get("code_challenge") };
 
 let options;
-async function prepare() {
-  const { publicKey } = await post(route + "/options", { authorization, invitation });
-  options = publicKey;
-  button.disabled = false;
+async function prepare(message = "") {
+  try {
+    const { publicKey } = await post(route + "/options", { authorization, invitation });
+    options = publicKey;
+    status.textContent = message;
+    button.textContent = passkeyAction;
+    button.disabled = false;
+  } catch (error) {
+    if (error.message === "registration_rate_limited") {
+      button.textContent = options ? passkeyAction : "Retry passkey request";
+      status.textContent = options
+        ? "Try again with your current passkey request."
+        : "Too many registration requests. Wait a minute and try again.";
+      button.disabled = false;
+      return;
+    }
+    status.textContent = error.message === "invitation_required" || error.message === "invitation_unavailable"
+      ? "A valid invitation is required."
+      : "Could not prepare the passkey request. Start again from MyTerm.";
+  }
 }
 
 async function signIn() {
   button.disabled = true;
   status.textContent = "";
+  if (!options) {
+    await prepare();
+    return;
+  }
   try {
-    const { code } = await verifyPasskey(options, registering, route);
+    const proof = await passkeyResponse(options, registering);
+    // Once submitted, the relay may have consumed the challenge even if the response is lost.
+    options = undefined;
+    const { code } = await post(route + "/finish", proof);
     if (typeof code !== "string") throw new Error("code_unavailable");
     const callback = new URL(authorization.redirectUri);
     callback.searchParams.set("code", code);
     callback.searchParams.set("state", query.get("state"));
     location.assign(callback);
   } catch {
-    status.textContent = "Passkey verification did not finish. Try again.";
-    try {
-      await prepare();
-    } catch {
-      status.textContent = "The passkey request has expired. Start again from MyTerm.";
-    }
+    await prepare("Passkey verification did not finish. Try again.");
   }
 }
 
@@ -164,14 +187,7 @@ button.addEventListener("click", signIn);
 if (!window.PublicKeyCredential || !navigator.credentials) {
   status.textContent = "This browser cannot use passkeys.";
 } else {
-  try {
-    await prepare();
-    status.textContent = "";
-  } catch (error) {
-    status.textContent = error.message === "invitation_required" || error.message === "invitation_unavailable"
-      ? "A valid invitation is required."
-      : "Could not prepare the passkey request. Start again from MyTerm.";
-  }
+  await prepare();
 }
 `, { headers: moduleHeaders });
 }

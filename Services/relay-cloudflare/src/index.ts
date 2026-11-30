@@ -1,4 +1,4 @@
-import { accountRequest } from "./accounts";
+import { accountRequest, pruneExpiredAuthentication } from "./accounts";
 import { configuration } from "./config";
 import { error, json, RelayRequestError } from "./http";
 
@@ -8,6 +8,14 @@ import { passkeyPage, passkeyScript, passkeyStyle, relayOperatorPage, relayOpera
 export { AccountRouter } from "./router";
 
 export default {
+  async scheduled(controller, env) {
+    try {
+      await pruneExpiredAuthentication(env.ACCOUNT_DB, Math.min(controller.scheduledTime, Date.now()));
+    } catch {
+      throw new Error("relay_auth_cleanup_failed");
+    }
+  },
+
   async fetch(request, env) {
     const config = configuration(env);
     if (!config) return error(503, "relay_configuration_invalid");

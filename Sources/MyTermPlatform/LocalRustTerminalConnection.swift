@@ -8,6 +8,8 @@ enum LocalRustTerminalError: LocalizedError {
     case missingServer, launch(String), invalidMessage, disconnected, backpressure, server(String)
     case frontendUnavailable, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
     case incompatibleReplay, replayGap
+    case directConfiguration(String), directPeer, directAdmission, directUnavailable, directLocalNetwork
+    case directDisconnected, directTimeout
 
     var errorDescription: String? {
         switch self {
@@ -21,6 +23,13 @@ enum LocalRustTerminalError: LocalizedError {
         case .missingSession: "The saved shell is no longer running. Start a new shell when you’re ready."
         case .checkpointUnavailable: "The server could not restore this terminal’s state. Its shell was left running."
         case .controlChanged: "Terminal control changed. Refresh and try again."
+        case let .directConfiguration(message): message
+        case .directPeer: "The direct server did not present its configured TLS identity."
+        case .directAdmission: "The direct server did not admit this terminal connection. Check its configuration or try again."
+        case .directLocalNetwork: "Allow MyTerm in System Settings under Privacy & Security → Local Network, then try again."
+        case .directUnavailable: "The configured direct server is unavailable."
+        case .directDisconnected: "The direct server disconnected. Reattach to the saved shell when it is reachable."
+        case .directTimeout: "The direct connection stalled. Reattach to the saved shell when it is reachable."
         case .incompatibleReplay: "This MyTerm server cannot resume live terminal output. Use a compatible server and reattach."
         case .replayGap: "MyTerm could not recover all terminal output. Reattach for the current screen if the shell is still running."
         }
@@ -342,19 +351,36 @@ final class LocalRustTerminalConnection: Sendable {
     private static let maximumFrameLength = 65_536
     private static let maximumCheckpointLength = 32 * 1_024 * 1_024
     private static let maximumQueuedInputBytes = 4 * 1_024 * 1_024
-    private let descriptor: Int32
-    private let peerPID: UInt32
+    private enum Transport: Sendable {
+        case local(descriptor: Int32, peerPID: UInt32)
+        case direct(DirectRustTerminalStream)
+    }
+
+    private let transport: Transport
     private let reads = DispatchQueue(label: "myterm.rust-terminal.output", qos: .userInitiated)
     private let writes = DispatchQueue(label: "myterm.rust-terminal.input", qos: .userInitiated)
     private let writeBudget = OSAllocatedUnfairLock(initialState: WriteBudget())
     private let pendingResize = OSAllocatedUnfairLock(initialState: Data?.none)
 
     init(descriptor: Int32, peerPID: UInt32) {
-        self.descriptor = descriptor
-        self.peerPID = peerPID
+        transport = .local(descriptor: descriptor, peerPID: peerPID)
     }
 
-    deinit { close(descriptor) }
+    init(direct: DirectRustTerminalStream) {
+        transport = .direct(direct)
+    }
+
+    deinit {
+        if case let .local(descriptor, _) = transport { close(descriptor) }
+    }
+
+    private func acceptsServerPID(_ pid: UInt32) -> Bool {
+        guard pid_t(exactly: pid).map({ $0 > 1 }) == true else { return false }
+        switch transport {
+        case let .local(_, peerPID): return pid == peerPID
+        case .direct: return true  // The transport authenticates the server certificate.
+        }
+    }
 
     func begin(id: UUID, starting: Bool) throws {
         try clearTimeout(SO_SNDTIMEO)
@@ -419,7 +445,7 @@ final class LocalRustTerminalConnection: Sendable {
             let (kind, ready) = try connection.readFrame()
             if kind == .ended { throw Self.workspaceFailure(ready) }
             guard kind == .ready, [8, 9].contains(ready.count),
-                  Self.uint32(ready.prefix(4)) == connection.peerPID,
+                  connection.acceptsServerPID(Self.uint32(ready.prefix(4))),
                   let shellPID = pid_t(exactly: Self.uint32(ready.dropFirst(4).prefix(4))), shellPID > 1,
                   ready.count == 8 || ready.last == 1 || ready.last == 3 else { throw LocalRustTerminalError.invalidMessage }
 
@@ -626,7 +652,12 @@ final class LocalRustTerminalConnection: Sendable {
         }
     }
 
-    func disconnect() { shutdown(descriptor, SHUT_RDWR) }
+    func disconnect() {
+        switch transport {
+        case let .local(descriptor, _): shutdown(descriptor, SHUT_RDWR)
+        case let .direct(stream): stream.disconnect()
+        }
+    }
 
     func disconnectWithUnacknowledgedInput() -> Bool {
         // A successful write only confirms that the frontend socket accepted the bytes.
@@ -672,6 +703,11 @@ final class LocalRustTerminalConnection: Sendable {
         var frame = Data([request.rawValue])
         withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
         frame.append(bytes)
+        let descriptor: Int32
+        switch transport {
+        case let .local(socket, _): descriptor = socket
+        case let .direct(stream): return try stream.write(frame)
+        }
         try frame.withUnsafeBytes { pointer in
             guard let base = pointer.baseAddress else { throw LocalRustTerminalError.invalidMessage }
             var offset = 0
@@ -690,7 +726,7 @@ final class LocalRustTerminalConnection: Sendable {
         case .ready where expectingReady && payload.count == 8:
             let serverPID = Self.uint32(payload.prefix(4))
             let shellPID = Self.uint32(payload.suffix(4))
-            guard serverPID == peerPID, shellPID > 1 else { throw LocalRustTerminalError.invalidMessage }
+            guard acceptsServerPID(serverPID), shellPID > 1 else { throw LocalRustTerminalError.invalidMessage }
             try clearTimeout(SO_RCVTIMEO)
             return .ready(serverPID: serverPID, shellPID: shellPID)
         case .output where !expectingReady:
@@ -712,6 +748,7 @@ final class LocalRustTerminalConnection: Sendable {
     }
 
     private func clearTimeout(_ option: Int32) throws {
+        guard case let .local(descriptor, _) = transport else { return }
         var unlimited = timeval()
         guard setsockopt(descriptor, SOL_SOCKET, option, &unlimited,
                          socklen_t(MemoryLayout.size(ofValue: unlimited))) == 0 else {
@@ -724,6 +761,11 @@ final class LocalRustTerminalConnection: Sendable {
     }
 
     private func read(exactly count: Int) throws -> Data {
+        let descriptor: Int32
+        switch transport {
+        case let .local(socket, _): descriptor = socket
+        case let .direct(stream): return try stream.read(exactly: count)
+        }
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { pointer in
             guard let base = pointer.baseAddress else { return }

@@ -15,6 +15,12 @@ public actor LocalEnrollmentAuthorityClient {
         var request: SignedAccountEnrollment?
         var presentation: ServerEnrollmentPresentation?
         var after: Int64?
+        var scope: MembershipEventScope?
+    }
+
+    private struct MembershipEventScope: Encodable {
+        let account: String
+        let digest: String
     }
 
     private let executable: URL
@@ -58,6 +64,11 @@ public actor LocalEnrollmentAuthorityClient {
 
     public func events(after sequence: Int64) throws -> [SignedAccountEnrollment] {
         try run(.authorityRequest, input: AuthorityRequest(operation: "events", after: sequence))
+    }
+
+    func events(after checkpoint: EnrollmentMembershipCheckpoint, pinnedAnchor: String) throws -> [SignedAccountEnrollment] {
+        try run(.authorityRequest, input: AuthorityRequest(operation: "events", after: checkpoint.sequence,
+            scope: MembershipEventScope(account: pinnedAnchor, digest: checkpoint.digest)))
     }
 
     private func run<T: Decodable>(_ operation: Operation, input: (any Encodable)? = nil) throws -> T {

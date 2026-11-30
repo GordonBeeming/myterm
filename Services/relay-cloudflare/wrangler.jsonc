@@ -8,6 +8,7 @@
   "preview_urls": false,
   "upload_source_maps": true,
   "observability": { "enabled": false },
+  "triggers": { "crons": ["* * * * *"] },
   "vars": {
     "RELAY_CHANNEL": "local",
     "RELAY_ORIGIN": "http://localhost:8787",
@@ -15,7 +16,11 @@
     "RELAY_REGISTRATION": "invitation",
     "RELAY_REVISION": "local"
   },
-  "secrets": { "required": ["RELAY_OPERATOR_BOOTSTRAP"] },
+  "secrets": { "required": ["RELAY_OPERATOR_BOOTSTRAP", "RELAY_REGISTRATION_RATE_KEY"] },
+  "ratelimits": [
+    { "name": "PUBLIC_REGISTRATION_SOURCE_RATE", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } },
+    { "name": "PUBLIC_REGISTRATION_EDGE_RATE", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } }
+  ],
   "d1_databases": [
     { "binding": "ACCOUNT_DB", "database_name": "myterm-relay-local", "database_id": "00000000-0000-4000-8000-000000000001" }
   ],
