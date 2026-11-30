@@ -105,7 +105,8 @@ sha="$(field payloadSHA256 <<<"$alpha")"
 PAYLOAD="$INSTANCES/$FIRST/payloads/$sha"
 STATE="$INSTANCES/$FIRST/state"
 manager="$PAYLOAD/MyTermServerManager"
-server="$PAYLOAD/myterm-local-terminal"
+server="$PAYLOAD/myterm-server"
+if [[ ! -e "$server" ]]; then server="$PAYLOAD/myterm-local-terminal"; fi
 digest="$(/usr/bin/shasum -a 256 "$server")"
 [[ "${digest%% *}" == "$sha" ]]
 identity="$("$server" enrollment authority-identity "$STATE")"

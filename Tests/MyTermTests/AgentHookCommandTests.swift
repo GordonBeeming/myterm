@@ -54,7 +54,8 @@ final class AgentHookCommandTests: XCTestCase {
         agent: String = "claude",
         stdin: String,
         environment: [String: String] = ["MYTERM_PANE_ID": "pane"],
-        rawMode: String? = nil
+        rawMode: String? = nil,
+        rawArguments: [String] = []
     ) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -62,7 +63,7 @@ final class AgentHookCommandTests: XCTestCase {
         let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appending(path: "Resources")
         if let rawMode {
-            process.arguments = [resources.appending(path: "myterm-agent-hook").path, agent, rawMode]
+            process.arguments = [resources.appending(path: "myterm-agent-hook").path, agent, rawMode] + rawArguments
         } else {
             process.arguments = ["-c", AgentHooksController.command(agent: agent, activity: activity)]
         }
@@ -153,6 +154,36 @@ final class AgentHookCommandTests: XCTestCase {
         XCTAssertNotNil(permission.toolRequestID)
         XCTAssertEqual(permission.toolRequestID, completed.toolRequestID)
         XCTAssertNotEqual(permission.toolRequestID, different.toolRequestID)
+    }
+
+    func testCodexBlockingQuestionReportsTheNativeCallAndIgnoresAsyncQuestions() throws {
+        let waiting = try XCTUnwrap(report(in: run(.awaitingInput, agent: "codex", stdin:
+            #"{"session_id":"abc","turn_id":"turn-2","hook_event_name":"PreToolUse","tool_name":"request_user_input","tool_use_id":"call_question","tool_input":{"questions":[]}}"#)))
+        let done = try XCTUnwrap(report(in: run(.working, agent: "codex", stdin:
+            #"{"session_id":"abc","turn_id":"turn-2","hook_event_name":"PostToolUse","tool_name":"request_user_input","tool_use_id":"call_question","tool_input":{}}"#)))
+        XCTAssertNotNil(waiting.toolCallID)
+        XCTAssertEqual(waiting.toolCallID, done.toolCallID)
+        XCTAssertEqual(waiting.turnID, done.turnID)
+        try FileManager.default.removeItem(at: output)
+        XCTAssertEqual(try run(.awaitingInput, agent: "codex", stdin:
+            #"{"session_id":"abc","turn_id":"turn-2","hook_event_name":"PreToolUse","tool_name":"request_user_input_async","tool_use_id":"call_async"}"#), "")
+    }
+
+    func testClaudeObserverReportsOnlySafeLifecycleMetadata() throws {
+        let arguments = ["conversation", "/tmp/a project", "turn-native"]
+        let start = try XCTUnwrap(report(in: run(stdin: "", rawMode: "observer", rawArguments: ["start"] + arguments)))
+        let waiting = try XCTUnwrap(report(in: run(stdin: "", rawMode: "observer",
+                                                  rawArguments: ["waiting"] + arguments + ["toolu_question"])))
+        let ended = try XCTUnwrap(report(in: run(stdin: "", rawMode: "observer", rawArguments: ["finished"] + arguments)))
+        XCTAssertEqual(start.activity, .working)
+        XCTAssertTrue(start.beginsTurn)
+        XCTAssertTrue(start.isNativeClaudeEvent)
+        XCTAssertEqual(waiting.activity, .awaitingInput)
+        XCTAssertNotNil(waiting.toolCallID)
+        XCTAssertEqual(ended.activity, .finished)
+        XCTAssertEqual(waiting.turnID, ended.turnID)
+        XCTAssertEqual(ended.sessionID, "conversation")
+        XCTAssertEqual(ended.workingDirectory?.path, "/tmp/a project")
     }
 
     func testAnAbsoluteClientPathReportsItsLauncherWithoutTheShim() throws {

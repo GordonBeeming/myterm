@@ -19,7 +19,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -subj /CN=myterm-direct -keyout ~/.myterm-direct/key.pem -out ~/.myterm-direct/server.pem
 openssl rand -out ~/.myterm-direct/credential 32
 openssl x509 -in ~/.myterm-direct/server.pem -outform DER | shasum -a 256
-dist/myterm-dev.app/Contents/MacOS/myterm-local-terminal ~/.myterm-direct/s \
+dist/myterm-dev.app/Contents/MacOS/myterm-server ~/.myterm-direct/s \
   --direct 192.0.2.10:47478 ~/.myterm-direct/server.pem ~/.myterm-direct/key.pem ~/.myterm-direct/credential
 ```
 

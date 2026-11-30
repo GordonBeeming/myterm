@@ -83,7 +83,6 @@ final class AppModel {
     @ObservationIgnored var claudeAccountHome = FileManager.default.homeDirectoryForCurrentUser
     var nativeAgentReportFilters: [TabID: AgentReportFilter] = [:]
     var nativeAgentLastActivityReports: [TabID: AgentActivityReport] = [:]
-    var pendingAgentToolRequests: [TabID: [String: Int]] = [:]
     /// The conversations each tab has left this run, by session id: ended by their own SessionEnd,
     /// replaced by another conversation, or taken away with a killed agent. Hooks report late, and
     /// a report about one of these is about a conversation the pane is no longer in.

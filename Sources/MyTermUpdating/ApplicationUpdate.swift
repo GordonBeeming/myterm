@@ -423,7 +423,7 @@ public enum ApplicationUpdate {
             _ = try MacServerProvenance.verifyDistributionApp(app)
             return
         }
-        let server = app.appendingPathComponent("Contents/MacOS/myterm-local-terminal")
+        let server = try MacServerProvenance.bundledServer(in: app)
         let files = FileManager.default
         guard files.isExecutableFile(atPath: server.path),
               server.standardizedFileURL == server.resolvingSymlinksInPath(),
