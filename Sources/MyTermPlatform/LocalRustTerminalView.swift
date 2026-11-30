@@ -82,7 +82,27 @@ private final class LocalRustTerminalSession: NSObject {
         var pending: UUID?
     }
 
-    private let endpoint: LocalRustTerminalEndpoint
+    private enum Route {
+        case local(LocalRustTerminalEndpoint)
+        case direct(DirectRustTerminalEndpoint)
+
+        var label: String {
+            switch self {
+            case .local: "local Rust server"
+            case .direct: "configured direct server"
+            }
+        }
+
+        func connect(starting: Bool) async throws -> LocalRustTerminalConnection {
+            switch self {
+            case let .local(endpoint): try await endpoint.connect(starting: starting)
+            case let .direct(endpoint): try await endpoint.connect()
+            }
+        }
+    }
+
+    private let route: Route?
+    private let namespace: URL
     private let selectionURL: URL
     private var selection = Selection()
     private var canReplace = false
@@ -101,10 +121,27 @@ private final class LocalRustTerminalSession: NSObject {
     var canStart: Bool { selectionReadable && !isBusy && !isAttached && (selectedID == nil || canReplace) }
 
     init(namespace: URL, executable: URL) {
-        endpoint = LocalRustTerminalEndpoint(namespace: namespace, bundledExecutable: executable)
-        selectionURL = namespace.appendingPathComponent("rust-terminal-selection.json")
+        self.namespace = namespace
+        let configuration = Result { try DirectRustTerminalEndpoint.configured() }
+        switch configuration {
+        case let .success(endpoint?):
+            route = .direct(endpoint)
+            selectionURL = namespace.appendingPathComponent(endpoint.selectionFileName)
+        case .success(nil):
+            route = .local(LocalRustTerminalEndpoint(namespace: namespace, bundledExecutable: executable))
+            selectionURL = namespace.appendingPathComponent("rust-terminal-selection.json")
+        case .failure:
+            route = nil
+            selectionURL = namespace
+        }
         super.init()
         terminal.terminalDelegate = self
+        guard let route else {
+            selectionReadable = false
+            if case let .failure(error) = configuration { status = error.localizedDescription }
+            return
+        }
+        status = "Start a shell on the \(route.label)."
         do {
             selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: selectionURL))
             if selectedID != nil { status = "Reattach to your saved shell." }
@@ -137,20 +174,20 @@ private final class LocalRustTerminalSession: NSObject {
         isAttached = false
         canReplace = false
         inputRejected = false
-        if selectionReadable {
-            status = selectedID == nil ? "Start a shell on the local Rust server." : "Reattach to your saved shell."
+        if selectionReadable, let route {
+            status = selectedID == nil ? "Start a shell on the \(route.label)." : "Reattach to your saved shell."
         }
     }
 
     private func connect(id: UUID, starting: Bool) {
-        let endpoint = endpoint
+        guard let route else { return }
         isBusy = true
-        status = starting ? "Starting the local shell…" : "Reattaching to the saved shell…"
+        status = starting ? "Starting a shell on the \(route.label)…" : "Reattaching to the saved shell…"
         work = Task { [weak self] in
             var ready = false
             var selectionBeforeStart: Selection?
             do {
-                let connection = try await endpoint.connect(starting: starting)
+                let connection = try await route.connect(starting: starting)
                 try Task.checkCancellation()
                 guard let self else { return }
                 if starting {
@@ -198,6 +235,7 @@ private final class LocalRustTerminalSession: NSObject {
                 let grid = terminal.getTerminal()
                 connection.resize(columns: grid.cols, rows: grid.rows)
                 status = "Server PID \(serverPID) · Shell PID \(shellPID)"
+                if case .direct? = route { status = "Direct only · \(status)" }
                 do {
                     try record(Selection(saved: id))
                 } catch {
@@ -213,7 +251,7 @@ private final class LocalRustTerminalSession: NSObject {
     }
 
     private func record(_ updated: Selection) throws {
-        try SessionHostSocket.prepareDirectory(endpoint.namespace)
+        try SessionHostSocket.prepareDirectory(namespace)
         try JSONEncoder().encode(updated).write(to: selectionURL, options: .atomic)
         selection = updated
     }

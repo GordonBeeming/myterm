@@ -1,17 +1,22 @@
+use crate::direct::{DirectListener, DirectStream, PendingDirect};
 use crate::server::{descriptor_budget, flush, send_rejection, HEADER_SIZE, MAX_CONNECTIONS};
 use crate::session::check;
 use crate::socket::{PeerEvents, Socket};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+const MAX_PENDING_DIRECT: usize = 8;
+const MAX_PENDING_PER_ADDRESS: usize = 4;
 const BUFFER: usize = 16 * 1024;
 const POLL_TIMEOUT: i32 = 100;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
+const DIRECT_DRAIN_IDLE: Duration = Duration::from_secs(3);
+const DIRECT_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 // The updater waits five seconds for the previous frontend to leave.
 const RETIRE_DRAIN: Duration = Duration::from_secs(3);
 const RETIRE_QUIET: Duration = Duration::from_millis(200);
@@ -32,13 +37,22 @@ pub fn run(
     lease: UnixStream,
     connect_owner: impl Fn() -> io::Result<UnixStream>,
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
+    mut direct: Option<DirectListener>,
     stopping: impl Fn() -> bool,
 ) -> io::Result<()> {
     let peers = PeerEvents::queue()?;
-    let limit = MAX_CONNECTIONS.min(descriptor_budget()? / 2);
+    let budget = descriptor_budget()?;
+    let pending_limit = if direct.is_some() {
+        MAX_PENDING_DIRECT.min(budget / 4)
+    } else {
+        0
+    };
+    let limit = MAX_CONNECTIONS.min((budget - pending_limit) / 2);
     let mut connections = BTreeMap::<RawFd, Forwarder>::new();
     let mut accept_retry: Option<Instant> = None;
+    let mut direct_retry: Option<Instant> = None;
     let mut retire_at = None;
+    let mut pending = VecDeque::<PendingDirect>::new();
     loop {
         let now = Instant::now();
         if stopping() {
@@ -59,14 +73,34 @@ pub fn run(
                 },
                 libc::POLLIN,
             ),
+            poll_entry(
+                direct
+                    .as_ref()
+                    .filter(|_| {
+                        !retiring
+                            && pending_limit != 0
+                            && direct_retry.is_none_or(|retry| now >= retry)
+                    })
+                    .map_or(-1, |listener| listener.listener.as_raw_fd()),
+                libc::POLLIN,
+            ),
         ];
+        readiness.extend(pending.iter().map(|candidate| {
+            io_events(candidate, !retiring, !retiring && candidate.wants_write())
+        }));
+        let first_connection = readiness.len();
+        let timeout = if connections.values_mut().any(Forwarder::has_buffered_input) {
+            0
+        } else {
+            POLL_TIMEOUT
+        };
         let keys: Vec<_> = connections.keys().copied().collect();
         readiness.extend(connections.values().flat_map(Forwarder::poll_entries));
         if let Err(error) = check(unsafe {
             libc::poll(
                 readiness.as_mut_ptr(),
                 readiness.len() as libc::nfds_t,
-                POLL_TIMEOUT,
+                timeout,
             )
         }) {
             if error.kind() == io::ErrorKind::Interrupted {
@@ -92,7 +126,8 @@ pub fn run(
                 hangups.insert(fd);
             }
         }
-        for (key, events) in keys.into_iter().zip(readiness[2..].chunks_exact(2)) {
+        let (connection_events, _) = readiness[first_connection..].as_chunks::<2>();
+        for (key, events) in keys.into_iter().zip(connection_events) {
             if let Some(proxy) = connections.get_mut(&key) {
                 let mut client = events[0].revents;
                 let mut owner = events[1].revents;
@@ -126,12 +161,7 @@ pub fn run(
                     } else if connections.len() >= limit {
                         send_rejection(client, "Local terminal connection limit reached");
                     } else {
-                        match connect_owner().and_then(|owner| {
-                            owner.set_nonblocking(true)?;
-                            peers.watch(&client)?;
-                            peers.watch(&owner)?;
-                            Ok(Forwarder::new(client, owner))
-                        }) {
+                        match connect_client(ClientStream::Local(client), &connect_owner, &peers) {
                             Ok(proxy) => {
                                 connections.insert(proxy.client.as_raw_fd(), proxy);
                             }
@@ -152,11 +182,142 @@ pub fn run(
                 Err(error) => return Err(error),
             }
         }
+
+        if stopping() || readiness[2].revents & FAILURE != 0 {
+            if !stopping() {
+                eprintln!(
+                    "Direct terminal listener failed. Local terminal sessions are still running."
+                );
+            }
+            pending.clear();
+            direct = None;
+        }
+        if let Some(listener) = &direct {
+            for readiness in &readiness[3..first_connection] {
+                let Some(mut candidate) = pending.pop_front() else {
+                    break;
+                };
+                if readiness.revents & FAILURE != 0 {
+                    continue;
+                }
+                match listener.authenticate(&mut candidate) {
+                    Ok(true) if connections.len() < limit => {
+                        let client = ClientStream::Direct(Box::new(candidate.into_stream()));
+                        match connect_client(client, &connect_owner, &peers) {
+                            Ok(proxy) => {
+                                connections.insert(proxy.client.as_raw_fd(), proxy);
+                            }
+                            Err(error) => {
+                                eprintln!("Could not open a direct terminal owner stream: {error}")
+                            }
+                        }
+                    }
+                    Ok(true) => eprintln!("Direct terminal connection limit reached"),
+                    Ok(false) => pending.push_back(candidate),
+                    Err(_) => eprintln!("Rejected direct terminal connection"),
+                }
+            }
+            if readiness[2].revents & libc::POLLIN != 0 {
+                match listener.accept() {
+                    Ok(Some(candidate))
+                        if pending.len() < pending_limit
+                            && pending
+                                .iter()
+                                .filter(|peer| peer.source == candidate.source)
+                                .count()
+                                < MAX_PENDING_PER_ADDRESS =>
+                    {
+                        pending.push_back(candidate);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if retryable(&error)
+                            || matches!(
+                                error.kind(),
+                                io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                            ) => {}
+                    Err(error) => {
+                        // Preserve the listener through temporary descriptor or
+                        // kernel-buffer exhaustion without spinning the poll loop.
+                        eprintln!("Could not accept a direct terminal connection: {error}");
+                        direct_retry = Some(Instant::now() + ACCEPT_BACKOFF);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn connect_client(
+    client: ClientStream,
+    connect_owner: &impl Fn() -> io::Result<UnixStream>,
+    peers: &PeerEvents,
+) -> io::Result<Forwarder> {
+    let owner = connect_owner()?;
+    owner.set_nonblocking(true)?;
+    peers.watch(&client)?;
+    peers.watch(&owner)?;
+    Ok(Forwarder::new(client, owner))
+}
+
+enum ClientStream {
+    Local(UnixStream),
+    Direct(Box<DirectStream>),
+}
+
+impl ClientStream {
+    fn wants_write(&self) -> bool {
+        matches!(self, Self::Direct(stream) if stream.wants_write())
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+
+    fn expired(&mut self, blocked: bool, now: Instant) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Direct(stream) => stream.expired(blocked, now),
+        }
+    }
+}
+
+impl AsRawFd for ClientStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Local(stream) => stream.as_raw_fd(),
+            Self::Direct(stream) => stream.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(stream) => stream.read(bytes),
+            Self::Direct(stream) => stream.read(bytes),
+        }
+    }
+}
+
+impl Write for ClientStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(stream) => stream.write(bytes),
+            Self::Direct(stream) => stream.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(_) => Ok(()),
+            Self::Direct(stream) => stream.flush(),
+        }
     }
 }
 
 struct Forwarder {
-    client: UnixStream,
+    client: ClientStream,
     owner: UnixStream,
     to_client: VecDeque<u8>,
     to_owner: VecDeque<u8>,
@@ -165,7 +326,7 @@ struct Forwarder {
     client_hangup: bool,
     owner_hangup: bool,
     input_drain_until: Option<Instant>,
-    response_drain_until: Option<Instant>,
+    response_drain_since: Option<Instant>,
     owner_read_finished: bool,
     owner_write_finished: bool,
     client_frame: FrameBoundary,
@@ -173,7 +334,7 @@ struct Forwarder {
 }
 
 impl Forwarder {
-    fn new(client: UnixStream, owner: UnixStream) -> Self {
+    fn new(client: ClientStream, owner: UnixStream) -> Self {
         Self {
             client,
             owner,
@@ -184,7 +345,7 @@ impl Forwarder {
             client_hangup: false,
             owner_hangup: false,
             input_drain_until: None,
-            response_drain_until: None,
+            response_drain_since: None,
             owner_read_finished: false,
             owner_write_finished: false,
             client_frame: FrameBoundary::default(),
@@ -192,13 +353,29 @@ impl Forwarder {
         }
     }
 
+    fn has_buffered_input(&mut self) -> bool {
+        if let ClientStream::Direct(stream) = &mut self.client {
+            !self.client_read_finished
+                && (self.owner_read_finished
+                    || (!self.owner_write_finished && self.to_owner.len() < BUFFER))
+                && stream.has_buffered_input()
+        } else {
+            false
+        }
+    }
+
     fn poll_entries(&self) -> [libc::pollfd; 2] {
         let client_read = !self.client_read_finished
-            && !self.owner_write_finished
-            && self.to_owner.len() < BUFFER;
+            && ((!self.owner_write_finished && self.to_owner.len() < BUFFER)
+                || (self.owner_read_finished && self.client.is_direct()));
         let owner_read = !self.owner_read_finished && self.to_client.len() < BUFFER;
         [
-            io_events(&self.client, client_read, !self.to_client.is_empty()),
+            io_events(
+                &self.client,
+                client_read,
+                !self.client_write_finished
+                    && (!self.to_client.is_empty() || self.client.wants_write()),
+            ),
             io_events(&self.owner, owner_read, !self.to_owner.is_empty()),
         ]
     }
@@ -210,25 +387,40 @@ impl Forwarder {
         now: Instant,
         retiring: bool,
     ) -> io::Result<bool> {
-        if (client_events | owner_events) & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        let direct = self.client.is_direct();
+        let client_failure = if direct {
+            libc::POLLNVAL
+        } else {
+            libc::POLLERR | libc::POLLNVAL
+        };
+        if client_events & client_failure != 0
+            || owner_events & (libc::POLLERR | libc::POLLNVAL) != 0
+        {
             return Ok(false);
         }
-        self.client_hangup |= client_events & libc::POLLHUP != 0;
+        self.client_hangup |= client_events & (libc::POLLHUP | libc::POLLERR) != 0;
         self.owner_hangup |= owner_events & libc::POLLHUP != 0;
         let queued_before_read = self.to_owner.len();
         if !self.client_read_finished
             && !self.owner_write_finished
-            && (retiring || self.client_hangup || client_events & libc::POLLIN != 0)
+            && (retiring
+                || self.client_hangup
+                || self.client.is_direct()
+                || client_events & libc::POLLIN != 0)
         {
             // Once an existing client has no more bytes ready, half-close its
             // owner stream after flushing. Keep the lease while the owner reads
             // those requests, so it cannot fence them out during replacement.
-            let progress = read_into(&self.client, &mut self.to_owner, |bytes| {
+            let progress = read_into(&mut self.client, &mut self.to_owner, |bytes| {
                 self.client_frame.observe(bytes)
             })?;
             self.client_read_finished = match progress {
                 ReadProgress::Closed => true,
-                ReadProgress::Drained if retiring && self.client_frame.is_at_boundary() => {
+                ReadProgress::Drained
+                    if retiring
+                        && self.client_frame.is_at_boundary()
+                        && !self.has_buffered_input() =>
+                {
                     now.duration_since(*self.client_quiet_since.get_or_insert(now)) >= RETIRE_QUIET
                 }
                 _ => {
@@ -240,22 +432,37 @@ impl Forwarder {
         let queued_before_write = self.to_owner.len();
         if !self.owner_read_finished && (self.owner_hangup || owner_events & libc::POLLIN != 0) {
             self.owner_read_finished =
-                read_into(&self.owner, &mut self.to_client, |_| {})? == ReadProgress::Closed;
+                read_into(&mut &self.owner, &mut self.to_client, |_| {})? == ReadProgress::Closed;
         }
 
         if self.owner_read_finished {
             self.owner_write_finished = true;
             self.to_owner.clear();
         }
-        if !self.client_write_finished && !flush_to_peer(&mut self.to_client, &self.client)? {
-            self.client_write_finished = true;
+        if let ClientStream::Direct(stream) = &mut self.client {
+            if self.owner_read_finished {
+                if !self.client_read_finished {
+                    self.client_read_finished = stream.drain_input()?;
+                }
+            } else {
+                stream.schedule_health(now);
+            }
+        }
+        if !self.client_write_finished {
+            self.client_write_finished = !flush_to_peer(&mut self.to_client, &mut self.client)?;
+            if self.owner_read_finished && self.to_client.is_empty() && !self.client_write_finished
+            {
+                if let ClientStream::Direct(stream) = &mut self.client {
+                    self.client_write_finished = stream.finish_output()?;
+                }
+            }
         }
         // The closed reader must not hold up earlier requests flowing the other way.
         if self.client_write_finished {
             self.to_client.clear();
         }
         if !self.owner_write_finished {
-            if !flush_to_peer(&mut self.to_owner, &self.owner)? {
+            if !flush_to_peer(&mut self.to_owner, &mut &self.owner)? {
                 self.owner_write_finished = true;
             } else if self.client_read_finished && self.to_owner.is_empty() {
                 // Signal EOF only after all residual client bytes reached the owner.
@@ -264,11 +471,18 @@ impl Forwarder {
                 self.owner_write_finished = true;
             }
         }
+        let client_draining =
+            self.client_hangup || self.client_read_finished || self.client_write_finished;
+        let owner_draining = self.owner_write_finished || self.owner_hangup;
+        // Once either end closes, its drain deadline owns the connection.
         if !retiring
-            && !self.owner_write_finished
-            && !self.owner_hangup
-            && (self.client_hangup || self.client_read_finished || self.client_write_finished)
+            && !client_draining
+            && !owner_draining
+            && self.client.expired(self.to_owner.len() == BUFFER, now)
         {
+            return Ok(false);
+        }
+        if !retiring && !owner_draining && client_draining {
             // A closing client may still have a complete request in the bridge or kernel buffers.
             if queued_before_read < queued_before_write || self.to_owner.len() < queued_before_write
             {
@@ -277,18 +491,27 @@ impl Forwarder {
             if now >= *self.input_drain_until.get_or_insert(now + CLOSE_DRAIN) {
                 return Ok(false);
             }
-        } else if !retiring
-            && (self.owner_write_finished || self.owner_hangup)
-            && now >= *self.response_drain_until.get_or_insert(now + CLOSE_DRAIN)
-        {
-            return Ok(false);
+        } else if !retiring && owner_draining {
+            let since = *self.response_drain_since.get_or_insert(now);
+            let expired = match &self.client {
+                ClientStream::Local(_) => now >= since + CLOSE_DRAIN,
+                ClientStream::Direct(stream) => {
+                    now >= since + DIRECT_DRAIN_LIMIT
+                        || now >= since.max(stream.last_output) + DIRECT_DRAIN_IDLE
+                }
+            };
+            if expired {
+                return Ok(false);
+            }
         }
-        Ok(!self.owner_read_finished || !self.to_client.is_empty())
+        Ok(!self.owner_read_finished
+            || !self.to_client.is_empty()
+            || (direct && (!self.client_read_finished || !self.client_write_finished)))
     }
 }
 
-fn flush_to_peer(queue: &mut VecDeque<u8>, mut stream: &UnixStream) -> io::Result<bool> {
-    match flush(queue, &mut stream) {
+fn flush_to_peer(queue: &mut VecDeque<u8>, stream: &mut impl Write) -> io::Result<bool> {
+    match flush(queue, stream).and_then(|_| stream.flush()) {
         Ok(()) => Ok(true),
         Err(error)
             if matches!(
@@ -344,7 +567,7 @@ impl FrameBoundary {
 }
 
 fn read_into(
-    mut stream: &UnixStream,
+    stream: &mut impl Read,
     queue: &mut VecDeque<u8>,
     observe: impl FnOnce(&[u8]),
 ) -> io::Result<ReadProgress> {
@@ -366,7 +589,7 @@ fn read_into(
     }
 }
 
-fn io_events(stream: &UnixStream, reading: bool, writing: bool) -> libc::pollfd {
+fn io_events(stream: &impl AsRawFd, reading: bool, writing: bool) -> libc::pollfd {
     let events = if reading { libc::POLLIN } else { 0 } | if writing { libc::POLLOUT } else { 0 };
     poll_entry(if events == 0 { -1 } else { stream.as_raw_fd() }, events)
 }
@@ -396,13 +619,148 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    #[ignore = "requires the TLS certificate from script/test_rust_direct.sh"]
+    fn direct_bridge_drains_accepted_input_when_tls_output_fails() -> io::Result<()> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+        use std::net::TcpStream;
+        use std::path::PathBuf;
+        use std::sync::{mpsc, Arc};
+        use std::thread;
+
+        let directory = PathBuf::from(std::env::var_os("MYTERM_DIRECT_FIXTURE_DIR").unwrap());
+        let certificate = directory.join("server.pem");
+        let credential = directory.join("credential");
+        let listener = DirectListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &certificate,
+            &directory.join("key.pem"),
+            &credential,
+        )?;
+        let address = listener.listener.local_addr()?;
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(certificate).map_err(io::Error::other)?)
+            .map_err(io::Error::other)?;
+        let mut tls = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"myterm-direct-terminal/1".to_vec()];
+        let session_input = vec![b'Q'; 48_000];
+        let mut request = vec![3];
+        request.extend_from_slice(&(session_input.len() as u32).to_be_bytes());
+        request.extend_from_slice(&session_input);
+        let sent_request = request.clone();
+        let credential = std::fs::read(credential)?;
+
+        let (sent, receipt) = mpsc::channel();
+        let (drained, keep_connection) = mpsc::channel();
+        let client = thread::spawn(move || -> io::Result<()> {
+            let socket = TcpStream::connect(address)?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+            let tls = ClientConnection::new(
+                Arc::new(tls),
+                ServerName::try_from("myterm-direct-fixture").unwrap(),
+            )
+            .map_err(io::Error::other)?;
+            let mut stream = StreamOwned::new(tls, socket);
+            stream.write_all(&credential)?;
+            stream.flush()?;
+            let mut admitted = [0];
+            stream.read_exact(&mut admitted)?;
+            assert_eq!(admitted, [1]);
+            for record in sent_request.chunks(16 * 1024) {
+                stream.write_all(&(record.len() as u16).to_be_bytes())?;
+                stream.write_all(record)?;
+            }
+            stream.flush()?;
+            // The TCP FIN follows all enqueued bytes. Omit TLS close_notify
+            // to exercise the unclean EOF path, without discarding unsent data.
+            stream.sock.shutdown(Shutdown::Write)?;
+            sent.send(()).map_err(io::Error::other)?;
+            let _ = keep_connection.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pending = loop {
+            assert!(Instant::now() < deadline, "the TLS client did not connect");
+            match listener.accept() {
+                Ok(Some(candidate)) => break candidate,
+                Ok(None) => {}
+                Err(error) if retryable(&error) => {}
+                Err(error) => return Err(error),
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        while !listener.authenticate(&mut pending)? {
+            assert!(
+                Instant::now() < deadline,
+                "the TLS client did not authenticate"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let (owner, mut receiving_owner) = UnixStream::pair()?;
+        owner.set_nonblocking(true)?;
+        receiving_owner.set_nonblocking(true)?;
+        let send_buffer: libc::c_int = 4_096;
+        check(unsafe {
+            libc::setsockopt(
+                owner.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const send_buffer).cast(),
+                size_of_val(&send_buffer) as libc::socklen_t,
+            )
+        })?;
+        let mut proxy =
+            Forwarder::new(ClientStream::Direct(Box::new(pending.into_stream())), owner);
+        let mut sent = false;
+        let mut outbound_closed = false;
+        let mut recovered = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "the bridge did not drain the accepted request"
+            );
+            sent |= receipt.try_recv().is_ok();
+            if !outbound_closed && sent && proxy.to_owner.len() == BUFFER {
+                // The owner has stopped accepting input. Force a pending
+                // response to fail while valid input is still in the socket.
+                check(unsafe { libc::shutdown(proxy.client.as_raw_fd(), libc::SHUT_WR) })?;
+                receiving_owner.write_all(b"pending response")?;
+                outbound_closed = true;
+            }
+            if outbound_closed && proxy.client_write_finished {
+                let mut bytes = [0; 4_096];
+                match receiving_owner.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => recovered.extend_from_slice(&bytes[..count]),
+                    Err(error) if retryable(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let mut ready = proxy.poll_entries();
+            check(unsafe { libc::poll(ready.as_mut_ptr(), 2, 1) })?;
+            assert!(proxy.step_at(ready[0].revents, ready[1].revents, Instant::now(), false)?);
+        }
+        let _ = drained.send(());
+        client.join().expect("TLS test client panicked")?;
+        assert_eq!(recovered, request);
+        Ok(())
+    }
+
+    #[test]
     fn closing_input_keeps_draining_while_forwarding_progresses() -> io::Result<()> {
         let (client, mut client_peer) = UnixStream::pair()?;
         let (owner, mut owner_peer) = UnixStream::pair()?;
         client.set_nonblocking(true)?;
         owner.set_nonblocking(true)?;
         owner_peer.set_read_timeout(Some(CLOSE_DRAIN))?;
-        let mut proxy = Forwarder::new(client, owner);
+        let mut proxy = Forwarder::new(ClientStream::Local(client), owner);
         let start = Instant::now();
 
         // Darwin can report a hangup ahead of the last bytes in the client's receive buffer.
@@ -433,7 +791,7 @@ mod tests {
         owner.set_nonblocking(true)?;
         client_peer.set_read_timeout(Some(CLOSE_DRAIN))?;
         owner_peer.set_read_timeout(Some(CLOSE_DRAIN))?;
-        let mut proxy = Forwarder::new(client, owner);
+        let mut proxy = Forwarder::new(ClientStream::Local(client), owner);
         let now = Instant::now();
         let frame = [b"\x03\x00\x00\x00\x06".as_slice(), b"queued"].concat();
         client_peer.write_all(&frame[..7])?;
@@ -478,7 +836,7 @@ mod tests {
                 Err(error) => return Err(error),
             }
         }
-        let mut proxy = Forwarder::new(client, owner);
+        let mut proxy = Forwarder::new(ClientStream::Local(client), owner);
         proxy.to_owner.extend(b"queued");
         client_peer.shutdown(Shutdown::Write)?;
         let now = Instant::now();

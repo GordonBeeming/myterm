@@ -224,7 +224,7 @@ impl PeerEvents {
         Ok(Self(queue))
     }
 
-    pub fn watch(&self, stream: &UnixStream) -> io::Result<()> {
+    pub fn watch(&self, stream: &impl AsRawFd) -> io::Result<()> {
         let source = libc::kevent {
             ident: stream.as_raw_fd() as libc::uintptr_t,
             filter: libc::EVFILT_READ,
