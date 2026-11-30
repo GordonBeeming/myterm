@@ -515,6 +515,7 @@ private struct WorkspaceSidebar: View {
             }
         }
         .listStyle(.sidebar)
+        .onMiddleClickTarget(perform: model.deleteWorkspace)
         .scrollContentBackground(.hidden)
         .background(Theme.sidebarGround)
         .environment(\.defaultMinListRowHeight, SidebarRowMetrics.rowHeight)
@@ -843,9 +844,7 @@ private struct WorkspaceSidebarRow: View {
         // those wrappers so every visible part of the row still participates in List selection.
         .contentShape(.interaction, Rectangle())
         .onHover { isHovering = $0 }
-        .overlay {
-            MiddleClickCloseHandler(close: closeWorkspace).allowsHitTesting(false)
-        }
+        .middleClickTarget(workspace.id)
         .contextMenu {
             Button("Workspace Settings…", systemImage: "gearshape") {
                 model.prepareSettings(for: .workspace(workspace.id))

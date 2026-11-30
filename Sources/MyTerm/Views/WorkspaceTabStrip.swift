@@ -3,7 +3,7 @@ import MyTermCore
 import MyTermUI
 import SwiftUI
 
-enum MiddleClickTabInteraction {
+enum MiddleClickInteraction {
     static func shouldClose(
         buttonNumber: Int,
         eventWindowNumber: Int,
@@ -14,6 +14,41 @@ enum MiddleClickTabInteraction {
         buttonNumber == 2
             && viewWindowNumber == eventWindowNumber
             && viewBounds.contains(locationInView)
+    }
+
+    static func target<ID: Hashable>(at location: CGPoint, in frames: [ID: CGRect]) -> ID? {
+        let hits = frames.filter { $0.value.contains(location) }
+        return hits.count == 1 ? hits.first?.key : nil
+    }
+}
+
+private struct MiddleClickTargetBounds<ID: Hashable>: PreferenceKey {
+    static var defaultValue: [ID: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [ID: Anchor<CGRect>], nextValue: () -> [ID: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+
+extension View {
+    func middleClickTarget<ID: Hashable>(_ id: ID) -> some View {
+        anchorPreference(key: MiddleClickTargetBounds<ID>.self, value: .bounds) { [id: $0] }
+    }
+
+    func onMiddleClickTarget<ID: Hashable>(perform close: @escaping (ID) -> Void) -> some View {
+        overlayPreferenceValue(MiddleClickTargetBounds<ID>.self) { bounds in
+            GeometryReader { geometry in
+                let frames = bounds.mapValues { geometry[$0] }
+                // Resolve the click once against the rendered positions. Native overlays
+                // inside lazy scrolling content can claim clicks aimed at another item.
+                MiddleClickCloseHandler { location in
+                    guard let id = MiddleClickInteraction.target(at: location, in: frames) else { return false }
+                    close(id)
+                    return true
+                }
+            }
+            .allowsHitTesting(false)
+        }
     }
 }
 
@@ -73,6 +108,7 @@ struct WorkspaceTabStrip: View {
                     .scrollIndicators(.hidden)
                     .frame(maxWidth: .infinity)
                     .frame(height: 28)
+                    .onMiddleClickTarget(perform: model.closeTab)
                     .onAppear { scrollToSelectedTab(using: scrollProxy) }
                     .onChange(of: tabGroup.selectedTabID) { _, _ in
                         scrollToSelectedTab(using: scrollProxy)
@@ -191,6 +227,7 @@ struct WorkspaceTabStrip: View {
             moveToNextPane: { move(tab, relativeTo: tabGroup.id, offset: 1) },
             moveToNewPane: { edge in move(tab, toNewPaneBeside: tabGroup.id, edge: edge) }
         )
+        .middleClickTarget(tab.id)
         .offset(x: offset)
         .zIndex(isDragged ? 1 : 0)
         // Neighbours slide a whole slot at a time, so their offset animates on its own; the
@@ -454,9 +491,6 @@ private struct WorkspaceTabItem: View {
         }
         .frame(width: tabWidth, height: WorkspaceTabStripMetrics.tabHeight)
         .contentShape(Rectangle())
-        .overlay {
-            MiddleClickCloseHandler(close: close).allowsHitTesting(false)
-        }
         .onHover { isHovering = $0 }
         .onDisappear(perform: dragCancelled)
         .contextMenu {
@@ -490,10 +524,10 @@ private struct WorkspaceTabItem: View {
     private var iconName: String { tab.isBrowser ? "globe" : "terminal" }
 }
 
-struct MiddleClickCloseHandler: NSViewRepresentable {
-    let close: () -> Void
+private struct MiddleClickCloseHandler: NSViewRepresentable {
+    let closeAt: (CGPoint) -> Bool
 
-    func makeCoordinator() -> Coordinator { Coordinator(close: close) }
+    func makeCoordinator() -> Coordinator { Coordinator(closeAt: closeAt) }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -502,7 +536,7 @@ struct MiddleClickCloseHandler: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.close = close
+        context.coordinator.closeAt = closeAt
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -511,11 +545,11 @@ struct MiddleClickCloseHandler: NSViewRepresentable {
 
     @MainActor
     final class Coordinator {
-        var close: () -> Void
+        var closeAt: (CGPoint) -> Bool
         private weak var view: NSView?
         private let monitorLifecycle = LocalEventMonitorLifecycle()
 
-        init(close: @escaping () -> Void) { self.close = close }
+        init(closeAt: @escaping (CGPoint) -> Bool) { self.closeAt = closeAt }
 
         func startMonitoring(view: NSView) {
             self.view = view
@@ -524,15 +558,17 @@ struct MiddleClickCloseHandler: NSViewRepresentable {
                     let shouldClose = MainActor.assumeIsolated {
                         guard let self, let view = self.view, !view.isHiddenOrHasHiddenAncestor else { return false }
                         let location = view.convert(event.locationInWindow, from: nil)
-                        guard MiddleClickTabInteraction.shouldClose(
+                        guard MiddleClickInteraction.shouldClose(
                             buttonNumber: event.buttonNumber,
                             eventWindowNumber: event.windowNumber,
                             viewWindowNumber: view.window?.windowNumber,
                             locationInView: location,
                             viewBounds: view.visibleRect
                         ) else { return false }
-                        self.close()
-                        return true
+                        let bounds = view.bounds
+                        let x = location.x - bounds.minX
+                        let y = view.isFlipped ? location.y - bounds.minY : bounds.maxY - location.y
+                        return self.closeAt(CGPoint(x: x, y: y))
                     }
                     return shouldClose ? nil : event
                 }
