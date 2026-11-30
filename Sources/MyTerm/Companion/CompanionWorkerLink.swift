@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import MyTermRemote
+import os
 
 struct CompanionWorkerLink: Codable, Sendable {
     let relay: RelayEndpoint
@@ -36,6 +37,7 @@ struct DeploymentCredentialAccount: Sendable {
 }
 
 actor CompanionWorkerLinkStore {
+    private let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "deployment-credentials")
     private let secrets: any SecretStore
     private let authorityDirectory: URL
     private var enrollmentWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
@@ -104,13 +106,38 @@ actor CompanionWorkerLinkStore {
         await waitForEnrollmentTurn(partition)
         defer { finishEnrollmentTurn(partition) }
         try Task.checkCancellation()
-        let (link, authority, binding, _) = try await deploymentContext(
+        let (link, authority, binding, membership) = try await deploymentContext(
             relay: relay, accountID: accountID, partition: partition, executable: executable
         )
-        return try await authority.exportDeploymentCredential(
-            signedBy: link.approver, binding: binding, pinnedAnchor: link.account.anchor,
-            lifetimeSeconds: lifetimeSeconds, to: destination
-        )
+        let credential: ServerEnrollmentCredential
+        do {
+            credential = try await authority.exportDeploymentCredential(
+                signedBy: link.approver, binding: binding, pinnedAnchor: link.account.anchor,
+                lifetimeSeconds: lifetimeSeconds, to: destination
+            )
+        } catch let error as AccountEnrollmentError {
+            switch error {
+            case .deploymentExportUncertain, .deploymentFileNotConfirmed:
+                do {
+                    _ = try await membership.refresh(from: authority)
+                } catch {
+                    // Keep the exact export outcome available for recovery. The settings view refreshes
+                    // the list separately and can show the verification error alongside that outcome.
+                    logger.error("Could not verify the enrollment checkpoint after an unconfirmed export")
+                }
+            default: break
+            }
+            throw error
+        }
+        do {
+            _ = try await membership.refresh(from: authority)
+            guard try await membership.credentials().contains(where: { $0.credential == credential }) else {
+                throw AccountEnrollmentError.invalidCheckpoint
+            }
+        } catch {
+            throw AccountEnrollmentError.deploymentExportRefreshFailed(credential.id)
+        }
+        return credential
     }
 
     func revokeDeploymentCredential(
@@ -120,13 +147,34 @@ actor CompanionWorkerLinkStore {
         await waitForEnrollmentTurn(partition)
         defer { finishEnrollmentTurn(partition) }
         try Task.checkCancellation()
-        let (link, authority, binding, _) = try await deploymentContext(
+        let (link, authority, binding, membership) = try await deploymentContext(
             relay: relay, accountID: accountID, partition: partition, executable: executable
         )
+        if try await membership.credentials().contains(where: { $0.credential.id == credentialID && $0.revoked }) {
+            return
+        }
         let signer = try link.approver
         let request = ManageServerEnrollment(account: binding.anchor, actor: EnrollmentSigningIdentity(signer.publicKey),
                                             change: .revokeCredential(credentialID))
-        _ = try await authority.manage(SignedAccountEnrollment(request, signer: signer))
+        let receipt = try await authority.manage(SignedAccountEnrollment(request, signer: signer))
+        let authorityIdentity = try binding.verifiedAuthority(pinnedAnchor: binding.anchor)
+        let event = try receipt.verify(EnrollmentMembershipEvent.self, signer: authorityIdentity)
+        guard event.account == binding.anchor, event.change == .revokeCredential(credentialID) else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        do {
+            let checkpoint = await membership.checkpoint
+            if event.sequence > 0, event.sequence - 1 == checkpoint.sequence {
+                try await membership.apply([receipt])
+            } else {
+                _ = try await membership.refresh(from: authority)
+                guard try await membership.credentials().contains(where: { $0.credential.id == credentialID && $0.revoked }) else {
+                    throw AccountEnrollmentError.invalidCheckpoint
+                }
+            }
+        } catch {
+            throw AccountEnrollmentError.deploymentRevokeRefreshFailed(credentialID)
+        }
     }
 
     private func deploymentContext(

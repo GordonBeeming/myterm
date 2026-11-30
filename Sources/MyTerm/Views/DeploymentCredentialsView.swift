@@ -175,11 +175,15 @@ struct DeploymentCredentialsView: View {
                 )
                 exportNotice = "Exported credential \(credential.id.prefix(12))."
             } catch let error as AccountEnrollmentError {
-                if case .deploymentFileNotConfirmed(let id) = error {
+                switch error {
+                case .deploymentFileNotConfirmed(let id), .deploymentExportUncertain(let id),
+                     .deploymentExportRefreshFailed(let id):
                     unconfirmedExportID = id
                     actionError = error.localizedDescription
-                } else {
-                    actionError = "MyTerm couldn’t confirm the export. Check the destination and this list before trying again."
+                case .deploymentDestinationExists, .deploymentDestinationUnavailable:
+                    actionError = error.localizedDescription
+                default:
+                    actionError = "MyTerm couldn’t start the export. Check the destination before trying again."
                 }
             } catch {
                 actionError = "MyTerm couldn’t confirm the export. Check the destination and this list before trying again. Revoke any newly issued credential you won’t use."
@@ -198,6 +202,8 @@ struct DeploymentCredentialsView: View {
             do {
                 try await companion.revokeDeploymentCredential(id, for: reference)
                 if unconfirmedExportID == id { unconfirmedExportID = nil }
+            } catch AccountEnrollmentError.deploymentRevokeRefreshFailed(let id) {
+                actionError = AccountEnrollmentError.deploymentRevokeRefreshFailed(id).localizedDescription
             } catch {
                 actionError = "MyTerm couldn’t confirm the revocation. Refresh the list before trying again."
             }

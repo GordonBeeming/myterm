@@ -1,6 +1,6 @@
 use super::storage::{
-    install_json, prepare_state_directory, read_bounded, read_json, signing_key,
-    validate_state_directory,
+    install_json, prepare_state_directory, publish_file, read_bounded, read_json, signing_key,
+    stage_file, validate_state_directory,
 };
 use super::{
     AccountGenesis, Authority, Credential, CredentialMode, CredentialStatus, EnrollmentRequest,
@@ -89,10 +89,18 @@ struct DeploymentCredentialFile {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DeploymentExportResult {
-    certificate: Signed,
-    file_confirmed: bool,
+#[serde(
+    tag = "status",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+enum DeploymentExportResult {
+    DestinationExists,
+    DestinationUnavailable,
+    Issued {
+        certificate: Signed,
+        file_confirmed: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -283,9 +291,6 @@ fn export_deployment_credential(
     if !destination.is_absolute() || destination.file_name().is_none() {
         return Err(Error::InvalidArtifact);
     }
-    if exists(destination)? {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
-    }
     let request: IssueCredential = signed.read()?;
     let holder = holder_key(&holder_seed)?;
     if request.mode != CredentialMode::Reusable
@@ -293,6 +298,15 @@ fn export_deployment_credential(
     {
         return Err(Error::InvalidCredential);
     }
+    match exists(destination) {
+        Ok(true) => return Ok(DeploymentExportResult::DestinationExists),
+        Ok(false) => {}
+        Err(_) => return Ok(DeploymentExportResult::DestinationUnavailable),
+    }
+    let temporary = match stage_file(destination, ".myterm-credential-") {
+        Ok(temporary) => temporary,
+        Err(_) => return Ok(DeploymentExportResult::DestinationUnavailable),
+    };
     let credential = authority.issue(signed)?;
     let file = DeploymentCredentialFile {
         version: DEPLOYMENT_CREDENTIAL_VERSION,
@@ -302,14 +316,14 @@ fn export_deployment_credential(
     };
     // Serialize the bearer seed into a buffer that is cleared after publication.
     let bytes = Zeroizing::new(serde_json::to_vec(&file).map_err(|_| Error::InvalidArtifact)?);
-    let file_confirmed = match super::storage::install_once(destination, &bytes) {
+    let file_confirmed = match publish_file(temporary, destination, &bytes) {
         Ok(()) => true,
         Err(error) => {
             eprintln!("Could not confirm deployment credential file: {error}");
             false
         }
     };
-    Ok(DeploymentExportResult {
+    Ok(DeploymentExportResult::Issued {
         certificate: credential,
         file_confirmed,
     })
@@ -409,7 +423,11 @@ fn prepare_server(
         return Err(Error::InvalidCredential);
     }
     EnrollmentRequest::validate_name(&input.name)?;
-    prepare_state_directory(directory)?;
+    let directory_exists = match validate_state_directory(directory) {
+        Ok(()) => true,
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
     let server_path = directory.join("prepared-server.json");
     let binding_path = directory.join("provisioned-account.json");
     let signer_path = directory.join("server-signing.key");
@@ -435,8 +453,15 @@ fn prepare_server(
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if now < credential.issued_at || credential.status(now) == CredentialStatus::Expired {
+    let status = credential.status(now);
+    if status == CredentialStatus::Expired && expected_mode == Some(CredentialMode::Reusable) {
+        return Err(Error::DeploymentCredentialExpired);
+    }
+    if now < credential.issued_at || status == CredentialStatus::Expired {
         return Err(Error::FreshApprovalRequired);
+    }
+    if !directory_exists {
+        prepare_state_directory(directory)?;
     }
 
     install_binding(&binding_path, &input.binding)?;
@@ -470,7 +495,7 @@ fn prepare_server(
 
     Ok(ProvisioningStatus {
         server: request.server,
-        expiry_warning: credential.status(now).into(),
+        expiry_warning: status.into(),
         presentation,
     })
 }

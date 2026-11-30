@@ -109,8 +109,22 @@ final class CompanionHostTests: XCTestCase {
         let backup = temporary.appending(path: "backup")
         try FileManager.default.copyItem(at: partition, to: backup)
 
-        let revocation = ManageServerEnrollment(account: anchor, actor: actor, change: .revokeCredential(credential.id))
-        _ = try await authority.manage(SignedAccountEnrollment(revocation, signer: approver))
+        try await links.revokeDeploymentCredential(credential.id, relay: relay, accountID: accountID, executable: executable)
+        let current = temporary.appending(path: "current")
+        try FileManager.default.moveItem(at: partition, to: current)
+        try FileManager.default.moveItem(at: backup, to: partition)
+        do {
+            _ = try await links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+            XCTFail("Expected rollback to prevent preparation of the worker link")
+        } catch {
+            XCTAssertEqual(error as? AccountEnrollmentError, .localAuthorityFailed)
+        }
+        try FileManager.default.moveItem(at: partition, to: backup)
+        try FileManager.default.moveItem(at: current, to: partition)
+        try await links.revokeDeploymentCredential(credential.id, relay: relay, accountID: accountID, executable: executable)
+        let events = try await authority.events(after: 128)
+        XCTAssertEqual(events.count, 1)
+
         async let first = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
         async let second = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
         async let catalog = links.deploymentCredentials(relay: relay, accountID: accountID, executable: executable)
@@ -119,14 +133,6 @@ final class CompanionHostTests: XCTestCase {
         XCTAssertEqual(credentials.credentials.map(\.credential.id), [credential.id])
         XCTAssertEqual(credentials.credentials.map(\.revoked), [true])
 
-        try FileManager.default.moveItem(at: partition, to: temporary.appending(path: "current"))
-        try FileManager.default.moveItem(at: backup, to: partition)
-        do {
-            _ = try await links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
-            XCTFail("Expected rollback to prevent preparation of the worker link")
-        } catch {
-            XCTAssertEqual(error as? AccountEnrollmentError, .localAuthorityFailed)
-        }
         let saved = try await links.load(relay: relay, accountID: accountID)
         XCTAssertEqual(saved?.anchor, link.anchor)
     }
