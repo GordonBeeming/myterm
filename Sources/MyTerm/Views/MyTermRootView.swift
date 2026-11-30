@@ -836,6 +836,9 @@ private struct WorkspaceSidebarRow: View {
         // Drag and drop wraps the row in AppKit interaction views. Keep the final hit shape outside
         // those wrappers so every visible part of the row still participates in List selection.
         .contentShape(.interaction, Rectangle())
+        .overlay {
+            MiddleClickCloseHandler(close: closeWorkspace).allowsHitTesting(false)
+        }
         .contextMenu {
             Button("Workspace Settings…", systemImage: "gearshape") {
                 model.prepareSettings(for: .workspace(workspace.id))
@@ -914,7 +917,7 @@ private struct WorkspaceSidebarRow: View {
             Button("Move Down") { model.moveWorkspace(workspace.id, offset: 1) }
                 .disabled(!canMoveWorkspace(by: 1))
             Divider()
-            Button("Close Workspace", role: .destructive) { model.deleteWorkspace(workspace.id) }
+            Button("Close Workspace", role: .destructive, action: closeWorkspace)
         }
         .accessibilityAction(named: "Move Workspace Up") {
             guard canMoveWorkspace(by: -1) else { return }
@@ -929,6 +932,10 @@ private struct WorkspaceSidebarRow: View {
     // A reorder previews as the rows sliding apart, so this row keeps showing its own colour
     // rather than tinting as though the drop landed inside it.
     private var isSelected: Bool { model.store.selectedWorkspaceID == workspace.id }
+
+    private func closeWorkspace() {
+        model.deleteWorkspace(workspace.id)
+    }
 
     private var workspaceBackgroundColor: Color {
         guard let color = workspace.color else { return .clear }
