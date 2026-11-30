@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		0157D830911F9926A63C676B /* ManagementViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01E2B01D02870D4686EFFA95 /* ManagementViews.swift */; };
 		03FEEB68642668C68DA06E62 /* MachineUITestFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A809169E80AF0FC56133C386 /* MachineUITestFixture.swift */; };
+		08882A0139DB7AED7344F5B9 /* WorkspaceTabOverview.swift in Sources */ = {isa = PBXBuildFile; fileRef = C997E06646E2F38410ADCF3F /* WorkspaceTabOverview.swift */; };
 		0F45CD9A7BB9451F8F80B2AD /* LiveDeviceTouchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C321D8E24D9D3D373D55F2B7 /* LiveDeviceTouchTests.swift */; };
 		1956A5E0ED8672DAD1EB8F47 /* TerminalComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31B0811434D4E738285EBA29 /* TerminalComposerView.swift */; };
 		1D5706A804D75DFBCB0E4D2E /* AppConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A017877BD2AA19E348F092AB /* AppConfiguration.swift */; };
@@ -169,6 +170,7 @@
 		BFA88151878C429986196266 /* RemoteSettingsDraftTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSettingsDraftTests.swift; sourceTree = "<group>"; };
 		C321D8E24D9D3D373D55F2B7 /* LiveDeviceTouchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveDeviceTouchTests.swift; sourceTree = "<group>"; };
 		C898CD4E394628E363B26B77 /* CompanionTouchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionTouchTests.swift; sourceTree = "<group>"; };
+		C997E06646E2F38410ADCF3F /* WorkspaceTabOverview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceTabOverview.swift; sourceTree = "<group>"; };
 		CA2E2FEA13B575C323034850 /* MachinePreferencesStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachinePreferencesStoreTests.swift; sourceTree = "<group>"; };
 		D02D7C3B605BC41C6D6B704D /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		D4D3ECF4B3194B81DF0DA4E1 /* NotificationEnvelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationEnvelope.swift; sourceTree = "<group>"; };
@@ -234,6 +236,7 @@
 				3994E92DEFC56739AD8C198D /* SessionNavigationView.swift */,
 				31B0811434D4E738285EBA29 /* TerminalComposerView.swift */,
 				6D0EC6293C786897DA204B4C /* TerminalViews.swift */,
+				C997E06646E2F38410ADCF3F /* WorkspaceTabOverview.swift */,
 				7B0D1091518E911593A9F7C5 /* WorkspaceUITestFixture.swift */,
 				AC518A242E689D2C1E5C96EC /* WorkspaceViews.swift */,
 			);
@@ -572,6 +575,7 @@
 				4535B244FCE8884F027AC5E9 /* TerminalComposerDraft.swift in Sources */,
 				1956A5E0ED8672DAD1EB8F47 /* TerminalComposerView.swift in Sources */,
 				1E0A6809BCEDF532C1B58F3B /* TerminalViews.swift in Sources */,
+				08882A0139DB7AED7344F5B9 /* WorkspaceTabOverview.swift in Sources */,
 				3FF2B070EC5BD131809326C0 /* WorkspaceUITestFixture.swift in Sources */,
 				73724AA07F1C9372E0D766F0 /* WorkspaceViews.swift in Sources */,
 			);

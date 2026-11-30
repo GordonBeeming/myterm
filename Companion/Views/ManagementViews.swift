@@ -292,7 +292,7 @@ struct CompanionSettingsView: View {
                 }
                 Text("Adaptive panes use the Mac layout when space allows.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(uiColor: .label).opacity(0.82))
             }
             Section("Notifications") {
                 Toggle("Allow terminal alerts", isOn: Binding(
@@ -302,7 +302,7 @@ struct CompanionSettingsView: View {
                 .disabled(services.notificationEnrollment.isWorking)
                 Text(services.notificationEnrollment.statusText)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(uiColor: .label).opacity(0.82))
                 if services.notificationEnrollment.recoveryRequired {
                     Button("Reset local notification setup", role: .destructive) {
                         confirmsNotificationReset = true

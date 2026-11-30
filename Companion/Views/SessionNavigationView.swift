@@ -18,12 +18,39 @@ struct CompanionSessionNavigationView: View {
     }
 
     var body: some View {
+        if inbox {
+            sessionList.searchable(text: $query, prompt: "Search inbox")
+        } else {
+            sessionList
+        }
+    }
+
+    private var supportingText: Color { Color(uiColor: .label).opacity(0.82) }
+
+    private var sessionList: some View {
         List {
-            if scene.connectionPhase != .online || !scene.hasFreshProjection {
+            if !inbox {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(supportingText)
+                        .accessibilityHidden(true)
+                    TextField("Search tabs", text: $query,
+                              prompt: Text("Search tabs").foregroundStyle(supportingText))
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .accessibilityIdentifier("quick-jump-search")
+                }
+            }
+            if scene.connectionPhase != .online {
                 Section {
-                    Label("\(scene.connectionPhase.title) — showing the last received list",
+                    Label("\(scene.connectionPhase.title) · Last received list",
                           systemImage: "network.slash")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(supportingText)
+                }
+            } else if !scene.hasFreshProjection {
+                Section {
+                    Label("Showing the last received list", systemImage: "clock.arrow.circlepath")
+                        .font(.footnote).foregroundStyle(supportingText)
                 }
             }
             Section {
@@ -47,17 +74,18 @@ struct CompanionSessionNavigationView: View {
                                 if inbox {
                                     Text([item.tab.title, item.tab.workingDirectory?.lastPathComponent]
                                         .compactMap { $0 }.joined(separator: " · "))
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        .font(.caption).foregroundStyle(supportingText).lineLimit(1)
                                 } else {
-                                    Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(item.subtitle).font(.caption).foregroundStyle(supportingText).lineLimit(1)
                                 }
                             }
                             Spacer()
                             if inbox, let status = status(for: item.tab.agentActivity) {
-                                Text(status).font(.caption).foregroundStyle(.secondary)
+                                Text(status).font(.caption).foregroundStyle(supportingText)
                             }
                         }
                     }
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("session-destination-\(item.id.rawValue)")
                     .accessibilityValue(inbox && isUnread(item) ? "Unread" : "")
                     .accessibilityActions {
@@ -94,7 +122,6 @@ struct CompanionSessionNavigationView: View {
                 }
             }
         }
-        .searchable(text: $query, prompt: inbox ? "Search inbox" : "Search tabs")
         .accessibilityIdentifier(inbox ? "session-inbox" : "session-quick-jump")
     }
 

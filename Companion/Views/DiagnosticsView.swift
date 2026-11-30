@@ -52,6 +52,7 @@ struct DiagnosticsView: View {
                 }
             } footer: {
                 Text("Records connection and control events. Terminal content and input stay private.")
+                    .foregroundStyle(Color(uiColor: .label).opacity(0.82))
             }
 
             if !entries.isEmpty {
@@ -98,6 +99,7 @@ struct DiagnosticsView: View {
                         await reload()
                     }
                 }
+                .disabled(entries.isEmpty)
                 .accessibilityIdentifier("clear-diagnostics")
             }
         }

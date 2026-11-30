@@ -216,6 +216,7 @@ private struct HostSidebar: View {
                 } actions: {
                     Button("Add Mac") { scene.sheet = .addHost }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .accessibilityIdentifier("add-mac")
                 }
             } else {
@@ -573,15 +574,25 @@ private struct WorkspaceColumn: View {
             .accessibilityValue(isExpanded ? "Expanded, \(count) workspaces" : "Collapsed, \(count) workspaces")
             .accessibilityIdentifier("workspace-folder-\(folder.id.rawValue)")
 
-            Button("Add workspace in \(folder.title)", systemImage: "plus") {
+            Button {
                 Task { await create(workspace: true, folderID: folder.id) }
+            } label: {
+                Label("Add workspace in \(folder.title)", systemImage: "plus")
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(.rect)
             }
-            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
             .disabled(isCreating)
-            Button("Manage \(folder.title)", systemImage: "ellipsis.circle") {
+            Button {
                 scene.sheet = .folderActions(folder.id.rawValue)
+            } label: {
+                Label("Manage \(folder.title)", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(.rect)
             }
-            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
         }
         .textCase(nil)
     }

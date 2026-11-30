@@ -3,10 +3,11 @@ import XCTest
 /// The compact pane switcher driven against the workspace fixture, so the default pane, the switch,
 /// and the memory of it survive a real launch without a paired Mac.
 final class CompanionPaneSwitcherTests: XCTestCase {
-    private func launch(forgettingPanes: Bool) -> XCUIApplication {
+    private func launch(forgettingPanes: Bool, splitLayout: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-MyTermUITestIsolated", "1", "-MyTermUITestWorkspaceFixture", "1"]
             + (forgettingPanes ? ["-MyTermUITestForgetPaneSelection", "1"] : [])
+            + (splitLayout ? ["-MyTermUITestWorkspaceSplitLayout", "1"] : [])
         app.launch()
         return app
     }
@@ -22,6 +23,7 @@ final class CompanionPaneSwitcherTests: XCTestCase {
     @MainActor
     func testOpensTheFirstPaneThenRemembersTheOneTapped() throws {
         var app = launch(forgettingPanes: true)
+        try requireHorizontalToolbar(in: app)
         XCTAssertTrue(pane(app, 0).waitForExistence(timeout: 10),
                       "The compact workspace shows a pane switcher")
         XCTAssertTrue(app.scrollViews["workspace-pane-switcher"].exists,
@@ -47,6 +49,7 @@ final class CompanionPaneSwitcherTests: XCTestCase {
     @MainActor
     func testSwitchesTerminalsInsideTheSelectedPane() throws {
         let app = launch(forgettingPanes: true)
+        try requireHorizontalToolbar(in: app)
         XCTAssertTrue(terminal(app, 0).waitForExistence(timeout: 10),
                       "A pane holding more than one terminal shows them as a second row")
         XCTAssertTrue(terminal(app, 0).isSelected)
@@ -56,6 +59,49 @@ final class CompanionPaneSwitcherTests: XCTestCase {
         XCTAssertFalse(terminal(app, 0).isSelected)
         XCTAssertTrue(pane(app, 0).isSelected, "Switching terminals stays inside the same pane")
         attach(XCUIScreen.main.screenshot(), named: "pane-switcher-second-terminal")
+    }
+
+    @MainActor
+    func testDuoOuterDisplayUsesOnlyTheToolbarPicker() throws {
+        let app = launch(forgettingPanes: true, splitLayout: true)
+        let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+        guard min(screen.width, screen.height) == 1398, max(screen.width, screen.height) == 2034 else {
+            throw XCTSkip("Requires the iPhone Duo outer display.")
+        }
+
+        let picker = app.buttons["workspace-terminal-picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        XCTAssertTrue(picker.isHittable)
+        XCTAssertEqual(picker.label, "Switch panes and tabs, pane1-a")
+        XCTAssertFalse(app.scrollViews["workspace-pane-switcher"].exists)
+        XCTAssertFalse(app.scrollViews["workspace-terminal-switcher"].exists)
+        attach(XCUIScreen.main.screenshot(), named: "duo-outer-workspace")
+
+        picker.tap()
+        let overview = app.scrollViews["workspace-tab-overview"]
+        XCTAssertTrue(overview.waitForExistence(timeout: 5))
+        let tab = app.buttons.matching(NSPredicate(format: "label == %@", "pane2-b")).firstMatch
+        if !tab.isHittable { overview.swipeUp() }
+        XCTAssertTrue(tab.waitForExistence(timeout: 5))
+        tab.tap()
+        XCTAssertEqual(picker.label, "Switch panes and tabs, pane2-b")
+
+        XCTAssertFalse(app.staticTexts["Disconnected from the Mac"].exists)
+        let controls = app.buttons["terminal-control-menu"].firstMatch
+        XCTAssertTrue(controls.isHittable)
+        controls.tap()
+        XCTAssertTrue(app.buttons["Retry"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Compose"].exists)
+        XCTAssertFalse(app.buttons["Upload image"].isEnabled)
+    }
+
+    @MainActor
+    private func requireHorizontalToolbar(in app: XCUIApplication) throws {
+        let picker = app.buttons["workspace-terminal-picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        if picker.label.hasPrefix("Switch panes and tabs") {
+            throw XCTSkip("Requires the horizontal toolbar and its inline switcher.")
+        }
     }
 
     private func attach(_ screenshot: XCUIScreenshot, named name: String) {

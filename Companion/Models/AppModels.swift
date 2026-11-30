@@ -435,6 +435,11 @@ final class SceneModel {
     private(set) var hasFreshProjection = false
     var errorMessage: String?
     var terminalStates: [TerminalSurfaceID: TerminalSurfaceState] = [:]
+
+    func terminalPreviewState(for route: TerminalRoute) -> TerminalSurfaceState? {
+        terminalStates[route.id] ?? recentTerminalStates[route.id]
+    }
+
     func composerDraft(for route: TerminalRoute) -> TerminalComposerDraft {
         TerminalDraftStore.shared.draft(for: route)
     }
@@ -1587,6 +1592,7 @@ final class TerminalSurfaceState {
     var showsHorizontalScrollHint = false
     var bracketedPasteMode = false
     @ObservationIgnored var viewport: TerminalViewportState?
+    @ObservationIgnored var lastPreviewText: String?
 
     func resumeFollowingOutput() {
         isFollowingOutput = true
