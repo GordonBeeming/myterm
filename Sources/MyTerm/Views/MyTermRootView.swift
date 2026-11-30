@@ -743,6 +743,7 @@ private struct WorkspaceSidebarRow: View {
     @Environment(\.openWindow) private var openWindow
     @State private var dropFeedback: SidebarDropFeedback = .none
     @State private var renderedRowHeight: CGFloat = 0
+    @State private var isHovering = false
 
     private var agentAttention: AgentActivity? {
         model.agentAttention(forWorkspace: workspace.id)
@@ -822,13 +823,18 @@ private struct WorkspaceSidebarRow: View {
                 }
         }
         .onDrop(of: [.mytermSidebarItem], delegate: dropDelegate)
-        // The List draws the selection itself, so only the workspace's own tint is drawn here;
-        // a second selection fill would nest inside the native one.
-        .background(
+        // The List draws selection. Keep hover separate from the workspace's own tint.
+        .background {
             RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous)
                 .fill(workspaceBackgroundColor)
+                .overlay {
+                    if isHovering && !isSelected && activeDragItem == nil {
+                        RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous)
+                            .fill(Theme.hoverFill)
+                    }
+                }
                 .allowsHitTesting(false)
-        )
+        }
         // The row in the list stands in for the item in the user's hand: it shows where the drop
         // will land, so it reads as a placeholder rather than a second copy.
         .opacity(isDragSource ? 0.4 : 1)
@@ -836,6 +842,7 @@ private struct WorkspaceSidebarRow: View {
         // Drag and drop wraps the row in AppKit interaction views. Keep the final hit shape outside
         // those wrappers so every visible part of the row still participates in List selection.
         .contentShape(.interaction, Rectangle())
+        .onHover { isHovering = $0 }
         .overlay {
             MiddleClickCloseHandler(close: closeWorkspace).allowsHitTesting(false)
         }
@@ -989,6 +996,7 @@ private struct WorkspaceFolderRow: View {
     @Environment(\.openWindow) private var openWindow
     @State private var dropFeedback: SidebarDropFeedback = .none
     @State private var renderedRowHeight: CGFloat = 0
+    @State private var isHovering = false
 
     /// Matches the drag preview's rows and reverts with that preview when a drag is cancelled.
     private var workspaceCount: Int {
@@ -1037,7 +1045,7 @@ private struct WorkspaceFolderRow: View {
         .onDrop(of: [.mytermSidebarItem], delegate: dropDelegate)
         .background(
             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(dropFeedback.isHighlighted ? Color.accentColor.opacity(0.12) : .clear)
+                .fill(folderBackgroundColor)
                 .allowsHitTesting(false)
         )
         .opacity(isDragSource ? 0.4 : 1)
@@ -1045,6 +1053,7 @@ private struct WorkspaceFolderRow: View {
         // Keep the final interaction shape outside drag/drop's AppKit wrappers so the entire
         // folder row remains available to double-click and expand or collapse.
         .contentShape(.interaction, Rectangle())
+        .onHover { isHovering = $0 }
         .contextMenu {
             Button("Folder Settings…", systemImage: "gearshape") {
                 model.prepareSettings(for: .folder(folder.id))
@@ -1094,6 +1103,11 @@ private struct WorkspaceFolderRow: View {
             return false
         }
         return model.folders.indices.contains(index + offset)
+    }
+
+    private var folderBackgroundColor: Color {
+        if dropFeedback.isHighlighted { return Color.accentColor.opacity(0.12) }
+        return isHovering && activeDragItem == nil ? Theme.hoverFill : .clear
     }
 
     private var renderedRowHeightValue: CGFloat {
