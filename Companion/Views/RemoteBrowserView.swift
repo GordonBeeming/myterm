@@ -501,22 +501,10 @@ struct RemoteBrowserView: View {
         address: Binding<String>, submit: @escaping () -> Void,
         @ViewBuilder history: () -> History, @ViewBuilder actions: () -> Actions
     ) -> some View {
-        let historyControls = history()
-        let actionControls = actions()
-        return ViewThatFits(in: .horizontal) {
-            HStack {
-                historyControls
-                addressField(address, submit: submit).frame(minWidth: 100)
-                actionControls
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                addressField(address, submit: submit)
-                HStack {
-                    historyControls
-                    Spacer()
-                    actionControls
-                }
-            }
+        BrowserToolbarLayout {
+            HStack { history() }
+            addressField(address, submit: submit)
+            HStack { actions() }
         }
         .padding(8)
     }
@@ -783,5 +771,50 @@ struct RemoteBrowserView: View {
             hostID: route.hostID, workspaceID: route.workspaceID, groupID: route.groupID, tabID: route.tabID),
             payload: JSONEncoder().encode(request))
         return try JSONDecoder().decode(RemoteBrowserFrame.self, from: data ?? Data())
+    }
+}
+
+/// Keep the same address field and focus binding while the toolbar reflows.
+private struct BrowserToolbarLayout: Layout {
+    private let spacing: CGFloat = 8
+    private let minimumAddressWidth: CGFloat = 100
+
+    private func metrics(
+        for subviews: Subviews, width proposedWidth: CGFloat?
+    ) -> (width: CGFloat, history: CGSize, address: CGSize, actions: CGSize, stacked: Bool) {
+        let history = subviews[0].sizeThatFits(.unspecified)
+        let actions = subviews[2].sizeThatFits(.unspecified)
+        let sideWidth = history.width + actions.width + 2 * spacing
+        let width = proposedWidth.flatMap { $0.isFinite ? $0 : nil } ?? sideWidth + minimumAddressWidth
+        let stacked = width < sideWidth + minimumAddressWidth
+        let address = subviews[1].sizeThatFits(
+            ProposedViewSize(width: stacked ? width : width - sideWidth, height: nil)
+        )
+        return (width, history, address, actions, stacked)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let layout = metrics(for: subviews, width: proposal.width)
+        let controlHeight = max(layout.history.height, layout.actions.height)
+        return CGSize(
+            width: layout.width,
+            height: layout.stacked
+                ? layout.address.height + spacing + controlHeight
+                : max(layout.address.height, controlHeight)
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let layout = metrics(for: subviews, width: bounds.width)
+        let centerY = layout.stacked
+            ? bounds.minY + layout.address.height + spacing + max(layout.history.height, layout.actions.height) / 2
+            : bounds.midY
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: centerY), anchor: .leading, proposal: .unspecified)
+        subviews[1].place(
+            at: CGPoint(x: layout.stacked ? bounds.minX : bounds.minX + layout.history.width + spacing,
+                        y: layout.stacked ? bounds.minY + layout.address.height / 2 : centerY),
+            anchor: .leading, proposal: ProposedViewSize(layout.address)
+        )
+        subviews[2].place(at: CGPoint(x: bounds.maxX, y: centerY), anchor: .trailing, proposal: .unspecified)
     }
 }

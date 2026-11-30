@@ -695,6 +695,25 @@ final class SceneStateTests: XCTestCase {
         XCTAssertTrue(scene.terminalStates[newPrimary.id] === state)
     }
 
+    func testCompactDisappearanceDetachesTheRememberedSecondaryWhenItLeavesScreen() async {
+        let scene = SceneModel()
+        let connectionID = testConnection()
+        let remembered = testTerminalRoute(connectionID: connectionID)
+        let current = testTerminalRoute(connectionID: connectionID)
+        scene.selectedConnectionID = connectionID
+        await scene.setSecondaryTerminal(remembered)
+        scene.path = [.terminal(current)]
+        scene.terminalStates[remembered.id] = TerminalSurfaceState(route: remembered)
+        let currentState = TerminalSurfaceState(route: current)
+        scene.terminalStates[current.id] = currentState
+
+        await scene.terminalScreenDidDisappear(remembered, secondary: remembered, includesSecondary: false)
+
+        XCTAssertNil(scene.terminalStates[remembered.id])
+        XCTAssertEqual(scene.secondaryTerminal, remembered)
+        XCTAssertTrue(scene.terminalStates[current.id] === currentState)
+    }
+
     func testDisappearanceDetachesATerminalCoveredByABrowserRoute() async {
         let scene = SceneModel()
         let route = testTerminalRoute(connectionID: testConnection())

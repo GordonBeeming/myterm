@@ -131,6 +131,15 @@ struct AdaptiveWorkspaceView: View {
                     .accessibilityIdentifier("workspace-terminal-picker")
                 }
             }
+            if usesVerticalToolbar || !usesWideLayout,
+               let (group, tab) = toolbarSelection, let route = route(for: tab, group: group) {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Terminal actions", systemImage: "ellipsis.circle") {
+                        scene.sheet = .terminalActions(route)
+                    }
+                    .accessibilityIdentifier("workspace-terminal-actions")
+                }
+            }
             if usesWideLayout {
                 ToolbarItem(placement: .primaryAction) {
                     Button(validMaximizedGroupID == nil ? "Maximise pane" : "Restore panes",
@@ -196,9 +205,10 @@ struct AdaptiveWorkspaceView: View {
         .onChange(of: usesWideLayout) { _, isWide in
             if isWide, let (group, tab) = resolvedCompactSelection {
                 focusedGroupID = group.id
-                selectedTabs[group.id] = tab.id
+                selectedTabs[group.id] = compactSelection?.tabID == tab.id ? tab.id : nil
                 if validMaximizedGroupID != nil { setMaximised(group.id) }
-            } else if !isWide, let group = focusedGroup, let tab = selectedTab(in: group) {
+            } else if !isWide, let group = focusedGroup {
+                let tab = group.tabs.first { $0.id == selectedTabs[group.id] }
                 select(group: group, tab: tab)
             }
         }

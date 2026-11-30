@@ -56,6 +56,9 @@ struct WorkspaceTabOverview: View {
             }
         }
         .presentationSizing(.page)
+        .onChange(of: workspace.groups.contains { !$0.tabs.isEmpty }) { _, hasTabs in
+            if !hasTabs { dismiss() }
+        }
         .sheet(item: $terminalActions) { route in
             TerminalActionsView(scene: scene, route: route)
         }

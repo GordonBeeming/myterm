@@ -200,8 +200,9 @@ struct TerminalScreen: View {
         }
         .onDisappear {
             let secondary = scene.secondaryTerminal
+            let includesSecondary = horizontalSizeClass == .regular
             Task {
-                await scene.terminalScreenDidDisappear(route, secondary: secondary)
+                await scene.terminalScreenDidDisappear(route, secondary: secondary, includesSecondary: includesSecondary)
             }
         }
     }
@@ -347,7 +348,7 @@ struct TerminalControlBar: View {
             HStack {
                 Text(status)
                     .font(.footnote)
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Spacer()
                 toolbarMenu.labelStyle(.iconOnly)
             }

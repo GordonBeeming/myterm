@@ -1053,12 +1053,13 @@ final class SceneModel {
     }
 
     func terminalScreenDidDisappear(_ route: TerminalRoute,
-                                    secondary: TerminalRoute?) async {
+                                    secondary: TerminalRoute?,
+                                    includesSecondary: Bool = true) async {
         // Disappearance tasks can outlive their view. A former primary or secondary
         // may already be visible in the replacement screen when cleanup runs.
         func isCurrentlyPresented(_ id: TerminalSurfaceID) -> Bool {
             guard case .terminal(let visible) = path.last else { return false }
-            return visible.id == id || secondaryTerminal?.id == id
+            return visible.id == id || (includesSecondary && secondaryTerminal?.id == id)
         }
         if !isCurrentlyPresented(route.id) { await detach(route) }
         if let secondary, !isCurrentlyPresented(secondary.id) { await detach(secondary) }
