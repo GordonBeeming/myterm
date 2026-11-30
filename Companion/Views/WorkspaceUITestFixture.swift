@@ -1,4 +1,6 @@
 import MyTermCore
+import MyTermRemote
+import SwiftTerm
 import SwiftUI
 
 /// Workspace fixture for UI tests: three panes of two terminals each, focused on the last pane the
@@ -22,11 +24,64 @@ struct WorkspaceUITestFixture: View {
         ))
     }()
 
-    private static func makeGroups(browserPane: Int?) -> [RemoteTabGroupProjection] {
+    private static let demoTitles = [
+        ["Build & tests", "Git status"],
+        ["Service logs", "Health check"],
+        ["Deploy", "Release notes"]
+    ]
+    private static let demoWorkspace = makeWorkspace(browserPane: nil, layout: splitWorkspace.layout,
+                                                     title: "Atlas · Relay", tabTitles: demoTitles)
+    private static let testNames = [
+        "pairing", "session lookup", "read-only attach", "request control", "lease refresh",
+        "release control", "terminal resize", "scrollback", "paste text", "input ordering",
+        "reconnect", "restore session", "recover drafts", "retry input", "close tab",
+        "clear lease", "change pane", "switch workspace", "relay timeout", "resume output"
+    ]
+    private static let demoOutput: [[[String]]] = [
+        [
+            ["swift test --filter RelayTests", "Building for debugging…", "Build complete! (1.42s)", ""]
+                + testNames.map { "\u{001B}[32m✓\u{001B}[0m \($0)" } + ["", "20 tests passed"],
+            ["git status --short", " M Src/Relay/Session.swift", " M Tests/RelayTests.swift"],
+        ],
+        [
+            ["tail -f relay.log", "\u{001B}[36mINFO\u{001B}[0m  Relay listening on :8080",
+             "\u{001B}[36mINFO\u{001B}[0m  Worker ready", "\u{001B}[36mINFO\u{001B}[0m  Session attached",
+             ""] + (1...20).map { request in
+                 let path = ["/healthz", "/readyz", "/metrics", "/sessions"][request % 4]
+                 return "\u{001B}[32m200\u{001B}[0m GET \(path)  \(request % 4 + 1) ms"
+             },
+            ["curl -s localhost:8080/healthz", "{", "  \"status\": \"ok\",", "  \"relay\": \"staging\",",
+             "  \"sessions\": 3,", "  \"ready\": true", "}"],
+        ],
+        [
+            ["./deploy staging --dry-run", "✓ Build verified", "✓ Configuration validated", ""]
+                + (1...18).map { "✓ Worker \($0) ready" }
+                + ["", "✓ Health checks passed", "Staging is ready to deploy."],
+            ["git log --oneline -4", "c461dba Improve reconnect handling",
+             "2279a31 Keep terminal selection", "10a71fe Add health checks", "a6c512b Prepare staging build"],
+        ],
+    ]
+    private static let deploymentReport = [
+        "./deploy staging --status",
+        "",
+        "SERVICE          IMAGE                HEALTH      REPLICAS   ROLLOUT",
+        "─────────────────────────────────────────────────────────────────────────",
+        "relay            atlas/relay:1.14.0    healthy       3 / 3    complete",
+        "directory        atlas/dir:1.14.0      healthy       2 / 2    complete",
+        "worker           atlas/worker:1.14.0   healthy       6 / 6    complete",
+        "metrics          atlas/metrics:0.8.2   healthy       2 / 2    complete",
+        "gateway          atlas/gateway:1.9.0   healthy       3 / 3    complete",
+        "",
+        "✓ 16 replicas ready",
+        "✓ No pending rollouts",
+        "✓ All health checks passed",
+    ]
+
+    private static func makeGroups(browserPane: Int?, tabTitles: [[String]]? = nil) -> [RemoteTabGroupProjection] {
         (0..<3).map { pane -> RemoteTabGroupProjection in
             let tabs = (0..<2).map { slot -> RemoteTabProjection in
                 let id = TabID(rawValue: fixtureUUID(0x20 + UInt8(pane * 2 + slot)))
-                let title = "pane\(pane + 1)-\(slot == 0 ? "a" : "b")"
+                let title = tabTitles?[pane][slot] ?? "pane\(pane + 1)-\(slot == 0 ? "a" : "b")"
                 guard pane == browserPane, slot == 0 else {
                     return RemoteTabProjection(
                         id: id, title: title, kind: .terminal,
@@ -46,9 +101,10 @@ struct WorkspaceUITestFixture: View {
     }
 
     private static func makeWorkspace(browserPane: Int?,
-                                      layout: RemotePaneLayout?) -> RemoteWorkspaceItem {
-        let groups = makeGroups(browserPane: browserPane)
-        return RemoteWorkspaceItem(id: WorkspaceID(rawValue: fixtureUUID(1)), title: "Fixture",
+                                      layout: RemotePaneLayout?, title: String = "Fixture",
+                                      tabTitles: [[String]]? = nil) -> RemoteWorkspaceItem {
+        let groups = makeGroups(browserPane: browserPane, tabTitles: tabTitles)
+        return RemoteWorkspaceItem(id: WorkspaceID(rawValue: fixtureUUID(1)), title: title,
                                    folderID: nil, isPinned: false, color: nil, emoji: nil,
                                    layout: layout, focusedGroupID: groups[2].id, groups: groups)
     }
@@ -69,6 +125,15 @@ struct WorkspaceUITestFixture: View {
     /// because the toolbar under test is split across both views and the regular-width controls
     /// live in the half the adaptive view does not own.
     var usesSplitLayout = UITestConfiguration.showsSplitWorkspaceFixture
+    private var usesDemoContent: Bool {
+        ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceDemo")
+    }
+    private var showsDemoControl: Bool {
+        usesDemoContent && ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceDemoControl")
+    }
+    private var showsDemoDeployment: Bool {
+        usesDemoContent && ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceDemoDeployment")
+    }
 
     var body: some View {
         NavigationStack {
@@ -80,13 +145,72 @@ struct WorkspaceUITestFixture: View {
         }
         .accessibilityIdentifier("workspace-fixture-root")
         .accessibilityValue(horizontalSizeClass == .regular ? "regular" : "compact")
-        .onAppear {
+        .task {
             // Routes only resolve against a selected connection; the fixture never reaches a relay.
             scene.selectedConnectionID = Self.connectionID
             guard usesSplitLayout else { return }
+            let workspace = usesDemoContent ? Self.demoWorkspace : Self.splitWorkspace
+            if usesDemoContent { scene.connectionPhase = .online }
             scene.projection = RemoteWorkspaceProjection(folders: [],
-                                                         workspaces: [Self.splitWorkspace])
-            scene.selectedWorkspaceID = Self.splitWorkspace.id.rawValue
+                                                         workspaces: [workspace])
+            scene.selectedWorkspaceID = workspace.id.rawValue
+            for (paneIndex, group) in workspace.groups.enumerated() {
+                for (tabIndex, tab) in group.tabs.enumerated() {
+                    guard let sessionID = tab.terminalSessionID else { continue }
+                    let route = TerminalRoute(connectionID: Self.connectionID,
+                                              workspaceID: workspace.id.rawValue,
+                                              groupID: group.id.rawValue, tabID: tab.id.rawValue,
+                                              sessionID: sessionID.rawValue, title: tab.title)
+                    let state = TerminalSurfaceState(route: route)
+                    let isDeployment = showsDemoDeployment && paneIndex == 2 && tabIndex == 0
+                    let lines = isDeployment ? Self.deploymentReport
+                        : usesDemoContent ? Self.demoOutput[paneIndex][tabIndex] : []
+                    do {
+                        try await seedTerminal(state, lines: lines, isDeployment: isDeployment)
+                    } catch {
+                        state.recordRestoreFailure(error.localizedDescription)
+                    }
+                    scene.terminalStates[route.id] = state
+                }
+            }
         }
     }
+
+    private func seedTerminal(_ state: TerminalSurfaceState, lines: [String], isDeployment: Bool) async throws {
+        let delegate = WorkspaceFixtureTerminalDelegate()
+        let columns = isDeployment ? 82 : 36
+        let rows = usesDemoContent ? 34 : 22
+        let terminal = Terminal(delegate: delegate,
+                                options: TerminalOptions(cols: columns, rows: rows, cursorStyle: .steadyBlock))
+        if let command = lines.first {
+            terminal.feed(text: "\u{001B}[1;36m$\u{001B}[0m \(command)\r\n")
+            for line in lines.dropFirst() {
+                terminal.feed(text: "\(line)\r\n")
+            }
+            terminal.feed(text: "\r\n\u{001B}[1;36m$\u{001B}[0m ")
+            if showsDemoControl { terminal.feed(text: "git diff --stat") }
+        }
+        let bytes = try terminal.exportCheckpoint()
+        state.lastPreviewText = terminal.tabPreviewText()
+        let metadata = MessageMetadata(hostID: state.route.hostID, runtimeID: Self.fixtureUUID(6),
+                                       sessionID: state.route.sessionID)
+        let chunk = CheckpointChunkParameters(transferID: UUID(), generation: Self.fixtureUUID(7),
+                                              sequence: 0, chunkIndex: 0, chunkCount: 1,
+                                              totalBytes: bytes.count, bytes: bytes)
+        let assembler = CheckpointAssembler()
+        guard let checkpoint = try await assembler.ingest(metadata: metadata, chunk: chunk) else {
+            throw RemoteError.checkpointIncomplete
+        }
+        state.apply(checkpoint: checkpoint)
+        let controller = showsDemoControl ? Self.fixtureUUID(8) : nil
+        state.apply(control: ControlStateParameters(controllerConnectionID: controller,
+                                                    leaseID: controller == nil ? nil : Self.fixtureUUID(9),
+                                                    expiresAt: controller == nil ? nil : .distantFuture,
+                                                    generation: chunk.generation, columns: columns, rows: rows),
+                    ownConnectionID: controller)
+    }
+}
+
+private final class WorkspaceFixtureTerminalDelegate: TerminalDelegate {
+    func send(source: Terminal, data: ArraySlice<UInt8>) {}
 }
