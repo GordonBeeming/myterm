@@ -156,24 +156,40 @@ actor CompanionWorkerLinkStore {
         let signer = try link.approver
         let request = ManageServerEnrollment(account: binding.anchor, actor: EnrollmentSigningIdentity(signer.publicKey),
                                             change: .revokeCredential(credentialID))
-        let receipt = try await authority.manage(SignedAccountEnrollment(request, signer: signer))
+        let signed = try SignedAccountEnrollment(request, signer: signer)
         let authorityIdentity = try binding.verifiedAuthority(pinnedAnchor: binding.anchor)
-        let event = try receipt.verify(EnrollmentMembershipEvent.self, signer: authorityIdentity)
-        guard event.account == binding.anchor, event.change == .revokeCredential(credentialID) else {
-            throw AccountEnrollmentError.invalidArtifact
-        }
+        var confirmedReceipt = false
         do {
+            let receipt = try await authority.manage(signed)
+            let event = try receipt.verify(EnrollmentMembershipEvent.self, signer: authorityIdentity)
+            guard event.account == binding.anchor, event.change == .revokeCredential(credentialID) else {
+                throw AccountEnrollmentError.invalidArtifact
+            }
+            confirmedReceipt = true
             let checkpoint = await membership.checkpoint
             if event.sequence > 0, event.sequence - 1 == checkpoint.sequence {
                 try await membership.apply([receipt])
-            } else {
-                _ = try await membership.refresh(from: authority)
-                guard try await membership.credentials().contains(where: { $0.credential.id == credentialID && $0.revoked }) else {
-                    throw AccountEnrollmentError.invalidCheckpoint
-                }
+                return
             }
         } catch {
-            throw AccountEnrollmentError.deploymentRevokeRefreshFailed(credentialID)
+            logger.warning("Could not verify or store the local enrollment revocation receipt")
+        }
+
+        do {
+            // A cancelled caller can stop waiting for a view update after the helper has
+            // committed. Finish verification before letting another account action run.
+            try await Task {
+                _ = try await membership.refresh(from: authority)
+                guard try await membership.credentials().contains(where: {
+                    $0.credential.id == credentialID && $0.revoked
+                }) else {
+                    throw AccountEnrollmentError.invalidCheckpoint
+                }
+            }.value
+        } catch {
+            throw confirmedReceipt
+                ? AccountEnrollmentError.deploymentRevokeRefreshFailed(credentialID)
+                : AccountEnrollmentError.deploymentRevokeUncertain(credentialID)
         }
     }
 

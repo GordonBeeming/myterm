@@ -202,8 +202,8 @@ struct DeploymentCredentialsView: View {
             do {
                 try await companion.revokeDeploymentCredential(id, for: reference)
                 if unconfirmedExportID == id { unconfirmedExportID = nil }
-            } catch AccountEnrollmentError.deploymentRevokeRefreshFailed(let id) {
-                actionError = AccountEnrollmentError.deploymentRevokeRefreshFailed(id).localizedDescription
+            } catch let error as AccountEnrollmentError {
+                actionError = error.localizedDescription
             } catch {
                 actionError = "MyTerm couldn’t confirm the revocation. Refresh the list before trying again."
             }

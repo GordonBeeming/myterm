@@ -55,12 +55,23 @@ mod macos {
     use std::io;
     use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
+    use std::ptr::{self, NonNull};
 
     const ACL_TYPE_EXTENDED: libc::c_uint = 0x100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
 
     unsafe extern "C" {
         fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_uint) -> *mut libc::c_void;
         fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        fn acl_valid(acl: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            entry_id: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_uint) -> libc::c_int;
     }
 
     pub(super) fn validate_permissions(file: &File) -> Result<()> {
@@ -72,10 +83,10 @@ mod macos {
         if unsafe { mount.assume_init() }.f_flags & libc::MNT_IGNORE_OWNERSHIP as u32 != 0 {
             return Err(Error::UnsafeStatePermissions);
         }
-        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
-        if !acl.is_null() {
-            unsafe { acl_free(acl) };
-            return Err(Error::UnsafeStatePermissions);
+        if let Some(acl) = NonNull::new(unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) }) {
+            let result = validate_acl(acl);
+            unsafe { acl_free(acl.as_ptr()) };
+            return result;
         }
         // Darwin reports ENOENT when the descriptor has no extended ACL.
         let error = io::Error::last_os_error();
@@ -83,6 +94,35 @@ mod macos {
             return Err(error.into());
         }
         Ok(())
+    }
+    fn validate_acl(acl: NonNull<libc::c_void>) -> Result<()> {
+        if unsafe { acl_valid(acl.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+
+        let mut entry_id = ACL_FIRST_ENTRY;
+        loop {
+            let mut entry = ptr::null_mut();
+            if unsafe { acl_get_entry(acl.as_ptr(), entry_id, &mut entry) } != 0 {
+                let error = io::Error::last_os_error();
+                // For this validated ACL and these iterator IDs, Darwin uses EINVAL
+                // to indicate that there is no next entry, including an empty ACL.
+                return if error.raw_os_error() == Some(libc::EINVAL) {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                };
+            }
+            let mut tag = 0;
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            // Only deny entries are safe to combine with the private mode bits.
+            if tag != ACL_EXTENDED_DENY {
+                return Err(Error::UnsafeStatePermissions);
+            }
+            entry_id = ACL_NEXT_ENTRY;
+        }
     }
 }
 
@@ -104,7 +144,7 @@ pub(super) fn stage_file(path: &Path, prefix: &str) -> Result<tempfile::NamedTem
     let temporary = tempfile::Builder::new()
         .prefix(prefix)
         .tempfile_in(directory)?;
-    // Reject inherited permissions before writing. Removing an ACL after creation
+    // Reject inherited access grants before writing. Removing an ACL after creation
     // cannot invalidate a descriptor another user opened while it was in effect.
     validate_private(temporary.as_file(), false)?;
     Ok(temporary)

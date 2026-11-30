@@ -211,6 +211,21 @@ func exportedDeploymentCredentialProvisionsIndependentServersWithoutAnOnlineAuth
     #expect(unsafeBoot.data.isEmpty)
     #expect(try FileManager.default.contentsOfDirectory(atPath: unsafeDirectory.path).isEmpty)
 
+    let restrictedDirectory = temporary.appendingPathComponent("deny-only-state")
+    try FileManager.default.createDirectory(at: restrictedDirectory, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    try addACL("everyone deny writeattr,file_inherit", to: restrictedDirectory)
+    let restricted = try requireProvisioned(provision(
+        executable, to: restrictedDirectory, from: file, anchor: binding.anchor, name: "Worker"
+    ))
+    let restrictedKey = restrictedDirectory.appendingPathComponent("server-signing.key")
+    let restrictedMetadata = try runFileTool("/bin/ls", arguments: ["-le", restrictedKey.path])
+    #expect(restrictedMetadata.contains("group:everyone inherited deny writeattr"))
+    let restrictedAgain = try requireProvisioned(provision(
+        executable, to: restrictedDirectory, from: file, anchor: binding.anchor, name: "Worker"
+    ))
+    #expect(restrictedAgain == restricted)
+
     let savedKey = first.appendingPathComponent("server-signing.key")
     try addACL("everyone allow read", to: savedKey)
     let exposed = try provision(executable, to: first, from: file, anchor: binding.anchor, name: "Worker")
@@ -239,7 +254,7 @@ func firstUseRejectsExpiredDeploymentCredentialsAndPreparedServersCanRetry() asy
     let binding = try await authority.bootstrap(firstClient: approver)
     let destination = temporary.appendingPathComponent("deployment.json")
     let credential = try await authority.exportDeploymentCredential(
-        signedBy: approver, binding: binding, pinnedAnchor: binding.anchor, lifetimeSeconds: 4, to: destination
+        signedBy: approver, binding: binding, pinnedAnchor: binding.anchor, lifetimeSeconds: 8, to: destination
     )
     let file = try Data(contentsOf: destination)
     let prepared = temporary.appendingPathComponent("prepared")

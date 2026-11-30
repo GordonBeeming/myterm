@@ -123,7 +123,7 @@ On a Mac linked to a Worker relay, open **Settings → Companion → Deployment 
 
 The exported file grants enrollment access. Save it to a private location, put it in the deployment's secret store, and supply it on stdin at first boot. Deliver the **Account anchor** from Settings through trusted deployment configuration that can be verified independently of the credential file. Keep both the credential file and the instance's state directory out of the machine image.
 
-Choose a new filename for each export. On macOS, use storage that enforces file ownership and where the destination files won't inherit access control entries. If MyTerm can't confirm an export, check the destination and refresh the credential list before retrying. Revoke the credential ID shown in the message if you won't use it. An interrupted export can leave a private `.myterm-credential-*` file in the destination directory. Once the export has stopped, treat any leftover file as a credential secret and remove it.
+Choose a new filename for each export. On macOS, use a volume that enforces file ownership and a directory that won't pass access grants to new files. If MyTerm can't confirm an export, check the destination and refresh the credential list before retrying. Revoke the credential ID shown in the message if you won't use it. An interrupted export can leave a private `.myterm-credential-*` file in the destination directory. Once the export has stopped, treat any leftover file as a credential secret and remove it.
 
 Run these commands using the packaged `myterm-local-terminal` executable. The parent of `instanceState` must already exist. Give each instance its own state directory and reuse that directory when retrying the same instance.
 

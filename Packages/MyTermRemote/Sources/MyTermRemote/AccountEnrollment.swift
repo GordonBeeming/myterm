@@ -17,6 +17,7 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
     case deploymentFileNotConfirmed(String)
     case deploymentExportRefreshFailed(String)
     case deploymentRevokeRefreshFailed(String)
+    case deploymentRevokeUncertain(String)
 
     public var errorDescription: String? {
         switch self {
@@ -37,6 +38,8 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
             "MyTerm couldn’t confirm whether credential \(id.prefix(12)) was issued or saved. Refresh the list and check the destination before retrying."
         case .deploymentExportRefreshFailed(let id):
             "MyTerm saved credential \(id.prefix(12)) but couldn’t update the list. Refresh before creating another credential."
+        case .deploymentRevokeUncertain(let id):
+            "MyTerm couldn’t confirm whether credential \(id) was revoked. Refresh the list before trying again."
         case .deploymentRevokeRefreshFailed(let id):
             "MyTerm revoked credential \(id.prefix(12)) but couldn’t update the list. Refresh to see the change."
         case .deploymentFileNotConfirmed(let id):

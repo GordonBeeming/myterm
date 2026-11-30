@@ -46,7 +46,7 @@ impl std::fmt::Display for Error {
             Self::IdentityRemoved => "This server identity was removed from the account",
             Self::AdmissionLimited => "Deployment admission limit reached for this hour",
             Self::UnsafeStatePermissions => {
-                "Enrollment requires private storage owned by this user"
+                "Enrollment requires private storage owned by this user, with ownership enforced and no additional access grants"
             }
             Self::Store(_) => "Enrollment state could not be read or committed",
             Self::Io(_) => "Enrollment storage could not be accessed",
