@@ -1,5 +1,5 @@
 use ed25519_dalek::SigningKey;
-use myterm_local_terminal::enrollment::{
+use myterm_server::enrollment::{
     AccountGenesis, Authority, CredentialMode, EnrollmentRequest, Error, HolderProof,
     IssueCredential, ManagementRequest, MembershipOperation, Signed, SigningIdentity,
 };
@@ -12,7 +12,7 @@ fn credential_repair_checks_the_saved_authority_without_replacing_its_missing_ke
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("instance");
     let command = |operation: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_myterm-local-terminal"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_myterm-server"));
         command.arg("enrollment").arg(operation).arg(&state);
         command
     };
@@ -217,7 +217,7 @@ fn fresh_approval_consumes_a_single_use_credential_and_records_the_retry() {
 
 #[test]
 fn saturated_deployment_can_be_revoked_and_another_deployment_can_enroll() {
-    use myterm_local_terminal::enrollment::MembershipEvent;
+    use myterm_server::enrollment::MembershipEvent;
     let started = std::time::Instant::now();
     let path = tempfile::tempdir().unwrap();
     let directory = path.path().join("authority");

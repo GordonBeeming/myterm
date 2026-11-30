@@ -103,6 +103,10 @@ public struct MacServerManager {
             payloads.appendingPathComponent(generationLayout ? manifest.directoryName : manifest.serverSHA256)
         }
 
+        func server(_ manifest: MacServerProvenance.Manifest, generationLayout: Bool) throws -> URL {
+            try MacServerProvenance.installedServer(in: payload(manifest, generationLayout: generationLayout))
+        }
+
         func plist(_ startup: Startup, label: String) -> URL {
             if bundledNamespace != nil { return runtime.appendingPathComponent("service.plist") }
             return switch startup {
@@ -130,7 +134,7 @@ public struct MacServerManager {
         let root = state.deletingLastPathComponent()
         let payloads = root.appendingPathComponent("payloads")
         let payload = registered.deletingLastPathComponent()
-        guard state.lastPathComponent == "state", registered.lastPathComponent == MacServerProvenance.serverName,
+        guard state.lastPathComponent == "state", MacServerProvenance.isServer(registered, in: payload),
               payload.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil,
               MacServerFiles.samePath(payload.deletingLastPathComponent().path, payloads.path) else {
             throw MacServerError("The session owner registration points outside the installed instance.")
@@ -155,7 +159,7 @@ public struct MacServerManager {
             throw MacServerError("The selected session owner payload identifier is invalid.")
         }
         let folder = payloads.appendingPathComponent(name)
-        let server = folder.appendingPathComponent(MacServerProvenance.serverName)
+        let server = try MacServerProvenance.installedServer(in: folder)
         let manager = folder.appendingPathComponent(MacServerProvenance.managerName)
         try MacServerFiles.directory(payloads, owner: uid, group: getegid(), create: false)
         try MacServerFiles.directory(folder, owner: uid, group: getegid(), create: false)
@@ -311,7 +315,7 @@ public struct MacServerManager {
                             installed: installation.installed, running: peers.running, frontendPID: peers.frontend,
                             sessionOwnerPID: peers.owner, stateDirectory: paths.state,
                             socketPath: paths.publicSocket.path,
-                            executable: payload.appendingPathComponent(MacServerProvenance.serverName),
+                            executable: try MacServerProvenance.installedServer(in: payload),
                             manager: payload.appendingPathComponent(MacServerProvenance.managerName),
                             version: installation.manifest.version, build: installation.manifest.build,
                             channel: installation.manifest.channel, payloadSHA256: installation.manifest.serverSHA256,
@@ -528,7 +532,7 @@ public struct MacServerManager {
                 }
                 return manifest
             }, verifyServer: verifyInstalled, verifyManager: verifyManager, authorizeRepair: authorizeRepair,
-            legacyLayout: !generationLayout
+            legacyLayout: !generationLayout, managed: paths.managed
         )
         return payload.manifest
     }
@@ -548,7 +552,7 @@ public struct MacServerManager {
             verify: { generation in
                 guard let manifest = generation.manifest,
                       [false, true].contains(where: {
-                          generation.matches(paths.payload(manifest, generationLayout: $0).appendingPathComponent(MacServerProvenance.serverName))
+                          MacServerProvenance.isServer(generation.executable, in: paths.payload(manifest, generationLayout: $0))
                       }) else {
                     throw MacServerError("The update journal points outside this instance’s verified payloads.")
                 }
@@ -589,8 +593,8 @@ public struct MacServerManager {
         let history = try activate.read()
         let repair = history.flatMap { $0.phase == .repair ? $0 : nil }
         let previous = MacServerActivation.Generation(
-            executable: paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
-                .appendingPathComponent(MacServerProvenance.serverName), manifest: installation.manifest)
+            executable: try paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true),
+            manifest: installation.manifest)
         let manifest = try provision(paths, from: options.values["--source-app"], expected: nil,
                                      pin: installation.pinnedVersion, generationLayout: true) { candidate in
             try MacServerActivation.checkPolicy(current: installation.manifest, candidate: candidate,
@@ -610,7 +614,7 @@ public struct MacServerManager {
             return selected
         }
         let candidate = MacServerActivation.Generation(
-            executable: paths.payload(manifest, generationLayout: true).appendingPathComponent(MacServerProvenance.serverName),
+            executable: try paths.server(manifest, generationLayout: true),
             manifest: manifest)
         if context.checkActivationCredentials {
             try MacServerSupervisor.checkCredentials(in: paths.state, server: candidate.executable, fileKeysAllowed: !paths.managed)
@@ -650,14 +654,13 @@ public struct MacServerManager {
 
     private func start(_ installation: Installation, paths: Paths, persist: Bool, enable: Bool = false) throws {
         if let testStart = context.activationRuntime?.coldStart {
-            let folder = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
-            try testStart(.init(executable: folder.appendingPathComponent(MacServerProvenance.serverName),
+            try testStart(.init(executable: paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true),
                                manifest: installation.manifest))
             scheduleAutomaticUpdates(installation, paths: paths, persist: persist)
             return
         }
         try MacServerFiles.directory(paths.state, owner: paths.owner.uid, group: paths.owner.gid, create: false)
-        let server = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.serverName)
+        let server = try paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
         let manager = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.managerName)
         try checkPayload(server, paths: paths)
         try checkPayload(manager, paths: paths)
@@ -676,8 +679,7 @@ public struct MacServerManager {
     private func reconcileRestartGeneration(_ installation: Installation, paths: Paths) -> String? {
         guard context.activationRuntime == nil else { return nil }
         do {
-            let executable = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
-                .appendingPathComponent(MacServerProvenance.serverName)
+            let executable = try paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
             try supervisor(paths).reconcileInactiveOwner(executable: executable, startup: installation.startup, enabled: installation.enabled)
         } catch {
             Logger(subsystem: MacServerProvenance.appIdentifier, category: "server-updates")
@@ -742,7 +744,7 @@ public struct MacServerManager {
             guard installation.startup == .manual, !paths.managed else {
                 throw MacServerError("Foreground run is available only for a personal manual instance. Use start for a login or unattended instance.")
             }
-            let server = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.serverName)
+            let server = try paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
             try verifyInstalled(server, installation.manifest)
             scheduleAutomaticUpdates(installation, paths: paths)
             try MacServerSupervisor.runEntry(supervisor.entryArguments(executable: server, manifest: installation.manifest,
@@ -802,7 +804,7 @@ public struct MacServerManager {
                 installation.startupPending = false
                 try save(installation, paths: paths)
             case "credentials":
-                let executable = paths.payload(installation.manifest, generationLayout: installation.usesGenerationDirectory == true).appendingPathComponent(MacServerProvenance.serverName)
+                let executable = try paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
                 try checkPayload(executable, paths: paths)
                 try verifyInstalled(executable, installation.manifest)
                 try MacServerSupervisor.checkCredentials(in: paths.state, server: executable, fileKeysAllowed: !paths.managed)

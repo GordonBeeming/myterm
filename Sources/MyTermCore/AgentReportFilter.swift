@@ -12,11 +12,13 @@ public struct AgentReportFilter: Sendable {
     private var settledAt: Double?
     private var latestSnapshotAt: Double?
     private var latestWorkStartAt: Double?
+    private var turnWaits: [AgentActivityReport] = []
+    private var completedCalls: Set<String> = []
 
     public init() {}
 
     public var pendingReports: [AgentActivityReport] {
-        pending.values.map { $0.replacingTurnID($0.turnID ?? turn) }
+        pending.values.map { $0.replacingTurnID($0.turnID ?? turn) } + turnWaits
     }
 
     public var restorationReports: [AgentActivityReport] {
@@ -24,6 +26,17 @@ public struct AgentReportFilter: Sendable {
     }
 
     public mutating func process(_ incoming: AgentActivityReport) -> AgentActivityReport? {
+        if incoming.isNativeClaudeEvent {
+            guard incoming.sessionID != nil, incoming.turnID != nil else { return nil }
+            return processIdentifiedTurn(incoming)
+        }
+        if incoming.agent == "codex" {
+            return processIdentifiedTurn(incoming)
+        }
+        if incoming.agent == "claude", agent == "claude" {
+            return processClaudeClassicHook(incoming)
+        }
+        if agent == "codex" || agent == "claude" { self = Self() }
         var report = incoming
         guard report.agent == "antigravity" || report.agent == "grok" else { return report }
         // Initialization callbacks have no session yet and cannot own a pane's state.
@@ -117,6 +130,88 @@ public struct AgentReportFilter: Sendable {
         }
         guard last != report else { return nil }
         last = report
+        return report
+    }
+
+    private mutating func processClaudeClassicHook(_ report: AgentActivityReport) -> AgentActivityReport? {
+        if let captured = report.capturedAt,
+           let current = [latestWorkStartAt, settledAt].compactMap({ $0 }).max(), captured < current { return nil }
+        guard session == report.sessionID || report.activity == .ready || report.beginsTurn else { return nil }
+        switch report.activity {
+        case .awaitingInput:
+            // Once the mod has reported the turn, it owns its permission
+            // events. The standard notification can arrive after resolution.
+            return nil
+        case .finished:
+            guard !settled else { return nil }
+            return processIdentifiedTurn(report.replacingTurnID(turn))
+        case .ready, .exited:
+            self = Self()
+        case .working:
+            // The standard hook can report a prompt even when the mod is blocked.
+            guard report.beginsTurn else { return nil }
+            self = Self()
+        }
+        return report
+    }
+
+    private mutating func processIdentifiedTurn(_ report: AgentActivityReport) -> AgentActivityReport? {
+        let startsSession = report.activity == .ready && report.turnID == nil
+        if agent == report.agent, let captured = report.capturedAt, let latestWorkStartAt,
+           captured < latestWorkStartAt,
+           report.turnID == nil || report.turnID != turn || report.sessionID != session { return nil }
+        if agent != report.agent || session != report.sessionID {
+            if agent == report.agent, session != nil, !startsSession, !report.beginsTurn { return nil }
+            self = Self()
+            agent = report.agent
+            session = report.sessionID
+        }
+        if report.beginsTurn {
+            if let id = report.turnID, id == turn { return nil }
+        } else if !startsSession, let current = turn, let reported = report.turnID, current != reported {
+            return nil
+        }
+
+        if startsSession || report.beginsTurn {
+            turn = report.turnID
+            latestWorkStartAt = report.capturedAt ?? latestWorkStartAt
+            settled = false
+            settledAt = nil
+            turnWaits.removeAll()
+            completedCalls.removeAll()
+        } else if turn == nil {
+            turn = report.turnID
+            if turn != nil { latestWorkStartAt = report.capturedAt ?? latestWorkStartAt }
+        }
+
+        switch report.activity {
+        case .awaitingInput:
+            guard !settled, turnWaits.count < 4096 else { return nil }
+            if let call = report.toolCallID {
+                guard !completedCalls.contains(call),
+                      !turnWaits.contains(where: { $0.toolCallID == call }) else { return nil }
+            }
+            turnWaits.append(report.replacingTurnID(report.turnID ?? turn))
+        case .working:
+            guard !settled else { return nil }
+            if let call = report.toolCallID {
+                if completedCalls.count < 4096 { completedCalls.insert(call) }
+                turnWaits.removeAll { $0.toolCallID == call }
+            } else if let tool = report.toolRequestID,
+                      let index = turnWaits.lastIndex(where: { $0.toolCallID == nil && $0.toolRequestID == tool }) {
+                turnWaits.remove(at: index)
+            } else if report.toolRequestID == nil {
+                // Older approval hooks can omit metadata. An unkeyed completion
+                // cannot resolve an identified request.
+                turnWaits.removeAll { $0.toolRequestID == nil && $0.toolCallID == nil }
+            }
+            guard turnWaits.isEmpty else { return nil }
+        case .ready, .finished, .exited:
+            if settled, report.turnID != nil, report.activity != .exited { return nil }
+            turnWaits.removeAll()
+            settled = !startsSession
+            settledAt = report.capturedAt
+        }
         return report
     }
 }

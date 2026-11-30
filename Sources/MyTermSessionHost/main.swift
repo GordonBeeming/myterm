@@ -68,7 +68,6 @@ final class SessionHost: @preconcurrency LocalProcessDelegate, @preconcurrency T
     private var imageGeometry: SessionHostImageGeometry
     private var geometryFlushScheduled = false
     private var latestActivity: AgentActivityReport?
-    private var pendingActivities: [String: [AgentActivityReport]] = [:]
     private let logger = Logger(subsystem: "com.gordonbeeming.myterm.session-host", category: "lifecycle")
 
     init(path: String, shell: String, arguments: [String], directory: String, columns: Int, rows: Int) throws {
@@ -146,12 +145,14 @@ final class SessionHost: @preconcurrency LocalProcessDelegate, @preconcurrency T
             let identity = clientIdentity
             decoder = SessionHostDecoder()
             let checkpoint = try emulator.exportBoundedCheckpoint()
+            let activities = nativeAgentReportFilter.restorationReports
+            let latestIsTracked = latestActivity?.agent == "codex" || latestActivity?.agent == "claude"
             clientHasOmittedHistory = checkpoint.omittedScrollbackLines > 0
             try SessionHostSocket.write(.init(kind: "attached", bytes: checkpoint.bytes, pid: process.shellPid,
                                               columns: emulator.cols, rows: emulator.rows,
                                               generation: generation, sequence: sequence, text: readyToken,
-                                              activity: latestActivity,
-                                              pendingActivities: pendingActivities.values.flatMap { $0 } + nativeAgentReportFilter.restorationReports,
+                                              activity: latestIsTracked ? activities.last ?? latestActivity : latestActivity,
+                                              pendingActivities: activities,
                                               omittedScrollbackLines: checkpoint.omittedScrollbackLines, imageGeometry: imageGeometry), to: descriptor)
             let flags = fcntl(descriptor, F_GETFL)
             guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
@@ -419,7 +420,6 @@ final class SessionHost: @preconcurrency LocalProcessDelegate, @preconcurrency T
         } else if foreground > 0, foreground == shellGroup {
             if processName(process.shellPid) == shellName {
                 latestActivity = nil
-                pendingActivities.removeAll()
                 nativeAgentReportFilter = AgentReportFilter()
             } else {
                 // `exec agent` retains the shell's PID and process group. Its validated hook
@@ -443,24 +443,6 @@ final class SessionHost: @preconcurrency LocalProcessDelegate, @preconcurrency T
 
     private func recordActivity(_ incomingReport: AgentActivityReport) {
         guard let report = nativeAgentReportFilter.process(incomingReport) else { return }
-        if report.agent == "codex", let tool = report.toolRequestID {
-            switch report.activity {
-            case .awaitingInput:
-                // A malicious terminal stream cannot grow the detached helper without bound.
-                guard pendingActivities.values.reduce(0, { $0 + $1.count }) < 4_096 else {
-                    logger.error("Too many pending terminal tool requests; retaining the existing waiting state.")
-                    return
-                }
-                pendingActivities[tool, default: []].append(report)
-            case .working:
-                if pendingActivities[tool]?.isEmpty == false { pendingActivities[tool]?.removeLast() }
-                if pendingActivities[tool]?.isEmpty == true { pendingActivities[tool] = nil }
-                if let waiting = pendingActivities.values.first?.first { latestActivity = waiting; return }
-            case .ready, .finished, .exited: pendingActivities.removeAll()
-            }
-        } else if report.activity != .awaitingInput {
-            pendingActivities.removeAll()
-        }
         latestActivity = report.activity == .exited ? nil : report.replacingActivity(report.activity, isStatusSnapshot: false)
     }
 

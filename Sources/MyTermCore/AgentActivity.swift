@@ -20,7 +20,7 @@ public enum AgentActivity: String, Codable, Equatable, Hashable, Sendable {
 
 public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case agent, activity, sessionID, workingDirectory, codexLauncher, toolRequestID, sessionTitle, turnID, beginsTurn, isStatusSnapshot, isWorkStart, toolCallID, capturedAt, claudeConfiguration
+        case agent, activity, sessionID, workingDirectory, codexLauncher, toolRequestID, sessionTitle, turnID, beginsTurn, isStatusSnapshot, isWorkStart, toolCallID, capturedAt, claudeConfiguration, isNativeClaudeEvent
     }
 
     // Socket reports must obey the same resume-identifier limits as terminal hook reports.
@@ -40,7 +40,8 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
             isWorkStart: try values.decodeIfPresent(Bool.self, forKey: .isWorkStart) ?? false,
             toolCallID: try values.decodeIfPresent(String.self, forKey: .toolCallID),
             capturedAt: try values.decodeIfPresent(Double.self, forKey: .capturedAt),
-            claudeConfiguration: try values.decodeIfPresent(ClaudeConfiguration.self, forKey: .claudeConfiguration)
+            claudeConfiguration: try values.decodeIfPresent(ClaudeConfiguration.self, forKey: .claudeConfiguration),
+            isNativeClaudeEvent: try values.decodeIfPresent(Bool.self, forKey: .isNativeClaudeEvent) ?? false
         )
     }
 
@@ -68,8 +69,9 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
     /// Where Claude Code keeps its sign-in, which decides the account it runs as.
     /// Nil for other agents, and for hooks too old to say.
     public let claudeConfiguration: ClaudeConfiguration?
+    public let isNativeClaudeEvent: Bool
 
-    public init(agent: String, activity: AgentActivity, sessionID: String? = nil, workingDirectory: URL? = nil, codexLauncher: CodexLauncher? = nil, toolRequestID: String? = nil, sessionTitle: String? = nil, turnID: String? = nil, beginsTurn: Bool = false, isStatusSnapshot: Bool = false, isWorkStart: Bool = false, toolCallID: String? = nil, capturedAt: Double? = nil, claudeConfiguration: ClaudeConfiguration? = nil) {
+    public init(agent: String, activity: AgentActivity, sessionID: String? = nil, workingDirectory: URL? = nil, codexLauncher: CodexLauncher? = nil, toolRequestID: String? = nil, sessionTitle: String? = nil, turnID: String? = nil, beginsTurn: Bool = false, isStatusSnapshot: Bool = false, isWorkStart: Bool = false, toolCallID: String? = nil, capturedAt: Double? = nil, claudeConfiguration: ClaudeConfiguration? = nil, isNativeClaudeEvent: Bool = false) {
         self.agent = agent
         self.activity = activity
         self.sessionID = AgentSessionHandle.validatedSessionID(sessionID)
@@ -86,6 +88,7 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
         self.capturedAt = capturedAt.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         self.toolRequestID = Self.validFingerprint(toolRequestID)
         self.claudeConfiguration = claudeConfiguration
+        self.isNativeClaudeEvent = agent == "claude" && isNativeClaudeEvent
     }
 
     private static func validFingerprint(_ value: String?) -> String? {
@@ -99,21 +102,23 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
              codexLauncher: codexLauncher, toolRequestID: toolRequestID, sessionTitle: sessionTitle,
              turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot ?? self.isStatusSnapshot,
              isWorkStart: isWorkStart, toolCallID: toolCallID, capturedAt: capturedAt,
-             claudeConfiguration: claudeConfiguration)
+             claudeConfiguration: claudeConfiguration, isNativeClaudeEvent: isNativeClaudeEvent)
     }
 
     public func replacingClaudeConfiguration(_ claudeConfiguration: ClaudeConfiguration?) -> Self {
         Self(agent: agent, activity: activity, sessionID: sessionID, workingDirectory: workingDirectory,
              codexLauncher: codexLauncher, toolRequestID: toolRequestID, sessionTitle: sessionTitle,
              turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart,
-             toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration)
+             toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration,
+             isNativeClaudeEvent: isNativeClaudeEvent)
     }
 
     public func replacingTurnID(_ turnID: String?) -> Self {
         Self(agent: agent, activity: activity, sessionID: sessionID, workingDirectory: workingDirectory,
              codexLauncher: codexLauncher, toolRequestID: toolRequestID, sessionTitle: sessionTitle,
              turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart,
-             toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration)
+             toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration,
+             isNativeClaudeEvent: isNativeClaudeEvent)
     }
 }
 
@@ -145,6 +150,7 @@ public enum AgentActivityMarker {
         var capturedAt: Double?
         var claudeConfiguration: ClaudeConfiguration?
         var validRecoveryMetadata = true
+        var isNativeClaudeEvent = false
 
         for field in payload.split(separator: ";", omittingEmptySubsequences: true) {
             let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -180,6 +186,8 @@ public enum AgentActivityMarker {
                 beginsTurn = value == "1"
             case "snapshot":
                 isStatusSnapshot = value == "1"
+            case "claude_observer":
+                isNativeClaudeEvent = value == "1"
             case "work_start":
                 isWorkStart = value == "1"
             case "call":
@@ -196,7 +204,7 @@ public enum AgentActivityMarker {
         }
 
         guard let agent, let activity else { return nil }
-        return AgentActivityReport(agent: agent, activity: activity, sessionID: validRecoveryMetadata ? sessionID : nil, workingDirectory: directory, codexLauncher: launcher, toolRequestID: toolRequestID, sessionTitle: sessionTitle, turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart, toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration)
+        return AgentActivityReport(agent: agent, activity: activity, sessionID: validRecoveryMetadata ? sessionID : nil, workingDirectory: directory, codexLauncher: launcher, toolRequestID: toolRequestID, sessionTitle: sessionTitle, turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart, toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration, isNativeClaudeEvent: isNativeClaudeEvent)
     }
 
     private static func absoluteDirectory(base64 value: String) -> URL? {

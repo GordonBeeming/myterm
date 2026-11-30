@@ -59,6 +59,29 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: beta.executable.path))
     }
 
+    func testLiveUpdateFromPreviousServerNameKeepsTheOldGenerationForRollback() throws {
+        let live = LiveInstance()
+        let fixture = try Fixture(activationRuntime: live.runtime)
+        let previousName = LocalRustWorkspaceServerLocation.previousExecutableName
+        let previousSource = fixture.server.deletingLastPathComponent().appendingPathComponent(previousName)
+        try FileManager.default.moveItem(at: fixture.server, to: previousSource)
+        let initial = try fixture.run("install", "--instance", "rename")
+        XCTAssertEqual(initial.executable.lastPathComponent, previousName)
+        live.frontend = initial.executable
+
+        try Data("new executable".utf8).write(to: fixture.server)
+        fixture.release.serverHash = try ApplicationUpdate.digest(fixture.server)
+        fixture.releaseVersion = "1.2.4"
+        let updated = try fixture.run("update", "--instance", "rename")
+
+        XCTAssertEqual(updated.executable.lastPathComponent, "myterm-server")
+        XCTAssertEqual(updated.instanceID, initial.instanceID)
+        XCTAssertEqual(updated.stateDirectory, initial.stateDirectory)
+        XCTAssertEqual(live.frontendDuringPreflight, [initial.executable])
+        XCTAssertEqual(live.selections, [updated.executable])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: initial.executable.path))
+    }
+
     func testReinstallCanResetUpdatePolicyWithoutErasingState() throws {
         let fixture = try Fixture()
         let installed = try fixture.run("install", "--instance", "retained-policy", "--pin", "1.2.3")
@@ -779,7 +802,10 @@ final class MacServerManagerTests: XCTestCase {
     private final class Fixture {
         static let serverBytes = Data("server fixture".utf8)
         static let managerBytes = Data("manager fixture".utf8)
-        final class Release { var version = "1.2.3" }
+        final class Release {
+            var version = "1.2.3"
+            var serverHash: String?
+        }
         let release = Release()
         var releaseVersion: String {
             get { release.version }
@@ -798,7 +824,7 @@ final class MacServerManagerTests: XCTestCase {
             let app = root.appendingPathComponent("myterm.app")
             let binaries = app.appendingPathComponent("Contents/MacOS")
             try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
-            let server = binaries.appendingPathComponent("myterm-local-terminal")
+            let server = binaries.appendingPathComponent("myterm-server")
             let manager = binaries.appendingPathComponent("MyTermServerManager")
             try serverBytes.write(to: server)
             try Self.managerBytes.write(to: manager)
@@ -814,7 +840,7 @@ final class MacServerManagerTests: XCTestCase {
                                                        launchctl: launchctl),
                                         verifySource: { [release] _ in
                                             .init(schema: 1, version: release.version, build: "1", channel: .stable,
-                                                  serverSHA256: hash, managerSHA256: managerHash)
+                                                  serverSHA256: release.serverHash ?? hash, managerSHA256: managerHash)
                                         }, verifyInstalled: { _, _ in })
         }
 

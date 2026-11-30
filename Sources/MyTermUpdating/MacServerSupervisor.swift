@@ -74,7 +74,7 @@ struct MacServerSupervisor {
             return nil
         }
         let location = URL(fileURLWithPath: executable)
-        guard isInstalledTool(location, leaf: MacServerProvenance.serverName) || isLegacyBundledTool(location) else {
+        guard isInstalledServer(location) || isLegacyBundledTool(location) else {
             throw MacServerError("A different server installation answered on this instance’s socket. Resolve the socket ownership before proceeding.")
         }
         return pid
@@ -428,6 +428,10 @@ struct MacServerSupervisor {
             "ProgramArguments": arguments,
             "RunAtLoad": true,
         ]
+        if role != .updates,
+           let association = MacServerPermissionIdentity.launchdAssociation(managed: paths.managed) {
+            definition["AssociatedBundleIdentifiers"] = association
+        }
         if role == .updates {
             definition["RunAtLoad"] = false
             definition["StartInterval"] = 60 * 60
@@ -575,7 +579,7 @@ struct MacServerSupervisor {
     }
 
     private func hasRunningPayload() throws -> Bool {
-        try runningPayloads().contains { $0.lastPathComponent == MacServerProvenance.serverName }
+        try runningPayloads().contains { isInstalledServer($0) || isLegacyBundledTool($0) }
     }
 
     private func runningPayloads() throws -> [URL] {
@@ -598,7 +602,7 @@ struct MacServerSupervisor {
                 continue
             }
             let url = URL(fileURLWithPath: path)
-            if isInstalledTool(url, leaf: MacServerProvenance.serverName)
+            if isInstalledServer(url)
                 || isInstalledTool(url, leaf: MacServerProvenance.managerName) || isLegacyBundledTool(url) {
                 result.append(url)
             }
@@ -635,8 +639,7 @@ struct MacServerSupervisor {
               let program = arguments.first, MacServerFiles.samePath(program, job.program.path) else {
             throw MacServerError("An unrelated launchd job uses this instance’s registration. Check its status before retrying.")
         }
-        let executable = paths.bundledNamespace != nil ? job.program :
-            job.program.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.serverName)
+        let executable = paths.bundledNamespace != nil ? job.program : URL(fileURLWithPath: arguments[2])
         if previous.matches(executable) || candidate.matches(executable) { return }
         guard role == .owner else {
             throw MacServerError("An unrelated frontend registration uses this instance’s launchd label.")
@@ -766,7 +769,8 @@ struct MacServerSupervisor {
             return arguments.count == 2 && MacServerFiles.samePath(arguments[1], paths.publicSocket.path)
         }
         return arguments.count == 10 && arguments[1] == "--service-entry"
-            && MacServerFiles.samePath(arguments[2], url.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.serverName).path)
+            && arguments[2].hasPrefix("/")
+            && MacServerProvenance.isServer(URL(fileURLWithPath: arguments[2]), in: url.deletingLastPathComponent())
             && MacServerFiles.samePath(arguments[3], paths.publicSocket.path)
             && MacServerFiles.samePath(arguments[4], paths.state.path)
             && arguments[5] == String(paths.owner.uid)
@@ -779,7 +783,8 @@ struct MacServerSupervisor {
     func isLegacyBundledTool(_ url: URL) -> Bool {
         guard let namespace = paths.bundledNamespace else { return false }
         let build = url.deletingLastPathComponent()
-        return url.lastPathComponent == "MyTerm Terminal Server"
+        return (url.lastPathComponent == LocalRustWorkspaceServerLocation.previousDesktopExecutableName
+                || url.lastPathComponent == LocalRustWorkspaceServerLocation.executableName)
             && build.lastPathComponent.wholeMatch(of: /[0-9a-f]{40,64}/) != nil
             && MacServerFiles.samePath(build.deletingLastPathComponent().path, namespace.appendingPathComponent("rust-terminal-servers").path)
     }
@@ -791,10 +796,17 @@ struct MacServerSupervisor {
             && MacServerFiles.samePath(build.deletingLastPathComponent().path, paths.payloads.path)
     }
 
+    private func isInstalledServer(_ url: URL) -> Bool {
+        LocalRustWorkspaceServerLocation.isServerExecutableName(url.lastPathComponent)
+            && isInstalledTool(url, leaf: url.lastPathComponent)
+    }
+
     private func jobProgram(_ path: String) -> URL? {
         let url = URL(fileURLWithPath: path)
-        if isInstalledTool(url, leaf: paths.bundledNamespace == nil ? MacServerProvenance.managerName : MacServerProvenance.serverName)
-            || isLegacyBundledTool(url) { return url }
+        if paths.bundledNamespace == nil {
+            return isInstalledTool(url, leaf: MacServerProvenance.managerName) ? url : nil
+        }
+        if isInstalledServer(url) || isLegacyBundledTool(url) { return url }
         return nil
     }
 
