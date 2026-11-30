@@ -255,6 +255,9 @@ struct CompanionSettingsView: View {
                 }
                 if !companion.remoteControllers.isEmpty {
                     SettingsCard("Remote control") {
+                        Text("Requesting control switches input and resizing to this Mac immediately.")
+                            .font(Theme.Font.ui(12))
+                            .foregroundStyle(Theme.textSecondary)
                         ForEach(companion.remoteControllers) { controller in
                             HStack {
                                 Text("\(controller.deviceName) controls a terminal")

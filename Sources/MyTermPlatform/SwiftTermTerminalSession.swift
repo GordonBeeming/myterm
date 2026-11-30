@@ -2226,6 +2226,9 @@ private final class RemoteControlBannerView: NSVisualEffectView {
         let button = NSButton(title: "Request control", target: self, action: #selector(takeControlPressed))
         button.translatesAutoresizingMaskIntoConstraints = false
         button.bezelStyle = .rounded
+        let controlHelp = "Switches input and resizing to this Mac immediately."
+        button.toolTip = controlHelp
+        button.setAccessibilityHelp(controlHelp)
         addSubview(label)
         addSubview(button)
         NSLayoutConstraint.activate([
