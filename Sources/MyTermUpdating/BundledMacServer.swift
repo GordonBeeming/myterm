@@ -31,9 +31,9 @@ public struct BundledMacServer: Sendable {
                      verify: { generation in
                          if let manifest = generation.manifest {
                              let directory = paths.payload(manifest, generationLayout: true)
-                             let server = directory.appendingPathComponent(MacServerProvenance.serverName)
+                             let server = generation.executable
                              let manager = directory.appendingPathComponent(MacServerProvenance.managerName)
-                             guard generation.matches(server) else {
+                             guard MacServerProvenance.isServer(server, in: directory) else {
                                  throw MacServerError("The local server update path does not match its verified generation.")
                              }
                              try MacServerFiles.directory(paths.payloads, owner: paths.owner.uid, group: paths.owner.gid, create: false)
@@ -76,6 +76,7 @@ public struct BundledMacServer: Sendable {
 
     /// Called while holding the frontend registration lock. A pending journal owns recovery.
     public func activeExecutable() throws -> URL? {
+        MacServerProvenance.preparePermissionIdentity(from: Bundle.main.bundleURL, managed: false)
         let paths = try paths()
         let restart = try recoverRestart(paths)
         let updater = activation(paths)

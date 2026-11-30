@@ -2,6 +2,101 @@ import XCTest
 @testable import MyTermCore
 
 final class AgentReportFilterTests: XCTestCase {
+    func testCodexQuestionAndPermissionSettleIndependentlyAfterReattach() {
+        let question = String(repeating: "a", count: 64)
+        let command = String(repeating: "b", count: 64)
+        func event(_ activity: AgentActivity, call: String? = nil, tool: String? = nil) -> AgentActivityReport {
+            .init(agent: "codex", activity: activity, sessionID: "session", toolRequestID: tool,
+                  turnID: "turn", toolCallID: call)
+        }
+        var host = AgentReportFilter()
+        XCTAssertNotNil(host.process(event(.awaitingInput, call: question, tool: question)))
+        XCTAssertNil(host.process(event(.awaitingInput, call: question, tool: question)))
+        XCTAssertNotNil(host.process(event(.awaitingInput, tool: command)))
+        XCTAssertNil(host.process(event(.working, tool: command)))
+        XCTAssertEqual(host.restorationReports.map(\.toolCallID), [question])
+
+        var restored = AgentReportFilter()
+        for report in host.restorationReports { XCTAssertNotNil(restored.process(report)) }
+        XCTAssertNil(restored.process(event(.working, tool: command)))
+        XCTAssertNotNil(restored.process(event(.working, call: question, tool: question)))
+        XCTAssertNil(restored.process(event(.awaitingInput, call: question, tool: question)))
+        XCTAssertTrue(restored.pendingReports.isEmpty)
+    }
+
+    func testCodexInterruptionAndLateCallbacksCannotClearOrReviveAnotherTurn() {
+        let call = String(repeating: "a", count: 64)
+        func event(_ activity: AgentActivity, _ turn: String, start: Bool = false, captured: Double,
+                   callID: String? = nil) -> AgentActivityReport {
+            .init(agent: "codex", activity: activity, sessionID: "session", turnID: turn,
+                  beginsTurn: start, toolCallID: callID, capturedAt: captured)
+        }
+        var filter = AgentReportFilter()
+        XCTAssertNotNil(filter.process(event(.working, "first", start: true, captured: 1)))
+        XCTAssertNotNil(filter.process(event(.awaitingInput, "first", captured: 2, callID: call)))
+        XCTAssertEqual(filter.process(event(.ready, "first", captured: 3))?.activity, .ready)
+        XCTAssertNil(filter.process(event(.awaitingInput, "first", captured: 2, callID: call)))
+        XCTAssertNotNil(filter.process(event(.working, "second", start: true, captured: 4)))
+        XCTAssertNotNil(filter.process(event(.awaitingInput, "second", captured: 5, callID: call)))
+        XCTAssertNil(filter.process(event(.working, "first", start: true, captured: 1)))
+        XCTAssertNil(filter.process(event(.ready, "first", captured: 6)))
+        XCTAssertEqual(filter.pendingReports.map(\.turnID), ["second"])
+    }
+
+    func testClaudeObserverKeepsParallelPermissionsAndSettlesTheCancelledTurn() {
+        let first = String(repeating: "a", count: 64)
+        let second = String(repeating: "b", count: 64)
+        func event(_ activity: AgentActivity, call: String? = nil, native: Bool = true,
+                   starts: Bool = false) -> AgentActivityReport {
+            .init(agent: "claude", activity: activity, sessionID: "session", turnID: native ? "turn" : nil,
+                  beginsTurn: starts, toolCallID: call, isNativeClaudeEvent: native)
+        }
+        var filter = AgentReportFilter()
+        XCTAssertNotNil(filter.process(event(.working, starts: true)))
+        XCTAssertNotNil(filter.process(event(.awaitingInput, call: first)))
+        XCTAssertNil(filter.process(event(.awaitingInput, native: false)))
+        XCTAssertNotNil(filter.process(event(.awaitingInput, call: second)))
+        XCTAssertNil(filter.process(event(.working, call: first)))
+        XCTAssertEqual(filter.restorationReports.compactMap(\.toolCallID), [second])
+
+        var restored = AgentReportFilter()
+        for report in filter.restorationReports { XCTAssertNotNil(restored.process(report)) }
+        XCTAssertNotNil(restored.process(event(.finished)))
+        XCTAssertTrue(restored.pendingReports.isEmpty)
+        XCTAssertNil(restored.process(event(.finished, native: false)))
+        XCTAssertNil(restored.process(event(.awaitingInput, call: second)))
+        XCTAssertNil(restored.process(event(.awaitingInput, native: false)))
+    }
+
+    func testAStopHookCanContinueTheSameTurnButNativeCompletionIsFinal() {
+        for agent in ["claude", "codex"] {
+            var filter = AgentReportFilter()
+            func report(_ activity: AgentActivity, at time: Double, start: Bool = false, native: Bool = true) -> AgentActivityReport {
+                .init(agent: agent, activity: activity, sessionID: "session", turnID: "turn",
+                      beginsTurn: start, capturedAt: time, isNativeClaudeEvent: agent == "claude" && native)
+            }
+            _ = filter.process(report(.working, at: 1, start: true))
+            _ = filter.process(report(.finished, at: 3, native: false))
+            XCTAssertNil(filter.process(report(.awaitingInput, at: 2)))
+            XCTAssertEqual(filter.process(report(.awaitingInput, at: 4))?.activity, .awaitingInput)
+            let terminal: AgentActivity = agent == "claude" ? .finished : .ready
+            XCTAssertEqual(filter.process(report(terminal, at: 5))?.activity, terminal)
+            XCTAssertNil(filter.process(report(.awaitingInput, at: 6)))
+        }
+    }
+
+    func testClaudeClassicWaitStillWorksWhenTheObserverDoesNotCoverTheTurn() {
+        var filter = AgentReportFilter()
+        _ = filter.process(.init(agent: "claude", activity: .working, sessionID: "session", turnID: "one",
+                                 beginsTurn: true, capturedAt: 1, isNativeClaudeEvent: true))
+        _ = filter.process(.init(agent: "claude", activity: .finished, sessionID: "session", turnID: "one",
+                                 capturedAt: 2, isNativeClaudeEvent: true))
+        XCTAssertEqual(filter.process(.init(agent: "claude", activity: .awaitingInput, sessionID: "session",
+                                            capturedAt: 3))?.activity, .awaitingInput)
+        XCTAssertEqual(filter.process(.init(agent: "claude", activity: .finished, sessionID: "session",
+                                            capturedAt: 4))?.activity, .finished)
+    }
+
     func testQuestionSurvivesStatusUpdatesAndAnotherApprovalCompleting() {
         var filter = AgentReportFilter()
         let question = String(repeating: "a", count: 64)

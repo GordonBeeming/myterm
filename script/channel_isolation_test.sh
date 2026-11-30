@@ -64,7 +64,7 @@ shipping_plan="$(MYTERM_DISTRIBUTION=1 MYTERM_SHIP_RUST_WORKSPACES=1 "$RUN_SCRIP
 assert_line "channel=production" "$shipping_plan"
 assert_line "bundle_id=com.gordonbeeming.myterm" "$shipping_plan"
 assert_line "app_bundle=$ROOT_DIR/dist/myterm.app" "$shipping_plan"
-assert_line "rust_server=$ROOT_DIR/dist/myterm.app/Contents/MacOS/myterm-local-terminal" "$shipping_plan"
+assert_line "rust_server=$ROOT_DIR/dist/myterm.app/Contents/MacOS/myterm-server" "$shipping_plan"
 assert_line "build_configuration=release" "$shipping_plan"
 assert_line "ship_rust_workspaces=1" "$shipping_plan"
 assert_no_line "rust_release_rehearsal=1" "$shipping_plan"

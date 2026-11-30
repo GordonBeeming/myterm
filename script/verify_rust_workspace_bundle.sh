@@ -7,11 +7,14 @@ if [[ "$#" != 2 || ( "$2" != com.gordonbeeming.myterm && "$2" != com.gordonbeemi
 fi
 
 APP_BUNDLE="$1"
-SERVER="$APP_BUNDLE/Contents/MacOS/myterm-local-terminal"
+SERVER="$APP_BUNDLE/Contents/MacOS/myterm-server"
 INFO_PLIST="$APP_BUNDLE/Contents/Info.plist"
 BUNDLE_ID="$2"
 
 [[ -x "$SERVER" ]]
+legacy_server="$APP_BUNDLE/Contents/MacOS/myterm-local-terminal"
+[[ -f "$legacy_server" && ! -L "$legacy_server" ]]
+/usr/bin/cmp -s "$SERVER" "$legacy_server"
 plutil -lint "$INFO_PLIST"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST")" == "$BUNDLE_ID" ]]
 codesign --verify --deep --strict "$APP_BUNDLE"
@@ -31,6 +34,10 @@ verify_runtime_signature "$APP_BUNDLE" "$BUNDLE_ID"
 verify_runtime_signature "$SERVER" "$BUNDLE_ID.local-terminal"
 
 if [[ "$BUNDLE_ID" == com.gordonbeeming.myterm ]]; then
+  PERMISSION_APP="$APP_BUNDLE/Contents/Helpers/MyTerm.app"
+  verify_runtime_signature "$PERMISSION_APP" "$BUNDLE_ID.server-permissions"
+  [[ "$(plutil -extract CFBundleDisplayName raw "$PERMISSION_APP/Contents/Info.plist")" == MyTerm ]]
+  [[ "$(plutil -extract LSBackgroundOnly raw "$PERMISSION_APP/Contents/Info.plist")" == true ]]
   MANAGER="$APP_BUNDLE/Contents/MacOS/MyTermServerManager"
   MANIFEST="$APP_BUNDLE/Contents/Resources/MyTermServerManifest.json"
   [[ -x "$MANAGER" ]]

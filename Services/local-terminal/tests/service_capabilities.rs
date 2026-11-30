@@ -3,7 +3,7 @@ use std::process::Command;
 
 #[test]
 fn advertises_session_owner_protocol_without_starting_the_service() -> io::Result<()> {
-    let executable = env!("CARGO_BIN_EXE_myterm-local-terminal");
+    let executable = env!("CARGO_BIN_EXE_myterm-server");
     let capabilities = Command::new(executable)
         .arg("--service-capabilities")
         .output()?;

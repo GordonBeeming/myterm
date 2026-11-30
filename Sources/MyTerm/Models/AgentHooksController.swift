@@ -56,7 +56,6 @@ struct AgentHookTarget: Equatable, Sendable {
         ]
     )
 
-    /// Codex uses PermissionRequest for questions that Claude reports as Notification.
     static let codex = AgentHookTarget(
         agent: "codex",
         displayName: "Codex",
@@ -68,7 +67,9 @@ struct AgentHookTarget: Equatable, Sendable {
             AgentHookEvent("UserPromptSubmit", .working),
             AgentHookEvent("Stop", .finished),
             AgentHookEvent("PermissionRequest", .awaitingInput),
+            AgentHookEvent("PreToolUse", .awaitingInput, matcher: "^request_user_input$"),
             AgentHookEvent("PostToolUse", .working),
+            AgentHookEvent("Interrupt", .ready),
             AgentHookEvent("SessionEnd", .exited, timeout: 3),
         ]
     )
@@ -170,7 +171,7 @@ final class AgentHooksController {
         do {
             let settings = try readSettings()
             let staleCallback = try target.callbackSettingsURL.map { try AgentStatusCallback.needsRefresh(at: $0) } ?? false
-            if hasStaleHooks(in: settings) || staleCallback {
+            if hasStaleHooks(in: settings) || hasPreviousCodexHookSet(in: settings) || staleCallback {
                 install(preservingCallbackState: true)
                 return
             }
@@ -334,6 +335,14 @@ final class AgentHooksController {
                 }
             }
         }
+    }
+
+    private func hasPreviousCodexHookSet(in settings: [String: Any]) -> Bool {
+        guard target.agent == "codex" else { return false }
+        let added: Set<String> = ["PreToolUse", "Interrupt"]
+        let previous = Set(target.events.map(\.name)).subtracting(added)
+        return Set(currentEvents(in: settings)) == previous
+            && Set(installedEvents(in: settings)).isDisjoint(with: added)
     }
 
     private static func entriesWithoutMyTerm(_ value: Any?) -> [[String: Any]] {

@@ -1,0 +1,45 @@
+#!/bin/sh
+# The caller opts in for this invocation by using this command in a MyTerm pane.
+set -eu
+
+if ! command -v claude >/dev/null 2>&1; then
+  echo 'myterm: Claude Code was not found on PATH.' >&2
+  exit 127
+fi
+if [ -z "${MYTERM_PANE_ID:-}" ] || [ -z "${MYTERM_RESOURCE_DIR:-}" ]; then
+  exec claude "$@"
+fi
+
+mod="$MYTERM_RESOURCE_DIR/myterm-claude-activity"
+if ! version=$(claude --version 2>/dev/null) || [ "$version" != '2.1.331 (Claude Code)' ]; then
+  echo 'myterm: Claude activity mod requires Claude Code 2.1.331. Using standard hooks.' >&2
+  exec claude "$@"
+fi
+
+# Claude generates declarations beside the mod it loads. Stage its files
+# outside the signed app, with a new path when the shipped contents change.
+stage_mod() {
+  manifest=.claude-plugin/plugin.json
+  hooks=hooks/hooks.json
+  module=hooks/register.js
+  for file in "$manifest" "$hooks" "$module"; do [ -r "$mod/$file" ] || return 1; done
+  digest=$(/bin/cat "$mod/$manifest" "$mod/$hooks" "$mod/$module" | /usr/bin/shasum -a 256) || return 1
+  temp_root=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR) || return 1
+  staged="$temp_root/myterm-claude-activity-${digest%% *}"
+  umask 077
+  /bin/mkdir -p "$staged/.claude-plugin" "$staged/hooks" || return 1
+  for file in "$manifest" "$hooks" "$module"; do
+    /usr/bin/cmp -s "$mod/$file" "$staged/$file" && continue
+    update=$(/usr/bin/mktemp "$staged/.update.XXXXXXXX") || return 1
+    if ! /bin/cp "$mod/$file" "$update" || ! /bin/mv -f "$update" "$staged/$file"; then
+      /bin/rm -f "$update"
+      return 1
+    fi
+  done
+}
+
+if stage_mod; then
+  exec claude --plugin-dir "$staged" "$@"
+fi
+echo 'myterm: Claude activity mod could not be prepared. Using standard hooks.' >&2
+exec claude "$@"

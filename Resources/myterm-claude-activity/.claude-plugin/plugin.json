@@ -1,0 +1,5 @@
+{
+  "name": "myterm-activity",
+  "version": "1.0.0",
+  "description": "Reports local Claude Code turn and permission activity to the current MyTerm pane."
+}

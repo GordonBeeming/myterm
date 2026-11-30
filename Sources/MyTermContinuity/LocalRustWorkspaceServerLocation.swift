@@ -4,6 +4,14 @@ import Darwin
 
 /// The bundled server keeps the socket and launchd label used by existing saved selections.
 public struct LocalRustWorkspaceServerLocation: Sendable {
+    public static let executableName = "myterm-server"
+    public static let previousExecutableName = "myterm-local-terminal"
+    public static let previousDesktopExecutableName = "MyTerm Terminal Server"
+
+    public static func isServerExecutableName(_ name: String) -> Bool {
+        name == executableName || name == previousExecutableName
+    }
+
     public let namespace: URL
     public let runtime: URL
     public let label: String

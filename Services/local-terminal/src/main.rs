@@ -71,7 +71,7 @@ fn run() -> io::Result<()> {
         let operation = second.and_then(|operation| operation.into_string().ok());
         let directory = args.next();
         if let (Some(operation), Some(directory), None) = (operation, directory, args.next()) {
-            return myterm_local_terminal::enrollment::command::run(
+            return myterm_server::enrollment::command::run(
                 &operation,
                 &PathBuf::from(directory),
             )
@@ -79,7 +79,7 @@ fn run() -> io::Result<()> {
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Usage: myterm-local-terminal enrollment <operation> <state-directory>",
+            "Usage: myterm-server enrollment <operation> <state-directory>",
         ));
     }
     let (path, owns_sessions, direct_config) = match (first, second) {
@@ -149,9 +149,9 @@ fn run() -> io::Result<()> {
 
 fn usage() -> io::Error {
     let syntax = if cfg!(feature = "production") {
-        "Usage: myterm-local-terminal <socket-path>"
+        "Usage: myterm-server <socket-path>"
     } else {
-        "Usage: myterm-local-terminal <socket-path> [--direct <ip:port> <server.pem> <key.pem> <client-credential-file>]"
+        "Usage: myterm-server <socket-path> [--direct <ip:port> <server.pem> <key.pem> <client-credential-file>]"
     };
     io::Error::new(io::ErrorKind::InvalidInput, syntax)
 }

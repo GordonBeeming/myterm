@@ -13,7 +13,8 @@ final class CodexHooksTests: XCTestCase {
         XCTAssertTrue(controller.isInstalled)
 
         let hooks = try readHooks(at: url)
-        XCTAssertEqual(Set(hooks.keys), ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse", "SessionEnd"])
+        XCTAssertEqual(Set(hooks.keys), ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "PreToolUse",
+                                        "PostToolUse", "Interrupt", "SessionEnd"])
         XCTAssertNil(hooks["Notification"], "Notification is Claude's name for it, not Codex's")
 
         let stop = try XCTUnwrap(command(in: hooks, event: "Stop"))
@@ -21,6 +22,29 @@ final class CodexHooksTests: XCTestCase {
         XCTAssertFalse(stop.contains("plutil"))
         XCTAssertTrue(stop.hasSuffix(AgentHooksController.marker))
         XCTAssertTrue(try XCTUnwrap(command(in: hooks, event: "PostToolUse")).contains("codex working"))
+        XCTAssertTrue(try XCTUnwrap(command(in: hooks, event: "Interrupt")).contains("codex ready"))
+        let preTool = try XCTUnwrap(hooks["PreToolUse"] as? [[String: Any]])
+        XCTAssertEqual(preTool.first?["matcher"] as? String, "^request_user_input$")
+    }
+
+    func testRefreshingPreviousHookSetPreservesOtherToolsAndExistingDefinitions() throws {
+        let url = try makeHooksFile("{}")
+        let target = AgentHookTarget.codex.writing(to: url)
+        let controller = AgentHooksController(target: target)
+        controller.install()
+        let initial = try readHooks(at: url)
+        var previous = initial
+        previous["PreToolUse"] = [["hooks": [["type": "command", "command": "another-tool"]]]]
+        previous.removeValue(forKey: "Interrupt")
+        try JSONSerialization.data(withJSONObject: ["hooks": previous, "custom": true]).write(to: url)
+
+        controller.refresh()
+
+        XCTAssertTrue(controller.isInstalled)
+        XCTAssertEqual(try allCommands(at: url, event: "PreToolUse").first, "another-tool")
+        XCTAssertEqual(initial["PermissionRequest"] as? NSArray, try readHooks(at: url)["PermissionRequest"] as? NSArray)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(root["custom"] as? Bool, true)
     }
 
     func testRefreshingOlderCodexHooksUpgradesIdentityParsingAndAddsSessionEnd() throws {

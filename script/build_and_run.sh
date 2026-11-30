@@ -163,7 +163,7 @@ if [[ "$MODE" == "--print-plan" ]]; then
   if [[ "$RUST_WORKSPACES" == "1" ]]; then printf 'local_rust_workspaces=1\n'; fi
   if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then printf 'rust_release_rehearsal=1\n'; fi
   if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then printf 'ship_rust_workspaces=1\n'; fi
-  if [[ "$LOCAL_RUST_TERMINAL" == "1" ]]; then printf 'rust_server=%s\n' "$APP_MACOS/myterm-local-terminal"; fi
+  if [[ "$LOCAL_RUST_TERMINAL" == "1" ]]; then printf 'rust_server=%s\n' "$APP_MACOS/myterm-server"; fi
   if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
     printf 'server_manager=%s\n' "$APP_MACOS/MyTermServerManager"
     printf 'server_manifest=%s\n' "$APP_RESOURCES/MyTermServerManifest.json"
@@ -246,10 +246,11 @@ cp "$ROOT_DIR/Resources/myterm-agent-normalize.js" "$APP_RESOURCES/myterm-agent-
 cp "$ROOT_DIR/Resources/myterm-antigravity-status" "$APP_RESOURCES/myterm-antigravity-status"
 cp "$ROOT_DIR/Resources/myterm-bash-startup" "$APP_RESOURCES/myterm-bash-startup"
 cp "$ROOT_DIR/Resources/myterm-fish-startup.fish" "$APP_RESOURCES/myterm-fish-startup.fish"
-for launcher in codex codex-statusline myterm-codex; do
+for launcher in codex codex-statusline myterm-codex myterm-claude; do
   cp "$ROOT_DIR/Resources/$launcher" "$APP_RESOURCES/$launcher"
   chmod +x "$APP_RESOURCES/$launcher"
 done
+cp -R "$ROOT_DIR/Resources/myterm-claude-activity" "$APP_RESOURCES/"
 cp -R "$ROOT_DIR/Resources/Fonts" "$APP_RESOURCES/Fonts"
 cp -R "$ROOT_DIR/Resources/zsh" "$APP_RESOURCES/"
 chmod +x "$APP_BINARY"
@@ -306,16 +307,55 @@ elif [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
 fi
 codesign "${UPDATE_CODESIGN_ARGS[@]}" "$APP_MACOS/MyTermUpdateAgent"
 if [[ "$LOCAL_RUST_TERMINAL" == "1" ]]; then
-  cp "$RUST_TARGET_DIR/release/myterm-local-terminal" "$APP_MACOS/myterm-local-terminal"
+  cp "$RUST_TARGET_DIR/release/myterm-server" "$APP_MACOS/myterm-server"
   RUST_CODESIGN_ARGS=(--force --sign "$SIGNING_IDENTITY" --identifier "$BUNDLE_ID.local-terminal" --options runtime)
   if [[ "$DISTRIBUTION" == "1" ]]; then RUST_CODESIGN_ARGS+=(--timestamp); fi
-  codesign "${RUST_CODESIGN_ARGS[@]}" "$APP_MACOS/myterm-local-terminal"
+  codesign "${RUST_CODESIGN_ARGS[@]}" "$APP_MACOS/myterm-server"
+  if [[ "$DISTRIBUTION" == "1" || "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
+    # Installed updaters verify this exact path and require a regular signed file.
+    cp "$APP_MACOS/myterm-server" "$APP_MACOS/myterm-local-terminal"
+  fi
 fi
 if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
+  PERMISSION_APP="$APP_CONTENTS/Helpers/MyTerm.app"
+  mkdir -p "$PERMISSION_APP/Contents/MacOS" "$PERMISSION_APP/Contents/Resources"
+  cp "$ROOT_DIR/Resources/MyTerm.icns" "$PERMISSION_APP/Contents/Resources/MyTerm.icns"
+  python3 - "$INFO_PLIST" "$PERMISSION_APP/Contents/Info.plist" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as source:
+    client = plistlib.load(source)
+identity = {
+    key: value for key, value in client.items()
+    if key.endswith("UsageDescription") or key in {
+        "NSBonjourServices", "CFBundleVersion", "CFBundleShortVersionString",
+        "CFBundleIconFile", "LSMinimumSystemVersion",
+    }
+}
+identity.update({
+    "CFBundleIdentifier": "com.gordonbeeming.myterm.server-permissions",
+    "CFBundleExecutable": "MyTermServerPermissionIdentity",
+    "CFBundlePackageType": "APPL",
+    "CFBundleName": "MyTerm",
+    "CFBundleDisplayName": "MyTerm",
+    "LSBackgroundOnly": True,
+})
+with open(sys.argv[2], "wb") as target:
+    plistlib.dump(identity, target)
+PY
+  xcrun clang -arch arm64 -mmacosx-version-min="$MIN_SYSTEM_VERSION" \
+    "$ROOT_DIR/Packaging/MyTermServerPermissionIdentity.c" \
+    -o "$PERMISSION_APP/Contents/MacOS/MyTermServerPermissionIdentity"
+  PERMISSION_SIGN_ARGS=(--force --sign "$SIGNING_IDENTITY" --identifier "$BUNDLE_ID.server-permissions" --options runtime --timestamp)
+  if [[ -f "$ENTITLEMENTS_PATH" ]]; then
+    PERMISSION_SIGN_ARGS+=(--entitlements "$ENTITLEMENTS_PATH")
+  fi
+  codesign "${PERMISSION_SIGN_ARGS[@]}" "$PERMISSION_APP"
   cp "$(dirname "$BUILD_BINARY")/MyTermServerManager" "$APP_MACOS/MyTermServerManager"
   codesign --force --sign "$SIGNING_IDENTITY" --identifier "$BUNDLE_ID.server-manager" \
     --options runtime --timestamp "$APP_MACOS/MyTermServerManager"
-  SERVER_SHA256="$(/usr/bin/shasum -a 256 "$APP_MACOS/myterm-local-terminal")"
+  SERVER_SHA256="$(/usr/bin/shasum -a 256 "$APP_MACOS/myterm-server")"
   SERVER_SHA256="${SERVER_SHA256%% *}"
   MANAGER_SHA256="$(/usr/bin/shasum -a 256 "$APP_MACOS/MyTermServerManager")"
   MANAGER_SHA256="${MANAGER_SHA256%% *}"
