@@ -829,6 +829,17 @@ final class SceneStateTests: XCTestCase {
         XCTAssertNil(scene.terminalStates[route.id])
     }
 
+    func testProjectionClearsAClosedSecondaryRememberedWhileCompact() async {
+        let scene = SceneModel()
+        let route = testTerminalRoute(connectionID: testConnection())
+        scene.selectedConnectionID = route.connectionID
+        scene.secondaryTerminal = route
+
+        await scene.reconcileRoutes(in: oneWorkspaceProjection(title: "Remaining workspace"))
+
+        XCTAssertNil(scene.secondaryTerminal)
+    }
+
     func testSelectingPrimaryDetachesSecondaryBeforeReplacingNavigation() async {
         let scene = SceneModel()
         let connectionID = testConnection()

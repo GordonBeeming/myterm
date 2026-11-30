@@ -1515,7 +1515,12 @@ final class SceneModel {
                 }
                 return route
             }
-            if secondaryTerminal?.id == updated.id { secondaryTerminal = updated }
+        }
+        // A compact screen remembers the secondary route after detaching its surface.
+        if let secondaryTerminal, secondaryTerminal.connectionID == selectedConnectionID {
+            self.secondaryTerminal = terminalRoute(sessionID: secondaryTerminal.sessionID,
+                                                   connectionID: secondaryTerminal.connectionID,
+                                                   projection: projection)
         }
         if !removed.isEmpty {
             for id in removed { terminalStates.removeValue(forKey: id) }
@@ -1525,9 +1530,6 @@ final class SceneModel {
             path.removeAll { route in
                 if case .terminal(let terminal) = route { return removed.contains(terminal.id) }
                 return false
-            }
-            if let secondaryTerminal, removed.contains(secondaryTerminal.id) {
-                self.secondaryTerminal = nil
             }
             errorMessage = "A terminal that was open here is no longer available on the Mac."
         }
