@@ -24,6 +24,7 @@ pub enum Error {
     IdentityRemoved,
     AdmissionLimited,
     UnsafeStatePermissions,
+    UnpublishableStateFile,
     Store(rusqlite::Error),
     Io(std::io::Error),
     Clock,
@@ -47,6 +48,9 @@ impl std::fmt::Display for Error {
             Self::AdmissionLimited => "Deployment admission limit reached for this hour",
             Self::UnsafeStatePermissions => {
                 "Enrollment requires private storage owned by this user, with ownership enforced and no additional access grants"
+            }
+            Self::UnpublishableStateFile => {
+                "Enrollment storage must allow temporary files to be renamed and removed"
             }
             Self::Store(_) => "Enrollment state could not be read or committed",
             Self::Io(_) => "Enrollment storage could not be accessed",

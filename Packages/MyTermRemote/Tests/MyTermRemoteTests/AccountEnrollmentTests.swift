@@ -177,6 +177,30 @@ func exportedDeploymentCredentialProvisionsIndependentServersWithoutAnOnlineAuth
         )
     }
     #expect(try FileManager.default.contentsOfDirectory(atPath: shared.path).isEmpty)
+    let blocked = temporary.appendingPathComponent("delete-blocked")
+    try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: false)
+    try addACL("everyone deny delete,file_inherit", to: blocked)
+    defer {
+        do {
+            for child in try FileManager.default.contentsOfDirectory(atPath: blocked.path) {
+                _ = try runFileTool("/bin/chmod", arguments: ["-N", blocked.appendingPathComponent(child).path])
+            }
+            _ = try runFileTool("/bin/chmod", arguments: ["-N", blocked.path])
+        } catch {
+            Issue.record("Could not clear the delete-deny ACL from temporary test files: \(error)")
+        }
+    }
+    let blockedDestination = blocked.appendingPathComponent("deployment.json")
+    await #expect(throws: AccountEnrollmentError.deploymentDestinationUnavailable) {
+        try await authority.exportDeploymentCredential(
+            signedBy: approver, binding: binding, pinnedAnchor: binding.anchor, to: blockedDestination
+        )
+    }
+    #expect(!FileManager.default.fileExists(atPath: blockedDestination.path))
+    for child in try FileManager.default.contentsOfDirectory(atPath: blocked.path) {
+        let info = try FileManager.default.attributesOfItem(atPath: blocked.appendingPathComponent(child).path)
+        #expect((info[.size] as? NSNumber)?.intValue == 0)
+    }
     let membership = try EnrollmentMembershipStore(
         secrets: EnrollmentTestSecretStore(), binding: binding, pinnedAnchor: binding.anchor
     )
@@ -227,6 +251,15 @@ func exportedDeploymentCredentialProvisionsIndependentServersWithoutAnOnlineAuth
     #expect(restrictedAgain == restricted)
 
     let savedKey = first.appendingPathComponent("server-signing.key")
+    try addACL("everyone deny delete", to: savedKey)
+    defer {
+        do { _ = try runFileTool("/bin/chmod", arguments: ["-N", savedKey.path]) }
+        catch { Issue.record("Could not clear the ACL from the temporary key: \(error)") }
+    }
+    let deleteProtectedRetry = try requireProvisioned(provision(
+        executable, to: first, from: file, anchor: binding.anchor, name: "Worker"
+    ))
+    #expect(deleteProtectedRetry == originalStatus)
     try addACL("everyone allow read", to: savedKey)
     let exposed = try provision(executable, to: first, from: file, anchor: binding.anchor, name: "Worker")
     #expect(exposed.status != 0)

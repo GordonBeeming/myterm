@@ -22,7 +22,7 @@ pub(super) fn validate_state_directory(directory: &Path) -> Result<()> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(directory)?;
-    validate_private(&file, true)
+    validate_private(&file, StorageEntry::Directory)
 }
 
 pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -30,22 +30,27 @@ pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    validate_private(&file, false)?;
+    validate_private(&file, StorageEntry::File)?;
     read_bounded(file, limit)
 }
 
-fn validate_private(file: &File, directory: bool) -> Result<()> {
+enum StorageEntry {
+    Directory,
+    File,
+    StagedFile,
+}
+
+fn validate_private(file: &File, entry: StorageEntry) -> Result<()> {
     let info = file.metadata()?;
-    let expected_type = if directory {
-        info.is_dir()
-    } else {
-        info.is_file()
+    let expected_type = match entry {
+        StorageEntry::Directory => info.is_dir(),
+        StorageEntry::File | StorageEntry::StagedFile => info.is_file(),
     };
     if !expected_type || info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o077 != 0 {
         return Err(Error::UnsafeStatePermissions);
     }
     #[cfg(target_os = "macos")]
-    macos::validate_permissions(file)?;
+    macos::validate_permissions(file, matches!(entry, StorageEntry::StagedFile))?;
     Ok(())
 }
 
@@ -61,6 +66,7 @@ mod macos {
     const ACL_FIRST_ENTRY: libc::c_int = 0;
     const ACL_NEXT_ENTRY: libc::c_int = -1;
     const ACL_EXTENDED_DENY: libc::c_uint = 2;
+    const ACL_DELETE: u64 = 1 << 4;
 
     unsafe extern "C" {
         fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_uint) -> *mut libc::c_void;
@@ -72,9 +78,10 @@ mod macos {
             entry: *mut *mut libc::c_void,
         ) -> libc::c_int;
         fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_uint) -> libc::c_int;
+        fn acl_get_permset_mask_np(entry: *mut libc::c_void, mask: *mut u64) -> libc::c_int;
     }
 
-    pub(super) fn validate_permissions(file: &File) -> Result<()> {
+    pub(super) fn validate_permissions(file: &File, staged: bool) -> Result<()> {
         let fd = file.as_raw_fd();
         let mut mount = MaybeUninit::<libc::statfs>::uninit();
         if unsafe { libc::fstatfs(fd, mount.as_mut_ptr()) } != 0 {
@@ -84,7 +91,7 @@ mod macos {
             return Err(Error::UnsafeStatePermissions);
         }
         if let Some(acl) = NonNull::new(unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) }) {
-            let result = validate_acl(acl);
+            let result = validate_acl(acl, staged);
             unsafe { acl_free(acl.as_ptr()) };
             return result;
         }
@@ -95,7 +102,8 @@ mod macos {
         }
         Ok(())
     }
-    fn validate_acl(acl: NonNull<libc::c_void>) -> Result<()> {
+
+    fn validate_acl(acl: NonNull<libc::c_void>, staged: bool) -> Result<()> {
         if unsafe { acl_valid(acl.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -120,6 +128,16 @@ mod macos {
             // Only deny entries are safe to combine with the private mode bits.
             if tag != ACL_EXTENDED_DENY {
                 return Err(Error::UnsafeStatePermissions);
+            }
+            if staged {
+                let mut mask = 0;
+                if unsafe { acl_get_permset_mask_np(entry, &mut mask) } != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                // Publishing and cleaning up a staged inode both require deleting its old name.
+                if mask & ACL_DELETE != 0 {
+                    return Err(Error::UnpublishableStateFile);
+                }
             }
             entry_id = ACL_NEXT_ENTRY;
         }
@@ -146,7 +164,7 @@ pub(super) fn stage_file(path: &Path, prefix: &str) -> Result<tempfile::NamedTem
         .tempfile_in(directory)?;
     // Reject inherited access grants before writing. Removing an ACL after creation
     // cannot invalidate a descriptor another user opened while it was in effect.
-    validate_private(temporary.as_file(), false)?;
+    validate_private(temporary.as_file(), StorageEntry::StagedFile)?;
     Ok(temporary)
 }
 
