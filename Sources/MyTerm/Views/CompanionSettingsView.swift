@@ -27,6 +27,14 @@ struct CompanionSettingsView: View {
         )
     }
 
+    @ViewBuilder
+    private var deploymentCredentialCard: some View {
+        if let reference = companion.deploymentAccountReference {
+            DeploymentCredentialsView(companion: companion, reference: reference)
+                .id("\(reference.relay.canonicalOrigin)/\(reference.accountID)")
+        }
+    }
+
     private var showsLinkForm: Bool {
         !companion.hasLinkedRelay || isEditingConnection || companion.requiresRelayEnrollment && !companion.usesWorkerRelay
     }
@@ -223,6 +231,8 @@ struct CompanionSettingsView: View {
                             .padding(16)
                     }
                 }
+
+                deploymentCredentialCard
 
                 if let diagnostics = companion.diagnosticsDirectory {
                     SettingsCard("Diagnostics") {

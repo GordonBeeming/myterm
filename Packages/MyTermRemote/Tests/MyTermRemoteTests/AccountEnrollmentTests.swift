@@ -124,6 +124,112 @@ func enrollmentSwiftAndRustAgreeAcrossPrivateLocalProvisioning() async throws {
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] != nil))
+func exportedDeploymentCredentialProvisionsIndependentServersWithoutAnOnlineAuthority() async throws {
+    let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
+    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+    defer {
+        do { try FileManager.default.removeItem(at: temporary) }
+        catch { Issue.record("Could not remove temporary enrollment state: \(error)") }
+    }
+    let directory = temporary.appendingPathComponent("authority")
+    let executable = URL(fileURLWithPath: binary)
+    let authority = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: directory)
+    let approver = Curve25519.Signing.PrivateKey()
+    let binding = try await authority.bootstrap(firstClient: approver)
+    let destination = temporary.appendingPathComponent("deployment.json")
+    let credential = try await authority.exportDeploymentCredential(
+        signedBy: approver, binding: binding, pinnedAnchor: binding.anchor, to: destination
+    )
+    #expect(credential.mode == .reusable)
+    #expect(credential.expiresAt - credential.issuedAt == 2_592_000)
+    let file = try Data(contentsOf: destination)
+    let permissions = try #require(FileManager.default.attributesOfItem(atPath: destination.path)[.posixPermissions] as? NSNumber)
+    #expect(permissions.intValue == 0o600)
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        try await authority.exportDeploymentCredential(
+            signedBy: approver, binding: binding, pinnedAnchor: binding.anchor, to: destination
+        )
+    }
+    #expect(try Data(contentsOf: destination) == file)
+
+    let failedDestination = temporary.appendingPathComponent("missing-parent/credential.json")
+    var unconfirmedID: String?
+    do {
+        _ = try await authority.exportDeploymentCredential(
+            signedBy: approver, binding: binding, pinnedAnchor: binding.anchor,
+            lifetimeSeconds: 172_800, to: failedDestination
+        )
+        Issue.record("The credential file unexpectedly saved in a missing directory")
+    } catch AccountEnrollmentError.deploymentFileNotConfirmed(let id) {
+        unconfirmedID = id
+    }
+    #expect(!FileManager.default.fileExists(atPath: failedDestination.path))
+    let membership = try EnrollmentMembershipStore(
+        secrets: EnrollmentTestSecretStore(), binding: binding, pinnedAnchor: binding.anchor
+    )
+    #expect(try await membership.refresh(from: authority).sequence == 2)
+    let failedID = try #require(unconfirmedID)
+    let catalog = try await membership.credentials()
+    #expect(catalog.first { $0.credential.id == failedID }?.expiration == .expiresWithinSevenDays)
+    let revoke = ManageServerEnrollment(account: binding.anchor, actor: EnrollmentSigningIdentity(approver.publicKey),
+                                        change: .revokeCredential(failedID))
+    _ = try await authority.manage(SignedAccountEnrollment(revoke, signer: approver))
+    #expect(try await membership.refresh(from: authority).sequence == 3)
+    let refreshed = try await membership.credentials()
+    #expect(refreshed.first { $0.credential.id == failedID }?.revoked == true)
+    #expect(refreshed.first { $0.credential.id == credential.id }?.revoked == false)
+    try FileManager.default.moveItem(at: directory, to: temporary.appendingPathComponent("offline-authority"))
+
+    let first = temporary.appendingPathComponent("first")
+    let replacement = temporary.appendingPathComponent("replacement")
+    let wrongPin = String(repeating: "0", count: 64)
+    let rejected = try provision(executable, to: first, from: file, anchor: wrongPin, name: "Worker")
+    #expect(rejected.status != 0)
+    #expect(rejected.data.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: first.path))
+
+    let originalStatus = try requireProvisioned(provision(executable, to: first, from: file, anchor: binding.anchor, name: "Worker"))
+    let replacementStatus = try requireProvisioned(provision(
+        executable, to: replacement, from: file, anchor: binding.anchor, name: "Worker", relay: true
+    ))
+    #expect(originalStatus.server != replacementStatus.server)
+    #expect(originalStatus.expiryWarning == .active)
+    let retry = try requireProvisioned(provision(executable, to: first, from: file, anchor: binding.anchor, name: "Worker"))
+    #expect(retry == originalStatus)
+    let persisted: ProvisioningStatus = try runEnrollment(binary, "provisioning-status", first)
+    #expect(persisted == originalStatus)
+    let original = try await membership.observe(originalStatus.presentation)
+    let next = try await membership.observe(replacementStatus.presentation)
+    #expect(original.membership == .provisional)
+    #expect(!original.request.relayAccess)
+    #expect(next.request.relayAccess)
+}
+
+private func provision(
+    _ executable: URL, to directory: URL, from file: Data, anchor: String, name: String, relay: Bool = false
+) throws -> (status: Int32, data: Data) {
+    let process = Process()
+    let request = Pipe()
+    let response = Pipe()
+    process.executableURL = executable
+    process.arguments = ["enrollment", "provision-server", directory.path, anchor, name] + (relay ? ["--enable-relay"] : [])
+    process.standardInput = request
+    process.standardOutput = response
+    try process.run()
+    try request.fileHandleForWriting.write(contentsOf: file)
+    try request.fileHandleForWriting.close()
+    let data = response.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return (process.terminationStatus, data)
+}
+
+private func requireProvisioned(_ result: (status: Int32, data: Data)) throws -> ProvisioningStatus {
+    try #require(result.status == 0)
+    return try JSONDecoder().decode(ProvisioningStatus.self, from: result.data)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] != nil))
 func trustedClientRefreshesEnrollmentWarningsAndOrderedRevocationFromRustAuthority() async throws {
     let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
     let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

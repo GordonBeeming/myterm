@@ -18,6 +18,19 @@ public actor LocalEnrollmentAuthorityClient {
         var scope: MembershipEventScope?
     }
 
+    private struct DeploymentExport: Encodable {
+        let operation = "export-deployment"
+        let request: SignedAccountEnrollment
+        let pinnedAnchor: String
+        let holderSeed: String
+        let destination: String
+    }
+
+    private struct DeploymentExportResult: Decodable {
+        let certificate: SignedAccountEnrollment
+        let fileConfirmed: Bool
+    }
+
     private struct MembershipEventScope: Encodable {
         let account: String
         let digest: String
@@ -48,6 +61,40 @@ public actor LocalEnrollmentAuthorityClient {
         let configured: String = try run(.configureAuthority, input: binding)
         guard configured == binding.anchor else { throw AccountEnrollmentError.wrongAccount }
         return binding
+    }
+
+    public func savedBinding(pinnedAnchor: String) throws -> EnrollmentAccountBinding {
+        let saved: EnrollmentAccountBinding? = try run(.accountBinding)
+        guard let saved else { throw AccountEnrollmentError.localAuthorityFailed }
+        _ = try saved.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        return saved
+    }
+
+    public func exportDeploymentCredential(
+        signedBy approver: Curve25519.Signing.PrivateKey, binding: EnrollmentAccountBinding,
+        pinnedAnchor: String, lifetimeSeconds: Int64? = nil, to destination: URL
+    ) throws -> ServerEnrollmentCredential {
+        _ = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        guard destination.isFileURL, destination.path.hasPrefix("/") else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let holder = Curve25519.Signing.PrivateKey()
+        let request = IssueEnrollmentCredential(
+            account: pinnedAnchor, creator: EnrollmentSigningIdentity(approver.publicKey),
+            holder: EnrollmentSigningIdentity(holder.publicKey), mode: .reusable, lifetimeSeconds: lifetimeSeconds
+        )
+        let signed = try SignedAccountEnrollment(request, signer: approver)
+        let result: DeploymentExportResult = try run(.authorityRequest, input: DeploymentExport(
+            request: signed, pinnedAnchor: pinnedAnchor, holderSeed: holder.rawRepresentation.enrollmentBase64,
+            destination: destination.path
+        ))
+        let issued = try ServerEnrollmentCredential.verified(result.certificate, binding: binding, pinnedAnchor: pinnedAnchor)
+        guard issued.mode == request.mode, issued.holder == request.holder, issued.creator == request.creator,
+              try issued.id == signed.digest(IssueEnrollmentCredential.self) else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        guard result.fileConfirmed else { throw AccountEnrollmentError.deploymentFileNotConfirmed(issued.id) }
+        return issued
     }
 
     public func issue(_ request: SignedAccountEnrollment) throws -> SignedAccountEnrollment {

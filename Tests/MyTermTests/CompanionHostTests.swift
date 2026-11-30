@@ -113,8 +113,11 @@ final class CompanionHostTests: XCTestCase {
         _ = try await authority.manage(SignedAccountEnrollment(revocation, signer: approver))
         async let first = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
         async let second = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
-        let prepared = try await [first, second]
+        async let catalog = links.deploymentCredentials(relay: relay, accountID: accountID, executable: executable)
+        let (prepared, credentials) = try await ([first, second], catalog)
         XCTAssertEqual(prepared.map(\.anchor), [anchor, anchor])
+        XCTAssertEqual(credentials.credentials.map(\.credential.id), [credential.id])
+        XCTAssertEqual(credentials.credentials.map(\.revoked), [true])
 
         try FileManager.default.moveItem(at: partition, to: temporary.appending(path: "current"))
         try FileManager.default.moveItem(at: backup, to: partition)

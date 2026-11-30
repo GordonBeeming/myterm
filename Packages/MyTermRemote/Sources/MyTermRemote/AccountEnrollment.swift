@@ -11,6 +11,7 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
     case invalidCheckpoint
     case membershipCatchUpRequired
     case localAuthorityFailed
+    case deploymentFileNotConfirmed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +24,8 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
         case .invalidCheckpoint: "MyTerm could not verify the order of the membership update."
         case .membershipCatchUpRequired: "Membership updates are still being applied. Try signing in again to continue."
         case .localAuthorityFailed: "The local MyTerm enrollment authority could not complete the request."
+        case .deploymentFileNotConfirmed(let id):
+            "MyTerm issued credential \(id.prefix(12)) but couldn’t confirm its file. Check the destination or revoke the credential."
         }
     }
 }
@@ -365,7 +368,7 @@ public struct EnrollmentMembershipEvent: AccountEnrollmentStatement {
 }
 
 extension Data {
-    fileprivate var enrollmentBase64: String {
+    var enrollmentBase64: String {
         base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }

@@ -3,17 +3,18 @@ use super::storage::{
     validate_state_directory,
 };
 use super::{
-    AccountGenesis, Authority, Credential, CredentialStatus, EnrollmentRequest, Error, HolderProof,
-    Result, Signed, SigningIdentity,
+    AccountGenesis, Authority, Credential, CredentialMode, CredentialStatus, EnrollmentRequest,
+    Error, HolderProof, IssueCredential, Result, Signed, SigningIdentity,
 };
 use ed25519_dalek::SigningKey;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const MAX_INPUT: u64 = 96 * 1024;
+const DEPLOYMENT_CREDENTIAL_VERSION: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -23,13 +24,24 @@ struct AccountBinding {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, tag = "operation", rename_all = "kebab-case")]
+#[serde(
+    deny_unknown_fields,
+    tag = "operation",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 enum AuthorityRequest {
     Issue {
         request: Signed,
     },
     Manage {
         request: Signed,
+    },
+    ExportDeployment {
+        request: Signed,
+        pinned_anchor: String,
+        holder_seed: Secret,
+        destination: PathBuf,
     },
     Redeem {
         presentation: EnrollmentPresentation,
@@ -67,7 +79,23 @@ struct ProvisioningInput {
     holder_seed: Secret,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DeploymentCredentialFile {
+    version: u8,
+    binding: AccountBinding,
+    credential: Signed,
+    holder_seed: Secret,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeploymentExportResult {
+    certificate: Signed,
+    file_confirmed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(transparent)]
 struct Secret(String);
 
@@ -135,12 +163,25 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
             let mut authority = Authority::reopen(
                 &directory.join("authority"),
                 &binding.genesis,
-                binding.anchor,
+                binding.anchor.clone(),
                 &signer,
             )?;
             match request {
                 AuthorityRequest::Issue { request } => output(&authority.issue(&request)?),
                 AuthorityRequest::Manage { request } => output(&authority.manage(&request)?),
+                AuthorityRequest::ExportDeployment {
+                    request,
+                    pinned_anchor,
+                    holder_seed,
+                    destination,
+                } => output(&export_deployment_credential(
+                    &mut authority,
+                    binding,
+                    &request,
+                    &pinned_anchor,
+                    holder_seed,
+                    &destination,
+                )?),
                 AuthorityRequest::Redeem { presentation } => output(&authority.redeem(
                     &presentation.credential,
                     &presentation.request,
@@ -159,7 +200,7 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
                 }
             }
         }
-        "prepare-server" => output(&prepare_server(input()?, directory)?),
+        "prepare-server" => output(&prepare_server(input()?, directory, None)?),
         "key-access" => {
             validate_state_directory(directory)?;
             for name in [
@@ -201,6 +242,82 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
         }
         _ => Err(Error::InvalidArtifact),
     }
+}
+
+pub fn provision(
+    directory: &Path,
+    pinned_anchor: String,
+    name: String,
+    relay_access: bool,
+) -> Result<()> {
+    let file: DeploymentCredentialFile = input()?;
+    if file.version != DEPLOYMENT_CREDENTIAL_VERSION {
+        return Err(Error::InvalidArtifact);
+    }
+    let provisioning = ProvisioningInput {
+        binding: file.binding,
+        pinned_anchor,
+        credential: file.credential,
+        name,
+        relay_access,
+        holder_seed: file.holder_seed,
+    };
+    output(&prepare_server(
+        provisioning,
+        directory,
+        Some(CredentialMode::Reusable),
+    )?)
+}
+
+fn export_deployment_credential(
+    authority: &mut Authority,
+    binding: AccountBinding,
+    signed: &Signed,
+    pinned_anchor: &str,
+    holder_seed: Secret,
+    destination: &Path,
+) -> Result<DeploymentExportResult> {
+    if binding.anchor != pinned_anchor {
+        return Err(Error::WrongAccount);
+    }
+    if !destination.is_absolute() || destination.file_name().is_none() {
+        return Err(Error::InvalidArtifact);
+    }
+    if exists(destination)? {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+    }
+    let request: IssueCredential = signed.read()?;
+    let holder = holder_key(&holder_seed)?;
+    if request.mode != CredentialMode::Reusable
+        || request.holder != SigningIdentity::from_key(&holder)
+    {
+        return Err(Error::InvalidCredential);
+    }
+    let credential = authority.issue(signed)?;
+    let file = DeploymentCredentialFile {
+        version: DEPLOYMENT_CREDENTIAL_VERSION,
+        binding,
+        credential: credential.clone(),
+        holder_seed,
+    };
+    // Serialize the bearer seed into a buffer that is cleared after publication.
+    let bytes = Zeroizing::new(serde_json::to_vec(&file).map_err(|_| Error::InvalidArtifact)?);
+    let file_confirmed = match super::storage::install_once(destination, &bytes) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Could not confirm deployment credential file: {error}");
+            false
+        }
+    };
+    Ok(DeploymentExportResult {
+        certificate: credential,
+        file_confirmed,
+    })
+}
+
+fn holder_key(seed: &Secret) -> Result<SigningKey> {
+    let seed = Zeroizing::new(super::statements::decode::<32>(&seed.0)?);
+    Ok(SigningKey::from_bytes(&seed))
 }
 
 fn exists(path: &Path) -> Result<bool> {
@@ -272,7 +389,11 @@ fn install_binding(path: &Path, binding: &AccountBinding) -> Result<()> {
     }
 }
 
-fn prepare_server(input: ProvisioningInput, directory: &Path) -> Result<ProvisioningStatus> {
+fn prepare_server(
+    input: ProvisioningInput,
+    directory: &Path,
+    expected_mode: Option<CredentialMode>,
+) -> Result<ProvisioningStatus> {
     if input.binding.anchor != input.pinned_anchor
         || AccountGenesis::anchor(&input.binding.genesis)? != input.pinned_anchor
     {
@@ -281,9 +402,10 @@ fn prepare_server(input: ProvisioningInput, directory: &Path) -> Result<Provisio
     let genesis: AccountGenesis = input.binding.genesis.read()?;
     let authority = genesis.authority.key()?;
     let credential = Credential::verify(&input.credential, &input.binding.anchor, &authority)?;
-    let seed = Zeroizing::new(super::statements::decode::<32>(&input.holder_seed.0)?);
-    let holder = SigningKey::from_bytes(&seed);
-    if SigningIdentity::from_key(&holder) != credential.holder {
+    let holder = holder_key(&input.holder_seed)?;
+    if expected_mode.is_some_and(|mode| credential.mode != mode)
+        || SigningIdentity::from_key(&holder) != credential.holder
+    {
         return Err(Error::InvalidCredential);
     }
     EnrollmentRequest::validate_name(&input.name)?;

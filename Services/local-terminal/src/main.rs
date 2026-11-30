@@ -70,6 +70,30 @@ fn run() -> io::Result<()> {
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());
         let directory = args.next();
+        if operation.as_deref() == Some("provision-server") {
+            let pin = args.next().and_then(|value| value.into_string().ok());
+            let name = args.next().and_then(|value| value.into_string().ok());
+            let relay_access = match args.next().as_deref() {
+                None => Some(false),
+                Some(value) if value == "--enable-relay" => Some(true),
+                _ => None,
+            };
+            if let (Some(directory), Some(pin), Some(name), Some(relay_access), None) =
+                (directory, pin, name, relay_access, args.next())
+            {
+                return myterm_local_terminal::enrollment::command::provision(
+                    &PathBuf::from(directory),
+                    pin,
+                    name,
+                    relay_access,
+                )
+                .map_err(io::Error::other);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: myterm-local-terminal enrollment provision-server <state-directory> <account-anchor> <name> [--enable-relay]",
+            ));
+        }
         if let (Some(operation), Some(directory), None) = (operation, directory, args.next()) {
             return myterm_local_terminal::enrollment::command::run(
                 &operation,
