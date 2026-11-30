@@ -1,5 +1,6 @@
 import MyTermCore
 import MyTermRemote
+import MyTermUI
 import SwiftUI
 
 struct SceneRootView: View {
@@ -95,6 +96,11 @@ struct SceneRootView: View {
                 guard let connectionID,
                       let host = services.savedHosts.first(where: { $0.connectionID == connectionID }) else {
                     Task { await scene.disconnect() }
+                    return
+                }
+                if UITestConfiguration.showsWorkspaceSidebarFixture {
+                    scene.projection = MachineUITestFixture.workspaceSidebar
+                    scene.connectionPhase = .online
                     return
                 }
                 Task { await scene.connect(to: host, services: services) }
@@ -366,6 +372,7 @@ private struct WorkspaceColumn: View {
     @State private var isCreating = false
     @AppStorage("showsSessionInbox") private var showsSessionInbox = true
     @State private var showsQuickJump = false
+    @State private var collapsedFolders: Set<WorkspaceFolderID> = []
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
@@ -383,6 +390,7 @@ private struct WorkspaceColumn: View {
             } else if showsSessionInbox {
                 CompanionSessionNavigationView(scene: scene, inbox: true, didOpen: revealWorkspace)
             } else if let projection = scene.projection {
+                let workspacesByFolder = Dictionary(grouping: projection.workspaces, by: \.folderID)
                 List(selection: $scene.selectedWorkspaceID) {
                     if scene.connectionPhase != .online {
                         // The list is the one this Mac last sent, so say so rather than letting it
@@ -395,36 +403,17 @@ private struct WorkspaceColumn: View {
                         }
                     }
                     ForEach(projection.folders, id: \.id) { folder in
-                        let folderWorkspaces = projection.workspaces.filter { $0.folderID == folder.id }
+                        let folderWorkspaces = workspacesByFolder[folder.id, default: []]
+                        let isExpanded = !collapsedFolders.contains(folder.id)
                         Section {
-                            ForEach(folderWorkspaces, id: \.id) {
-                                workspaceRow($0)
+                            if isExpanded {
+                                workspaceRows(folderWorkspaces)
                             }
                         } header: {
-                            HStack {
-                                Text(folder.title)
-                                Text("\(folderWorkspaces.count)")
-                                    .font(.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                                    .accessibilityLabel("Workspaces: \(folderWorkspaces.count)")
-                                Spacer()
-                                Button("Add workspace in \(folder.title)", systemImage: "plus") {
-                                    Task { await create(workspace: true, folderID: folder.id) }
-                                }
-                                .labelStyle(.iconOnly)
-                                .disabled(isCreating)
-                                Button("Manage \(folder.title)", systemImage: "ellipsis.circle") {
-                                    scene.sheet = .folderActions(folder.id.rawValue)
-                                }
-                                .labelStyle(.iconOnly)
-                            }
+                            folderHeader(folder, count: folderWorkspaces.count, isExpanded: isExpanded)
                         }
                     }
-                    ForEach(projection.workspaces.filter { $0.folderID == nil }, id: \.id) {
-                        workspaceRow($0)
-                    }
+                    workspaceRows(workspacesByFolder[nil, default: []])
                 }
             } else {
                 ProgressView("Loading workspaces")
@@ -463,6 +452,9 @@ private struct WorkspaceColumn: View {
                         .accessibilityIdentifier("open-connected-settings")
                 }
             }
+        }
+        .onChange(of: scene.selectedConnectionID) { _, _ in
+            collapsedFolders.removeAll()
         }
         .onChange(of: scene.selectedWorkspaceID) { _, workspaceID in
             // Only a real choice is remembered. Switching Macs sets the new connection before
@@ -532,6 +524,7 @@ private struct WorkspaceColumn: View {
                   scene.selectedWorkspaceID == sourceWorkspaceID else { return }
             if workspace, let result {
                 let created = try JSONDecoder().decode(RemoteIdentifierResult.self, from: result)
+                if let folderID { collapsedFolders.remove(folderID) }
                 scene.navigateToWorkspace(created.id)
                 // Inbox rows use explicit destinations rather than List(selection:), so changing
                 // the selected workspace alone cannot advance a collapsed split view. Creation
@@ -549,12 +542,111 @@ private struct WorkspaceColumn: View {
         }
     }
 
-    private func workspaceRow(_ workspace: RemoteWorkspaceItem) -> some View {
-        Label(workspace.title, systemImage: workspace.isPinned ? "pin.fill" : "terminal")
-            .tag(workspace.id.rawValue)
-            .contextMenu {
-                Button("Manage workspace") { scene.sheet = .workspaceActions(workspace.id.rawValue) }
+    private func folderHeader(_ folder: RemoteFolderProjection, count: Int, isExpanded: Bool) -> some View {
+        HStack {
+            Button {
+                if isExpanded {
+                    collapsedFolders.insert(folder.id)
+                } else {
+                    collapsedFolders.remove(folder.id)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "folder.fill")
+                        .foregroundStyle(folder.color.indicatorColor)
+                    Text(folder.title)
+                        .foregroundStyle(.primary)
+                    Text(count, format: .number)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(folder.title)
+            .accessibilityValue(isExpanded ? "Expanded, \(count) workspaces" : "Collapsed, \(count) workspaces")
+            .accessibilityIdentifier("workspace-folder-\(folder.id.rawValue)")
+
+            Button("Add workspace in \(folder.title)", systemImage: "plus") {
+                Task { await create(workspace: true, folderID: folder.id) }
+            }
+            .labelStyle(.iconOnly)
+            .disabled(isCreating)
+            Button("Manage \(folder.title)", systemImage: "ellipsis.circle") {
+                scene.sheet = .folderActions(folder.id.rawValue)
+            }
+            .labelStyle(.iconOnly)
+        }
+        .textCase(nil)
+    }
+
+    private func workspaceRows(_ workspaces: [RemoteWorkspaceItem]) -> some View {
+        let ordered = workspaces.filter(\.isPinned) + workspaces.filter { !$0.isPinned }
+        return ForEach(ordered, id: \.id) { workspace in
+            CompanionWorkspaceRow(workspace: workspace)
+                .tag(workspace.id.rawValue)
+                .contextMenu {
+                    Button("Manage workspace") { scene.sheet = .workspaceActions(workspace.id.rawValue) }
+                }
+        }
+    }
+}
+
+private struct CompanionWorkspaceRow: View {
+    let workspace: RemoteWorkspaceItem
+    @ScaledMetric(relativeTo: .body) private var iconWidth = 24.0
+
+    private var activity: AgentActivity? {
+        AgentActivity.mostUrgent(of: workspace.groups.lazy.flatMap(\.tabs).compactMap(\.agentActivity))
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Group {
+                if let emoji = workspace.emoji, !emoji.isEmpty {
+                    Text(emoji)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                } else {
+                    Image(systemName: "terminal")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: iconWidth)
+            Text(workspace.title)
+                .lineLimit(1)
+            if workspace.isPinned {
+                Image(systemName: "pin.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            Spacer(minLength: 0)
+            if let activity {
+                AgentChefBadge(state: activity, side: 18)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue([workspace.isPinned ? "Pinned" : nil, activity?.attentionDescription]
+            .compactMap { $0 }.joined(separator: ", "))
+        .accessibilityIdentifier("workspace-\(workspace.id.rawValue)")
+        .background {
+            if let color = workspace.color {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(color.indicatorColor.opacity(0.18))
+                    .padding(.horizontal, -6)
+                    .padding(.vertical, -4)
+            }
+        }
+        .padding(.leading, workspace.folderID == nil ? 0 : 20)
     }
 }
 

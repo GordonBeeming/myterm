@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import MyTermCore
 import MyTermRemote
 
 /// Paired Macs for UI tests, so the machine list can be driven on a simulator without a relay.
@@ -16,6 +17,26 @@ enum MachineUITestFixture {
         host(relay: devRelay, hostID: fixtureUUID(0x01), name: "blastoise"),
         host(relay: prodRelay, hostID: fixtureUUID(0x02), name: "pikachu")
     ].compactMap { $0 }
+
+    static let workspaceSidebar: RemoteWorkspaceProjection = {
+        let folderID = WorkspaceFolderID(rawValue: fixtureUUID(0x30))
+        let tab = RemoteTabProjection(id: TabID(rawValue: fixtureUUID(0x40)),
+                                      title: "Build", kind: .terminal,
+                                      terminalSessionID: TerminalSessionID(rawValue: fixtureUUID(0x41)),
+                                      agentActivity: .awaitingInput)
+        let group = RemoteTabGroupProjection(id: TabGroupID(rawValue: fixtureUUID(0x42)), tabs: [tab])
+        return RemoteWorkspaceProjection(
+            folders: [RemoteFolderProjection(id: folderID, title: "Projects", color: .blue)],
+            workspaces: [
+                RemoteWorkspaceItem(id: WorkspaceID(rawValue: fixtureUUID(0x31)), title: "Notes",
+                                    folderID: folderID, isPinned: false, color: nil, emoji: nil, groups: []),
+                RemoteWorkspaceItem(id: WorkspaceID(rawValue: fixtureUUID(0x32)), title: "Build tools",
+                                    folderID: folderID, isPinned: true, color: .purple, emoji: "🛠️", groups: [group]),
+                RemoteWorkspaceItem(id: WorkspaceID(rawValue: fixtureUUID(0x33)), title: "Scratch",
+                                    folderID: nil, isPinned: false, color: nil, emoji: nil, groups: [])
+            ]
+        )
+    }()
 
     /// Built from bytes rather than a string so the fixture needs no failable parsing.
     static func fixtureUUID(_ byte: UInt8) -> UUID {
