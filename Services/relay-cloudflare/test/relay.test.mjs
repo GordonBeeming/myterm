@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { action, connect, Endpoint, newAnchor, nextWebSocketEvent } from "./endpoint-fixture.mjs";
 import { VirtualAuthenticator } from "./virtual-authenticator.mjs";
 import { after, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 
 const origin = "https://myterm-relay-beta.gordonbeeming.dev";
@@ -14,12 +15,17 @@ const bindings = {
   RELAY_REGISTRATION: "public",
   RELAY_REVISION: "0123456789012345678901234567890123456789",
   RELAY_OPERATOR_BOOTSTRAP: "fixture-only",
+  RELAY_REGISTRATION_RATE_KEY: Buffer.alloc(32, 8).toString("base64url"),
 };
 
+const localManifest = JSON.parse(await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+const registrationRateLimits = Object.fromEntries(localManifest.ratelimits.map(({ name, ...binding }) => [name, binding]));
+const [cleanupCron] = localManifest.triggers.crons;
+assert.ok(cleanupCron);
 const fixtures = [];
 after(async () => Promise.all(fixtures.map((fixture) => fixture.dispose())));
 
-function fixture(overrides = {}) {
+function fixture(overrides = {}, ratelimits = registrationRateLimits) {
   const instance = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     scriptPath: "dist/index.js",
@@ -28,6 +34,7 @@ function fixture(overrides = {}) {
     d1Databases: { ACCOUNT_DB: "relay-test-db" },
     r2Buckets: { SECURITY_CONTROL: "relay-test-control" },
     durableObjects: { ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true } },
+    ratelimits,
     bindings: { ...bindings, ...overrides },
   }));
   fixtures.push(instance);
@@ -58,10 +65,269 @@ async function migrate(relay) {
   }
 }
 
+test("scheduled authentication cleanup drains expired rows in bounded passes and preserves live state", async () => {
+  const relay = fixture();
+  const worker = await relay.getWorker();
+  assert.equal((await worker.scheduled({ cron: cleanupCron })).outcome, "exception");
+  await migrate(relay);
+  const cutoff = Date.now();
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO accounts(id, role, user_handle, created_at) VALUES ('account', 'personal', 'handle', ?)")
+    .bind(cutoff - 1000).run();
+  const authTables = [
+    ["passkey_challenges", "challenge, purpose, expires_at", "id, 'login', expiry"],
+    ["login_sessions", "token_hash, account_id, expires_at", "id, 'account', expiry"],
+    ["registration_invitations", "token_hash, expires_at", "id, expiry"],
+    ["passkey_authorization_codes", "code_hash, account_id, code_challenge, redirect_uri, expires_at",
+      "id, 'account', 'challenge', 'myterm-companion://auth/callback', expiry"],
+  ];
+  for (const [table, columns, values] of authTables) {
+    await db.prepare(
+      `WITH RECURSIVE rows(id, expiry) AS (
+        VALUES (0, ?) UNION ALL SELECT id + 1, expiry FROM rows WHERE id < 500
+      )
+      INSERT INTO ${table}(${columns}) SELECT ${values} FROM rows UNION ALL SELECT ${values}
+        FROM (SELECT 'live' AS id, ? AS expiry)`,
+    ).bind(cutoff, cutoff + 60_000).run();
+  }
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const marker = "registration-invitations/consumed/v1/0";
+  await control.put(marker, "account");
+  const runCleanup = () => worker.scheduled({ cron: cleanupCron, scheduledTime: new Date(cutoff) });
+
+  assert.equal((await runCleanup()).outcome, "ok");
+  for (const [table] of authTables) {
+    assert.deepEqual((await db.prepare(`SELECT expires_at FROM ${table} ORDER BY expires_at`).all()).results,
+      [{ expires_at: cutoff }, { expires_at: cutoff + 60_000 }]);
+  }
+
+  assert.equal((await runCleanup()).outcome, "ok");
+  assert.equal((await runCleanup()).outcome, "ok");
+  for (const [table] of authTables) {
+    assert.deepEqual((await db.prepare(`SELECT expires_at FROM ${table}`).all()).results,
+      [{ expires_at: cutoff + 60_000 }]);
+  }
+  assert.ok(await db.prepare("SELECT id FROM accounts WHERE id = 'account'").first());
+  assert.ok(await control.head(marker));
+});
+
 const post = (relay, route, body, extraHeaders = {}) => relay.dispatchFetch(origin + route, {
   method: "POST",
   headers: { "content-type": "application/json", ...extraHeaders },
   body: JSON.stringify(body),
+});
+
+async function allowTimeForRateLimitAssertions() {
+  // Miniflare resets all 60-second buckets on the wall-clock minute.
+  const remaining = 60_000 - Date.now() % 60_000;
+  if (remaining < 10_000) await delay(remaining + 100);
+}
+
+test("public registration throttles new challenges while a previously issued passkey can finish once", async () => {
+  const relay = fixture({ RELAY_OPERATOR_BOOTSTRAP: Buffer.alloc(32).toString("base64url") });
+  await migrate(relay);
+  const authenticator = new VirtualAuthenticator();
+  const ip = "192.0.2.1";
+  await allowTimeForRateLimitAssertions();
+  for (let attempt = 0; attempt < 19; attempt++) {
+    const response = await post(relay, "/v1/passkeys/register/options", {}, { "CF-Connecting-IP": ip });
+    assert.equal(response.status, 200);
+  }
+  const options = await post(relay, "/v1/passkeys/register/options", {}, { "CF-Connecting-IP": ip });
+  assert.equal(options.status, 200);
+  const { publicKey } = await options.json();
+  const body = { challenge: publicKey.challenge, credential: authenticator.register(publicKey, origin) };
+  const limited = await post(relay, "/v1/passkeys/register/options", {}, {
+    "CF-Connecting-IP": ip,
+    "X-Forwarded-For": "198.51.100.5",
+  });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("Retry-After"), "60");
+  assert.deepEqual(await limited.json(), { error: "registration_rate_limited" });
+
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  assert.equal(await db.prepare("SELECT count(*) FROM passkey_challenges WHERE purpose = 'register'").first("count(*)"), 20);
+  const finished = await post(relay, "/v1/passkeys/register/finish", body, { "CF-Connecting-IP": ip });
+  assert.equal(finished.status, 201);
+  assert.equal((await post(relay, "/v1/passkeys/register/finish", body, { "CF-Connecting-IP": ip })).status, 401);
+  assert.equal((await post(relay, "/v1/passkeys/login/options", {}, { "CF-Connecting-IP": ip })).status, 200);
+  assert.equal((await post(relay, "/v1/operator/bootstrap/options", {}, {
+    "CF-Connecting-IP": ip,
+    Authorization: "Bearer " + Buffer.alloc(32).toString("base64url"),
+  })).status, 200);
+});
+
+test("the registration page retries initial throttling and reuses an unconsumed challenge after cancellation", async (t) => {
+  const relay = fixture({}, {
+    ...registrationRateLimits,
+    PUBLIC_REGISTRATION_SOURCE_RATE: { namespace_id: "1001", simple: { limit: 1, period: 60 } },
+  });
+  await migrate(relay);
+  const moduleSource = async (path) => {
+    const response = await relay.dispatchFetch(origin + path);
+    assert.equal(response.status, 200);
+    return response.text();
+  };
+  const moduleUrl = (source) => "data:text/javascript;base64," + Buffer.from(source).toString("base64");
+  const webAuthn = moduleUrl(await moduleSource("/auth/webauthn.js"));
+  const page = (await moduleSource("/auth/passkey.js")).replace('"/auth/webauthn.js"', JSON.stringify(webAuthn));
+  const callback = "myterm-companion://auth/callback";
+  const query = new URLSearchParams({
+    redirect_uri: callback,
+    code_challenge: Buffer.alloc(32, 10).toString("base64url"),
+    state: Buffer.alloc(32, 11).toString("base64url"),
+  });
+  let click;
+  const button = { disabled: true, textContent: "Create passkey", addEventListener: (_, handle) => { click = handle; } };
+  const status = { textContent: "" };
+  const optionsStatuses = [];
+  const finishStatuses = [];
+  const prompts = [];
+  let source = "192.0.2.1";
+  let completedCallback;
+  const authenticator = new VirtualAuthenticator();
+  const browser = {
+    document: { querySelector: (selector) => selector === "button" ? button : status },
+    location: { pathname: "/auth/register", search: "?" + query, hash: "", assign: (url) => { completedCallback = url; } },
+    window: { PublicKeyCredential: true },
+    navigator: { credentials: { create: async ({ publicKey }) => {
+      const challenge = Buffer.from(publicKey.challenge).toString("base64url");
+      prompts.push(challenge);
+      if (prompts.length === 1) return null;
+      const userId = Buffer.from(publicKey.user.id).toString("base64url");
+      const signingOrigin = prompts.length === 2 ? "https://wrong.example" : origin;
+      const proof = authenticator.register({ ...publicKey, challenge, user: { id: userId } }, signingOrigin);
+      return {
+        ...proof,
+        rawId: Buffer.from(proof.rawId, "base64url"),
+        response: Object.fromEntries(Object.entries(proof.response).map(([key, value]) => [key, Buffer.from(value, "base64url")])),
+      };
+    } } },
+    fetch: async (path, request) => {
+      const isOptions = path.endsWith("/options");
+      const response = isOptions && optionsStatuses.length === 0
+        ? Response.json({ error: "registration_rate_limited" }, { status: 429, headers: { "Retry-After": "60" } })
+        : await relay.dispatchFetch(origin + path, {
+          ...request,
+          headers: { ...request.headers, "CF-Connecting-IP": source },
+        });
+      if (isOptions) optionsStatuses.push(response.status);
+      else finishStatuses.push(response.status);
+      return response;
+    },
+  };
+  for (const [name, value] of Object.entries(browser)) {
+    const existing = Object.getOwnPropertyDescriptor(globalThis, name);
+    t.after(() => existing ? Object.defineProperty(globalThis, name, existing) : Reflect.deleteProperty(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+  }
+
+  await import(moduleUrl(page));
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /wait a minute/i);
+  assert.deepEqual(prompts, []);
+
+  await allowTimeForRateLimitAssertions();
+  await click();
+  assert.equal(button.textContent, "Create passkey");
+  assert.deepEqual(prompts, []);
+  await click();
+  assert.deepEqual(optionsStatuses, [429, 200, 429]);
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /current passkey request/i);
+
+  await click();
+  assert.deepEqual(prompts, [prompts[0], prompts[0]]);
+  assert.deepEqual(finishStatuses, [401]);
+  assert.deepEqual(optionsStatuses, [429, 200, 429, 429]);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "Retry passkey request");
+  assert.match(status.textContent, /wait a minute/i);
+
+  // A fresh source bucket lets the test retry without waiting for the rate limit window to roll over.
+  source = "192.0.2.2";
+  await click();
+  assert.equal(button.textContent, "Create passkey");
+  assert.equal(prompts.length, 2);
+  await click();
+  assert.notEqual(prompts[2], prompts[0]);
+  assert.deepEqual(finishStatuses, [401, 201]);
+  assert.equal(completedCallback?.protocol, "myterm-companion:");
+  assert.equal(completedCallback?.searchParams.get("state"), query.get("state"));
+  assert.equal(completedCallback?.searchParams.get("code")?.length, 43);
+});
+
+test("request admission shares one source limit for Worker subrequests and caps all direct sources at the edge", async () => {
+  const limits = {
+    PUBLIC_REGISTRATION_SOURCE_RATE: { namespace_id: "1001", simple: { limit: 2, period: 60 } },
+    PUBLIC_REGISTRATION_EDGE_RATE: { namespace_id: "1002", simple: { limit: 4, period: 60 } },
+  };
+  const relay = fixture({}, limits);
+  await migrate(relay);
+  const options = (ip, extraHeaders) => post(relay, "/v1/passkeys/register/options", {}, {
+    "CF-Connecting-IP": ip,
+    ...extraHeaders,
+  });
+  const subrequest = { "CF-Worker": "gordonbeeming.dev" };
+  await allowTimeForRateLimitAssertions();
+  assert.equal((await options("192.0.2.1", subrequest)).status, 200);
+  assert.equal((await options("192.0.2.2", subrequest)).status, 200);
+  assert.equal((await options("192.0.2.3", subrequest)).status, 429);
+  assert.equal((await options("invalid-address")).status, 429);
+  assert.equal((await options("192.0.2.3")).status, 200);
+  assert.equal((await options("192.0.2.4")).status, 200);
+  assert.equal((await options("192.0.2.5")).status, 429);
+});
+
+test("registration groups alternative IPv6 forms and addresses within the same /64", async () => {
+  const relay = fixture({}, {
+    ...registrationRateLimits,
+    PUBLIC_REGISTRATION_SOURCE_RATE: { namespace_id: "1001", simple: { limit: 1, period: 60 } },
+  });
+  await migrate(relay);
+  const options = (ip) => post(relay, "/v1/passkeys/register/options", {}, { "CF-Connecting-IP": ip });
+  await allowTimeForRateLimitAssertions();
+  assert.equal((await options("2001:DB8:0000:000A:0:0:0:5")).status, 200);
+  assert.equal((await options("2001:db8:0:a::5")).status, 429);
+  assert.equal((await options("2001:db8:0:a:12:34:56:78")).status, 429);
+  assert.equal((await options("2001:db8:0:b::5")).status, 200);
+  assert.equal((await options("192.0.2.8")).status, 200);
+  assert.equal((await options("::ffff:192.0.2.8")).status, 429);
+  assert.equal((await options("::ffff:c000:209")).status, 200);
+});
+
+test("local public registration ignores caller-supplied Cloudflare IP metadata", async () => {
+  const localOrigin = "http://localhost:8787";
+  const relay = fixture({
+    RELAY_CHANNEL: "local",
+    RELAY_ORIGIN: localOrigin,
+    RELAY_RP_ID: "localhost",
+    RELAY_REVISION: "local",
+  }, {
+    ...registrationRateLimits,
+    PUBLIC_REGISTRATION_SOURCE_RATE: { namespace_id: "1001", simple: { limit: 1, period: 60 } },
+  });
+  await migrate(relay);
+  const options = (ip) => relay.dispatchFetch(localOrigin + "/v1/passkeys/register/options", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+    body: "{}",
+  });
+  await allowTimeForRateLimitAssertions();
+  assert.equal((await options("192.0.2.1")).status, 200);
+  assert.equal((await options("192.0.2.2")).status, 429);
+});
+
+test("missing public registration settings fail closed while login remains available", async () => {
+  const withoutKey = fixture({ RELAY_REGISTRATION_RATE_KEY: "" });
+  const withoutBindings = fixture({}, {});
+  await Promise.all([withoutKey, withoutBindings].map(async relay => {
+    await migrate(relay);
+    const result = await post(relay, "/v1/passkeys/register/options", {});
+    assert.equal(result.status, 503);
+    assert.deepEqual(await result.json(), { error: "registration_unavailable" });
+    assert.equal((await post(relay, "/v1/passkeys/login/options", {})).status, 200);
+  }));
 });
 
 test("passkey registration and sign-in require verified exact-origin WebAuthn responses", async () => {
@@ -103,6 +369,7 @@ test("authenticated operator bootstrap issues a single-use invitation without gr
     RELAY_ORIGIN: "https://relay.example",
     RELAY_RP_ID: "relay.example",
     RELAY_REGISTRATION: "invitation",
+    RELAY_REGISTRATION_RATE_KEY: "",
     RELAY_OPERATOR_BOOTSTRAP: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   });
   await migrate(relay);
@@ -140,6 +407,16 @@ test("authenticated operator bootstrap issues a single-use invitation without gr
     });
   }));
   assert.deepEqual(invites.map(({ status }) => status).sort(), [201, 403]);
+  assert.equal((await request("/v1/passkeys/register/options", { invitation: token })).status, 403);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const { token_hash: tokenHash } = await db.prepare("SELECT token_hash FROM registration_invitations").first();
+  await db.prepare("UPDATE registration_invitations SET expires_at = ?").bind(Date.now()).run();
+  const worker = await relay.getWorker();
+  assert.equal((await worker.scheduled({ cron: cleanupCron })).outcome, "ok");
+  assert.equal(await db.prepare("SELECT token_hash FROM registration_invitations").first(), null);
+  // Restoring a pre-consumption D1 snapshot must not restore the ability to use the invitation.
+  await db.prepare("INSERT INTO registration_invitations(token_hash, expires_at) VALUES (?, ?)")
+    .bind(tokenHash, Date.now() + 60_000).run();
   assert.equal((await request("/v1/passkeys/register/options", { invitation: token })).status, 403);
 });
 
@@ -239,7 +516,23 @@ test("native passkey sign-in returns a code bound to its S256 verifier and exact
   assert.equal((await exchange({ code, codeVerifier: "A".repeat(43), redirectUri })).status, 401);
   assert.equal((await exchange({ code, codeVerifier: verifier, redirectUri: "myterm://companion-auth/callback" })).status, 401);
   const payload = { code, codeVerifier: verifier, redirectUri };
-  const concurrent = await Promise.all([exchange(payload), exchange(payload)]);
+  const expiredCode = Buffer.alloc(32, 23).toString("base64url");
+  const expiredHash = createHash("sha256").update(expiredCode).digest("hex");
+  const codeHash = createHash("sha256").update(code).digest("hex");
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare(
+    "INSERT INTO passkey_authorization_codes(code_hash, account_id, code_challenge, redirect_uri, expires_at) " +
+    "SELECT ?, account_id, code_challenge, redirect_uri, ? FROM passkey_authorization_codes WHERE code_hash = ?",
+  ).bind(expiredHash, Date.now() - 1000, codeHash).run();
+  const worker = await relay.getWorker();
+  const [concurrent, expired, cleanup] = await Promise.all([
+    Promise.all([exchange(payload), exchange(payload)]),
+    exchange({ ...payload, code: expiredCode }),
+    worker.scheduled({ cron: cleanupCron }),
+  ]);
+  assert.equal(cleanup.outcome, "ok");
+  assert.equal(expired.status, 401);
+  assert.equal(await db.prepare("SELECT code_hash FROM passkey_authorization_codes WHERE code_hash = ?").bind(expiredHash).first(), null);
   assert.deepEqual(concurrent.map(({ status }) => status).sort(), [200, 401]);
   const exchanged = await concurrent.find(({ status }) => status === 200).json();
   assert.equal(typeof exchanged.accountId, "string");

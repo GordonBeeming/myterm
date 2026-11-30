@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -44,6 +45,9 @@ async function main() {
   const output = resolve(root, ".wrangler", "deploy", workerName + ".json");
   const directory = dirname(output);
   const resourcePath = (path) => relative(directory, resolve(root, path));
+  // A logical deployment keeps its counters across revisions and database replacements.
+  const workerDigest = createHash("sha256").update(workerName).digest("hex");
+  const rateNamespace = BigInt("0x" + workerDigest.slice(0, 12)) * 2n + 10_000n;
   const manifest = {
     ...local,
     $schema: resourcePath(local.$schema),
@@ -51,6 +55,10 @@ async function main() {
     account_id: accountId,
     name: workerName,
     routes: [{ pattern: identity.rpId, custom_domain: true }],
+    ratelimits: mode === "public" ? local.ratelimits.map((binding, index) => ({
+      ...binding, namespace_id: String(rateNamespace + BigInt(index)),
+    })) : [],
+    secrets: mode === "public" ? local.secrets : { required: ["RELAY_OPERATOR_BOOTSTRAP"] },
     vars: {
       RELAY_CHANNEL: identity.channel,
       RELAY_ORIGIN: identity.origin,

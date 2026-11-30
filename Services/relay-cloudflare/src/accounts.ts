@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -8,7 +9,7 @@ import {
   type WebAuthnCredential,
 } from "@simplewebauthn/server";
 import type { Configuration } from "./config";
-import { canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
+import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
 import { bearer, error, json, readJson } from "./http";
 import { exchangePasskeyCode, nativeAuthorization } from "./passkey-authorization";
 
@@ -30,6 +31,21 @@ type Passkey = Identity & {
   counter: number;
   user_handle: string;
 };
+
+export async function pruneExpiredAuthentication(db: D1Database, cutoff: number): Promise<void> {
+  const batchSize = 500;
+  const tables = ["passkey_challenges", "login_sessions", "passkey_authorization_codes", "registration_invitations"];
+  const removed = await db.batch(tables.map(table => db.prepare(
+    `DELETE FROM ${table} WHERE rowid IN (
+      SELECT rowid FROM ${table} WHERE expires_at <= ? ORDER BY expires_at LIMIT ?
+    )`,
+  ).bind(cutoff, batchSize)));
+  console.log(JSON.stringify({
+    event: "relay_auth_cleanup",
+    removed: Object.fromEntries(tables.map((table, index) => [table, removed[index]?.meta.changes ?? 0])),
+    batchLimitReached: removed.some(result => result.meta.changes === batchSize),
+  }));
+}
 
 export async function loginSession(env: Env, request: Request): Promise<Identity | null> {
   const secret = bearer(request);
@@ -273,11 +289,65 @@ async function createInvitation(env: Env, request: Request): Promise<Response> {
   return json({ token, expiresAt }, 201);
 }
 
+function registrationSource(address: string | null): string | null {
+  if (!address || address.length > 45) return null;
+  const version = isIP(address);
+  if (version === 4) return address;
+  if (version !== 6) return null;
+
+  const normalized = URL.parse("http://[" + address + "]")?.hostname.slice(1, -1);
+  if (!normalized) return null;
+  // The URL parser canonicalizes IPv6 text, including the dotted decimal form of an IPv4-mapped IP.
+  const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(normalized);
+  if (mapped?.[1] && mapped[2]) {
+    const high = Number.parseInt(mapped[1], 16);
+    const low = Number.parseInt(mapped[2], 16);
+    return [high >>> 8, high & 255, low >>> 8, low & 255].join(".");
+  }
+
+  const [head = "", tail] = normalized.split("::");
+  const groups = head ? head.split(":") : [];
+  if (tail !== undefined) {
+    const suffix = tail ? tail.split(":") : [];
+    groups.push(...Array<string>(8 - groups.length - suffix.length).fill("0"), ...suffix);
+  }
+  return groups.slice(0, 4).join(":") + "::/64";
+}
+
+async function checkPublicRegistrationRate(request: Request, env: Env, config: Configuration): Promise<Response | null> {
+  const secret = env.RELAY_REGISTRATION_RATE_KEY;
+  if (!env.PUBLIC_REGISTRATION_SOURCE_RATE || !env.PUBLIC_REGISTRATION_EDGE_RATE || !canonicalBase64(secret, 32)) {
+    return error(503, "registration_unavailable");
+  }
+
+  // Worker subrequests can supply their own source IP. Give them and local requests a shared bucket.
+  const source = config.channel !== "local" && request.cf && !request.headers.has("CF-Worker")
+    ? registrationSource(request.headers.get("CF-Connecting-IP")) : null;
+  let bucket = "unclassified";
+  if (source) {
+    const key = await crypto.subtle.importKey("raw", fromBase64Url(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    bucket = base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8(source))));
+  }
+
+  const sourceLimit = await env.PUBLIC_REGISTRATION_SOURCE_RATE.limit({ key: bucket });
+  if (sourceLimit.success && (await env.PUBLIC_REGISTRATION_EDGE_RATE.limit({ key: "registration" })).success) {
+    return null;
+  }
+  const response = error(429, "registration_rate_limited");
+  response.headers.set("Retry-After", "60");
+  return response;
+}
+
 export async function accountRequest(request: Request, env: Env, config: Configuration, path: string) {
   if (request.method !== "POST") return error(405, "method_not_allowed");
   switch (path) {
-    case "/v1/passkeys/register/options":
+    case "/v1/passkeys/register/options": {
+      if (config.registration === "public") {
+        const limited = await checkPublicRegistrationRate(request, env, config);
+        if (limited) return limited;
+      }
       return registerOptions(env, config, await readJson(request), false);
+    }
     case "/v1/passkeys/register/finish":
       return registrationFinish(env, config, await readJson(request), false);
     case "/v1/passkeys/login/options":
