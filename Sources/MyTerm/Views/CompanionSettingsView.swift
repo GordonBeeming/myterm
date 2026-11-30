@@ -259,7 +259,7 @@ struct CompanionSettingsView: View {
                             HStack {
                                 Text("\(controller.deviceName) controls a terminal")
                                 Spacer()
-                                Button("Take Control") {
+                                Button("Request control") {
                                     companion.takeControl(sessionID: controller.sessionID)
                                 }
                             }

@@ -449,7 +449,7 @@ For a fresh two-instance setup, test both environments and switching between the
 | Disable phone Wi-Fi and connect over cellular | The Mac is reachable through the cloud relay. |
 | Type, scroll, and resize for several minutes | Output and control remain usable, including beyond the 30-second control lease. |
 | View one terminal from phone and iPad | One has control; the other watches. Explicit takeover updates both views. |
-| Take control back on the Mac | The phone reflects the loss of control. |
+| Click **Request control** on the Mac | The phone reflects the loss of control. |
 | Switch between dev, prod, and another Mac | Workspace and terminal identities stay with the selected host. |
 | Rename, move, or split a test terminal | The Mac reflects changes and the shell continues running. |
 | Rotate the phone or resize the iPad scene | Navigation adapts to the available width. |

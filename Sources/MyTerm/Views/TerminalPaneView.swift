@@ -95,7 +95,7 @@ struct TerminalPaneView: View {
         case .reattach: "Reconnect"
         case .startNewShell: "Start New Shell"
         case .retryStartup: "Retry Terminal Startup"
-        case .takeControl: "Take Terminal Control"
+        case .takeControl: "Request control"
         }
     }
     #endif
