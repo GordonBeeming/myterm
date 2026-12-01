@@ -18,9 +18,8 @@ public enum MacServerPermissionIdentity {
 
     public static func isTrustedBundle(_ url: URL) -> Bool {
         guard url.standardizedFileURL.path == url.resolvingSymlinksInPath().path,
-              let requirement = try? SessionHostClientAuthentication.signingRequirement(
-                identifier: identifier, team: "89DBN36T4T", production: true, requiresDeveloperIDIntermediate: true
-              ) else { return false }
+              let requirement = try? SessionHostClientAuthentication.installedServerPermissionIdentityRequirement()
+        else { return false }
         var code: SecStaticCode?
         return SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess
             && code.map { SecStaticCodeCheckValidity($0, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess } == true
