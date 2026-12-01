@@ -52,7 +52,6 @@ private struct WebLinkRulesEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Binding private var rules: [WebLinkRule]
     @State private var drafts: [Draft]
-    @State private var domainToFocus: UUID?
     @FocusState private var focusedDomain: UUID?
     private let installedBrowsers: [ExternalBrowser]
 
@@ -74,36 +73,30 @@ private struct WebLinkRulesEditor: View {
                 .foregroundStyle(Theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if !drafts.isEmpty {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            ForEach($drafts) { $draft in
-                                ruleRow($draft.rule, id: draft.id)
-                                    .id(draft.id)
-                                    .onAppear {
-                                        if domainToFocus == draft.id {
-                                            focusedDomain = draft.id
-                                            domainToFocus = nil
-                                        }
-                                    }
-                            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach($drafts) { $draft in
+                            ruleRow($draft.rule, id: draft.id)
+                                .id(draft.id)
                         }
-                        .padding(4)
                     }
-                    .onChange(of: drafts.count) { previousCount, count in
-                        if count > previousCount, let id = drafts.last?.id {
-                            proxy.scrollTo(id, anchor: .bottom)
-                        }
+                    .padding(4)
+                }
+                .onChange(of: drafts.count) { previousCount, count in
+                    guard count > previousCount, let id = drafts.last?.id else { return }
+                    proxy.scrollTo(id, anchor: .bottom)
+                    Task { @MainActor in
+                        guard drafts.last?.id == id else { return }
+                        focusedDomain = id
                     }
                 }
-                .frame(maxHeight: 260)
             }
+            .frame(maxHeight: drafts.isEmpty ? 0 : 260)
 
             HStack {
                 Button("Add Rule", systemImage: "plus") {
                     let draft = Draft(rule: WebLinkRule(domain: "", destination: .myterm))
-                    domainToFocus = draft.id
                     drafts.append(draft)
                 }
                 Spacer()
