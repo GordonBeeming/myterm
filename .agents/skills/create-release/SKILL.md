@@ -29,7 +29,7 @@ List environment secret names with `gh secret list --repo GordonBeeming/myterm -
 
 ## Prepublication build gates
 
-Use a successful GitHub Actions run on `main` for the exact pinned SHA as the preferred evidence.
+Use passing macOS build jobs from a GitHub Actions run on `main` for the exact pinned SHA as the preferred evidence.
 The **Beta** workflow runs the macOS build gates on pushes to `main`.
 
 ```bash
@@ -38,12 +38,12 @@ gh run list --repo GordonBeeming/myterm --workflow Beta --branch main \
 gh run view RUN_ID --repo GordonBeeming/myterm --json headBranch,headSha,conclusion,jobs
 ```
 
-Confirm the run's branch is `main`, its head SHA equals `release_sha`, and its conclusion is `success`. Check that these jobs actually ran against the pinned source:
+Confirm the run's branch is `main` and its head SHA equals `release_sha`. For **Beta**, confirm the **source** job selected that commit. Check that these jobs actually ran against the pinned source:
 
 - **Build & Test** succeeded, including **Build all targets** and **Run tests**.
 - **Verify App Bundle** succeeded, including **Build and verify the app bundle**. This job runs `make verify`.
 
-With both jobs green, proceed without running the local build or test suite. Watch a matching run that's still active and investigate any failing build gate before publishing. If main CI did not run the build gates for the pinned SHA, use a clean local source tree with the same Git tree as that commit. Follow the git-usage skill for fetches and the session's checkout authorization rules.
+With both jobs green, proceed without running the local build or test suite. Stable ships macOS, so the results of unrelated Beta jobs such as Companion and TestFlight do not affect these gates. Wait for any active macOS build gate, and investigate any failing build gate before publishing. If main CI did not run the build gates for the pinned SHA, use a clean local source tree with the same Git tree as that commit. Follow the git-usage skill for fetches and the session's checkout authorization rules.
 
 ```bash
 swift test --parallel --num-workers 1
