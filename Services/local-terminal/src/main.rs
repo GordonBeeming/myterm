@@ -81,7 +81,7 @@ fn run() -> io::Result<()> {
             if let (Some(directory), Some(pin), Some(name), Some(relay_access), None) =
                 (directory, pin, name, relay_access, args.next())
             {
-                return myterm_local_terminal::enrollment::command::provision(
+                return myterm_server::enrollment::command::provision(
                     &PathBuf::from(directory),
                     pin,
                     name,
@@ -91,7 +91,7 @@ fn run() -> io::Result<()> {
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: myterm-local-terminal enrollment provision-server <state-directory> <account-anchor> <name> [--enable-relay]",
+                "Usage: myterm-server enrollment provision-server <state-directory> <account-anchor> <name> [--enable-relay]",
             ));
         }
         if let (Some(operation), Some(directory), None) = (operation, directory, args.next()) {

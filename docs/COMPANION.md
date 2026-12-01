@@ -170,11 +170,11 @@ The exported file grants enrollment access. Save it to a private location, put i
 
 Choose a new filename for each export. On macOS, use a volume that enforces file ownership and a directory that won't pass access grants to new files. If MyTerm can't confirm an export, check the destination and refresh the credential list before retrying. Revoke the credential ID shown in the message if you won't use it. An interrupted export can leave a private `.myterm-credential-*` file in the destination directory. Once the export has stopped, treat any leftover file as a credential secret and remove it.
 
-Run these commands using the packaged `myterm-local-terminal` executable. The parent of `instanceState` must already exist. Give each instance its own state directory and reuse that directory when retrying the same instance.
+Run these commands using the packaged `myterm-server` executable. The parent of `instanceState` must already exist. Give each instance its own state directory and reuse that directory when retrying the same instance.
 
 ```sh
-myterm-local-terminal enrollment provision-server "$instanceState" "$accountAnchor" "Build server" < "$deploymentCredentialFile"
-myterm-local-terminal enrollment provisioning-status "$instanceState"
+myterm-server enrollment provision-server "$instanceState" "$accountAnchor" "Build server" < "$deploymentCredentialFile"
+myterm-server enrollment provisioning-status "$instanceState"
 ```
 
 The command creates the instance's private identity and returns a signed enrollment presentation with its expiry status. It runs locally with the authority offline. An expired credential cannot prepare a new instance. A previously prepared instance can return its saved presentation and reports the credential as expired. Add `--enable-relay` after the server name to opt in to relay access in the request. Relay intent defaults to off. Canonical enrollment requires the account authority to accept the presentation in its signed membership history.
@@ -184,7 +184,7 @@ The macOS regression runs the same export and provisioning commands, including r
 ```sh
 python3 Services/terminal-state/dependencies/prepare.py
 cargo +1.99.1 test --locked --features production --manifest-path Services/local-terminal/Cargo.toml --test enrollment
-export MYTERM_ENROLLMENT_RUST_BINARY="$PWD/Services/local-terminal/target/debug/myterm-local-terminal"
+export MYTERM_ENROLLMENT_RUST_BINARY="$PWD/Services/local-terminal/target/debug/myterm-server"
 swift test --package-path Packages/MyTermRemote --filter AccountEnrollmentTests
 swift test --filter CompanionHostTests.testWorkerLinkPreparationRejectsAnOlderAuthoritySnapshot
 ```
