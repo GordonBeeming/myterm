@@ -32,12 +32,12 @@ final class CompanionWorkspaceToolbarTests: XCTestCase {
         guard try regularWidthAvailable(in: app, marker: maximise) else { return }
         XCTAssertEqual(maximise.label, "Maximise pane")
 
-        let paneHeaders = app.descendants(matching: .any).matching(identifier: "pane-tab-picker")
-        XCTAssertEqual(paneHeaders.count, 3, "Three panes are laid out side by side")
+        let panes = app.descendants(matching: .any).matching(identifier: "workspace-pane")
+        XCTAssertEqual(panes.count, 3, "Three panes are laid out side by side")
 
         maximise.tap()
         let collapsed = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in paneHeaders.count == 1 }, object: nil)
+            predicate: NSPredicate { _, _ in panes.count == 1 }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [collapsed], timeout: 5), .completed,
                        "Maximising leaves one pane on screen")
         XCTAssertEqual(maximise.label, "Restore panes",
@@ -46,7 +46,7 @@ final class CompanionWorkspaceToolbarTests: XCTestCase {
 
         maximise.tap()
         let restored = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in paneHeaders.count == 3 }, object: nil)
+            predicate: NSPredicate { _, _ in panes.count == 3 }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 5), .completed,
                        "Restoring brings every pane back")
         XCTAssertEqual(maximise.label, "Maximise pane")

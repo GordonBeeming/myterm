@@ -322,6 +322,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var trueColors: [Attribute.Color:UIColor] = [:]
     var transparent = TTColor.transparent ()
     private var lastLayoutBounds: CGRect = .zero
+    private var lastLayoutDisplayScale: CGFloat = 0
     
     // UITextInput support starts
     public lazy var tokenizer: UITextInputTokenizer = UITextInputStringTokenizer (textInput: self) // TerminalInputTokenizer()
@@ -415,6 +416,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         setupKeyboardButtonColors()
         setupDisplayUpdates ();
         setupOptions ()
+        lastLayoutDisplayScale = backingScaleFactor()
         setupProgressBar()
         setupGestures ()
         setupLinkReportingInteractions()
@@ -1865,7 +1867,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         #if os(visionOS)
         1.0
         #else
-        UIScreen.main.scale
+        traitCollection.displayScale > 0 ? traitCollection.displayScale : max(contentScaleFactor, 1)
         #endif
     }
     
@@ -1896,10 +1898,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         guard didFinishSetup else { return }
 
         let currentBounds = bounds
+        let displayScale = backingScaleFactor()
+        let displayScaleChanged = displayScale != lastLayoutDisplayScale
+        if displayScaleChanged {
+            lastLayoutDisplayScale = displayScale
+            resetFont()
+        }
         let sizeChanged = currentBounds.size != lastLayoutBounds.size
         let originChanged = currentBounds.origin != lastLayoutBounds.origin
 
-        if sizeChanged {
+        if sizeChanged || displayScaleChanged {
             processSizeChange(newSize: currentBounds.size)
             if usesIndependentViewport { updateScroller() }
             updateCursorPosition()
@@ -1910,12 +1918,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             metalView.frame = bounds
             requestMetalDisplay()
         } else {
-	    if sizeChanged || originChanged {
+	    if sizeChanged || originChanged || displayScaleChanged {
                 setNeedsDisplay(bounds)
 	    }
         }
 #else
-        if sizeChanged || originChanged {
+        if sizeChanged || originChanged || displayScaleChanged {
             setNeedsDisplay(bounds)
 	}
 #endif

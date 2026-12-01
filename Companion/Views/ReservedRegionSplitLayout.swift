@@ -1,4 +1,45 @@
 import CoreGraphics
+import SwiftUI
+
+struct ReservedRegionSplitView<Content: View>: View {
+    let horizontal: Bool
+    let itemCount: Int
+    var weights: [Double] = []
+    @ViewBuilder let content: (Int) -> Content
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    var body: some View {
+        GeometryReader { geometry in
+            let divisions: [CGRect] = if #available(iOS 27.1, *) {
+                geometry.reservedRegions(kind: .division, layoutDirectionBehavior: .fixed)
+                    .filter(\.isActive)
+                    .map(\.frame)
+            } else {
+                []
+            }
+            let rightToLeft = layoutDirection == .rightToLeft
+            let frames = ReservedRegionSplitLayout.frames(
+                in: geometry.size, horizontal: horizontal, itemCount: itemCount,
+                weights: weights, reservedRegions: divisions, rightToLeft: rightToLeft
+            )
+            ZStack {
+                ForEach(frames.indices, id: \.self) { index in
+                    let frame = frames[index]
+                    content(index)
+                        .frame(width: frame.width, height: frame.height)
+                        .clipped()
+                        .position(
+                            x: ReservedRegionSplitLayout.logicalPositionX(
+                                for: frame, containerWidth: geometry.size.width, rightToLeft: rightToLeft
+                            ),
+                            y: frame.midY
+                        )
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+        }
+    }
+}
 
 /// Calculates contiguous pane frames around a fold or another division reserved by the system.
 /// The view layer supplies only active regions, so ordinary iPhones and a flat iPhone Duo keep

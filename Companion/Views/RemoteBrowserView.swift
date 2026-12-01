@@ -309,12 +309,12 @@ struct RemoteBrowserView: View {
         @Bindable var native = native
         VStack(spacing: 0) {
             if mode == "native" {
-                HStack {
+                browserToolbar(address: $native.address, submit: { native.submit() }) {
                     Button("Back", systemImage: "chevron.left") { native.webView?.goBack() }
                         .labelStyle(.iconOnly).disabled(!native.back)
                     Button("Forward", systemImage: "chevron.right") { native.webView?.goForward() }
                         .labelStyle(.iconOnly).disabled(!native.forward)
-                    addressField($native.address) { native.submit() }
+                } actions: {
                     Button(native.loading ? "Stop" : "Reload", systemImage: native.loading ? "xmark" : "arrow.clockwise") {
                         if native.loading { native.webView?.stopLoading() }
                         // With no web view there is nothing to reload: this tab was stood down so
@@ -325,7 +325,7 @@ struct RemoteBrowserView: View {
                     }
                     .labelStyle(.iconOnly)
                     tabControls
-                }.padding(8)
+                }
                 if native.loading { ProgressView().progressViewStyle(.linear) }
                 if let error = native.error {
                     errorLabel(error)
@@ -333,7 +333,10 @@ struct RemoteBrowserView: View {
                     Button("Open with Mac rendered mode") {
                         fallbackURL = NativeRemoteBrowser.addressURL(native.address)
                         mode = "rendered"
-                    }.padding(.bottom, 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .padding(.bottom, 8)
                 }
                 if let webView = native.webView { NativeBrowserSurface(webView: webView) }
                 else if native.error != nil {
@@ -341,6 +344,7 @@ struct RemoteBrowserView: View {
                         Label("Browser unavailable", systemImage: "network.slash")
                     } actions: {
                         Button("Reload") { retryID = UUID() }
+                            .buttonStyle(.bordered)
                     }
                 } else { ProgressView("Connecting browser").frame(maxWidth: .infinity, maxHeight: .infinity) }
             } else {
@@ -487,10 +491,22 @@ struct RemoteBrowserView: View {
     }
 
     private func addressField(_ binding: Binding<String>, submit: @escaping () -> Void) -> some View {
-        TextField("Address on connected Mac", text: binding)
+        TextField("Address", text: binding)
             .focused($isEditingAddress)
             .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
             .submitLabel(.go).onSubmit(submit).accessibilityIdentifier("remote-browser-address")
+    }
+
+    private func browserToolbar<History: View, Actions: View>(
+        address: Binding<String>, submit: @escaping () -> Void,
+        @ViewBuilder history: () -> History, @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        BrowserToolbarLayout {
+            HStack { history() }
+            addressField(address, submit: submit)
+            HStack { actions() }
+        }
+        .padding(8)
     }
 
     private var tabControls: some View {
@@ -506,25 +522,33 @@ struct RemoteBrowserView: View {
     }
 
     private func errorLabel(_ value: String) -> some View {
-        Text(value).font(.caption).foregroundStyle(.red).padding(8)
+        Label(value, systemImage: "exclamationmark.circle")
+            .font(.caption)
+            .foregroundStyle(Color(uiColor: .label))
+            .padding(8)
     }
 
     private var renderedBrowser: some View {
         VStack(spacing: 0) {
-            HStack {
+            browserToolbar(address: $renderAddress, submit: {
+                send(.navigate, url: NativeRemoteBrowser.addressURL(renderAddress)?.absoluteString ?? renderAddress)
+            }) {
                 Button("Back", systemImage: "chevron.left") { send(.back) }
                     .labelStyle(.iconOnly).disabled(rendered?.canGoBack != true)
                 Button("Forward", systemImage: "chevron.right") { send(.forward) }
                     .labelStyle(.iconOnly).disabled(rendered?.canGoForward != true)
-                addressField($renderAddress) { send(.navigate, url: NativeRemoteBrowser.addressURL(renderAddress)?.absoluteString ?? renderAddress) }
+            } actions: {
                 Button("Reload", systemImage: "arrow.clockwise") { send(.reload) }
                     .labelStyle(.iconOnly)
                 tabControls
-            }.padding(8)
+            }
             if busy || rendered?.isLoading == true { ProgressView().progressViewStyle(.linear) }
             if let error = renderError ?? rendered?.error {
                 errorLabel(error)
-                Button("Retry Mac browser") { retryID = UUID() }.padding(.bottom, 8)
+                Button("Retry Mac browser") { retryID = UUID() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .padding(.bottom, 8)
             }
             GeometryReader { geometry in
                 if let frame = rendered, let image = UIImage(data: frame.image) {
@@ -747,5 +771,50 @@ struct RemoteBrowserView: View {
             hostID: route.hostID, workspaceID: route.workspaceID, groupID: route.groupID, tabID: route.tabID),
             payload: JSONEncoder().encode(request))
         return try JSONDecoder().decode(RemoteBrowserFrame.self, from: data ?? Data())
+    }
+}
+
+/// Keep the same address field and focus binding while the toolbar reflows.
+private struct BrowserToolbarLayout: Layout {
+    private let spacing: CGFloat = 8
+    private let minimumAddressWidth: CGFloat = 100
+
+    private func metrics(
+        for subviews: Subviews, width proposedWidth: CGFloat?
+    ) -> (width: CGFloat, history: CGSize, address: CGSize, actions: CGSize, stacked: Bool) {
+        let history = subviews[0].sizeThatFits(.unspecified)
+        let actions = subviews[2].sizeThatFits(.unspecified)
+        let sideWidth = history.width + actions.width + 2 * spacing
+        let width = proposedWidth.flatMap { $0.isFinite ? $0 : nil } ?? sideWidth + minimumAddressWidth
+        let stacked = width < sideWidth + minimumAddressWidth
+        let address = subviews[1].sizeThatFits(
+            ProposedViewSize(width: stacked ? width : width - sideWidth, height: nil)
+        )
+        return (width, history, address, actions, stacked)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let layout = metrics(for: subviews, width: proposal.width)
+        let controlHeight = max(layout.history.height, layout.actions.height)
+        return CGSize(
+            width: layout.width,
+            height: layout.stacked
+                ? layout.address.height + spacing + controlHeight
+                : max(layout.address.height, controlHeight)
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let layout = metrics(for: subviews, width: bounds.width)
+        let centerY = layout.stacked
+            ? bounds.minY + layout.address.height + spacing + max(layout.history.height, layout.actions.height) / 2
+            : bounds.midY
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: centerY), anchor: .leading, proposal: .unspecified)
+        subviews[1].place(
+            at: CGPoint(x: layout.stacked ? bounds.minX : bounds.minX + layout.history.width + spacing,
+                        y: layout.stacked ? bounds.minY + layout.address.height / 2 : centerY),
+            anchor: .leading, proposal: ProposedViewSize(layout.address)
+        )
+        subviews[2].place(at: CGPoint(x: bounds.maxX, y: centerY), anchor: .trailing, proposal: .unspecified)
     }
 }

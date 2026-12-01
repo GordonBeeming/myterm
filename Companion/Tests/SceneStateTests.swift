@@ -695,6 +695,25 @@ final class SceneStateTests: XCTestCase {
         XCTAssertTrue(scene.terminalStates[newPrimary.id] === state)
     }
 
+    func testCompactDisappearanceDetachesTheRememberedSecondaryWhenItLeavesScreen() async {
+        let scene = SceneModel()
+        let connectionID = testConnection()
+        let remembered = testTerminalRoute(connectionID: connectionID)
+        let current = testTerminalRoute(connectionID: connectionID)
+        scene.selectedConnectionID = connectionID
+        await scene.setSecondaryTerminal(remembered)
+        scene.path = [.terminal(current)]
+        scene.terminalStates[remembered.id] = TerminalSurfaceState(route: remembered)
+        let currentState = TerminalSurfaceState(route: current)
+        scene.terminalStates[current.id] = currentState
+
+        await scene.terminalScreenDidDisappear(remembered, secondary: remembered, includesSecondary: false)
+
+        XCTAssertNil(scene.terminalStates[remembered.id])
+        XCTAssertEqual(scene.secondaryTerminal, remembered)
+        XCTAssertTrue(scene.terminalStates[current.id] === currentState)
+    }
+
     func testDisappearanceDetachesATerminalCoveredByABrowserRoute() async {
         let scene = SceneModel()
         let route = testTerminalRoute(connectionID: testConnection())
@@ -808,6 +827,28 @@ final class SceneStateTests: XCTestCase {
 
         XCTAssertNil(scene.secondaryTerminal)
         XCTAssertNil(scene.terminalStates[route.id])
+    }
+
+    func testProjectionClearsAClosedSecondaryRememberedWhileCompact() async throws {
+        let scene = SceneModel()
+        let route = testTerminalRoute(connectionID: testConnection())
+        scene.selectedConnectionID = route.connectionID
+        scene.secondaryTerminal = route
+        let state = TerminalSurfaceState(route: route)
+        let checkpoint = try await CheckpointAssembler().ingest(
+            metadata: MessageMetadata(hostID: route.hostID, runtimeID: UUID(), sessionID: route.sessionID),
+            chunk: CheckpointChunkParameters(transferID: UUID(), generation: UUID(), sequence: 0,
+                chunkIndex: 0, chunkCount: 1, totalBytes: 1, bytes: Data([1]))
+        )
+        state.apply(checkpoint: try XCTUnwrap(checkpoint))
+        scene.terminalStates[route.id] = state
+        await scene.detach(route)
+        XCTAssertTrue(scene.terminalPreviewState(for: route) === state)
+
+        await scene.reconcileRoutes(in: oneWorkspaceProjection(title: "Remaining workspace"))
+
+        XCTAssertNil(scene.secondaryTerminal)
+        XCTAssertNil(scene.terminalPreviewState(for: route))
     }
 
     func testSelectingPrimaryDetachesSecondaryBeforeReplacingNavigation() async {

@@ -25,7 +25,7 @@ struct AdaptiveWorkspaceView: View {
     let scene: SceneModel
     let workspace: RemoteWorkspaceItem
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.self) private var environment
     @AppStorage("showTerminalKeys") private var showTerminalKeys = false
     private let paneSelections = PaneSelectionStore()
     @State private var visibilityOwnerID: UUID?
@@ -33,8 +33,10 @@ struct AdaptiveWorkspaceView: View {
     @State private var compactSelection: PaneSelection?
     @State private var focusedGroupID: TabGroupID?
     @State private var maximizedGroupID: TabGroupID?
+    @State private var showsTabOverview = false
 
     private var usesWideLayout: Bool { horizontalSizeClass == .regular && workspace.layout != nil }
+    private var usesVerticalToolbar: Bool { environment.usesVerticalToolbar }
     private var validMaximizedGroupID: TabGroupID? {
         guard let id = maximizedGroupID,
               workspace.groups.contains(where: { $0.id == id }),
@@ -42,12 +44,17 @@ struct AdaptiveWorkspaceView: View {
         return id
     }
     private var focusedGroup: RemoteTabGroupProjection? {
-        workspace.groups.first { $0.id == focusedGroupID }
+        workspace.groups.first { $0.id == (validMaximizedGroupID ?? focusedGroupID) }
             ?? workspace.groups.first { $0.id == workspace.focusedGroupID }
             ?? workspace.groups.first
     }
     private var resolvedCompactSelection: (RemoteTabGroupProjection, RemoteTabProjection)? {
         paneSelections.resolve(in: workspace, preferring: compactSelection)
+    }
+    private var toolbarSelection: (RemoteTabGroupProjection, RemoteTabProjection)? {
+        guard usesWideLayout else { return resolvedCompactSelection }
+        guard let group = focusedGroup, let tab = selectedTab(in: group) else { return nil }
+        return (group, tab)
     }
     private var visibleRoutes: [TerminalRoute] {
         if usesWideLayout {
@@ -78,7 +85,9 @@ struct AdaptiveWorkspaceView: View {
                 paneContent(tab, group: group, focused: true)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .safeAreaInset(edge: .top, spacing: 0) {
-                        paneSwitcher(selectedGroup: group, selectedTab: tab)
+                        if !usesVerticalToolbar {
+                            paneSwitcher(selectedGroup: group, selectedTab: tab)
+                        }
                     }
             } else {
                 ContentUnavailableView("No terminals", systemImage: "terminal",
@@ -88,33 +97,47 @@ struct AdaptiveWorkspaceView: View {
         .navigationTitle(workspace.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !usesWideLayout {
+            if #available(iOS 27.1, *), usesVerticalToolbar, !workspace.groups.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(workspacePickerTitle, systemImage: "rectangle.on.rectangle") {
+                        showsTabOverview = true
+                    }
+                    .accessibilityIdentifier("workspace-terminal-picker")
+                }
+                .visibilityPriority(.high)
+                if let (group, tab) = toolbarSelection, let route = route(for: tab, group: group),
+                   let state = scene.terminalStates[route.id] {
+                    ToolbarItem(placement: .primaryAction) {
+                        TerminalControlBar(scene: scene, state: state).toolbarMenu
+                    }
+                }
+            } else if !usesWideLayout, !workspace.groups.isEmpty {
                 ToolbarItem(placement: .principal) {
-                    Menu {
-                        ForEach(Array(workspace.groups.enumerated()), id: \.element.id) { index, group in
-                            Section("Pane \(index + 1)") {
-                                ForEach(group.tabs, id: \.id) { tab in
-                                    Button(tab.title) { select(group: group, tab: tab) }
-                                }
-                            }
-                        }
-                        if let (group, tab) = resolvedCompactSelection {
-                            Divider()
-                            newTabCommands(in: group)
-                            // Tied to the commands rather than placed before them: a browser tab
-                            // has no terminal route, so `terminalCommands` renders nothing and an
-                            // unconditional divider would trail the menu with nothing under it.
-                            if route(for: tab, group: group) != nil {
-                                Divider()
-                                terminalCommands(tab, group: group)
-                            }
-                        }
+                    Button {
+                        showsTabOverview = true
                     } label: {
-                        Label(resolvedCompactSelection?.1.title ?? "Terminals", systemImage: "chevron.down")
+                        Label(workspace.title, systemImage: "rectangle.on.rectangle")
                             .labelStyle(.titleAndIcon)
                             .lineLimit(1)
                     }
+                    .accessibilityHint("Opens the tab overview")
                     .accessibilityIdentifier("workspace-terminal-picker")
+                }
+            } else if !workspace.groups.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(workspacePickerTitle, systemImage: "rectangle.on.rectangle") {
+                        showsTabOverview = true
+                    }
+                    .accessibilityIdentifier("workspace-terminal-picker")
+                }
+            }
+            if usesVerticalToolbar || !usesWideLayout,
+               let (group, tab) = toolbarSelection, let route = route(for: tab, group: group) {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Terminal actions", systemImage: "ellipsis.circle") {
+                        scene.sheet = .terminalActions(route)
+                    }
+                    .accessibilityIdentifier("workspace-terminal-actions")
                 }
             }
             if usesWideLayout {
@@ -134,6 +157,14 @@ struct AdaptiveWorkspaceView: View {
                 }
                 .accessibilityIdentifier("toggle-terminal-keys")
             }
+        }
+        .sheet(isPresented: $showsTabOverview) {
+            WorkspaceTabOverview(
+                scene: scene, workspace: workspace, selection: toolbarSelection?.1.id,
+                terminalRoute: route(for:group:),
+                onSelect: selectFromOverview(tab:group:),
+                onCreate: createTab(kind:in:)
+            )
         }
         .onAppear {
             visibilityOwnerID = UUID()
@@ -171,6 +202,16 @@ struct AdaptiveWorkspaceView: View {
                 paneSelections.clearSelection(for: workspace.id)
             }
         }
+        .onChange(of: usesWideLayout) { _, isWide in
+            if isWide, let (group, tab) = resolvedCompactSelection {
+                focusedGroupID = group.id
+                selectedTabs[group.id] = compactSelection?.tabID == tab.id ? tab.id : nil
+                if validMaximizedGroupID != nil { setMaximised(group.id) }
+            } else if !isWide, let group = focusedGroup {
+                let tab = group.tabs.first { $0.id == selectedTabs[group.id] }
+                select(group: group, tab: tab)
+            }
+        }
         .task(id: visibility) {
             // Attaching without a connection only raises an error the user cannot act on. The
             // request carries the connection, so this runs again by itself once one is back.
@@ -197,6 +238,21 @@ struct AdaptiveWorkspaceView: View {
         let selection = PaneSelection(groupID: group.id, tabID: tab?.id)
         compactSelection = selection
         paneSelections.select(selection, for: workspace.id)
+    }
+
+    private var workspacePickerTitle: String {
+        guard let (_, tab) = toolbarSelection else { return "Switch panes and tabs" }
+        return "Switch panes and tabs, \(tab.title)"
+    }
+
+    private func selectFromOverview(tab: RemoteTabProjection, group: RemoteTabGroupProjection) {
+        if usesWideLayout {
+            focusedGroupID = group.id
+            selectedTabs[group.id] = tab.id
+            if validMaximizedGroupID != nil { setMaximised(group.id) }
+        } else {
+            select(group: group, tab: tab)
+        }
     }
 
     /// The compact switcher: a row of panes, and a row of the selected pane's terminals when it
@@ -304,7 +360,8 @@ struct AdaptiveWorkspaceView: View {
         if let route = route(for: tab, group: group) {
             CompanionTerminalPane(scene: scene, route: route,
                                   showTerminalKeys: showTerminalKeys && focused,
-                                  requestsKeyboardFocus: focused,
+                                  showsControlBar: !usesVerticalToolbar,
+                                  requestsKeyboardFocus: focused && !showsTabOverview,
                                   onToggleMaximise: usesWideLayout ? {
                                       focusedGroupID = group.id
                                       setMaximised(maximizedGroupID == group.id ? nil : group.id)
@@ -324,46 +381,19 @@ struct AdaptiveWorkspaceView: View {
             if let group = workspace.groups.first(where: { $0.id == groupID }),
                let tab = selectedTab(in: group) {
                 VStack(spacing: 0) {
-                    HStack {
-                        Menu {
-                            ForEach(group.tabs, id: \.id) { choice in
-                                Button(choice.title) {
-                                    focusedGroupID = group.id
-                                    selectedTabs[group.id] = choice.id
-                                }
-                            }
-                            Divider()
-                            newTabCommands(in: group)
-                            // See the compact picker: a pane showing a browser has no terminal
-                            // route, so this divider goes with the commands it separates.
-                            if route(for: tab, group: group) != nil {
-                                Divider()
-                                terminalCommands(tab, group: group)
-                            }
-                        } label: {
-                            Label(tab.title, systemImage: tab.kind == .terminal ? "terminal" : "globe")
-                                .lineLimit(1)
-                        }
-                        .accessibilityIdentifier("pane-tab-picker")
-                        Spacer()
-                        Button(maximizedGroupID == groupID ? "Restore panes" : "Maximise pane",
-                               systemImage: maximizedGroupID == groupID ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
-                            focusedGroupID = groupID
-                            setMaximised(maximizedGroupID == groupID ? nil : groupID)
-                        }
-                        .labelStyle(.iconOnly)
-                        if let route = route(for: tab, group: group) {
-                            Button("Terminal actions", systemImage: "ellipsis") {
-                                scene.sheet = .terminalActions(route)
-                            }
-                        }
+                    if !usesVerticalToolbar {
+                        paneHeader(group: group, tab: tab)
                     }
-                    .font(.caption)
-                    .padding(6)
-                    .background(.bar)
                     paneContent(tab, group: group, focused: focusedGroup?.id == groupID)
                 }
-                .overlay(Rectangle().stroke(focusedGroup?.id == groupID ? Color.accentColor : .clear, lineWidth: 1))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("workspace-pane")
+                .overlay {
+                    if focusedGroup?.id == groupID {
+                        Rectangle().strokeBorder(Color.accentColor, lineWidth: 2)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .simultaneousGesture(TapGesture().onEnded { focusedGroupID = groupID })
             } else {
                 ContentUnavailableView("Pane unavailable", systemImage: "rectangle.slash")
@@ -371,57 +401,54 @@ struct AdaptiveWorkspaceView: View {
         }
     }
 
-    /// New tabs belong next to the pane they land in. A single toolbar button had to guess a pane,
-    /// and guessing the first one meant a tap on a split layout changed a pane the user was not
-    /// looking at.
-    @ViewBuilder
-    private func newTabCommands(in group: RemoteTabGroupProjection) -> some View {
-        Button("New terminal", systemImage: "plus.rectangle.on.rectangle") {
-            Task { await createTab(kind: .terminal, in: group) }
+    private func paneHeader(group: RemoteTabGroupProjection, tab: RemoteTabProjection) -> some View {
+        HStack {
+            Button {
+                focusedGroupID = group.id
+                showsTabOverview = true
+            } label: {
+                Label(tab.title, systemImage: tab.kind == .terminal ? "terminal" : "globe")
+                    .lineLimit(1)
+            }
+            .accessibilityIdentifier("pane-tab-picker")
+            Spacer()
+            Button(maximizedGroupID == group.id ? "Restore panes" : "Maximise pane",
+                   systemImage: maximizedGroupID == group.id ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+                focusedGroupID = group.id
+                setMaximised(maximizedGroupID == group.id ? nil : group.id)
+            }
+            .labelStyle(.iconOnly)
+            if let route = route(for: tab, group: group) {
+                Button("Terminal actions", systemImage: "ellipsis") {
+                    scene.sheet = .terminalActions(route)
+                }
+                .labelStyle(.iconOnly)
+            }
         }
-        Button("New browser tab", systemImage: "globe.badge.chevron.backward") {
-            Task { await createTab(kind: .browser, in: group) }
-        }
+        .font(.caption)
+        .padding(6)
+        .background(.bar)
     }
 
-    /// The Mac does not move its own selection for a companion's command, so the created tab has to
-    /// be selected here or it lands in the pane unseen and the button reads as doing nothing.
-    private func createTab(kind: RemoteTabKind, in group: RemoteTabGroupProjection) async {
-        guard let hostID = scene.selectedHostID else { return }
-        do {
-            let result = try await scene.command(.tabCreate, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue, groupID: group.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteTabCreatePayload(kind: kind)))
-            guard let result,
-                  let created = try? JSONDecoder().decode(RemoteIdentifierResult.self, from: result)
-            else { return }
-            let tabID = TabID(rawValue: created.id)
-            focusedGroupID = group.id
-            selectedTabs[group.id] = tabID
-            guard !usesWideLayout else { return }
+    /// Tab creation leaves the Mac's selection alone. This client follows the new tab.
+    private func createTab(kind: RemoteTabKind, in group: RemoteTabGroupProjection) async throws {
+        guard let hostID = scene.selectedHostID else { throw RemoteError.disconnected }
+        guard let result = try await scene.command(.tabCreate, metadata: MessageMetadata(
+            hostID: hostID, workspaceID: workspace.id.rawValue, groupID: group.id.rawValue
+        ), payload: try JSONEncoder().encode(RemoteTabCreatePayload(kind: kind))) else {
+            throw RemoteError.invalidMessage
+        }
+        let created = try JSONDecoder().decode(RemoteIdentifierResult.self, from: result)
+        let tabID = TabID(rawValue: created.id)
+        focusedGroupID = group.id
+        selectedTabs[group.id] = tabID
+        if usesWideLayout {
+            if validMaximizedGroupID != nil { setMaximised(group.id) }
+        } else {
             let selection = PaneSelection(groupID: group.id, tabID: tabID)
             compactSelection = selection
             paneSelections.select(selection, for: workspace.id)
-        } catch {
-            scene.errorMessage = error.localizedDescription
         }
-    }
-
-    @ViewBuilder
-    private func terminalCommands(_ tab: RemoteTabProjection, group: RemoteTabGroupProjection) -> some View {
-        if let route = route(for: tab, group: group) {
-            Button("Terminal actions") { scene.sheet = .terminalActions(route) }
-            Menu("Text size") {
-                Button("Larger") { changeFont(route, by: 1) }
-                Button("Smaller") { changeFont(route, by: -1) }
-                Button("Reset") { scene.terminalStates[route.id]?.fontSize = 13 }
-            }
-        }
-    }
-
-    private func changeFont(_ route: TerminalRoute, by amount: CGFloat) {
-        guard let state = scene.terminalStates[route.id] else { return }
-        state.fontSize = min(28, max(8, state.fontSize + amount))
     }
 
     private func groupIDs(in node: RemotePaneLayout) -> [TabGroupID] {
@@ -436,38 +463,9 @@ struct AdaptiveWorkspaceView: View {
         case .group(let id):
             return AnyView(groupPane(id))
         case .split(_, let orientation, let children, let weights):
-            return AnyView(GeometryReader { geometry in
-                let horizontal = orientation == .horizontal
-                let divisionFrames: [CGRect] = if #available(iOS 27.1, *) {
-                    geometry.reservedRegions(kind: .division, layoutDirectionBehavior: .fixed)
-                        .filter(\.isActive)
-                        .map(\.frame)
-                } else {
-                    []
-                }
-                let frames = ReservedRegionSplitLayout.frames(
-                    in: geometry.size,
-                    horizontal: horizontal,
-                    itemCount: children.count,
-                    weights: weights,
-                    reservedRegions: divisionFrames,
-                    rightToLeft: layoutDirection == .rightToLeft
-                )
-                ZStack {
-                    ForEach(children.indices, id: \.self) { index in
-                        layoutView(children[index])
-                            .frame(width: frames[index].width, height: frames[index].height)
-                            .clipped()
-                            .position(
-                                x: ReservedRegionSplitLayout.logicalPositionX(
-                                    for: frames[index], containerWidth: geometry.size.width,
-                                    rightToLeft: layoutDirection == .rightToLeft
-                                ),
-                                y: frames[index].midY
-                            )
-                    }
-                }
-                .frame(width: geometry.size.width, height: geometry.size.height)
+            return AnyView(ReservedRegionSplitView(horizontal: orientation == .horizontal,
+                                                   itemCount: children.count, weights: weights) { index in
+                layoutView(children[index])
             })
         }
     }
