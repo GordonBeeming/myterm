@@ -32,6 +32,9 @@ cask "myterm" do
   desc "Native macOS workspaces for terminal and browser tabs"
   homepage "https://github.com/GordonBeeming/myterm"
 
+  # MyTerm updates itself, and its beta channel runs ahead of this stable cask. Homebrew then
+  # replaces the app only when the installed bundle is older than this version.
+  auto_updates true
   depends_on macos: :tahoe
   depends_on arch: :arm64
 
