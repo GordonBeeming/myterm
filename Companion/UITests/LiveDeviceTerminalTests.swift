@@ -63,6 +63,65 @@ final class LiveDeviceTerminalTests: XCTestCase {
         add(screenshot)
     }
 
+    /// On a regular-width screen the inbox stays beside the open terminal, so tapping another row
+    /// replaces the terminal in place. The second session must attach rather than stay on the
+    /// "Attaching terminal" placeholder.
+    @MainActor
+    func testSwitchingTerminalsFromTheInboxAttachesEach() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MYTERM_LIVE_DEVICE_TEST"] == "1",
+                          "Requires an explicitly selected paired development Mac.")
+        let app = XCUIApplication()
+        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsSessionInbox", "YES"]
+        app.launch()
+        let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
+        let host = app.staticTexts[hostName].firstMatch
+        XCTAssertTrue(host.waitForExistence(timeout: 15), "Paired development host must be available")
+        host.tap()
+
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "session-destination-"))
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 20), "The inbox must list the Mac's sessions")
+        let placeholder = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", "Attaching terminal")).firstMatch
+        let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch
+
+        // Browser rows open no terminal, so walk the rows until two terminals have opened.
+        var opened: [String] = []
+        let rowIDs = (0..<min(rows.count, 12)).map { rows.element(boundBy: $0).identifier }
+        for rowID in rowIDs where opened.count < 2 {
+            app.buttons[rowID].firstMatch.tap()
+            // Let the old terminal leave first, so its surface cannot satisfy the check.
+            Thread.sleep(forTimeInterval: 2)
+            guard surface.waitForExistence(timeout: 10) || placeholder.exists else { continue }
+            let attached = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                surface.exists && !placeholder.exists
+            }, object: nil)
+            let result = XCTWaiter.wait(for: [attached], timeout: 20)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "inbox-switch-\(opened.count + 1)"
+            shot.lifetime = .keepAlways
+            add(shot)
+            XCTAssertEqual(result, .completed,
+                           "Terminal \(opened.count + 1) (\(rowID)) must attach, not stay on Attaching terminal")
+            opened.append(rowID)
+        }
+        XCTAssertEqual(opened.count, 2, "The inbox needs two terminal sessions for this check")
+
+        // Switch back to the first session while the second is open.
+        if let first = opened.first {
+            app.buttons[first].firstMatch.tap()
+            Thread.sleep(forTimeInterval: 2)
+            let reattached = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                surface.exists && !placeholder.exists
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [reattached], timeout: 20), .completed,
+                           "Returning to the first session must attach it again")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "inbox-switch-back"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+    }
+
     @MainActor
     private static func screenContains(_ marker: String, in app: XCUIApplication) -> Bool {
         guard let image = app.screenshot().image.cgImage else { return false }

@@ -187,6 +187,8 @@ struct TerminalScreen: View {
         // The relay ID arrives before authentication. Readiness must change the
         // task identity too, or an early attach fails without another chance to run.
         .task(id: "\(String(describing: horizontalSizeClass))|\(scene.terminalAttachmentConnectionID?.uuidString ?? "none")") {
+            scene.traceAttach("screen attach task", session: route.sessionID,
+                              "ready=\(scene.terminalAttachmentConnectionID != nil)")
             guard scene.terminalAttachmentConnectionID != nil, !Task.isCancelled else { return }
             if horizontalSizeClass != .regular, let secondary = scene.secondaryTerminal,
                secondary.id != route.id, scene.terminalStates[secondary.id] != nil {
@@ -337,6 +339,19 @@ struct CompanionTerminalPane: View {
             }
         } else {
             ProgressView("Attaching terminal")
+                .task(id: route.id) {
+                    scene.traceAttach("placeholder shown", session: route.sessionID)
+                    // A restore normally lands well inside this, so a placeholder still up after it
+                    // is the stuck case. Capped at a minute so a stuck pane cannot fill the log.
+                    var waited = 0
+                    while !Task.isCancelled, waited < 60 {
+                        try? await Task.sleep(for: .seconds(5))
+                        guard !Task.isCancelled else { return }
+                        waited += 5
+                        scene.traceAttach("placeholder still shown", session: route.sessionID,
+                                          "waited=\(waited)s")
+                    }
+                }
         }
     }
 }
