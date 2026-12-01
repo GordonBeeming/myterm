@@ -2,6 +2,53 @@ import XCTest
 @testable import MyTermCore
 
 final class WebLinkDestinationTests: XCTestCase {
+    func testBrowserRulesMatchExactDomainsAndPathSegments() throws {
+        let safari = WebLinkDestination.application(bundleIdentifier: "com.apple.Safari")
+        let preferences = TerminalPreferences(webLinkRules: [
+            WebLinkRule(domain: "EXAMPLE.com.", destination: .systemDefaultBrowser),
+            WebLinkRule(domain: "example.com", pathPrefix: "/docs/", destination: safari),
+            WebLinkRule(domain: "example.com", pathPrefix: "/docs/private", destination: .myterm),
+            WebLinkRule(domain: "example.com", pathPrefix: "/docs", destination: .myterm),
+            WebLinkRule(domain: "example.com", pathPrefix: "docs", destination: .myterm),
+            WebLinkRule(domain: "https://example.net", destination: safari),
+            WebLinkRule(domain: "bücher.example", destination: safari),
+        ])
+        let cases: [(String, WebLinkDestination)] = [
+            ("https://example.com:8080", .systemDefaultBrowser),
+            ("http://example.com/docs?x=1#heading", safari),
+            ("https://example.com/%64ocs/intro", safari),
+            ("https://example.com/docs/private/intro", .myterm),
+            ("https://example.com/docs2", .systemDefaultBrowser),
+            ("https://example.com/Docs", .systemDefaultBrowser),
+            ("https://example.com/docs%2Fprivate", .systemDefaultBrowser),
+            ("https://example.com/docs/%2e%2e/intro", .systemDefaultBrowser),
+            ("https://sub.example.com/docs", .myterm),
+            ("https://example.net/docs", .myterm),
+            ("https://example.com@unrelated.example/docs", .myterm),
+            ("https://xn--bcher-kva.example/", safari),
+            ("ftp://example.com/docs", .myterm),
+        ]
+        for (address, destination) in cases {
+            XCTAssertEqual(preferences.webLinkDestination(for: try XCTUnwrap(URL(string: address))), destination, address)
+        }
+    }
+
+    func testBrowserRulesPersistAndAllowAnEmptyScopedOverride() throws {
+        let rules = [WebLinkRule(domain: "example.com", pathPrefix: "/docs", destination: .systemDefaultBrowser)]
+        let base = TerminalPreferences(webLinkRules: rules)
+        let decoded = try JSONDecoder().decode(TerminalPreferences.self, from: JSONEncoder().encode(base))
+        XCTAssertEqual(decoded.normalized().webLinkRules, rules)
+        XCTAssertTrue(try JSONDecoder().decode(TerminalPreferences.self, from: Data("{}".utf8)).webLinkRules.isEmpty)
+
+        var overrides = TerminalPreferencesOverrides()
+        XCTAssertEqual(overrides.applying(to: decoded).webLinkRules, rules)
+        overrides.webLinkRules = []
+        let decodedOverrides = try JSONDecoder().decode(
+            TerminalPreferencesOverrides.self, from: JSONEncoder().encode(overrides)
+        )
+        XCTAssertEqual(decodedOverrides.applying(to: decoded).webLinkRules, [])
+    }
+
     func testDestinationSurvivesACodingRoundTrip() throws {
         let destinations: [WebLinkDestination] = [
             .myterm,

@@ -29,10 +29,12 @@ final class ChannelConfigurationStoreTests: XCTestCase {
         var settings = TerminalPreferences.default
         settings.shell = .custom(path: "/bin/zsh")
         settings.webLinkDestination = .application(bundleIdentifier: "com.example.browser")
+        settings.webLinkRules = [WebLinkRule(domain: "example.com", pathPrefix: "/docs", destination: .myterm)]
         settings.newSessionWorkingDirectory = .custom(URL(fileURLWithPath: "/tmp"))
         var overrides = TerminalPreferencesOverrides()
         overrides.shell = settings.shell
         overrides.webLinkDestination = settings.webLinkDestination
+        overrides.webLinkRules = settings.webLinkRules
         overrides.newSessionWorkingDirectory = settings.newSessionWorkingDirectory
         let folder = WorkspaceFolder(title: "Folder", settingsOverrides: overrides)
         let terminals = try [ClaudeConfiguration.standard, .directory(URL(fileURLWithPath: "/tmp/claude-test"))]

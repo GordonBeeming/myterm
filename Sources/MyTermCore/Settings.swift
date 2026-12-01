@@ -212,6 +212,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
 
     public var browserDataScope: BrowserDataScope
     public var webLinkDestination: WebLinkDestination
+    public var webLinkRules: [WebLinkRule]
     public var textFileOpenCommand: String
     public var nativeTextFilePatterns: [String]
     public var browserFilePatterns: [String]
@@ -257,6 +258,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
     public init(
         browserDataScope: BrowserDataScope = .appWide,
         webLinkDestination: WebLinkDestination = .myterm,
+        webLinkRules: [WebLinkRule] = [],
         textFileOpenCommand: String = TerminalPreferences.defaultTextFileOpenCommand,
         nativeTextFilePatterns: [String] = TerminalPreferences.defaultNativeTextFilePatterns,
         browserFilePatterns: [String] = TerminalPreferences.defaultBrowserFilePatterns,
@@ -291,6 +293,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
     ) {
         self.browserDataScope = browserDataScope
         self.webLinkDestination = webLinkDestination
+        self.webLinkRules = webLinkRules
         self.textFileOpenCommand = textFileOpenCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         self.nativeTextFilePatterns = Self.normalizedNativeTextFilePatterns(nativeTextFilePatterns)
         self.browserFilePatterns = Self.normalizedFilePatterns(browserFilePatterns)
@@ -326,10 +329,15 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
 
     public static let `default` = TerminalPreferences()
 
+    public func webLinkDestination(for url: URL) -> WebLinkDestination {
+        WebLinkRule.destination(for: url, rules: webLinkRules) ?? webLinkDestination
+    }
+
     public func normalized() -> TerminalPreferences {
         TerminalPreferences(
             browserDataScope: browserDataScope,
             webLinkDestination: webLinkDestination,
+            webLinkRules: webLinkRules,
             textFileOpenCommand: textFileOpenCommand,
             nativeTextFilePatterns: nativeTextFilePatterns,
             browserFilePatterns: browserFilePatterns,
@@ -369,6 +377,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         var legacyContainer = encoder.container(keyedBy: LegacyCodingKeys.self)
         try container.encode(browserDataScope, forKey: .browserDataScope)
         try container.encode(webLinkDestination, forKey: .webLinkDestination)
+        if !webLinkRules.isEmpty { try container.encode(webLinkRules, forKey: .webLinkRules) }
         try legacyContainer.encode(textFileOpenCommand, forKey: .markdownOpenCommand)
         try container.encode(nativeTextFilePatterns, forKey: .nativeTextFilePatterns)
         try container.encode(browserFilePatterns, forKey: .browserFilePatterns)
@@ -405,6 +414,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case browserDataScope
         case webLinkDestination
+        case webLinkRules
         case textFileOpenCommand
         case nativeTextFilePatterns
         case browserFilePatterns
@@ -451,6 +461,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         self.init(
             browserDataScope: (try? container.decode(BrowserDataScope.self, forKey: .browserDataScope)) ?? Self.legacy.browserDataScope,
             webLinkDestination: (try? container.decode(WebLinkDestination.self, forKey: .webLinkDestination)) ?? .myterm,
+            webLinkRules: (try? container.decode([WebLinkRule].self, forKey: .webLinkRules)) ?? [],
             textFileOpenCommand: (try? container.decode(String.self, forKey: .textFileOpenCommand))
                 ?? (try? legacyContainer.decode(String.self, forKey: .markdownOpenCommand))
                 ?? Self.defaultTextFileOpenCommand,
@@ -537,6 +548,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
 public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendable {
     public var browserDataScope: BrowserDataScope?
     public var webLinkDestination: WebLinkDestination?
+    public var webLinkRules: [WebLinkRule]?
     public var textFileOpenCommand: String?
     public var nativeTextFilePatterns: [String]?
     public var browserFilePatterns: [String]?
@@ -560,6 +572,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
     private enum CodingKeys: String, CodingKey {
         case browserDataScope
         case webLinkDestination
+        case webLinkRules
         case textFileOpenCommand
         case nativeTextFilePatterns
         case browserFilePatterns
@@ -592,6 +605,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         decoder.recordKnownKeys(legacyContainer.allKeys)
         browserDataScope = try? container.decodeIfPresent(BrowserDataScope.self, forKey: .browserDataScope)
         webLinkDestination = try? container.decodeIfPresent(WebLinkDestination.self, forKey: .webLinkDestination)
+        webLinkRules = try? container.decodeIfPresent([WebLinkRule].self, forKey: .webLinkRules)
         textFileOpenCommand = (try? container.decodeIfPresent(String.self, forKey: .textFileOpenCommand))
             ?? (try? legacyContainer.decodeIfPresent(String.self, forKey: .markdownOpenCommand))
         nativeTextFilePatterns = try? container.decodeIfPresent([String].self, forKey: .nativeTextFilePatterns)
@@ -617,6 +631,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         var legacyContainer = encoder.container(keyedBy: LegacyCodingKeys.self)
         try container.encodeIfPresent(browserDataScope, forKey: .browserDataScope)
         try container.encodeIfPresent(webLinkDestination, forKey: .webLinkDestination)
+        try container.encodeIfPresent(webLinkRules, forKey: .webLinkRules)
         try legacyContainer.encodeIfPresent(textFileOpenCommand, forKey: .markdownOpenCommand)
         try container.encodeIfPresent(nativeTextFilePatterns, forKey: .nativeTextFilePatterns)
         try container.encodeIfPresent(browserFilePatterns, forKey: .browserFilePatterns)
@@ -640,6 +655,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         TerminalPreferences(
             browserDataScope: browserDataScope ?? base.browserDataScope,
             webLinkDestination: webLinkDestination ?? base.webLinkDestination,
+            webLinkRules: webLinkRules ?? base.webLinkRules,
             textFileOpenCommand: textFileOpenCommand ?? base.textFileOpenCommand,
             nativeTextFilePatterns: nativeTextFilePatterns ?? base.nativeTextFilePatterns,
             browserFilePatterns: browserFilePatterns ?? base.browserFilePatterns,

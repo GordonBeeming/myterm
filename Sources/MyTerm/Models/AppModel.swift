@@ -1552,11 +1552,8 @@ final class AppModel {
     /// Sends a web link to the browser chosen for this workspace.
     /// Returns false when the link belongs in MyTerm's own browser, including every failure case.
     private func openInExternalBrowser(_ url: URL, workspaceID: WorkspaceID) -> Bool {
-        guard let settings = try? store.resolvedSettings(for: workspaceID),
-              !settings.webLinkDestination.opensInMyTerm else {
-            return false
-        }
-        switch ExternalBrowserCatalog.resolve(settings.webLinkDestination) {
+        guard let settings = try? store.resolvedSettings(for: workspaceID) else { return false }
+        switch ExternalBrowserCatalog.resolve(settings.webLinkDestination(for: url)) {
         case .myterm:
             return false
         case .unavailable(let description):
@@ -4064,6 +4061,7 @@ final class AppModel {
         switch field {
         case .browserDataScope: patch.browserDataScope != nil
         case .webLinkDestination: patch.webLinkDestination != nil
+        case .webLinkRules: patch.webLinkRules != nil
         case .textFileOpenCommand: patch.textFileOpenCommand != nil
         case .nativeTextFilePatterns: patch.nativeTextFilePatterns != nil
         case .browserFilePatterns: patch.browserFilePatterns != nil
@@ -4092,6 +4090,7 @@ final class AppModel {
     ) {
         if let value = patch.browserDataScope { overrides.browserDataScope = value }
         if let value = patch.webLinkDestination { overrides.webLinkDestination = value }
+        if let value = patch.webLinkRules { overrides.webLinkRules = value }
         if let value = patch.textFileOpenCommand { overrides.textFileOpenCommand = value }
         if let value = patch.nativeTextFilePatterns { overrides.nativeTextFilePatterns = value }
         if let value = patch.browserFilePatterns { overrides.browserFilePatterns = value }
@@ -4116,6 +4115,7 @@ final class AppModel {
             switch field {
             case .browserDataScope: overrides.browserDataScope = nil
             case .webLinkDestination: overrides.webLinkDestination = nil
+            case .webLinkRules: overrides.webLinkRules = nil
             case .textFileOpenCommand: overrides.textFileOpenCommand = nil
             case .nativeTextFilePatterns: overrides.nativeTextFilePatterns = nil
             case .browserFilePatterns: overrides.browserFilePatterns = nil
