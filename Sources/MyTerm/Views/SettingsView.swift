@@ -793,31 +793,28 @@ struct SettingsView: View {
                     model: model,
                     scope: scope,
                     title: "Open web links in",
-                    caption: "Links opened from a terminal, and web addresses handed to MyTerm, go to this browser. New Browser Tab always opens MyTerm's own browser.",
+                    caption: "Use this browser for links from terminals and web addresses handed to MyTerm when no rule matches. New Browser Tab opens in MyTerm.",
                     global: \TerminalPreferences.webLinkDestination,
                     override: \TerminalPreferencesOverrides.webLinkDestination
                 ) { value in
-                    Picker("Open web links in", selection: value) {
-                        Text("MyTerm").tag(WebLinkDestination.myterm)
-                        Text("Default browser").tag(WebLinkDestination.systemDefaultBrowser)
-                        if !installedBrowsers.isEmpty {
-                            Divider()
-                            ForEach(installedBrowsers) { browser in
-                                Text(browser.name)
-                                    .tag(WebLinkDestination.application(bundleIdentifier: browser.bundleIdentifier))
-                            }
-                        }
-                        // Keep a browser that is no longer installed visible, so the setting still
-                        // reads as the choice that was made rather than as an empty picker.
-                        if case .application(let bundleIdentifier) = value.wrappedValue,
-                           !installedBrowsers.contains(where: { $0.bundleIdentifier == bundleIdentifier }) {
-                            Divider()
-                            Text("\(bundleIdentifier) (not installed)")
-                                .tag(WebLinkDestination.application(bundleIdentifier: bundleIdentifier))
-                        }
-                    }
-                    .labelsHidden()
+                    WebLinkDestinationPicker(
+                        title: "Open web links in",
+                        destination: value,
+                        installedBrowsers: installedBrowsers
+                    )
                     .frame(width: 220)
+                }
+
+                ScopedSettingRow(
+                    model: model,
+                    scope: scope,
+                    title: "Browser rules",
+                    caption: "Choose a browser for a specific domain or path.",
+                    global: \TerminalPreferences.webLinkRules,
+                    override: \TerminalPreferencesOverrides.webLinkRules
+                ) { value in
+                    WebLinkRulesControl(rules: value, installedBrowsers: installedBrowsers)
+                        .id(scope)
                 }
             }
 

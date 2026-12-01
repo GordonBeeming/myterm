@@ -385,6 +385,7 @@ public enum RemoteSettingsScope: Codable, Equatable, Sendable {
 public enum RemoteSettingField: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case browserDataScope
     case webLinkDestination
+    case webLinkRules
     case textFileOpenCommand
     case nativeTextFilePatterns
     case browserFilePatterns

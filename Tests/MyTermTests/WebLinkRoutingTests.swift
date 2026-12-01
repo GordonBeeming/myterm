@@ -123,6 +123,37 @@ final class WebLinkRoutingTests: XCTestCase {
         XCTAssertNil(model.errorDescription)
     }
 
+    func testWorkspaceBrowserRuleOverridesTheDefaultForRoutedAndIncomingLinks() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var opened: [URL] = []
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: nil,
+            startsTerminalProcesses: false,
+            externalWebOpener: { url, _, _ in
+                opened.append(url)
+                return true
+            }
+        )
+        let workspaceID = model.selectedWorkspace.id
+        model.updateGlobalSettings {
+            $0.webLinkDestination = .application(bundleIdentifier: "com.apple.Safari")
+        }
+        model.updateWorkspaceSettings(workspaceID) {
+            $0.webLinkRules = [WebLinkRule(domain: "example.com", pathPrefix: "/docs", destination: .myterm)]
+        }
+        let match = try XCTUnwrap(URL(string: "https://example.com/docs/page"))
+        let nonmatch = try XCTUnwrap(URL(string: "https://example.com/docs2"))
+        let routedURL = try XCTUnwrap(MyTermBrowserLauncher.browserRoute(for: workspaceID, url: match))
+        let tabCount = model.selectedWorkspace.tabs.count
+
+        model.open([routedURL, match, nonmatch])
+        XCTAssertEqual(model.selectedWorkspace.tabs.count, tabCount + 2)
+        XCTAssertEqual(opened, [nonmatch])
+    }
+
     func testALinkFallsBackToMyTermWhenTheChosenBrowserIsGone() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
