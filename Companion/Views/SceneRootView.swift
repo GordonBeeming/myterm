@@ -90,6 +90,7 @@ struct SceneRootView: View {
                     Task {
                         guard scene.selectedConnectionID == connectionID else { return }
                         await scene.disconnect()
+                        offerAutoSelect()
                     }
                     return
                 }
@@ -133,8 +134,6 @@ struct SceneRootView: View {
     }
 
     private func selectConnection(_ connectionID: SavedConnectionID) {
-        guard connectionID != scene.selectedConnectionID else { return }
-        scene.prepareNavigation(replacing: scene.selectedConnectionID, with: connectionID)
         scene.selectedConnectionID = connectionID
     }
 

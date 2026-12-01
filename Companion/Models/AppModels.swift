@@ -407,7 +407,19 @@ final class SceneModel {
         return dismissedInboxRows[connection]?[tab.id]?.applies(to: tab) == true
     }
     var sheet: CompanionSheet?
-    var selectedConnectionID: SavedConnectionID?
+    var selectedConnectionID: SavedConnectionID? {
+        didSet {
+            guard oldValue != selectedConnectionID else { return }
+            // SwiftUI starts the replacement connection after observing this change. Fence the
+            // previous server's events now so they can't repopulate the next server's workspace list.
+            connectionGeneration = UUID()
+            eventTask?.cancel()
+            reconnectTask?.cancel()
+            if let selectedConnectionID {
+                prepareNavigation(replacing: oldValue, with: selectedConnectionID)
+            }
+        }
+    }
     var selectedHostID: UUID? { selectedConnectionID?.hostID }
     var selectedWorkspaceID: UUID?
     var secondaryTerminal: TerminalRoute?
@@ -507,6 +519,7 @@ final class SceneModel {
 
     func connect(to host: SavedHostDescriptor, services: CompanionServices,
                  resetBackoff: Bool = true) async {
+        guard selectedConnectionID == nil || selectedConnectionID == host.connectionID else { return }
         if resetBackoff {
             reconnectAttempt = 0
             retryingSince = nil
@@ -585,7 +598,7 @@ final class SceneModel {
     }
 
     func disconnect(ifConnectedTo connectionID: SavedConnectionID) async {
-        guard activeHost?.connectionID == connectionID || selectedConnectionID == connectionID else { return }
+        guard (selectedConnectionID ?? activeHost?.connectionID) == connectionID else { return }
         await disconnect()
     }
 
@@ -598,6 +611,7 @@ final class SceneModel {
         // Another Mac's workspaces are not a stale view of this one's, they are the wrong list, and
         // a tap on one would name a workspace the new host has never heard of.
         projection = nil
+        hasFreshProjection = false
     }
 
     func clearSelectionAndNavigation() {
@@ -1198,6 +1212,7 @@ final class SceneModel {
                 TerminalDraftStore.shared.pruneClosedTerminals(for: connectionID, projection: projection)
             }
             await reconcileRoutes(in: projection)
+            guard connectionGeneration == generation else { return }
             resolveNotification(in: projection)
         case .checkpoint(let route, let checkpoint):
             let state = terminalStates[route.id] ?? restoredTerminalState(for: route)
