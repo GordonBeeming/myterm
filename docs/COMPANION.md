@@ -162,6 +162,33 @@ Use **Compose** beside the control button to write a longer prompt or command in
 
 Browser tabs offer Native proxy and Mac rendered modes. Localhost tabs start in Mac rendered mode. Native mode accepts public destinations only; use Mac rendered mode for private-network websites. The modes synchronize cookies when Share sign-ins with companion is enabled; see the browser prototype notes for profile-sharing constraints. See [the browser prototype notes](REMOTE_BROWSER_PROTOTYPE.md) for controls, artifact access, and the native mode's WebRTC limitation. The plus button beside a folder creates a workspace that inherits that folder's settings.
 
+## Prepare a MyTerm server for deployment
+
+On a Mac linked to a Worker relay, open **Settings → Companion → Deployment credentials**. Set the lifetime and choose **Create and Export** to save a new reusable credential. The default is 30 days. MyTerm shows a warning within seven days of expiry, within one day, and once the credential expires. Create a replacement before revoking the old credential if you need both deployments to run during a rollout.
+
+The exported file grants enrollment access. Save it to a private location, put it in the deployment's secret store, and supply it on stdin at first boot. Deliver the **Account anchor** from Settings through trusted deployment configuration that can be verified independently of the credential file. Keep both the credential file and the instance's state directory out of the machine image.
+
+Choose a new filename for each export. On macOS, use a volume that enforces file ownership and a directory that won't pass access grants to new files. If MyTerm can't confirm an export, check the destination and refresh the credential list before retrying. Revoke the credential ID shown in the message if you won't use it. An interrupted export can leave a private `.myterm-credential-*` file in the destination directory. Once the export has stopped, treat any leftover file as a credential secret and remove it.
+
+Run these commands using the packaged `myterm-server` executable. The parent of `instanceState` must already exist. Give each instance its own state directory and reuse that directory when retrying the same instance.
+
+```sh
+myterm-server enrollment provision-server "$instanceState" "$accountAnchor" "Build server" < "$deploymentCredentialFile"
+myterm-server enrollment provisioning-status "$instanceState"
+```
+
+The command creates the instance's private identity and returns a signed enrollment presentation with its expiry status. It runs locally with the authority offline. An expired credential cannot prepare a new instance. A previously prepared instance can return its saved presentation and reports the credential as expired. Add `--enable-relay` after the server name to opt in to relay access in the request. Relay intent defaults to off. Canonical enrollment requires the account authority to accept the presentation in its signed membership history.
+
+The macOS regression runs the same export and provisioning commands, including rejection of unsafe permissions and expired first use, a lost export confirmation, and a second instance with the same name.
+
+```sh
+python3 Services/terminal-state/dependencies/prepare.py
+cargo +1.99.1 test --locked --features production --manifest-path Services/local-terminal/Cargo.toml --test enrollment
+export MYTERM_ENROLLMENT_RUST_BINARY="$PWD/Services/local-terminal/target/debug/myterm-server"
+swift test --package-path Packages/MyTermRemote --filter AccountEnrollmentTests
+swift test --filter CompanionHostTests.testWorkerLinkPreparationRejectsAnOlderAuthoritySnapshot
+```
+
 ## Notifications
 
 The shared [push gateway](../Services/push-gateway/README.md) sends APNs notifications for the distributed companion app. It is separate from user-operated relays. Its Apple signing key must never be distributed to relay operators or included in a container image.

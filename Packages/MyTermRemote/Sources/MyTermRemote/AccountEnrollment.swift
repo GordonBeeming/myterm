@@ -11,6 +11,13 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
     case invalidCheckpoint
     case membershipCatchUpRequired
     case localAuthorityFailed
+    case deploymentDestinationExists
+    case deploymentDestinationUnavailable
+    case deploymentExportUncertain(String)
+    case deploymentFileNotConfirmed(String)
+    case deploymentExportRefreshFailed(String)
+    case deploymentRevokeRefreshFailed(String)
+    case deploymentRevokeUncertain(String)
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +30,20 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
         case .invalidCheckpoint: "MyTerm could not verify the order of the membership update."
         case .membershipCatchUpRequired: "Membership updates are still being applied. Try signing in again to continue."
         case .localAuthorityFailed: "The local MyTerm enrollment authority could not complete the request."
+        case .deploymentDestinationExists:
+            "A file already exists at that destination. No credential was issued. Choose a new filename."
+        case .deploymentDestinationUnavailable:
+            "MyTerm couldn’t create a private file at that destination. No credential was issued. Choose a private location."
+        case .deploymentExportUncertain(let id):
+            "MyTerm couldn’t confirm whether credential \(id.prefix(12)) was issued or saved. Refresh the list and check the destination before retrying."
+        case .deploymentExportRefreshFailed(let id):
+            "MyTerm saved credential \(id.prefix(12)) but couldn’t update the list. Refresh before creating another credential."
+        case .deploymentRevokeUncertain(let id):
+            "MyTerm couldn’t confirm whether credential \(id) was revoked. Refresh the list before trying again."
+        case .deploymentRevokeRefreshFailed(let id):
+            "MyTerm revoked credential \(id.prefix(12)) but couldn’t update the list. Refresh to see the change."
+        case .deploymentFileNotConfirmed(let id):
+            "MyTerm issued credential \(id.prefix(12)) but couldn’t confirm its file. If you’re unsure which file was saved, revoke this credential and export to a new filename."
         }
     }
 }
@@ -365,7 +386,7 @@ public struct EnrollmentMembershipEvent: AccountEnrollmentStatement {
 }
 
 extension Data {
-    fileprivate var enrollmentBase64: String {
+    var enrollmentBase64: String {
         base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }

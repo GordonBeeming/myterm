@@ -19,10 +19,12 @@ pub enum Error {
     InvalidCredential,
     CredentialConsumed,
     FreshApprovalRequired,
+    DeploymentCredentialExpired,
     IdentityConflict,
     IdentityRemoved,
     AdmissionLimited,
-    UnsafeStateDirectory,
+    UnsafeStatePermissions,
+    UnpublishableStateFile,
     Store(rusqlite::Error),
     Io(std::io::Error),
     Clock,
@@ -38,11 +40,17 @@ impl std::fmt::Display for Error {
             Self::InvalidCredential => "Invalid enrollment credential",
             Self::CredentialConsumed => "Single-use credential has already enrolled a server",
             Self::FreshApprovalRequired => "Server needs fresh approval from a trusted endpoint",
+            Self::DeploymentCredentialExpired => {
+                "Deployment credential expired. Export a current credential from a trusted endpoint."
+            }
             Self::IdentityConflict => "An existing identity is bound to a different enrollment",
             Self::IdentityRemoved => "This server identity was removed from the account",
             Self::AdmissionLimited => "Deployment admission limit reached for this hour",
-            Self::UnsafeStateDirectory => {
-                "Enrollment state requires a private directory owned by this user"
+            Self::UnsafeStatePermissions => {
+                "Enrollment requires private storage owned by this user, with ownership enforced and no additional access grants"
+            }
+            Self::UnpublishableStateFile => {
+                "Enrollment storage must allow temporary files to be renamed and removed"
             }
             Self::Store(_) => "Enrollment state could not be read or committed",
             Self::Io(_) => "Enrollment storage could not be accessed",

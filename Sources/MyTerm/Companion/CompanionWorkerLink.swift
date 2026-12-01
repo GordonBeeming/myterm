@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import MyTermRemote
+import os
 
 struct CompanionWorkerLink: Codable, Sendable {
     let relay: RelayEndpoint
@@ -30,10 +31,16 @@ struct CompanionWorkerLink: Codable, Sendable {
     }
 }
 
+struct DeploymentCredentialAccount: Sendable {
+    let anchor: String
+    let credentials: [EnrollmentCredentialSummary]
+}
+
 actor CompanionWorkerLinkStore {
+    private let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "deployment-credentials")
     private let secrets: any SecretStore
     private let authorityDirectory: URL
-    private var pendingPreparations: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var enrollmentWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     init(secrets: any SecretStore, authorityDirectory: URL) {
         self.secrets = secrets
@@ -51,19 +58,8 @@ actor CompanionWorkerLinkStore {
 
     func prepare(relay: RelayEndpoint, accountID: UUID, authorityExecutable: URL) async throws -> CompanionWorkerLink {
         let partition = partition(relay: relay, accountID: accountID)
-        if pendingPreparations[partition] != nil {
-            await withCheckedContinuation { pendingPreparations[partition, default: []].append($0) }
-        } else {
-            pendingPreparations[partition] = []
-        }
-        defer {
-            if let next = pendingPreparations[partition]?.first {
-                pendingPreparations[partition]?.removeFirst()
-                next.resume()
-            } else {
-                pendingPreparations[partition] = nil
-            }
-        }
+        await waitForEnrollmentTurn(partition)
+        defer { finishEnrollmentTurn(partition) }
         try Task.checkCancellation()
         var link: CompanionWorkerLink
         if let saved = try load(relay: relay, accountID: accountID) {
@@ -76,8 +72,7 @@ actor CompanionWorkerLinkStore {
         }
         try FileManager.default.createDirectory(at: authorityDirectory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let directory = authorityDirectory.appendingPathComponent(partition, isDirectory: true)
-        let authority = LocalEnrollmentAuthorityClient(executable: authorityExecutable, stateDirectory: directory)
+        let authority = enrollmentAuthority(partition: partition, executable: authorityExecutable)
         let binding = try await authority.bootstrap(firstClient: link.approver)
         guard link.anchor == nil || link.anchor == binding.anchor else { throw RemoteError.wrongPeer }
         let membership = try EnrollmentMembershipStore(secrets: secrets, binding: binding,
@@ -87,6 +82,151 @@ actor CompanionWorkerLinkStore {
         link.anchor = binding.anchor
         try save(link)
         return link
+    }
+
+    func deploymentCredentials(
+        relay: RelayEndpoint, accountID: UUID, executable: URL
+    ) async throws -> DeploymentCredentialAccount {
+        let partition = partition(relay: relay, accountID: accountID)
+        await waitForEnrollmentTurn(partition)
+        defer { finishEnrollmentTurn(partition) }
+        try Task.checkCancellation()
+        let (_, _, binding, membership) = try await deploymentContext(
+            relay: relay, accountID: accountID, partition: partition, executable: executable
+        )
+        let credentials = try await membership.credentials()
+        return DeploymentCredentialAccount(anchor: binding.anchor,
+                                           credentials: credentials.filter { $0.credential.mode == .reusable })
+    }
+
+    func exportDeploymentCredential(
+        relay: RelayEndpoint, accountID: UUID, executable: URL, lifetimeSeconds: Int64, destination: URL
+    ) async throws -> ServerEnrollmentCredential {
+        let partition = partition(relay: relay, accountID: accountID)
+        await waitForEnrollmentTurn(partition)
+        defer { finishEnrollmentTurn(partition) }
+        try Task.checkCancellation()
+        let (link, authority, binding, membership) = try await deploymentContext(
+            relay: relay, accountID: accountID, partition: partition, executable: executable
+        )
+        let credential: ServerEnrollmentCredential
+        do {
+            credential = try await authority.exportDeploymentCredential(
+                signedBy: link.approver, binding: binding, pinnedAnchor: link.account.anchor,
+                lifetimeSeconds: lifetimeSeconds, to: destination
+            )
+        } catch let error as AccountEnrollmentError {
+            switch error {
+            case .deploymentExportUncertain, .deploymentFileNotConfirmed:
+                do {
+                    _ = try await membership.refresh(from: authority)
+                } catch {
+                    // Keep the exact export outcome available for recovery. The settings view refreshes
+                    // the list separately and can show the verification error alongside that outcome.
+                    logger.error("Could not verify the enrollment checkpoint after an unconfirmed export")
+                }
+            default: break
+            }
+            throw error
+        }
+        do {
+            _ = try await membership.refresh(from: authority)
+            guard try await membership.credentials().contains(where: { $0.credential == credential }) else {
+                throw AccountEnrollmentError.invalidCheckpoint
+            }
+        } catch {
+            throw AccountEnrollmentError.deploymentExportRefreshFailed(credential.id)
+        }
+        return credential
+    }
+
+    func revokeDeploymentCredential(
+        _ credentialID: String, relay: RelayEndpoint, accountID: UUID, executable: URL
+    ) async throws {
+        let partition = partition(relay: relay, accountID: accountID)
+        await waitForEnrollmentTurn(partition)
+        defer { finishEnrollmentTurn(partition) }
+        try Task.checkCancellation()
+        let (link, authority, binding, membership) = try await deploymentContext(
+            relay: relay, accountID: accountID, partition: partition, executable: executable
+        )
+        if try await membership.credentials().contains(where: { $0.credential.id == credentialID && $0.revoked }) {
+            return
+        }
+        let signer = try link.approver
+        let request = ManageServerEnrollment(account: binding.anchor, actor: EnrollmentSigningIdentity(signer.publicKey),
+                                            change: .revokeCredential(credentialID))
+        let signed = try SignedAccountEnrollment(request, signer: signer)
+        let authorityIdentity = try binding.verifiedAuthority(pinnedAnchor: binding.anchor)
+        var confirmedReceipt = false
+        do {
+            let receipt = try await authority.manage(signed)
+            let event = try receipt.verify(EnrollmentMembershipEvent.self, signer: authorityIdentity)
+            guard event.account == binding.anchor, event.change == .revokeCredential(credentialID) else {
+                throw AccountEnrollmentError.invalidArtifact
+            }
+            confirmedReceipt = true
+            let checkpoint = await membership.checkpoint
+            if event.sequence > 0, event.sequence - 1 == checkpoint.sequence {
+                try await membership.apply([receipt])
+                return
+            }
+        } catch {
+            logger.warning("Could not verify or store the local enrollment revocation receipt")
+        }
+
+        do {
+            // A cancelled caller can stop waiting for a view update after the helper has
+            // committed. Finish verification before letting another account action run.
+            try await Task {
+                _ = try await membership.refresh(from: authority)
+                guard try await membership.credentials().contains(where: {
+                    $0.credential.id == credentialID && $0.revoked
+                }) else {
+                    throw AccountEnrollmentError.invalidCheckpoint
+                }
+            }.value
+        } catch {
+            throw confirmedReceipt
+                ? AccountEnrollmentError.deploymentRevokeRefreshFailed(credentialID)
+                : AccountEnrollmentError.deploymentRevokeUncertain(credentialID)
+        }
+    }
+
+    private func deploymentContext(
+        relay: RelayEndpoint, accountID: UUID, partition: String, executable: URL
+    ) async throws -> (CompanionWorkerLink, LocalEnrollmentAuthorityClient, EnrollmentAccountBinding, EnrollmentMembershipStore) {
+        guard let link = try load(relay: relay, accountID: accountID) else { throw RemoteError.authenticationRequired }
+        let anchor = try link.account.anchor
+        let authority = enrollmentAuthority(partition: partition, executable: executable)
+        let binding = try await authority.savedBinding(pinnedAnchor: anchor)
+        let membership = try EnrollmentMembershipStore(secrets: secrets, binding: binding, pinnedAnchor: anchor)
+        _ = try await membership.refresh(from: authority)
+        return (link, authority, binding, membership)
+    }
+
+    // The membership cache stores a single checkpoint per account. Hold the turn across
+    // the native calls even though the actor can run other work while they are in flight.
+    private func waitForEnrollmentTurn(_ partition: String) async {
+        if enrollmentWaiters[partition] == nil {
+            enrollmentWaiters[partition] = []
+        } else {
+            await withCheckedContinuation { enrollmentWaiters[partition, default: []].append($0) }
+        }
+    }
+
+    private func finishEnrollmentTurn(_ partition: String) {
+        if let next = enrollmentWaiters[partition]?.first {
+            enrollmentWaiters[partition]?.removeFirst()
+            next.resume()
+        } else {
+            enrollmentWaiters[partition] = nil
+        }
+    }
+
+    private func enrollmentAuthority(partition: String, executable: URL) -> LocalEnrollmentAuthorityClient {
+        let directory = authorityDirectory.appendingPathComponent(partition, isDirectory: true)
+        return LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: directory)
     }
 
     private func save(_ link: CompanionWorkerLink) throws {

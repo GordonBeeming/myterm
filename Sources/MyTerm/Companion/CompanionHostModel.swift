@@ -405,6 +405,48 @@ final class CompanionHostModel {
         configuration.connectionEnabled = true
     }
 
+    var deploymentAccountReference: CompanionAuthReference? {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        guard hasLinkedRelay, usesWorkerRelay, LocalRustWorkspaceTerminalEngine.bundledExecutable != nil,
+              let reference = try? configuration.loadAuthReference(), reference.usesWorker == true else { return nil }
+        return reference
+        #else
+        return nil
+        #endif
+    }
+
+    func deploymentCredentials(for reference: CompanionAuthReference) async throws -> DeploymentCredentialAccount {
+        let executable = try deploymentAuthority(for: reference)
+        return try await workerLinkStore.deploymentCredentials(
+            relay: reference.relay, accountID: reference.accountID, executable: executable
+        )
+    }
+
+    func exportDeploymentCredential(
+        for reference: CompanionAuthReference, lifetimeSeconds: Int64, destination: URL
+    ) async throws -> ServerEnrollmentCredential {
+        let executable = try deploymentAuthority(for: reference)
+        return try await workerLinkStore.exportDeploymentCredential(
+            relay: reference.relay, accountID: reference.accountID, executable: executable,
+            lifetimeSeconds: lifetimeSeconds, destination: destination
+        )
+    }
+
+    func revokeDeploymentCredential(_ credentialID: String, for reference: CompanionAuthReference) async throws {
+        let executable = try deploymentAuthority(for: reference)
+        try await workerLinkStore.revokeDeploymentCredential(
+            credentialID, relay: reference.relay, accountID: reference.accountID, executable: executable
+        )
+    }
+
+    private func deploymentAuthority(for reference: CompanionAuthReference) throws -> URL {
+        guard deploymentAccountReference == reference else { throw RemoteError.authenticationRequired }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if let executable = LocalRustWorkspaceTerminalEngine.bundledExecutable { return executable }
+        #endif
+        throw AccountEnrollmentError.localAuthorityFailed
+    }
+
     func hostIdentityForTesting() async throws -> CompanionHostIdentity {
         try await identityStore.loadOrCreate()
     }

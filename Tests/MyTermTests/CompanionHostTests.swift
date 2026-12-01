@@ -109,14 +109,9 @@ final class CompanionHostTests: XCTestCase {
         let backup = temporary.appending(path: "backup")
         try FileManager.default.copyItem(at: partition, to: backup)
 
-        let revocation = ManageServerEnrollment(account: anchor, actor: actor, change: .revokeCredential(credential.id))
-        _ = try await authority.manage(SignedAccountEnrollment(revocation, signer: approver))
-        async let first = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
-        async let second = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
-        let prepared = try await [first, second]
-        XCTAssertEqual(prepared.map(\.anchor), [anchor, anchor])
-
-        try FileManager.default.moveItem(at: partition, to: temporary.appending(path: "current"))
+        try await links.revokeDeploymentCredential(credential.id, relay: relay, accountID: accountID, executable: executable)
+        let current = temporary.appending(path: "current")
+        try FileManager.default.moveItem(at: partition, to: current)
         try FileManager.default.moveItem(at: backup, to: partition)
         do {
             _ = try await links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
@@ -124,8 +119,85 @@ final class CompanionHostTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? AccountEnrollmentError, .localAuthorityFailed)
         }
+        try FileManager.default.moveItem(at: partition, to: backup)
+        try FileManager.default.moveItem(at: current, to: partition)
+        try await links.revokeDeploymentCredential(credential.id, relay: relay, accountID: accountID, executable: executable)
+        let events = try await authority.events(after: 128)
+        XCTAssertEqual(events.count, 1)
+
+        async let first = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+        async let second = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+        async let catalog = links.deploymentCredentials(relay: relay, accountID: accountID, executable: executable)
+        let (prepared, credentials) = try await ([first, second], catalog)
+        XCTAssertEqual(prepared.map(\.anchor), [anchor, anchor])
+        XCTAssertEqual(credentials.credentials.map(\.credential.id), [credential.id])
+        XCTAssertEqual(credentials.credentials.map(\.revoked), [true])
+
         let saved = try await links.load(relay: relay, accountID: accountID)
         XCTAssertEqual(saved?.anchor, link.anchor)
+    }
+
+    func testLostRevocationReceiptStillPreventsAuthorityRollback() async throws {
+        guard let binary = ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] else {
+            throw XCTSkip("Set MYTERM_ENROLLMENT_RUST_BINARY to the compiled native enrollment authority")
+        }
+        let executable = URL(fileURLWithPath: binary)
+        let temporary = FileManager.default.temporaryDirectory.appending(path: "myterm-lost-revoke-\(UUID())")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+        defer {
+            do { try FileManager.default.removeItem(at: temporary) }
+            catch { XCTFail("Could not remove temporary worker link state: \(error)") }
+        }
+        let directory = temporary.appending(path: "worker-authorities")
+        let links = CompanionWorkerLinkStore(secrets: MemorySecrets(), authorityDirectory: directory)
+        let relay = try RelayEndpoint(XCTUnwrap(URL(string: "https://relay.example.test")))
+        let accountID = UUID()
+        _ = try await links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+        let destination = temporary.appending(path: "deployment.json")
+        let credential = try await links.exportDeploymentCredential(
+            relay: relay, accountID: accountID, executable: executable, lifetimeSeconds: 86_400, destination: destination
+        )
+        let partition = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        let backup = temporary.appending(path: "backup")
+        try FileManager.default.copyItem(at: partition, to: backup)
+        let native = temporary.appending(path: "native-authority")
+        try FileManager.default.createSymbolicLink(at: native, withDestinationURL: executable)
+        let wrapper = temporary.appending(path: "drop-manage-response")
+        let script = #"""
+            #!/bin/sh
+            request=$(/bin/cat) || exit "$?"
+            case "$request" in
+              *'"operation":"manage"'*)
+                if [ -f "${0%/*}/commit-revoke" ]; then
+                  printf '%s' "$request" | "${0%/*}/native-authority" "$@" >/dev/null || exit "$?"
+                fi
+                printf '{}'
+                ;;
+              *) printf '%s' "$request" | "${0%/*}/native-authority" "$@" ;;
+            esac
+            """#
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+
+        do {
+            try await links.revokeDeploymentCredential(credential.id, relay: relay, accountID: accountID, executable: wrapper)
+            XCTFail("Expected uncertainty when verified history does not confirm a revocation")
+        } catch {
+            XCTAssertEqual(error as? AccountEnrollmentError, .deploymentRevokeUncertain(credential.id))
+        }
+
+        try Data().write(to: temporary.appending(path: "commit-revoke"))
+        try await links.revokeDeploymentCredential(credential.id, relay: relay, accountID: accountID, executable: wrapper)
+        let current = temporary.appending(path: "current")
+        try FileManager.default.moveItem(at: partition, to: current)
+        try FileManager.default.moveItem(at: backup, to: partition)
+
+        do {
+            _ = try await links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
+            XCTFail("Expected the recovered revocation checkpoint to block the older snapshot")
+        } catch {
+            XCTAssertEqual(error as? AccountEnrollmentError, .localAuthorityFailed)
+        }
     }
 
     private final class MemorySecrets: SecretStore, @unchecked Sendable {
