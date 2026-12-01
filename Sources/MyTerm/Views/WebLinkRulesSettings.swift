@@ -52,6 +52,7 @@ private struct WebLinkRulesEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Binding private var rules: [WebLinkRule]
     @State private var drafts: [Draft]
+    @State private var domainToFocus: UUID?
     @FocusState private var focusedDomain: UUID?
     private let installedBrowsers: [ExternalBrowser]
 
@@ -80,12 +81,18 @@ private struct WebLinkRulesEditor: View {
                             ForEach($drafts) { $draft in
                                 ruleRow($draft.rule, id: draft.id)
                                     .id(draft.id)
+                                    .onAppear {
+                                        if domainToFocus == draft.id {
+                                            focusedDomain = draft.id
+                                            domainToFocus = nil
+                                        }
+                                    }
                             }
                         }
                         .padding(4)
                     }
-                    .onChange(of: drafts.last?.id) { _, id in
-                        if let id, id == focusedDomain {
+                    .onChange(of: drafts.count) { previousCount, count in
+                        if count > previousCount, let id = drafts.last?.id {
                             proxy.scrollTo(id, anchor: .bottom)
                         }
                     }
@@ -96,8 +103,8 @@ private struct WebLinkRulesEditor: View {
             HStack {
                 Button("Add Rule", systemImage: "plus") {
                     let draft = Draft(rule: WebLinkRule(domain: "", destination: .myterm))
+                    domainToFocus = draft.id
                     drafts.append(draft)
-                    focusedDomain = draft.id
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }
