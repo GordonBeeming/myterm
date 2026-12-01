@@ -49,6 +49,22 @@ final class WebLinkDestinationTests: XCTestCase {
         XCTAssertEqual(decodedOverrides.applying(to: decoded).webLinkRules, [])
     }
 
+    func testUndecodablePathsOnlyMatchDomainRules() throws {
+        let pathRule = WebLinkRule(domain: "example.com", pathPrefix: "/%25FF", destination: .myterm)
+        let invalidRule = WebLinkRule(domain: "example.com", pathPrefix: "/%FF", destination: .myterm)
+        let invalidURL = try XCTUnwrap(URL(string: "https://example.com/%FF"))
+        let literalURL = try XCTUnwrap(URL(string: "https://example.com/%25FF"))
+        let app = WebLinkDestination.application(bundleIdentifier: "com.apple.Safari")
+        var settings = TerminalPreferences(webLinkDestination: app, webLinkRules: [pathRule, invalidRule])
+
+        XCTAssertFalse(invalidRule.hasValidPath)
+        XCTAssertEqual(settings.webLinkDestination(for: invalidURL), app)
+        XCTAssertEqual(settings.webLinkDestination(for: literalURL), .myterm)
+
+        settings.webLinkRules.append(WebLinkRule(domain: "example.com", destination: .systemDefaultBrowser))
+        XCTAssertEqual(settings.webLinkDestination(for: invalidURL), .systemDefaultBrowser)
+    }
+
     func testDestinationSurvivesACodingRoundTrip() throws {
         let destinations: [WebLinkDestination] = [
             .myterm,

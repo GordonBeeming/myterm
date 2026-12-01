@@ -150,7 +150,7 @@ private struct WebLinkRulesEditor: View {
                 Text("Enter a domain such as example.com.")
                     .foregroundStyle(Theme.textSecondary)
             } else if !rule.wrappedValue.hasValidPath {
-                Text("Enter a path beginning with / and omit the query and fragment.")
+                Text("Enter a valid URL path such as /docs. Omit the query and fragment.")
                     .foregroundStyle(Theme.textSecondary)
             }
         }

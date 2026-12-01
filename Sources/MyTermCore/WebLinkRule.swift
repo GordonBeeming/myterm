@@ -47,12 +47,12 @@ public struct WebLinkRule: Codable, Equatable, Hashable, Sendable {
         return lowercase.hasSuffix(".") ? String(lowercase.dropLast()) : lowercase
     }
 
-    private static func pathSegments(of url: URL) -> [String] {
+    private static func pathSegments(of url: URL) -> [String]? {
         var segments: [String] = []
         let path = url.path(percentEncoded: true)
         for encoded in path.split(separator: "/", omittingEmptySubsequences: false).dropFirst() {
             // Decode each segment separately so an encoded slash cannot extend a path prefix.
-            let segment = encoded.removingPercentEncoding ?? String(encoded)
+            guard let segment = encoded.removingPercentEncoding else { return nil }
             switch segment {
             case ".": continue
             case "..": _ = segments.popLast()
@@ -75,7 +75,7 @@ public struct WebLinkRule: Codable, Equatable, Hashable, Sendable {
         for rule in rules where rule.normalizedDomain == domain {
             guard let prefix = rule.normalizedPath,
                   prefix.count > longestPrefix,
-                  path.starts(with: prefix) else { continue }
+                  prefix.isEmpty || path?.starts(with: prefix) == true else { continue }
             longestPrefix = prefix.count
             destination = rule.destination
         }
