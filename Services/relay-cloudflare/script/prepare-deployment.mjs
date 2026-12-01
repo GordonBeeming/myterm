@@ -55,10 +55,13 @@ async function main() {
     account_id: accountId,
     name: workerName,
     routes: [{ pattern: identity.rpId, custom_domain: true }],
-    ratelimits: mode === "public" ? local.ratelimits.map((binding, index) => ({
-      ...binding, namespace_id: String(rateNamespace + BigInt(index)),
-    })) : [],
-    secrets: mode === "public" ? local.secrets : { required: ["RELAY_OPERATOR_BOOTSTRAP"] },
+    ratelimits: local.ratelimits.flatMap((binding, index) => {
+      const login = binding.name.startsWith("LOGIN_");
+      if (!login && mode !== "public") return [];
+      // Separate the login namespace range without renumbering existing registration counters.
+      const namespace = login ? rateNamespace + (1n << 49n) + BigInt(index - 2) : rateNamespace + BigInt(index);
+      return [{ ...binding, namespace_id: String(namespace) }];
+    }),
     vars: {
       RELAY_CHANNEL: identity.channel,
       RELAY_ORIGIN: identity.origin,

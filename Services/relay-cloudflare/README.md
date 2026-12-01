@@ -21,7 +21,7 @@ On macOS ARM64 with Node 24.14.0, Wrangler 4.168.0 and Miniflare 5.20261123.1-be
 
 `npm run dev` listens on `http://localhost:8787` and uses its own Wrangler state. The checked-in manifest targets local development. A developer testing operator setup can provide a local-only `RELAY_OPERATOR_BOOTSTRAP` secret in `.dev.vars`. The value must be 32 random bytes encoded as unpadded base64url. Keep that file outside source control. Open `http://localhost:8787/auth/operator` to create the operator passkey and issue invitations.
 
-To test public registration locally, add an independently generated 32-byte unpadded base64url `RELAY_REGISTRATION_RATE_KEY` to `.dev.vars` and run `npm run dev -- --var RELAY_REGISTRATION:public`. Local requests share a single source bucket.
+For local sign-in, add an independently generated 32-byte unpadded base64url `RELAY_REGISTRATION_RATE_KEY` to `.dev.vars`. To test public registration as well, run `npm run dev -- --var RELAY_REGISTRATION:public`. Local requests share one source bucket per action.
 
 ## Prepare a Cloudflare deployment
 
@@ -53,7 +53,7 @@ npx wrangler deploy --config "$relay_manifest" --dry-run
 
 Use `--channel beta` or `--channel live` and omit `--name` for a hosted deployment. The manifest fixes the Worker name in those channels. It rejects the private Dev relay hostname. Confirm the configured D1 ID belongs to this deployment before applying migrations since a dry run cannot verify resource ownership.
 
-Create a protected JSON secrets file outside the repository with `RELAY_OPERATOR_BOOTSTRAP`. For public registration, also include `RELAY_REGISTRATION_RATE_KEY`. Generate each value independently from 32 random bytes encoded as unpadded base64url and load both through your deployment secret store. Enter the bootstrap value in the password field on `/auth/operator` during initial setup. For invitation-only registration, share the resulting invitation with the person creating a personal account.
+Create a protected JSON secrets file outside the repository with `RELAY_OPERATOR_BOOTSTRAP` and `RELAY_REGISTRATION_RATE_KEY`. Both registration modes need the rate key for sign-in. Generate each value independently from 32 random bytes encoded as unpadded base64url and load both through your deployment secret store. Enter the bootstrap value in the password field on `/auth/operator` during initial setup. For invitation-only registration, share the resulting invitation with the person creating a personal account.
 
 ```sh
 npx wrangler d1 migrations apply ACCOUNT_DB --remote --config "$relay_manifest"
@@ -76,15 +76,23 @@ npx wrangler deploy --strict --config "$route_manifest" --secrets-file "$relay_s
 
 Verify capabilities and WebSocket traffic through the public hostname. To restore the Go relay, remove the exact Worker route in Cloudflare. Retain the proxied CNAME and tunnel ingress for rollback.
 
+### Upgrading an invitation-only relay
+
+Generate a `RELAY_REGISTRATION_RATE_KEY` if the deployment has none and add it to the protected deployment secrets file. Keep the current operator bootstrap token and reuse any existing rate key. Regenerate the manifest with the existing Worker name, origin, and D1 database ID so it includes `LOGIN_SOURCE_RATE` and `LOGIN_EDGE_RATE`. If you use a tunnel Worker route, regenerate the route manifest from that file too.
+
+Dry-run the new manifest, apply the D1 migrations, then deploy with the secrets file as shown above. Check the schema on `/v1/capabilities` and sign in with an existing operator passkey before issuing invitations.
+
 ## Authentication maintenance
 
 The Worker removes expired passkey challenges, login sessions, native authorization codes and registration invitations from D1 once a minute, up to 500 of the oldest expired rows per table on each run. One table can clear up to 30,000 rows per hour versus roughly 7,200 public registration options requests per hour in one Cloudflare location. Traffic from multiple locations, unauthenticated login options and provider quotas can still leave a backlog. Expired credentials are rejected on use even when their rows are present. Cleanup preserves accounts, passkeys and the R2 invitation-consumption records.
 
-Public registration options use initial thresholds of 20 requests per source and 120 across sources per Cloudflare location in a 60-second period. Requests over either threshold receive HTTP 429 with `registration_rate_limited` and `Retry-After: 60`. The Worker checks both limits before reading the request or querying D1. A missing limiter binding or invalid rate key returns HTTP 503 when requesting public registration options. Someone who already has an unexpired challenge can finish registration while options are limited. The Worker consumes that challenge once before verifying the passkey. The new limits apply only to public registration options. Login options remain available without signing in and still write short-lived rows.
+Public registration options start with thresholds of 20 requests per source and 120 per Cloudflare location in 60 seconds. Sign-in options start with separate thresholds of 40 per source and 1,600 per location in both registration modes. These are approximate edge limits. The Worker checks the appropriate counters before reading the request body or querying D1. When either threshold is reached, the request gets HTTP 429 with `Retry-After: 60` and either `registration_rate_limited` or `login_rate_limited`. A missing binding or invalid rate key returns HTTP 503 for the affected options route. People who already hold an unexpired challenge can still finish their sign-in or registration. The Worker consumes a challenge once before verifying its passkey proof.
+
+The higher sign-in ceiling makes it harder for a handful of sources to block sign-in for an entire Cloudflare location. It also allows more login challenges into D1 during a surge. Each location has its own counters, so traffic across several locations can outpace cleanup.
 
 The source key is derived from the Cloudflare-provided IPv4 address or IPv6 /64 prefix using the deployment secret. Keep the same Worker name and protected key when restoring into a replacement database. Rotating the key starts new per-source counters. Worker subrequests, local development and requests without a recognized edge IP share one source bucket. The relay sends opaque keys to the rate limiter and leaves IPs out of application logs and persistent stores. Cloudflare applies approximate limits per location. [Cloudflare Workers rate limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
 
-During an authorized deployment check, verify that Cloudflare accepts the generated numeric namespaces. Confirm source classification and throttling over the custom domain and over a tunnel Worker route if used. Include direct IPv4, multiple addresses in the same IPv6 /64, and Worker subrequests. Check that an issued challenge can finish under throttling.
+During an authorized deployment check, verify that Cloudflare accepts the generated numeric namespaces. Confirm source classification and throttling over the custom domain and over a tunnel Worker route if used. Include direct IPv4, multiple addresses in the same IPv6 /64, and Worker subrequests. Check that issued sign-in and registration challenges can finish under throttling.
 
 Check the deployed Worker's **Settings → Trigger Events → View events** for scheduled outcomes. Use the real-time log stream to inspect the sanitized `relay_auth_cleanup` event, which reports the deleted-row counts and flags full batches. Persistent invocation logs are disabled in the manifest. In the isolated acceptance database, verify that scheduled runs drain expired rows and leave active credentials usable. [Cloudflare Cron Trigger history](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events) [Cloudflare real-time logs](https://developers.cloudflare.com/workers/observability/logs/real-time-logs/)
 
@@ -118,10 +126,28 @@ myterm-relay-endpoint-v1
 <payload SHA-256>
 ```
 
+## Account state and pending operations
+
+The Worker uses the existing signed endpoint challenge and action routes for state and inbox access. Endpoints supply authenticated, encrypted payloads as canonical unpadded base64url. The Worker stores those bytes without a private-content key. Endpoints are responsible for validating decrypted state, membership evidence, operation authority and layout freshness before acting.
+
+| Signed action | Fields besides `endpointId` | Relay behavior |
+| --- | --- | --- |
+| `state-read` | None | Reads the latest ciphertext and its relay revision. Returns 404 before the first write. |
+| `state-write` | `expectedRevision`, `ciphertext` | Replaces the latest ciphertext if the revision matches. Use zero for the first write. An exact retry returns the existing revision. The ciphertext limit is 49,024 bytes before base64url encoding. |
+| `inbox-enqueue` | `operationId`, `targetEndpointId`, `expiresAt`, `ciphertext` | Queues up to 8 KiB of ciphertext for an enrolled server with relay access enabled. Use a 16-byte unpadded base64url operation ID and an absolute millisecond deadline up to seven days ahead. An exact retry can confirm an existing row after the target opts out. |
+| `inbox-list` | Optional `after` | Returns up to five live operations for the proving server. Follow `next` when present, including after an empty page. Start each new poll without a cursor to pick up operations inserted earlier in the sort order. |
+| `inbox-ack` | `operationId`, `issuerEndpointId` | The target server acknowledges that exact operation. The relay writes an R2 suppression record before deleting the D1 row. |
+
+The inbox accepts up to 256 live operations per personal account, with a limit of 64 per issuer and 64 per target. Operations from permanently revoked clients stay in storage until expiry and are excluded from the live limits. The account can hold at most 512 rows in total, including retained evidence. Unexpired operations still count against the live limits when a server opts out. Enqueue clears expired rows for the account before applying the limits, and the minute cron removes up to 500 expired rows across the database each run.
+
+Listing only returns operations from endpoints with relay access enabled and deletes rows suppressed by an existing acknowledgment. D1 restores must retain the independent R2 control bucket. Acknowledgment records currently have no automatic purge. Recovery and control-bucket retention are tracked in [relay recovery and Grafana operations](https://github.com/GordonBeeming/myterm/issues/153).
+
+Storage actions can return HTTP 503 when the account storage queue is full or a request takes more than five seconds. A write already sent to storage can still commit after a timeout. Retry with a fresh signed nonce and the original action fields to check its result. Suspension, revocation and relay opt-out stop later writes from the affected endpoint and prevent it from receiving results it is no longer authorized to read.
+
 ## Release work still open
 
 The relay admission projection holds public route keys. Native endpoints retain membership validation, private keys and traffic encryption. Canonical membership and deployment delegation still need to compose with the relay, and the accepted eight-digit approval ceremony needs its authenticated implementation.
 
 Cloudflare recovery must preserve the current invitation-consumption prefix `registration-invitations/consumed/v1/` outside database restores. Registration writes the conditional marker before acknowledging success. If the marker is written and D1 registration subsequently fails, an operator must issue a new invitation. Lifecycle deadlines currently deny relay access. Durable deletion and revocation suppression, active-data cleanup and lifecycle restore reconciliation require [relay recovery and Grafana operations](https://github.com/GordonBeeming/myterm/issues/153).
 
-Work still to implement includes encrypted inventory, pending-operation storage and account moves. Unauthenticated login challenge issuance can still outpace cleanup and is tracked in the [Cloudflare relay and account operations issue](https://github.com/GordonBeeming/myterm/issues/152). Native opt-out notice delivery and retry cancellation also remain. Hosted WebSocket hibernation, idle cost, load capacity and native session continuity need deployed validation.
+Native layout and inventory synchronization, native opt-out delivery, retry cancellation and account moves remain open in [Cloudflare relay and account operations](https://github.com/GordonBeeming/myterm/issues/152). Hosted WebSocket hibernation, idle cost, load capacity and native session continuity need deployed validation.

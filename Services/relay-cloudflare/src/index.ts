@@ -1,3 +1,4 @@
+import { pruneExpiredOperations } from "./account-storage";
 import { accountRequest, pruneExpiredAuthentication } from "./accounts";
 import { configuration } from "./config";
 import { error, json, RelayRequestError } from "./http";
@@ -9,11 +10,12 @@ export { AccountRouter } from "./router";
 
 export default {
   async scheduled(controller, env) {
-    try {
-      await pruneExpiredAuthentication(env.ACCOUNT_DB, Math.min(controller.scheduledTime, Date.now()));
-    } catch {
-      throw new Error("relay_auth_cleanup_failed");
-    }
+    const cutoff = Math.min(controller.scheduledTime, Date.now());
+    const results = await Promise.allSettled([
+      pruneExpiredAuthentication(env.ACCOUNT_DB, cutoff),
+      pruneExpiredOperations(env.ACCOUNT_DB, cutoff),
+    ]);
+    if (results.some(result => result.status === "rejected")) throw new Error("relay_cleanup_failed");
   },
 
   async fetch(request, env) {
@@ -25,8 +27,8 @@ export default {
       return error(421, "relay_origin_mismatch");
     }
     if (request.method === "GET" && url.pathname === "/v1/capabilities") {
-      return json({ protocol: 1, schema: 2, revision: config.revision, channel: config.channel,
-        features: ["passkeys", "native-passkey-pkce-v1", "approved-endpoint-relay-v1", "frame-flow-control-v1"] });
+      return json({ protocol: 1, schema: 4, revision: config.revision, channel: config.channel,
+        features: ["passkeys", "native-passkey-pkce-v1", "approved-endpoint-relay-v1", "frame-flow-control-v1", "opaque-account-state-v1", "pending-operation-inbox-v1"] });
     }
     try {
       if (request.method === "GET") {

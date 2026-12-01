@@ -289,7 +289,7 @@ async function createInvitation(env: Env, request: Request): Promise<Response> {
   return json({ token, expiresAt }, 201);
 }
 
-function registrationSource(address: string | null): string | null {
+function challengeSource(address: string | null): string | null {
   if (!address || address.length > 45) return null;
   const version = isIP(address);
   if (version === 4) return address;
@@ -314,26 +314,30 @@ function registrationSource(address: string | null): string | null {
   return groups.slice(0, 4).join(":") + "::/64";
 }
 
-async function checkPublicRegistrationRate(request: Request, env: Env, config: Configuration): Promise<Response | null> {
+async function checkChallengeRate(
+  request: Request, env: Env, config: Configuration, purpose: "registration" | "login",
+): Promise<Response | null> {
   const secret = env.RELAY_REGISTRATION_RATE_KEY;
-  if (!env.PUBLIC_REGISTRATION_SOURCE_RATE || !env.PUBLIC_REGISTRATION_EDGE_RATE || !canonicalBase64(secret, 32)) {
-    return error(503, "registration_unavailable");
-  }
+  const sourceRate = purpose === "login" ? env.LOGIN_SOURCE_RATE : env.PUBLIC_REGISTRATION_SOURCE_RATE;
+  const edgeRate = purpose === "login" ? env.LOGIN_EDGE_RATE : env.PUBLIC_REGISTRATION_EDGE_RATE;
+  if (!sourceRate || !edgeRate || !canonicalBase64(secret, 32)) return error(503, purpose + "_unavailable");
 
   // Worker subrequests can supply their own source IP. Give them and local requests a shared bucket.
   const source = config.channel !== "local" && request.cf && !request.headers.has("CF-Worker")
-    ? registrationSource(request.headers.get("CF-Connecting-IP")) : null;
+    ? challengeSource(request.headers.get("CF-Connecting-IP")) : null;
   let bucket = "unclassified";
   if (source) {
     const key = await crypto.subtle.importKey("raw", fromBase64Url(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    bucket = base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8(source))));
+    // Retain the existing registration counter keys when adding an independent login bucket.
+    const sourceKey = purpose === "login" ? "login\n" + source : source;
+    bucket = base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8(sourceKey))));
   }
 
-  const sourceLimit = await env.PUBLIC_REGISTRATION_SOURCE_RATE.limit({ key: bucket });
-  if (sourceLimit.success && (await env.PUBLIC_REGISTRATION_EDGE_RATE.limit({ key: "registration" })).success) {
+  const sourceLimit = await sourceRate.limit({ key: bucket });
+  if (sourceLimit.success && (await edgeRate.limit({ key: purpose })).success) {
     return null;
   }
-  const response = error(429, "registration_rate_limited");
+  const response = error(429, purpose + "_rate_limited");
   response.headers.set("Retry-After", "60");
   return response;
 }
@@ -343,15 +347,18 @@ export async function accountRequest(request: Request, env: Env, config: Configu
   switch (path) {
     case "/v1/passkeys/register/options": {
       if (config.registration === "public") {
-        const limited = await checkPublicRegistrationRate(request, env, config);
+        const limited = await checkChallengeRate(request, env, config, "registration");
         if (limited) return limited;
       }
       return registerOptions(env, config, await readJson(request), false);
     }
     case "/v1/passkeys/register/finish":
       return registrationFinish(env, config, await readJson(request), false);
-    case "/v1/passkeys/login/options":
+    case "/v1/passkeys/login/options": {
+      const limited = await checkChallengeRate(request, env, config, "login");
+      if (limited) return limited;
       return loginOptions(env, config, await readJson(request));
+    }
     case "/v1/passkeys/login/finish":
       return loginFinish(env, config, await readJson(request));
     case "/v1/passkeys/session":

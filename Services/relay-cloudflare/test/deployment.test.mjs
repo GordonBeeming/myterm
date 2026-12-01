@@ -29,14 +29,18 @@ test("public rate counter namespaces survive replacing the deployment database",
   assert.notEqual(original.d1_databases[0].database_id, restored.d1_databases[0].database_id);
   assert.deepEqual(original.ratelimits, restored.ratelimits);
   assert.deepEqual(restored.triggers.crons, ["* * * * *"]);
-  assert.equal(new Set(original.ratelimits.map(binding => binding.namespace_id)).size, 2);
+  assert.equal(new Set(original.ratelimits.map(binding => binding.namespace_id)).size, 4);
   assert.equal(original.secrets.required.includes("RELAY_REGISTRATION_RATE_KEY"), true);
 });
 
-test("self-hosted invitation registration requires only the bootstrap secret and still schedules cleanup", (t) => {
-  const prepared = deploymentManifest(t)("12345678-1234-4000-8000-000000000001");
+test("self-hosted invitation registration preserves login limits and their namespaces in either registration mode", (t) => {
+  const prepare = deploymentManifest(t);
+  const databaseId = "12345678-1234-4000-8000-000000000001";
+  const prepared = prepare(databaseId);
+  const open = prepare(databaseId, ["--registration", "public"]);
   assert.equal(prepared.vars.RELAY_REGISTRATION, "invitation");
-  assert.deepEqual(prepared.ratelimits, []);
-  assert.deepEqual(prepared.secrets.required, ["RELAY_OPERATOR_BOOTSTRAP"]);
+  assert.deepEqual(prepared.ratelimits.map(binding => binding.name), ["LOGIN_SOURCE_RATE", "LOGIN_EDGE_RATE"]);
+  assert.deepEqual(prepared.ratelimits, open.ratelimits.filter(binding => binding.name.startsWith("LOGIN_")));
+  assert.deepEqual(prepared.secrets.required, ["RELAY_OPERATOR_BOOTSTRAP", "RELAY_REGISTRATION_RATE_KEY"]);
   assert.deepEqual(prepared.triggers.crons, ["* * * * *"]);
 });

@@ -19,13 +19,13 @@ const bindings = {
 };
 
 const localManifest = JSON.parse(await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
-const registrationRateLimits = Object.fromEntries(localManifest.ratelimits.map(({ name, ...binding }) => [name, binding]));
+const passkeyRateLimits = Object.fromEntries(localManifest.ratelimits.map(({ name, ...binding }) => [name, binding]));
 const [cleanupCron] = localManifest.triggers.crons;
 assert.ok(cleanupCron);
 const fixtures = [];
 after(async () => Promise.all(fixtures.map((fixture) => fixture.dispose())));
 
-function fixture(overrides = {}, ratelimits = registrationRateLimits) {
+function fixture(overrides = {}, ratelimits = passkeyRateLimits, options = {}) {
   const instance = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     scriptPath: "dist/index.js",
@@ -36,9 +36,36 @@ function fixture(overrides = {}, ratelimits = registrationRateLimits) {
     durableObjects: { ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true } },
     ratelimits,
     bindings: { ...bindings, ...overrides },
+    ...options,
   }));
   fixtures.push(instance);
   return instance;
+}
+
+function inboxFixture(gate, overrides) {
+  return fixture(overrides, passkeyRateLimits, {
+    modules: [
+      { type: "ESModule", path: "test/relay-storage-wrapper.js", contents: `
+        import worker, { AccountRouter as Router } from "../dist/index.js";
+        export default worker;
+        export class AccountRouter extends Router {
+          constructor(state, env) {
+            async function gated(method, key, ...args) {
+              const gate = await env.INBOX_TEST_GATE.fetch("http://inbox.test/" + method, { method: "POST", body: key });
+              if (!gate.ok) throw new Error("Test storage failure");
+              return env.SECURITY_CONTROL[method](key, ...args);
+            }
+            super(state, { ...env, SECURITY_CONTROL: {
+              head: (...args) => gated("head", ...args),
+              put: (...args) => gated("put", ...args),
+            } });
+          }
+        }
+      ` },
+      { type: "ESModule", path: "dist/index.js" },
+    ],
+    serviceBindings: { INBOX_TEST_GATE: gate },
+  });
 }
 
 test("preflight reports the version and rejects crossed beta origins and passkey RP IDs", async () => {
@@ -159,7 +186,7 @@ test("public registration throttles new challenges while a previously issued pas
 
 test("the registration page retries initial throttling and reuses an unconsumed challenge after cancellation", async (t) => {
   const relay = fixture({}, {
-    ...registrationRateLimits,
+    ...passkeyRateLimits,
     PUBLIC_REGISTRATION_SOURCE_RATE: { namespace_id: "1001", simple: { limit: 1, period: 60 } },
   });
   await migrate(relay);
@@ -281,7 +308,7 @@ test("request admission shares one source limit for Worker subrequests and caps 
 
 test("registration groups alternative IPv6 forms and addresses within the same /64", async () => {
   const relay = fixture({}, {
-    ...registrationRateLimits,
+    ...passkeyRateLimits,
     PUBLIC_REGISTRATION_SOURCE_RATE: { namespace_id: "1001", simple: { limit: 1, period: 60 } },
   });
   await migrate(relay);
@@ -304,7 +331,7 @@ test("local public registration ignores caller-supplied Cloudflare IP metadata",
     RELAY_RP_ID: "localhost",
     RELAY_REVISION: "local",
   }, {
-    ...registrationRateLimits,
+    ...passkeyRateLimits,
     PUBLIC_REGISTRATION_SOURCE_RATE: { namespace_id: "1001", simple: { limit: 1, period: 60 } },
   });
   await migrate(relay);
@@ -318,7 +345,7 @@ test("local public registration ignores caller-supplied Cloudflare IP metadata",
   assert.equal((await options("192.0.2.2")).status, 429);
 });
 
-test("missing public registration settings fail closed while login remains available", async () => {
+test("missing passkey limiter settings fail closed before issuing a challenge", async () => {
   const withoutKey = fixture({ RELAY_REGISTRATION_RATE_KEY: "" });
   const withoutBindings = fixture({}, {});
   await Promise.all([withoutKey, withoutBindings].map(async relay => {
@@ -326,8 +353,56 @@ test("missing public registration settings fail closed while login remains avail
     const result = await post(relay, "/v1/passkeys/register/options", {});
     assert.equal(result.status, 503);
     assert.deepEqual(await result.json(), { error: "registration_unavailable" });
-    assert.equal((await post(relay, "/v1/passkeys/login/options", {})).status, 200);
+    const login = await post(relay, "/v1/passkeys/login/options", {});
+    assert.equal(login.status, 503);
+    assert.deepEqual(await login.json(), { error: "login_unavailable" });
   }));
+});
+
+test("invitation-only login limits new challenges and lets an issued assertion finish once", async () => {
+  const invitationOrigin = "https://relay.example.test";
+  const relay = fixture({
+    RELAY_CHANNEL: "self-hosted",
+    RELAY_ORIGIN: invitationOrigin,
+    RELAY_RP_ID: new URL(invitationOrigin).hostname,
+    RELAY_REGISTRATION: "invitation",
+    RELAY_OPERATOR_BOOTSTRAP: Buffer.alloc(32).toString("base64url"),
+  }, {
+    LOGIN_SOURCE_RATE: { namespace_id: "1003", simple: { limit: 1, period: 60 } },
+    LOGIN_EDGE_RATE: { namespace_id: "1004", simple: { limit: 2, period: 60 } },
+  });
+  await migrate(relay);
+  const request = (route, body, headers = {}) => relay.dispatchFetch(invitationOrigin + route, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  const authenticator = new VirtualAuthenticator();
+  const headers = { Authorization: "Bearer " + Buffer.alloc(32).toString("base64url") };
+  const { publicKey: bootstrap } = await (await request("/v1/operator/bootstrap/options", {}, headers)).json();
+  const registered = await request("/v1/operator/bootstrap/finish", {
+    challenge: bootstrap.challenge, credential: authenticator.register(bootstrap, invitationOrigin),
+  }, headers);
+  assert.equal(registered.status, 201);
+  const { accountId } = await registered.json();
+  await allowTimeForRateLimitAssertions();
+  const options = (address) => request("/v1/passkeys/login/options", {}, { "CF-Connecting-IP": address });
+  const issued = await options("2001:db8:1:2::1");
+  assert.equal(issued.status, 200);
+  const { publicKey } = await issued.json();
+
+  const limited = await options("2001:db8:1:2::2");
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("Retry-After"), "60");
+  assert.deepEqual(await limited.json(), { error: "login_rate_limited" });
+  assert.equal((await options("192.0.2.1")).status, 200);
+  assert.equal((await options("192.0.2.2")).status, 429);
+
+  const body = { challenge: publicKey.challenge, credential: authenticator.authenticate(publicKey, invitationOrigin) };
+  const verified = await request("/v1/passkeys/login/finish", body);
+  assert.equal(verified.status, 200);
+  assert.equal((await verified.json()).accountId, accountId);
+  assert.equal((await request("/v1/passkeys/login/finish", body)).status, 401);
 });
 
 test("passkey registration and sign-in require verified exact-origin WebAuthn responses", async () => {
@@ -432,6 +507,221 @@ async function registerUser(relay, bootstrap) {
   return response.json();
 }
 
+test("approved clients retrieve only their account's latest opaque state with its writer offline", async () => {
+  const relay = fixture();
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const other = await registerUser(relay);
+  const anchor = newAnchor();
+  const writer = new Endpoint();
+  const reader = new Endpoint();
+  const signed = (endpoint, purpose, fields = {}) => action(relay, origin, accountId, anchor, endpoint, purpose, fields);
+  assert.equal((await action(relay, origin, accountId, anchor, writer, "genesis", {
+    anchor, signingKey: writer.publicKey,
+  }, session)).status, 201);
+  assert.equal((await signed(writer, "admit", {
+    targetEndpointId: reader.id, signingKey: reader.publicKey, kind: "client", relayEnabled: true,
+  })).status, 201);
+
+  const first = randomBytes(16_384).toString("base64url");
+  const latest = randomBytes(48 * 1024 - 128).toString("base64url");
+  assert.equal((await signed(reader, "state-read")).status, 404);
+  assert.equal((await signed(writer, "state-write", { expectedRevision: 0, ciphertext: first })).status, 200);
+  assert.equal((await signed(writer, "state-write", { expectedRevision: 1, ciphertext: latest })).status, 200);
+  assert.equal((await signed(writer, "state-write", { expectedRevision: 1, ciphertext: first })).status, 409);
+  assert.deepEqual(await (await signed(writer, "state-write", { expectedRevision: 1, ciphertext: latest })).json(), {
+    revision: 2,
+  });
+  const latestResponse = await (await signed(reader, "state-read")).text();
+  assert.ok(Buffer.byteLength(latestResponse) <= 64 * 1024);
+  assert.deepEqual(JSON.parse(latestResponse), { revision: 2, ciphertext: latest });
+  const oversized = randomBytes(48 * 1024).toString("base64url");
+  assert.equal((await signed(writer, "state-write", { expectedRevision: 2, ciphertext: oversized })).status, 400);
+
+  const competing = await Promise.all([first, latest].map(ciphertext =>
+    signed(writer, "state-write", { expectedRevision: 2, ciphertext })));
+  assert.deepEqual(competing.map(response => response.status).sort(), [200, 409]);
+
+  assert.equal((await action(relay, origin, other.accountId, anchor, reader, "state-read")).status, 401);
+  assert.equal((await signed(writer, "revoke", { targetEndpointId: reader.id })).status, 200);
+  assert.equal((await signed(reader, "state-read")).status, 401);
+});
+
+test("pending operations are target-bound, expire and stay acknowledged after restoring an old D1 row", async () => {
+  let failAcknowledgment = false;
+  let delayedRetry;
+  const relay = inboxFixture(async (request) => {
+    if (delayedRetry && (await request.text()).endsWith("/" + delayedRetry.operationId)) {
+      await delay(Math.max(0, delayedRetry.expiresAt - Date.now() + 20));
+    }
+    return new Response(null, { status: failAcknowledgment && new URL(request.url).pathname === "/put" ? 503 : 204 });
+  });
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const anchor = newAnchor();
+  const sender = new Endpoint();
+  const recipient = new Endpoint();
+  const otherServer = new Endpoint();
+  const signed = (endpoint, purpose, fields = {}) => action(relay, origin, accountId, anchor, endpoint, purpose, fields);
+  assert.equal((await action(relay, origin, accountId, anchor, sender, "genesis", {
+    anchor, signingKey: sender.publicKey,
+  }, session)).status, 201);
+  for (const endpoint of [recipient, otherServer]) {
+    assert.equal((await signed(sender, "admit", {
+      targetEndpointId: endpoint.id, signingKey: endpoint.publicKey, kind: "server", relayEnabled: true,
+    })).status, 201);
+  }
+
+  const operationId = randomBytes(16).toString("base64url");
+  const ciphertext = randomBytes(6000).toString("base64url");
+  const expiresAt = Date.now() + 60_000;
+  const operation = { operationId, targetEndpointId: recipient.id, expiresAt, ciphertext };
+  assert.equal((await signed(sender, "inbox-enqueue", { ...operation, expiresAt: Date.now() - 1 })).status, 400);
+  assert.equal((await signed(sender, "inbox-enqueue", { ...operation, expiresAt: Date.now() + 8 * 86_400_000 })).status, 400);
+  assert.equal((await signed(sender, "inbox-enqueue", operation)).status, 201);
+  assert.equal((await signed(sender, "inbox-enqueue", operation)).status, 200);
+  assert.equal((await signed(recipient, "relay-setting", { revision: 1, enabled: false })).status, 200);
+  assert.equal((await signed(sender, "inbox-enqueue", operation)).status, 200);
+  assert.equal((await signed(sender, "inbox-enqueue", { ...operation, operationId: randomBytes(16).toString("base64url") })).status, 404);
+  assert.equal((await signed(recipient, "relay-setting", { revision: 2, enabled: true })).status, 200);
+  assert.equal((await signed(sender, "inbox-enqueue", { ...operation, expiresAt: expiresAt + 1 })).status, 409);
+  assert.equal((await signed(sender, "inbox-list")).status, 403);
+  assert.deepEqual((await (await signed(otherServer, "inbox-list")).json()).operations, []);
+  assert.deepEqual((await (await signed(recipient, "inbox-list")).json()).operations, [
+    { operationId, expiresAt, ciphertext, issuerEndpointId: sender.id },
+  ]);
+
+  const acknowledgment = { operationId, issuerEndpointId: sender.id };
+  assert.equal((await signed(otherServer, "inbox-ack", acknowledgment)).status, 404);
+  failAcknowledgment = true;
+  assert.equal((await signed(recipient, "inbox-ack", acknowledgment)).status, 503);
+  failAcknowledgment = false;
+  assert.equal((await (await signed(recipient, "inbox-list")).json()).operations.length, 1);
+  assert.equal((await signed(recipient, "inbox-ack", acknowledgment)).status, 200);
+  assert.equal((await signed(recipient, "inbox-ack", acknowledgment)).status, 200);
+  assert.deepEqual((await (await signed(recipient, "inbox-list")).json()).operations, []);
+
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO pending_operations VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(accountId, sender.id, operationId, recipient.id, expiresAt, ciphertext).run();
+  assert.deepEqual((await (await signed(recipient, "inbox-list")).json()).operations, []);
+  assert.equal((await signed(sender, "inbox-enqueue", operation)).status, 409);
+  const expiredId = randomBytes(16).toString("base64url");
+  await db.prepare("INSERT INTO pending_operations VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(accountId, sender.id, expiredId, recipient.id, Date.now() - 1, ciphertext).run();
+  assert.deepEqual((await (await signed(recipient, "inbox-list")).json()).operations, []);
+
+  const expiring = { ...operation, operationId: randomBytes(16).toString("base64url"), expiresAt: Date.now() + 4000 };
+  assert.equal((await signed(sender, "inbox-enqueue", expiring)).status, 201);
+  delayedRetry = expiring;
+  const lateRetry = await signed(sender, "inbox-enqueue", expiring);
+  assert.equal(lateRetry.status, 400);
+  assert.deepEqual(await lateRetry.json(), { error: "invalid_pending_operation" });
+});
+
+test("slow inbox storage leaves sockets and suspension responsive and fences unsubmitted writes", async () => {
+  const enteredStorage = Promise.withResolvers();
+  const releaseStorage = Promise.withResolvers();
+  const bootstrap = Buffer.alloc(32).toString("base64url");
+  const operationId = randomBytes(16).toString("base64url");
+  const relay = inboxFixture(async (request) => {
+    if ((await request.text()).endsWith("/" + operationId)) {
+      enteredStorage.resolve();
+      await releaseStorage.promise;
+    }
+    return new Response(null, { status: 204 });
+  }, { RELAY_OPERATOR_BOOTSTRAP: bootstrap });
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const operator = await registerUser(relay, bootstrap);
+  const client = new Endpoint();
+  const server = new Endpoint();
+  const anchor = newAnchor();
+  const signed = (endpoint, purpose, fields = {}, token) => action(relay, origin, accountId, anchor, endpoint, purpose, fields, token);
+  const suspend = (suspended) => post(relay, "/v1/accounts/" + accountId + "/suspension", { suspended }, {
+    Authorization: "Bearer " + operator.session,
+  });
+  assert.equal((await signed(client, "genesis", { anchor, signingKey: client.publicKey }, session)).status, 201);
+  assert.equal((await signed(client, "admit", {
+    targetEndpointId: server.id, signingKey: server.publicKey, kind: "server", relayEnabled: true,
+  })).status, 201);
+  const clientSocket = await connect(relay, origin, accountId, anchor, client);
+  const serverSocket = await connect(relay, origin, accountId, anchor, server);
+  const pendingWrite = signed(client, "inbox-enqueue", {
+    operationId, targetEndpointId: server.id, expiresAt: Date.now() + 60_000, ciphertext: "AQ",
+  });
+  try {
+    await Promise.race([enteredStorage.promise, pendingWrite.then((response) => {
+      assert.fail("The write ended before reaching storage with HTTP " + response.status);
+    })]);
+    const frame = nextWebSocketEvent(serverSocket, "message", 2000);
+    clientSocket.send(Buffer.concat([Buffer.from(server.id, "hex"), Buffer.from([0x73])]));
+    assert.equal(Buffer.from((await frame).data).at(-1), 0x73);
+    const closed = nextWebSocketEvent(serverSocket, "close", 2000);
+    assert.equal((await suspend(true)).status, 200);
+    assert.equal((await closed).code, 4403);
+    assert.equal((await suspend(false)).status, 200);
+  } finally {
+    releaseStorage.resolve();
+  }
+  assert.deepEqual(await (await pendingWrite).json(), { error: "endpoint_unauthorized" });
+  assert.deepEqual(await (await signed(server, "inbox-list")).json(), { operations: [], next: null });
+});
+
+test("inbox pages maximum-size operations and recovers capacity without discarding revoked issuer evidence", async () => {
+  const relay = fixture();
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const client = new Endpoint();
+  const issuer = new Endpoint();
+  const server = new Endpoint();
+  const anchor = newAnchor();
+  const signed = (endpoint, purpose, fields = {}, token) => action(relay, origin, accountId, anchor, endpoint, purpose, fields, token);
+  assert.equal((await signed(client, "genesis", { anchor, signingKey: client.publicKey }, session)).status, 201);
+  assert.equal((await signed(client, "admit", {
+    targetEndpointId: server.id, signingKey: server.publicKey, kind: "server", relayEnabled: true,
+  })).status, 201);
+  assert.equal((await signed(client, "admit", {
+    targetEndpointId: issuer.id, signingKey: issuer.publicKey, kind: "client", relayEnabled: true,
+  })).status, 201);
+
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const ciphertext = randomBytes(8 * 1024).toString("base64url");
+  const expiresAt = Date.now() + 120_000;
+  const seededIds = Array.from({ length: 64 }, (_, index) => Buffer.alloc(16, index).toString("base64url"));
+  await db.prepare(`INSERT INTO pending_operations(account_id, issuer_id, operation_id, target_id, expires_at, ciphertext)
+    SELECT ?, ?, value, ?, CASE WHEN key = 0 THEN ? ELSE ? END, ? FROM json_each(?)`)
+    .bind(accountId, issuer.id, server.id, Date.now() - 1, expiresAt, ciphertext, JSON.stringify(seededIds)).run();
+  const operationId = Buffer.alloc(16, 64).toString("base64url");
+  const operation = { operationId, targetEndpointId: server.id, expiresAt, ciphertext };
+  assert.equal((await signed(issuer, "inbox-enqueue", operation)).status, 201);
+  const otherOperation = { ...operation, operationId: randomBytes(16).toString("base64url") };
+  const rejected = await signed(client, "inbox-enqueue", otherOperation);
+  assert.equal(rejected.status, 429);
+  assert.deepEqual(await rejected.json(), { error: "account_inbox_full" });
+
+  const delivered = [];
+  let after;
+  for (let pageIndex = 0; pageIndex < 13; pageIndex++) {
+    const response = await signed(server, "inbox-list", { after });
+    assert.equal(response.status, 200);
+    const raw = await response.text();
+    assert.ok(Buffer.byteLength(raw) <= 64 * 1024);
+    const { operations, next } = JSON.parse(raw);
+    delivered.push(...operations.map(operation => operation.operationId));
+    after = next;
+    if (!after) break;
+  }
+  assert.equal(after, null);
+  assert.deepEqual(delivered, [...seededIds.slice(1), operationId].sort());
+
+  assert.equal((await signed(client, "revoke", { targetEndpointId: issuer.id })).status, 200);
+  assert.equal((await signed(client, "inbox-enqueue", otherOperation)).status, 201);
+  const { count } = await db.prepare("SELECT COUNT(*) AS count FROM pending_operations WHERE account_id = ? AND issuer_id = ?")
+    .bind(accountId, issuer.id).first();
+  assert.equal(count, 64);
+});
+
 test("approved peers exchange opaque binary frames and operator suspension fences existing sockets", async () => {
   const bootstrap = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
   const relay = fixture({ RELAY_OPERATOR_BOOTSTRAP: bootstrap });
@@ -478,6 +768,44 @@ test("approved peers exchange opaque binary frames and operator suspension fence
   assert.equal((await clientClosed).code, 4403);
   assert.equal((await serverClosed).code, 4403);
   assert.equal((await action(relay, origin, accountId, anchor, client, "connect")).status, 401);
+});
+
+test("signed server opt-out closes its live socket, blocks frame delivery and ignores a stale enable", async () => {
+  const relay = fixture();
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const anchor = newAnchor();
+  const client = new Endpoint();
+  const server = new Endpoint();
+  const signed = (endpoint, purpose, fields = {}) => action(relay, origin, accountId, anchor, endpoint, purpose, fields);
+  assert.equal((await action(relay, origin, accountId, anchor, client, "genesis", {
+    anchor, signingKey: client.publicKey,
+  }, session)).status, 201);
+  assert.equal((await signed(client, "admit", {
+    targetEndpointId: server.id, signingKey: server.publicKey, kind: "server", relayEnabled: true,
+  })).status, 201);
+
+  const clientSocket = await connect(relay, origin, accountId, anchor, client);
+  const serverSocket = await connect(relay, origin, accountId, anchor, server);
+  const serverClosed = nextWebSocketEvent(serverSocket, "close");
+  const stopped = await signed(server, "relay-setting", { revision: 2, enabled: false });
+  assert.equal(stopped.status, 200);
+  const { enabled, graceDeadline } = await stopped.json();
+  assert.equal(enabled, false);
+  assert.ok(graceDeadline > Date.now());
+  assert.equal((await serverClosed).code, 4403);
+
+  const unavailable = nextWebSocketEvent(clientSocket, "message");
+  clientSocket.send(Buffer.concat([Buffer.from(server.id, "hex"), Buffer.from([42])]));
+  assert.deepEqual(JSON.parse((await unavailable).data), { unavailable: server.id });
+  assert.deepEqual(await (await signed(server, "relay-setting", { revision: 1, enabled: true })).json(), {
+    revision: 2, enabled: false,
+  });
+  assert.equal((await signed(server, "connect")).status, 401);
+  assert.equal((await signed(server, "relay-setting", { revision: 3, enabled: true })).status, 200);
+  const resumed = await connect(relay, origin, accountId, anchor, server);
+  clientSocket.close();
+  resumed.close();
 });
 
 test("native passkey sign-in returns a code bound to its S256 verifier and exact callback", async () => {

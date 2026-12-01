@@ -1,3 +1,4 @@
+import { maxInboxRequestBytes, maxStateRequestBytes } from "./account-storage";
 import { loginSession } from "./accounts";
 import type { Configuration } from "./config";
 import { canonicalBase64 } from "./crypto";
@@ -53,10 +54,12 @@ export async function accountRoute(
   if (action === "genesis" && !await ownsAccount(env, request, accountId)) {
     return error(403, "account_session_required");
   }
-  const payload = await readBody(request, 8 * 1024);
+  const bodyLimit = action === "state-write" ? maxStateRequestBytes
+    : action === "inbox-enqueue" ? maxInboxRequestBytes : 8 * 1024;
+  const payload = await readBody(request, bodyLimit);
   if (!endpointId(parseObject(payload).endpointId)) return error(400, "invalid_endpoint_id");
   if (action !== "genesis" && !await personalAccountExists(env, accountId)) return error(401, "endpoint_unauthorized");
-  return env.ACCOUNT_ROUTER.getByName(accountId).act(config.origin, action, nonce, signature, payload, action === "genesis");
+  return env.ACCOUNT_ROUTER.getByName(accountId).act(config.origin, accountId, action, nonce, signature, payload, action === "genesis");
 }
 
 async function ownsAccount(env: Env, request: Request, accountId: string): Promise<boolean> {

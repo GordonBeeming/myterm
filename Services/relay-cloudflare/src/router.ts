@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { acknowledgeOperation, enqueueOperation, listOperations, readState, writeState } from "./account-storage";
 import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
 import { endpointId, validSigningKey, verifyProof } from "./endpoint-proof";
 import { bearer, error, json, parseObject, RelayRequestError } from "./http";
@@ -12,6 +13,12 @@ const maxSockets = 64;
 const maxOutstandingBytes = 256 * 1024;
 const maxOutstandingFrames = 24;
 const maxPayload = 64 * 1024;
+const maxRouterRequests = 128;
+const maxQueuedFrames = 64;
+const maxQueuedControlsPerSocket = maxOutstandingFrames + 8;
+const maxQueuedSuspensions = 4;
+const maxStorageRequests = 8;
+const storageRequestTimeout = 5_000;
 
 type Endpoint = { id: string; signing_key: string; kind: "client" | "server"; relay_enabled: number; revision: number };
 type State = { anchor: string | null; suspended: number; last_contact: number | null; grace_deadline: number | null };
@@ -28,8 +35,15 @@ type Socket = {
 
 type Challenge = { endpoint_id: string; purpose: string; expires_at: number };
 type ConnectTicket = { endpoint_id: string; expires_at: number };
-export type EndpointPurpose = "genesis" | "admit" | "revoke" | "connect" | "relay-setting";
-export const purposes = new Set<EndpointPurpose>(["genesis", "admit", "revoke", "connect", "relay-setting"]);
+export type EndpointPurpose = "genesis" | "admit" | "revoke" | "connect" | "relay-setting" | "state-read" | "state-write" |
+  "inbox-enqueue" | "inbox-list" | "inbox-ack";
+export const purposes = new Set<EndpointPurpose>([
+  "genesis", "admit", "revoke", "connect", "relay-setting", "state-read", "state-write",
+  "inbox-enqueue", "inbox-list", "inbox-ack",
+]);
+
+type StorageResponse = { response: Promise<Response> };
+type StorageGuard = () => void;
 
 function idBytes(id: string): Uint8Array {
   return Uint8Array.from({ length: 32 }, (_, offset) => Number.parseInt(id.slice(offset * 2, offset * 2 + 2), 16));
@@ -42,7 +56,13 @@ function bytesId(data: Uint8Array): string {
 export class AccountRouter extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private tail: Promise<unknown> = Promise.resolve();
-  private pending = 0;
+  private pendingRequests = 0;
+  private pendingFrames = 0;
+  private readonly pendingControls = new WeakMap<WebSocket, number>();
+  private pendingSuspensions = 0;
+  private storageTail: Promise<unknown> = Promise.resolve();
+  private storagePending = 0;
+  private suspensionGeneration = 0;
   private challengeKey?: CryptoKey;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -91,15 +111,54 @@ export class AccountRouter extends DurableObject<Env> {
     `);
   }
 
-  // Durable Object events may interleave while a proof or storage check is pending.
-  // A single bounded queue orders changes and delivery across those await points.
+  // Keep membership, proofs and delivery ordered even when their admission limits differ.
   private serialize<T>(work: () => Promise<T> | T): Promise<T> {
-    if (this.pending >= 128) throw new RelayRequestError(503, "account_busy");
-    this.pending++;
-    const previous = this.tail;
-    const result = previous.then(work).finally(() => { this.pending--; });
+    const result = this.tail.then(work);
     this.tail = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  private serializeRequest<T>(work: () => Promise<T>): Promise<T | Response> {
+    if (this.pendingRequests >= maxRouterRequests) return Promise.resolve(error(503, "account_busy"));
+    this.pendingRequests++;
+    return this.serialize(work).finally(() => { this.pendingRequests--; });
+  }
+
+  private queueStorage(
+    endpoint: Endpoint, work: (guard: StorageGuard) => Promise<Response | (() => Response)>,
+  ): Response | StorageResponse {
+    if (this.storagePending >= maxStorageRequests) return error(503, "account_storage_busy");
+    this.storagePending++;
+    const generation = this.suspensionGeneration;
+    const deadline = Date.now() + storageRequestTimeout;
+    const guard = () => {
+      if (Date.now() >= deadline) throw new RelayRequestError(503, "account_storage_timeout");
+      const current = this.endpoint(endpoint.id);
+      if (!current?.relay_enabled || current.revision !== endpoint.revision ||
+          generation !== this.suspensionGeneration || !this.usable(this.state(), Date.now())) {
+        throw new RelayRequestError(401, "endpoint_unauthorized");
+      }
+    };
+    const result = this.storageTail.then(async () => {
+      try {
+        guard();
+        const response = await work(guard);
+        guard();
+        return typeof response === "function" ? response() : response;
+      } catch (cause) {
+        if (cause instanceof RelayRequestError) return error(cause.status, cause.code);
+        throw cause;
+      }
+    }).finally(() => { this.storagePending--; });
+    this.storageTail = result.then(() => undefined, () => undefined);
+
+    // D1 and R2 cannot cancel dispatched mutations. Keep their queue slots until they settle.
+    this.ctx.waitUntil(this.storageTail);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<Response>((resolve) => {
+      timer = setTimeout(() => resolve(error(503, "account_storage_timeout")), storageRequestTimeout);
+    });
+    return { response: Promise.race([result, timeout]).finally(() => clearTimeout(timer)) };
   }
 
   private state(): State {
@@ -142,7 +201,7 @@ export class AccountRouter extends DurableObject<Env> {
   }
 
   challenge(actor: string, purpose: EndpointPurpose, initialAccount: boolean): Promise<Response> {
-    return this.serialize(async () => {
+    return this.serializeRequest(async () => {
       const now = Date.now();
       const state = this.state();
       if (!this.usable(state, now)) return error(401, "endpoint_unauthorized");
@@ -161,11 +220,11 @@ export class AccountRouter extends DurableObject<Env> {
     });
   }
 
-  act(
-    origin: string, purpose: EndpointPurpose, nonce: string, signature: string,
+  async act(
+    origin: string, accountId: string, purpose: EndpointPurpose, nonce: string, signature: string,
     payload: Uint8Array<ArrayBuffer>, initialAccount: boolean,
   ): Promise<Response> {
-    return this.serialize(async () => {
+    const decision = await this.serializeRequest(async () => {
       const body = parseObject(payload);
       const actor = body.endpointId;
       if (!endpointId(actor)) return error(400, "invalid_endpoint_id");
@@ -222,6 +281,7 @@ export class AccountRouter extends DurableObject<Env> {
         if (approver?.endpoint_id !== actor) return error(403, "endpoint_approval_required");
       }
 
+      const inbox = { db: this.env.ACCOUNT_DB, control: this.env.SECURITY_CONTROL, accountId, actorId: actor };
       switch (purpose) {
         case "admit":
           return this.admit(body);
@@ -231,8 +291,28 @@ export class AccountRouter extends DurableObject<Env> {
           return this.createTicket(endpoint.id, now);
         case "relay-setting":
           return this.relaySetting(endpoint, body, state, now);
+        case "state-read":
+          return this.queueStorage(endpoint, () => readState(this.env.ACCOUNT_DB, accountId));
+        case "state-write":
+          return this.queueStorage(endpoint, (guard) => writeState(this.env.ACCOUNT_DB, accountId, body, guard));
+        case "inbox-enqueue":
+          return this.queueStorage(endpoint, (guard) => enqueueOperation(inbox, body, Date.now(), (id) => {
+            const target = this.endpoint(id);
+            return target?.kind === "server" && !!target.relay_enabled;
+          }, (id) => {
+            const issuer = this.endpoint(id);
+            return issuer?.kind === "client" && !issuer.relay_enabled;
+          }, guard));
+        case "inbox-list":
+          if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
+          return this.queueStorage(endpoint, (guard) =>
+            listOperations(inbox, body, Date.now(), (id) => !!this.endpoint(id)?.relay_enabled, guard));
+        case "inbox-ack":
+          if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
+          return this.queueStorage(endpoint, (guard) => acknowledgeOperation(inbox, body, guard));
       }
     });
+    return decision instanceof Response ? decision : decision.response;
   }
 
   private async admit(body: Record<string, unknown>): Promise<Response> {
@@ -308,6 +388,8 @@ export class AccountRouter extends DurableObject<Env> {
   }
 
   suspend(suspended: boolean): Promise<Response> {
+    if (this.pendingSuspensions >= maxQueuedSuspensions) return Promise.resolve(error(503, "account_busy"));
+    this.pendingSuspensions++;
     return this.serialize(async () => {
       if (suspended) {
         await this.ctx.storage.delete("endpoint-challenge-key");
@@ -320,13 +402,16 @@ export class AccountRouter extends DurableObject<Env> {
           this.sql.exec("DELETE FROM connect_tickets");
         }
       });
-      if (suspended) this.closeSockets(this.ctx.getWebSockets(), "relay access suspended");
+      if (suspended) {
+        this.suspensionGeneration++;
+        this.closeSockets(this.ctx.getWebSockets(), "relay access suspended");
+      }
       return json({ suspended });
-    });
+    }).finally(() => { this.pendingSuspensions--; });
   }
 
   override fetch(request: Request): Promise<Response> {
-    return this.serialize(async () => {
+    return this.serializeRequest(async () => {
       const ticket = bearer(request);
       if (!canonicalBase64(ticket, 32)) return error(401, "connect_ticket_invalid");
       const hash = await sha256(utf8(ticket));
@@ -366,6 +451,24 @@ export class AccountRouter extends DurableObject<Env> {
       this.closeSockets([webSocket], "relay frame too large", 4400);
       return;
     }
+    if (webSocket.readyState !== WebSocket.OPEN) return;
+    const control = typeof message === "string";
+    const queuedControls = this.pendingControls.get(webSocket) ?? 0;
+    if (control && queuedControls >= maxQueuedControlsPerSocket) {
+      this.closeSockets([webSocket], "relay control queue full", 4429);
+      return;
+    }
+    if (!control && this.pendingFrames >= maxQueuedFrames) {
+      const socket: Socket = webSocket.deserializeAttachment();
+      if (socket.flowControl && socket.authenticatedAt !== null && message.byteLength > 32) {
+        webSocket.send(JSON.stringify({ deferred: bytesId(new Uint8Array(message, 0, 32)) }));
+      } else {
+        this.closeSockets([webSocket], "relay frame queue full", 4429);
+      }
+      return;
+    }
+    if (control) this.pendingControls.set(webSocket, queuedControls + 1);
+    else this.pendingFrames++;
     try {
       await this.serialize(async () => {
         if (webSocket.readyState !== WebSocket.OPEN) return;
@@ -386,6 +489,9 @@ export class AccountRouter extends DurableObject<Env> {
       });
     } catch {
       this.closeSockets([webSocket], "relay frame rejected", 4400);
+    } finally {
+      if (control) this.pendingControls.set(webSocket, (this.pendingControls.get(webSocket) ?? 1) - 1);
+      else this.pendingFrames--;
     }
   }
 
