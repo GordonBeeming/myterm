@@ -22,6 +22,18 @@ enum ConnectionPhase: Equatable, Sendable {
     /// Nothing is in flight and nothing will arrive until something reconnects.
     var isDown: Bool { self == .disconnected || hasFailed }
 
+    /// The phase without a failure's message, which is safe for the diagnostics log.
+    var traceName: String {
+        switch self {
+        case .disconnected: "disconnected"
+        case .connecting: "connecting"
+        case .transportOnline: "transport"
+        case .authenticating: "authenticating"
+        case .online: "online"
+        case .failed: "failed"
+        }
+    }
+
     var title: String {
         switch self {
         case .disconnected: "Offline"
@@ -460,7 +472,32 @@ final class SceneModel {
         return state
     }
 
+    /// Records one step of attaching or detaching a terminal, with the scene state that decides
+    /// whether the pane can leave its "Attaching terminal" placeholder. The pane shows that
+    /// placeholder for exactly as long as `terminalStates` has no entry for its session.
+    func traceAttach(_ message: String, session: UUID?, _ extra: String = "") {
+        let presented: String = if case .terminal(let visible) = path.last {
+            DiagnosticsLog.short(visible.sessionID)
+        } else {
+            "none"
+        }
+        let hasState = session.map { id in terminalStates.keys.contains { $0.sessionID == id } } ?? false
+        var detail = "session=\(DiagnosticsLog.short(session)) state=\(hasState) presented=\(presented)"
+            + " legacy=\(visibleSessionOrder.count) workspace=\(workspaceVisibleSessions.count)"
+            + " phase=\(connectionPhase.traceName) conn=\(DiagnosticsLog.short(connectionID))"
+        if !extra.isEmpty { detail += " \(extra)" }
+        Task { await DiagnosticsLog.shared.record(category: "attach", message, detail: detail) }
+    }
+
+    /// A `RemoteError` case names the failure without any text from elsewhere. Other errors log
+    /// only their type, because their descriptions can carry paths or host text.
+    static func traceName(_ error: Error) -> String {
+        if let remote = error as? RemoteError { return "RemoteError.\(remote)" }
+        return String(describing: type(of: error))
+    }
+
     func cacheTerminalSurface(_ id: TerminalSurfaceID) {
+        if terminalStates[id] != nil { traceAttach("surface removed", session: id.sessionID) }
         guard let state = terminalStates.removeValue(forKey: id), state.checkpoint != nil else { return }
         state.prepareForReattachment()
         recentTerminalStates[id] = state
@@ -531,6 +568,7 @@ final class SceneModel {
         connectionID = nil
         hasFreshProjection = false
         disableAllInput()
+        traceAttach("connecting: clearing all surfaces", session: nil)
         for id in Array(terminalStates.keys) { cacheTerminalSurface(id) }
         terminalStates.removeAll()
         visibleSessionOrder.removeAll()
@@ -779,7 +817,10 @@ final class SceneModel {
     private func attachLocked(_ route: TerminalRoute,
                               requestingFreshCheckpoint: Bool,
                               usesLegacyVisibility: Bool) async {
+        traceAttach("attach start", session: route.sessionID,
+                    "legacyVisibility=\(usesLegacyVisibility) fresh=\(requestingFreshCheckpoint)")
         guard route.connectionID == selectedConnectionID else {
+            traceAttach("attach refused: wrong peer", session: route.sessionID)
             errorMessage = RemoteError.wrongPeer.localizedDescription
             return
         }
@@ -807,8 +848,13 @@ final class SceneModel {
             terminalStates[route.id] = state
             state.clearRestoreFailure()
             armRestoreDeadline(for: route)
+            traceAttach("attach sending", session: route.sessionID)
             try await connection.attach(route, requestingFreshCheckpoint: requestingFreshCheckpoint)
-        } catch { errorMessage = error.localizedDescription }
+            traceAttach("attach sent", session: route.sessionID)
+        } catch {
+            traceAttach("attach failed", session: route.sessionID, "error=\(Self.traceName(error))")
+            errorMessage = error.localizedDescription
+        }
     }
 
     var configuredWorkspaceTerminalIDs: Set<TerminalSurfaceID> {
@@ -844,6 +890,8 @@ final class SceneModel {
             await detachWorkspaceTerminal(id, revision: revision)
             guard workspaceVisibilityGeneration == revision else { return }
         }
+        traceAttach("workspace panes configured", session: nil,
+                    "panes=\(unique.count) removed=\(removed.count)")
         for route in unique.values {
             guard workspaceVisibilityGeneration == revision,
                   workspaceVisibleSessions.contains(route.id) else { return }
@@ -901,14 +949,23 @@ final class SceneModel {
         // "Restoring terminal…" for ever with no Retry, which is the case this is meant to catch.
         state.clearRestoreFailure()
         armRestoreDeadline(for: route)
+        traceAttach("workspace attach sending", session: route.sessionID)
         do {
             guard let connection else { throw RemoteError.disconnected }
             try await connection.attach(route)
-        } catch { errorMessage = error.localizedDescription }
+        } catch {
+            traceAttach("workspace attach failed", session: route.sessionID,
+                        "error=\(Self.traceName(error))")
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func detachWorkspaceTerminal(_ id: TerminalSurfaceID, revision: UUID) async {
-        guard !visibleSessionOrder.contains(id) else { return }
+        guard !visibleSessionOrder.contains(id) else {
+            traceAttach("workspace detach skipped: shown by a terminal screen", session: id.sessionID)
+            return
+        }
+        traceAttach("workspace detach", session: id.sessionID)
         cancelLeaseRenewal(for: id)
         let state = terminalStates[id]
         if let connection, let route = state?.route {
@@ -992,7 +1049,11 @@ final class SceneModel {
 
     private func detachLocked(_ route: TerminalRoute) async {
         visibleSessionOrder.removeAll { $0 == route.id }
-        if workspaceVisibleSessions.contains(route.id) { return }
+        if workspaceVisibleSessions.contains(route.id) {
+            traceAttach("detach skipped: shown in a workspace pane", session: route.sessionID)
+            return
+        }
+        traceAttach("detach", session: route.sessionID)
         cancelLeaseRenewal(for: route.id)
         guard let connection else {
             cacheTerminalSurface(route.id)
@@ -1009,9 +1070,16 @@ final class SceneModel {
     private func withWorkspaceVisibilityLock(
         _ operation: () async -> Void
     ) async {
-        guard await workspaceVisibilityGate.acquire() else { return }
+        guard await workspaceVisibilityGate.acquire() else {
+            traceAttach("visibility lock abandoned: task cancelled while queued", session: nil)
+            return
+        }
         // `operation` never throws, so control always reaches the release below.
-        if !Task.isCancelled { await operation() }
+        if !Task.isCancelled {
+            await operation()
+        } else {
+            traceAttach("visibility lock skipped: task cancelled", session: nil)
+        }
         await workspaceVisibilityGate.release()
     }
 
@@ -1055,6 +1123,8 @@ final class SceneModel {
             guard case .terminal(let visible) = path.last else { return false }
             return visible.id == id || secondaryTerminal?.id == id
         }
+        traceAttach("screen disappeared", session: route.sessionID,
+                    "stillPresented=\(isCurrentlyPresented(route.id))")
         if !isCurrentlyPresented(route.id) { await detach(route) }
         if let secondary, !isCurrentlyPresented(secondary.id) { await detach(secondary) }
     }
@@ -1193,6 +1263,7 @@ final class SceneModel {
             await reconcileRoutes(in: projection)
             resolveNotification(in: projection)
         case .checkpoint(let route, let checkpoint):
+            traceAttach("checkpoint received", session: route.sessionID, "bytes=\(checkpoint.bytes.count)")
             let state = terminalStates[route.id] ?? restoredTerminalState(for: route)
             terminalStates[route.id] = state
             state.route = route
@@ -1512,7 +1583,10 @@ final class SceneModel {
             if secondaryTerminal?.id == updated.id { secondaryTerminal = updated }
         }
         if !removed.isEmpty {
-            for id in removed { terminalStates.removeValue(forKey: id) }
+            for id in removed {
+                traceAttach("surface removed: session gone from the Mac", session: id.sessionID)
+                terminalStates.removeValue(forKey: id)
+            }
             visibleSessionOrder.removeAll { removed.contains($0) }
             workspaceVisibleSessions.subtract(removed)
             workspaceVisibilityGeneration = UUID()
