@@ -68,6 +68,23 @@ struct SavedConnectionID: Hashable, Sendable {
 
 extension SavedHostDescriptor {
     var connectionID: SavedConnectionID { SavedConnectionID(self) }
+
+    func serverPickerTitle(displayName: String, matching otherPairings: [SavedHostDescriptor]) -> String {
+        guard otherPairings.count > 1 else { return displayName }
+        var parts = [displayName, relay.canonicalOrigin]
+        let sameRelay = otherPairings.filter { $0.relay.canonicalOrigin == relay.canonicalOrigin }
+        if sameRelay.count > 1 {
+            if name != displayName { parts.append(name) }
+            let sameOriginalName = sameRelay.filter { $0.name == name }
+            if sameOriginalName.count > 1 {
+                parts.append(hostID.uuidString)
+                if sameOriginalName.filter({ $0.hostID == hostID }).count > 1 {
+                    parts.append(accountID.uuidString)
+                }
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
 }
 
 /// What came of sending diagnostics to the Mac.

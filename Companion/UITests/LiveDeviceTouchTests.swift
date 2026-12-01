@@ -18,12 +18,7 @@ final class LiveDeviceTouchTests: XCTestCase {
         app.launchArguments = ["-workspacePresentation", "adaptive"]
         app.launch()
         try app.openPairedServer(named: hostName)
-        let addMenu = app.buttons["Add folder or workspace"].firstMatch
-        XCTAssertTrue(addMenu.waitForExistence(timeout: 20), "Host must complete its encrypted connection")
-        addMenu.tap()
-        app.buttons["Add workspace"].tap()
-        XCTAssertTrue(app.buttons["manage-workspace"].wait(for: \.isHittable, toEqual: true, timeout: 10),
-                      "The automatically named workspace must open after creation")
+        try app.createWorkspaceAndWaitForDetail()
         let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch
         XCTAssertTrue(surface.waitForExistence(timeout: 15))
         // Typed input only reaches the shell once this device holds control.

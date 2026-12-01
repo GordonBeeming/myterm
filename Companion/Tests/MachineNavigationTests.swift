@@ -185,6 +185,29 @@ final class MachineNavigationTests: XCTestCase {
 
     // MARK: - What the list shows
 
+    func testServerPickerShowsOriginalNamesWhenAliasesCollideOnTheSameRelay() throws {
+        let office = try host(named: "Office Mac")
+        let home = try host(named: "Home Mac")
+        let pairings = [office, home]
+
+        XCTAssertEqual(office.serverPickerTitle(displayName: "Work", matching: pairings),
+                       "Work · https://relay.example.test · Office Mac")
+        XCTAssertEqual(home.serverPickerTitle(displayName: "Work", matching: pairings),
+                       "Work · https://relay.example.test · Home Mac")
+    }
+
+    func testServerPickerDistinguishesIdenticalNamesAndHostIDsAcrossAccounts() throws {
+        let hostID = UUID()
+        let first = try host(named: "Mac", hostID: hostID)
+        let second = try host(named: "Mac", hostID: hostID)
+        let pairings = [first, second]
+
+        let titles = pairings.map { $0.serverPickerTitle(displayName: "Mac", matching: pairings) }
+        XCTAssertEqual(Set(titles).count, 2)
+        XCTAssertTrue(titles[0].hasSuffix(first.accountID.uuidString))
+        XCTAssertTrue(titles[1].hasSuffix(second.accountID.uuidString))
+    }
+
     @MainActor
     func testServicesPublishAnAliasSoTheListRedraws() throws {
         let suiteName = "MachineNavigationTests.\(UUID().uuidString)"

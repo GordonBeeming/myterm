@@ -42,6 +42,7 @@ struct WorkspaceDetail: View {
                             scene.sheet = .workspaceActions(workspace.id.rawValue)
                         }
                         .accessibilityIdentifier("manage-workspace")
+                        .accessibilityValue(workspace.title)
                     }
                 }
             } else {

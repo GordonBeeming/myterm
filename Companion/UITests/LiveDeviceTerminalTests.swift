@@ -11,12 +11,7 @@ final class LiveDeviceTerminalTests: XCTestCase {
         app.launch()
         let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
         try app.openPairedServer(named: hostName)
-        let addMenu = app.buttons["Add folder or workspace"].firstMatch
-        XCTAssertTrue(addMenu.waitForExistence(timeout: 20), "Host must complete its encrypted connection")
-        addMenu.tap()
-        app.buttons["Add workspace"].tap()
-        XCTAssertTrue(app.buttons["manage-workspace"].wait(for: \.isHittable, toEqual: true, timeout: 10),
-                      "Creation must reveal the workspace detail controls from the inbox")
+        try app.createWorkspaceAndWaitForDetail()
         let createdWorkspace = XCTAttachment(screenshot: app.screenshot())
         createdWorkspace.name = "live-created-workspace-opened-from-inbox"
         createdWorkspace.lifetime = .keepAlways

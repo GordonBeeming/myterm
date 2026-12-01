@@ -516,8 +516,7 @@ private struct WorkspaceColumn: View {
                 Section("Switch server") {
                     ForEach(hosts, id: \.connectionID) { host in
                         let name = services.displayName(for: host)
-                        let title = names[name, default: []].count > 1
-                            ? "\(name) · \(host.relay.canonicalOrigin)" : name
+                        let title = host.serverPickerTitle(displayName: name, matching: names[name, default: []])
                         Button {
                             selectConnection(host.connectionID)
                         } label: {
