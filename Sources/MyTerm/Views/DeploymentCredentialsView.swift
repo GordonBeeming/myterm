@@ -9,6 +9,7 @@ struct DeploymentCredentialsView: View {
     let reference: CompanionAuthReference
 
     @State private var account: DeploymentCredentialAccount?
+    @State private var latestRefreshID: UUID?
     @State private var lifetimeDays = "30"
     @State private var isBusy = false
     @State private var loadError: String?
@@ -149,13 +150,16 @@ struct DeploymentCredentialsView: View {
     }
 
     private func refresh() async {
+        guard !Task.isCancelled else { return }
+        let refreshID = UUID()
+        latestRefreshID = refreshID
         do {
             let latest = try await companion.deploymentCredentials(for: reference)
-            try Task.checkCancellation()
+            guard !Task.isCancelled, latestRefreshID == refreshID else { return }
             account = latest
             loadError = nil
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, latestRefreshID == refreshID else { return }
             loadError = error.localizedDescription
         }
     }
