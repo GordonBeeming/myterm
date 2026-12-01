@@ -150,11 +150,12 @@ enum MachineAutoSelection: Equatable {
     case showTheList
     case select(SavedConnectionID)
 
-    /// Starring is the opt-in to skipping the list: one Mac reachable is not enough on its own,
-    /// because the list is also where renaming, starring and pairing live.
+    /// A sole pairing needs no choice. With several pairings, keep the existing shortcut for a
+    /// starred Mac when it is the only one reachable.
     static func choice(hosts: [SavedHostDescriptor],
                        statuses: [SavedConnectionID: ConnectionPhase],
                        isStarred: (SavedConnectionID) -> Bool) -> MachineAutoSelection {
+        if hosts.count == 1, let host = hosts.first { return .select(host.connectionID) }
         // Mid-refresh one host can be online while the rest are still connecting, which reads as
         // "the only one reachable" and is not the same thing.
         for host in hosts {

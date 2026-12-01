@@ -18,7 +18,11 @@ enum MachineUITestFixture {
         host(relay: prodRelay, hostID: fixtureUUID(0x02), name: "pikachu")
     ].compactMap { $0 }
 
-    static let workspaceSidebar: RemoteWorkspaceProjection = {
+    static func workspaceSidebar(for hostID: UUID) -> RemoteWorkspaceProjection {
+        hostID == fixtureUUID(0x02) ? workspaceSidebar : RemoteWorkspaceProjection(folders: [], workspaces: [])
+    }
+
+    private static let workspaceSidebar: RemoteWorkspaceProjection = {
         let folderID = WorkspaceFolderID(rawValue: fixtureUUID(0x30))
         let tab = RemoteTabProjection(id: TabID(rawValue: fixtureUUID(0x40)),
                                       title: "Build", kind: .terminal,

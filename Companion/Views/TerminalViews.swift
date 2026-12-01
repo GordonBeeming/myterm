@@ -147,7 +147,7 @@ struct TerminalScreen: View {
             }
         }
         .background(Color.black)
-        .navigationTitle(route.title)
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if environment.usesVerticalToolbar, let state = scene.terminalStates[focusedRoute.id] {

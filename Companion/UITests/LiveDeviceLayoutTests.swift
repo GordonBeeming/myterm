@@ -14,9 +14,7 @@ final class LiveDeviceLayoutTests: XCTestCase {
         app.launchArguments = ["-workspacePresentation", "adaptive", "-showsSessionInbox", "NO"]
         app.launch()
         let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
-        let host = app.staticTexts[hostName].firstMatch
-        XCTAssertTrue(host.waitForExistence(timeout: 15))
-        host.tap()
+        try app.openPairedServer(named: hostName)
         let workspaceName = ProcessInfo.processInfo.environment["MYTERM_LIVE_WORKSPACE"] ?? "Companion Demo"
         let workspace = app.staticTexts[workspaceName].firstMatch
         XCTAssertTrue(workspace.waitForExistence(timeout: 20))

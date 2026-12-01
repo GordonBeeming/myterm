@@ -17,17 +17,12 @@ final class LiveDeviceTouchTests: XCTestCase {
         app = XCUIApplication()
         app.launchArguments = ["-workspacePresentation", "adaptive"]
         app.launch()
-        let host = app.staticTexts[hostName].firstMatch
-        XCTAssertTrue(host.waitForExistence(timeout: 15), "Paired development host must be available")
-        host.tap()
+        try app.openPairedServer(named: hostName)
         let addMenu = app.buttons["Add folder or workspace"].firstMatch
         XCTAssertTrue(addMenu.waitForExistence(timeout: 20), "Host must complete its encrypted connection")
         addMenu.tap()
         app.buttons["Add workspace"].tap()
-        let workspaceBar = app.navigationBars.matching(
-            NSPredicate(format: "identifier MATCHES %@", "^Workspace [0-9]+$")
-        ).firstMatch
-        XCTAssertTrue(workspaceBar.waitForExistence(timeout: 10),
+        XCTAssertTrue(app.buttons["manage-workspace"].wait(for: \.isHittable, toEqual: true, timeout: 10),
                       "The automatically named workspace must open after creation")
         let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch
         XCTAssertTrue(surface.waitForExistence(timeout: 15))
