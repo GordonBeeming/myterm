@@ -565,19 +565,23 @@ final class SceneStateTests: XCTestCase {
         let scene = SceneModel()
         let first = testConnection()
         let route = testTerminalRoute(connectionID: first)
+        scene.selectedConnectionID = first
         scene.selectedWorkspaceID = route.workspaceID
         scene.path = [.terminal(route)]
         scene.secondaryTerminal = route
+        scene.projection = RemoteWorkspaceProjection(folders: [], workspaces: [])
 
         scene.prepareNavigation(replacing: first, with: first)
         XCTAssertEqual(scene.path, [.terminal(route)])
         XCTAssertEqual(scene.selectedWorkspaceID, route.workspaceID)
         XCTAssertEqual(scene.secondaryTerminal, route)
+        XCTAssertNotNil(scene.projection)
 
-        scene.prepareNavigation(replacing: first, with: testConnection())
+        scene.selectedConnectionID = testConnection()
         XCTAssertTrue(scene.path.isEmpty)
         XCTAssertNil(scene.selectedWorkspaceID)
         XCTAssertNil(scene.secondaryTerminal)
+        XCTAssertNil(scene.projection)
     }
 
     func testExplicitDisconnectClearsSelectionNavigationAndSurfaces() async {

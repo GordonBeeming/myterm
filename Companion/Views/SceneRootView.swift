@@ -4,19 +4,11 @@ import MyTermUI
 import SwiftUI
 
 struct SceneRootView: View {
-    private static let legacyMachineColumnCollapsed: Bool? = {
-        guard UserDefaults.standard.object(forKey: "machineColumnCollapsed") != nil else { return nil }
-        return UserDefaults.standard.bool(forKey: "machineColumnCollapsed")
-    }()
-
     let services: CompanionServices
     @State private var scene = SceneModel()
     @State private var hasOfferedAutoSelect = false
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
-    /// Kept as the default for scenes that have no restored state. SceneStorage takes over after
-    /// that scene first records a visibility change.
-    @SceneStorage("machineColumnCollapsedForScene") private var machineColumnCollapsed =
-        Self.legacyMachineColumnCollapsed ?? false
+    @SceneStorage("workspaceSidebarCollapsed") private var workspaceSidebarCollapsed = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -92,23 +84,30 @@ struct SceneRootView: View {
             // Connection ownership stays at the scene root so changing the sidebar selection has
             // the same lifecycle in compact, expanded and multi-window layouts.
             .onChange(of: scene.selectedConnectionID) { _, connectionID in
-                preferredCompactColumn = connectionID == nil ? .sidebar : .content
+                preferredCompactColumn = .sidebar
                 guard let connectionID,
                       let host = services.savedHosts.first(where: { $0.connectionID == connectionID }) else {
-                    Task { await scene.disconnect() }
+                    Task {
+                        guard scene.selectedConnectionID == connectionID else { return }
+                        await scene.disconnect()
+                        offerAutoSelect()
+                    }
                     return
                 }
                 if UITestConfiguration.showsWorkspaceSidebarFixture {
-                    scene.projection = MachineUITestFixture.workspaceSidebar
+                    scene.projection = MachineUITestFixture.workspaceSidebar(for: host.hostID)
                     scene.connectionPhase = .online
                     return
                 }
-                Task { await scene.connect(to: host, services: services) }
+                Task {
+                    guard scene.selectedConnectionID == connectionID else { return }
+                    await scene.connect(to: host, services: services)
+                }
             }
             .onChange(of: scene.path) { _, path in
                 if !path.isEmpty { preferredCompactColumn = .detail }
             }
-            .onChange(of: services.isLoading) { _, _ in offerAutoSelect() }
+            .onChange(of: services.isLoading, initial: true) { _, _ in offerAutoSelect() }
             .onChange(of: services.hostStatuses) { _, _ in offerAutoSelect() }
             .onChange(of: services.savedHosts.map(\.connectionID)) { _, _ in offerAutoSelect() }
     }
@@ -118,29 +117,24 @@ struct SceneRootView: View {
         if scene.selectedConnectionID == nil {
             NavigationSplitView(columnVisibility: machineListColumnVisibility,
                                 preferredCompactColumn: $preferredCompactColumn) {
-                hostSidebar
+                HostSidebar(services: services, scene: scene, openConnection: selectConnection)
             } detail: {
                 ContentUnavailableView("Choose a Mac", systemImage: "desktopcomputer")
             }
         } else {
             NavigationSplitView(columnVisibility: columnVisibility,
                                 preferredCompactColumn: $preferredCompactColumn) {
-                hostSidebar
-            } content: {
-                WorkspaceColumn(services: services, scene: scene) {
-                    preferredCompactColumn = .detail
-                }
+                WorkspaceColumn(services: services, scene: scene, selectConnection: selectConnection,
+                                revealWorkspace: { preferredCompactColumn = .detail })
             } detail: {
-                DetailColumn(services: services, scene: scene)
+                DetailColumn(scene: scene)
             }
+            .navigationSplitViewStyle(.balanced)
         }
     }
 
-    private var hostSidebar: some View {
-        HostSidebar(services: services, scene: scene) { connectionID in
-            scene.selectedConnectionID = connectionID
-            preferredCompactColumn = .content
-        }
+    private func selectConnection(_ connectionID: SavedConnectionID) {
+        scene.selectedConnectionID = connectionID
     }
 
     /// Before a Mac is chosen, the sidebar is the only useful navigation surface. Keep it visible
@@ -152,29 +146,27 @@ struct SceneRootView: View {
         )
     }
 
-    /// Remembers a collapsed machine column, but only on a regular-width layout. A compact layout
+    /// Remembers a collapsed workspace sidebar on regular widths. A compact layout
     /// drives visibility to `.detailOnly` as part of ordinary push navigation, and treating that as
     /// the user collapsing the column would hide it on the next launch on a wide screen.
     private var columnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: {
                 guard horizontalSizeClass == .regular else { return .automatic }
-                return machineColumnCollapsed ? .doubleColumn : .all
+                return workspaceSidebarCollapsed ? .detailOnly : .all
             },
             set: { visibility in
-                guard horizontalSizeClass == .regular else { return }
-                machineColumnCollapsed = visibility != .all
+                guard horizontalSizeClass == .regular, visibility != .automatic else { return }
+                workspaceSidebarCollapsed = visibility == .detailOnly
             }
         )
     }
 
-    /// Skips the machine list when there is exactly one Mac to pick and it has been starred.
-    ///
-    /// Starring is the opt-in: with nothing starred, or more than one Mac reachable, the list is
-    /// still the first thing shown. Runs at most once per scene, and never over a choice already
-    /// made, so it cannot pull the user off a list they are using.
+    /// A single pairing needs no choice, including when another pairing was just removed.
+    /// With several pairings, only offer the existing starred-Mac shortcut on initial entry.
     private func offerAutoSelect() {
-        guard !hasOfferedAutoSelect, !services.isLoading, !services.savedHosts.isEmpty,
+        guard !services.isLoading, !services.savedHosts.isEmpty,
+              !hasOfferedAutoSelect || services.savedHosts.count == 1,
               scene.selectedConnectionID == nil else { return }
         switch MachineAutoSelection.choice(hosts: services.savedHosts,
                                            statuses: services.hostStatuses,
@@ -185,7 +177,7 @@ struct SceneRootView: View {
             hasOfferedAutoSelect = true
         case .select(let connectionID):
             hasOfferedAutoSelect = true
-            scene.selectedConnectionID = connectionID
+            selectConnection(connectionID)
         }
     }
 
@@ -228,8 +220,7 @@ private struct HostSidebar: View {
     }
 }
 
-/// The starred and unstarred sections in the Mac sidebar. Each row keeps an explicit open action
-/// so tapping the selected Mac can reveal the workspace column again on a compact display.
+/// The starred and unstarred sections in the initial Mac chooser.
 private struct MachineSections: View {
     let services: CompanionServices
     let scene: SceneModel
@@ -369,6 +360,7 @@ private func machineListToolbar(services: CompanionServices, scene: SceneModel) 
 private struct WorkspaceColumn: View {
     let services: CompanionServices
     let scene: SceneModel
+    let selectConnection: (SavedConnectionID) -> Void
     let revealWorkspace: () -> Void
     @State private var isCreating = false
     @AppStorage("showsSessionInbox") private var showsSessionInbox = true
@@ -401,7 +393,9 @@ private struct WorkspaceColumn: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .accessibilityIdentifier("workspace-list-reconnecting")
+                                .listRowInsets(.leading, 16)
                         }
+                        .listSectionMargins(.leading, 0)
                     }
                     ForEach(projection.folders, id: \.id) { folder in
                         let folderWorkspaces = workspacesByFolder[folder.id, default: []]
@@ -412,15 +406,27 @@ private struct WorkspaceColumn: View {
                             }
                         } header: {
                             folderHeader(folder, count: folderWorkspaces.count, isExpanded: isExpanded)
+                                .listRowInsets(.leading, 16)
                         }
+                        .listSectionMargins(.leading, 0)
                     }
-                    workspaceRows(workspacesByFolder[nil, default: []])
+                    Section {
+                        workspaceRows(workspacesByFolder[nil, default: []])
+                    }
+                    .listSectionMargins(.leading, 0)
                 }
             } else {
                 ProgressView("Loading workspaces")
             }
         }
-        .navigationTitle(showsSessionInbox && scene.projection != nil ? "Inbox" : workspaceColumnTitle)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let host = selectedHost {
+                serverMenu(for: host)
+                    .background(.bar)
+            }
+        }
         .sheet(isPresented: $showsQuickJump) {
             NavigationStack {
                 CompanionSessionNavigationView(scene: scene, inbox: false) {
@@ -447,11 +453,9 @@ private struct WorkspaceColumn: View {
                     .disabled(isCreating)
                 }
             }
-            if horizontalSizeClass == .compact {
-                ToolbarItem(placement: .bottomBar) {
-                    Button("Settings", systemImage: "gear") { scene.sheet = .settings }
-                        .accessibilityIdentifier("open-connected-settings")
-                }
+            ToolbarItem(placement: .bottomBar) {
+                Button("Settings", systemImage: "gear") { scene.sheet = .settings }
+                    .accessibilityIdentifier("open-connected-settings")
             }
         }
         .onChange(of: scene.selectedConnectionID) { _, _ in
@@ -499,12 +503,58 @@ private struct WorkspaceColumn: View {
         scene.selectedWorkspaceID = chosen
     }
 
-    private var workspaceColumnTitle: String {
-        guard let connectionID = scene.selectedConnectionID,
-              let host = services.savedHosts.first(where: { $0.connectionID == connectionID }) else {
-            return "Workspaces"
+    private var selectedHost: SavedHostDescriptor? {
+        services.savedHosts.first { $0.connectionID == scene.selectedConnectionID }
+    }
+
+    private func serverMenu(for selectedHost: SavedHostDescriptor) -> some View {
+        let hosts = services.savedHosts
+        let names = Dictionary(grouping: hosts, by: services.displayName(for:))
+        let displayName = services.displayName(for: selectedHost)
+        return Menu {
+            if hosts.count > 1 {
+                Section("Switch server") {
+                    ForEach(hosts, id: \.connectionID) { host in
+                        let name = services.displayName(for: host)
+                        let title = host.serverPickerTitle(displayName: name, matching: names[name, default: []])
+                        Button {
+                            selectConnection(host.connectionID)
+                        } label: {
+                            if host.connectionID == selectedHost.connectionID {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                }
+            }
+            Section {
+                let starred = services.isStarred(selectedHost.connectionID)
+                Button(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star") {
+                    services.setStarred(!starred, for: selectedHost.connectionID)
+                }
+                Button("Manage Mac", systemImage: "desktopcomputer") {
+                    scene.sheet = .hostActions(selectedHost.connectionID)
+                }
+                Button("Add Mac", systemImage: "plus") { scene.sheet = .addHost }
+                Button("Refresh Macs", systemImage: "arrow.clockwise") {
+                    Task { await services.refreshHostStatuses() }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(displayName).lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .font(.headline)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.horizontal, 16)
+            .contentShape(.rect)
         }
-        return services.displayName(for: host)
+        .accessibilityLabel("Server, \(displayName)")
+        .accessibilityIdentifier("server-picker")
     }
 
     private func create(workspace: Bool, folderID: WorkspaceFolderID? = nil) async {
@@ -600,11 +650,13 @@ private struct WorkspaceColumn: View {
     private func workspaceRows(_ workspaces: [RemoteWorkspaceItem]) -> some View {
         let ordered = workspaces.filter(\.isPinned) + workspaces.filter { !$0.isPinned }
         return ForEach(ordered, id: \.id) { workspace in
-            CompanionWorkspaceRow(workspace: workspace)
-                .tag(workspace.id.rawValue)
-                .contextMenu {
-                    Button("Manage workspace") { scene.sheet = .workspaceActions(workspace.id.rawValue) }
-                }
+            NavigationLink(value: workspace.id.rawValue) {
+                CompanionWorkspaceRow(workspace: workspace)
+            }
+            .listRowInsets(.leading, workspace.folderID == nil ? 16 : 28)
+            .contextMenu {
+                Button("Manage workspace") { scene.sheet = .workspaceActions(workspace.id.rawValue) }
+            }
         }
     }
 }
@@ -657,12 +709,10 @@ private struct CompanionWorkspaceRow: View {
                     .padding(.vertical, -4)
             }
         }
-        .padding(.leading, workspace.folderID == nil ? 0 : 20)
     }
 }
 
 private struct DetailColumn: View {
-    let services: CompanionServices
     let scene: SceneModel
 
     var body: some View {

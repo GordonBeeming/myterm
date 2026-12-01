@@ -83,7 +83,7 @@ final class MachineNavigationTests: XCTestCase {
         XCTAssertEqual(choice, .select(starred.connectionID))
     }
 
-    func testOneReachableMacThatIsNotStarredStillShowsTheList() throws {
+    func testOneReachableMacThatIsNotStarredOpensWithoutAsking() throws {
         let only = try host(named: "blastoise")
 
         let choice = MachineAutoSelection.choice(
@@ -92,8 +92,7 @@ final class MachineNavigationTests: XCTestCase {
             isStarred: { _ in false }
         )
 
-        XCTAssertEqual(choice, .showTheList,
-                       "Starring is the opt-in; being the only Mac online is not consent")
+        XCTAssertEqual(choice, .select(only.connectionID))
     }
 
     func testTwoReachableMacsShowTheListEvenWhenOneIsStarred() throws {
@@ -109,13 +108,26 @@ final class MachineNavigationTests: XCTestCase {
         XCTAssertEqual(choice, .showTheList)
     }
 
-    func testAStarredMacThatIsOfflineShowsTheList() throws {
-        let starred = try host(named: "blastoise")
+    func testSingleMacOpensBeforeItsStatusIsKnown() throws {
+        let only = try host(named: "blastoise")
 
         let choice = MachineAutoSelection.choice(
-            hosts: [starred],
-            statuses: [starred.connectionID: .failed("no route")],
-            isStarred: { _ in true }
+            hosts: [only],
+            statuses: [:],
+            isStarred: { _ in false }
+        )
+
+        XCTAssertEqual(choice, .select(only.connectionID))
+    }
+
+    func testOneReachableUnstarredMacAmongSeveralStillShowsTheList() throws {
+        let reachable = try host(named: "blastoise")
+        let offline = try host(named: "pikachu")
+
+        let choice = MachineAutoSelection.choice(
+            hosts: [reachable, offline],
+            statuses: [reachable.connectionID: .online, offline.connectionID: .disconnected],
+            isStarred: { _ in false }
         )
 
         XCTAssertEqual(choice, .showTheList)
@@ -172,6 +184,29 @@ final class MachineNavigationTests: XCTestCase {
     }
 
     // MARK: - What the list shows
+
+    func testServerPickerShowsOriginalNamesWhenAliasesCollideOnTheSameRelay() throws {
+        let office = try host(named: "Office Mac")
+        let home = try host(named: "Home Mac")
+        let pairings = [office, home]
+
+        XCTAssertEqual(office.serverPickerTitle(displayName: "Work", matching: pairings),
+                       "Work · https://relay.example.test · Office Mac")
+        XCTAssertEqual(home.serverPickerTitle(displayName: "Work", matching: pairings),
+                       "Work · https://relay.example.test · Home Mac")
+    }
+
+    func testServerPickerDistinguishesIdenticalNamesAndHostIDsAcrossAccounts() throws {
+        let hostID = UUID()
+        let first = try host(named: "Mac", hostID: hostID)
+        let second = try host(named: "Mac", hostID: hostID)
+        let pairings = [first, second]
+
+        let titles = pairings.map { $0.serverPickerTitle(displayName: "Mac", matching: pairings) }
+        XCTAssertEqual(Set(titles).count, 2)
+        XCTAssertTrue(titles[0].hasSuffix(first.accountID.uuidString))
+        XCTAssertTrue(titles[1].hasSuffix(second.accountID.uuidString))
+    }
 
     @MainActor
     func testServicesPublishAnAliasSoTheListRedraws() throws {

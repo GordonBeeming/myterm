@@ -68,6 +68,23 @@ struct SavedConnectionID: Hashable, Sendable {
 
 extension SavedHostDescriptor {
     var connectionID: SavedConnectionID { SavedConnectionID(self) }
+
+    func serverPickerTitle(displayName: String, matching otherPairings: [SavedHostDescriptor]) -> String {
+        guard otherPairings.count > 1 else { return displayName }
+        var parts = [displayName, relay.canonicalOrigin]
+        let sameRelay = otherPairings.filter { $0.relay.canonicalOrigin == relay.canonicalOrigin }
+        if sameRelay.count > 1 {
+            if name != displayName { parts.append(name) }
+            let sameOriginalName = sameRelay.filter { $0.name == name }
+            if sameOriginalName.count > 1 {
+                parts.append(hostID.uuidString)
+                if sameOriginalName.filter({ $0.hostID == hostID }).count > 1 {
+                    parts.append(accountID.uuidString)
+                }
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
 }
 
 /// What came of sending diagnostics to the Mac.
@@ -150,11 +167,12 @@ enum MachineAutoSelection: Equatable {
     case showTheList
     case select(SavedConnectionID)
 
-    /// Starring is the opt-in to skipping the list: one Mac reachable is not enough on its own,
-    /// because the list is also where renaming, starring and pairing live.
+    /// A sole pairing needs no choice. With several pairings, keep the existing shortcut for a
+    /// starred Mac when it is the only one reachable.
     static func choice(hosts: [SavedHostDescriptor],
                        statuses: [SavedConnectionID: ConnectionPhase],
                        isStarred: (SavedConnectionID) -> Bool) -> MachineAutoSelection {
+        if hosts.count == 1, let host = hosts.first { return .select(host.connectionID) }
         // Mid-refresh one host can be online while the rest are still connecting, which reads as
         // "the only one reachable" and is not the same thing.
         for host in hosts {
@@ -406,7 +424,19 @@ final class SceneModel {
         return dismissedInboxRows[connection]?[tab.id]?.applies(to: tab) == true
     }
     var sheet: CompanionSheet?
-    var selectedConnectionID: SavedConnectionID?
+    var selectedConnectionID: SavedConnectionID? {
+        didSet {
+            guard oldValue != selectedConnectionID else { return }
+            // SwiftUI starts the replacement connection after observing this change. Fence the
+            // previous server's events now so they can't repopulate the next server's workspace list.
+            connectionGeneration = UUID()
+            eventTask?.cancel()
+            reconnectTask?.cancel()
+            if let selectedConnectionID {
+                prepareNavigation(replacing: oldValue, with: selectedConnectionID)
+            }
+        }
+    }
     var selectedHostID: UUID? { selectedConnectionID?.hostID }
     var selectedWorkspaceID: UUID?
     var secondaryTerminal: TerminalRoute?
@@ -506,6 +536,7 @@ final class SceneModel {
 
     func connect(to host: SavedHostDescriptor, services: CompanionServices,
                  resetBackoff: Bool = true) async {
+        guard selectedConnectionID == nil || selectedConnectionID == host.connectionID else { return }
         if resetBackoff {
             reconnectAttempt = 0
             retryingSince = nil
@@ -584,7 +615,7 @@ final class SceneModel {
     }
 
     func disconnect(ifConnectedTo connectionID: SavedConnectionID) async {
-        guard activeHost?.connectionID == connectionID || selectedConnectionID == connectionID else { return }
+        guard (selectedConnectionID ?? activeHost?.connectionID) == connectionID else { return }
         await disconnect()
     }
 
@@ -597,6 +628,7 @@ final class SceneModel {
         // Another Mac's workspaces are not a stale view of this one's, they are the wrong list, and
         // a tap on one would name a workspace the new host has never heard of.
         projection = nil
+        hasFreshProjection = false
     }
 
     func clearSelectionAndNavigation() {
@@ -1197,6 +1229,7 @@ final class SceneModel {
                 TerminalDraftStore.shared.pruneClosedTerminals(for: connectionID, projection: projection)
             }
             await reconcileRoutes(in: projection)
+            guard connectionGeneration == generation else { return }
             resolveNotification(in: projection)
         case .checkpoint(let route, let checkpoint):
             let state = terminalStates[route.id] ?? restoredTerminalState(for: route)

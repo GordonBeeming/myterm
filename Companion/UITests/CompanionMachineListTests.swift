@@ -38,27 +38,32 @@ final class CompanionMachineListTests: XCTestCase {
 
     /// Choosing a Mac has to advance the collapsed split view to that Mac's workspace column.
     @MainActor
-    func testChoosingAMacLeavesTheMachineList() {
-        let app = launch()
+    func testChoosingAMacReplacesTheListWithTheServerPicker() {
+        let app = launchWorkspaceSidebarFixture()
         XCTAssertTrue(app.staticTexts["Macs"].waitForExistence(timeout: 5))
 
         app.staticTexts["pikachu"].tap()
 
-        // The fixture never reaches a relay, so the Mac reads as unreachable. What matters is that
-        // the screen is about that Mac rather than the list of them.
-        XCTAssertTrue(app.navigationBars["pikachu"].waitForExistence(timeout: 5),
-                      "Selecting a Mac must open it, not return to the list")
+        let picker = app.buttons["server-picker"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        XCTAssertEqual(picker.label, "Server, pikachu")
+        XCTAssertFalse(app.navigationBars["Macs"].exists)
+        let folder = app.buttons["workspace-folder-7C4D2A91-0000-4000-8000-000000000030"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 5))
         attachScreenshot(app, name: "machine-chosen")
+
+        picker.tap()
+        let other = app.buttons["blastoise · https://relay-dev.example.test"]
+        XCTAssertTrue(other.waitForExistence(timeout: 5))
+        other.tap()
+        XCTAssertTrue(picker.wait(for: \.label, toEqual: "Server, blastoise", timeout: 5))
+        XCTAssertTrue(folder.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.navigationBars["Macs"].exists)
     }
 
     @MainActor
     func testWorkspaceSidebarShowsDesktopDetailsAndCollapsesFolders() {
-        let app = XCUIApplication()
-        app.launchArguments = [
-            "-MyTermUITestIsolated", "1", "-MyTermUITestMachineFixture", "1",
-            "-MyTermUITestWorkspaceSidebarFixture", "1", "-showsSessionInbox", "NO"
-        ]
-        app.launch()
+        let app = launchWorkspaceSidebarFixture()
         let mac = app.staticTexts["pikachu"]
         XCTAssertTrue(mac.waitForExistence(timeout: 5))
         mac.tap()
@@ -80,6 +85,39 @@ final class CompanionMachineListTests: XCTestCase {
         XCTAssertTrue(scratch.exists)
         folder.tap()
         XCTAssertTrue(workspace.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testRegularWidthSidebarToggleHidesAndRestoresWorkspaces() throws {
+        let app = launchWorkspaceSidebarFixture()
+        guard try regularWidthAvailable(in: app, marker: app.staticTexts["Choose a Mac"]) else { return }
+        app.staticTexts["pikachu"].tap()
+
+        let picker = app.buttons["server-picker"]
+        guard picker.waitForExistence(timeout: 5) else {
+            return XCTFail("The workspaces sidebar must be present when opening a server.")
+        }
+        let workspace = app.descendants(matching: .any)["workspace-7C4D2A91-0000-4000-8000-000000000032"]
+        XCTAssertTrue(workspace.exists)
+        workspace.tap()
+        let detail = app.buttons["manage-workspace"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 5))
+
+        let sidebarToggle = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS[c] %@ OR identifier CONTAINS[c] %@", "sidebar", "sidebar"
+        )).firstMatch
+        XCTAssertTrue(sidebarToggle.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        sidebarToggle.tap()
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(detail.isHittable)
+        attachScreenshot(app, name: "workspace-sidebar-collapsed")
+
+        XCTAssertTrue(sidebarToggle.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        sidebarToggle.tap()
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        XCTAssertTrue(workspace.exists)
+        XCTAssertTrue(detail.isHittable)
+        attachScreenshot(app, name: "workspace-sidebar-expanded")
     }
 
     @MainActor
@@ -194,6 +232,17 @@ final class CompanionMachineListTests: XCTestCase {
     }
 
     @MainActor
+    private func launchWorkspaceSidebarFixture() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-MyTermUITestIsolated", "1", "-MyTermUITestMachineFixture", "1",
+            "-MyTermUITestWorkspaceSidebarFixture", "1", "-showsSessionInbox", "NO"
+        ]
+        app.launch()
+        return app
+    }
+
+    @MainActor
     private func launch() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-MyTermUITestIsolated", "1", "-MyTermUITestMachineFixture", "1"]
@@ -219,5 +268,50 @@ final class CompanionMachineListTests: XCTestCase {
             return false
         }
         throw XCTSkip("This test requires a regular-width destination.")
+    }
+}
+
+extension XCUIApplication {
+    @MainActor
+    func createWorkspaceAndWaitForDetail() throws {
+        let addMenu = buttons["Add folder or workspace"].firstMatch
+        let isConnected = addMenu.wait(for: \.isHittable, toEqual: true, timeout: 20)
+        _ = try XCTUnwrap(isConnected ? addMenu : nil, "The server must connect before creating a workspace.")
+        let currentDetail = buttons["manage-workspace"].firstMatch
+        let previousTitle = currentDetail.exists ? currentDetail.value as? String : nil
+        addMenu.tap()
+        buttons["Add workspace"].tap()
+        let opened = buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value MATCHES %@ AND value != %@",
+            "manage-workspace", "^Workspace [0-9]+$", previousTitle ?? ""
+        )).firstMatch
+        let didOpen = opened.wait(for: \.isHittable, toEqual: true, timeout: 10)
+        _ = try XCTUnwrap(didOpen ? opened : nil, "Creation must open the new workspace detail.")
+    }
+
+    @MainActor
+    func openPairedServer(named name: String) throws {
+        let serverPicker = buttons["server-picker"]
+        let serverRow = staticTexts[name].firstMatch
+        let serverLabel = "Server, \(name)"
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            serverPicker.isHittable || serverRow.isHittable
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)
+
+        if serverPicker.isHittable {
+            if serverPicker.label == serverLabel { return }
+            serverPicker.tap()
+            let selection = buttons.matching(NSPredicate(
+                format: "label == %@ OR label BEGINSWITH %@", name, "\(name) · "
+            )).firstMatch
+            try XCTUnwrap(selection.waitForExistence(timeout: 5) ? selection : nil,
+                          "The paired server must be in the picker.").tap()
+        } else {
+            try XCTUnwrap(serverRow.isHittable ? serverRow : nil,
+                          "The paired server must be in the chooser.").tap()
+        }
+
+        XCTAssertTrue(serverPicker.wait(for: \.label, toEqual: serverLabel, timeout: 10))
     }
 }

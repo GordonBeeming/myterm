@@ -238,8 +238,10 @@ struct HostActionsView: View {
                         }
                         Button("Remove pairing", role: .destructive) {
                             Task {
-                                await scene.disconnect(ifConnectedTo: host.connectionID)
                                 await services.remove(host)
+                                guard !services.savedHosts.contains(where: { $0.connectionID == host.connectionID })
+                                else { return }
+                                await scene.disconnect(ifConnectedTo: host.connectionID)
                                 if !services.savedHosts.contains(where: { $0.hostID == host.hostID }) {
                                     await scene.browserProfileStores.removeStores(hostID: host.hostID)
                                 }

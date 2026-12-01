@@ -10,29 +10,12 @@ final class LiveDeviceTerminalTests: XCTestCase {
         app.launchArguments = ["-workspacePresentation", "adaptive", "-showsSessionInbox", "YES"]
         app.launch()
         let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
-        let host = app.staticTexts[hostName].firstMatch
-        XCTAssertTrue(host.waitForExistence(timeout: 15), "Paired development host must be available")
-        host.tap()
-        let addMenu = app.buttons["Add folder or workspace"].firstMatch
-        XCTAssertTrue(addMenu.waitForExistence(timeout: 20), "Host must complete its encrypted connection")
-        addMenu.tap()
-        app.buttons["Add workspace"].tap()
-        let workspaceBar = app.navigationBars.matching(
-            NSPredicate(format: "identifier MATCHES %@", "^Workspace [0-9]+$")
-        ).firstMatch
-        guard workspaceBar.waitForExistence(timeout: 10) else {
-            XCTFail("The automatically named workspace must open after creation from the session inbox")
-            return
-        }
-        XCTAssertTrue(app.buttons["manage-workspace"].waitForExistence(timeout: 5),
-                      "Creation must reveal the workspace detail controls, not only add an inbox row")
+        try app.openPairedServer(named: hostName)
+        try app.createWorkspaceAndWaitForDetail()
         let createdWorkspace = XCTAttachment(screenshot: app.screenshot())
         createdWorkspace.name = "live-created-workspace-opened-from-inbox"
         createdWorkspace.lifetime = .keepAlways
         add(createdWorkspace)
-        let name = workspaceBar.identifier
-        XCTAssertFalse(app.navigationBars.buttons[name].exists,
-                       "Workspace creation must not push another copy of its own detail page")
         let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch
         XCTAssertTrue(surface.waitForExistence(timeout: 15))
         let requestControl = app.buttons["Request control"].firstMatch

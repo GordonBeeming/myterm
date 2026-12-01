@@ -23,6 +23,7 @@ struct WorkspaceDetail: View {
                         // carries them in each pane's own menu, where the pane they affect is the
                         // one on screen rather than whichever happens to be first.
                         terminalList(workspace)
+                            .navigationTitle(workspace.title)
                             .toolbar {
                                 ToolbarItemGroup(placement: .primaryAction) {
                                     Button("New terminal", systemImage: "plus.rectangle.on.rectangle") {
@@ -35,13 +36,13 @@ struct WorkspaceDetail: View {
                             }
                     }
                 }
-                .navigationTitle(workspace.title)
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
                         Button("Manage workspace", systemImage: "folder.badge.gearshape") {
                             scene.sheet = .workspaceActions(workspace.id.rawValue)
                         }
                         .accessibilityIdentifier("manage-workspace")
+                        .accessibilityValue(workspace.title)
                     }
                 }
             } else {
@@ -195,14 +196,15 @@ struct BrowserMetadataView: View {
     @State private var tabIndex = 0
 
     var body: some View {
-        RemoteBrowserView(scene: scene, route: route) {
-            // Given its own place in the header when there is no toolbar to put it in.
-            embedded ? AnyView(browserActions.labelStyle(.iconOnly)) : AnyView(EmptyView())
-        }
-            .id(route)
-        .navigationTitle(embedded ? (scene.projection?.workspaces.first { $0.id.rawValue == route.workspaceID }?.title ?? "Workspace") : route.title)
-        .toolbar {
-            if !embedded { browserActions }
+        Group {
+            if embedded {
+                browser
+            } else {
+                browser
+                    .navigationTitle("")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { browserActions }
+            }
         }
         .alert("Close active browser tab?", isPresented: Binding(
             get: { closeConfirmation != nil }, set: { if !$0 { closeConfirmation = nil } }
@@ -214,6 +216,13 @@ struct BrowserMetadataView: View {
         } message: { prompt in
             Text("These processes are still running: \(prompt.processNames.joined(separator: ", ")).")
         }
+    }
+
+    private var browser: some View {
+        RemoteBrowserView(scene: scene, route: route) {
+            embedded ? AnyView(browserActions.labelStyle(.iconOnly)) : AnyView(EmptyView())
+        }
+        .id(route)
     }
 
     private var browserActions: some View {
@@ -273,6 +282,7 @@ struct BrowserMetadataView: View {
                         groupID: route.groupID, tabID: route.tabID)
     }
 }
+
 
 struct WorkspaceActionsView: View {
     let scene: SceneModel

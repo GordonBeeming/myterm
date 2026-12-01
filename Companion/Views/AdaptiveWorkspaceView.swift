@@ -94,7 +94,7 @@ struct AdaptiveWorkspaceView: View {
                                        description: Text("Create a terminal in this workspace."))
             }
         }
-        .navigationTitle(workspace.title)
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if #available(iOS 27.1, *), usesVerticalToolbar, !workspace.groups.isEmpty {
