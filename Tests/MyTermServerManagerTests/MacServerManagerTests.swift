@@ -5,6 +5,25 @@ import XCTest
 @testable import MyTermUpdating
 
 final class MacServerManagerTests: XCTestCase {
+    func testBundledStartupPreparesPermissionIdentityWithoutARecoveryJournal() throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let server = BundledMacServer(namespace: namespace)
+        var preparations = 0
+
+        XCTAssertNil(try server.recover(preparingPermissionIdentity: { preparations += 1 }))
+
+        XCTAssertEqual(preparations, 1)
+    }
+
+    func testSignedServerPermissionBundleIsTrustedForInstallation() throws {
+        guard let path = ProcessInfo.processInfo.environment["MYTERM_SIGNED_PERMISSION_BUNDLE_TEST_PATH"] else {
+            throw XCTSkip("Set MYTERM_SIGNED_PERMISSION_BUNDLE_TEST_PATH to a Developer ID-signed MyTerm permission bundle.")
+        }
+        let bundle = URL(fileURLWithPath: path, isDirectory: true)
+        XCTAssertTrue(MacServerPermissionIdentity.isTrustedBundle(bundle))
+        XCTAssertFalse(MacServerPermissionIdentity.isTrustedBundle(bundle.deletingLastPathComponent()))
+    }
+
     func testActivationSocketNamesMatchTheRustSessionOwner() {
         let frontend = URL(fileURLWithPath: "/tmp/profile/terminal.sock")
         XCTAssertEqual(LocalRustWorkspaceServerLocation.ownerSocket(for: frontend).path, "/tmp/profile/.o.01f06b8e9a7ba6b1")

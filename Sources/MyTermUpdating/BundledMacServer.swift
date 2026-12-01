@@ -76,7 +76,7 @@ public struct BundledMacServer: Sendable {
 
     /// Called while holding the frontend registration lock. A pending journal owns recovery.
     public func activeExecutable() throws -> URL? {
-        MacServerProvenance.preparePermissionIdentity(from: Bundle.main.bundleURL, managed: false)
+        preparePermissionIdentity()
         let paths = try paths()
         let restart = try recoverRestart(paths)
         let updater = activation(paths)
@@ -94,6 +94,12 @@ public struct BundledMacServer: Sendable {
 
     /// Recover on desktop startup even when no release check is due.
     public func recover() throws -> String? {
+        try recover(preparingPermissionIdentity: preparePermissionIdentity)
+    }
+
+    func recover(preparingPermissionIdentity: () -> Void) throws -> String? {
+        // A live frontend can satisfy every connection without running startup preparation.
+        preparingPermissionIdentity()
         let paths = try paths()
         let transaction = activation(paths)
         let current = try transaction.read()
@@ -112,6 +118,7 @@ public struct BundledMacServer: Sendable {
     }
 
     public func restartFrontend() throws -> String {
+        preparePermissionIdentity()
         let lock = try location.reserveFrontendRegistration(waiting: 5)
         defer { close(lock) }
         let paths = try paths()
@@ -141,6 +148,10 @@ public struct BundledMacServer: Sendable {
         try SessionHostSocket.prepareDirectory(paths.root)
         try updater.restartFrontend(generation, owner: owner)
         return "Local server restarted. Terminal sessions reconnect automatically."
+    }
+
+    private func preparePermissionIdentity() {
+        MacServerProvenance.preparePermissionIdentity(from: Bundle.main.bundleURL, managed: false)
     }
 
     /// The acquisition path supplies an app, and this entry point always verifies the sealed
