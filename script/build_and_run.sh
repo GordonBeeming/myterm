@@ -5,6 +5,7 @@ CHANNEL="development"
 MODE="run"
 LOCAL_RUST_TERMINAL=0
 RUST_WORKSPACES=0
+ISOLATED_RUST_WORKSPACES=0
 RUST_RELEASE_REHEARSAL=0
 
 usage() {
@@ -22,6 +23,7 @@ while (($#)); do
     --local-rust-workspaces)
       LOCAL_RUST_TERMINAL=1
       RUST_WORKSPACES=1
+      ISOLATED_RUST_WORKSPACES=1
       ;;
     --rust-release-rehearsal)
       RUST_RELEASE_REHEARSAL=1
@@ -80,6 +82,14 @@ if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
   RUST_WORKSPACES=1
 fi
 
+# The normal signed dev app shares a session owner within its existing profile.
+# The Rust server requires an Apple-issued signature for local peer authentication.
+if [[ "$CHANNEL" == "development" && "$DISTRIBUTION" == "0" && "$LOCAL_RUST_TERMINAL" == "0"
+      && "${CODESIGN_IDENTITY:-}" != "-" ]]; then
+  LOCAL_RUST_TERMINAL=1
+  RUST_WORKSPACES=1
+fi
+
 if [[ "$CHANNEL" == "production" ]]; then
   APP_NAME="myterm"
   BUNDLE_ID="com.gordonbeeming.myterm"
@@ -98,7 +108,7 @@ if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
   BUILD_ARGS+=(--scratch-path "$ROOT_DIR/.build/rust-release-rehearsal" -Xswiftc -DMYTERM_RUST_RELEASE_REHEARSAL)
 elif [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
   BUILD_ARGS+=(--scratch-path "$ROOT_DIR/.build/rust-production-workspaces")
-elif [[ "$RUST_WORKSPACES" == "1" ]]; then
+elif [[ "$ISOLATED_RUST_WORKSPACES" == "1" ]]; then
   DIST_DIR="$DIST_DIR/rust-workspaces"
 fi
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
@@ -110,7 +120,7 @@ INFO_PLIST="$APP_CONTENTS/Info.plist"
 APPLICATION_SUPPORT_DIRECTORY="${MYTERM_APPLICATION_SUPPORT_DIRECTORY:-$HOME/Library/Application Support}"
 if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
   APPLICATION_SUPPORT_DIRECTORY="${MYTERM_APPLICATION_SUPPORT_DIRECTORY:-}"
-elif [[ "$RUST_WORKSPACES" == "1" && "$CHANNEL" == "development" ]]; then
+elif [[ "$ISOLATED_RUST_WORKSPACES" == "1" ]]; then
   APPLICATION_SUPPORT_DIRECTORY="$APPLICATION_SUPPORT_DIRECTORY/MyTerm Rust Workspaces Development"
 fi
 if [[ -n "$APPLICATION_SUPPORT_DIRECTORY" ]]; then
@@ -149,6 +159,9 @@ fi
 
 if [[ "$RUST_WORKSPACES" == "1" ]]; then
   BUILD_ARGS+=(-Xswiftc -DMYTERM_RUST_WORKSPACES -Xswiftc -DMYTERM_WEZTERM_CHECKPOINT)
+fi
+if [[ "$ISOLATED_RUST_WORKSPACES" == "1" ]]; then
+  BUILD_ARGS+=(-Xswiftc -DMYTERM_ISOLATED_RUST_WORKSPACES)
 fi
 
 if [[ "$MODE" == "--print-plan" ]]; then
