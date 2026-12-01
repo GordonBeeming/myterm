@@ -34,7 +34,7 @@ The **Beta** workflow runs the macOS build gates on pushes to `main`.
 
 ```bash
 gh run list --repo GordonBeeming/myterm --workflow Beta --branch main \
-  --commit "$release_sha" --status success --json databaseId,headSha,url
+  --commit "$release_sha" --json databaseId,headSha,status,conclusion,url
 gh run view RUN_ID --repo GordonBeeming/myterm --json headBranch,headSha,conclusion,jobs
 ```
 
@@ -43,7 +43,7 @@ Confirm the run's branch is `main`, its head SHA equals `release_sha`, and its c
 - **Build & Test** succeeded, including **Build all targets** and **Run tests**.
 - **Verify App Bundle** succeeded, including **Build and verify the app bundle**. This job runs `make verify`.
 
-A run that skipped either job does not satisfy the gate. With both jobs green, proceed without running the local build or test suite. If a matching run is active, watch it. If no qualifying CI run exists, use a clean local source tree with the same Git tree as the pinned commit. Follow the git-usage skill for fetches and the session's checkout authorization rules.
+With both jobs green, proceed without running the local build or test suite. Watch a matching run that's still active and investigate any failing build gate before publishing. If main CI did not run the build gates for the pinned SHA, use a clean local source tree with the same Git tree as that commit. Follow the git-usage skill for fetches and the session's checkout authorization rules.
 
 ```bash
 swift test --parallel --num-workers 1

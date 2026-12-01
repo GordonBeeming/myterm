@@ -91,3 +91,11 @@ Serialize tests that touch the same Mac workspace or clipboard. Pair-link **Copy
 After a live touch test fails inside its mouse-reporting `cat -v` step, use the selected terminal's control lease to stop that command and restore mouse tracking before continuing. Restore changed orientation and keyboard-row preferences. Remove only test-owned disposable workspaces when cleanup is authorized; preserve user work and cached pairings.
 
 Use `.xcresult` attachments and fresh before/after screenshots as evidence. Use actual run counts, not counts embedded in a skill. An old screenshot, prior UUID or retained temporary file is not evidence of the current build. Report fixture, Simulator live-relay and physical-device evidence separately.
+
+## Test process teardown
+
+Before launch, record any existing app and server processes and booted Simulator IDs. Give disposable tests their own profile. Record the app PID, test profile, any launchd service label, and the Simulator IDs you boot. Arrange cleanup on success, failure, or cancellation.
+
+Close the app instances and panes the test opened, stop its frontends, session owners, and helpers, and shut down simulators it booted. Stop a test-owned launchd service through launchd so it cannot respawn. Check process identity and profile before stopping anything. Keep existing app instances, shared services, enrolled profiles, and simulators running when the test borrowed them.
+
+Check the process list, service registration, and Simulator state again. Once all test-owned processes and services are stopped, report completion. If teardown is blocked or Gordon asked to keep something running, report the remaining process or device and why.
