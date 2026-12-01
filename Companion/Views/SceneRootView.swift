@@ -671,7 +671,12 @@ private struct DetailColumn: View {
             WorkspaceDetail(scene: scene)
                 .navigationDestination(for: CompanionRoute.self) { route in
                     switch route {
-                    case .terminal(let route): TerminalScreen(scene: scene, route: route)
+                    // Opening another session replaces the pushed route in place, and SwiftUI can
+                    // keep the same TerminalScreen for it. Its attach task is keyed on the
+                    // connection, not the route, so the new session was never attached and the pane
+                    // stayed on "Attaching terminal". A new identity per session re-runs the attach
+                    // and lets the old screen's onDisappear detach the session it showed.
+                    case .terminal(let route): TerminalScreen(scene: scene, route: route).id(route.id)
                     case .browser(let route): BrowserMetadataView(scene: scene, route: route)
                     }
                 }
