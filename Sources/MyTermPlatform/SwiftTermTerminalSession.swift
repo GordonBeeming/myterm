@@ -2223,9 +2223,12 @@ private final class RemoteControlBannerView: NSVisualEffectView {
         let label = NSTextField(labelWithString: "Input is paused on this Mac")
         label.translatesAutoresizingMaskIntoConstraints = false
         label.textColor = .labelColor
-        let button = NSButton(title: "Take Control", target: self, action: #selector(takeControlPressed))
+        let button = NSButton(title: "Request control", target: self, action: #selector(takeControlPressed))
         button.translatesAutoresizingMaskIntoConstraints = false
         button.bezelStyle = .rounded
+        let controlHelp = "Switches input and resizing to this Mac immediately."
+        button.toolTip = controlHelp
+        button.setAccessibilityHelp(controlHelp)
         addSubview(label)
         addSubview(button)
         NSLayoutConstraint.activate([

@@ -435,6 +435,11 @@ final class SceneModel {
     private(set) var hasFreshProjection = false
     var errorMessage: String?
     var terminalStates: [TerminalSurfaceID: TerminalSurfaceState] = [:]
+
+    func terminalPreviewState(for route: TerminalRoute) -> TerminalSurfaceState? {
+        terminalStates[route.id] ?? recentTerminalStates[route.id]
+    }
+
     func composerDraft(for route: TerminalRoute) -> TerminalComposerDraft {
         TerminalDraftStore.shared.draft(for: route)
     }
@@ -1048,12 +1053,13 @@ final class SceneModel {
     }
 
     func terminalScreenDidDisappear(_ route: TerminalRoute,
-                                    secondary: TerminalRoute?) async {
+                                    secondary: TerminalRoute?,
+                                    includesSecondary: Bool = true) async {
         // Disappearance tasks can outlive their view. A former primary or secondary
         // may already be visible in the replacement screen when cleanup runs.
         func isCurrentlyPresented(_ id: TerminalSurfaceID) -> Bool {
             guard case .terminal(let visible) = path.last else { return false }
-            return visible.id == id || secondaryTerminal?.id == id
+            return visible.id == id || (includesSecondary && secondaryTerminal?.id == id)
         }
         if !isCurrentlyPresented(route.id) { await detach(route) }
         if let secondary, !isCurrentlyPresented(secondary.id) { await detach(secondary) }
@@ -1509,7 +1515,17 @@ final class SceneModel {
                 }
                 return route
             }
-            if secondaryTerminal?.id == updated.id { secondaryTerminal = updated }
+        }
+        // A compact screen remembers the secondary route after detaching its surface.
+        if let secondaryTerminal, secondaryTerminal.connectionID == selectedConnectionID {
+            let updated = terminalRoute(sessionID: secondaryTerminal.sessionID,
+                                        connectionID: secondaryTerminal.connectionID,
+                                        projection: projection)
+            self.secondaryTerminal = updated
+            if updated == nil {
+                recentTerminalStates.removeValue(forKey: secondaryTerminal.id)
+                recentTerminalOrder.removeAll { $0 == secondaryTerminal.id }
+            }
         }
         if !removed.isEmpty {
             for id in removed { terminalStates.removeValue(forKey: id) }
@@ -1519,9 +1535,6 @@ final class SceneModel {
             path.removeAll { route in
                 if case .terminal(let terminal) = route { return removed.contains(terminal.id) }
                 return false
-            }
-            if let secondaryTerminal, removed.contains(secondaryTerminal.id) {
-                self.secondaryTerminal = nil
             }
             errorMessage = "A terminal that was open here is no longer available on the Mac."
         }
@@ -1587,6 +1600,7 @@ final class TerminalSurfaceState {
     var showsHorizontalScrollHint = false
     var bracketedPasteMode = false
     @ObservationIgnored var viewport: TerminalViewportState?
+    @ObservationIgnored var lastPreviewText: String?
 
     func resumeFollowingOutput() {
         isFollowingOutput = true

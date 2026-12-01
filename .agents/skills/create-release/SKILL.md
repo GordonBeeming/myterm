@@ -23,39 +23,41 @@ Stop before publishing unless all of these are true:
   - `DEVELOPER_ID_CERTIFICATE`
   - `DEVELOPER_ID_PASSWORD`
   - `HOMEBREW_TAP_DEPLOY_KEY`
-- Local verification passes for the pinned SHA. Run the checks from a clean source tree that matches its Git tree, on any branch. Reuse passing local checks on an identical Git tree if you verified that source was clean when checked. Fetch the commit if its object is missing, following the git-usage skill. If you need a separate checkout to run tests, follow the session's checkout authorization rules.
-
-  ```bash
-  swift test --parallel
-  make verify VERSION=0.1.0 BUILD=1
-  actionlint .github/workflows/build.yml
-  shellcheck run.sh script/*.sh Resources/myterm-browser
-  ```
-
-`swift test` and `make verify` both build SwiftTerm, which compiles a `.metal` shader. Without a
-Metal compiler on the machine they fail at `unable to spawn process 'metal'`. Command Line Tools
-alone do not provide one: Metal ships as a separate Xcode component, so the fix is a full Xcode
-install plus `xcodebuild -downloadComponent MetalToolchain`. `actionlint` and `shellcheck` are
-unaffected and must still pass.
-
-When the Metal toolchain is missing, both build gates may run on CI instead, but only with all of
-this confirmed and reported for the exact release head:
-
-- the `Build & Test` job is green, and its `Build all targets` and `Run tests` steps both succeeded
-- the `Verify App Bundle` job is green. This is the substitute for `make verify`, and it runs the
-  same `make verify` command, so it assembles the bundle, copies resources, writes the plist, signs
-  ad-hoc, and then runs `codesign --verify --deep --strict` and `plutil -lint` against the result
-- the release workflow's signing job declares `needs: [build-and-test, verify-bundle]`, so both gate
-  the signed artifacts on the release run itself
-
-**Do not treat the Developer ID job as the bundle check.** It is triggered by `release.published`,
-so it only starts once the release exists. A packaging failure caught there leaves a published tag
-whose distribution run failed, and this skill forbids deleting that tag. The bundle has to be proven
-before `gh release create`, which is what `Verify App Bundle` is for.
-
-Tell Gordon which gates ran where rather than reporting the precondition block as passed.
+- The pinned SHA passes the [prepublication build gates](#prepublication-build-gates).
 
 List environment secret names with `gh secret list --repo GordonBeeming/myterm --env prod`. Never print or retrieve their values.
+
+## Prepublication build gates
+
+Use passing macOS build jobs from a GitHub Actions run on `main` for the exact pinned SHA as the preferred evidence.
+The **Beta** workflow runs the macOS build gates on pushes to `main`.
+
+```bash
+gh run list --repo GordonBeeming/myterm --workflow Beta --branch main \
+  --commit "$release_sha" --json databaseId,headSha,status,conclusion,url
+gh run view RUN_ID --repo GordonBeeming/myterm --json headBranch,headSha,conclusion,jobs
+```
+
+Confirm the run's branch is `main` and its head SHA equals `release_sha`. For **Beta**, confirm the **source** job selected that commit. Check that these jobs actually ran against the pinned source:
+
+- **Build & Test** succeeded, including **Build all targets** and **Run tests**.
+- **Verify App Bundle** succeeded, including **Build and verify the app bundle**. This job runs `make verify`.
+
+With both jobs green, proceed without running the local build or test suite. Stable ships macOS, so the results of unrelated Beta jobs such as Companion and TestFlight do not affect these gates. Wait for any active macOS build gate, and investigate any failing build gate before publishing. If main CI did not run the build gates for the pinned SHA, use a clean local source tree with the same Git tree as that commit. Follow the git-usage skill for fetches and the session's checkout authorization rules.
+
+```bash
+swift test --parallel --num-workers 1
+CODESIGN_IDENTITY=- make verify VERSION=0.1.0 BUILD=1
+```
+
+Run the lint checks from a clean tree matching the pinned SHA on either route.
+
+```bash
+actionlint .github/workflows/build.yml
+shellcheck run.sh script/*.sh Resources/myterm-browser
+```
+
+Report the CI run URL or local test and bundle results, and the lint results. Complete these gates before publishing. The distribution workflow runs its own build gates before signing after `release.published`.
 
 ## Version convention
 

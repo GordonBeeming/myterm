@@ -26,7 +26,7 @@ assert_no_line() {
 
 development_support="$TEST_ROOT/application-support"
 development_plan="$({
-  MYTERM_APPLICATION_SUPPORT_DIRECTORY="$development_support" \
+  CODESIGN_IDENTITY='' MYTERM_APPLICATION_SUPPORT_DIRECTORY="$development_support" \
   "$RUN_SCRIPT" --print-plan
 })"
 
@@ -37,11 +37,22 @@ assert_line "app_bundle=$ROOT_DIR/dist/myterm-dev.app" "$development_plan"
 assert_line "workspace_state_path=$development_support/myterm-dev/workspace-state.json" "$development_plan"
 assert_line "instance_policy=focus-existing" "$development_plan"
 assert_line "build_configuration=debug" "$development_plan"
+assert_line "local_rust_workspaces=1" "$development_plan"
+assert_line "rust_server=$ROOT_DIR/dist/myterm-dev.app/Contents/MacOS/myterm-server" "$development_plan"
 
 assert_no_line "process_kill_target=myterm" "$development_plan"
 assert_no_line "bundle_id=com.gordonbeeming.myterm" "$development_plan"
 assert_no_line "app_bundle=$ROOT_DIR/dist/myterm.app" "$development_plan"
 assert_no_line "workspace_state_path=$development_support/myterm/workspace-state.json" "$development_plan"
+
+isolated_plan="$(MYTERM_APPLICATION_SUPPORT_DIRECTORY="$development_support" "$RUN_SCRIPT" --local-rust-workspaces --print-plan)"
+assert_line "local_rust_workspaces=1" "$isolated_plan"
+assert_line "app_bundle=$ROOT_DIR/dist/rust-workspaces/myterm-dev.app" "$isolated_plan"
+assert_line "workspace_state_path=$development_support/MyTerm Rust Workspaces Development/myterm-dev/workspace-state.json" "$isolated_plan"
+
+adhoc_plan="$(CODESIGN_IDENTITY=- MYTERM_APPLICATION_SUPPORT_DIRECTORY="$development_support" "$RUN_SCRIPT" --print-plan)"
+assert_no_line "local_rust_workspaces=1" "$adhoc_plan"
+assert_line "workspace_state_path=$development_support/myterm-dev/workspace-state.json" "$adhoc_plan"
 
 production_support="$TEST_ROOT/production-support"
 production_plan="$({
@@ -64,7 +75,7 @@ shipping_plan="$(MYTERM_DISTRIBUTION=1 MYTERM_SHIP_RUST_WORKSPACES=1 "$RUN_SCRIP
 assert_line "channel=production" "$shipping_plan"
 assert_line "bundle_id=com.gordonbeeming.myterm" "$shipping_plan"
 assert_line "app_bundle=$ROOT_DIR/dist/myterm.app" "$shipping_plan"
-assert_line "rust_server=$ROOT_DIR/dist/myterm.app/Contents/MacOS/myterm-local-terminal" "$shipping_plan"
+assert_line "rust_server=$ROOT_DIR/dist/myterm.app/Contents/MacOS/myterm-server" "$shipping_plan"
 assert_line "build_configuration=release" "$shipping_plan"
 assert_line "ship_rust_workspaces=1" "$shipping_plan"
 assert_no_line "rust_release_rehearsal=1" "$shipping_plan"

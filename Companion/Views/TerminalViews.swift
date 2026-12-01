@@ -132,15 +132,15 @@ struct TerminalScreen: View {
     let scene: SceneModel
     let route: TerminalRoute
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.self) private var environment
+    @State private var focusedRouteID: TerminalSurfaceID?
 
     var body: some View {
         VStack(spacing: 0) {
             if horizontalSizeClass == .regular, let secondary = scene.secondaryTerminal,
                secondary.id != route.id {
-                HStack(spacing: 1) {
-                    terminalPane(route)
-                    Divider()
-                    terminalPane(secondary)
+                ReservedRegionSplitView(horizontal: true, itemCount: 2) { index in
+                    terminalPane(index == 0 ? route : secondary)
                 }
             } else {
                 terminalPane(route)
@@ -150,6 +150,11 @@ struct TerminalScreen: View {
         .navigationTitle(route.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if environment.usesVerticalToolbar, let state = scene.terminalStates[focusedRoute.id] {
+                ToolbarItem(placement: .primaryAction) {
+                    TerminalControlBar(scene: scene, state: state).toolbarMenu
+                }
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 HideKeyboardButton()
                 Button(showTerminalKeys ? "Hide terminal keys" : "Show terminal keys", systemImage: "command") {
@@ -174,7 +179,8 @@ struct TerminalScreen: View {
                     }
                 }
                 Button("Terminal actions", systemImage: "ellipsis.circle") {
-                    scene.sheet = .terminalActions(scene.terminalStates[route.id]?.route ?? route)
+                    let selected = environment.usesVerticalToolbar ? focusedRoute : route
+                    scene.sheet = .terminalActions(scene.terminalStates[selected.id]?.route ?? selected)
                 }
             }
         }
@@ -182,21 +188,34 @@ struct TerminalScreen: View {
         // task identity too, or an early attach fails without another chance to run.
         .task(id: "\(String(describing: horizontalSizeClass))|\(scene.terminalAttachmentConnectionID?.uuidString ?? "none")") {
             guard scene.terminalAttachmentConnectionID != nil, !Task.isCancelled else { return }
-            if horizontalSizeClass != .regular { await scene.setSecondaryTerminal(nil) }
+            if horizontalSizeClass != .regular, let secondary = scene.secondaryTerminal,
+               secondary.id != route.id, scene.terminalStates[secondary.id] != nil {
+                // Release the hidden surface while keeping its route for the next unfold.
+                await scene.detach(secondary)
+            }
             for visibleRoute in scene.terminalScreenRoutes(route, includesSecondary: horizontalSizeClass == .regular) {
+                guard !Task.isCancelled else { return }
                 await scene.attach(visibleRoute)
             }
         }
         .onDisappear {
             let secondary = scene.secondaryTerminal
+            let includesSecondary = horizontalSizeClass == .regular
             Task {
-                await scene.terminalScreenDidDisappear(route, secondary: secondary)
+                await scene.terminalScreenDidDisappear(route, secondary: secondary, includesSecondary: includesSecondary)
             }
         }
     }
 
     private func terminalPane(_ value: TerminalRoute) -> some View {
-        CompanionTerminalPane(scene: scene, route: value, showTerminalKeys: showTerminalKeys)
+        CompanionTerminalPane(scene: scene, route: value, showTerminalKeys: showTerminalKeys,
+                              showsControlBar: !environment.usesVerticalToolbar)
+            .simultaneousGesture(TapGesture().onEnded { focusedRouteID = value.id })
+    }
+
+    private var focusedRoute: TerminalRoute {
+        scene.terminalScreenRoutes(route, includesSecondary: horizontalSizeClass == .regular)
+            .first { $0.id == focusedRouteID } ?? route
     }
 
     private var otherTerminals: [TerminalRoute] {
@@ -228,6 +247,13 @@ struct TerminalScreen: View {
     }
 }
 
+extension EnvironmentValues {
+    var usesVerticalToolbar: Bool {
+        if #available(iOS 27.1, *) { return toolbarVerticalEdge != nil }
+        return false
+    }
+}
+
 /// Resigns the on-screen keyboard so the terminal can use the whole screen.
 /// Tapping the terminal brings the keyboard back.
 struct HideKeyboardButton: View {
@@ -244,6 +270,7 @@ struct CompanionTerminalPane: View {
     let scene: SceneModel
     let route: TerminalRoute
     let showTerminalKeys: Bool
+    var showsControlBar = true
     var requestsKeyboardFocus = true
     var onToggleMaximise: (() -> Void)?
 
@@ -251,14 +278,8 @@ struct CompanionTerminalPane: View {
         if let state = scene.terminalStates[route.id] {
             let currentRoute = state.route
             VStack(spacing: 0) {
-                TerminalControlBar(state: state, connectionPhase: scene.connectionPhase) { action in
-                    Task { await scene.requestControl(action, route: currentRoute) }
-                } compose: {
-                    scene.sheet = .terminalComposer(currentRoute)
-                } uploadImage: {
-                    scene.sheet = .terminalImageUpload(currentRoute)
-                } retry: {
-                    Task { await scene.retryTerminal(currentRoute) }
+                if showsControlBar {
+                    TerminalControlBar(scene: scene, state: state)
                 }
                 RemoteTerminalView(state: state,
                                    requestsKeyboardFocus: requestsKeyboardFocus && scene.sheet == nil,
@@ -277,7 +298,8 @@ struct CompanionTerminalPane: View {
                     Task { await scene.refreshTerminal(currentRoute) }
                 }
                 .id(currentRoute.id)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 8)
+                .padding(.top, 3)
                 .background(.black)
                 .overlay(alignment: .bottomLeading) {
                     if state.showsHorizontalScrollHint && !state.isAwaitingCheckpoint {
@@ -315,15 +337,30 @@ struct CompanionTerminalPane: View {
     }
 }
 
-private struct TerminalControlBar: View {
+struct TerminalControlBar: View {
+    let scene: SceneModel
     let state: TerminalSurfaceState
-    let connectionPhase: ConnectionPhase
-    let request: (ControlAction) -> Void
-    let compose: () -> Void
-    let uploadImage: () -> Void
-    let retry: () -> Void
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            inlineControls
+                .fixedSize(horizontal: true, vertical: false)
+            HStack {
+                Text(status)
+                    .font(.footnote)
+                    .lineLimit(2)
+                Spacer()
+                toolbarMenu.labelStyle(.iconOnly)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(uiColor: .secondarySystemBackground))
+        .accessibilityElement(children: .contain)
+    }
+
+    private var inlineControls: some View {
         VStack(alignment: .leading, spacing: 6) {
             if isStalled {
                 Label(status, systemImage: "exclamationmark.circle")
@@ -331,7 +368,7 @@ private struct TerminalControlBar: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
                     Spacer()
-                    auxiliaryActions
+                    auxiliaryActions.labelStyle(.iconOnly).tint(.primary)
                     Button("Retry", systemImage: "arrow.clockwise", action: retry)
                         .buttonStyle(.bordered)
                         .tint(.primary)
@@ -344,7 +381,7 @@ private struct TerminalControlBar: View {
                         .font(.footnote)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    auxiliaryActions
+                    auxiliaryActions.labelStyle(.iconOnly).tint(.primary)
                     if state.isAwaitingCheckpoint || state.isControlRequestPending {
                         ProgressView().controlSize(.small)
                     } else if state.ownsControl {
@@ -360,10 +397,46 @@ private struct TerminalControlBar: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color(uiColor: .secondarySystemBackground))
-        .accessibilityElement(children: .contain)
+    }
+
+    var toolbarMenu: some View {
+        Menu("Terminal control, \(status)", systemImage: statusIcon) {
+            Section {
+                if isStalled {
+                    Button("Retry", systemImage: "arrow.clockwise", action: retry)
+                } else if !state.isAwaitingCheckpoint && !state.isControlRequestPending {
+                    if state.ownsControl {
+                        Button("Release control", systemImage: "keyboard.chevron.compact.down") {
+                            request(.release)
+                        }
+                    } else if state.controllerConnectionID == nil {
+                        Button("Request control", systemImage: "keyboard") { request(.acquire) }
+                    } else {
+                        Button("Take control", systemImage: "keyboard") { request(.takeover) }
+                    }
+                }
+            } header: {
+                Text(status)
+            }
+            Section {
+                auxiliaryActions
+            }
+        }
+        .accessibilityIdentifier("terminal-control-menu")
+    }
+
+    private var statusIcon: String {
+        if isStalled { return "exclamationmark.circle" }
+        if state.isAwaitingCheckpoint || state.isControlRequestPending { return "clock" }
+        return state.ownsControl ? "keyboard.fill" : "eye"
+    }
+
+    private func request(_ action: ControlAction) {
+        Task { await scene.requestControl(action, route: state.route) }
+    }
+
+    private func retry() {
+        Task { await scene.retryTerminal(state.route) }
     }
 
     private func controlAction(_ title: String, action: ControlAction) -> some View {
@@ -374,26 +447,26 @@ private struct TerminalControlBar: View {
     }
 
     @ViewBuilder private var auxiliaryActions: some View {
-        Button("Compose", systemImage: "square.and.pencil", action: compose)
-            .labelStyle(.iconOnly)
-            .tint(.primary)
-            .accessibilityIdentifier("compose-terminal-text")
-        Button("Upload image", systemImage: "photo.badge.plus", action: uploadImage)
-            .labelStyle(.iconOnly)
-            .tint(.primary)
-            .disabled(!state.ownsControl || state.isAwaitingCheckpoint || isStalled)
-            .accessibilityIdentifier("upload-terminal-image")
+        Button("Compose", systemImage: "square.and.pencil") {
+            scene.sheet = .terminalComposer(state.route)
+        }
+        .accessibilityIdentifier("compose-terminal-text")
+        Button("Upload image", systemImage: "photo.badge.plus") {
+            scene.sheet = .terminalImageUpload(state.route)
+        }
+        .disabled(!state.ownsControl || state.isAwaitingCheckpoint || isStalled)
+        .accessibilityIdentifier("upload-terminal-image")
     }
 
     /// True when nothing is going to arrive without something being retried, which is when the bar
     /// offers the retry rather than a spinner.
-    private var isStalled: Bool { connectionPhase.isDown || state.restoreFailure != nil }
+    private var isStalled: Bool { scene.connectionPhase.isDown || state.restoreFailure != nil }
 
     /// The connection is consulted ahead of `isAwaitingCheckpoint`, because that flag stays set when
     /// a restore never lands. Reporting it as progress is what made a dropped connection look like a
     /// terminal that was still busy restoring.
     private var status: String {
-        if connectionPhase.isDown { return "Disconnected from the Mac" }
+        if scene.connectionPhase.isDown { return "Disconnected from the Mac" }
         if let failure = state.restoreFailure { return failure }
         if state.isAwaitingCheckpoint { return "Restoring terminal…" }
         if state.isControlRequestPending { return "Requesting control…" }
@@ -447,6 +520,10 @@ struct RemoteTerminalView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: TerminalView, coordinator: Coordinator) {
+        let state = coordinator.parent.state
+        if state.keyInput === view, state.checkpoint != nil {
+            state.lastPreviewText = view.getTerminal().tabPreviewText()
+        }
         coordinator.finishViewportCapture(from: view)
         coordinator.pendingResize?.cancel()
         coordinator.pendingResize = nil
@@ -687,6 +764,19 @@ struct RemoteTerminalView: UIViewRepresentable {
             Task { @MainActor in UIApplication.shared.open(url) }
         }
         nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    }
+}
+
+extension Terminal {
+    func tabPreviewText() -> String {
+        let dimensions = getDims()
+        let lines = (0..<dimensions.rows).map {
+            getLine(row: $0)?.translateToString(trimRight: true, endCol: min(dimensions.cols, 64),
+                                                skipNullCellsFollowingWide: true,
+                                                characterProvider: getCharacter(for:)) ?? ""
+        }
+        return lines.drop(while: \.isEmpty).reversed().drop(while: \.isEmpty).prefix(6)
+            .reversed().joined(separator: "\n")
     }
 }
 

@@ -52,6 +52,37 @@ final class CompanionMachineListTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkspaceSidebarShowsDesktopDetailsAndCollapsesFolders() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-MyTermUITestIsolated", "1", "-MyTermUITestMachineFixture", "1",
+            "-MyTermUITestWorkspaceSidebarFixture", "1", "-showsSessionInbox", "NO"
+        ]
+        app.launch()
+        let mac = app.staticTexts["pikachu"]
+        XCTAssertTrue(mac.waitForExistence(timeout: 5))
+        mac.tap()
+        XCTAssertTrue(app.staticTexts["Projects"].waitForExistence(timeout: 5)
+                      || app.buttons["Projects"].exists)
+        attachScreenshot(app, name: "companion-workspace-sidebar")
+
+        let workspace = app.descendants(matching: .any)["workspace-7C4D2A91-0000-4000-8000-000000000032"]
+        let notes = app.descendants(matching: .any)["workspace-7C4D2A91-0000-4000-8000-000000000031"]
+        let scratch = app.descendants(matching: .any)["workspace-7C4D2A91-0000-4000-8000-000000000033"]
+        let folder = app.buttons["workspace-folder-7C4D2A91-0000-4000-8000-000000000030"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 5))
+        XCTAssertTrue(workspace.exists)
+        XCTAssertTrue(workspace.label.contains("🛠️"))
+        XCTAssertEqual(workspace.value as? String, "Pinned, Agent is waiting for you")
+        XCTAssertLessThan(workspace.frame.minY, notes.frame.minY)
+        folder.tap()
+        XCTAssertTrue(workspace.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(scratch.exists)
+        folder.tap()
+        XCTAssertTrue(workspace.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testRegularWidthKeepsMacSidebarBesideTheWorkspaceColumn() throws {
         let app = launch()
         let emptyWorkspace = app.staticTexts["Choose a Mac"]

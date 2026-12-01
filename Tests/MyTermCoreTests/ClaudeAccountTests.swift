@@ -63,8 +63,8 @@ final class ClaudeAccountTests: XCTestCase {
         XCTAssertEqual(dotted.label(.organization), "claude-work", "with nothing else known the folder names it")
 
         let personal = ClaudeAccount(configuration: .standard, email: "me@home.example", organization: "me@home.example's Organization")
-        XCTAssertEqual(personal.label(.organization), "me@home.example")
-        XCTAssertEqual(personal.label(.profile), "Default")
+        XCTAssertEqual(personal.label(.organization), "default")
+        XCTAssertEqual(personal.label(.profile), "default")
     }
 
     func testReadsTheStandardProfileFromTheHomeRootAndANamedFolderFromInsideIt() throws {
@@ -115,7 +115,9 @@ final class ClaudeAccountTests: XCTestCase {
         XCTAssertNil(account.email)
         XCTAssertEqual(account.shortName, "work-account")
 
-        XCTAssertEqual(ClaudeAccount.read(.standard, home: home).shortName, "Default")
+        let standard = ClaudeAccount.read(.standard, home: home)
+        XCTAssertEqual(standard.shortName, "default")
+        XCTAssertEqual(standard.detail, "default (~/.claude)")
     }
 
     private func makeHome() throws -> URL {

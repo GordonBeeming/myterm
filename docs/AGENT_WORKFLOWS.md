@@ -15,6 +15,16 @@ The companion inbox covers its selected Mac. Switch hosts to see another Mac's s
 Disconnected hosts show cached state explicitly. Navigation history is local to each app
 process and is not synchronized between devices.
 
+### Claude Code activity observer
+
+In a MyTerm terminal, run `myterm-claude` to opt in for that Claude Code invocation.
+It accepts the usual Claude arguments, including `--resume`. The observer is gated
+to Claude Code 2.1.331, the version checked for native cancellation signals. Other
+versions start with their usual hooks and a message explaining that the observer
+is unavailable. The launcher loads the bundled mod for one session. Managed
+Claude configurations can restrict the events the observer receives. In that
+case MyTerm continues to use the standard hooks.
+
 ## Compose a reply
 
 The companion's **Compose** editor can hold text while a terminal is view-only.

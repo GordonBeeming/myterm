@@ -37,9 +37,7 @@ enum LocalRustTerminalError: LocalizedError {
 }
 
 struct LocalRustTerminalEndpoint: Sendable {
-    static let executableName = "myterm-local-terminal"
-    // The updater verifies the bundled filename. Use the readable name for the running copy.
-    private static let installedExecutableName = "MyTerm Terminal Server"
+    static let executableName = LocalRustWorkspaceServerLocation.executableName
     static var appIdentifier: String {
         #if MYTERM_RUST_RELEASE_REHEARSAL
         "com.gordonbeeming.myterm.rust-rehearsal"
@@ -207,17 +205,20 @@ struct LocalRustTerminalEndpoint: Sendable {
             try SessionHostSocket.prepareDirectory(namespace)
             executable = try SessionHostInstallation.stableHelper(
                 for: bundledExecutable, namespace: namespace, verifier: verifier,
-                directoryName: "rust-terminal-servers", executableName: Self.installedExecutableName)
+                directoryName: "rust-terminal-servers", executableName: Self.executableName)
         }
         let domain = "gui/\(getuid())"
         let service = "\(domain)/\(serviceLabel)"
         let plist = socketDirectory.appendingPathComponent("service.plist")
-        let definition: [String: Any] = [
+        var definition: [String: Any] = [
             "Label": serviceLabel,
             "ProgramArguments": [executable.path, path],
             "RunAtLoad": true,
             "StandardErrorPath": serviceLog.path,
         ]
+        if let association = MacServerPermissionIdentity.launchdAssociation(managed: false) {
+            definition["AssociatedBundleIdentifiers"] = association
+        }
         let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
         let registered = try launchctl(["print", service])
         if registered.status == 0 {

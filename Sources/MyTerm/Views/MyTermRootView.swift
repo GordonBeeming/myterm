@@ -515,6 +515,7 @@ private struct WorkspaceSidebar: View {
             }
         }
         .listStyle(.sidebar)
+        .onMiddleClickTarget(perform: model.deleteWorkspace)
         .scrollContentBackground(.hidden)
         .background(Theme.sidebarGround)
         .environment(\.defaultMinListRowHeight, SidebarRowMetrics.rowHeight)
@@ -728,6 +729,12 @@ private enum SidebarRowMetrics {
     static let disclosureWidth: CGFloat = 16
     static let disclosureSpacing: CGFloat = 8
     static let folderIconWidth: CGFloat = 16
+    static let minimumBadgedTitleWidth: CGFloat = 44
+
+    // The native sidebar selection extends into the list's padding around the row content.
+    static let selectionHorizontalOverhang: CGFloat = 6
+    static let selectionVerticalOverhang: CGFloat = 4
+    static let selectionCornerRadius: CGFloat = 5
 
     static let filedWorkspaceIndent = disclosureWidth + disclosureSpacing + folderIconWidth + disclosureSpacing
 }
@@ -775,30 +782,35 @@ private struct WorkspaceSidebarRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if let emoji = workspace.emoji, !emoji.isEmpty {
-                Text(emoji)
-                    .frame(width: 18)
+            HStack(spacing: 6) {
+                if let emoji = workspace.emoji, !emoji.isEmpty {
+                    Text(emoji)
+                        .frame(width: 18)
+                }
+                Text(workspace.title)
+                    .font(Theme.Font.ui(13, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? Theme.textStrong : Theme.textPrimary.opacity(0.85))
+                    .lineLimit(1)
+                    .frame(minWidth: claudeAccount == nil ? nil : SidebarRowMetrics.minimumBadgedTitleWidth,
+                           alignment: .leading)
+                if workspace.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textTertiary)
+                        .accessibilityHidden(true)
+                }
+                if hasTerminalNotice {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .help("A terminal in this workspace needs attention")
+                        .accessibilityHidden(true)
+                }
             }
-            Text(workspace.title)
-                .font(Theme.Font.ui(13, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? Theme.textStrong : Theme.textPrimary.opacity(0.85))
-                .lineLimit(1)
-            if workspace.isPinned {
-                Image(systemName: "pin.fill")
-                    .font(.caption2)
-                    .foregroundStyle(Theme.textTertiary)
-                    .accessibilityHidden(true)
-            }
-            if hasTerminalNotice {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .help("A terminal in this workspace needs attention")
-                    .accessibilityHidden(true)
-            }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let claudeAccount {
                 ClaudeAccountBadge(account: claudeAccount, label: model.claudeAccountLabel(for: claudeAccount))
+                    .layoutPriority(1)
             }
             AgentSlot(
                 attention: agentAttention,
@@ -829,8 +841,10 @@ private struct WorkspaceSidebarRow: View {
                 .fill(workspaceBackgroundColor)
                 .overlay {
                     if isHovering && !isSelected && activeDragItem == nil {
-                        RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous)
+                        RoundedRectangle(cornerRadius: SidebarRowMetrics.selectionCornerRadius, style: .continuous)
                             .fill(Theme.hoverFill)
+                            .padding(.horizontal, -SidebarRowMetrics.selectionHorizontalOverhang)
+                            .padding(.vertical, -SidebarRowMetrics.selectionVerticalOverhang)
                     }
                 }
                 .allowsHitTesting(false)
@@ -843,9 +857,7 @@ private struct WorkspaceSidebarRow: View {
         // those wrappers so every visible part of the row still participates in List selection.
         .contentShape(.interaction, Rectangle())
         .onHover { isHovering = $0 }
-        .overlay {
-            MiddleClickCloseHandler(close: closeWorkspace).allowsHitTesting(false)
-        }
+        .middleClickTarget(workspace.id)
         .contextMenu {
             Button("Workspace Settings…", systemImage: "gearshape") {
                 model.prepareSettings(for: .workspace(workspace.id))

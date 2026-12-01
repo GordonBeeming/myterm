@@ -1,6 +1,8 @@
 import CryptoKit
+import CoreServices
 import Darwin
 import Foundation
+import MyTermContinuity
 import MyTermCore
 import OSLog
 import Security
@@ -8,7 +10,7 @@ import Security
 /// Contents/Resources/MyTermServerManifest.json is sealed by the Developer ID app signature.
 /// Read it only after Apple validates the containing bundle, then verify the copied payload too.
 public enum MacServerProvenance {
-    public static let serverName = "myterm-local-terminal"
+    public static let serverName = LocalRustWorkspaceServerLocation.executableName
     public static let managerName = "MyTermServerManager"
     public static let appIdentifier = "com.gordonbeeming.myterm"
     public static let serverIdentifier = appIdentifier + ".local-terminal"
@@ -47,7 +49,7 @@ public enum MacServerProvenance {
         try ApplicationUpdate.verifySignature(app, identifier: appIdentifier)
         try ApplicationUpdate.assessNotarized(app, diskImage: false)
         let manifest = try readManifest(app)
-        try verifyInstalledServer(executable(serverName, in: app), manifest: manifest)
+        try verifyInstalledServer(bundledServer(in: app), manifest: manifest)
         try verifyInstalledManager(executable(managerName, in: app), manifest: manifest)
         return manifest
     }
@@ -124,7 +126,8 @@ public enum MacServerProvenance {
     static func stage(from app: URL, into payloads: URL, fileMode: mode_t,
                       verifyApp: (URL) throws -> Manifest, verifyServer: (URL, Manifest) throws -> Void,
                       verifyManager: (URL) throws -> Void,
-                      authorizeRepair: (() throws -> Void)? = nil, legacyLayout: Bool = false) throws -> Payload {
+                      authorizeRepair: (() throws -> Void)? = nil, legacyLayout: Bool = false,
+                      managed: Bool = false) throws -> Payload {
         let files = FileManager.default
         let owner = geteuid()
         let group = owner == 0 ? 0 : getegid()
@@ -141,7 +144,10 @@ public enum MacServerProvenance {
         let manifest = try verifyApp(snapshot)
         let destination = payloads.appendingPathComponent(legacyLayout ? manifest.serverSHA256 : manifest.directoryName)
         try MacServerFiles.directory(destination, owner: owner, group: group, mode: fileMode)
-        let server = destination.appendingPathComponent(serverName)
+        let sourceServer = try bundledServer(in: snapshot)
+        let selected = try installedServer(in: destination)
+        let server = try MacServerFiles.exists(selected)
+            ? selected : destination.appendingPathComponent(sourceServer.lastPathComponent)
         let manager = destination.appendingPathComponent(managerName)
         for target in [server, manager] {
             func verify(_ file: URL) throws {
@@ -166,7 +172,8 @@ public enum MacServerProvenance {
                 }
             }
             let candidate = stage.appendingPathComponent(target.lastPathComponent)
-            try MacServerFiles.copyExecutable(from: executable(target.lastPathComponent, in: snapshot),
+            let source = target == server ? sourceServer : executable(managerName, in: snapshot)
+            try MacServerFiles.copyExecutable(from: source,
                                               to: candidate, mode: fileMode)
             try verify(candidate)
             let options: UInt32 = replace ? 0 : UInt32(RENAME_EXCL)
@@ -177,11 +184,79 @@ public enum MacServerProvenance {
         }
         try MacServerFiles.syncDirectory(destination)
         try MacServerFiles.syncDirectory(payloads)
+        preparePermissionIdentity(from: snapshot, managed: managed)
         return Payload(manifest: manifest, executable: server, manager: manager)
+    }
+
+    static func preparePermissionIdentity(from app: URL, managed: Bool) {
+        let source = app.appendingPathComponent(MacServerPermissionIdentity.bundledPath, isDirectory: true)
+        let directory = MacServerPermissionIdentity.installationDirectory(managed: managed)
+        let installed = MacServerPermissionIdentity.bundle(in: directory)
+        do {
+            guard try MacServerFiles.exists(source) else { return }
+            let exists = try MacServerFiles.exists(installed)
+            let uid = geteuid()
+            let gid = uid == 0 ? 0 : getegid()
+            try MacServerFiles.directory(directory, owner: uid, group: gid,
+                                         mode: managed ? 0o755 : 0o700, create: !exists)
+            if exists {
+                guard MacServerPermissionIdentity.isTrustedBundle(installed) else {
+                    throw MacServerError("The installed MyTerm permission identity could not be verified.")
+                }
+            } else {
+                // Older releases can still roll back. Keep any already installed identity
+                // at the same path and let macOS retain the user's own decision.
+                guard MacServerPermissionIdentity.isTrustedBundle(source) else {
+                    throw MacServerError("The bundled MyTerm permission identity could not be verified.")
+                }
+                let staging = directory.appendingPathComponent(".install-\(UUID())", isDirectory: true)
+                try MacServerFiles.directory(staging, owner: uid, group: gid)
+                defer {
+                    do { try FileManager.default.removeItem(at: staging) }
+                    catch { logCleanup("remove the staged permission identity", path: staging, error: error) }
+                }
+                let candidate = MacServerPermissionIdentity.bundle(in: staging)
+                try ApplicationUpdate.run("/usr/bin/ditto", ["--noextattr", "--noacl", source.path, candidate.path])
+                guard MacServerPermissionIdentity.isTrustedBundle(candidate) else {
+                    throw MacServerError("The copied MyTerm permission identity could not be verified.")
+                }
+                if renamex_np(candidate.path, installed.path, UInt32(RENAME_EXCL)) != 0 {
+                    guard errno == EEXIST, MacServerPermissionIdentity.isTrustedBundle(installed) else {
+                        throw MacServerFiles.system("install the signed MyTerm permission identity")
+                    }
+                }
+                try MacServerFiles.syncDirectory(directory)
+            }
+            let status = LSRegisterURL(installed as CFURL, false)
+            guard status == noErr else {
+                throw MacServerError("Could not register the MyTerm permission identity with LaunchServices (\(status)).")
+            }
+        } catch {
+            // The OS still decides grants. An unavailable identity must not prevent
+            // a server from starting or interfere with a verified session handoff.
+            logCleanup("prepare the server permission identity", path: installed, error: error)
+        }
     }
 
     public static func executable(_ name: String, in app: URL) -> URL {
         app.appendingPathComponent("Contents/MacOS").appendingPathComponent(name)
+    }
+
+    static func bundledServer(in app: URL) throws -> URL {
+        try installedServer(in: app.appendingPathComponent("Contents/MacOS"))
+    }
+
+    static func installedServer(in directory: URL) throws -> URL {
+        let current = directory.appendingPathComponent(serverName)
+        if try MacServerFiles.exists(current) { return current }
+        let previous = directory.appendingPathComponent(LocalRustWorkspaceServerLocation.previousExecutableName)
+        return try MacServerFiles.exists(previous) ? previous : current
+    }
+
+    static func isServer(_ executable: URL, in directory: URL) -> Bool {
+        executable.isFileURL && (executable.host == nil || executable.host == "")
+            && LocalRustWorkspaceServerLocation.isServerExecutableName(executable.lastPathComponent)
+            && MacServerFiles.samePath(executable.deletingLastPathComponent().path, directory.path)
     }
 
     public static func verifyInstalledServer(_ url: URL, manifest: Manifest) throws {

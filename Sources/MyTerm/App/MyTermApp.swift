@@ -390,16 +390,18 @@ final class MyTermStartup {
     let coordinator: SingleInstanceCoordinator
     private(set) var lease: SingleInstanceLease?
     private let supportDirectory: URL
-    #if (DEBUG && MYTERM_LOCAL_RUST_TERMINAL) || MYTERM_RUST_WORKSPACES
     var localRustTerminalNamespace: URL {
         supportDirectory.appendingPathComponent(MyTermChannel.active.displayName, isDirectory: true)
             .appendingPathComponent("rust-terminal", isDirectory: true)
     }
-    #endif
+
+    private var workspaceServerNamespace: URL {
+        localRustTerminalNamespace.appendingPathComponent("workspaces", isDirectory: true)
+    }
 
     private func makeAppModel() throws -> AppModel {
         #if MYTERM_RUST_WORKSPACES
-        let namespace = localRustTerminalNamespace.appendingPathComponent("workspaces", isDirectory: true)
+        let namespace = workspaceServerNamespace
         #if MYTERM_PRODUCTION && !MYTERM_RUST_RELEASE_REHEARSAL
         let server = BundledMacServer(namespace: namespace, preferencesDomain: preferencesDomain)
         let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace,
@@ -442,6 +444,19 @@ final class MyTermStartup {
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory, terminalEngine: engine)
         #endif
         #else
+        #if DEBUG
+        // An older engine would see no Swift helper for these panes and start replacement shells.
+        do {
+            let files = try FileManager.default.contentsOfDirectory(atPath: workspaceServerNamespace.path)
+            if files.contains(where: { file in
+                file.hasSuffix(".json") && UUID(uuidString: String(file.dropLast(5))) != nil
+            }) {
+                throw TerminalSessionFailure(message: "This development profile uses the shared session owner. Open it with a signed MyTerm development workspace build.")
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            // A profile that has never used the shared owner has no selections to protect.
+        }
+        #endif
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory)
         #endif
     }
@@ -599,7 +614,7 @@ final class MyTermStartup {
             baseSupportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
                 .first ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         }
-        #if DEBUG && MYTERM_RUST_WORKSPACES
+        #if DEBUG && MYTERM_ISOLATED_RUST_WORKSPACES
         supportDirectory = baseSupportDirectory.appendingPathComponent("MyTerm Rust Workspaces Development", isDirectory: true)
         setenv("MYTERM_USER_DEFAULTS_SUITE",
                MyTermChannel.rustWorkspacePreferencesDomain(applicationSupportOverride: applicationSupportOverride), 1)

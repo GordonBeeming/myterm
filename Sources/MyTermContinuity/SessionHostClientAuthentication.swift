@@ -140,6 +140,13 @@ public final class SessionHostClientAuthentication {
                                    requiresDeveloperIDIntermediate: true)
     }
 
+    static func installedServerPermissionIdentityRequirement() throws -> SecRequirement {
+        // The permission bundle is trusted as an installation artifact, never as a terminal peer.
+        try makeSigningRequirement(identifier: MacServerPermissionIdentity.identifier,
+                                   team: "89DBN36T4T", production: true,
+                                   requiresDeveloperIDIntermediate: true)
+    }
+
     private static func makeSigningRequirement(identifier: String, team: String, production: Bool,
                                                requiresDeveloperIDIntermediate: Bool) throws -> SecRequirement {
         var expression = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""

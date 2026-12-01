@@ -329,10 +329,15 @@ Run the development channel from the repository:
 
 This builds and launches `myterm-dev`. It has its own bundle identifier, browser settings, website-data profiles, and workspace state, so it can live beside production `myterm`.
 
+Signed development builds run new workspace terminals in one session owner per development
+profile. MyTerm reattaches to live terminals from older development builds and keeps their
+existing shells running. Building the shared owner requires Python 3.12 or later and the
+pinned Rust 1.99.1 toolchain.
+
 Development bundles prefer an Apple Development signing identity, then Developer ID Application.
-If neither is available, bundling stops. Ad-hoc signing requires an explicit
-`CODESIGN_IDENTITY=-`; repeated ad-hoc builds change the app's designated requirement and can
-leave existing Keychain items inaccessible to the next build.
+With `CODESIGN_IDENTITY=-`, the ad-hoc build uses per-terminal helpers. Use a signed build to
+reopen a profile with saved shared-owner terminals. Repeated ad-hoc builds change the app's
+designated requirement and can leave existing Keychain items inaccessible to the next build.
 
 The development Companion host uses noninteractive Keychain operations: denied access becomes
 “saved relay sign-in is unavailable” in Companion settings rather than a password dialog.

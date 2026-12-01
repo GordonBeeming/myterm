@@ -1074,7 +1074,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "myterm-local-terminal"
+name = "myterm-server"
 version = "1.0.0"
 dependencies = [
  "base64",

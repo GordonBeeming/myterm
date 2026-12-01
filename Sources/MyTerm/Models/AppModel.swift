@@ -41,6 +41,12 @@ typealias CompanionHostFactory = @MainActor (
 @MainActor
 @Observable
 final class AppModel {
+    #if DEBUG && MYTERM_RUST_WORKSPACES && !MYTERM_ISOLATED_RUST_WORKSPACES
+    private static let usesStandardDevelopmentWorkspaceProfile = true
+    #else
+    private static let usesStandardDevelopmentWorkspaceProfile = false
+    #endif
+
     let channel: MyTermChannel
     let store: WorkspaceStore
     let browserSettings: BrowserSettingsStore
@@ -83,7 +89,6 @@ final class AppModel {
     @ObservationIgnored var claudeAccountHome = FileManager.default.homeDirectoryForCurrentUser
     var nativeAgentReportFilters: [TabID: AgentReportFilter] = [:]
     var nativeAgentLastActivityReports: [TabID: AgentActivityReport] = [:]
-    var pendingAgentToolRequests: [TabID: [String: Int]] = [:]
     /// The conversations each tab has left this run, by session id: ended by their own SessionEnd,
     /// replaced by another conversation, or taken away with a killed agent. Hooks report late, and
     /// a report about one of these is about a conversation the pane is no longer in.
@@ -293,7 +298,8 @@ final class AppModel {
         self.makeCompanionHost = makeCompanionHost
         let isolatedBrowserProfile: String?
         #if DEBUG || MYTERM_RUST_RELEASE_REHEARSAL
-        isolatedBrowserProfile = terminalEngine is LocalRustWorkspaceTerminalEngine ? companionStorageNamespace : nil
+        isolatedBrowserProfile = !Self.usesStandardDevelopmentWorkspaceProfile && terminalEngine is LocalRustWorkspaceTerminalEngine
+            ? companionStorageNamespace : nil
         #else
         isolatedBrowserProfile = nil
         #endif
@@ -867,6 +873,7 @@ final class AppModel {
     private func scheduleAutomaticLegacyMove(_ target: LegacyMoveTarget, inputRevision revision: UInt64,
                                              terminal location: LegacyTerminalLocation,
                                              process: SwiftTermTerminalSession) {
+        guard !Self.usesStandardDevelopmentWorkspaceProfile else { return }
         cancelAutomaticLegacyMove(forTab: location.tabID)
         let token = UUID()
         let task = Task { @MainActor [weak self, weak process] in

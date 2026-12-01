@@ -22,7 +22,7 @@ import uuid
 
 
 TOOL = "MyTermServerManager"
-SERVER = "myterm-local-terminal"
+SERVER_NAMES = {"myterm-server", "myterm-local-terminal"}
 MANIFEST = "Contents/Resources/MyTermServerManifest.json"
 REQUIREMENT = (
     'anchor apple generic and identifier "com.gordonbeeming.myterm" '
@@ -253,9 +253,10 @@ class Trial:
         result = command("/usr/bin/env", "TZ=UTC", "/bin/ps", "-p", str(pid), "-o", "lstart=", timeout=5)
         if result.returncode != 0 or result.stdout.strip() != fault["started"]:
             return
-        executable = self.install_root / self.primary / "payloads" / fault["generation"] / SERVER
+        folder = self.install_root / self.primary / "payloads" / fault["generation"]
+        executable = process_executable(pid).resolve()
         check(re.fullmatch(r"[0-9a-f]{64}", fault["generation"])
-              and process_executable(pid).resolve() == executable.resolve(),
+              and executable.name in SERVER_NAMES and executable.parent == folder.resolve(),
               "The recorded frontend PID now belongs to a different executable.")
         try:
             os.kill(pid, signal.SIGCONT)

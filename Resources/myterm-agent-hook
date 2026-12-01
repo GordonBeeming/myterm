@@ -10,20 +10,31 @@ report_agent() {
   [ -n "${MYTERM_PANE_ID:-}" ] || return 0
   agent=${1:-}
   activity=${2:-}
+  observer=false
+  if [ "$agent:$activity" = claude:observer ]; then
+    observer=true
+    case "${3:-}" in
+      start|resolved) activity=working;;
+      waiting) activity=awaiting_input;;
+      interrupted) activity=ready;;
+      finished) activity=finished;;
+      *) return 1;;
+    esac
+  fi
   [ "$activity" != awaitingInput ] || activity=awaiting_input
   case "$agent" in claude|codex|antigravity|grok) ;; *) return 0;; esac
   case "$activity" in ready|working|finished|awaiting_input|exited|status) ;; *) return 0;; esac
   # Grok also loads Claude's settings; only its dedicated MyTerm hooks report it.
   if [ -n "${GROK_HOOK_EVENT:-}" ] && [ "$agent" != grok ]; then return 0; fi
   captured=''
-  if [ "$agent" = antigravity ] || [ "$activity" = working ] || [ "$activity" = finished ]; then
+  if [ "$agent" = antigravity ] || [ "$agent" = codex ] || [ "$agent" = claude ] || [ "$activity" = working ] || [ "$activity" = finished ]; then
     captured=${MYTERM_AGENT_CAPTURE_TIME:-}
     if [ "$activity" != status ] && [ -z "$captured" ]; then
       captured=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.9f", clock_gettime(CLOCK_MONOTONIC)')
     fi
     case "$captured" in *[!0-9.]*) captured='';; esac
   fi
-  input=$(cat | tr -d '\n')
+  if [ "$observer" = true ]; then input='{}'; else input=$(cat | tr -d '\n'); fi
   title=''
   turn=''
   turn_start=''
@@ -31,10 +42,40 @@ report_agent() {
   snapshot=''
   work_start=''
   tool_call=''
-  if [ "$agent" = claude ] || [ "$agent" = codex ]; then
+  native_claude=''
+  if [ "$observer" = true ]; then
+    case "${6:-}" in ''|*[!A-Za-z0-9._:-]*) return 1;; esac
+    turn=$(printf '%s' "$6" | /usr/bin/shasum -a 256)
+    turn=${turn%% *}
+    native_claude=1
+    [ "$3" != start ] || turn_start=1
+    case "$3" in
+      waiting|resolved)
+        case "${7:-}" in
+          '') [ "$3" = waiting ] || return 1;;
+          *[!A-Za-z0-9._:-]*) return 1;;
+          *)
+            tool_call=$(printf '%s' "$7" | /usr/bin/shasum -a 256)
+            tool_call=${tool_call%% *}
+            ;;
+        esac
+        ;;
+    esac
+  elif [ "$agent" = claude ] || [ "$agent" = codex ]; then
     hook_event=$(printf '%s' "$input" | /usr/bin/plutil -extract hook_event_name raw -expect string -o - - 2>/dev/null) || hook_event=''
     if [ "$hook_event" = UserPromptSubmit ]; then turn_start=1; fi
     turn=$(fingerprint_field turn_id) || turn=''
+  fi
+  if [ "$agent" = codex ]; then
+    codex_tool=$(printf '%s' "$input" | /usr/bin/plutil -extract tool_name raw -expect string -n -o - - 2>/dev/null) || codex_tool=''
+    case "$hook_event:$codex_tool" in
+      PreToolUse:request_user_input|PostToolUse:request_user_input)
+        [ -n "$turn" ] || return 0
+        tool_call=$(fingerprint_field tool_use_id) || return 0
+        ;;
+      PreToolUse:*|PostToolUse:request_user_input_async) return 0;;
+      Interrupt:*) [ -n "$turn" ] || return 0;;
+    esac
   fi
   if [ "$agent" = grok ] || [ "$agent" = antigravity ]; then
     input=$(printf '%s' "$input" | /usr/bin/osascript -l JavaScript "$MYTERM_RESOURCE_DIR/myterm-agent-normalize.js" "$agent" "$activity" "$captured") || return 0
@@ -101,12 +142,17 @@ EOF
   # The sentinel preserves trailing newlines so validation rejects them.
   session=$(printf '%s' "$input" | /usr/bin/plutil -extract session_id raw -expect string -n -o - - 2>/dev/null; printf '.')
   session=${session%.}
+  if [ "$observer" = true ]; then session=${4:-}; fi
   case "$session" in ''|*[!A-Za-z0-9._-]*) session='';; esac
   [ "${#session}" -le 64 ] || session=''
   cwd=''
   if raw_cwd=$(printf '%s' "$input" | /usr/bin/plutil -extract cwd raw -expect string -n -o - - 2>/dev/null && printf '.'); then
     raw_cwd=${raw_cwd%.}
     cwd=$(printf '%s' "$raw_cwd" | /usr/bin/base64 | tr -d '\n')
+  fi
+  if [ "$observer" = true ]; then
+    [ -n "$session" ] || return 1
+    cwd=$(printf '%s' "${5:-}" | /usr/bin/base64 | tr -d '\n')
   fi
   launcher=''
   tool=''
@@ -117,7 +163,9 @@ EOF
   if [ "$agent" = codex ]; then
     # Canonical JSON also supports null arguments, which property-list XML cannot
     # represent. Read through stdin rather than exposing tool arguments in argv.
-    if tool_name=$(printf '%s' "$input" | /usr/bin/plutil -extract tool_name raw -expect string -n -o - - 2>/dev/null) &&
+    if [ -n "$tool_call" ]; then
+      tool=$tool_call
+    elif [ -n "$codex_tool" ] &&
        tool_input=$(printf '%s' "$input" | /usr/bin/plutil -extract tool_input json -o - - 2>/dev/null |
          /usr/bin/osascript -l JavaScript -e '
            ObjC.import("Foundation");
@@ -136,7 +184,7 @@ EOF
              if (input && typeof input.command === "string") input = { command: input.command };
              return JSON.stringify(sorted(input));
            }'); then
-      tool=$(printf '%s\n%s' "$tool_name" "$tool_input" | /usr/bin/shasum -a 256)
+      tool=$(printf '%s\n%s' "$codex_tool" "$tool_input" | /usr/bin/shasum -a 256)
       tool=${tool%% *}
     fi
     case "${MYTERM_CODEX_LAUNCHER:-}" in codex|codex-statusline) launcher=$MYTERM_CODEX_LAUNCHER;; esac
@@ -162,9 +210,13 @@ EOF
   case "$tty" in ''|'??'|'?'|'-') tty=$owner_tty;; esac
   case "$tty" in *[0-9]*) tty="/dev/${tty#/dev/}";; *) tty=/dev/tty;; esac
   [ "$activity" != title ] || return 0
-  printf '\033]7337;agent=%s;event=%s;session=%s;cwd64=%s;launcher=%s;tool=%s;title64=%s;turn=%s;turn_start=%s;snapshot=%s;work_start=%s;call=%s;captured=%s;config=%s;config64=%s\033\134' \
-    "$agent" "$activity" "$session" "$cwd" "$launcher" "$tool" "$title" "$turn" "$turn_start" "$snapshot" "$work_start" "$tool_call" "$captured" "$config" "$config_dir" > "$tty"
+  printf '\033]7337;agent=%s;event=%s;session=%s;cwd64=%s;launcher=%s;tool=%s;title64=%s;turn=%s;turn_start=%s;snapshot=%s;work_start=%s;call=%s;captured=%s;config=%s;config64=%s;claude_observer=%s\033\134' \
+    "$agent" "$activity" "$session" "$cwd" "$launcher" "$tool" "$title" "$turn" "$turn_start" "$snapshot" "$work_start" "$tool_call" "$captured" "$config" "$config_dir" "$native_claude" > "$tty"
 }
+if [ "${1:-}:${2:-}" = claude:observer ]; then
+  report_agent "$@" >/dev/null 2>&1
+  exit $?
+fi
 report_agent "$@" >/dev/null 2>&1 || true
 if [ "${1:-}" = antigravity ] && [ "${2:-}" != status ]; then
   case "${2:-}" in
