@@ -330,8 +330,9 @@ Run the development channel from the repository:
 This builds and launches `myterm-dev`. It has its own bundle identifier, browser settings, website-data profiles, and workspace state, so it can live beside production `myterm`.
 
 Signed development builds run new workspace terminals in one session owner per development
-profile. MyTerm can still reattach to live terminals from older development builds. Building
-the shared owner requires Python 3.12 or later and the pinned Rust 1.99.1 toolchain.
+profile. MyTerm reattaches to live terminals from older development builds and keeps their
+existing shells running. Building the shared owner requires Python 3.12 or later and the
+pinned Rust 1.99.1 toolchain.
 
 Development bundles prefer an Apple Development signing identity, then Developer ID Application.
 With `CODESIGN_IDENTITY=-`, the ad-hoc build uses per-terminal helpers. Use a signed build to
