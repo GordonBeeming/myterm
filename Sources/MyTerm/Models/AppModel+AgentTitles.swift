@@ -17,13 +17,13 @@ extension AppModel {
     ) {
         switch report.activity {
         case .ready, .working, .finished, .awaitingInput:
-            liveAgentTabs[tabID] = report.agent
+            setIfChanged(\.liveAgentTabs, forTab: tabID, to: report.agent)
             recordClaudeAccount(report, tabID: tabID)
         case .exited:
             // Only the agent that named the tab gives the name back, so a second agent in the same
             // pane cannot take the first one's name off it.
             guard liveAgentTabs[tabID] == report.agent else { return }
-            liveAgentTabs.removeValue(forKey: tabID)
+            setIfChanged(\.liveAgentTabs, forTab: tabID, to: nil)
             forgetClaudeAccount(forTab: tabID)
             // A shutdown's hang-up keeps the conversation, and its name goes with it.
             guard !isSystemPoweringOff else { return }
@@ -63,9 +63,9 @@ extension AppModel {
 
     func forgetAgentPresence(forTab tabID: TabID) {
         forgetLegacyMigrationState(forTab: tabID)
-        liveAgentTabs.removeValue(forKey: tabID)
+        setIfChanged(\.liveAgentTabs, forTab: tabID, to: nil)
         forgetClaudeAccount(forTab: tabID)
-        foregroundAgentTabs.removeValue(forKey: tabID)
+        setIfChanged(\.foregroundAgentTabs, forTab: tabID, to: nil)
         nativeAgentReportFilters.removeValue(forKey: tabID)
         nativeAgentLastActivityReports.removeValue(forKey: tabID)
     }

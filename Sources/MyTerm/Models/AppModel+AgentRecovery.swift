@@ -8,6 +8,12 @@ import MyTermPlatform
 /// MyTerm saves it beside the pane's working directory and scrollback, so the pane can re-enter that
 /// conversation on the next launch instead of returning to a bare prompt.
 extension AppModel {
+    /// Notes that a conversation ended, notifying only when it was not already noted.
+    func retireAgentSession(_ sessionID: String, forTab tabID: TabID) {
+        guard retiredAgentSessions[tabID]?.contains(sessionID) != true else { return }
+        retiredAgentSessions[tabID, default: []].insert(sessionID)
+    }
+
     /// The command that re-enters this pane's saved agent conversation, if it has one.
     func agentResumeCommand(
         for session: TerminalSession,
@@ -35,7 +41,7 @@ extension AppModel {
             // Shutting down hangs up every agent, and none of them chose to end its conversation.
             guard !isSystemPoweringOff, !isExitOfAnotherConversation(report, in: terminal) else { return }
             if let saved = terminal.agentSession {
-                retiredAgentSessions[tabID, default: []].insert(saved.sessionID)
+                retireAgentSession(saved.sessionID, forTab: tabID)
             }
             handle = nil
         case .ready, .working, .finished, .awaitingInput:
@@ -53,11 +59,13 @@ extension AppModel {
             // comes back out only with its first turn, not with the SessionStart that rejoined it,
             // so that a SessionEnd still in flight from its earlier life cannot end its new one.
             if report.activity != .ready {
-                retiredAgentSessions[tabID]?.remove(reported.sessionID)
+                if retiredAgentSessions[tabID]?.contains(reported.sessionID) == true {
+                    retiredAgentSessions[tabID]?.remove(reported.sessionID)
+                }
             }
             if let current = terminal.agentSession,
                current.agent != reported.agent || current.sessionID != reported.sessionID {
-                retiredAgentSessions[tabID, default: []].insert(current.sessionID)
+                retireAgentSession(current.sessionID, forTab: tabID)
             }
             handle = reported
         }
@@ -198,7 +206,7 @@ extension AppModel {
             terminal.agentSession != nil || terminal.agentTitle != nil else { return }
 
         if let saved = terminal.agentSession {
-            retiredAgentSessions[tabID, default: []].insert(saved.sessionID)
+            retireAgentSession(saved.sessionID, forTab: tabID)
         }
         updateAgentSession(
             nil,

@@ -278,6 +278,12 @@ public final class WorkspaceStore {
     /// to date on demand; the app calls it before it quits.
     public private(set) var hasUnsavedChanges = false
 
+    /// Counts the mutations a view could show. A caller that republishes the store to the UI
+    /// compares this before and after instead of assuming every call changed something: a write
+    /// that leaves the snapshot as it was, or one that only feeds the next launch (a pane's recent
+    /// output), costs nothing downstream.
+    public private(set) var viewRevision = 0
+
     /// Told about a write the scheduled flush could not make. A mutation itself cannot throw for
     /// the file any more, so this is where an unwritable disk or an unencodable value surfaces.
     /// The snapshot keeps the change and stays dirty, so the next flush tries again.
@@ -1140,7 +1146,9 @@ public final class WorkspaceStore {
             workspaceID: workspaceID,
             tabGroupID: tabGroupID,
             tabID: tabID,
-            timing: .deferred
+            timing: .deferred,
+            // Nothing on screen reads this; it only restores a pane's output on the next launch.
+            affectsViews: false
         ) { tab in
             guard case .terminal(var session) = tab.content else {
                 throw WorkspaceStoreError.terminalTabRequired(tabID)
@@ -1271,21 +1279,31 @@ public final class WorkspaceStore {
         }
     }
 
+    /// Compares the one tab before and after, so a write that changes nothing (a shell repeating
+    /// its working directory, a snapshot of unchanged output) skips the copy, the repair, the
+    /// disk write and the view update rather than finding out by comparing the whole workspace tree.
     private func updateTab(
         workspaceID: WorkspaceID,
         tabGroupID: TabGroupID,
         tabID: TabID,
         timing: FlushTiming = .immediate,
+        affectsViews: Bool = true,
         update: (inout Tab) throws -> Void
     ) throws {
-        try mutate(timing: timing) { snapshot in
+        let original = try tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+        var updated = original
+        try update(&updated)
+        // `TerminalSession`'s `==` leaves out recent output on purpose, so it is compared here.
+        guard updated != original
+            || updated.terminalSession?.recentText != original.terminalSession?.recentText else { return }
+        try mutate(timing: timing, affectsViews: affectsViews) { snapshot in
             let workspaceIndex = try workspaceIndex(workspaceID, in: snapshot)
             var workspace = snapshot.workspaces[workspaceIndex]
             var group = try tabGroup(tabGroupID, in: workspace)
             guard let tabIndex = group.tabs.firstIndex(where: { $0.id == tabID }) else {
                 throw WorkspaceStoreError.tabNotFound(tabID)
             }
-            try update(&group.tabs[tabIndex])
+            group.tabs[tabIndex] = updated
             _ = workspace.layout.replaceGroup(id: group.id, with: group)
             snapshot.workspaces[workspaceIndex] = workspace
         }
@@ -1293,12 +1311,14 @@ public final class WorkspaceStore {
 
     private func mutate(
         timing: FlushTiming = .immediate,
+        affectsViews: Bool = true,
         _ body: (inout WorkspaceStoreSnapshot) throws -> Void
     ) throws {
         var next = snapshot
         try body(&next)
         next.repair()
         snapshot = next
+        if affectsViews { viewRevision += 1 }
         hasUnsavedChanges = true
         scheduleFlush(timing)
     }
