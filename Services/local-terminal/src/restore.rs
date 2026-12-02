@@ -688,7 +688,10 @@ impl RestoreRun {
         };
         match self.write_launcher(directory, physical.as_deref()) {
             Ok(files) => {
-                let line = format!("{}\n", files.script.display()).into_bytes();
+                // Handed to sh as an argument rather than executed, so it needs no execute bit, works
+                // from a volume mounted noexec, and cannot hit a "text file busy" race with a fork
+                // that still holds the file it was just written through.
+                let line = format!("/bin/sh {}\n", files.script.display()).into_bytes();
                 self.phase = Phase::Running {
                     started: now,
                     files,
