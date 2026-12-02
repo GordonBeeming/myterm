@@ -104,7 +104,7 @@ public struct MacServerManager {
         }
 
         func server(_ manifest: MacServerProvenance.Manifest, generationLayout: Bool) throws -> URL {
-            try MacServerProvenance.installedServer(in: payload(manifest, generationLayout: generationLayout))
+            try MacServerProvenance.installedServer(in: payload(manifest, generationLayout: generationLayout), manifest: manifest)
         }
 
         func plist(_ startup: Startup, label: String) -> URL {
@@ -159,7 +159,7 @@ public struct MacServerManager {
             throw MacServerError("The selected session owner payload identifier is invalid.")
         }
         let folder = payloads.appendingPathComponent(name)
-        let server = try MacServerProvenance.installedServer(in: folder)
+        let server = try MacServerProvenance.installedServer(in: folder, manifest: manifest)
         let manager = folder.appendingPathComponent(MacServerProvenance.managerName)
         try MacServerFiles.directory(payloads, owner: uid, group: getegid(), create: false)
         try MacServerFiles.directory(folder, owner: uid, group: getegid(), create: false)
@@ -315,7 +315,7 @@ public struct MacServerManager {
                             installed: installation.installed, running: peers.running, frontendPID: peers.frontend,
                             sessionOwnerPID: peers.owner, stateDirectory: paths.state,
                             socketPath: paths.publicSocket.path,
-                            executable: try MacServerProvenance.installedServer(in: payload),
+                            executable: try MacServerProvenance.installedServer(in: payload, manifest: installation.manifest),
                             manager: payload.appendingPathComponent(MacServerProvenance.managerName),
                             version: installation.manifest.version, build: installation.manifest.build,
                             channel: installation.manifest.channel, payloadSHA256: installation.manifest.serverSHA256,
@@ -514,7 +514,7 @@ public struct MacServerManager {
             verifyApp: { snapshot in
                 let manifest = try verifySource(snapshot)
                 try policy?(manifest)
-                if let expected, expected != manifest {
+                if let expected, expected != manifest, !manifest.addsServerBundle(to: expected) {
                     throw MacServerError("Use the staged updater to change releases, or supply the currently installed release for repair.")
                 }
                 if let retained {

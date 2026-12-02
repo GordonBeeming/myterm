@@ -87,9 +87,38 @@ public struct BundledMacServer: Sendable {
         let restarted = restart.flatMap { record in
             record.owner == live?.owner && record.previous.matches(live?.frontend) ? record.previous : nil
         }
-        guard let generation = try restarted ?? selected() else { return nil }
+        guard let generation = try restarted ?? selected() else { return seedBaseline(paths, updater: updater) }
         try updater.verify(generation)
         return generation.executable
+    }
+
+    /// With nothing selected, a cold start would run the app's bare executable and ask macOS for
+    /// permissions as a hashed path. Stage and select the app's own verified release first so the
+    /// first server ever started already runs from the signed server bundle.
+    ///
+    /// Only a start with no server running qualifies: a live legacy server is replaced through the
+    /// update flow, which keeps its session owner. A failure falls back to the bundled executable,
+    /// because a terminal that starts without the stable identity beats one that does not start.
+    private func seedBaseline(_ paths: MacServerManager.Paths, updater: MacServerActivation) -> URL? {
+        let app = Bundle.main.bundleURL
+        do {
+            guard try MacServerProvenance.readManifest(app).serverBundleSHA256 != nil else { return nil }
+            let live = try updater.runtime.observe()
+            guard live.frontend == nil, live.owner == nil else { return nil }
+            try SessionHostSocket.prepareDirectory(location.namespace)
+            try SessionHostSocket.prepareDirectory(paths.root)
+            let lock = try MacServerFiles.lock(paths.root.appendingPathComponent("payload.lock"), owner: paths.owner.uid)
+            defer { close(lock) }
+            let payload = try MacServerProvenance.stageVerifiedPayload(from: app, into: paths.payloads)
+            let next = MacServerActivation.Generation(executable: payload.executable, manifest: payload.manifest)
+            try updater.verify(next)
+            try MacServerSupervisor.requireSessionOwner(next.executable, managedOwner: nil)
+            try updater.commit(next)
+            return next.executable
+        } catch {
+            MacServerProvenance.logCleanup("select the bundled server release for a cold start", path: app, error: error)
+            return nil
+        }
     }
 
     /// Recover on desktop startup even when no release check is due.

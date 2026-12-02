@@ -86,6 +86,7 @@ mkdir "$MOUNT"
 MOUNTED=1
 APP="$MOUNT/myterm.app"
 INSTALLER="$APP/Contents/MacOS/MyTermServerManager"
+MANIFEST="$APP/Contents/Resources/MyTermServerManifest.json"
 /usr/bin/codesign --verify --deep --strict -R "=$PUBLISHER and identifier \"com.gordonbeeming.myterm\"" "$APP"
 assessment --type execute "$APP"
 manager_sha="$(/usr/bin/shasum -a 256 "$INSTALLER")"
@@ -105,10 +106,17 @@ sha="$(field payloadSHA256 <<<"$alpha")"
 PAYLOAD="$INSTANCES/$FIRST/payloads/$sha"
 STATE="$INSTANCES/$FIRST/state"
 manager="$PAYLOAD/MyTermServerManager"
-server="$PAYLOAD/myterm-server"
+# A release with a server bundle runs from it, and the manifest records that executable's own
+# digest. Older releases run the standalone executable.
+server="$PAYLOAD/MyTerm Server.app/Contents/MacOS/myterm-server"
+expected="$(field serverBundleSHA256 < "$MANIFEST" 2>/dev/null || true)"
+if [[ ! -e "$server" ]]; then
+  server="$PAYLOAD/myterm-server"
+  expected="$sha"
+fi
 if [[ ! -e "$server" ]]; then server="$PAYLOAD/myterm-local-terminal"; fi
 digest="$(/usr/bin/shasum -a 256 "$server")"
-[[ "${digest%% *}" == "$sha" ]]
+[[ "${digest%% *}" == "$expected" ]]
 identity="$("$server" enrollment authority-identity "$STATE")"
 "$server" enrollment key-access "$STATE"
 

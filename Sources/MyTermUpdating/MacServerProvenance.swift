@@ -47,6 +47,14 @@ public enum MacServerProvenance {
             self.serverBundleSHA256 = serverBundleSHA256
         }
 
+        /// True when this manifest is `current` plus the server bundle: an updater that predates
+        /// the bundle drops the field from its receipt, so the same release reads back without it.
+        func addsServerBundle(to current: Manifest) -> Bool {
+            serverBundleSHA256 != nil && current.serverBundleSHA256 == nil
+                && Manifest(schema: schema, version: version, build: build, channel: channel,
+                            serverSHA256: serverSHA256, managerSHA256: managerSHA256) == current
+        }
+
         /// The digest the server at `executable` must have: the bundle's executable for the bundle
         /// layout and the standalone one for the original layout.
         func serverDigest(for executable: URL) -> String {
@@ -172,16 +180,20 @@ public enum MacServerProvenance {
         } else {
             server = try MacServerFiles.exists(selected) ? selected : destination.appendingPathComponent(sourceServer.lastPathComponent)
         }
+        // A bundle payload also keeps the standalone executable. A manager from an older release
+        // that launchd still has loaded resolves the server by that name when its owner restarts,
+        // and would otherwise find nothing to run.
+        let standalone = bundled ? destination.appendingPathComponent(sourceServer.lastPathComponent) : server
         let manager = destination.appendingPathComponent(managerName)
         if bundled {
             try stageServerBundle(from: bundledServerBundle(in: snapshot), into: destination, stage: stage,
                                   manifest: manifest, owner: owner, group: group, fileMode: fileMode,
                                   verifyServer: verifyServer, authorizeRepair: authorizeRepair)
         }
-        for target in [server, manager] where !(bundled && target == server) {
+        for target in [standalone, manager] {
             func verify(_ file: URL) throws {
                 try MacServerFiles.payload(file, owner: owner, mode: fileMode)
-                if target == server {
+                if target == standalone {
                     try checkDigest(file, manifest: manifest)
                     try verifyServer(file, manifest)
                 } else {
@@ -201,7 +213,7 @@ public enum MacServerProvenance {
                 }
             }
             let candidate = stage.appendingPathComponent(target.lastPathComponent)
-            let source = target == server ? sourceServer : executable(managerName, in: snapshot)
+            let source = target == standalone ? sourceServer : executable(managerName, in: snapshot)
             try MacServerFiles.copyExecutable(from: source,
                                               to: candidate, mode: fileMode)
             try verify(candidate)
@@ -348,10 +360,12 @@ public enum MacServerProvenance {
         payloadDirectory(of: server).appendingPathComponent(managerName)
     }
 
-    static func installedServer(in directory: URL) throws -> URL {
-        let bundled = directory.appendingPathComponent(serverBundleName, isDirectory: true)
-            .appendingPathComponent("Contents/MacOS").appendingPathComponent(serverName)
-        if try MacServerFiles.exists(bundled) { return bundled }
+    /// The server a payload directory runs. Pass the manifest the payload was selected under: a
+    /// receipt written by an updater that predates the bundle names the standalone executable
+    /// even after a later release adds the bundle to the same directory.
+    static func installedServer(in directory: URL, manifest: Manifest? = nil) throws -> URL {
+        let bundled = serverInBundle(payload: directory)
+        if manifest?.serverBundleSHA256 != nil || manifest == nil, try MacServerFiles.exists(bundled) { return bundled }
         let current = directory.appendingPathComponent(serverName)
         if try MacServerFiles.exists(current) { return current }
         let previous = directory.appendingPathComponent(LocalRustWorkspaceServerLocation.previousExecutableName)
