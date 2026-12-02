@@ -938,6 +938,53 @@ fn explicit_environment_clears_daemon_variables_and_preserves_terminal_defaults(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn fast_shell_preserves_pty_output_until_the_owner_reads() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let wrote = directory.0.join("wrote");
+    let options = serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", "printf 'last output\\n'; : > \"$1\"", "sh", wrote]
+    }))?;
+    let mut pty = Shell::for_test().start(session::LaunchOptions::parse(&options)?)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !wrote.try_exists()? {
+        assert!(std::time::Instant::now() < deadline, "shell did not write");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Give the shell time to exit before the owner consumes any PTY output.
+    let before_read = std::time::Instant::now() + Duration::from_millis(200);
+    while pty.child.try_wait()?.is_none() && std::time::Instant::now() < before_read {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut output = Vec::new();
+    let mut bytes = [0; 64];
+    loop {
+        match pty.master.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(count) => output.extend_from_slice(&bytes[..count]),
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < deadline, "PTY did not drain");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let status = loop {
+        if let Some(status) = pty.child.try_wait()? {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "shell did not exit");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    assert_eq!(output, b"last output\r\n");
+    Ok(())
+}
+
 #[test]
 fn resize_burst_preserves_the_controller_when_output_queue_is_full() -> io::Result<()> {
     let server = TestServer::new()?;
