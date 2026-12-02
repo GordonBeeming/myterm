@@ -519,7 +519,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         restorePublishTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled else { return }
-            self?.publishRestoreCommand()
+            self?.publishRestoreCommand(force: true)
         }
     }
 
@@ -534,8 +534,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// arrives late cannot undo a newer one, and a request whose reply was lost is repeated, not
     /// replaced by typing the command here. Only a server that says it cannot do this leaves the
     /// typing to the app, and only for the attachment the request was made for.
-    private func publishRestoreCommand(runningNow: String? = nil) {
+    private func publishRestoreCommand(runningNow: String? = nil, force: Bool = false) {
         guard let rustWorkspace, let selection = rustSelection else { return }
+        // A shell that attaches with nothing to say needs no request. A change, even to nothing,
+        // always goes out, because the server may still hold what it replaces.
+        guard force || runningNow != nil || restoreCommand != nil || restoreDirectory != nil else { return }
         let (command, directory) = (restoreCommand, restoreDirectory)
         let revision = nextRestoreRevision()
         let rearm = restoreRearmID
