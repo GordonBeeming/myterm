@@ -12,10 +12,12 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     private let backend: LocalRustWorkspaceBackend
 
     public init(namespace: URL, executable: URL?, selectedSocketPath: String? = nil,
+                selectedRestoreDirectory: URL? = nil,
                 allowBundledFrontendRecovery: @escaping @Sendable () -> Bool = { true },
                 selectedBundledExecutable: (@Sendable () throws -> URL?)? = nil) {
         let route = selectedSocketPath.map(LocalRustWorkspaceBackend.HandoffRoute.selected) ?? .bundled
-        backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route) { route, starting in
+        backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route,
+                                            selectedRestoreDirectory: selectedRestoreDirectory) { route, starting in
             switch route {
             case .selected(let path):
                 return try await LocalRustTerminalEndpoint.connect(toSelectedSocket: path)
@@ -104,10 +106,14 @@ final class LocalRustWorkspaceBackend {
     private let namespace: URL
     private let newRoute: HandoffRoute?
 
-    init(namespace: URL, newRoute: HandoffRoute?,
+    /// Where an installed server keeps its saved panes. Its owner reads close markers from there.
+    private let selectedRestoreDirectory: URL?
+
+    init(namespace: URL, newRoute: HandoffRoute?, selectedRestoreDirectory: URL? = nil,
          connectToRoute: @escaping @Sendable (HandoffRoute?, Bool) async throws -> LocalRustTerminalConnection) {
         self.namespace = namespace
         self.newRoute = newRoute
+        self.selectedRestoreDirectory = selectedRestoreDirectory
         self.connectToRoute = connectToRoute
     }
 
@@ -152,17 +158,27 @@ final class LocalRustWorkspaceBackend {
         withUnsafeBytes(of: id.uuid) { $0.map { String(format: "%02x", $0) }.joined() }
     }
 
-    private var closedMarkerDirectory: URL {
-        namespace.resolvingSymlinksInPath().appendingPathComponent("restore-state/closed", isDirectory: true)
+    /// The close markers of the server that owns the pane, which is not always the bundled one.
+    /// An installed server whose directory the app was not told has no place the app can leave a
+    /// marker, and relies on the recorded stop alone.
+    func closedMarkerDirectory(for route: HandoffRoute?) -> URL? {
+        switch route {
+        case .selected:
+            selectedRestoreDirectory?.appendingPathComponent("closed", isDirectory: true)
+        case .bundled, nil:
+            namespace.resolvingSymlinksInPath().appendingPathComponent("restore-state/closed", isDirectory: true)
+        }
     }
 
     private func recordPendingStop(_ selection: Selection, paneID: UUID) throws {
         // The owner reads these before it restores anything, so a server that starts next does not
         // bring the pane back even if no client connects before it does.
-        try SessionHostSocket.prepareDirectory(closedMarkerDirectory.deletingLastPathComponent())
-        try SessionHostSocket.prepareDirectory(closedMarkerDirectory)
-        try Data().write(to: closedMarkerDirectory.appendingPathComponent(Self.markerName(selection.sessionID)),
-                         options: .atomic)
+        if let directory = closedMarkerDirectory(for: selection.route) {
+            try SessionHostSocket.prepareDirectory(directory.deletingLastPathComponent())
+            try SessionHostSocket.prepareDirectory(directory)
+            try Data().write(to: directory.appendingPathComponent(Self.markerName(selection.sessionID)),
+                             options: .atomic)
+        }
         try SessionHostSocket.prepareDirectory(pendingStopDirectory)
         try JSONEncoder().encode(selection)
             .write(to: pendingStopDirectory.appendingPathComponent(paneID.uuidString + ".json"), options: .atomic)
@@ -177,16 +193,17 @@ final class LocalRustWorkspaceBackend {
         for file in files where file.pathExtension == "json" {
             do {
                 let selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: file))
-                let marker = closedMarkerDirectory.appendingPathComponent(Self.markerName(selection.sessionID))
+                let marker = closedMarkerDirectory(for: selection.route)?
+                    .appendingPathComponent(Self.markerName(selection.sessionID))
                 do {
                     try await stop(selection, observed: nil, beforeStopping: nil)
                     // The owner confirmed it, so the marker has nothing left to do.
-                    try? FileManager.default.removeItem(at: marker)
+                    if let marker { try? FileManager.default.removeItem(at: marker) }
                 } catch LocalRustTerminalError.missingSession {
                     // Only the owner removes a marker, once the close is saved. While it is still
                     // there, "no such session" may only mean the owner has not read it yet, so the
                     // stop stays recorded.
-                    guard !FileManager.default.fileExists(atPath: marker.path) else { continue }
+                    if let marker, FileManager.default.fileExists(atPath: marker.path) { continue }
                 }
                 try FileManager.default.removeItem(at: file)
             } catch {

@@ -334,6 +334,21 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             let path = "\(resources)/myterm-fish-startup.fish".replacingOccurrences(of: "'", with: "'\\''")
             arguments += ["--init-command", "source '\(path)'"]
         }
+        // Bash only announces its prompt through MyTerm's hook in its login profile, and a pane that
+        // gets an agent later cannot be restored without it. This is the same guarded, idempotent
+        // line the app already adds when a startup command needs it, and it adds nothing when it
+        // is there. A profile that cannot be written is left alone, and a restore reports that the
+        // shell has no hook instead.
+        if configuration.shell.lastPathComponent == "bash", let resources = environment["MYTERM_RESOURCE_DIR"],
+           FileManager.default.isReadableFile(atPath: "\(resources)/myterm-bash-startup") {
+            let home = environment["HOME"] ?? ProcessInfo.processInfo.environment["HOME"]
+                ?? FileManager.default.homeDirectoryForCurrentUser.path
+            do { _ = try BashStartupIntegration.install(in: URL(fileURLWithPath: home, isDirectory: true)) }
+            catch {
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                    .trace("The bash startup hook could not be installed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
         var startupFailure: TerminalSessionFailure?
         // A resume the server will run needs the same proof the shell is at a prompt, but it is the
         // server that waits for it, so the app keeps no startup token for it.
@@ -568,8 +583,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                         typeFallbackResumeIfReady()
                     case .completed:
                         // The agent already finished on its own, which this pane was not told. It
-                        // is at a prompt with no conversation to rejoin.
+                        // is at a prompt with no conversation to rejoin, unless a newer run has
+                        // been installed since this request was sent.
+                        guard Self.completionStillApplies(
+                            requestCommand: command, requestRearm: rearm,
+                            currentCommand: restoreCommand, currentRearm: restoreRearmID) else { break }
                         restoreCommand = nil
+                        restoreRearmID = nil
                         onEvent?(.idleShellStarted)
                     }
                     return
@@ -588,6 +608,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
             }
         }
+    }
+
+    /// A reply about an older request says nothing about a run that replaced it.
+    nonisolated static func completionStillApplies(requestCommand: String?, requestRearm: String?,
+                                       currentCommand: String?, currentRearm: String?) -> Bool {
+        requestCommand == currentCommand && requestRearm == currentRearm
     }
 
     private func typeFallbackResumeIfReady() {

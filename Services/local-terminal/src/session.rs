@@ -81,7 +81,8 @@ impl LaunchOptions {
     pub fn for_restore(&self) -> Self {
         let mut options = self.clone();
         if let Some(environment) = &mut options.environment {
-            environment.retain(|name, _| restorable_variable(name));
+            let keeps_bash_env = managed_bash_env(environment);
+            environment.retain(|name, _| restorable_variable(name) || (keeps_bash_env && name == "BASH_ENV"));
         }
         options
     }
@@ -178,6 +179,29 @@ impl LaunchOptions {
 /// the variables a shell needs to look and behave the same, and leave out anything that could be
 /// a credential. The app's own environment is passed through wholesale at launch, so the safe
 /// default is to forget what is not known to be harmless.
+/// `BASH_ENV` points at MyTerm's own shim, which sources the person's real one and routes `open`.
+/// It is kept only when it really is that file: in the resource directory the same environment
+/// names, and carrying the shim's identity line. Any other value is not MyTerm's to restore.
+fn managed_bash_env(environment: &BTreeMap<String, String>) -> bool {
+    use std::io::{BufRead, BufReader};
+    let (Some(value), Some(resources)) = (environment.get("BASH_ENV"), environment.get("MYTERM_RESOURCE_DIR"))
+    else {
+        return false;
+    };
+    let (shim, resources) = (std::path::Path::new(value), std::path::Path::new(resources));
+    if !shim.is_absolute() || shim.file_name().and_then(|name| name.to_str()) != Some("myterm-bash-env") {
+        return false;
+    }
+    if shim.parent() != Some(resources) {
+        return false;
+    }
+    let Ok(file) = File::open(shim) else {
+        return false;
+    };
+    let mut first = String::new();
+    BufReader::new(file).read_line(&mut first).is_ok() && first.trim_end() == "# MyTerm BASH_ENV shim"
+}
+
 fn restorable_variable(name: &str) -> bool {
     // Exact names only. A prefix would also admit whatever else the app's own environment holds.
     const EXACT: &[&str] = &[
