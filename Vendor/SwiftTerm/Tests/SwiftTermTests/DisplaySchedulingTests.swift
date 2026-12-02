@@ -261,8 +261,12 @@ final class DisplaySchedulingTests {
             view.terminal.feed(text: "\(esc)[?2026h")
             #expect(view.terminal.synchronizedOutputActive)
 
+            // Checking eligibility does not consume the frame, so a draw that
+            // fails to get a drawable can be retried.
             #expect(view.metalDrawAllowed)
-            // Only the completed frame: later draws wait for the next end marker.
+            #expect(view.metalDrawAllowed)
+            // Submitting it delivers it: later draws wait for the next end marker.
+            view.metalFrameSubmitted()
             #expect(!view.metalDrawAllowed)
             view.terminal.feed(text: "\(esc)[?2026l")
         }
@@ -289,6 +293,28 @@ final class DisplaySchedulingTests {
         while !writer.isFinished { collect() }
         collect()
         #expect(covered == Set(0..<rows))
+    }
+
+    @Test func testAFailedMetalDrawKeepsTheCompletedFrameForTheRetry() {
+        let view = makeView()
+        let esc = "\u{1b}"
+        view.terminal.feed(text: "\(esc)[?2026h")
+        view.terminal.feed(text: "x")
+        view.terminal.feed(text: "\(esc)[?2026l")
+        view.requestMetalDisplay()
+        view.terminal.feed(text: "\(esc)[?2026h")
+
+        // A draw that passes the gate but cannot acquire a drawable or encoder
+        // never reaches metalFrameSubmitted, and the cursor blink check only
+        // asks; neither may use the frame up.
+        #expect(view.metalDrawAllowed)
+        #expect(view.metalCompletedFramePending)
+        #expect(view.metalDrawAllowed)
+
+        view.metalFrameSubmitted()
+        #expect(!view.metalCompletedFramePending)
+        #expect(!view.metalDrawAllowed)
+        view.terminal.feed(text: "\(esc)[?2026l")
     }
 }
 #endif

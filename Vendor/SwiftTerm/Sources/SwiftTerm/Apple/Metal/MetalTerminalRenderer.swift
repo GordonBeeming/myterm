@@ -534,6 +534,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
         commandBuffer.present(drawable)
         bufferPool.commit(commandBuffer: commandBuffer)
         commandBuffer.commit()
+        terminalView.metalFrameSubmitted()
 #if canImport(os)
         if MetalTerminalRenderer.profileEnabled {
             os_signpost(.end, log: MetalTerminalRenderer.profileLog, name: "Metal.Commit", signpostID: commitID)
