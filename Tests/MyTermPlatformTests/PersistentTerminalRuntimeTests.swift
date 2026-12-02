@@ -328,6 +328,74 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
                                                 from: Data(contentsOf: selectionFile)), selection)
     }
 
+    private final class Outage: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ongoing = true
+        var isOngoing: Bool { lock.withLock { ongoing } }
+        func end() { lock.withLock { ongoing = false } }
+    }
+
+    @MainActor
+    func testAShellLostWhileReconnectingIsReplacedWithoutAClick() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let identifier = UUID()
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+        let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
+        try JSONEncoder().encode(selection).write(to: selectionFile)
+        let outage = Outage()
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            if outage.isOngoing { throw LocalRustTerminalError.frontendUnavailable }
+            if starting { throw LocalRustTerminalError.server("Test reached the new-shell launch") }
+            throw LocalRustTerminalError.missingServer
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, continuityIdentifier: identifier
+        )) as? SwiftTermTerminalSession)
+        let unavailable = expectation(description: "the outage leaves the pane to reattach")
+        let relaunched = expectation(description: "the lost shell is replaced without a click")
+        session.onEvent = { event in
+            guard case .failed(let failure) = event else { return }
+            if failure.localizedDescription == LocalRustTerminalError.frontendUnavailable.localizedDescription {
+                unavailable.fulfill()
+            } else if failure.localizedDescription == "Test reached the new-shell launch" {
+                relaunched.fulfill()
+            }
+        }
+        try session.start()
+        await fulfillment(of: [unavailable], timeout: 6)
+        XCTAssertEqual(session.rustRecovery?.action, .reattach)
+
+        // The server is back, and the shell it held is gone: the app starts the replacement itself.
+        outage.end()
+        session.performRustRecoveryAction()
+        await fulfillment(of: [relaunched], timeout: 6)
+
+        let replacement = try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                   from: Data(contentsOf: selectionFile))
+        XCTAssertNotEqual(replacement.sessionID, selection.sessionID)
+        XCTAssertEqual(replacement.clientID, selection.clientID)
+    }
+
+    func testARestartedShellRunsOnlyTheAgentResumeCommandInItsFolder() {
+        let original = TerminalSessionConfiguration(
+            workingDirectory: URL(fileURLWithPath: "/tmp/pane", isDirectory: true),
+            initialCommand: "npm run dev", environment: ["A": "1"], continuityIdentifier: UUID())
+        let agentFolder = URL(fileURLWithPath: "/tmp/agent", isDirectory: true)
+
+        let restarted = original.restarting(running: "claude --resume 'abc'", in: agentFolder)
+
+        XCTAssertEqual(restarted.initialCommand, "claude --resume 'abc'")
+        XCTAssertEqual(restarted.workingDirectory, agentFolder.standardizedFileURL)
+        XCTAssertEqual(restarted.environment, original.environment)
+        XCTAssertEqual(restarted.continuityIdentifier, original.continuityIdentifier)
+        XCTAssertNil(original.restarting(running: nil, in: nil).initialCommand,
+                     "a pane with no conversation must not repeat the user's own startup command")
+        XCTAssertEqual(original.restarting(running: nil, in: nil).workingDirectory, original.workingDirectory)
+    }
+
     @MainActor
     func testRustStartupTriesTheSavedShellAndRetryDoesNotReplaceAMissingSelection() async throws {
         let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

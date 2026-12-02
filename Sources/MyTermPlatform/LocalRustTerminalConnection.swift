@@ -291,6 +291,7 @@ final class LocalRustTerminalConnection: Sendable {
         case stopExisting = 14, readControl = 15
         case capabilities = 16, replayLaunch = 17, replayAttach = 18, resume = 19
         case permissionStatus = 22
+        case setRestore = 21
     }
 
     private enum Reply: UInt8 {
@@ -548,6 +549,31 @@ final class LocalRustTerminalConnection: Sendable {
             guard kind == .ended else { throw LocalRustTerminalError.invalidMessage }
             guard payload == Data("Terminal session stopped".utf8) else { throw Self.workspaceFailure(payload) }
         }
+    }
+
+    /// Asks the server to keep a command that brings this pane's work back if the shell is lost.
+    /// Returns false for a server that does not save panes. Such a server answers any request it
+    /// does not know the way it answers one sent before an attachment, which is how an older
+    /// pairing is told apart from a real failure.
+    func saveWorkspaceRestore(sessionID: UUID, clientID: UUID, command: String?, directory: URL?,
+                              runNow: Bool = false) async throws -> Bool {
+        let settings = try JSONEncoder().encode(
+            RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil))
+        return try await receive { connection in
+            try connection.send(.setRestore, bytes: Self.uuidBytes(sessionID) + Self.uuidBytes(clientID) + settings)
+            let (kind, payload) = try connection.readFrame()
+            guard kind == .ended else { throw LocalRustTerminalError.invalidMessage }
+            if payload == Data("Terminal restore saved".utf8) { return true }
+            if payload == Data("Start or attach to a terminal session first".utf8)
+                || payload == Data("This server does not save terminal sessions".utf8) { return false }
+            throw Self.workspaceFailure(payload)
+        }
+    }
+
+    private struct RestoreSettings: Encodable {
+        let command: String?
+        let directory: String?
+        let run: Bool?
     }
 
     private static func workspaceFailure(_ data: Data) -> LocalRustTerminalError {

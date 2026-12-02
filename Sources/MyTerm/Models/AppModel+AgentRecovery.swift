@@ -235,5 +235,30 @@ extension AppModel {
                 agentSession: handle
             )
         }
+        syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+    }
+
+    /// Tells the terminal's server what to run if this pane's shell is lost, such as in a restart,
+    /// so the conversation comes back without anyone opening the app. It follows the same rule as
+    /// a pane restored by the app: the setting must allow it, and the conversation belongs to its
+    /// own folder, so a folder that is gone leaves nothing to resume.
+    func syncServerRestoreCommand(workspaceID: WorkspaceID, tabGroupID: TabGroupID, tabID: TabID) {
+        guard let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID),
+              let session = tab.terminalSession,
+              let process = terminalSessions[session.id] else { return }
+        var command: String?
+        var directory: URL?
+        if let settings = try? store.resolvedSettings(for: workspaceID),
+           let handle = session.agentSession,
+           let resume = agentResumeCommand(for: session, name: tab.customTitle, settings: settings) {
+            if let saved = handle.workingDirectory {
+                if let valid = validDirectory(saved) {
+                    (command, directory) = (resume, valid)
+                }
+            } else {
+                command = resume
+            }
+        }
+        process.setRestoreCommand(command, directory: directory)
     }
 }

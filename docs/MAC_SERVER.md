@@ -69,6 +69,12 @@ Homebrew activates Stable server releases against a recorded bundled-server base
 
 For a bundled workspace profile in a signed rehearsal, use the destination manager with `update-bundled --namespace "$workspace_profile" --current-app "$old_app" --source-app "$new_app"`. The workspace profile is the directory ending in `myterm/rust-terminal/workspaces`. Both apps must pass the production signature and notarization checks.
 
+## After a restart
+
+A restart ends every shell, and the session owner with them. The owner keeps each pane’s launch settings in a private file beside its socket, so the next owner starts those shells again in their folders before any client connects. When MyTerm has recorded an agent conversation for a pane, the owner also types its resume command once, after the shell has drawn its prompt and the Mac has a usable network. After two minutes offline it prints a notice in the pane and keeps waiting. A resume that exits non-zero within 30 seconds is retried after 5, 15 and 45 seconds, then left at a prompt with a notice. One that ran longer, or exited cleanly, is never retried. A pane whose folder no longer exists is left to the app, which starts a plain shell instead of resuming into the wrong place. Panes closed on purpose are forgotten, and saved panes unused for 30 days are dropped.
+
+An older server does not save panes. The app notices that the shell is gone and starts the replacement itself, running only the agent’s resume command.
+
 ## Managed unattended setup
 
 Choose an existing non-root account that can access the workspace files. Verify and mount the DMG read-only as above. For administrator setup, run the manager from that verified mount. Keep the DMG mounted until setup completes.

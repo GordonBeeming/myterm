@@ -122,7 +122,17 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         return ClaudeProcessConfiguration.conversation(belowShell: attachedShellPID ?? terminal.process.shellPid)
     }
 
-    private let configuration: TerminalSessionConfiguration
+    // A lost shell is restarted with its own resume command instead of the saved startup command,
+    // so the configuration changes once that happens.
+    private var configuration: TerminalSessionConfiguration
+    private var restoreCommand: String?
+    private var restoreDirectory: URL?
+    /// One automatic fresh attach per loss, so a server that keeps failing cannot loop the pane.
+    private var automaticReattachAttempted = false
+    private var startedServerForLostShell = false
+    /// The resume for a shell this app just replaced. The server runs it, with its network wait and
+    /// retries, once the replacement is attached.
+    private var deferredRestoreRun: String?
     private var runtimeConfiguration: TerminalRuntimeConfiguration
     private let terminal: MyTermLocalProcessTerminalView
     private var persistentConnection: PersistentTerminalConnection?
@@ -459,11 +469,64 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             guard let selection = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) else {
                 throw LocalRustTerminalError.missingSession
             }
-            startRustAttachment(selection: selection,
+            startRustAttachment(selection: selection, restoresLostShell: true, rejoinsAgentWhenLost: true,
                 resuming: selection == rustSelection && rustAppliedSequence != nil && isRunning)
         case .replace:
-            try startNewProcess(runInitialCommand: false)
+            let runsRestoreCommand = prepareRestartAfterLostShell()
+            try startNewProcess(runInitialCommand: runsRestoreCommand)
         }
+    }
+
+    /// A shell that was lost, such as in a restart, comes back running only the agent conversation
+    /// that was in it. The user's own startup command is not repeated. A conversation belongs to its
+    /// folder, so a folder that is gone leaves a plain shell instead of a resume with nothing to find.
+    /// Returns whether a command is left to run.
+    private func prepareRestartAfterLostShell() -> Bool {
+        var isDirectory: ObjCBool = false
+        let directory = restoreDirectory.flatMap {
+            FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDirectory) && isDirectory.boolValue ? $0 : nil
+        }
+        let command = restoreDirectory == nil || directory != nil ? restoreCommand : nil
+        // The server runs it after attaching, so a resume that fails early is retried the way a
+        // restore after a restart is. Nothing is typed at launch.
+        deferredRestoreRun = command?.isEmpty == false ? command : nil
+        configuration = configuration.restarting(running: nil, in: directory)
+        return false
+    }
+
+    public func setRestoreCommand(_ command: String?, directory: URL?) {
+        guard restoreCommand != command || restoreDirectory != directory else { return }
+        restoreCommand = command
+        restoreDirectory = directory
+        publishRestoreCommand()
+    }
+
+    /// The server keeps the command so it can bring the pane back on its own. A server that cannot
+    /// leaves that to this app, which restarts the shell when it finds it lost.
+    private func publishRestoreCommand(runningNow: String? = nil) {
+        guard let rustWorkspace, let selection = rustSelection else { return }
+        let (command, directory) = (restoreCommand, restoreDirectory)
+        Task { @MainActor in
+            do {
+                let saved = try await rustWorkspace.backend.saveRestore(
+                    selection: selection, command: command ?? runningNow, directory: directory,
+                    runNow: runningNow != nil)
+                if !saved, let runningNow { typeRestoreCommand(runningNow) }
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                    .trace("Server restore command \(saved ? "saved" : "unsupported", privacy: .public)")
+            } catch {
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                    .trace("Could not save the server restore command: \(error.localizedDescription, privacy: .public)")
+                if let runningNow { typeRestoreCommand(runningNow) }
+            }
+        }
+    }
+
+    /// A server that cannot run the resume leaves it to the app, without retries.
+    private func typeRestoreCommand(_ command: String) {
+        guard isRunning else { return }
+        do { try sendProcessInput(Data((command + "\n").utf8)) }
+        catch { onEvent?(.initialCommandFailed(TerminalSessionFailure(message: error.localizedDescription))) }
     }
 
     private func attachLegacyWorkspaceHost(identifier: UUID, directory: URL) {
@@ -664,13 +727,16 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private func startRustAttachment(selection: LocalRustWorkspaceBackend.Selection,
                                      launch: LocalRustTerminalConnection.WorkspaceLaunch? = nil,
                                      startupFailure: TerminalSessionFailure? = nil, runInitialCommand: Bool = false,
-                                     restoresLostShell: Bool = false, resuming: Bool = false) {
+                                     restoresLostShell: Bool = false, rejoinsAgentWhenLost: Bool = false,
+                                     resuming: Bool = false) {
         guard let rustWorkspace else { return }
         pendingStartDisposition = .attach
         rustRecovery?.action = nil
         terminal.setConnectionPending(true, reconnecting: resuming)
         persistentStartTask = Task { @MainActor [self] in
             var lostSavedShell = false
+            var attachFresh = false
+            var retryAfterServerStart = false
             defer {
                 persistentStartTask = nil
                 terminal.setConnectionPending(false)
@@ -685,11 +751,22 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     do {
                         if try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) != selection {
                             try startRustWorkspace(.reattach)
+                        } else if rejoinsAgentWhenLost {
+                            // A server that could not restore the shell leaves it to the app. The
+                            // connection can still read as running while it is being dropped.
+                            closeRustAttachment()
+                            try startNewProcess(runInitialCommand: prepareRestartAfterLostShell(),
+                                replacingLostRustSession: (selection.sessionID, selection.clientID))
                         } else {
                             try startNewProcess(runInitialCommand: true,
                                 replacingLostRustSession: (selection.sessionID, selection.clientID))
                         }
                     } catch { rustAttachmentFailed(error) }
+                } else if attachFresh {
+                    do { try startRustWorkspace(.reattach) } catch { rustAttachmentFailed(error) }
+                } else if retryAfterServerStart {
+                    startRustAttachment(selection: selection, restoresLostShell: restoresLostShell,
+                                        rejoinsAgentWhenLost: rejoinsAgentWhenLost)
                 }
             }
             do {
@@ -707,6 +784,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 rustShellPID = attached.state.shellPID
                 rustSelection = selection
                 isRunning = true
+                automaticReattachAttempted = false
+                startedServerForLostShell = false
+                let runNow = deferredRestoreRun
+                deferredRestoreRun = nil
+                publishRestoreCommand(runningNow: runNow)
                 applyRustController(attached.state.control)
                 onEvent?(.transportAttached)
                 if rustInputDeliveryUncertain {
@@ -737,6 +819,29 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     let message = rustInputDeliveryUncertain ? unavailable + " " + Self.uncertainRustInputMessage : unavailable
                     onEvent?(.transportInterrupted(message))
                     return
+                }
+                if resuming, case LocalRustTerminalError.replayGap = error, !automaticReattachAttempted {
+                    // The server restarted and may have brought this shell back as a new run, which
+                    // the old output cannot continue. Its current screen is one fresh attach away.
+                    automaticReattachAttempted = true
+                    closeRustAttachment()
+                    attachFresh = true
+                    return
+                }
+                if restoresLostShell, !startedServerForLostShell,
+                   case LocalRustTerminalError.missingServer = error {
+                    // Starting the server brings back the shells it saved. Replacing this one before
+                    // that would leave two shells, and two agents, in the same conversation.
+                    do {
+                        try await rustWorkspace.backend.checkServerForNewSessions()
+                        guard pendingStartDisposition == .attach else { return }
+                        startedServerForLostShell = true
+                        retryAfterServerStart = true
+                        return
+                    } catch {
+                        Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                            .trace("Could not start the server before replacing a lost shell: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
                 if restoresLostShell {
                     do {

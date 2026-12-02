@@ -36,6 +36,14 @@ public protocol TerminalProcessSession: AnyObject {
     func contentSnapshot(maximumCharacters: Int) -> String
     func setContentChangeHandler(_ handler: (@MainActor () -> Void)?)
     func setPaneActive(_ isActive: Bool)
+    /// Tells the engine what to run in this pane's folder if its shell is lost and has to be
+    /// started again, such as after a restart. Nil clears it. Engines that cannot restart a lost
+    /// shell on their own ignore it.
+    func setRestoreCommand(_ command: String?, directory: URL?)
+}
+
+public extension TerminalProcessSession {
+    func setRestoreCommand(_ command: String?, directory: URL?) {}
 }
 
 public struct TerminalRemoteOutput: Equatable, Sendable {
@@ -238,6 +246,23 @@ public struct TerminalSessionConfiguration: Equatable, Sendable {
         self.continuityIdentifier = continuityIdentifier
         self.continuityDirectory = continuityDirectory
         self.continuityHelperURL = continuityHelperURL
+    }
+
+    /// The same terminal, started again after its shell was lost: only the agent's own resume
+    /// command runs, so a startup command the user configured is not repeated.
+    public func restarting(running command: String?, in directory: URL?) -> TerminalSessionConfiguration {
+        TerminalSessionConfiguration(
+            shell: shell,
+            workingDirectory: directory ?? workingDirectory,
+            shellArguments: shellArguments,
+            initialCommand: command,
+            environment: environment,
+            runtimeConfiguration: runtimeConfiguration,
+            restoredOutput: restoredOutput,
+            continuityIdentifier: continuityIdentifier,
+            continuityDirectory: continuityDirectory,
+            continuityHelperURL: continuityHelperURL
+        )
     }
 
     public static func loginShellURL() -> URL {
