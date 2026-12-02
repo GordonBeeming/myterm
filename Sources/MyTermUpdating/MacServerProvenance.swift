@@ -189,6 +189,7 @@ public enum MacServerProvenance {
             try stageServerBundle(from: bundledServerBundle(in: snapshot), into: destination, stage: stage,
                                   manifest: manifest, owner: owner, group: group, fileMode: fileMode,
                                   verifyServer: verifyServer, authorizeRepair: authorizeRepair)
+            try writeServerBundleRecord(in: destination, manifest: manifest, mode: fileMode)
         }
         for target in [standalone, manager] {
             func verify(_ file: URL) throws {
@@ -373,6 +374,34 @@ public enum MacServerProvenance {
         if try MacServerFiles.exists(current) { return current }
         let previous = directory.appendingPathComponent(LocalRustWorkspaceServerLocation.previousExecutableName)
         return try MacServerFiles.exists(previous) ? previous : current
+    }
+
+    /// Names the digest of the bundled server beside it. A managed owner cannot read the private
+    /// receipt, and the launchd definition has no room for a second digest, so this root-owned
+    /// record in the payload directory is how it learns which bytes were activated.
+    static let serverBundleRecordName = "server-bundle.json"
+
+    private struct ServerBundleRecord: Codable {
+        let sha256: String
+    }
+
+    static func writeServerBundleRecord(in payload: URL, manifest: Manifest, mode: mode_t) throws {
+        guard let digest = manifest.serverBundleSHA256 else { return }
+        let data = try JSONEncoder().encode(ServerBundleRecord(sha256: digest))
+        try MacServerFiles.write(data, to: payload.appendingPathComponent(serverBundleRecordName), mode: mode & 0o644)
+    }
+
+    /// The digest the payload's server bundle must have, from a record owned by `owner`.
+    static func serverBundleDigest(in payload: URL, owner: uid_t) throws -> String {
+        let record = payload.appendingPathComponent(serverBundleRecordName)
+        let info = try MacServerFiles.check(record, owner: owner, type: S_IFREG, forbidden: 0o133)
+        if owner == 0 { try MacServerFiles.requireNoACL(record) }
+        guard info.st_size <= 512,
+              let decoded = try? JSONDecoder().decode(ServerBundleRecord.self, from: Data(contentsOf: record)),
+              decoded.sha256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+            throw MacServerError("The server bundle record is missing or invalid. Run repair --action payload.")
+        }
+        return decoded.sha256
     }
 
     /// The standalone executable a bundle payload keeps for managers from older releases.

@@ -103,7 +103,8 @@ struct MacServerSupervisor {
         } else {
             owner = nil
         }
-        return .init(frontend: frontend, owner: owner)
+        let ownerExecutable = try peers.owner.map { URL(fileURLWithPath: try processPath($0)) }
+        return .init(frontend: frontend, owner: owner, ownerExecutable: ownerExecutable)
     }
 
     private func preflight(_ generation: MacServerActivation.Generation, owner: MacServerActivation.Owner) throws {
@@ -223,7 +224,10 @@ struct MacServerSupervisor {
     /// The owner entry therefore names the standalone copy, and a manager that knows the bundle
     /// switches to it when it starts the owner.
     func entryArguments(executable: URL, manifest: MacServerProvenance.Manifest, role: Role) throws -> [String] {
-        let program = role == .owner ? try MacServerProvenance.standaloneServer(beside: executable) ?? executable : executable
+        // Only an unattended owner is restarted by a manager that reads this file from disk. A login
+        // owner's loaded manager keeps the arguments it started with, so it names the candidate.
+        let program = role == .owner && paths.managed
+            ? try MacServerProvenance.standaloneServer(beside: executable) ?? executable : executable
         return [program.path, paths.publicSocket.path, paths.state.path, String(paths.owner.uid),
          manifest.serverDigest(for: program), role.rawValue, paths.managed ? "keychain" : "file", manifest.managerSHA256]
     }
@@ -341,7 +345,7 @@ struct MacServerSupervisor {
     private func target(_ role: Role) -> String { "\(domain(for: role))/\(role.label(in: paths))" }
 
     func start(executable: URL, manifest: MacServerProvenance.Manifest, startup: MacServerManager.Startup,
-               persist: Bool, enable: Bool) throws {
+               persist: Bool, enable: Bool, requireCandidateOwner: Bool = false) throws {
         if let pid = try peers().frontend {
             guard try MacServerFiles.samePath(processPath(pid), executable.path) else {
                 throw MacServerError("A different server generation is running. Use the staged updater to switch releases.")
@@ -385,7 +389,12 @@ struct MacServerSupervisor {
         repeat {
             let serving = try peers()
             if let pid = serving.frontend, try MacServerFiles.samePath(processPath(pid), executable.path),
-               startup == .manual || serving.owner != nil { return }
+               startup == .manual || serving.owner != nil {
+                // A cold trial must end with the candidate's own owner. An owner restarted from the
+                // previous receipt would let the new frontend look ready while old code serves.
+                if !requireCandidateOwner || startup == .manual { return }
+                if let owner = serving.owner, try MacServerFiles.samePath(processPath(owner), executable.path) { return }
+            }
             Thread.sleep(forTimeInterval: 0.05)
         } while ProcessInfo.processInfo.systemUptime < deadline
         throw MacServerError("The server did not report ready. Check its launchd status, then repair the payload, permissions or startup setting.")
@@ -413,12 +422,17 @@ struct MacServerSupervisor {
                   try ApplicationUpdate.digest(server) == arguments[6] else {
                 throw MacServerError("The selected managed owner payload changed. Run repair --action payload.")
             }
-            // This manager knows the bundle, so the owner and its shells run from it. The payload
-            // directory is root-owned and the signature pins identifier and team; the plist can
-            // carry only the standalone digest, so the bundle is not digest-checked here.
+            // This manager knows the bundle, so the owner and its shells run from it. The plist
+            // carries only the standalone digest, so the bundle's digest comes from the root-owned
+            // record the installer wrote beside it. A bundle without a matching record is refused.
             if let bundled = try MacServerProvenance.bundledCounterpart(of: server) {
+                let expected = try MacServerProvenance.serverBundleDigest(
+                    in: MacServerProvenance.payloadDirectory(of: bundled), owner: 0)
                 try MacServerFiles.payload(bundled, owner: 0, mode: 0o755)
                 try MacServerProvenance.verifyExecutable(bundled, identifier: MacServerProvenance.serverIdentifier)
+                guard try ApplicationUpdate.digest(bundled) == expected else {
+                    throw MacServerError("The selected managed owner bundle changed. Run repair --action payload.")
+                }
                 return bundled
             }
             return server
