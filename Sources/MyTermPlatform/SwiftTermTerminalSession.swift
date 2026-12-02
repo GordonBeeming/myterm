@@ -997,6 +997,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private static func canRetryRustAttachment(_ error: Error) -> Bool {
         switch error {
         case LocalRustTerminalError.disconnected, LocalRustTerminalError.frontendUnavailable,
+             LocalRustTerminalError.restorePending,
              SessionHostError.disconnected:
             return true
         default:

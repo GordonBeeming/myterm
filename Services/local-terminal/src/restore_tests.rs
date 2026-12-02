@@ -1304,8 +1304,23 @@ fn a_restore_that_cannot_be_saved_is_unavailable_not_missing_and_recovers() -> i
         let mut stop = owner.connect()?;
         send(&mut stop, 14, &[&[71u8; 16][..], &[72u8; 16][..], &[0u8; 24][..]].concat())?;
         assert_eq!(receive(&mut stop)?, (END, crate::server::RESTORE_UNAVAILABLE.as_bytes().to_vec()));
+        // The app asks who controls a pane before it stops it. That must not say "gone" either, or
+        // the close is never recorded and the pane comes back when storage does.
+        let mut query = owner.connect()?;
+        send(&mut query, 15, &[&[71u8; 16][..], &[72u8; 16][..]].concat())?;
+        assert_eq!(receive(&mut query)?, (END, crate::server::RESTORE_UNAVAILABLE.as_bytes().to_vec()));
         assert!(marker.exists(), "only the owner removes a marker, and only after a save");
         assert_eq!(stored(&store), before, "the saved specs are untouched");
+        // A pane opened while the rest wait is not part of the restore, and a retry that fails
+        // again must leave it running.
+        let mut other = owner.connect()?;
+        let launch_other = [[73u8; 16], [74u8; 16]].concat();
+        send(&mut other, LAUNCH, &launch_other)?;
+        expect_ready(&mut other)?;
+        thread::sleep(Duration::from_millis(700));
+        let mut again = owner.connect()?;
+        send(&mut again, VIEW_ATTACH, &launch_other)?;
+        expect_ready(&mut again)?;
         Ok(())
     })();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;

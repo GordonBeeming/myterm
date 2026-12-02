@@ -8,7 +8,7 @@ import os
 
 enum LocalRustTerminalError: LocalizedError {
     case missingServer, launch(String), invalidMessage, disconnected, backpressure, server(String)
-    case frontendUnavailable, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
+    case frontendUnavailable, restorePending, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
     case incompatibleReplay, replayGap
     case directConfiguration(String), directPeer, directAdmission, directUnavailable, directLocalNetwork
     case directDisconnected, directTimeout
@@ -22,6 +22,7 @@ enum LocalRustTerminalError: LocalizedError {
         case .disconnected: "The local Rust server disconnected. Try reattaching to the saved shell."
         case .backpressure: "The local terminal input queue is full."
         case let .server(message), let .sessionEnded(message): message
+        case .restorePending: "MyTerm is still restoring its saved shells. Reattach in a moment."
         case .missingSession: "The saved shell is no longer running. Start a new shell when you’re ready."
         case .checkpointUnavailable: "The server could not restore this terminal’s state. Its shell was left running."
         case .controlChanged: "Terminal control changed. Refresh and try again."
@@ -600,7 +601,7 @@ final class LocalRustTerminalConnection: Sendable {
         if message == "No live terminal session matches this identifier" { return .missingSession }
         // Saved panes are waiting for the server to restore them. They are not gone, so nothing
         // may start a replacement for them.
-        if message == "Terminal restore is unavailable. Try again shortly." { return .frontendUnavailable }
+        if message == "Terminal restore is unavailable. Try again shortly." { return .restorePending }
         if message == "Terminal output continuity is unavailable" { return .replayGap }
         if message == "Local terminal output fell behind. Reattach to continue." { return .disconnected }
 

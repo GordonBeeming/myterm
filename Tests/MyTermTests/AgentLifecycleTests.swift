@@ -702,6 +702,22 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
     }
 
+    func testFillingInTheFolderOfARunDoesNotStartANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        let folder = fixture.directory.appending(path: "agent", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        let run = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+
+        // The same conversation, now reporting where it runs.
+        fixture.session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .working,
+            sessionID: "abc", workingDirectory: folder)))
+
+        XCTAssertEqual(fixture.savedSession?.workingDirectory, folder.standardizedFileURL)
+        XCTAssertEqual(Set(fixture.session.rearmIDs.compactMap { $0 }), [run])
+    }
+
     func testAnEndedRunLeavesNoRunToName() throws {
         let fixture = try makeFixture(isActive: false)
         fixture.session.activeForegroundProcessName = "claude"
