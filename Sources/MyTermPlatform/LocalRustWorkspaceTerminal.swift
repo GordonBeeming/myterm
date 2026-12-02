@@ -215,28 +215,13 @@ final class LocalRustWorkspaceBackend {
     /// The server keeps this for the pane's shell, so a restart can bring the work back without a
     /// client. False means the server could not take it and the app must do the restart itself.
     func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false,
-                     revision: UInt64 = 0) async throws -> LocalRustTerminalConnection.RestoreOutcome {
-        do {
-            return try await sendRestore(selection, command, directory, runNow, revision: restoreRevisionsAccepted ? revision : nil)
-        } catch LocalRustTerminalError.server(let message)
-            where message == LocalRustTerminalConnection.olderRestoreSchemaMessage && restoreRevisionsAccepted {
-            // An owner that started before requests were ordered refuses the extra field. It keeps
-            // running across updates, so the app has to speak its dialect until it restarts.
-            restoreRevisionsAccepted = false
-            return try await sendRestore(selection, command, directory, runNow, revision: nil)
-        }
-    }
-
-    private func sendRestore(_ selection: Selection, _ command: String?, _ directory: URL?, _ runNow: Bool,
-                             revision: UInt64?) async throws -> LocalRustTerminalConnection.RestoreOutcome {
+                     revision: UInt64 = 0, rearm: Bool = false) async throws -> LocalRustTerminalConnection.RestoreOutcome {
         let connection = try await connect(selection, starting: false)
         defer { connection.disconnect() }
         return try await connection.saveWorkspaceRestore(
             sessionID: selection.sessionID, clientID: selection.clientID, command: command, directory: directory,
-            runNow: runNow, revision: revision)
+            runNow: runNow, revision: revision, rearm: rearm)
     }
-
-    private var restoreRevisionsAccepted = true
 
     func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil,
                       beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {

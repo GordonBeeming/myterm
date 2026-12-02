@@ -36,6 +36,12 @@ pub(crate) struct SavedSession {
     /// this is what stops it putting the same command back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_command: Option<String>,
+    /// The revision of the request that armed the command, which is what a finished run belongs
+    /// to. A later request that deliberately offers the same command is a new run.
+    #[serde(default)]
+    command_revision: u64,
+    #[serde(default)]
+    completed_revision: u64,
     saved_at: u64,
 }
 
@@ -54,6 +60,8 @@ impl SavedSession {
             command: None,
             directory: None,
             completed_command: None,
+            command_revision: 0,
+            completed_revision: 0,
             saved_at: now(),
         }
     }
@@ -84,9 +92,21 @@ impl SavedSession {
         self.saved_at = now();
     }
 
-    pub(crate) fn set_restore(&mut self, command: Option<String>, directory: Option<PathBuf>) {
+    pub(crate) fn set_restore(
+        &mut self,
+        command: Option<String>,
+        directory: Option<PathBuf>,
+        revision: u64,
+    ) {
+        if self.command != command {
+            self.command_revision = revision;
+        }
         self.command = command;
         self.directory = directory;
+    }
+
+    pub(crate) fn command_revision(&self) -> u64 {
+        self.command_revision
     }
 
     /// The saved command finished by itself: remember which one, so a late or repeated request
@@ -94,6 +114,7 @@ impl SavedSession {
     pub(crate) fn complete(&mut self) {
         if let Some(command) = self.command.take() {
             self.completed_command = Some(command);
+            self.completed_revision = self.command_revision;
         }
     }
 
@@ -101,8 +122,13 @@ impl SavedSession {
         self.completed_command.clone()
     }
 
-    pub(crate) fn already_completed(&self, command: Option<&str>) -> bool {
-        command.is_some() && self.completed_command.as_deref() == command
+    /// Whether this request offers the command that already ran to a clean finish. Only a request
+    /// that is newer than that run and says it is a deliberate new decision starts it again, not
+    /// one that merely reports what the app still remembers.
+    pub(crate) fn already_completed(&self, command: Option<&str>, revision: u64, rearm: bool) -> bool {
+        command.is_some()
+            && self.completed_command.as_deref() == command
+            && !(rearm && revision > self.completed_revision)
     }
 
     pub(crate) fn forget_completion(&mut self) {
@@ -293,7 +319,12 @@ impl RestoreStore {
         }
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &self.path)
+        fs::rename(&temporary, &self.path)?;
+        // The rename itself must be on disk before anything that relied on it is undone.
+        if let Some(parent) = self.path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Panes the app closed while no server was running. It cannot stop what is not there, so it
@@ -302,24 +333,32 @@ impl RestoreStore {
         self.path.parent().map(|parent| parent.join("closed"))
     }
 
-    pub(crate) fn take_closed(&self) -> Vec<Identifier> {
+    pub(crate) fn closed_ids(&self) -> Vec<Identifier> {
         let Some(directory) = self.closed_directory() else {
             return Vec::new();
         };
         let Ok(entries) = fs::read_dir(&directory) else {
             return Vec::new();
         };
-        let mut closed = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Ok(id) = identifier(&name) {
-                closed.push(id);
-            }
-            if let Err(error) = fs::remove_file(entry.path()) {
-                eprintln!("Could not remove a closed-pane marker: {error}");
+        entries
+            .flatten()
+            .filter_map(|entry| identifier(&entry.file_name().to_string_lossy()).ok())
+            .collect()
+    }
+
+    /// Only once the specs without these panes are on disk, so a crash in between cannot bring
+    /// back a pane the person closed.
+    pub(crate) fn remove_closed(&self, ids: &[Identifier]) {
+        let Some(directory) = self.closed_directory() else {
+            return;
+        };
+        for id in ids {
+            if let Err(error) = fs::remove_file(directory.join(hex::encode(id))) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!("Could not remove a closed-pane marker: {error}");
+                }
             }
         }
-        closed
     }
 
     /// An unreadable file is set aside so a stuck file cannot block every later start, and the
@@ -401,6 +440,9 @@ pub(crate) struct ShellState<'a> {
     pub prompt_ready: bool,
     /// The shell itself, not a program it started, is in front of the terminal.
     pub foreground_idle: bool,
+    /// Nothing is waiting to be written to the terminal, so a typed line cannot land in the middle
+    /// of someone else's.
+    pub input_idle: bool,
     pub pid: u32,
     pub network: bool,
     /// Where the run may place its launcher. Its path must be safe to type unquoted.
@@ -457,6 +499,8 @@ pub(crate) struct RestoreRun {
     waiting_for_network_since: Option<Instant>,
     busy_since: Option<Instant>,
     offline_notice_sent: bool,
+    /// A person has been at the pane, so nothing more is typed for them, retries included.
+    injection_cancelled: bool,
     /// Set when the shell's startup integration is known to be absent, so no prompt will ever be
     /// announced and waiting would only delay the explanation.
     missing_integration: Option<String>,
@@ -474,6 +518,7 @@ impl RestoreRun {
             waiting_for_network_since: None,
             busy_since: None,
             offline_notice_sent: false,
+            injection_cancelled: false,
             missing_integration: None,
         }
     }
@@ -499,6 +544,7 @@ impl RestoreRun {
     /// Stop anything not yet typed. A launcher already running is the person's to use, and its
     /// outcome is still worth recording, so it is left alone.
     pub(crate) fn cancel_injection(&mut self) {
+        self.injection_cancelled = true;
         if !matches!(self.phase, Phase::Running { .. }) {
             self.phase = Phase::Finished;
         }
@@ -568,7 +614,8 @@ impl RestoreRun {
             self.phase = Phase::Finished;
             return vec![Effect::Completed];
         }
-        if elapsed >= timing.early_failure_window {
+        // Someone interrupting the agent is not a failure to retry.
+        if elapsed >= timing.early_failure_window || self.injection_cancelled {
             self.phase = Phase::Finished;
             return Vec::new();
         }
@@ -591,8 +638,9 @@ impl RestoreRun {
 
     fn start_or_wait(&mut self, shell: &ShellState<'_>, timing: &RestoreTiming) -> Vec<Effect> {
         let now = Instant::now();
-        if !shell.foreground_idle {
-            // Something is running in front of the shell, so typing would go to that program.
+        if !shell.foreground_idle || !shell.input_idle {
+            // Something is running in front of the shell, or input is in flight, so typing would
+            // go to the wrong place.
             let since = *self.busy_since.get_or_insert(now);
             if now.duration_since(since) >= timing.prompt_wait {
                 self.phase = Phase::Finished;
@@ -690,8 +738,12 @@ impl RestoreRun {
                     "The saved folder cannot be checked without quoting",
                 ));
             }
-            command = format!("test \"$PWD\" = '{folder}' && {command}");
-            change_directory = format!("cd '{folder}' || code=126\n");
+            // A separate statement, so it guards the whole saved command and not only its first part.
+            command = format!("test \"$PWD\" = '{folder}' || exit 1; {command}");
+            change_directory = format!(
+                "cd -P '{folder}' 2>/dev/null || code=1\n\
+                 if [ \"$code\" = 0 ] && [ \"$(pwd -P)\" != '{folder}' ]; then code=1; fi\n"
+            );
         }
         create_private(&files.command, 0o600, command.as_bytes())?;
         let script = format!(

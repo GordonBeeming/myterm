@@ -248,46 +248,36 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         try await server.value
     }
 
-    func testAnOwnerFromBeforeRequestsWereOrderedIsSpokenToWithoutARevision() async throws {
-        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: namespace) }
-        let (first, firstPeer) = try makeConnection()
-        let (second, secondPeer) = try makeConnection()
-        let queue = ConnectionQueue([first, second])
-        let backend = LocalRustWorkspaceBackend(namespace: namespace) { _ in try queue.next() }
-        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
-
-        let owner = Task.detached { () -> [Data] in
-            // The first request carries a revision, which this owner's strict parser refuses.
-            let (_, withRevision) = try Self.readFrame(firstPeer)
-            try firstPeer.write(contentsOf: Self.frame(0x83, payload: Data("Invalid terminal restore settings".utf8)))
-            let (_, without) = try Self.readFrame(secondPeer)
-            try secondPeer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore saved".utf8)))
-            return [withRevision, without]
+    func testARefusedRestoreRequestIsAnErrorNotAnOlderServerOrASuccess() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Invalid terminal restore settings".utf8)))
         }
-        let outcome = try await backend.saveRestore(
-            selection: selection, command: "claude --resume 'abc'", directory: nil, revision: 7)
-
-        XCTAssertEqual(outcome, .saved)
-        let requests = try await owner.value
-        let sent = try requests.map { try XCTUnwrap(JSONSerialization.jsonObject(with: $0.dropFirst(32)) as? [String: Any]) }
-        XCTAssertEqual(sent[0]["revision"] as? Int, 7)
-        XCTAssertNil(sent[1]["revision"], "the older request format has no such field")
-        XCTAssertEqual(sent[1]["command"] as? String, "claude --resume 'abc'")
+        do {
+            _ = try await connection.saveWorkspaceRestore(
+                sessionID: UUID(), clientID: UUID(), command: "x", directory: nil)
+            XCTFail("A refused request must not look like it worked, or like an older server")
+        } catch LocalRustTerminalError.server(let message) {
+            XCTAssertEqual(message, "Invalid terminal restore settings")
+        }
+        try await server.value
     }
 
-    private final class ConnectionQueue: @unchecked Sendable {
-        private let lock = NSLock()
-        private var connections: [LocalRustTerminalConnection]
-        init(_ connections: [LocalRustTerminalConnection]) { self.connections = connections }
-        func next() throws -> LocalRustTerminalConnection {
-            try lock.withLock {
-                guard !connections.isEmpty else { throw LocalRustTerminalError.missingServer }
-                return connections.removeFirst()
-            }
+    func testARearmingRequestSaysSo() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached { () -> Data in
+            let (_, payload) = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore saved".utf8)))
+            return payload
         }
+        _ = try await connection.saveWorkspaceRestore(
+            sessionID: UUID(), clientID: UUID(), command: "x", directory: nil, revision: 9, rearm: true)
+        let settings = try JSONSerialization.jsonObject(with: try await server.value.dropFirst(32)) as? [String: Any]
+        XCTAssertEqual(settings?["rearm"] as? Bool, true)
+        XCTAssertEqual(settings?["revision"] as? Int, 9)
     }
 
     func testARealRestoreFailureIsNotMistakenForAnOlderServer() async throws {

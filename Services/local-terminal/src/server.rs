@@ -239,26 +239,43 @@ impl Server {
                 }
             }
         }
-        // Panes the app closed while this owner was not running must stay closed.
-        let closed = restore.store.take_closed();
+        // Panes the app closed while this owner was not running must stay closed. The markers
+        // stay until the specs without them are saved, so a crash cannot undo the close.
+        let closed = restore.store.closed_ids();
         specs.retain(|spec| spec.session().is_ok_and(|id| !closed.contains(&id)));
         // Specs that are expired or cannot start are dropped by the rewrite that follows.
         restore.dirty = true;
+        let mut restored = Vec::new();
         for spec in specs {
+            let id = spec.session().ok();
             if let Err(error) = self.restore_one(spec) {
                 eprintln!("Could not restore a saved terminal session: {error}");
             }
+            restored.extend(id.filter(|id| self.sessions.contains_key(id)));
         }
-        if migrated {
-            match self.persist_now() {
-                Ok(()) => {
-                    if let Some(legacy) = self.restore.as_ref().and_then(|restore| restore.legacy.as_ref()) {
-                        if let Err(error) = std::fs::remove_file(legacy.path()) {
-                            eprintln!("Could not remove earlier saved terminal sessions: {error}");
+        // The generations just handed out must be on disk before any client can attach to the
+        // ranges they own. If they cannot be saved, nothing is served from them.
+        match self.persist_now() {
+            Ok(()) => {
+                if let Some(restore) = &self.restore {
+                    restore.store.remove_closed(&closed);
+                    if migrated {
+                        if let Some(legacy) = &restore.legacy {
+                            if let Err(error) = std::fs::remove_file(legacy.path()) {
+                                eprintln!("Could not remove earlier saved terminal sessions: {error}");
+                            }
                         }
                     }
                 }
-                Err(error) => eprintln!("Could not move earlier saved terminal sessions: {error}"),
+            }
+            Err(error) => {
+                eprintln!("Could not save restored terminal sessions, so none are served: {error}");
+                for id in restored {
+                    if let Some(session) = self.sessions.remove(&id) {
+                        self.stopping_shells.push(session.pty.begin_stop());
+                    }
+                    self.used_identifiers.remove(&id);
+                }
             }
         }
     }
@@ -408,6 +425,7 @@ impl Server {
             let mut notices = Vec::new();
             let mut completed = false;
             let foreground_idle = shell_is_foreground(&session);
+            let input_idle = session.pending_input.is_empty();
             if let Some(run) = &mut session.restore_run {
                 let shell = ShellState {
                     prompt_ready: session
@@ -415,13 +433,21 @@ impl Server {
                         .as_ref()
                         .is_some_and(ShellReadiness::complete),
                     foreground_idle,
+                    input_idle,
                     pid: session.pty.child.id(),
                     network,
                     scripts: scripts.as_deref(),
                 };
                 for effect in run.advance(&shell, &timing) {
                     match effect {
-                        Effect::Type(bytes) => session.pending_input.extend(bytes),
+                        Effect::Type(bytes) => {
+                            // Written at once, in the step that checked the pane, so nothing a
+                            // person types can slip in between the check and the line.
+                            session.pending_input.extend(bytes);
+                            if let Err(error) = flush(&mut session.pending_input, &mut session.pty.master) {
+                                eprintln!("Could not type the saved command: {error}");
+                            }
+                        }
                         Effect::Notice(text) => notices.push(text),
                         Effect::Completed => completed = true,
                     }
@@ -492,13 +518,13 @@ impl Server {
             return Ok(());
         }
         session.restore_revision = settings.revision;
-        if spec.already_completed(settings.command.as_deref()) {
+        if spec.already_completed(settings.command.as_deref(), settings.revision, settings.rearm) {
             // This command already ran to a clean finish, and the client may not have heard.
             // Saying so lets it drop the conversation instead of putting the command back.
             client.end("Terminal restore completed");
             return Ok(());
         }
-        if settings.command != spec.completed_command_value() {
+        if settings.command != spec.completed_command_value() || settings.rearm {
             spec.forget_completion();
         }
         if spec.command() != settings.command.as_deref() {
@@ -508,7 +534,7 @@ impl Server {
             session.restore_run = None;
         }
         let command = settings.command.clone();
-        spec.set_restore(settings.command, settings.directory);
+        spec.set_restore(settings.command, settings.directory, settings.revision);
         restore.dirty = true;
         if let (true, Some(command)) = (settings.run, command) {
             // A person already working in the pane has moved on from where this would type.
@@ -1537,6 +1563,9 @@ struct RestoreSettings {
     /// Orders requests from one client, so a late one cannot undo a newer one.
     #[serde(default)]
     revision: u64,
+    /// The command came from a decision the person just made, not from what the app remembers.
+    #[serde(default)]
+    rearm: bool,
 }
 
 struct ShellReadiness {

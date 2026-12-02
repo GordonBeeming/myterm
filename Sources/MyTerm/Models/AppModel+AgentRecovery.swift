@@ -235,19 +235,22 @@ extension AppModel {
                 agentSession: handle
             )
         }
-        syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+        // A conversation starting is a decision. Reporting what is merely remembered is not.
+        syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID,
+                                 rearms: handle != nil)
     }
 
     /// Tells the terminal's server where to bring this pane back and what to run there if its shell
     /// is lost, such as in a restart, so the pane returns without anyone opening the app. It follows
     /// the same rule as a pane restored by the app: the setting must allow it, and the conversation
     /// belongs to its own folder, so a folder that is gone leaves nothing to resume.
-    func syncServerRestoreCommand(workspaceID: WorkspaceID, tabGroupID: TabGroupID, tabID: TabID) {
+    func syncServerRestoreCommand(workspaceID: WorkspaceID, tabGroupID: TabGroupID, tabID: TabID,
+                                  rearms: Bool = false) {
         guard let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID) else { return }
-        syncServerRestoreCommand(tab: tab, workspaceID: workspaceID)
+        syncServerRestoreCommand(tab: tab, workspaceID: workspaceID, rearms: rearms)
     }
 
-    func syncServerRestoreCommand(tab: Tab, workspaceID: WorkspaceID) {
+    func syncServerRestoreCommand(tab: Tab, workspaceID: WorkspaceID, rearms: Bool = false) {
         guard let session = tab.terminalSession,
               let process = terminalSessions[session.id] else { return }
         var command: String?
@@ -267,6 +270,6 @@ extension AppModel {
         if directory == nil {
             directory = session.workingDirectory.flatMap(validDirectory)
         }
-        process.setRestoreCommand(command, directory: directory)
+        process.setRestoreCommand(command, directory: directory, rearms: rearms)
     }
 }

@@ -558,10 +558,11 @@ final class LocalRustTerminalConnection: Sendable {
     /// does not know the way it answers one sent before an attachment, which is how an older
     /// pairing is told apart from a real failure.
     func saveWorkspaceRestore(sessionID: UUID, clientID: UUID, command: String?, directory: URL?,
-                              runNow: Bool = false, revision: UInt64? = 0) async throws -> RestoreOutcome {
+                              runNow: Bool = false, revision: UInt64 = 0,
+                              rearm: Bool = false) async throws -> RestoreOutcome {
         let settings = try JSONEncoder().encode(
             RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil,
-                            revision: revision))
+                            revision: revision, rearm: rearm ? true : nil))
         return try await receive { connection in
             try connection.send(.setRestore, bytes: Self.uuidBytes(sessionID) + Self.uuidBytes(clientID) + settings)
             let (kind, payload) = try connection.readFrame()
@@ -583,15 +584,14 @@ final class LocalRustTerminalConnection: Sendable {
         case completed
     }
 
-    /// What an owner built before restore requests carried a revision says to a request that has one.
-    static let olderRestoreSchemaMessage = "Invalid terminal restore settings"
 
     private struct RestoreSettings: Encodable {
         let command: String?
         let directory: String?
         let run: Bool?
-        /// Left out for an owner whose request format predates it.
-        let revision: UInt64?
+        let revision: UInt64
+        /// The command comes from a decision just made, not from what the app remembers.
+        let rearm: Bool?
     }
 
     private static func workspaceFailure(_ data: Data) -> LocalRustTerminalError {
