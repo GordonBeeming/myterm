@@ -50,20 +50,25 @@ private final class BrowserHTTPFixture: @unchecked Sendable {
     private var requestCount = 0
     private var headerByteCount = 0
     private var connectionCount = 0
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var stopped = false
     private var failsRequests = false
+    private var bootstrapRequested = false
     private var bootstrapResponseSubmitted = false
     private var pageRequestedBeforeBootstrapResponse = false
-    private let bootstrapResponseDelay: TimeInterval
+    private var holdsBootstrapResponse: Bool
+    private var heldBootstrapResponses: [@Sendable () -> Void] = []
     func setRequestFailure(_ enabled: Bool) { lock.withLock { failsRequests = enabled } }
     var requests: Int { lock.withLock { requestCount } }
     var receivedHeaderBytes: Int { lock.withLock { headerByteCount } }
     var connections: Int { lock.withLock { connectionCount } }
+    var didRequestBootstrap: Bool { lock.withLock { bootstrapRequested } }
     var didSubmitBootstrapResponse: Bool { lock.withLock { bootstrapResponseSubmitted } }
     var didRequestPageBeforeBootstrapResponse: Bool { lock.withLock { pageRequestedBeforeBootstrapResponse } }
     init(body: String = "<html><title>Remote fixture</title><a href='/next'>Next</a><p>Host page</p></html>",
-         bootstrapResponseDelay: TimeInterval = 0) throws {
+         holdBootstrapResponse: Bool = false) throws {
         self.body = body
-        self.bootstrapResponseDelay = bootstrapResponseDelay
+        self.holdsBootstrapResponse = holdBootstrapResponse
         listener = try NWListener(using: .tcp, on: .any)
     }
     static let bootstrapPath = "/__myterm_bootstrap"
@@ -72,7 +77,17 @@ private final class BrowserHTTPFixture: @unchecked Sendable {
     /// Reads complete requests so TCP fragmentation cannot select the wrong fixture response.
     func start() async throws -> UInt16 {
         listener.newConnectionHandler = { [self, queue] connection in
-            lock.withLock { connectionCount += 1 }
+            let id = ObjectIdentifier(connection)
+            let accepted = lock.withLock {
+                guard !stopped else { return false }
+                connectionCount += 1
+                activeConnections[id] = connection
+                return true
+            }
+            guard accepted else { connection.cancel(); return }
+            connection.stateUpdateHandler = { [weak self] state in
+                if case .cancelled = state { self?.removeConnection(id) }
+            }
             connection.start(queue: queue)
             receiveHeaders(connection, buffered: Data())
         }
@@ -93,6 +108,16 @@ private final class BrowserHTTPFixture: @unchecked Sendable {
     /// A queue barrier closes the gap between observing received bytes and processing their header.
     func finishPendingHeaderReads() async {
         await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
+    }
+
+    func releaseBootstrapResponse() {
+        let ready = lock.withLock {
+            holdsBootstrapResponse = false
+            let ready = heldBootstrapResponses
+            heldBootstrapResponses.removeAll()
+            return ready
+        }
+        queue.async { ready.forEach { $0() } }
     }
     /// HTTP headers can arrive in several tunnel frames even for a small GET request.
     private func receiveHeaders(_ connection: NWConnection, buffered: Data) {
@@ -127,7 +152,7 @@ private final class BrowserHTTPFixture: @unchecked Sendable {
             let payload = Data("Remote websocket".utf8)
             response.append(contentsOf: [0x81, UInt8(payload.count)])
             response.append(payload)
-            connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+            send(response, on: connection)
             return
         }
         let target = request.components(separatedBy: "\r\n").first?.split(separator: " ").dropFirst().first
@@ -139,14 +164,48 @@ private final class BrowserHTTPFixture: @unchecked Sendable {
         }
         let responseBody = isBootstrap ? "<html><title>\(Self.bootstrapTitle)</title></html>" : body
         let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: \(responseBody.utf8.count)\r\nConnection: close\r\n\r\n" + responseBody
-        let delay = isBootstrap ? bootstrapResponseDelay : 0
-        queue.asyncAfter(deadline: .now() + delay) {
+        let sendResponse: @Sendable () -> Void = { [self] in
             if isBootstrap { self.lock.withLock { self.bootstrapResponseSubmitted = true } }
-            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            send(Data(response.utf8), on: connection)
         }
+        if isBootstrap {
+            let held = lock.withLock {
+                bootstrapRequested = true
+                guard holdsBootstrapResponse, !stopped else { return false }
+                heldBootstrapResponses.append(sendResponse)
+                return true
+            }
+            if held { return }
+        }
+        sendResponse()
     }
 
-    func stop() { listener.cancel() }
+    private func send(_ response: Data, on connection: NWConnection) {
+        // A local write completion only means the bytes were queued. Let WebKit consume the
+        // HTTP Content-Length (or WebSocket frame) before its socket drives tunnel closure.
+        connection.send(content: response, completion: .contentProcessed { error in
+            if error != nil { connection.cancel(); return }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8_192) { _, _, _, _ in
+                connection.cancel()
+            }
+        })
+    }
+
+    private func removeConnection(_ id: ObjectIdentifier) {
+        lock.withLock { activeConnections[id] = nil }
+    }
+
+    func stop() {
+        listener.cancel()
+        let closing = lock.withLock {
+            stopped = true
+            heldBootstrapResponses.removeAll()
+            let closing = Array(activeConnections.values)
+            activeConnections.removeAll()
+            return closing
+        }
+        closing.forEach { $0.cancel() }
+    }
 }
 
 private final class BrowserUDPProbe: @unchecked Sendable {
@@ -243,7 +302,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
 
     /// Keeps process/bootstrap latency outside the deadline for the actual remote navigation.
     private func startRemoteFixture(_ browser: NativeRemoteBrowser, endpoint: RemoteBrowserProxyEndpoint,
-                                    url: URL) async throws {
+                                    url: URL, beforeBootstrapCompletion: (() async throws -> Void)? = nil) async throws {
         var components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         components.path = BrowserHTTPFixture.bootstrapPath
         components.query = nil
@@ -251,6 +310,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let bootstrap = try XCTUnwrap(components.url)
         try await BrowserFixtureStartup().run(limit: .seconds(45)) {
             try await browser.start(endpoint, url: bootstrap, dataStore: .nonPersistent())
+            try await beforeBootstrapCompletion?()
             while (browser.webView?.title != BrowserHTTPFixture.bootstrapTitle || browser.webView?.isLoading == true),
                   browser.error == nil {
                 try Task.checkCancellation()
@@ -358,9 +418,10 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         }
     }
 
-    /// Read through EOF so a fragmented response cannot hide which fixture route was selected.
+    /// Read the framed response so stale connection teardown cannot hide fragmented HTTP bytes.
     private func receiveFixtureResponse(on connection: NWConnection) async throws -> Data {
         var response = Data()
+        var responseLength: Int?
         while true {
             let chunk = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data?, Bool), Error>) in
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, complete, error in
@@ -370,15 +431,28 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
             }
             if let bytes = chunk.0 { response.append(bytes) }
             guard response.count <= 8192 else { throw RemoteError.messageTooLarge }
-            if chunk.1 { return response }
-            guard chunk.0?.isEmpty == false else { throw RemoteError.invalidMessage }
+            if responseLength == nil, let separator = response.range(of: Data("\r\n\r\n".utf8)) {
+                let headers = String(decoding: response[..<separator.lowerBound], as: UTF8.self)
+                let lengths = headers.components(separatedBy: "\r\n").compactMap { line -> String? in
+                    guard line.lowercased().hasPrefix("content-length:") else { return nil }
+                    return String(line.dropFirst("content-length:".count)).trimmingCharacters(in: .whitespaces)
+                }
+                guard lengths.count == 1, let length = Int(lengths[0]),
+                      (0...(8192 - separator.upperBound)).contains(length) else { throw RemoteError.invalidMessage }
+                responseLength = separator.upperBound + length
+            }
+            if let responseLength, response.count >= responseLength {
+                guard response.count == responseLength else { throw RemoteError.invalidMessage }
+                return response
+            }
+            guard !chunk.1, chunk.0?.isEmpty == false else { throw RemoteError.invalidMessage }
             try Task.checkCancellation()
         }
     }
 
-    /// Observe bootstrap ordering directly so its deliberate delay cannot race a short page deadline.
+    /// Hold the HTTP response until the real bootstrap request has reached the fixture.
     func testFixtureWaitsForBootstrapBeforeNavigation() async throws {
-        let fixture = try BrowserHTTPFixture(bootstrapResponseDelay: 6)
+        let fixture = try BrowserHTTPFixture(holdBootstrapResponse: true)
         let port = try await fixture.start()
         defer { fixture.stop() }
         let bridge = EncryptedBrowserBridge()
@@ -388,14 +462,25 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         defer { browser.stop() }
         let endpoint = try await bridge.endpoint()
         try await startRemoteFixture(browser, endpoint: endpoint,
-            url: XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
+            url: XCTUnwrap(URL(string: "http://myterm-test.invalid/page"))) {
+            while !fixture.didRequestBootstrap, browser.error == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(fixture.didRequestBootstrap, browser.error ?? "Bootstrap request did not reach the fixture")
+            XCTAssertFalse(fixture.didSubmitBootstrapResponse)
+            XCTAssertFalse(fixture.didRequestPageBeforeBootstrapResponse)
+            fixture.releaseBootstrapResponse()
+        }
         XCTAssertTrue(fixture.didSubmitBootstrapResponse)
         let deadline = Date().addingTimeInterval(15)
-        while browser.webView?.title != "Remote fixture", Date() < deadline {
+        while (browser.webView?.title != "Remote fixture" || browser.webView?.isLoading == true),
+              browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))
         }
         XCTAssertEqual(browser.webView?.title, "Remote fixture", "Functional page must finish loading; path=\(browser.webView?.url?.lastPathComponent ?? "nil"), loading=\(browser.webView?.isLoading ?? false), error=\(browser.error ?? "none")")
-        XCTAssertFalse(fixture.didRequestPageBeforeBootstrapResponse, "Functional navigation must wait for the delayed bootstrap response.")
+        XCTAssertEqual(browser.webView?.url?.path, "/page")
+        XCTAssertEqual(browser.webView?.isLoading, false)
+        XCTAssertFalse(fixture.didRequestPageBeforeBootstrapResponse, "Functional navigation must wait for the bootstrap response.")
         await bridge.stop()
     }
 
