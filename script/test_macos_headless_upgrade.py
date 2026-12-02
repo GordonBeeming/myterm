@@ -168,6 +168,13 @@ class Trial:
         check(os.geteuid() != 0, "Run as a non-root macOS test user.")
         self.directory = directory
         self.baseline = baseline
+        # A baseline manager that predates the server bundle rejects a live frontend running from
+        # it, so status and uninstall after the upgrade use the manager that performed it. The
+        # record survives into a later cleanup run, which only receives the baseline app.
+        self.upgraded_record = directory / "upgraded-app"
+        self.manager_app = baseline
+        if self.upgraded_record.is_file():
+            self.manager_app = Path(self.upgraded_record.read_text().strip())
         self.install_root = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve() / INSTALL_ROOT
         self.fault_path = directory / "fault.json"
 
@@ -189,8 +196,12 @@ class Trial:
               "Unexpected instance state location.")
         return status
 
+    def use_upgraded_manager(self, app):
+        self.upgraded_record.write_text(str(app))
+        self.manager_app = app
+
     def status(self, instance):
-        return self.manager(app_manager(self.baseline), "status", instance)
+        return self.manager(app_manager(self.manager_app), "status", instance)
 
     def load(self):
         directory = self.directory.stat()
@@ -260,7 +271,7 @@ class Trial:
                     expected = next(self.descriptor[role] for role in ("primary", "pinned")
                                     if self.descriptor[role]["instance"] == instance)
                     check(status["instanceID"] == expected["instanceID"], "Cleanup found a different installation identity.")
-                result = self.manager(app_manager(self.baseline), "uninstall", instance, "--confirm-stop", "--erase")
+                result = self.manager(app_manager(self.manager_app), "uninstall", instance, "--confirm-stop", "--erase")
                 check(not result["installed"] and not (root / "state").exists(), "Disposable state was not removed.")
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
                 errors.append(f"{instance}: {error}")
@@ -505,6 +516,7 @@ def run_trial(trial, candidate):
                       "Rollback changed the shell, foreground process, PTY or enrollment identity.")
 
             current = trial.activate(candidate)
+            trial.use_upgraded_manager(candidate)
             same_instance(previous, current)
             expected = manifest(candidate)
             check(current["version"] == expected["version"] and current["build"] == expected["build"]

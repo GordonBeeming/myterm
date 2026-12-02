@@ -545,7 +545,7 @@ public struct MacServerManager {
                 var trial = installation
                 trial.manifest = manifest
                 trial.usesGenerationDirectory = MacServerProvenance.payloadDirectory(of: generation.executable).lastPathComponent == manifest.directoryName
-                try start(trial, paths: paths, persist: true)
+                try start(trial, paths: paths, persist: true, requireCandidateOwner: true)
             }
         }
         return MacServerActivation(file: paths.activationJournal, uid: paths.managerUID, runtime: runtime,
@@ -652,7 +652,8 @@ public struct MacServerManager {
         return selected
     }
 
-    private func start(_ installation: Installation, paths: Paths, persist: Bool, enable: Bool = false) throws {
+    private func start(_ installation: Installation, paths: Paths, persist: Bool, enable: Bool = false,
+                       requireCandidateOwner: Bool = false) throws {
         if let testStart = context.activationRuntime?.coldStart {
             try testStart(.init(executable: paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true),
                                manifest: installation.manifest))
@@ -672,7 +673,8 @@ public struct MacServerManager {
             try MacServerSupervisor.requireSessionOwner(server, managedOwner: paths.managed ? paths.owner.uid : nil)
         }
         try supervisor(paths).start(executable: server, manifest: installation.manifest,
-                                    startup: installation.startup, persist: persist, enable: enable)
+                                    startup: installation.startup, persist: persist, enable: enable,
+                                    requireCandidateOwner: requireCandidateOwner)
         scheduleAutomaticUpdates(installation, paths: paths, persist: persist)
     }
 

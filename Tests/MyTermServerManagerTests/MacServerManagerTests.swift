@@ -935,7 +935,7 @@ final class MacServerManagerTests: XCTestCase {
             current: plain, candidate: rebuilt, automatic: false, automaticAllowed: true, pin: "1.2.3", explicitChannel: .stable))
     }
 
-    func testOwnerEntryNamesTheStandaloneServerWhileTheFrontendNamesTheBundle() throws {
+    func testLoginOwnerAndFrontendEntriesBothNameTheBundle() throws {
         let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
         let installed = try fixture.run("install", "--instance", "owner", "--startup", "manual")
         let manifest = MacServerProvenance.Manifest(
@@ -950,15 +950,67 @@ final class MacServerManagerTests: XCTestCase {
         let ownerEntry = try supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: .owner)
         let frontendEntry = try supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: .frontend)
 
-        // A manager from an older release that launchd still has loaded validates this entry.
+        // A login owner's loaded manager keeps the arguments it started with, so it names the bundle.
         let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
-        XCTAssertEqual(ownerEntry[0], payload.appendingPathComponent("myterm-server").path)
-        XCTAssertEqual(ownerEntry[4], installed.payloadSHA256)
+        XCTAssertEqual(ownerEntry[0], installed.executable.path)
+        XCTAssertEqual(ownerEntry[4], manifest.serverBundleSHA256)
         XCTAssertEqual(frontendEntry[0], installed.executable.path)
         XCTAssertEqual(frontendEntry[4], manifest.serverBundleSHA256)
         XCTAssertEqual(try MacServerProvenance.bundledCounterpart(of: payload.appendingPathComponent("myterm-server")),
                        installed.executable)
         XCTAssertNil(try MacServerProvenance.bundledCounterpart(of: installed.executable))
+    }
+
+    func testBundlePayloadRecordsTheDigestAManagedOwnerMustMatch() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "record", "--startup", "manual")
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+
+        XCTAssertEqual(try MacServerProvenance.serverBundleDigest(in: payload, owner: getuid()),
+                       try ApplicationUpdate.digest(installed.executable))
+        let record = payload.appendingPathComponent(MacServerProvenance.serverBundleRecordName)
+        try Data(#"{"sha256":"nope"}"#.utf8).write(to: record)
+        XCTAssertThrowsError(try MacServerProvenance.serverBundleDigest(in: payload, owner: getuid()))
+        try FileManager.default.removeItem(at: record)
+        XCTAssertThrowsError(try MacServerProvenance.serverBundleDigest(in: payload, owner: getuid()))
+    }
+
+    func testOwnerEntryNamesTheBundleForLoginOwnersAndTheStandaloneOnlyForManagedOnes() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "login", "--startup", "manual")
+        let manifest = MacServerProvenance.Manifest(
+            schema: 1, version: "1.2.3", build: "1", channel: .stable, serverSHA256: installed.payloadSHA256,
+            managerSHA256: "0", serverBundleSHA256: try ApplicationUpdate.digest(installed.executable))
+        let owner = try MacServerManager.Owner(name: nil)
+        let root = installed.stateDirectory.deletingLastPathComponent()
+        func entry(managed: Bool) throws -> [String] {
+            let paths = MacServerManager.Paths(instance: "login", owner: owner, managed: managed, root: root, runtime: root,
+                                               label: "com.gordonbeeming.myterm.local-terminal.login")
+            let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
+            return try supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: .owner)
+        }
+
+        XCTAssertEqual(try entry(managed: false)[0], installed.executable.path)
+        XCTAssertTrue(try entry(managed: true)[0].hasSuffix("/myterm-server"))
+        XCTAssertFalse(try entry(managed: true)[0].contains("MyTerm Server.app"))
+    }
+
+    func testColdTrialOnlyAcceptsAFrontendWhoseOwnerRunsTheCandidate() throws {
+        let runtime = MacServerActivation.Runtime(
+            observe: { .init(frontend: nil, owner: nil) }, ownerHasExited: { _ in true }, preflight: { _, _ in },
+            select: { _, _, _ in }, coldStart: nil, retireColdJobs: { _, _ in })
+        let activation = MacServerActivation(file: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                                             uid: getuid(), runtime: runtime, verify: { _ in }, commit: { _ in })
+        let candidate = MacServerActivation.Generation(executable: URL(fileURLWithPath: "/payloads/new/myterm-server"), manifest: nil)
+        let owner = MacServerActivation.Owner(pid: 10, startSeconds: 1, startMicroseconds: 1)
+        func live(ownerRuns: String?) -> MacServerActivation.Live {
+            .init(frontend: candidate.executable, owner: owner, ownerExecutable: ownerRuns.map { URL(fileURLWithPath: $0) })
+        }
+
+        XCTAssertTrue(activation.ownerRuns(candidate, live(ownerRuns: "/payloads/new/myterm-server")))
+        // An owner restarted from the previous receipt must not let the new frontend commit.
+        XCTAssertFalse(activation.ownerRuns(candidate, live(ownerRuns: "/payloads/old/myterm-server")))
+        XCTAssertTrue(activation.ownerRuns(candidate, live(ownerRuns: nil)))
     }
 
     func testAReceiptThatNamesTheBundleNeverFallsBackToTheStandaloneCopy() throws {
