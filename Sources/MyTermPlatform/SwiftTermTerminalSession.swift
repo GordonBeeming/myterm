@@ -1353,7 +1353,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startupToken = nil
         let sent = sendInitialCommand()
         fallbackResume.shellReady()
+        #if DEBUG || MYTERM_RUST_WORKSPACES
         typeFallbackResumeIfReady()
+        #endif
         if startupCommandOverdue {
             startupCommandOverdue = false
             if sent { onEvent?(.initialCommandSentAfterDelay) }
