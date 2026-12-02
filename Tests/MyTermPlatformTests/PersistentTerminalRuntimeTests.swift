@@ -373,6 +373,43 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertEqual(promptFirst.take(), "x")
     }
 
+    func testALateCompletionForAnOlderRunDoesNotEraseANewerOne() {
+        XCTAssertTrue(SwiftTermTerminalSession.completionStillApplies(
+            requestCommand: "claude --resume 'a'", requestRearm: "run-1",
+            currentCommand: "claude --resume 'a'", currentRearm: "run-1"))
+        XCTAssertFalse(SwiftTermTerminalSession.completionStillApplies(
+            requestCommand: "claude --resume 'a'", requestRearm: "run-1",
+            currentCommand: "claude --resume 'a'", currentRearm: "run-2"), "the same conversation, a newer run")
+        XCTAssertFalse(SwiftTermTerminalSession.completionStillApplies(
+            requestCommand: "claude --resume 'a'", requestRearm: "run-1",
+            currentCommand: "claude --resume 'b'", currentRearm: "run-3"))
+    }
+
+    @MainActor
+    func testCloseMarkersGoToTheServerThatOwnsThePane() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let installed = namespace.appendingPathComponent("installed-restore", isDirectory: true)
+        let route = LocalRustWorkspaceBackend.HandoffRoute.selected("/tmp/installed.sock")
+        let backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route,
+                                                selectedRestoreDirectory: installed) { _, _ in
+            throw LocalRustTerminalError.missingServer
+        }
+        let pane = UUID()
+        let selection = try backend.recordLaunch(paneID: pane, replacing: nil)
+
+        try await backend.stopExisting(paneID: pane)
+
+        let name = withUnsafeBytes(of: selection.sessionID.uuid) { $0.map { String(format: "%02x", $0) }.joined() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installed.appendingPathComponent("closed/" + name).path),
+                      "the installed server's owner reads its own directory")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: namespace.appendingPathComponent("restore-state/closed/" + name).path),
+            "not the bundled profile's")
+    }
+
     func testAFallbackResumeIsNeverTypedWhenTheShellIntegrationFailedOrNeverReports() {
         var failed = DeferredResume(command: "x")
         failed.block()
