@@ -323,6 +323,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startupToken = nil
         startupCommandOverdue = false
         var arguments = configuration.shellArguments
+        // Fish only reports its prompt through this script, and a shell that never had it cannot be
+        // given a command after a restart. It does nothing without a startup token.
+        if configuration.shell.lastPathComponent == "fish", let resources = environment["MYTERM_RESOURCE_DIR"],
+           FileManager.default.isReadableFile(atPath: "\(resources)/myterm-fish-startup.fish") {
+            let path = "\(resources)/myterm-fish-startup.fish".replacingOccurrences(of: "'", with: "'\\''")
+            arguments += ["--init-command", "source '\(path)'"]
+        }
         var startupFailure: TerminalSessionFailure?
         // A resume the server will run needs the same proof the shell is at a prompt, but it is the
         // server that waits for it, so the app keeps no startup token for it.
@@ -353,8 +360,6 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                           FileManager.default.isReadableFile(atPath: "\(resources)/myterm-fish-startup.fish") else {
                         throw TerminalSessionFailure(message: "The fish startup integration is unavailable. The saved command was not sent.")
                     }
-                    let path = "\(resources)/myterm-fish-startup.fish".replacingOccurrences(of: "'", with: "'\\''")
-                    arguments += ["--init-command", "source '\(path)'"]
                 default:
                     throw TerminalSessionFailure(message: "Automatic startup commands require zsh, bash or fish. Run the saved command manually in this custom shell.")
                 }
@@ -533,11 +538,22 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             var attempt = 0
             while rustSelection == selection {
                 do {
-                    let saved = try await rustWorkspace.backend.saveRestore(
+                    let outcome = try await rustWorkspace.backend.saveRestore(
                         selection: selection, command: command ?? runningNow, directory: directory,
                         runNow: runningNow != nil, revision: revision)
-                    logger.trace("Server restore command \(saved ? "saved" : "unsupported", privacy: .public)")
-                    if !saved, let runningNow, rustSelection == selection { typeRestoreCommand(runningNow) }
+                    logger.trace("Server restore command \(String(describing: outcome), privacy: .public)")
+                    guard rustSelection == selection else { return }
+                    switch outcome {
+                    case .saved:
+                        break
+                    case .unsupported:
+                        if let runningNow { typeRestoreCommand(runningNow) }
+                    case .completed:
+                        // The agent already finished on its own, which this pane was not told. It
+                        // is at a prompt with no conversation to rejoin.
+                        restoreCommand = nil
+                        onEvent?(.idleShellStarted)
+                    }
                     return
                 } catch LocalRustTerminalError.missingSession {
                     return

@@ -558,7 +558,7 @@ final class LocalRustTerminalConnection: Sendable {
     /// does not know the way it answers one sent before an attachment, which is how an older
     /// pairing is told apart from a real failure.
     func saveWorkspaceRestore(sessionID: UUID, clientID: UUID, command: String?, directory: URL?,
-                              runNow: Bool = false, revision: UInt64 = 0) async throws -> Bool {
+                              runNow: Bool = false, revision: UInt64? = 0) async throws -> RestoreOutcome {
         let settings = try JSONEncoder().encode(
             RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil,
                             revision: revision))
@@ -566,18 +566,32 @@ final class LocalRustTerminalConnection: Sendable {
             try connection.send(.setRestore, bytes: Self.uuidBytes(sessionID) + Self.uuidBytes(clientID) + settings)
             let (kind, payload) = try connection.readFrame()
             guard kind == .ended else { throw LocalRustTerminalError.invalidMessage }
-            if payload == Data("Terminal restore saved".utf8) { return true }
+            if payload == Data("Terminal restore saved".utf8) { return .saved }
+            if payload == Data("Terminal restore completed".utf8) { return .completed }
             if payload == Data("Start or attach to a terminal session first".utf8)
-                || payload == Data("This server does not save terminal sessions".utf8) { return false }
+                || payload == Data("This server does not save terminal sessions".utf8) { return .unsupported }
             throw Self.workspaceFailure(payload)
         }
     }
+
+    enum RestoreOutcome: Sendable, Equatable {
+        case saved
+        /// The server does not save panes, so the app restarts a lost shell itself.
+        case unsupported
+        /// The command already ran to a clean finish on the server, which the app may not have
+        /// heard, so there is no conversation left to resume.
+        case completed
+    }
+
+    /// What an owner built before restore requests carried a revision says to a request that has one.
+    static let olderRestoreSchemaMessage = "Invalid terminal restore settings"
 
     private struct RestoreSettings: Encodable {
         let command: String?
         let directory: String?
         let run: Bool?
-        let revision: UInt64
+        /// Left out for an owner whose request format predates it.
+        let revision: UInt64?
     }
 
     private static func workspaceFailure(_ data: Data) -> LocalRustTerminalError {

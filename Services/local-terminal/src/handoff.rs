@@ -30,9 +30,12 @@ pub fn run_owner(
     let listener = Socket::bind(&owner_path)?;
     let probe_socket = Socket::bind(&probe_endpoint(&owner_path))?;
     let mut probes = Vec::<PreflightProbe>::new();
-    let mut server = Server::new(shell)?.with_restore_store(restore_endpoint(&owner_path));
-    if let Some(runtime) = owner_path.parent() {
-        server = server.with_run_directory(runtime.to_path_buf());
+    let (restore_file, legacy_file) = restore_endpoint(&owner_path);
+    let mut server = Server::new(shell)?
+        .with_restore_store(restore_file)
+        .with_run_directory(crate::restore::launcher_directory(&owner_path));
+    if let Some(legacy) = legacy_file {
+        server = server.with_legacy_restore_file(legacy);
     }
     // Shells lost with the previous owner come back before any frontend can ask for them.
     server.restore_saved_sessions();
@@ -398,14 +401,17 @@ fn owner_not_listening(error: &io::Error) -> bool {
 /// Saved panes must outlive a restart, and the socket directory does not: it lives under the
 /// system's temporary files. The installer names a durable private directory for them. Without
 /// one, the file sits beside the owner socket, which only survives the owner's own restarts.
-fn restore_endpoint(owner_path: &Path) -> PathBuf {
+fn restore_endpoint(owner_path: &Path) -> (PathBuf, Option<PathBuf>) {
     let name = owner_path
         .file_name()
         .map(|name| name.to_string_lossy().replacen(".o.", ".r.", 1))
         .unwrap_or_default();
+    let beside_socket = owner_path.with_file_name(format!("{name}.json"));
     match std::env::var_os("MYTERM_RESTORE_DIRECTORY").map(PathBuf::from) {
-        Some(directory) if directory.is_absolute() => directory.join(format!("{name}.json")),
-        _ => owner_path.with_file_name(format!("{name}.json")),
+        Some(directory) if directory.is_absolute() => {
+            (directory.join(format!("{name}.json")), Some(beside_socket))
+        }
+        _ => (beside_socket, None),
     }
 }
 
