@@ -121,6 +121,7 @@ fn fast_timing() -> RestoreTiming {
         network_expiry: Duration::from_secs(60),
         launch_wait: Duration::from_secs(15),
         early_failure_window: Duration::from_secs(20),
+        restore_retry: Duration::from_millis(100),
         backoff: vec![Duration::from_millis(60); 3],
         network_wait_cap: Duration::from_millis(400),
         network_poll: Duration::from_millis(20),
@@ -438,7 +439,8 @@ fn restart_with_timing(
         let owner = Owner::start(&directory.0, "first", &store, false)?;
         let _terminal = launch(&owner, work)?;
         let settings = format!(r#"{{"command":"{command}"}}"#);
-        assert_eq!(set_restore(&owner, &settings)?, b"Terminal restore saved");
+        let reply = set_restore(&owner, &settings)?;
+        assert_eq!(String::from_utf8_lossy(&reply), "Terminal restore saved");
         wait_for("the command to reach disk", || {
             stored(&store).contains("command")
         });
@@ -909,9 +911,9 @@ fn a_completed_command_is_not_accepted_again_and_the_client_is_told() -> io::Res
     let (owner, _terminal) = restart_with_command(&directory, &work, "echo x >> runs", online())?;
     wait_for("the command", || runs(&work, "runs") == 1);
     wait_for("the saved command to be cleared", || {
-        !stored(&directory.0.join("restore.json")).contains("\"command\"")
+        !stored(&directory.0.join("restore.json")).contains("\"command\":")
     });
-    // The app did not hear the agent exit, and offers the same command again, newer or not.
+    // The app did not hear the agent exit, and reports the same command again, newer or not.
     for revision in [0, 50] {
         assert_eq!(
             set_restore(
@@ -922,26 +924,83 @@ fn a_completed_command_is_not_accepted_again_and_the_client_is_told() -> io::Res
         );
     }
     assert!(!stored(&directory.0.join("restore.json")).contains("\"command\":"));
-    // An old request that merely repeats what the app remembers stays refused, even if it says
-    // it is deliberate, because it is older than the run that finished.
+    // The person rejoining the same conversation is a new run, which the app says by naming it.
     assert_eq!(
-        set_restore(&owner, r#"{"command":"echo x >> runs","revision":1,"rearm":true}"#)?,
-        b"Terminal restore saved",
-        "a request older than one already seen is ignored"
-    );
-    assert!(!stored(&directory.0.join("restore.json")).contains("\"command\":"));
-    // The person rejoining the same conversation later is a new run.
-    assert_eq!(
-        set_restore(&owner, r#"{"command":"echo x >> runs","revision":90,"rearm":true}"#)?,
+        set_restore(&owner, r#"{"command":"echo x >> runs","revision":90,"rearm":"run-2"}"#)?,
         b"Terminal restore saved"
     );
     assert!(stored(&directory.0.join("restore.json")).contains("echo x >> runs"));
-    // A different conversation is a new decision.
+    // A different conversation is a new decision too.
     assert_eq!(
         set_restore(&owner, r#"{"command":"echo other","revision":100}"#)?,
         b"Terminal restore saved"
     );
     assert!(stored(&directory.0.join("restore.json")).contains("echo other"));
+    Ok(())
+}
+
+#[test]
+fn one_rearm_decision_is_applied_once_however_often_it_is_reported() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let _terminal = launch(&owner, &work)?;
+    let first = r#"{"command":"echo x >> runs","run":true,"rearm":"run-1","revision":1}"#;
+    assert_eq!(set_restore(&owner, first)?, b"Terminal restore saved");
+    wait_for("the command", || runs(&work, "runs") == 1);
+    wait_for("the run to be recorded as finished", || stored(&store).contains("completed_command"));
+    // The attach-time report and the debounced one carry the same run, and different revisions.
+    for revision in [2, 3] {
+        assert_eq!(
+            set_restore(
+                &owner,
+                &format!(r#"{{"command":"echo x >> runs","rearm":"run-1","revision":{revision}}}"#)
+            )?,
+            b"Terminal restore completed",
+            "a run that already finished is not armed again"
+        );
+    }
+    assert!(!stored(&store).contains("\"command\":"));
+    // The next run of the agent is a different decision.
+    assert_eq!(
+        set_restore(&owner, r#"{"command":"echo x >> runs","rearm":"run-2","revision":4}"#)?,
+        b"Terminal restore saved"
+    );
+    assert!(stored(&store).contains("echo x >> runs"));
+    Ok(())
+}
+
+#[test]
+fn a_repeat_of_a_run_that_is_still_going_changes_nothing() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let _terminal = launch(&owner, &work)?;
+    let first = r#"{"command":"echo s > started; sleep 1; echo x >> runs","run":true,"rearm":"run-1","revision":1}"#;
+    assert_eq!(set_restore(&owner, first)?, b"Terminal restore saved");
+    wait_for("the run to start", || work.join("started").exists());
+    // The same run reported again while it is running is simply saved, and starts nothing.
+    assert_eq!(
+        set_restore(
+            &owner,
+            r#"{"command":"echo s > started; sleep 1; echo x >> runs","rearm":"run-1","revision":2}"#
+        )?,
+        b"Terminal restore saved"
+    );
+    wait_for("the run to finish", || runs(&work, "runs") == 1);
+    wait_for("the run to be recorded as finished", || stored(&store).contains("completed_command"));
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(runs(&work, "runs"), 1, "a repeat is not a second run");
+    // And after it finished, the same repeat is told so.
+    assert_eq!(
+        set_restore(
+            &owner,
+            r#"{"command":"echo s > started; sleep 1; echo x >> runs","rearm":"run-1","revision":3}"#
+        )?,
+        b"Terminal restore completed"
+    );
     Ok(())
 }
 
@@ -1209,7 +1268,7 @@ fn the_launcher_checks_the_physical_folder_and_follows_a_symlink() -> io::Result
 }
 
 #[test]
-fn a_close_marker_outlives_a_failed_save_and_no_replay_range_is_served() -> io::Result<()> {
+fn a_restore_that_cannot_be_saved_is_unavailable_not_missing_and_recovers() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let directory = TestDirectory::new()?;
     let state = directory.0.join("state");
@@ -1230,16 +1289,34 @@ fn a_close_marker_outlives_a_failed_save_and_no_replay_range_is_served() -> io::
     fs::write(&marker, "")?;
     let before = stored(&store);
     fs::set_permissions(&state, fs::Permissions::from_mode(0o500))?;
-    let result = (|| -> io::Result<()> {
-        let owner = Owner::start(&directory.0, "second", &store, true)?;
-        let mut terminal = attach(&owner)?;
-        let (kind, _) = receive(&mut terminal)?;
-        assert_eq!(kind, END, "a range that could not be recorded must not be served");
+    let owner = Owner::start(&directory.0, "second", &store, true);
+    let outcome = (|| -> io::Result<()> {
+        let owner = owner.as_ref().map_err(|error| io::Error::other(error.to_string()))?;
+        let mut terminal = attach(owner)?;
+        let (kind, payload) = receive(&mut terminal)?;
+        assert_eq!(kind, END);
+        assert_eq!(
+            payload,
+            crate::server::RESTORE_UNAVAILABLE.as_bytes(),
+            "the app must wait for this pane, not start a replacement for it"
+        );
+        // A stop is refused the same way, so the app keeps its record of the close.
+        let mut stop = owner.connect()?;
+        send(&mut stop, 14, &[&[71u8; 16][..], &[72u8; 16][..], &[0u8; 24][..]].concat())?;
+        assert_eq!(receive(&mut stop)?, (END, crate::server::RESTORE_UNAVAILABLE.as_bytes().to_vec()));
+        assert!(marker.exists(), "only the owner removes a marker, and only after a save");
+        assert_eq!(stored(&store), before, "the saved specs are untouched");
         Ok(())
     })();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
-    result?;
-    assert!(marker.exists(), "the marker is only removed once the filtered state is saved");
-    assert_eq!(stored(&store), before, "the saved specs are untouched");
+    outcome?;
+    let owner = owner?;
+    // Storage came back, so the owner finishes the restore by itself.
+    wait_for("the pane to come back", || {
+        attach(&owner)
+            .and_then(|mut socket| receive(&mut socket))
+            .is_ok_and(|(kind, _)| kind == READY)
+    });
+    wait_for("the close marker to be consumed", || !marker.exists());
     Ok(())
 }

@@ -103,6 +103,9 @@ final class AppModel {
     /// a report about one of these is about a conversation the pane is no longer in.
     /// Runtime only, like `liveAgentTabs`: a relaunch starts with nothing left behind.
     var retiredAgentSessions: [TabID: Set<String>] = [:]
+    /// One per agent run the pane has seen start, so the terminal's server can tell a run it has
+    /// already finished from the person starting the same conversation again.
+    var agentRunIDs: [TabID: String] = [:]
     let agentNotifications: AgentNotificationSettings
     /// Whether MyTerm is the app the user is looking at. Injected so tests can be either.
     let isApplicationActive: @MainActor () -> Bool

@@ -675,15 +675,40 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.session.restoreCommands.last?.directory, agentDirectory.standardizedFileURL)
     }
 
-    func testOnlyAConversationStartingRearmsAFinishedCommand() throws {
+    func testEveryReportOfOneAgentRunNamesItTheSame() throws {
         let fixture = try makeFixture(isActive: false)
         fixture.session.activeForegroundProcessName = "claude"
         fixture.emit(.ready, session: "abc")
-        XCTAssertEqual(fixture.session.rearmed.last, true, "the agent started a conversation")
+        let run = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
 
-        // A setting change only reports what the app already holds.
+        // Turns, setting changes and folder changes all report the same run again.
+        fixture.emit(.working, session: "abc")
+        fixture.emit(.finished, session: "abc")
         fixture.model.updateGlobalSettings { $0.fontSize += 1 }
-        XCTAssertEqual(fixture.session.rearmed.last, false)
+        XCTAssertEqual(Set(fixture.session.rearmIDs.compactMap { $0 }), [run])
+    }
+
+    func testStartingTheSameConversationAgainIsANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        let first = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+
+        // The person rejoins before the app heard the first run end: same handle, new SessionStart.
+        fixture.emit(.ready, session: "abc")
+
+        let second = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+    }
+
+    func testAnEndedRunLeavesNoRunToName() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        fixture.emit(.exited, session: "abc")
+        let last = try XCTUnwrap(fixture.session.rearmIDs.last)
+        XCTAssertNil(last)
     }
 
     func testTheServerForgetsTheResumeCommandWhenTheConversationEnds() throws {
@@ -1018,9 +1043,9 @@ private final class CapturingSession: TerminalProcessSession {
     func emit(_ event: TerminalSessionEvent) { onEvent?(event) }
 
     private(set) var restoreCommands: [(command: String?, directory: URL?)] = []
-    private(set) var rearmed: [Bool] = []
-    func setRestoreCommand(_ command: String?, directory: URL?, rearms: Bool) {
+    private(set) var rearmIDs: [String?] = []
+    func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?) {
         restoreCommands.append((command, directory))
-        rearmed.append(rearms)
+        rearmIDs.append(rearmID)
     }
 }

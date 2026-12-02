@@ -177,11 +177,18 @@ final class LocalRustWorkspaceBackend {
         for file in files where file.pathExtension == "json" {
             do {
                 let selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: file))
-                do { try await stop(selection, observed: nil, beforeStopping: nil) }
-                catch LocalRustTerminalError.missingSession { /* Already gone. */ }
+                let marker = closedMarkerDirectory.appendingPathComponent(Self.markerName(selection.sessionID))
+                do {
+                    try await stop(selection, observed: nil, beforeStopping: nil)
+                    // The owner confirmed it, so the marker has nothing left to do.
+                    try? FileManager.default.removeItem(at: marker)
+                } catch LocalRustTerminalError.missingSession {
+                    // Only the owner removes a marker, once the close is saved. While it is still
+                    // there, "no such session" may only mean the owner has not read it yet, so the
+                    // stop stays recorded.
+                    guard !FileManager.default.fileExists(atPath: marker.path) else { continue }
+                }
                 try FileManager.default.removeItem(at: file)
-                try? FileManager.default.removeItem(
-                    at: closedMarkerDirectory.appendingPathComponent(Self.markerName(selection.sessionID)))
             } catch {
                 // The server is still down or busy. The stop stays recorded for the next connection.
                 Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
@@ -215,7 +222,7 @@ final class LocalRustWorkspaceBackend {
     /// The server keeps this for the pane's shell, so a restart can bring the work back without a
     /// client. False means the server could not take it and the app must do the restart itself.
     func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false,
-                     revision: UInt64 = 0, rearm: Bool = false) async throws -> LocalRustTerminalConnection.RestoreOutcome {
+                     revision: UInt64 = 0, rearm: String? = nil) async throws -> LocalRustTerminalConnection.RestoreOutcome {
         let connection = try await connect(selection, starting: false)
         defer { connection.disconnect() }
         return try await connection.saveWorkspaceRestore(

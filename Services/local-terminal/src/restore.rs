@@ -36,12 +36,12 @@ pub(crate) struct SavedSession {
     /// this is what stops it putting the same command back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_command: Option<String>,
-    /// The revision of the request that armed the command, which is what a finished run belongs
-    /// to. A later request that deliberately offers the same command is a new run.
-    #[serde(default)]
-    command_revision: u64,
-    #[serde(default)]
-    completed_revision: u64,
+    /// Identifies the agent run the app saw start, which is what a finished run belongs to. A
+    /// request carrying another identity is a new run, even for the same command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_rearm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_rearm: Option<String>,
     saved_at: u64,
 }
 
@@ -60,8 +60,8 @@ impl SavedSession {
             command: None,
             directory: None,
             completed_command: None,
-            command_revision: 0,
-            completed_revision: 0,
+            command_rearm: None,
+            completed_rearm: None,
             saved_at: now(),
         }
     }
@@ -96,43 +96,48 @@ impl SavedSession {
         &mut self,
         command: Option<String>,
         directory: Option<PathBuf>,
-        revision: u64,
+        rearm: Option<String>,
     ) {
-        if self.command != command {
-            self.command_revision = revision;
+        if command.is_none() {
+            self.command_rearm = None;
+        } else if rearm.is_some() {
+            self.command_rearm = rearm;
         }
         self.command = command;
         self.directory = directory;
     }
 
-    pub(crate) fn command_revision(&self) -> u64 {
-        self.command_revision
-    }
-
-    /// The saved command finished by itself: remember which one, so a late or repeated request
-    /// carrying it does not bring it back.
+    /// The saved command finished by itself: remember which run it was, so a late or repeated
+    /// request for that run does not bring it back.
     pub(crate) fn complete(&mut self) {
         if let Some(command) = self.command.take() {
             self.completed_command = Some(command);
-            self.completed_revision = self.command_revision;
+            self.completed_rearm = self.command_rearm.take();
         }
     }
 
-    pub(crate) fn completed_command_value(&self) -> Option<String> {
-        self.completed_command.clone()
-    }
-
-    /// Whether this request offers the command that already ran to a clean finish. Only a request
-    /// that is newer than that run and says it is a deliberate new decision starts it again, not
-    /// one that merely reports what the app still remembers.
-    pub(crate) fn already_completed(&self, command: Option<&str>, revision: u64, rearm: bool) -> bool {
-        command.is_some()
-            && self.completed_command.as_deref() == command
-            && !(rearm && revision > self.completed_revision)
-    }
-
-    pub(crate) fn forget_completion(&mut self) {
-        self.completed_command = None;
+    /// Whether a request offers a run that already finished. A request that names another run is
+    /// a new decision by the app, so the old completion no longer applies. One that names no run
+    /// only reports what the app remembers, and the same command stays finished.
+    pub(crate) fn already_completed(&mut self, command: Option<&str>, rearm: Option<&str>) -> bool {
+        let Some(command) = command else {
+            self.completed_command = None;
+            self.completed_rearm = None;
+            return false;
+        };
+        if self.completed_command.as_deref() != Some(command) {
+            self.completed_command = None;
+            self.completed_rearm = None;
+            return false;
+        }
+        match rearm {
+            Some(id) if self.completed_rearm.as_deref() != Some(id) => {
+                self.completed_command = None;
+                self.completed_rearm = None;
+                false
+            }
+            _ => true,
+        }
     }
 
     /// Specs read from disk are as untrusted as a client's request, and are written back as they
@@ -407,6 +412,8 @@ pub struct RestoreTiming {
     pub network_poll: Duration,
     /// How long a typed launcher may take to start before it is counted as having failed.
     pub launch_wait: Duration,
+    /// How soon a restore that could not be saved is tried again.
+    pub restore_retry: Duration,
 }
 
 impl Default for RestoreTiming {
@@ -423,6 +430,7 @@ impl Default for RestoreTiming {
             network_expiry: Duration::from_secs(24 * 60 * 60),
             network_poll: Duration::from_secs(1),
             launch_wait: Duration::from_secs(15),
+            restore_retry: Duration::from_secs(2),
         }
     }
 }
@@ -742,7 +750,8 @@ impl RestoreRun {
                 ));
             }
             // A separate statement, so it guards the whole saved command and not only its first part.
-            command = format!("test \"$PWD\" = '{folder}' || exit 1; {command}");
+            // `command pwd -P` and `$(...)` read the same in sh, bash, zsh and fish 3.4 or later.
+            command = format!("test \"$(command pwd -P)\" = '{folder}' || exit 1; {command}");
             change_directory = format!(
                 "cd -P '{folder}' 2>/dev/null || code=1\n\
                  if [ \"$code\" = 0 ] && [ \"$(pwd -P)\" != '{folder}' ]; then code=1; fi\n"

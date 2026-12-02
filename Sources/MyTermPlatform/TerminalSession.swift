@@ -40,16 +40,16 @@ public protocol TerminalProcessSession: AnyObject {
     /// started again, such as after a restart. Nil clears it. Engines that cannot restart a lost
     /// shell on their own ignore it.
     ///
-    /// `rearms` says the command comes from a decision just made, such as the agent starting a
-    /// conversation, so it may run again even if the same command already ran to a clean finish.
-    func setRestoreCommand(_ command: String?, directory: URL?, rearms: Bool)
+    /// `rearmID` names the agent run the command belongs to. A run that already finished is not
+    /// started again by a repeat of its own ID, and a new ID is a new decision.
+    func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?)
 }
 
 public extension TerminalProcessSession {
-    func setRestoreCommand(_ command: String?, directory: URL?, rearms: Bool) {}
+    func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?) {}
 
     func setRestoreCommand(_ command: String?, directory: URL?) {
-        setRestoreCommand(command, directory: directory, rearms: false)
+        setRestoreCommand(command, directory: directory, rearmID: nil)
     }
 }
 

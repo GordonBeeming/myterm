@@ -134,7 +134,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// retries, once the replacement is attached.
     private var deferredRestoreRun: String?
     private var restoreRevision: UInt64 = 0
-    private var restoreRearm = false
+    private var restoreRearmID: String?
     private var restorePublishTask: Task<Void, Never>?
     private var runtimeConfiguration: TerminalRuntimeConfiguration
     private let terminal: MyTermLocalProcessTerminalView
@@ -506,9 +506,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         return false
     }
 
-    public func setRestoreCommand(_ command: String?, directory: URL?, rearms: Bool) {
-        if rearms, command != nil, command != restoreCommand { restoreRearm = true }
-        guard restoreCommand != command || restoreDirectory != directory else { return }
+    public func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?) {
+        // The ID names the agent run and stays with it, so every report of that run says the same
+        // thing and the server can tell a repeat from a new decision.
+        let newID = command == nil ? nil : (rearmID ?? restoreRearmID)
+        guard restoreCommand != command || restoreDirectory != directory || restoreRearmID != newID else { return }
+        restoreRearmID = newID
         restoreCommand = command
         restoreDirectory = directory
         // A shell reports its folder on every cd. Only where it settles needs to reach the server.
@@ -535,7 +538,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard let rustWorkspace, let selection = rustSelection else { return }
         let (command, directory) = (restoreCommand, restoreDirectory)
         let revision = nextRestoreRevision()
-        let rearm = restoreRearm
+        let rearm = restoreRearmID
         let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
         Task { @MainActor in
             var attempt = 0
@@ -548,7 +551,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     guard rustSelection == selection else { return }
                     switch outcome {
                     case .saved:
-                        if rearm { restoreRearm = false }
+                        break
                     case .unsupported:
                         if let runningNow { typeRestoreCommand(runningNow) }
                     case .completed:
