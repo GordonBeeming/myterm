@@ -1295,7 +1295,13 @@ public final class WorkspaceStore {
         try update(&updated)
         // `TerminalSession`'s `==` leaves out recent output on purpose, so it is compared here.
         guard updated != original
-            || updated.terminalSession?.recentText != original.terminalSession?.recentText else { return }
+            || updated.terminalSession?.recentText != original.terminalSession?.recentText else {
+            // A write that failed leaves the store dirty with nothing scheduled. A repeat of the
+            // same report is the next chance to retry it, and without one a crash before the next
+            // distinct change loses the state.
+            if hasUnsavedChanges { scheduleFlush(timing) }
+            return
+        }
         try mutate(timing: timing, affectsViews: affectsViews) { snapshot in
             let workspaceIndex = try workspaceIndex(workspaceID, in: snapshot)
             var workspace = snapshot.workspaces[workspaceIndex]
