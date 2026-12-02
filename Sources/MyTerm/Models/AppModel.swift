@@ -3513,7 +3513,8 @@ final class AppModel {
             appearance: terminalAppearance(for: settings),
             scrollbackLines: settings.scrollbackLines,
             optionAsMeta: settings.optionAsMeta,
-            emacsWordSelectionEnabled: settings.lineEditingMode == .emacs
+            emacsWordSelectionEnabled: settings.lineEditingMode == .emacs,
+            gpuRendering: settings.gpuRendering
         )
     }
 

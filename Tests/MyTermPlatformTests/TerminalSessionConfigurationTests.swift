@@ -904,6 +904,16 @@ final class TerminalSessionConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testAWindowlessPaneStaysOnCoreGraphicsWhateverTheGPUPreference() {
+        let terminal = MyTermLocalProcessTerminalView(frame: .zero)
+
+        terminal.apply(runtimeConfiguration: TerminalRuntimeConfiguration(gpuRendering: true))
+
+        // Metal binds to a window, so the wish is held until the view gets one.
+        XCTAssertFalse(terminal.isUsingMetalRenderer)
+    }
+
+    @MainActor
     func testInactivePaneHidesAndRestoresItsCaret() {
         let terminal = MyTermLocalProcessTerminalView(frame: .zero)
         terminal.apply(runtimeConfiguration: Self.themedRuntimeConfiguration)
