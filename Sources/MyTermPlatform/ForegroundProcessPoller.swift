@@ -36,7 +36,6 @@ final class ForegroundProcessPoller<Input: Sendable>: @unchecked Sendable {
     private var isStopped = false
     private var isTickInFlight = false
     private var lastDelivered = ForegroundProcessSample.none
-    private var latest: ForegroundProcessSample?
 
     init(
         interval: TimeInterval = 0.5,
@@ -50,14 +49,6 @@ final class ForegroundProcessPoller<Input: Sendable>: @unchecked Sendable {
         self.snapshot = snapshot
         self.lookup = lookup
         self.onChange = onChange
-    }
-
-    /// The most recent lookup, or nil until the first one finishes (and after `stop`). Lets callers
-    /// that used to ask the kernel themselves read the answer the poll already has.
-    var latestSample: ForegroundProcessSample? {
-        lock.lock()
-        defer { lock.unlock() }
-        return latest
     }
 
     func start() {
@@ -74,7 +65,6 @@ final class ForegroundProcessPoller<Input: Sendable>: @unchecked Sendable {
     func stop() {
         lock.lock()
         isStopped = true
-        latest = nil
         let timer = self.timer
         self.timer = nil
         lock.unlock()
@@ -105,7 +95,6 @@ final class ForegroundProcessPoller<Input: Sendable>: @unchecked Sendable {
             lock.unlock()
             return
         }
-        latest = sample
         let changed = sample != lastDelivered
         if changed { lastDelivered = sample }
         lock.unlock()
