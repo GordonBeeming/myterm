@@ -1,11 +1,400 @@
 use ed25519_dalek::SigningKey;
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
 use myterm_server::enrollment::{
-    AccountGenesis, Authority, CredentialMode, EnrollmentRequest, Error, HolderProof,
-    IssueCredential, ManagementRequest, MembershipOperation, Signed, SigningIdentity,
+    AbortRelayMoveRequest, AccountGenesis, Authority, CommitMoveInput, CredentialMode,
+    EnrollmentRequest, Error, ExportNativeMoveInput, ExportNativeMoveRequest, HolderProof, InitializeRelayLocation, IssueCredential,
+    ManagementRequest, MembershipOperation, MoveCommit, MoveDestinationPin, MoveExportGrant,
+    MoveFinalApproval, MovePrepared, MoveSourceAbort, MoveSourceAuthorization, MoveSourceFence,
+    DirectoryKeyChallenge, DirectoryKeyProof, RelayLocation, RelayMoveTicket, RelayRoutingRole, Signed, SigningIdentity,
 };
 use rand::rngs::OsRng;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::process::{Command, Stdio};
+
+#[path = "support/directory_possession.rs"]
+mod directory_possession_fixture;
+
+#[test]
+fn first_relay_location_requires_founder_consent_and_cannot_be_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("authority");
+    let founder = SigningKey::generate(&mut OsRng);
+    let signer = SigningKey::generate(&mut OsRng);
+    let genesis = Signed::sign(
+        &founder,
+        &AccountGenesis::new(&founder, &signer, &mut OsRng),
+    )
+    .unwrap();
+    let anchor = AccountGenesis::anchor(&genesis).unwrap();
+    let mut authority = Authority::open(&directory, &genesis, anchor.clone(), &signer).unwrap();
+    assert!(authority.relay_location().unwrap().is_none());
+
+    let mut selection = InitializeRelayLocation {
+        account: anchor.clone(),
+        relay_origin: "https://relay.example.com".into(),
+        relay_account_id: "e5c488c8-090c-4e9d-aedd-65c1ad59fba9".into(),
+    };
+    let unauthenticated = Signed::sign(&signer, &selection).unwrap();
+    assert!(authority
+        .initialize_relay_location(&unauthenticated)
+        .is_err());
+    selection.relay_origin.push_str("/unexpected");
+    let invalid = Signed::sign(&founder, &selection).unwrap();
+    assert!(authority.initialize_relay_location(&invalid).is_err());
+    selection.relay_origin = "https://relay.example.com".into();
+
+    let request = Signed::sign(&founder, &selection).unwrap();
+    let receipt = authority.initialize_relay_location(&request).unwrap();
+    let location: RelayLocation = receipt.verify(&signer.verifying_key()).unwrap();
+    assert_eq!(location.account, anchor);
+    assert_eq!(location.sequence, 0);
+    assert_eq!(location.previous, anchor);
+    assert_eq!(location.relay_origin, selection.relay_origin);
+    assert_eq!(location.relay_account_id, selection.relay_account_id);
+    drop(authority);
+
+    let mut restarted = Authority::open(&directory, &genesis, anchor, &signer).unwrap();
+    assert_eq!(restarted.relay_location().unwrap(), Some(receipt.clone()));
+    assert_eq!(
+        restarted.initialize_relay_location(&request).unwrap(),
+        receipt
+    );
+    selection.relay_origin = "https://other.example.com".into();
+    let conflicting = Signed::sign(&founder, &selection).unwrap();
+    assert!(restarted.initialize_relay_location(&conflicting).is_err());
+    assert_eq!(restarted.relay_location().unwrap(), Some(receipt.clone()));
+
+    let destination = SigningKey::generate(&mut OsRng);
+    let pin = MoveDestinationPin {
+        origin: "https://destination.example.com".into(),
+        relay_account_id: "eca6efbb-a4af-40a5-af20-8c34896149be".into(),
+        signing_key: SigningIdentity::from_key(&destination),
+        request_id: "a".repeat(64),
+        required_features: vec![
+            "opaque-account-state-v1".into(),
+            "pending-operation-inbox-v1".into(),
+        ],
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let mut ticket = RelayMoveTicket {
+        account: location.account,
+        destination_account_id: pin.relay_account_id.clone(),
+        destination_origin: pin.origin.clone(),
+        expires_at: i64::try_from(now.as_millis()).unwrap() + 60_000,
+        previous: receipt.digest::<RelayLocation>().unwrap(),
+        request_id: pin.request_id.clone(),
+        required_features: pin.required_features.clone(),
+        signing_key: pin.signing_key.clone(),
+        source_origin: location.relay_origin,
+        transfer_key: "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU".into(),
+        transfer_suite: "HPKE-P256-HKDF-SHA256-AES-256-GCM".into(),
+    };
+    let signed_ticket = Signed::sign(&destination, &ticket).unwrap();
+    assert_eq!(
+        restarted
+            .verify_relay_move_ticket(&signed_ticket, &pin)
+            .unwrap(),
+        ticket
+    );
+    let other_relay = Signed::sign(&signer, &ticket).unwrap();
+    assert!(restarted
+        .verify_relay_move_ticket(&other_relay, &pin)
+        .is_err());
+    ticket.required_features.pop();
+    let downgraded = Signed::sign(&destination, &ticket).unwrap();
+    assert!(restarted
+        .verify_relay_move_ticket(&downgraded, &pin)
+        .is_err());
+
+    let issuer = SigningIdentity::from_key(&founder);
+    let ticket_digest = signed_ticket.digest::<RelayMoveTicket>().unwrap();
+    let grant = MoveExportGrant {
+        account: ticket.account.clone(),
+        challenge: "A".repeat(43),
+        expires_at: ticket.expires_at,
+        issuer_endpoint_id: issuer.id().unwrap(),
+        previous: ticket.previous.clone(),
+        request_id: ticket.request_id.clone(),
+        source_account_id: selection.relay_account_id,
+        source_origin: ticket.source_origin,
+        ticket_digest: ticket_digest.clone(),
+    };
+    let wrong_signer = Signed::sign(&destination, &grant).unwrap();
+    assert!(restarted
+        .authorize_relay_move_source(&signed_ticket, &pin, &issuer, &wrong_signer)
+        .is_err());
+    let signed_grant = Signed::sign(&founder, &grant).unwrap();
+    let authorization = restarted
+        .authorize_relay_move_source(&signed_ticket, &pin, &issuer, &signed_grant)
+        .unwrap();
+    assert_eq!(
+        restarted
+            .authorize_relay_move_source(&signed_ticket, &pin, &issuer, &signed_grant)
+            .unwrap(),
+        authorization
+    );
+    let abort = Signed::sign(
+        &founder,
+        &AbortRelayMoveRequest {
+            account: ticket.account.clone(),
+            actor: issuer.clone(),
+            request_id: ticket.request_id,
+            ticket_digest,
+        },
+    )
+    .unwrap();
+    let aborted = restarted.abort_relay_move_source(&abort).unwrap();
+    let verified: MoveSourceAbort = aborted.verify(&signer.verifying_key()).unwrap();
+    assert_eq!(verified.source_account_id, grant.source_account_id);
+    assert_eq!(verified.ticket_digest, grant.ticket_digest);
+    drop(restarted);
+    let mut reopened = Authority::open(&directory, &genesis, ticket.account, &signer).unwrap();
+    assert_eq!(reopened.abort_relay_move_source(&abort).unwrap(), aborted);
+    assert!(reopened
+        .authorize_relay_move_source(&signed_ticket, &pin, &issuer, &signed_grant)
+        .is_err());
+
+    let mut pin = pin;
+    pin.request_id = "b".repeat(64);
+    let mut ticket: RelayMoveTicket = signed_ticket.verify(&destination.verifying_key()).unwrap();
+    ticket.request_id = pin.request_id.clone();
+    let agreement_key = ticket.transfer_key.clone();
+    let directory_key = myterm_server::enrollment::DirectoryAgreementRegistration {
+        endpoint: issuer.clone(), agreement_key: agreement_key.clone(),
+    };
+    let proposal = Signed::sign(&founder, &ManagementRequest {
+        account: ticket.account.clone(), operation: "3".repeat(32), actor: issuer.clone(),
+        change: MembershipOperation::RegisterDirectoryKey(directory_key.clone()),
+    }).unwrap();
+    let challenge: DirectoryKeyChallenge = reopened.begin_directory_key_possession(&proposal)
+        .unwrap().verify(&signer.verifying_key()).unwrap();
+    let nonce = directory_possession_fixture::open_for_test(&challenge, 1).unwrap();
+    let proof = Signed::sign(&founder, &ManagementRequest {
+        account: ticket.account.clone(), operation: challenge.operation, actor: issuer.clone(),
+        change: MembershipOperation::ProveDirectoryKey(DirectoryKeyProof {
+            registration: directory_key, challenge_id: challenge.challenge_id,
+            response: URL_SAFE_NO_PAD.encode(nonce),
+        }),
+    }).unwrap();
+    let registration = reopened.manage(&proof).unwrap();
+    let mut recipients = b"myterm-account-v1:directory-recipients\0".to_vec();
+    recipients.extend(serde_json::to_vec(&serde_json::json!([{"agreementKey":agreement_key,"endpointId":issuer.id().unwrap()}])).unwrap());
+    let recipients_digest = hex::encode(Sha256::digest(recipients));
+    let opaque_directory = b"encrypted fixture directory bytes";
+    let directory_epoch = reopened.issue_directory_epoch(&Signed::sign(&founder, &myterm_server::enrollment::DirectoryEpochProposal {
+        account: ticket.account.clone(), actor: issuer.clone(), expected_epoch: 0, membership_sequence: 1,
+        membership_head: registration.digest::<myterm_server::enrollment::MembershipEvent>().unwrap(),
+        recipients_digest: recipients_digest.clone(), snapshot_digest: hex::encode(Sha256::digest(opaque_directory)),
+    }).unwrap()).unwrap();
+    let signed_ticket = Signed::sign(&destination, &ticket).unwrap();
+    let mut grant = grant;
+    grant.request_id = pin.request_id.clone();
+    grant.ticket_digest = signed_ticket.digest::<RelayMoveTicket>().unwrap();
+    let signed_grant = Signed::sign(&founder, &grant).unwrap();
+    let auth = reopened
+        .authorize_relay_move_source(&signed_ticket, &pin, &issuer, &signed_grant)
+        .unwrap();
+    let auth_value: MoveSourceAuthorization = auth.verify(&signer.verifying_key()).unwrap();
+    let source_key = SigningKey::generate(&mut OsRng);
+    let fence = Signed::sign(
+        &source_key,
+        &MoveSourceFence {
+            account: ticket.account.clone(),
+            authorization_digest: auth.digest::<MoveSourceAuthorization>().unwrap(),
+            pending_operations: 3,
+            previous: ticket.previous.clone(),
+            request_id: pin.request_id.clone(),
+            source_account_id: grant.source_account_id,
+            source_origin: ticket.source_origin.clone(),
+            state_revision: 12,
+            ticket_digest: grant.ticket_digest.clone(),
+        },
+    )
+    .unwrap();
+    let fence_digest = fence.digest::<MoveSourceFence>().unwrap();
+    let export_request = Signed::sign(&founder, &ExportNativeMoveRequest {
+        account: ticket.account.clone(), actor: issuer.clone(), fence_digest: fence_digest.clone(),
+        request_id: pin.request_id.clone(), source_signing_key: SigningIdentity::from_key(&source_key),
+        ticket_digest: grant.ticket_digest.clone(),
+    }).unwrap();
+    let exported = reopened.export_native_move_sections(ExportNativeMoveInput {
+        ticket: signed_ticket.clone(), destination: pin.clone(), source_fence: fence.clone(), request: export_request.clone(),
+    }).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&exported.membership).unwrap(), serde_json::json!({"records":[genesis,registration],"version":1}));
+    assert_eq!(exported.enrollment_allocations, "{\"records\":[],\"version\":1}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&exported.relay_configuration).unwrap(),
+        serde_json::json!({"records":[{"requiredFeatures":pin.required_features}],"version":1}));
+    let publication = serde_json::to_vec(&serde_json::json!({"receipt":directory_epoch,"snapshot":STANDARD.encode(opaque_directory)})).unwrap();
+    let directory_section = serde_json::to_string(&serde_json::json!({"records":[{"ciphertext":URL_SAFE_NO_PAD.encode(publication),"epoch":1}],"version":1})).unwrap();
+    use myterm_server::enrollment::{MoveActivation, MoveActivationRequest, MoveInstallation, MoveInstallationInput, MoveInstallationRequest, MoveInstallationSection};
+    let sections: Vec<_> = [
+        ("currentState", "fixture current state"), ("directory", &directory_section), ("enrollmentAllocations", &exported.enrollment_allocations),
+        ("inboxAcknowledgements", "fixture acknowledgments"), ("membership", &exported.membership),
+        ("pendingOperations", "fixture pending"), ("relayConfiguration", &exported.relay_configuration), ("routingProjection", "fixture routing"),
+    ].into_iter().map(|(kind, section)| MoveInstallationSection { kind: kind.into(), plaintext_digest: hex::encode(Sha256::digest(section.as_bytes())) }).collect();
+    let mut stream = b"myterm-account-v1:relay-move-installation-sections\0".to_vec();
+    stream.extend(serde_json::to_vec(&sections).unwrap());
+    let directory_digest = directory_epoch.digest::<myterm_server::enrollment::DirectoryEpochReceipt>().unwrap();
+    let snapshot_digest = hex::encode(Sha256::digest(stream));
+    let manifest_digest = "4".repeat(64);
+    let prepared = Signed::sign(
+        &destination,
+        &MovePrepared {
+            account: ticket.account.clone(),
+            authorization_digest: auth.digest::<MoveSourceAuthorization>().unwrap(),
+            destination_account_id: pin.relay_account_id.clone(),
+            destination_origin: pin.origin.clone(),
+            directory_receipt_digest: directory_digest.clone(),
+            expires_at: ticket.expires_at,
+            fence_digest: fence_digest.clone(),
+            manifest_digest: manifest_digest.clone(),
+            membership_head: auth_value.membership_head,
+            membership_sequence: auth_value.membership_sequence,
+            previous: ticket.previous.clone(),
+            request_id: pin.request_id.clone(),
+            snapshot_digest: snapshot_digest.clone(),
+            ticket_digest: grant.ticket_digest.clone(),
+        },
+    )
+    .unwrap();
+    let mut approval = MoveFinalApproval {
+        account: ticket.account.clone(),
+        actor: issuer.clone(),
+        fence_digest,
+        manifest_digest: "5".repeat(64),
+        prepared_digest: prepared.digest::<MovePrepared>().unwrap(),
+        previous: ticket.previous.clone(),
+        request_id: pin.request_id.clone(),
+        source_signing_key: SigningIdentity::from_key(&source_key),
+        ticket_digest: grant.ticket_digest.clone(),
+    };
+    let input = |approval: Signed| CommitMoveInput {
+        ticket: signed_ticket.clone(),
+        destination: pin.clone(),
+        source_fence: fence.clone(),
+        prepared: prepared.clone(),
+        approval,
+    };
+    assert!(reopened
+        .commit_relay_move(input(Signed::sign(&founder, &approval).unwrap()))
+        .is_err());
+    assert_eq!(reopened.relay_location().unwrap(), Some(receipt.clone()));
+    approval.manifest_digest = manifest_digest;
+    let approved = Signed::sign(&founder, &approval).unwrap();
+    let mut wrong_directory: MovePrepared = prepared.verify(&destination.verifying_key()).unwrap();
+    wrong_directory.directory_receipt_digest = "d".repeat(64);
+    let wrong_directory = Signed::sign(&destination, &wrong_directory).unwrap();
+    let mut wrong_approval: MoveFinalApproval = approved.verify(&founder.verifying_key()).unwrap();
+    wrong_approval.prepared_digest = wrong_directory.digest::<MovePrepared>().unwrap();
+    let mut wrong_input = input(Signed::sign(&founder, &wrong_approval).unwrap());
+    wrong_input.prepared = wrong_directory;
+    assert!(reopened.commit_relay_move(wrong_input).is_err());
+    assert_eq!(reopened.relay_location().unwrap(), Some(receipt));
+    let committed = reopened.commit_relay_move(input(approved.clone())).unwrap();
+    assert!(reopened.export_native_move_sections(ExportNativeMoveInput {
+        ticket: signed_ticket.clone(), destination: pin.clone(), source_fence: fence.clone(), request: export_request,
+    }).is_err());
+    let move_record: MoveCommit = committed.verify(&signer.verifying_key()).unwrap();
+    assert_eq!(move_record.directory_receipt_digest, directory_digest);
+    assert_eq!(move_record.snapshot_digest, snapshot_digest);
+    let selected: RelayLocation = move_record
+        .location
+        .verify(&signer.verifying_key())
+        .unwrap();
+    assert_eq!(selected.sequence, 1);
+    assert_eq!(selected.relay_origin, pin.origin);
+    assert_eq!(
+        reopened.relay_location().unwrap(),
+        Some(move_record.location.clone())
+    );
+    let later_holder = SigningKey::generate(&mut OsRng);
+    let issued = reopened.issue(&Signed::sign(&founder, &IssueCredential {
+        account: ticket.account.clone(), operation: "4".repeat(32), creator: issuer.clone(),
+        holder: SigningIdentity::from_key(&later_holder), mode: CredentialMode::Reusable, lifetime_seconds: None,
+    }).unwrap()).unwrap();
+    let later_server = SigningKey::generate(&mut OsRng);
+    let endpoint = SigningIdentity::from_key(&later_server);
+    let enrollment = EnrollmentRequest::new(ticket.account.clone(), &issued, &signer.verifying_key(),
+        &later_server, "Recovery fixture server".into(), false).unwrap();
+    let enrollment = Signed::sign(&later_server, &enrollment).unwrap();
+    let possession = Signed::sign(&later_holder, &HolderProof::new(&enrollment).unwrap()).unwrap();
+    reopened.redeem(&issued, &enrollment, &possession).unwrap();
+    let routing_request = |nonce| Signed::sign(&later_server, &myterm_server::enrollment::RelayRoutingRequest {
+        account: ticket.account.clone(), relay_origin: pin.origin.clone(), relay_account_id: pin.relay_account_id.clone(),
+        endpoint: endpoint.clone(), challenge: URL_SAFE_NO_PAD.encode([nonce; 32]),
+    }).unwrap();
+    let routing = reopened.authorize_relay_routing(&routing_request(1)).unwrap();
+    let routing: myterm_server::enrollment::RelayRoutingAuthorization = routing.verify(&signer.verifying_key()).unwrap();
+    assert!(routing.membership_sequence > move_record.membership_sequence);
+    let removal = reopened.manage(&Signed::sign(&founder, &ManagementRequest {
+        account: ticket.account.clone(), operation: "5".repeat(32), actor: issuer.clone(),
+        change: MembershipOperation::RemoveIdentity(endpoint.clone()),
+    }).unwrap()).unwrap();
+    assert!(matches!(reopened.authorize_relay_routing(&routing_request(2)), Err(Error::UntrustedEndpoint)));
+    let removed: myterm_server::enrollment::MembershipEvent = removal.verify(&signer.verifying_key()).unwrap();
+    let latest_epoch = reopened.issue_directory_epoch(&Signed::sign(&founder, &myterm_server::enrollment::DirectoryEpochProposal {
+        account: ticket.account.clone(), actor: issuer.clone(), expected_epoch: 1, membership_sequence: removed.sequence,
+        membership_head: removal.digest::<myterm_server::enrollment::MembershipEvent>().unwrap(),
+        recipients_digest,
+        snapshot_digest: hex::encode(Sha256::digest(b"newer encrypted fixture directory")),
+    }).unwrap()).unwrap();
+    drop(reopened);
+    let mut reopened = Authority::open(&directory, &genesis, ticket.account.clone(), &signer).unwrap();
+    let expires_at = i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 30_000;
+    let proof = MoveInstallation { account: ticket.account.clone(), challenge: "A".repeat(43), commit_digest: committed.digest::<MoveCommit>().unwrap(),
+        destination_account_id: pin.relay_account_id.clone(), destination_origin: pin.origin.clone(), expires_at,
+        membership_head: move_record.membership_head.clone(), membership_sequence: move_record.membership_sequence, sections };
+    let move_activation = MoveActivation { account: proof.account.clone(), challenge: "A".repeat(43), commit_digest: proof.commit_digest.clone(),
+        inbox_generation: None,
+        destination_account_id: pin.relay_account_id.clone(), destination_origin: pin.origin.clone(),
+        directory_receipt_digest: directory_digest.clone(), expires_at,
+        location_digest: move_record.location.digest::<RelayLocation>().unwrap(), membership_head: proof.membership_head.clone(),
+        membership_sequence: proof.membership_sequence, snapshot_digest: snapshot_digest.clone() };
+    let activation_request = Signed::sign(&founder, &MoveActivationRequest { actor: issuer.clone(), proof: move_activation.clone() }).unwrap();
+    assert!(reopened.issue_move_activation(&activation_request, &committed).is_err());
+    let install_request = Signed::sign(&founder, &MoveInstallationRequest { actor: issuer.clone(), proof: proof.clone() }).unwrap();
+    let mut altered = proof.clone();
+    altered.sections[0].plaintext_digest = "7".repeat(64);
+    let altered_request = Signed::sign(&founder, &MoveInstallationRequest { actor: issuer.clone(), proof: altered }).unwrap();
+    let install = |request| MoveInstallationInput { commit: committed.clone(), directory_section: directory_section.clone(),
+        request, ticket: signed_ticket.clone() };
+    assert!(reopened.issue_move_installation(install(altered_request)).is_err());
+    let receipt = reopened.issue_move_installation(install(install_request)).unwrap();
+    assert_eq!(receipt.verify::<MoveInstallation>(&signer.verifying_key()).unwrap(), proof);
+    let mut wrong_activation = move_activation.clone();
+    wrong_activation.snapshot_digest = "e".repeat(64);
+    let request = Signed::sign(&founder, &MoveActivationRequest { actor: issuer.clone(), proof: wrong_activation }).unwrap();
+    assert!(reopened.issue_move_activation(&request, &committed).is_err());
+    let mut wrong_activation = move_activation.clone();
+    wrong_activation.directory_receipt_digest = "e".repeat(64);
+    let request = Signed::sign(&founder, &MoveActivationRequest { actor: issuer.clone(), proof: wrong_activation }).unwrap();
+    assert!(reopened.issue_move_activation(&request, &committed).is_err());
+    let activated = reopened.issue_move_activation(&activation_request, &committed).unwrap();
+    assert_eq!(activated.verify::<MoveActivation>(&signer.verifying_key()).unwrap(), move_activation);
+    assert_eq!(reopened.directory_epoch().unwrap(), Some(latest_epoch));
+    assert!(matches!(reopened.authorize_relay_routing(&routing_request(3)), Err(Error::UntrustedEndpoint)));
+    assert_eq!(
+        reopened.commit_relay_move(input(approved)).unwrap(),
+        committed
+    );
+    assert!(reopened
+        .abort_relay_move_source(
+            &Signed::sign(
+                &founder,
+                &AbortRelayMoveRequest {
+                    account: ticket.account,
+                    actor: issuer,
+                    request_id: pin.request_id.clone(),
+                    ticket_digest: grant.ticket_digest,
+                }
+            )
+            .unwrap()
+        )
+        .is_err());
+}
 
 #[test]
 fn credential_repair_checks_the_saved_authority_without_replacing_its_missing_key() {

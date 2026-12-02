@@ -296,6 +296,8 @@ struct CompanionTerminalPane: View {
                     state.invalidateForCheckpoint()
                     scene.errorMessage = "The terminal view could not be restored: \(error.localizedDescription)"
                     Task { await scene.refreshTerminal(currentRoute) }
+                } onCheckpointImported: { revision in
+                    Task { await scene.nativeRelayCheckpointImported(currentRoute, revision: revision) }
                 }
                 .id(currentRoute.id)
                 .padding(.horizontal, 8)
@@ -485,6 +487,7 @@ struct RemoteTerminalView: UIViewRepresentable {
     let onPasteImage: (Data) -> Void
     let onResize: (Int, Int) -> Void
     let onResync: (Error) -> Void
+    var onCheckpointImported: ((Int) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -549,7 +552,7 @@ struct RemoteTerminalView: UIViewRepresentable {
         let gainedFocus = requestsKeyboardFocus && !context.coordinator.requestedFocus
         context.coordinator.requestedFocus = requestsKeyboardFocus
         let acceptsControl = state.ownsControl && !state.isAwaitingCheckpoint
-        view.automaticallyResizesTerminal = acceptsControl
+        view.automaticallyResizesTerminal = acceptsControl && !state.usesNativeRelay
         if view.font.pointSize != state.fontSize {
             view.font = .monospacedSystemFont(ofSize: state.fontSize, weight: .regular)
         }
@@ -578,6 +581,7 @@ struct RemoteTerminalView: UIViewRepresentable {
                 context.coordinator.outputIndex = 0
                 feedPendingOutput(into: view, coordinator: context.coordinator)
                 try view.invalidateAfterCheckpointImport()
+                onCheckpointImported?(state.checkpointRevision)
             } catch {
                 view.acceptsUserInput = false
                 view.automaticallyResizesTerminal = false

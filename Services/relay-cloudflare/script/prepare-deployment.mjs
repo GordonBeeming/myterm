@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { relayIdentity } from "../src/config.ts";
+import { moveForwardingLifetime, relayIdentity } from "../src/config.ts";
 
 async function main() {
   const { values } = parseArgs({
@@ -14,6 +14,7 @@ async function main() {
       "database-id": { type: "string" },
       name: { type: "string" },
       registration: { type: "string" },
+      "forwarding-days": { type: "string" },
     },
   });
   const { channel, origin, revision, name, registration, "account-id": accountId, "database-id": databaseId } = values;
@@ -33,6 +34,14 @@ async function main() {
   const mode = registration ?? (channel === "self-hosted" ? "invitation" : "public");
   const identity = relayIdentity(channel, origin ?? "", URL.parse(origin ?? "")?.hostname ?? "", mode, revision ?? "");
   if (!identity) throw new Error("Check the relay channel, HTTPS origin, registration mode and immutable revision.");
+
+  const requestedDays = values["forwarding-days"];
+  if (requestedDays !== undefined && !/^[1-9][0-9]*$/.test(requestedDays)) {
+    throw new Error("Forwarding days must be a positive integer.");
+  }
+  const forwardingLifetime = moveForwardingLifetime(requestedDays === undefined
+    ? local.vars.RELAY_MOVE_FORWARDING_SECONDS : String(Number(requestedDays) * 86_400));
+  if (forwardingLifetime === undefined) throw new Error("Forwarding days exceed the supported duration.");
 
   const workerName = channel === "self-hosted" ? name : "myterm-relay-" + channel;
   const reservedNames = ["myterm-relay-local", "myterm-relay-dev", "myterm-relay-beta", "myterm-relay-live"];
@@ -68,6 +77,7 @@ async function main() {
       RELAY_RP_ID: identity.rpId,
       RELAY_REGISTRATION: identity.registration,
       RELAY_REVISION: identity.revision,
+      RELAY_MOVE_FORWARDING_SECONDS: String(forwardingLifetime / 1000),
     },
     d1_databases: [{
       binding: "ACCOUNT_DB", database_name: workerName, database_id: databaseId,

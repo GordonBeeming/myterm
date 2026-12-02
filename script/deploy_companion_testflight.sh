@@ -333,6 +333,7 @@ RUBY
   require_value NOTIFICATION_PROVISIONING_PROFILE
   require_value APP_STORE_CONNECT_API_KEY
   command -v xcodegen >/dev/null || { echo "xcodegen is required." >&2; exit 1; }
+  python3 -B "$WORKSPACE_ROOT/Vendor/MyTermApproval/prepare.py" --apple
 
   KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
   while IFS= read -r line; do

@@ -16,6 +16,9 @@ public actor CloudflareRelaySocket {
     private let account: CloudflareRelayAccount
     private let key: CloudflareRelayEndpointKey
     private let session: URLSession
+    private let leaseScope: RelayEndpointSocketLease.Scope
+    private let nativeToken: UUID?
+    private var legacyToken: UUID?
 
     private var socket: URLSessionWebSocketTask?
     private var reader: Task<Void, Never>?
@@ -31,6 +34,13 @@ public actor CloudflareRelaySocket {
     private var delivery: (destination: String, reply: AsyncStream<DeliveryReply>.Continuation)?
 
     public init(client: CloudflareRelayClient, account: CloudflareRelayAccount, key: CloudflareRelayEndpointKey) {
+        self.init(client: client, account: account, key: key, nativeToken: nil)
+    }
+
+    init(client: CloudflareRelayClient, account: CloudflareRelayAccount,
+         key: CloudflareRelayEndpointKey, nativeToken: UUID?) {
+        self.nativeToken = nativeToken
+        leaseScope = RelayEndpointSocketLease.Scope(client: client, account: account, key: key)
         self.client = client
         self.account = account
         self.key = key
@@ -40,6 +50,7 @@ public actor CloudflareRelaySocket {
     }
 
     deinit {
+        if let legacyToken { RelayEndpointSocketLease.endLegacy(leaseScope, token: legacyToken) }
         reader?.cancel()
         writer?.cancel()
         deliveryWriter?.cancel()
@@ -50,10 +61,20 @@ public actor CloudflareRelaySocket {
 
     public func connect() async throws -> AsyncThrowingStream<CloudflareRelayEvent, Error> {
         guard socket == nil, !opening else { throw RemoteError.invalidMessage }
+        if let nativeToken {
+            try RelayEndpointSocketLease.requiresNative(leaseScope, token: nativeToken)
+        } else {
+            legacyToken = try RelayEndpointSocketLease.beginLegacy(leaseScope)
+        }
         opening = true
         let attempt = UUID()
         generation = attempt
-        defer { if generation == attempt { opening = false } }
+        defer {
+            if generation == attempt {
+                opening = false
+                if socket == nil { releaseLegacyLease() }
+            }
+        }
 
         let ticket = try await client.connectTicket(account: account, key: key)
         try Task.checkCancellation()
@@ -263,8 +284,14 @@ public actor CloudflareRelaySocket {
         writer = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
+        releaseLegacyLease()
         continuation?.finish(throwing: failure)
         continuation = nil
+    }
+
+    private func releaseLegacyLease() {
+        if let legacyToken { RelayEndpointSocketLease.endLegacy(leaseScope, token: legacyToken) }
+        legacyToken = nil
     }
 
     private static func text(_ body: [String: String]) throws -> String {

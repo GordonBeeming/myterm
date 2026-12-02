@@ -98,8 +98,14 @@ final class CompanionHostTests: XCTestCase {
         let request = IssueEnrollmentCredential(account: anchor, creator: actor,
             holder: EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey), mode: .reusable)
         let authority = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: partition)
+        try await links.recordEstablishedRelayLocation(link, executable: executable)
         let signed = try await authority.issue(SignedAccountEnrollment(request, signer: approver))
         let binding = try await authority.bootstrap(firstClient: approver)
+        let routingSigner = try binding.verifiedAuthority(pinnedAnchor: anchor)
+        let receipt = try await authority.relayLocation(binding: binding, pinnedAnchor: anchor)
+        let location = try XCTUnwrap(receipt).verify(EnrollmentRelayLocation.self, signer: routingSigner)
+        XCTAssertEqual(location.relayOrigin, relay.canonicalOrigin)
+        XCTAssertEqual(location.relayAccountId, accountID.uuidString.lowercased())
         let credential = try ServerEnrollmentCredential.verified(signed, binding: binding, pinnedAnchor: anchor)
         for _ in 1..<128 {
             let target = EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey)

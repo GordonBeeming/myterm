@@ -18,7 +18,7 @@ export class RelayRequestError extends Error {
   }
 }
 
-export async function readBody(request: Request, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+export async function readBody(request: Request | Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
   const stream = request.body?.getReader();
   const buffer = new Uint8Array(limit);
   let size = 0;
@@ -53,11 +53,15 @@ export function parseObject(bytes: Uint8Array): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-export async function readJson(request: Request): Promise<Record<string, unknown>> {
+export async function readJsonBody(request: Request, limit = 32 * 1024): Promise<Uint8Array<ArrayBuffer>> {
   if (request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
     throw new RelayRequestError(415, "unsupported_media_type");
   }
-  return parseObject(await readBody(request, 32 * 1024));
+  return readBody(request, limit);
+}
+
+export async function readJson(request: Request): Promise<Record<string, unknown>> {
+  return parseObject(await readJsonBody(request));
 }
 
 export function bearer(request: Request): string | undefined {

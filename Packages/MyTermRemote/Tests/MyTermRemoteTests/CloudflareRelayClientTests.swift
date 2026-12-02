@@ -100,17 +100,51 @@ import Testing
     }
 }
 
+@Test func cloudflareMoveIdentityMustNameTheOriginThatServedIt() async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [CloudflarePasskeySessionFixture.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+    let relay = try RelayEndpoint(#require(URL(string: "https://relay.example.com")))
+    let identity = try await CloudflareRelayClient(relay: relay, session: session).moveSigningIdentity()
+    #expect(identity.origin == relay.canonicalOrigin)
+    #expect(identity.signingKey == CloudflarePasskeySessionFixture.moveSigner)
+    let other = try RelayEndpoint(#require(URL(string: "https://relay.example.org")))
+    await #expect(throws: RemoteError.wrongPeer) {
+        _ = try await CloudflareRelayClient(relay: other, session: session).moveSigningIdentity()
+    }
+}
+
 private final class CloudflarePasskeySessionFixture: URLProtocol, @unchecked Sendable {
     static let accountID = UUID()
+    static let moveSigner = EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey)
+    private struct MoveIdentity: Encodable {
+        let origin = "https://relay.example.com"
+        let signingKey: EnrollmentSigningIdentity
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let url = request.url, url.host == "relay.example.com", url.path == "/v1/passkeys/session",
-              request.httpMethod == "POST", request.value(forHTTPHeaderField: "Authorization") == nil,
+        guard let url = request.url, request.value(forHTTPHeaderField: "Authorization") == nil,
               let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
                                              headerFields: ["Content-Type": "application/json"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        if request.httpMethod == "GET", url.path == "/v1/move-identity" {
+            do {
+                let data = try JSONEncoder().encode(MoveIdentity(signingKey: Self.moveSigner))
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+            return
+        }
+        guard url.host == "relay.example.com", url.path == "/v1/passkeys/session", request.httpMethod == "POST" else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }

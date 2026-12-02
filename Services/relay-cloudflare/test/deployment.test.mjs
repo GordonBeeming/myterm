@@ -44,3 +44,10 @@ test("self-hosted invitation registration preserves login limits and their names
   assert.deepEqual(prepared.secrets.required, ["RELAY_OPERATOR_BOOTSTRAP", "RELAY_REGISTRATION_RATE_KEY"]);
   assert.deepEqual(prepared.triggers.crons, ["* * * * *"]);
 });
+
+test("forwarding defaults to fourteen days and a self-hosted operator can set a different duration", (t) => {
+  const prepare = deploymentManifest(t);
+  const databaseId = "12345678-1234-4000-8000-000000000001";
+  assert.equal(prepare(databaseId).vars.RELAY_MOVE_FORWARDING_SECONDS, "1209600");
+  assert.equal(prepare(databaseId, ["--forwarding-days", "3"]).vars.RELAY_MOVE_FORWARDING_SECONDS, "259200");
+});

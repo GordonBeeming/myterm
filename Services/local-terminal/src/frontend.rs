@@ -1,5 +1,9 @@
 use crate::direct::{self, DirectListener, DirectStream, PendingDirect};
-use crate::server::{descriptor_budget, flush, send_rejection, HEADER_SIZE, MAX_CONNECTIONS};
+use crate::relay_ingress::{RelayCandidate, RelayIngress, MAX_RELAY_PEERS};
+use crate::server::{
+    descriptor_budget, flush, send_rejection, valid_relay_request, HEADER_SIZE, MAX_CONNECTIONS,
+    MAX_FRAME,
+};
 use crate::session::check;
 use crate::socket::{PeerEvents, Socket};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -7,6 +11,8 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_PENDING_PER_ADDRESS: usize = 4;
@@ -37,6 +43,7 @@ pub fn run(
     connect_owner: impl Fn() -> io::Result<UnixStream>,
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
     mut direct: Option<DirectListener>,
+    relay: Option<RelayIngress>,
     stopping: impl Fn() -> bool,
 ) -> io::Result<()> {
     let peers = PeerEvents::queue()?;
@@ -46,12 +53,19 @@ pub fn run(
     } else {
         0
     };
-    let limit = MAX_CONNECTIONS.min((budget - pending_limit) / 2);
+    let relay = relay.filter(|_| budget.saturating_sub(pending_limit) > 3 * MAX_RELAY_PEERS + 4);
+    let relay_reserve = if relay.is_some() {
+        3 * MAX_RELAY_PEERS + 4
+    } else {
+        0
+    };
+    let limit = MAX_CONNECTIONS.min((budget - pending_limit - relay_reserve) / 2);
     let mut connections = BTreeMap::<RawFd, Forwarder>::new();
     let mut accept_retry: Option<Instant> = None;
     let mut direct_retry: Option<Instant> = None;
     let mut retire_at = None;
     let mut pending = VecDeque::<PendingDirect>::new();
+    let mut relay_pending = VecDeque::<RelayCandidate>::new();
     loop {
         let now = Instant::now();
         if stopping() {
@@ -61,6 +75,14 @@ pub fn run(
             return Ok(());
         }
         let retiring = retire_at.is_some();
+        if let Some(relay) = relay.as_ref().filter(|_| !retiring) {
+            while relay_pending.len() < MAX_RELAY_PEERS {
+                let Some(candidate) = relay.take_candidate() else {
+                    break;
+                };
+                relay_pending.push_back(candidate);
+            }
+        }
         let can_accept = !retiring && accept_retry.is_none_or(|retry| now >= retry);
         let mut readiness = vec![
             poll_entry(lease.as_raw_fd(), libc::POLLIN),
@@ -86,6 +108,14 @@ pub fn run(
         ];
         readiness.extend(pending.iter().map(|candidate| {
             io_events(candidate, !retiring, !retiring && candidate.wants_write())
+        }));
+        let first_relay = readiness.len();
+        readiness.extend(relay_pending.iter().map(|candidate| {
+            io_events(
+                &candidate.tls,
+                !retiring,
+                !retiring && candidate.tls.wants_write(),
+            )
         }));
         let first_connection = readiness.len();
         let timeout = if connections.values_mut().any(Forwarder::has_buffered_input) {
@@ -191,8 +221,39 @@ pub fn run(
             pending.clear();
             direct = None;
         }
+        for readiness in &readiness[first_relay..first_connection] {
+            let Some(mut candidate) = relay_pending.pop_front() else {
+                break;
+            };
+            if stopping()
+                || readiness.revents & FAILURE != 0
+                || !candidate.authorized.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            match candidate.tls.authenticate() {
+                Ok(true) if connections.len() < limit => {
+                    let client = ClientStream::Relay {
+                        stream: Box::new(candidate.tls.into_stream()),
+                        frames: RelayOwnerFrames::new(candidate.client_id),
+                        authorized: candidate.authorized,
+                    };
+                    match connect_client(client, &connect_owner, &peers) {
+                        Ok(proxy) => {
+                            connections.insert(proxy.client.as_raw_fd(), proxy);
+                        }
+                        Err(error) => {
+                            eprintln!("Could not open a relay terminal owner stream: {error}")
+                        }
+                    }
+                }
+                Ok(true) => eprintln!("Relay terminal connection limit reached"),
+                Ok(false) => relay_pending.push_back(candidate),
+                Err(_) => eprintln!("Rejected relay terminal peer TLS handshake"),
+            }
+        }
         if let Some(listener) = &direct {
-            for readiness in &readiness[3..first_connection] {
+            for readiness in &readiness[3..first_relay] {
                 let Some(mut candidate) = pending.pop_front() else {
                     break;
                 };
@@ -262,29 +323,64 @@ fn connect_client(
 enum ClientStream {
     Local(UnixStream),
     Direct(Box<DirectStream>),
+    Relay {
+        stream: Box<DirectStream>,
+        authorized: Arc<AtomicBool>,
+        frames: RelayOwnerFrames,
+    },
 }
 
 impl ClientStream {
-    fn wants_write(&self) -> bool {
-        matches!(self, Self::Direct(stream) if stream.wants_write())
+    fn tls(&self) -> Option<&DirectStream> {
+        match self {
+            Self::Direct(stream) | Self::Relay { stream, .. } => Some(stream),
+            Self::Local(_) => None,
+        }
     }
 
-    fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct(_))
+    fn tls_mut(&mut self) -> Option<&mut DirectStream> {
+        match self {
+            Self::Direct(stream) | Self::Relay { stream, .. } => Some(stream),
+            Self::Local(_) => None,
+        }
+    }
+
+    fn is_authorized(&self) -> bool {
+        match self {
+            Self::Relay { authorized, .. } => authorized.load(Ordering::Acquire),
+            _ => true,
+        }
+    }
+
+    fn wants_write(&self) -> bool {
+        self.tls().is_some_and(DirectStream::wants_write)
+    }
+
+    fn is_tls(&self) -> bool {
+        self.tls().is_some()
     }
 
     fn is_at_record_boundary(&self) -> bool {
+        let boundary = self.tls().is_none_or(DirectStream::is_at_record_boundary);
         match self {
-            Self::Local(_) => true,
-            Self::Direct(stream) => stream.is_at_record_boundary(),
+            Self::Relay { frames, .. } => boundary && frames.is_at_boundary(),
+            _ => boundary,
+        }
+    }
+
+    fn has_buffered_input(&mut self) -> bool {
+        match self {
+            Self::Relay { stream, frames, .. } => {
+                frames.has_output() || stream.has_buffered_input()
+            }
+            Self::Direct(stream) => stream.has_buffered_input(),
+            Self::Local(_) => false,
         }
     }
 
     fn expired(&mut self, blocked: bool, now: Instant) -> bool {
-        match self {
-            Self::Local(_) => false,
-            Self::Direct(stream) => stream.expired(blocked, now),
-        }
+        self.tls_mut()
+            .is_some_and(|stream| stream.expired(blocked, now))
     }
 }
 
@@ -292,7 +388,7 @@ impl AsRawFd for ClientStream {
     fn as_raw_fd(&self) -> RawFd {
         match self {
             Self::Local(stream) => stream.as_raw_fd(),
-            Self::Direct(stream) => stream.as_raw_fd(),
+            Self::Direct(stream) | Self::Relay { stream, .. } => stream.as_raw_fd(),
         }
     }
 }
@@ -302,6 +398,7 @@ impl Read for ClientStream {
         match self {
             Self::Local(stream) => stream.read(bytes),
             Self::Direct(stream) => stream.read(bytes),
+            Self::Relay { stream, frames, .. } => frames.read(stream, bytes),
         }
     }
 }
@@ -310,15 +407,84 @@ impl Write for ClientStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
             Self::Local(stream) => stream.write(bytes),
-            Self::Direct(stream) => stream.write(bytes),
+            Self::Direct(stream) | Self::Relay { stream, .. } => stream.write(bytes),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Local(_) => Ok(()),
-            Self::Direct(stream) => stream.flush(),
+        self.tls_mut().map_or(Ok(()), DirectStream::flush)
+    }
+}
+
+struct RelayOwnerFrames {
+    client_id: [u8; 16],
+    bytes: Vec<u8>,
+    read_offset: usize,
+    permitted: bool,
+}
+
+impl RelayOwnerFrames {
+    fn new(client_id: [u8; 16]) -> Self {
+        Self {
+            client_id,
+            bytes: Vec::new(),
+            read_offset: 0,
+            permitted: false,
         }
+    }
+
+    fn has_output(&self) -> bool {
+        self.permitted && self.read_offset < self.bytes.len()
+    }
+    fn is_at_boundary(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn read(&mut self, stream: &mut DirectStream, output: &mut [u8]) -> io::Result<usize> {
+        if !self.permitted {
+            if !self.fill(stream, HEADER_SIZE)? {
+                return Ok(0);
+            }
+            let payload = u32::from_be_bytes(
+                self.bytes[1..HEADER_SIZE]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            ) as usize;
+            if payload > MAX_FRAME {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.fill(stream, HEADER_SIZE + payload)?;
+            if !valid_relay_request(self.bytes[0], &self.bytes[HEADER_SIZE..], &self.client_id) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.permitted = true;
+        }
+        let available = &self.bytes[self.read_offset..];
+        let count = available.len().min(output.len());
+        output[..count].copy_from_slice(&available[..count]);
+        self.read_offset += count;
+        if self.read_offset == self.bytes.len() {
+            self.bytes.clear();
+            self.read_offset = 0;
+            self.permitted = false;
+        }
+        Ok(count)
+    }
+
+    fn fill(&mut self, stream: &mut DirectStream, length: usize) -> io::Result<bool> {
+        let mut buffer = [0; 16 * 1024];
+        while self.bytes.len() < length {
+            let needed = (length - self.bytes.len()).min(buffer.len());
+            let count = stream.read(&mut buffer[..needed])?;
+            if count == 0 {
+                if self.bytes.is_empty() {
+                    return Ok(false);
+                }
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.bytes.extend_from_slice(&buffer[..count]);
+        }
+        Ok(true)
     }
 }
 
@@ -360,20 +526,16 @@ impl Forwarder {
     }
 
     fn has_buffered_input(&mut self) -> bool {
-        if let ClientStream::Direct(stream) = &mut self.client {
-            !self.client_read_finished
-                && (self.owner_read_finished
-                    || (!self.owner_write_finished && self.to_owner.len() < BUFFER))
-                && stream.has_buffered_input()
-        } else {
-            false
-        }
+        !self.client_read_finished
+            && (self.owner_read_finished
+                || (!self.owner_write_finished && self.to_owner.len() < BUFFER))
+            && self.client.has_buffered_input()
     }
 
     fn poll_entries(&self) -> [libc::pollfd; 2] {
         let client_read = !self.client_read_finished
             && ((!self.owner_write_finished && self.to_owner.len() < BUFFER)
-                || (self.owner_read_finished && self.client.is_direct()));
+                || (self.owner_read_finished && self.client.is_tls()));
         let owner_read = !self.owner_read_finished && self.to_client.len() < BUFFER;
         [
             io_events(
@@ -393,7 +555,10 @@ impl Forwarder {
         now: Instant,
         retiring: bool,
     ) -> io::Result<bool> {
-        let direct = self.client.is_direct();
+        if !self.client.is_authorized() {
+            return Ok(false);
+        }
+        let direct = self.client.is_tls();
         let client_failure = if direct {
             libc::POLLNVAL
         } else {
@@ -411,7 +576,7 @@ impl Forwarder {
             && !self.owner_write_finished
             && (retiring
                 || self.client_hangup
-                || self.client.is_direct()
+                || self.client.is_tls()
                 || client_events & libc::POLLIN != 0)
         {
             // Once an existing client has no more bytes ready, half-close its
@@ -446,7 +611,7 @@ impl Forwarder {
             self.owner_write_finished = true;
             self.to_owner.clear();
         }
-        if let ClientStream::Direct(stream) = &mut self.client {
+        if let Some(stream) = self.client.tls_mut() {
             if self.owner_read_finished {
                 if !self.client_read_finished {
                     self.client_read_finished = stream.drain_input()?;
@@ -459,7 +624,7 @@ impl Forwarder {
             self.client_write_finished = !flush_to_peer(&mut self.to_client, &mut self.client)?;
             if self.owner_read_finished && self.to_client.is_empty() && !self.client_write_finished
             {
-                if let ClientStream::Direct(stream) = &mut self.client {
+                if let Some(stream) = self.client.tls_mut() {
                     self.client_write_finished = stream.finish_output()?;
                 }
             }
@@ -500,13 +665,13 @@ impl Forwarder {
             }
         } else if !retiring && owner_draining {
             let since = *self.response_drain_since.get_or_insert(now);
-            let expired = match &self.client {
-                ClientStream::Local(_) => now >= since + CLOSE_DRAIN,
-                ClientStream::Direct(stream) => {
+            let expired = self
+                .client
+                .tls()
+                .map_or(now >= since + CLOSE_DRAIN, |stream| {
                     now >= since + DIRECT_DRAIN_LIMIT
                         || now >= since.max(stream.last_output) + DIRECT_DRAIN_IDLE
-                }
-            };
+                });
             if expired {
                 return Ok(false);
             }

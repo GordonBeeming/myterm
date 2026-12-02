@@ -9,6 +9,11 @@ public actor LocalEnrollmentAuthorityClient {
         case accountBinding = "account-binding"
         case configureAuthority = "configure-authority"
         case authorityRequest = "authority-request"
+        case issueMoveInstallation = "issue-move-installation"
+
+        var inputLimit: Int {
+            self == .issueMoveInstallation ? 32 * 1_024 * 1_024 : 96 * 1_024
+        }
     }
 
     private struct AuthorityRequest: Encodable {
@@ -17,6 +22,7 @@ public actor LocalEnrollmentAuthorityClient {
         var presentation: ServerEnrollmentPresentation?
         var after: Int64?
         var scope: MembershipEventScope?
+        var commit: SignedAccountEnrollment?
     }
 
     private struct DeploymentExport: Encodable {
@@ -42,6 +48,148 @@ public actor LocalEnrollmentAuthorityClient {
     private struct MembershipEventScope: Encodable {
         let account: String
         let digest: String
+    }
+
+    private struct NativeMoveExportRequest: AccountEnrollmentStatement {
+        static let signingPurpose = "relay-move-native-export"
+        let account: String
+        let actor: EnrollmentSigningIdentity
+        let fenceDigest: String
+        let requestId: String
+        let sourceSigningKey: EnrollmentSigningIdentity
+        let ticketDigest: String
+    }
+
+    private struct NativeMoveExport: Encodable {
+        let operation = "export-native-move-sections"
+        let input: Input
+
+        struct Input: Encodable {
+            let ticket: SignedAccountEnrollment
+            let destination: MoveDestination
+            let sourceFence: SignedAccountEnrollment
+            let request: SignedAccountEnrollment
+        }
+    }
+
+    struct MoveDestination: Encodable, Sendable {
+        let origin: String
+        let relayAccountId: String
+        let signingKey: EnrollmentSigningIdentity
+        let requestId: String
+        let requiredFeatures: [String]
+    }
+
+    private struct MoveAuthorizationInput: Encodable {
+        let operation = "authorize-relay-move-source"
+        let ticket: SignedAccountEnrollment
+        let destination: MoveDestination
+        let issuer: EnrollmentSigningIdentity
+        let grant: SignedAccountEnrollment
+    }
+
+    private struct MoveAbortRequest: AccountEnrollmentStatement {
+        static let signingPurpose = "abort-relay-move"
+        let account: String
+        let actor: EnrollmentSigningIdentity
+        let requestId: String
+        let ticketDigest: String
+    }
+
+    private struct MoveAbortReceipt: AccountEnrollmentStatement {
+        static let signingPurpose = "relay-move-source-abort"
+        let account: String
+        let previous: String
+        let requestId: String
+        let sourceAccountId: String
+        let sourceOrigin: String
+        let ticketDigest: String
+    }
+
+    private struct MoveFinalApproval: AccountEnrollmentStatement {
+        static let signingPurpose = "relay-move-final-approval"
+        let account: String
+        let actor: EnrollmentSigningIdentity
+        let fenceDigest: String
+        let manifestDigest: String
+        let preparedDigest: String
+        let previous: String
+        let requestId: String
+        let sourceSigningKey: EnrollmentSigningIdentity
+        let ticketDigest: String
+    }
+
+    private struct MoveCommitInput: Encodable {
+        let operation = "commit-relay-move"
+        let input: Input
+
+        struct Input: Encodable {
+            let ticket: SignedAccountEnrollment
+            let destination: MoveDestination
+            let sourceFence: SignedAccountEnrollment
+            let prepared: SignedAccountEnrollment
+            let approval: SignedAccountEnrollment
+        }
+    }
+
+    public struct NativeMoveSections: Decodable, Sendable {
+        public let enrollmentAllocations: String
+        public let membership: String
+        public let relayConfiguration: String
+    }
+
+    private struct MoveInstallation: AccountEnrollmentStatement, Equatable {
+        static let signingPurpose = "relay-move-installation"
+        let account: String
+        let challenge: String
+        let commitDigest: String
+        let destinationAccountId: String
+        let destinationOrigin: String
+        let expiresAt: Int64
+        let membershipHead: String
+        let membershipSequence: Int64
+        let sections: [AccountRelayMoveSealer.Transfer.SectionDigest]
+    }
+
+    private struct MoveInstallationRequest: AccountEnrollmentStatement {
+        static let signingPurpose = "relay-move-installation-request"
+        let actor: EnrollmentSigningIdentity
+        let proof: MoveInstallation
+    }
+
+    private struct MoveInstallationInput: Encodable {
+        let commit: SignedAccountEnrollment
+        let directorySection: String
+        let request: SignedAccountEnrollment
+        let ticket: SignedAccountEnrollment
+    }
+
+    private struct RecoveryInstallationCommand: Encodable {
+        struct Input: Encodable {
+            let commit: SignedAccountEnrollment
+            let manifest: AccountRelayRecoveryManifest
+            let request: SignedAccountEnrollment
+        }
+
+        let operation = "issue-recovery-move-installation"
+        let input: Input
+    }
+
+    private struct MoveActivationRequest: AccountEnrollmentStatement {
+        static let signingPurpose = "relay-move-activation-request"
+        let actor: EnrollmentSigningIdentity
+        let proof: AccountRelayMoveActivation
+    }
+
+    private struct RecoveryMoveActivationRequest: AccountEnrollmentStatement {
+        static let signingPurpose = "relay-move-recovery-activation-request"
+        let actor: EnrollmentSigningIdentity
+        let proof: AccountRelayRecoveryActivation
+    }
+
+    private struct RoutingRemovalsRequest: Encodable {
+        let operation = "relay-routing-removals"
+        let after: EnrollmentMembershipCheckpoint
     }
 
     private let executable: URL
@@ -130,6 +278,394 @@ public actor LocalEnrollmentAuthorityClient {
         try run(.authorityRequest, input: AuthorityRequest(operation: "manage", request: request))
     }
 
+    public func authorizeRelayRouting(_ request: SignedAccountEnrollment) throws -> SignedAccountEnrollment {
+        try run(.authorityRequest, input: AuthorityRequest(operation: "authorize-relay-routing", request: request))
+    }
+
+    public func issueDirectoryEpoch(_ proposal: SignedAccountEnrollment) throws -> SignedAccountEnrollment {
+        try run(.authorityRequest, input: AuthorityRequest(operation: "issue-directory-epoch", request: proposal))
+    }
+
+    public func registerDirectoryKey(binding: EnrollmentAccountBinding, role: DirectoryKeyRole,
+                                     identity: Curve25519.Signing.PrivateKey, agreement: P256.KeyAgreement.PrivateKey,
+                                     operation: UUID = UUID()) throws
+        -> SignedAccountEnrollment {
+        let request = try DirectoryKeyPossessionRequest(account: binding.anchor, identity: identity, agreement: agreement,
+                                                         operation: operation)
+        let challenge = try beginDirectoryKeyPossession(request.proposal)
+        let response = try request.response(to: challenge, accountBinding: binding, role: role, identity: identity, agreement: agreement)
+        return try manage(response)
+    }
+
+    func beginDirectoryKeyPossession(_ request: SignedAccountEnrollment) throws -> SignedAccountEnrollment {
+        try run(.authorityRequest, input: AuthorityRequest(operation: "begin-directory-key-possession", request: request))
+    }
+
+    public func directoryEpoch() throws -> SignedAccountEnrollment? {
+        try run(.authorityRequest, input: AuthorityRequest(operation: "directory-epoch"))
+    }
+
+    public func exportNativeMoveSections(
+        ticket: SignedAccountEnrollment, destination: CloudflareRelayClient.MoveSigningIdentity, destinationAccountID: UUID,
+        sourceFence: SignedAccountEnrollment, source: CloudflareRelayClient.MoveSigningIdentity, pinnedAnchor: String,
+        requestID: String, requiredFeatures: [String], signedBy actor: Curve25519.Signing.PrivateKey
+    ) throws -> NativeMoveSections {
+        let selected = try ticket.verify(AccountRelayMoveTicket.self, signer: destination.signingKey)
+        let fence = try sourceFence.verify(AccountRelayMoveSourceFence.self, signer: source.signingKey)
+        let ticketDigest = try ticket.digest(AccountRelayMoveTicket.self)
+        let target = destinationAccountID.uuidString.lowercased()
+        guard selected.account == pinnedAnchor, fence.account == pinnedAnchor,
+              selected.destinationAccountId == target, selected.destinationOrigin == destination.origin,
+              selected.sourceOrigin == source.origin, fence.sourceOrigin == source.origin,
+              selected.requestId == requestID, fence.requestId == requestID,
+              fence.ticketDigest == ticketDigest, selected.requiredFeatures == requiredFeatures else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let proof = try SignedAccountEnrollment(NativeMoveExportRequest(account: pinnedAnchor,
+            actor: EnrollmentSigningIdentity(actor.publicKey), fenceDigest: sourceFence.digest(AccountRelayMoveSourceFence.self),
+            requestId: requestID, sourceSigningKey: source.signingKey, ticketDigest: ticketDigest), signer: actor)
+        let pin = MoveDestination(origin: destination.origin, relayAccountId: target, signingKey: destination.signingKey,
+            requestId: requestID, requiredFeatures: requiredFeatures)
+        return try run(.authorityRequest, input: NativeMoveExport(input: .init(ticket: ticket, destination: pin,
+            sourceFence: sourceFence, request: proof)))
+    }
+
+    public func authorizeMoveSource(
+        ticket: SignedAccountEnrollment, destination: CloudflareRelayClient.MoveSigningIdentity, destinationAccountID: UUID,
+        requestID: String, requiredFeatures: [String], grant: SignedAccountEnrollment, issuer: EnrollmentSigningIdentity,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String
+    ) throws -> SignedAccountEnrollment {
+        _ = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let selected = try ticket.verify(AccountRelayMoveTicket.self, signer: destination.signingKey)
+        let target = destinationAccountID.uuidString.lowercased()
+        guard selected.account == pinnedAnchor, selected.destinationOrigin == destination.origin,
+              selected.destinationAccountId == target, selected.requestId == requestID,
+              selected.requiredFeatures == requiredFeatures else { throw AccountEnrollmentError.invalidArtifact }
+        let pin = MoveDestination(origin: destination.origin, relayAccountId: target, signingKey: destination.signingKey,
+            requestId: requestID, requiredFeatures: requiredFeatures)
+        return try run(.authorityRequest, input: MoveAuthorizationInput(ticket: ticket, destination: pin, issuer: issuer, grant: grant))
+    }
+
+    public func abortMoveSource(
+        ticket: SignedAccountEnrollment, destination: CloudflareRelayClient.MoveSigningIdentity,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String, signedBy actor: Curve25519.Signing.PrivateKey
+    ) throws -> SignedAccountEnrollment {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let selected = try ticket.verify(AccountRelayMoveTicket.self, signer: destination.signingKey)
+        guard selected.account == pinnedAnchor, selected.destinationOrigin == destination.origin else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let digest = try ticket.digest(AccountRelayMoveTicket.self)
+        let signed = try SignedAccountEnrollment(MoveAbortRequest(account: pinnedAnchor,
+            actor: EnrollmentSigningIdentity(actor.publicKey), requestId: selected.requestId, ticketDigest: digest), signer: actor)
+        let receipt: SignedAccountEnrollment = try run(.authorityRequest,
+            input: AuthorityRequest(operation: "abort-relay-move-source", request: signed))
+        let approved = try receipt.verify(MoveAbortReceipt.self, signer: authority)
+        guard approved.account == pinnedAnchor, approved.previous == selected.previous,
+              approved.requestId == selected.requestId, approved.sourceOrigin == selected.sourceOrigin,
+              approved.ticketDigest == digest else { throw AccountEnrollmentError.invalidArtifact }
+        return receipt
+    }
+
+    /// Call after the actor has approved the prepared move. Committing advances the location.
+    public func commitMove(
+        ticket: SignedAccountEnrollment, destination: CloudflareRelayClient.MoveSigningIdentity, destinationAccountID: UUID,
+        sourceFence: SignedAccountEnrollment, source: CloudflareRelayClient.MoveSigningIdentity, prepared: SignedAccountEnrollment,
+        previousLocation: SignedAccountEnrollment, knownMembership: EnrollmentMembershipCheckpoint,
+        requestID: String, requiredFeatures: [String], binding: EnrollmentAccountBinding, pinnedAnchor: String,
+        signedBy actor: Curve25519.Signing.PrivateKey
+    ) throws -> SignedAccountEnrollment {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let previous = try previousLocation.verify(EnrollmentRelayLocation.self, signer: authority)
+        let selected = try ticket.verify(AccountRelayMoveTicket.self, signer: destination.signingKey)
+        let cut = try sourceFence.verify(AccountRelayMoveSourceFence.self, signer: source.signingKey)
+        let ready = try prepared.verify(AccountRelayMovePrepared.self, signer: destination.signingKey)
+        let target = destinationAccountID.uuidString.lowercased()
+        let ticketDigest = try ticket.digest(AccountRelayMoveTicket.self)
+        let fenceDigest = try sourceFence.digest(AccountRelayMoveSourceFence.self)
+        let previousDigest = try previousLocation.digest(EnrollmentRelayLocation.self)
+        guard [previous.account, selected.account, cut.account, ready.account].allSatisfy({ $0 == pinnedAnchor }),
+              [selected.previous, cut.previous, ready.previous].allSatisfy({ $0 == previousDigest }),
+              [selected.requestId, cut.requestId, ready.requestId].allSatisfy({ $0 == requestID }),
+              [previous.relayOrigin, selected.sourceOrigin, cut.sourceOrigin].allSatisfy({ $0 == source.origin }),
+              previous.relayAccountId == cut.sourceAccountId, selected.destinationOrigin == destination.origin,
+              ready.destinationOrigin == destination.origin, selected.destinationAccountId == target,
+              ready.destinationAccountId == target, selected.requiredFeatures == requiredFeatures, cut.ticketDigest == ticketDigest,
+              ready.ticketDigest == ticketDigest, ready.fenceDigest == fenceDigest, ready.authorizationDigest == cut.authorizationDigest,
+              [ready.directoryReceiptDigest, ready.snapshotDigest].allSatisfy(CloudflareRelayFrame.isDigest),
+              ready.membershipSequence == knownMembership.sequence, ready.membershipHead == knownMembership.digest else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let approval = MoveFinalApproval(account: pinnedAnchor, actor: EnrollmentSigningIdentity(actor.publicKey),
+            fenceDigest: fenceDigest, manifestDigest: ready.manifestDigest, preparedDigest: try prepared.digest(AccountRelayMovePrepared.self),
+            previous: previousDigest, requestId: requestID, sourceSigningKey: source.signingKey, ticketDigest: ticketDigest)
+        let pin = MoveDestination(origin: destination.origin, relayAccountId: target, signingKey: destination.signingKey,
+            requestId: requestID, requiredFeatures: requiredFeatures)
+        let input = MoveCommitInput.Input(ticket: ticket, destination: pin, sourceFence: sourceFence, prepared: prepared,
+            approval: try SignedAccountEnrollment(approval, signer: actor))
+        let receipt: SignedAccountEnrollment = try run(.authorityRequest, input: MoveCommitInput(input: input))
+        let next = try AccountRelayMoveCommit.verifiedContinuation(receipt, following: previousLocation, binding: binding,
+            pinnedAnchor: pinnedAnchor, knownMembership: knownMembership)
+        let committed = try receipt.verify(AccountRelayMoveCommit.self, signer: authority)
+        guard next.relayOrigin == destination.origin, next.relayAccountId == target, committed.requestId == requestID,
+              committed.ticketDigest == ticketDigest, committed.fenceDigest == fenceDigest, committed.manifestDigest == ready.manifestDigest,
+              committed.preparedDigest == approval.preparedDigest,
+              committed.directoryReceiptDigest == ready.directoryReceiptDigest,
+              committed.snapshotDigest == ready.snapshotDigest else { throw AccountEnrollmentError.invalidArtifact }
+        return receipt
+    }
+
+    public func issueMoveInstallation(
+        challenge: CloudflareRelayClient.MoveInstallationChallenge, commit signedCommit: SignedAccountEnrollment,
+        ticket: SignedAccountEnrollment, transfer: AccountRelayMoveSealer.Transfer, directorySection: String,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String, signedBy actor: Curve25519.Signing.PrivateKey
+    ) throws -> SignedAccountEnrollment {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let commit = try signedCommit.verify(AccountRelayMoveCommit.self, signer: authority)
+        let location = try commit.location.verify(EnrollmentRelayLocation.self, signer: authority)
+        guard commit.account == pinnedAnchor, location.account == pinnedAnchor,
+              try signedCommit.digest(AccountRelayMoveCommit.self) == challenge.commitDigest,
+              try ticket.digest(AccountRelayMoveTicket.self) == commit.ticketDigest,
+              transfer.requestId == commit.requestId, transfer.ticketDigest == commit.ticketDigest,
+              transfer.directoryReceiptDigest == commit.directoryReceiptDigest, transfer.snapshotDigest == commit.snapshotDigest else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let proof = MoveInstallation(account: pinnedAnchor, challenge: challenge.challenge, commitDigest: challenge.commitDigest,
+            destinationAccountId: location.relayAccountId, destinationOrigin: location.relayOrigin, expiresAt: challenge.expiresAt,
+            membershipHead: commit.membershipHead, membershipSequence: commit.membershipSequence, sections: transfer.sectionDigests)
+        let request = try SignedAccountEnrollment(MoveInstallationRequest(actor: EnrollmentSigningIdentity(actor.publicKey), proof: proof),
+            signer: actor)
+        let receipt: SignedAccountEnrollment = try run(.issueMoveInstallation, input: MoveInstallationInput(
+            commit: signedCommit, directorySection: directorySection, request: request, ticket: ticket))
+        guard try receipt.verify(MoveInstallation.self, signer: authority) == proof else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        return receipt
+    }
+
+    public func issueRecoveryMoveInstallation(
+        challenge: CloudflareRelayClient.MoveInstallationChallenge, commit signedCommit: SignedAccountEnrollment,
+        manifest: AccountRelayRecoveryManifest, binding: EnrollmentAccountBinding, pinnedAnchor: String,
+        signedBy actor: Curve25519.Signing.PrivateKey
+    ) throws -> SignedAccountEnrollment {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let commit = try signedCommit.verify(AccountRelayRecoveryCommit.self, signer: authority)
+        let location = try commit.location.verify(EnrollmentRelayLocation.self, signer: authority)
+        guard commit.account == pinnedAnchor, location.account == pinnedAnchor, manifest.account == pinnedAnchor,
+              try signedCommit.digest(AccountRelayRecoveryCommit.self) == challenge.commitDigest,
+              try manifest.validatedDigest() == commit.manifestDigest, manifest.ticketDigest == commit.ticketDigest,
+              manifest.inboxGeneration == commit.inboxGeneration,
+              try manifest.installationSnapshotDigest() == commit.snapshotDigest else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let proof = MoveInstallation(account: pinnedAnchor, challenge: challenge.challenge, commitDigest: challenge.commitDigest,
+            destinationAccountId: location.relayAccountId, destinationOrigin: location.relayOrigin, expiresAt: challenge.expiresAt,
+            membershipHead: commit.membershipHead, membershipSequence: commit.membershipSequence, sections: manifest.installationSections)
+        let request = try SignedAccountEnrollment(MoveInstallationRequest(actor: EnrollmentSigningIdentity(actor.publicKey), proof: proof),
+            signer: actor)
+        let receipt: SignedAccountEnrollment = try run(.authorityRequest, input: RecoveryInstallationCommand(
+            input: .init(commit: signedCommit, manifest: manifest, request: request)))
+        guard try receipt.verify(MoveInstallation.self, signer: authority) == proof else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        return receipt
+    }
+
+    public func issueMoveActivation(
+        challenge: CloudflareRelayClient.MoveActivationChallenge, commit signedCommit: SignedAccountEnrollment,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String, signedBy actor: Curve25519.Signing.PrivateKey
+    ) throws -> SignedAccountEnrollment {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let commit = try signedCommit.verify(AccountRelayMoveCommit.self, signer: authority)
+        let location = try commit.location.verify(EnrollmentRelayLocation.self, signer: authority)
+        guard commit.account == pinnedAnchor, location.account == pinnedAnchor,
+              try signedCommit.digest(AccountRelayMoveCommit.self) == challenge.commitDigest,
+              try commit.location.digest(EnrollmentRelayLocation.self) == challenge.locationDigest,
+              challenge.inboxGeneration == commit.inboxGeneration,
+              challenge.directoryReceiptDigest == commit.directoryReceiptDigest, challenge.snapshotDigest == commit.snapshotDigest else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let proof = AccountRelayMoveActivation(account: pinnedAnchor, challenge: challenge.challenge, commitDigest: challenge.commitDigest,
+            destinationAccountId: location.relayAccountId, destinationOrigin: location.relayOrigin,
+            directoryReceiptDigest: challenge.directoryReceiptDigest, expiresAt: challenge.expiresAt,
+            inboxGeneration: commit.inboxGeneration, locationDigest: challenge.locationDigest,
+            membershipHead: commit.membershipHead, membershipSequence: commit.membershipSequence, snapshotDigest: challenge.snapshotDigest)
+        let request = try SignedAccountEnrollment(MoveActivationRequest(actor: EnrollmentSigningIdentity(actor.publicKey), proof: proof),
+            signer: actor)
+        let receipt: SignedAccountEnrollment = try run(.authorityRequest, input: AuthorityRequest(
+            operation: "issue-move-activation", request: request, commit: signedCommit))
+        guard try receipt.verify(AccountRelayMoveActivation.self, signer: authority) == proof else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        return receipt
+    }
+
+    public func issueRecoveryMoveActivation(
+        challenge: CloudflareRelayClient.MoveActivationChallenge, commit signedCommit: SignedAccountEnrollment,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String, signedBy actor: Curve25519.Signing.PrivateKey
+    ) throws -> SignedAccountEnrollment {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let commit = try signedCommit.verify(AccountRelayRecoveryCommit.self, signer: authority)
+        let location = try commit.location.verify(EnrollmentRelayLocation.self, signer: authority)
+        let commitDigest = try signedCommit.digest(AccountRelayRecoveryCommit.self)
+        guard commit.account == pinnedAnchor, location.account == pinnedAnchor,
+              let generation = challenge.inboxGeneration, CloudflareRelayFrame.isDigest(generation),
+              challenge.commitDigest == commitDigest else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let activation = AccountRelayMoveActivation(account: pinnedAnchor, challenge: challenge.challenge, commitDigest: challenge.commitDigest,
+            destinationAccountId: location.relayAccountId, destinationOrigin: location.relayOrigin,
+            directoryReceiptDigest: challenge.directoryReceiptDigest, expiresAt: challenge.expiresAt,
+            inboxGeneration: nil, locationDigest: challenge.locationDigest,
+            membershipHead: commit.membershipHead, membershipSequence: commit.membershipSequence, snapshotDigest: challenge.snapshotDigest)
+        let proof = AccountRelayRecoveryActivation(activation: activation, inboxGeneration: generation)
+        guard try proof.matches(commit: commit, commitDigest: commitDigest, location: location) else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let request = try SignedAccountEnrollment(RecoveryMoveActivationRequest(actor: EnrollmentSigningIdentity(actor.publicKey), proof: proof),
+            signer: actor)
+        let receipt: SignedAccountEnrollment = try run(.authorityRequest, input: AuthorityRequest(
+            operation: "issue-recovery-move-activation", request: request, commit: signedCommit))
+        guard try receipt.verify(AccountRelayRecoveryActivation.self, signer: authority) == proof else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        return receipt
+    }
+
+    /// Completes destination installation after the ordering authority has committed.
+    /// A retry can continue from the destination's durable acknowledgement progress.
+    public func completeCommittedMove(
+        _ committed: SignedAccountEnrollment, previousLocation: SignedAccountEnrollment, ticket: SignedAccountEnrollment,
+        transfer: AccountRelayMoveSealer.Transfer, directorySection: String, destination: CloudflareRelayClient,
+        signedIn session: CloudflareRelayClient.Session, identity: CloudflareRelayClient.MoveSigningIdentity,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String, knownMembership: EnrollmentMembershipCheckpoint,
+        signedBy actor: Curve25519.Signing.PrivateKey
+    ) async throws -> CloudflareRelayClient.MoveActivationStatus {
+        let location = try AccountRelayMoveCommit.verifiedContinuation(committed, following: previousLocation, binding: binding,
+            pinnedAnchor: pinnedAnchor, knownMembership: knownMembership)
+        let ordered = try committed.read(AccountRelayMoveCommit.self)
+        guard transfer.directoryReceiptDigest == ordered.directoryReceiptDigest, transfer.snapshotDigest == ordered.snapshotDigest else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        guard location.relayOrigin == identity.origin, location.relayOrigin == destination.relay.canonicalOrigin,
+              location.relayAccountId == session.accountId.uuidString.lowercased() else { throw RemoteError.wrongPeer }
+        let digest = try await destination.recordMoveCommit(signedIn: session, commit: committed, previousLocation: previousLocation)
+        let activation: CloudflareRelayClient.MoveActivationChallenge
+        do {
+            activation = try await destination.moveActivationChallenge(signedIn: session, commitDigest: digest)
+        } catch RemoteError.server(status: 409) {
+            var remaining = 32_769
+            while true {
+                try Task.checkCancellation()
+                let challenge = try await destination.moveInstallationChallenge(signedIn: session, commitDigest: digest)
+                let authorized = try issueMoveInstallation(challenge: challenge, commit: committed, ticket: ticket,
+                    transfer: transfer, directorySection: directorySection, binding: binding, pinnedAnchor: pinnedAnchor, signedBy: actor)
+                let installed = try await destination.installMove(signedIn: session, authorization: authorized)
+                guard installed.commitDigest == digest else { throw RemoteError.invalidResponse }
+                if let snapshot = installed.snapshotDigest {
+                    let ready = try await destination.moveActivationChallenge(signedIn: session, commitDigest: digest)
+                    guard snapshot == ordered.snapshotDigest, snapshot == ready.snapshotDigest else { throw RemoteError.invalidResponse }
+                    activation = ready
+                    break
+                }
+                guard let count = installed.acknowledgementsRemaining, count > 0, count < remaining else {
+                    throw RemoteError.invalidResponse
+                }
+                remaining = count
+            }
+        }
+        let authorized = try issueMoveActivation(challenge: activation, commit: committed, binding: binding,
+            pinnedAnchor: pinnedAnchor, signedBy: actor)
+        let activated = try await destination.activateMove(signedIn: session, authorization: authorized, commit: committed,
+            destination: identity, binding: binding, pinnedAnchor: pinnedAnchor)
+        let account = try CloudflareRelayAccount(id: session.accountId, anchor: pinnedAnchor)
+        _ = try await destination.synchronizeMovedRoutingRemovals(account: account, signedIn: session,
+            binding: binding, authority: self)
+        return activated
+    }
+
+    /// Resumes a committed recovery through destination activation for reconciliation.
+    public func completeCommittedRecoveryMove(
+        _ committed: SignedAccountEnrollment, previousLocation: SignedAccountEnrollment, manifest: AccountRelayRecoveryManifest,
+        destination: CloudflareRelayClient, signedIn session: CloudflareRelayClient.Session,
+        identity: CloudflareRelayClient.MoveSigningIdentity, binding: EnrollmentAccountBinding, pinnedAnchor: String,
+        knownMembership: EnrollmentMembershipCheckpoint, signedBy actor: Curve25519.Signing.PrivateKey
+    ) async throws -> CloudflareRelayClient.MoveActivationStatus {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let ordered = try committed.verify(AccountRelayRecoveryCommit.self, signer: authority)
+        let location = try ordered.location.verify(EnrollmentRelayLocation.self, signer: authority)
+        let digest = try committed.digest(AccountRelayRecoveryCommit.self)
+        _ = try RelayRecoveryInboxGeneration(commit: committed, selectedLocation: ordered.location, binding: binding, pinnedAnchor: pinnedAnchor)
+        try ordered.validatePredecessor(previousLocation, successor: location, authority: authority, knownMembership: knownMembership)
+        guard manifest.account == pinnedAnchor, manifest.ticketDigest == ordered.ticketDigest,
+              manifest.membershipCheckpoint.digest == ordered.membershipHead,
+              manifest.membershipCheckpoint.sequence == ordered.membershipSequence,
+              try manifest.validatedDigest() == ordered.manifestDigest,
+              try manifest.installationSnapshotDigest() == ordered.snapshotDigest else {
+            throw AccountEnrollmentError.invalidCheckpoint
+        }
+        guard location.relayOrigin == identity.origin, location.relayOrigin == destination.relay.canonicalOrigin,
+              location.relayAccountId == session.accountId.uuidString.lowercased() else { throw RemoteError.wrongPeer }
+
+        let activation: CloudflareRelayClient.MoveActivationChallenge
+        do {
+            activation = try await destination.moveActivationChallenge(signedIn: session, commitDigest: digest)
+        } catch RemoteError.server(status: 409) {
+            _ = try await destination.recordRecoveryMoveCommit(signedIn: session, commit: committed, previousLocation: previousLocation)
+            let challenge = try await destination.moveInstallationChallenge(signedIn: session, commitDigest: digest)
+            let proof = try issueRecoveryMoveInstallation(challenge: challenge, commit: committed, manifest: manifest,
+                binding: binding, pinnedAnchor: pinnedAnchor, signedBy: actor)
+            _ = try await destination.installRecoveryMove(signedIn: session, authorization: proof, commit: committed,
+                manifest: manifest, binding: binding)
+            activation = try await destination.moveActivationChallenge(signedIn: session, commitDigest: digest)
+        }
+        let proof = try issueRecoveryMoveActivation(challenge: activation, commit: committed,
+            binding: binding, pinnedAnchor: pinnedAnchor, signedBy: actor)
+        return try await destination.activateRecoveryMove(signedIn: session, authorization: proof, commit: committed,
+            destination: identity, binding: binding, pinnedAnchor: pinnedAnchor)
+    }
+
+    public func initializeRelayLocation(
+        relay: RelayEndpoint, relayAccountID: UUID, signedBy founder: Curve25519.Signing.PrivateKey,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String
+    ) throws -> SignedAccountEnrollment {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let request = InitializeEnrollmentRelayLocation(account: pinnedAnchor,
+            relayOrigin: relay.canonicalOrigin, relayAccountId: relayAccountID.uuidString.lowercased())
+        guard EnrollmentRelayLocation.accepts(origin: request.relayOrigin, accountID: request.relayAccountId) else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let signed = try SignedAccountEnrollment(request, signer: founder)
+        let receipt: SignedAccountEnrollment = try run(.authorityRequest,
+            input: AuthorityRequest(operation: "initialize-relay-location", request: signed))
+        let location = try receipt.verify(EnrollmentRelayLocation.self, signer: authority)
+        guard location.account == pinnedAnchor, location.sequence == 0, location.previous == pinnedAnchor,
+              location.relayOrigin == request.relayOrigin, location.relayAccountId == request.relayAccountId else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        return receipt
+    }
+
+    public func relayLocation(
+        binding: EnrollmentAccountBinding, pinnedAnchor: String
+    ) throws -> SignedAccountEnrollment? {
+        let authority = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let receipt: SignedAccountEnrollment? = try run(.authorityRequest,
+            input: AuthorityRequest(operation: "relay-location"))
+        if let receipt {
+            let location = try receipt.verify(EnrollmentRelayLocation.self, signer: authority)
+            guard location.account == pinnedAnchor else { throw AccountEnrollmentError.wrongAccount }
+            guard EnrollmentRelayLocation.accepts(origin: location.relayOrigin, accountID: location.relayAccountId) else {
+                throw AccountEnrollmentError.invalidArtifact
+            }
+        }
+        return receipt
+    }
+
+    func routingRemovals(after checkpoint: EnrollmentMembershipCheckpoint) throws -> SignedAccountEnrollment {
+        try run(.authorityRequest, input: RoutingRemovalsRequest(after: checkpoint))
+    }
+
     public func events(after sequence: Int64) throws -> [SignedAccountEnrollment] {
         try run(.authorityRequest, input: AuthorityRequest(operation: "events", after: sequence))
     }
@@ -139,12 +675,16 @@ public actor LocalEnrollmentAuthorityClient {
             scope: MembershipEventScope(account: pinnedAnchor, digest: checkpoint.digest)))
     }
 
+    func relayWriteLeaseCommand<T: Decodable & Sendable>(_ input: some Encodable & Sendable) throws -> T {
+        try run(.authorityRequest, input: input)
+    }
+
     private func run<T: Decodable>(
         _ operation: Operation, input: (any Encodable)? = nil, uncertainExportID: String? = nil
     ) throws -> T {
         guard executable.isFileURL, stateDirectory.isFileURL else { throw AccountEnrollmentError.localAuthorityFailed }
         let bytes = try input.map { try JSONEncoder().encode($0) } ?? Data()
-        guard bytes.count <= 96 * 1024 else { throw AccountEnrollmentError.invalidArtifact }
+        guard bytes.count <= operation.inputLimit else { throw AccountEnrollmentError.invalidArtifact }
         let process = Process()
         let request = Pipe()
         let response = Pipe()

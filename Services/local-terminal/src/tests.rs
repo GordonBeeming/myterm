@@ -691,6 +691,15 @@ fn real_pty_checkpoint_preserves_the_shell_and_the_server_alone_replies() -> io:
     receive_output(&mut first, "alternate\u{1b}[6")?;
     drop(first);
 
+    let mut inventory = server.connect()?;
+    send(&mut inventory, 20, &[])?;
+    let mut expected = vec![0];
+    expected.extend_from_slice(&ids[..16]);
+    assert_eq!(receive(&mut inventory)?, (0x8a, expected));
+    send(&mut inventory, 20, &ids[..16])?;
+    assert_eq!(receive(&mut inventory)?, (0x8a, vec![0]));
+    drop(inventory);
+
     let mut old_client = server.connect()?;
     send(&mut old_client, 6, &ids)?;
     assert_eq!(
@@ -2138,3 +2147,6 @@ fn write_direct_fixture_ready(
     std::fs::write(&temporary, format!("{frontend} {owner} {port}\n"))?;
     std::fs::rename(temporary, directory.join(name))
 }
+
+#[path = "relay_session_tests.rs"]
+mod relay_session_tests;

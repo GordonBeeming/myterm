@@ -34,7 +34,8 @@ type Passkey = Identity & {
 
 export async function pruneExpiredAuthentication(db: D1Database, cutoff: number): Promise<void> {
   const batchSize = 500;
-  const tables = ["passkey_challenges", "login_sessions", "passkey_authorization_codes", "registration_invitations"];
+  const tables = ["passkey_challenges", "login_sessions", "passkey_authorization_codes", "registration_invitations",
+    "source_move_aborts"];
   const removed = await db.batch(tables.map(table => db.prepare(
     `DELETE FROM ${table} WHERE rowid IN (
       SELECT rowid FROM ${table} WHERE expires_at <= ? ORDER BY expires_at LIMIT ?
@@ -233,25 +234,9 @@ async function loginFinish(env: Env, config: Configuration, body: Record<string,
   if (!credentialResponse || !canonicalBase64(challenge, 32)) return error(400, "invalid_passkey_response");
   const claimed = await consumeChallenge(env, challenge, "login");
   if (!claimed) return error(401, "invalid_passkey_challenge");
-  const passkey = await env.ACCOUNT_DB.prepare(
-    "SELECT accounts.id, accounts.role, accounts.user_handle, passkeys.id AS credential_id, passkeys.public_key, passkeys.counter " +
-    "FROM passkeys JOIN accounts ON accounts.id = passkeys.account_id WHERE passkeys.id = ?",
-  ).bind(credentialResponse.id).first<Passkey>();
-  if (!passkey || passkey.user_handle !== credentialResponse.response.userHandle) return error(401, "passkey_verification_failed");
-
-  let newCounter: number;
-  try {
-    const result = await verifyAuthenticationResponse({
-      response: credentialResponse, expectedChallenge: challenge, expectedOrigin: config.origin,
-      expectedRPID: config.rpId, requireUserVerification: true,
-      credential: { id: passkey.credential_id, publicKey: new Uint8Array(passkey.public_key), counter: passkey.counter },
-    });
-    if (!result.verified) return error(401, "passkey_verification_failed");
-    newCounter = result.authenticationInfo.newCounter;
-  } catch {
-    return error(401, "passkey_verification_failed");
-  }
-
+  const verified = await authenticatedPasskey(env, config, credentialResponse, challenge);
+  if (!verified) return error(401, "passkey_verification_failed");
+  const { passkey, newCounter } = verified;
   const authorization = await authorizationRecord(env, claimed, passkey.id, Date.now(), {
     id: passkey.credential_id, counter: passkey.counter,
   });
@@ -262,6 +247,40 @@ async function loginFinish(env: Env, config: Configuration, body: Record<string,
   ]);
   if (!records[0]?.meta.changes) return error(401, "passkey_verification_failed");
   return json({ ...authorization.body, role: passkey.role });
+}
+
+async function authenticatedPasskey(
+  env: Env, config: Pick<Configuration, "origin" | "rpId">, credentialResponse: AuthenticationResponseJSON,
+  challenge: string, accountId?: string,
+) {
+  const passkey = await env.ACCOUNT_DB.prepare(
+    "SELECT accounts.id, accounts.role, accounts.user_handle, passkeys.id AS credential_id, passkeys.public_key, passkeys.counter " +
+    "FROM passkeys JOIN accounts ON accounts.id = passkeys.account_id WHERE passkeys.id = ?",
+  ).bind(credentialResponse.id).first<Passkey>();
+  if (!passkey || passkey.user_handle !== credentialResponse.response.userHandle ||
+      (accountId !== undefined && (passkey.id !== accountId || passkey.role !== "personal"))) return undefined;
+  try {
+    const result = await verifyAuthenticationResponse({
+      response: credentialResponse, expectedChallenge: challenge, expectedOrigin: config.origin,
+      expectedRPID: config.rpId, requireUserVerification: true,
+      credential: { id: passkey.credential_id, publicKey: new Uint8Array(passkey.public_key), counter: passkey.counter },
+    });
+    if (result.verified) return { passkey, newCounter: result.authenticationInfo.newCounter };
+  } catch {
+    return undefined;
+  }
+}
+
+export function sourceMovePasskeyOptions(env: Env, challenge: string, timeout: number) {
+  return generateAuthenticationOptions({
+    rpID: env.RELAY_RP_ID, challenge: fromBase64Url(challenge), timeout, userVerification: "required",
+  });
+}
+
+export async function sourceMovePasskeyProof(env: Env, accountId: string, challenge: string, input: unknown) {
+  const credential = authenticationCredential(input);
+  if (!credential || !canonicalBase64(challenge, 32)) return undefined;
+  return authenticatedPasskey(env, { origin: env.RELAY_ORIGIN, rpId: env.RELAY_RP_ID }, credential, challenge, accountId);
 }
 
 async function bootstrapAllowed(env: Env, request: Request): Promise<Response | null> {

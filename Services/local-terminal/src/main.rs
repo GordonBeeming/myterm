@@ -3,6 +3,7 @@ mod checkpoint_stream;
 mod direct;
 mod frontend;
 mod handoff;
+mod relay_ingress;
 mod server;
 mod session;
 mod socket;
@@ -95,21 +96,25 @@ fn run() -> io::Result<()> {
             ));
         }
         if let (Some(operation), Some(directory), None) = (operation, directory, args.next()) {
-            return myterm_server::enrollment::command::run(
-                &operation,
-                &PathBuf::from(directory),
-            )
-            .map_err(io::Error::other);
+            return myterm_server::enrollment::command::run(&operation, &PathBuf::from(directory))
+                .map_err(io::Error::other);
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Usage: myterm-server enrollment <operation> <state-directory>",
         ));
     }
-    let (path, owns_sessions, direct_config) = match (first, second) {
-        (Some(path), None) => (PathBuf::from(path), false, None),
+    let (path, owns_sessions, direct_config, relay_state) = match (first, second) {
+        (Some(path), None) => (PathBuf::from(path), false, None, None),
         (Some(mode), Some(path)) if mode == "session-owner" && args.next().is_none() => {
-            (PathBuf::from(path), true, None)
+            (PathBuf::from(path), true, None, None)
+        }
+        (Some(path), Some(flag)) if flag == "--relay-state" => {
+            let directory = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            (PathBuf::from(path), false, None, Some(directory))
         }
         (Some(path), Some(flag)) if flag == "--direct" && !cfg!(feature = "production") => {
             let address = args
@@ -127,6 +132,7 @@ fn run() -> io::Result<()> {
                 PathBuf::from(path),
                 false,
                 Some((address, certificate, key, credential)),
+                None,
             )
         }
         _ => return Err(usage()),
@@ -160,12 +166,25 @@ fn run() -> io::Result<()> {
                 }
             }
         });
-        handoff::run_frontend(
+        let relay = relay_state.and_then(|directory| {
+            let state = directory.clone();
+            match relay_ingress::RelayIngress::start(directory, move |endpoint| {
+                myterm_server::enrollment::approved_client_pin(&state, endpoint).map_err(io::Error::other)
+            }) {
+                Ok(ingress) => Some(ingress),
+                Err(error) => {
+                    eprintln!("Could not start native relay ingress: {error}. The local socket remains available.");
+                    None
+                }
+            }
+        });
+        handoff::run_frontend_with_relay(
             &path,
             (!externally_managed).then_some(|| start_owner(&path)),
             |stream| authentication.authenticate_server(stream),
             |stream| authentication.authenticate(stream),
             direct,
+            relay,
             stopping,
         )
     }
@@ -173,9 +192,9 @@ fn run() -> io::Result<()> {
 
 fn usage() -> io::Error {
     let syntax = if cfg!(feature = "production") {
-        "Usage: myterm-server <socket-path>"
+        "Usage: myterm-server <socket-path> [--relay-state <state-directory>]"
     } else {
-        "Usage: myterm-server <socket-path> [--direct <ip:port> <server.pem> <key.pem> <client-credential-file>]"
+        "Usage: myterm-server <socket-path> [--direct <ip:port> <server.pem> <key.pem> <client-credential-file> | --relay-state <state-directory>]"
     };
     io::Error::new(io::ErrorKind::InvalidInput, syntax)
 }

@@ -9,6 +9,8 @@ struct CompanionWorkerLink: Codable, Sendable {
     let approverSeed: Data
     let routeSeed: Data
     var anchor: String?
+    var directoryAgreementSeed: Data?
+    var directoryAgreementOperation: UUID?
 
     var account: CloudflareRelayAccount {
         get throws {
@@ -23,6 +25,13 @@ struct CompanionWorkerLink: Codable, Sendable {
 
     var approverRoute: CloudflareRelayEndpointKey {
         get throws { try CloudflareRelayEndpointKey(rawRepresentation: approverSeed) }
+    }
+
+    var directoryAgreementKey: P256.KeyAgreement.PrivateKey? {
+        get throws {
+            guard let directoryAgreementSeed else { return nil }
+            return try P256.KeyAgreement.PrivateKey(rawRepresentation: directoryAgreementSeed)
+        }
     }
 
     /// The GUI owns this relay projection key. The Rust authority keeps its own canonical key.
@@ -82,6 +91,65 @@ actor CompanionWorkerLinkStore {
         link.anchor = binding.anchor
         try save(link)
         return link
+    }
+
+    func recordEstablishedRelayLocation(_ link: CompanionWorkerLink, executable: URL) async throws {
+        let partition = partition(relay: link.relay, accountID: link.accountID)
+        await waitForEnrollmentTurn(partition)
+        defer { finishEnrollmentTurn(partition) }
+        try Task.checkCancellation()
+        let account = try link.account
+        let authority = enrollmentAuthority(partition: partition, executable: executable)
+        let binding = try await authority.savedBinding(pinnedAnchor: account.anchor)
+        let signer = try binding.verifiedAuthority(pinnedAnchor: account.anchor)
+        if let receipt = try await authority.relayLocation(binding: binding, pinnedAnchor: account.anchor) {
+            let location = try receipt.verify(EnrollmentRelayLocation.self, signer: signer)
+            guard location.relayOrigin == link.relay.canonicalOrigin,
+                  location.relayAccountId == link.accountID.uuidString.lowercased() else {
+                throw RemoteError.wrongPeer
+            }
+        } else {
+            _ = try await authority.initializeRelayLocation(relay: link.relay, relayAccountID: link.accountID,
+                signedBy: link.approver, binding: binding, pinnedAnchor: account.anchor)
+        }
+        try await registerFounderDirectoryKey(link: link, authority: authority, binding: binding)
+    }
+
+    private func registerFounderDirectoryKey(link: CompanionWorkerLink, authority: LocalEnrollmentAuthorityClient,
+                                             binding: EnrollmentAccountBinding) async throws {
+        guard var saved = try load(relay: link.relay, accountID: link.accountID), saved.anchor == binding.anchor,
+              saved.approverSeed == link.approverSeed else { throw RemoteError.wrongPeer }
+        let identity = try saved.approver
+        let founder = EnrollmentSigningIdentity(identity.publicKey)
+        let membership = try EnrollmentMembershipStore(secrets: secrets, binding: binding, pinnedAnchor: binding.anchor)
+        _ = try await membership.refresh(from: authority)
+        if let registered = try await membership.directoryAgreementKeys().first(where: { $0.endpoint == founder }) {
+            guard let key = try saved.directoryAgreementKey,
+                  key.publicKey.x963Representation.base64URL == registered.agreementKey else { throw RemoteError.wrongPeer }
+            return
+        }
+        let key = try saved.directoryAgreementKey ?? P256.KeyAgreement.PrivateKey()
+        let operation = saved.directoryAgreementOperation ?? UUID()
+        saved.directoryAgreementSeed = key.rawRepresentation
+        saved.directoryAgreementOperation = operation
+        try save(saved)
+        _ = try await authority.registerDirectoryKey(binding: binding, role: .client, identity: identity,
+                                                     agreement: key, operation: operation)
+    }
+
+    func publishRoutingRemovals(
+        _ link: CompanionWorkerLink, client: CloudflareRelayClient, executable: URL
+    ) async throws {
+        guard link.relay == client.relay else { throw RemoteError.wrongPeer }
+        let partition = partition(relay: link.relay, accountID: link.accountID)
+        await waitForEnrollmentTurn(partition)
+        defer { finishEnrollmentTurn(partition) }
+        try Task.checkCancellation()
+        let account = try link.account
+        let authority = enrollmentAuthority(partition: partition, executable: executable)
+        let binding = try await authority.savedBinding(pinnedAnchor: account.anchor)
+        _ = try await client.synchronizeRoutingRemovals(account: account, key: link.approverRoute,
+                                                        binding: binding, authority: authority)
     }
 
     func deploymentCredentials(

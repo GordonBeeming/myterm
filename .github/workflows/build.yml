@@ -69,7 +69,9 @@ jobs:
         run: xcodebuild -downloadComponent MetalToolchain
 
       - name: Build all targets
-        run: swift build --build-tests
+        run: |
+          python3 -B Vendor/MyTermApproval/prepare.py --swift-host
+          swift build --build-tests
 
       - name: Install fish for real shell startup tests
         run: |

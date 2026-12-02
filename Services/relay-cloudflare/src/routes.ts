@@ -1,9 +1,17 @@
 import { maxInboxRequestBytes, maxStateRequestBytes } from "./account-storage";
 import { loginSession } from "./accounts";
+import { approvalRequestLimit } from "./approval-rendezvous";
+import { maxRoutingRemovalRequestBytes } from "./canonical-routing";
 import type { Configuration } from "./config";
 import { canonicalBase64 } from "./crypto";
 import { endpointId } from "./endpoint-proof";
-import { bearer, error, parseObject, readBody, readJson } from "./http";
+import { bearer, error, parseObject, readBody, readJson, readJsonBody } from "./http";
+import { maxForwardingWriteBytes } from "./move-forwarding";
+import { destinationMoveRequest } from "./move-reservation";
+import { sourceMoveBinding } from "./move-source";
+import { maxSourceManifestRequestBytes } from "./move-source-manifest";
+import { moveChunkRequestLimit } from "./move-manifest";
+import type { StagePurpose } from "./move-stage";
 import { purposes, type EndpointPurpose } from "./router";
 
 function purpose(value: unknown): value is EndpointPurpose {
@@ -11,7 +19,7 @@ function purpose(value: unknown): value is EndpointPurpose {
 }
 
 export async function accountRoute(
-  request: Request, env: Env, config: Configuration, accountId: string, route: string,
+  request: Request, env: Env, config: Configuration, accountId: string, route: string, restoreGeneration: string | null,
 ): Promise<Response> {
   if (route === "/socket") {
     if (request.method !== "GET" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -22,6 +30,45 @@ export async function accountRoute(
     return env.ACCOUNT_ROUTER.getByName(accountId).fetch(request);
   }
   if (request.method !== "POST") return error(405, "method_not_allowed");
+
+  if (route === "/move-stage/routing") {
+    if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
+    const payload = await readJsonBody(request, maxRoutingRemovalRequestBytes);
+    return env.ACCOUNT_ROUTER.getByName(accountId).projectMovedRouting(accountId, payload);
+  }
+
+  if (route === "/move-stage/recovery-continuation") {
+    if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
+    const payload = await readJsonBody(request, 2048);
+    return env.ACCOUNT_ROUTER.getByName(accountId).recoveryContinuation(accountId, payload);
+  }
+
+  const stage = route.startsWith("/move-stage/") && route.slice("/move-stage/".length);
+  if (stage === "manifest" || stage === "recovery-manifest" || stage === "chunk" || stage === "prepare" || stage === "commit" ||
+      stage === "install-options" || stage === "install" || stage === "activate-options" || stage === "activate" || stage === "abort") {
+    if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
+    const payload = await readJsonBody(request, stage === "chunk" ? moveChunkRequestLimit : undefined);
+    return env.ACCOUNT_ROUTER.getByName(accountId).stageDestinationMove(accountId, stage satisfies StagePurpose, payload);
+  }
+
+  if (route === "/move-source/options" || route === "/move-source/finish" || route === "/move-source/abort") {
+    if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
+    if (route === "/move-source/options") {
+      const binding = sourceMoveBinding(await readJson(request));
+      if (!binding) return error(400, "invalid_move_authorization");
+      return env.ACCOUNT_ROUTER.getByName(accountId).moveSourceOptions(accountId, binding);
+    }
+    const payload = await readJsonBody(request);
+    if (route === "/move-source/finish") return env.ACCOUNT_ROUTER.getByName(accountId).moveSourceFinish(accountId, payload);
+    return env.ACCOUNT_ROUTER.getByName(accountId).moveSourceAbort(accountId, payload);
+  }
+
+  if (route === "/move-reservation") {
+    if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
+    const reservation = await destinationMoveRequest(await readJson(request), config.origin, accountId);
+    if (!reservation) return error(400, "invalid_move_reservation");
+    return env.ACCOUNT_ROUTER.getByName(accountId).reserveMove(reservation);
+  }
 
   if (route === "/suspension") {
     if ((await loginSession(env, request))?.role !== "operator") return error(403, "operator_required");
@@ -34,13 +81,14 @@ export async function accountRoute(
   if (route === "/endpoint-challenge") {
     const body = await readJson(request);
     if (!endpointId(body.endpointId) || !purpose(body.purpose)) return error(400, "invalid_endpoint_challenge");
-    if (body.purpose === "genesis" && !await ownsAccount(env, request, accountId)) {
+    const ownerRequired = body.purpose === "genesis" || body.purpose === "approval-applicant";
+    if (ownerRequired && !await ownsAccount(env, request, accountId)) {
       return error(403, "account_session_required");
     }
-    if (body.purpose !== "genesis" && !await personalAccountExists(env, accountId)) {
+    if (!ownerRequired && !await personalAccountExists(env, accountId)) {
       return error(401, "endpoint_unauthorized");
     }
-    return env.ACCOUNT_ROUTER.getByName(accountId).challenge(body.endpointId, body.purpose, body.purpose === "genesis");
+    return env.ACCOUNT_ROUTER.getByName(accountId).challenge(body.endpointId, body.purpose, ownerRequired, restoreGeneration);
   }
 
   const action = route.startsWith("/actions/") && route.slice("/actions/".length);
@@ -51,15 +99,21 @@ export async function accountRoute(
   if (request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
     return error(415, "unsupported_media_type");
   }
-  if (action === "genesis" && !await ownsAccount(env, request, accountId)) {
+  const ownerRequired = action === "genesis" || action === "approval-applicant";
+  if (ownerRequired && !await ownsAccount(env, request, accountId)) {
     return error(403, "account_session_required");
   }
   const bodyLimit = action === "state-write" ? maxStateRequestBytes
-    : action === "inbox-enqueue" ? maxInboxRequestBytes : 8 * 1024;
+    : action === "inbox-enqueue" ? maxInboxRequestBytes
+    : action === "canonical-route-removals" ? maxRoutingRemovalRequestBytes
+    : action === "move-source-manifest" ? maxSourceManifestRequestBytes
+    : action === "move-forwarding-write" ? maxForwardingWriteBytes
+    : action === "approval-applicant" || action === "approval-approver" ? approvalRequestLimit : 8 * 1024;
   const payload = await readBody(request, bodyLimit);
   if (!endpointId(parseObject(payload).endpointId)) return error(400, "invalid_endpoint_id");
-  if (action !== "genesis" && !await personalAccountExists(env, accountId)) return error(401, "endpoint_unauthorized");
-  return env.ACCOUNT_ROUTER.getByName(accountId).act(config.origin, accountId, action, nonce, signature, payload, action === "genesis");
+  if (!ownerRequired && !await personalAccountExists(env, accountId)) return error(401, "endpoint_unauthorized");
+  return env.ACCOUNT_ROUTER.getByName(accountId).act(config.origin, accountId, action, nonce, signature, payload, ownerRequired,
+    restoreGeneration);
 }
 
 async function ownsAccount(env: Env, request: Request, accountId: string): Promise<boolean> {

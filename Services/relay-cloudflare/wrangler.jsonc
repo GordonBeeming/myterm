@@ -14,7 +14,8 @@
     "RELAY_ORIGIN": "http://localhost:8787",
     "RELAY_RP_ID": "localhost",
     "RELAY_REGISTRATION": "invitation",
-    "RELAY_REVISION": "local"
+    "RELAY_REVISION": "local",
+    "RELAY_MOVE_FORWARDING_SECONDS": "1209600"
   },
   "secrets": { "required": ["RELAY_OPERATOR_BOOTSTRAP", "RELAY_REGISTRATION_RATE_KEY"] },
   "ratelimits": [

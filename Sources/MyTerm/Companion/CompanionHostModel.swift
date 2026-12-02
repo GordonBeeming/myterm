@@ -915,6 +915,10 @@ final class CompanionHostModel {
         } catch RemoteError.authenticationRequired {
             try await client.establish(account: account, key: approver, signedIn: session)
         }
+        try await workerLinkStore.recordEstablishedRelayLocation(link, executable: executable)
+        if try await client.supportsCanonicalRouting() {
+            try await workerLinkStore.publishRoutingRemovals(link, client: client, executable: executable)
+        }
         try Task.checkCancellation()
         _ = try await client.admit(account: account, approvingKey: approver,
                                   endpointPublicKey: link.serverRoute.publicKey, kind: .server, relayEnabled: true)
@@ -3176,6 +3180,8 @@ final class CompanionHostModel {
         case .authenticationRequired: "authentication_required"
         case .authenticationRevoked: "authentication_revoked"
         case .disconnected: "disconnected"
+        case .connectionInUse: "connection_in_use"
+        case .sessionUnavailable: "session_unavailable"
         case .offline: "offline"
         case .timedOut: "timed_out"
         case .unsafeRedirect: "unsafe_redirect"

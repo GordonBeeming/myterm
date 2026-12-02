@@ -1,4 +1,4 @@
-.PHONY: build test bundle verify install clean channel-isolation-test zsh-shim-test
+.PHONY: build test approval-crypto bundle verify install clean channel-isolation-test zsh-shim-test
 
 VERSION ?= 1.0.0
 BUILD ?= 1
@@ -8,11 +8,14 @@ CODESIGN_IDENTITY ?= $(shell if [ "$(DISTRIBUTION)" = "1" ]; then pattern='Devel
 APP_BUNDLE := dist/myterm.app
 INSTALL_BUNDLE ?= $(if $(wildcard /Applications/myterm.app),/Applications/myterm.app,$(HOME)/Applications/myterm.app)
 
-build:
+build: approval-crypto
 	swift build --product MyTerm --configuration release -Xswiftc -DMYTERM_PRODUCTION
 
-test:
+test: approval-crypto
 	swift test --parallel
+
+approval-crypto:
+	python3 -B Vendor/MyTermApproval/prepare.py --swift-host
 
 channel-isolation-test:
 	bash script/channel_isolation_test.sh
