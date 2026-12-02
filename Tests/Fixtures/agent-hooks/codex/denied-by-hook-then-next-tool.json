@@ -1,0 +1,96 @@
+{
+  "agent": "codex",
+  "events": [
+    {
+      "hookArgs": [
+        "codex",
+        "ready"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "SessionStart",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236d6-c7cf-7850-bf42-ad91cfe27004",
+        "source": "startup",
+        "transcript_path": "/transcript.jsonl"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "UserPromptSubmit",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "prompt": "Call the shell tool with sandbox_permissions=require_escalated to run: touch denied2.txt && echo first. If the request is denied, instead run in the normal sandbox: echo second-ok",
+        "session_id": "01a236d6-c7cf-7850-bf42-ad91cfe27004",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236d7-0f55-7462-84b3-26453f8f23ac"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "awaitingInput"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PermissionRequest",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236d6-c7cf-7850-bf42-ad91cfe27004",
+        "tool_input": {
+          "command": "touch denied2.txt && echo first",
+          "description": "Do you want to allow creating denied2.txt and printing first?"
+        },
+        "tool_name": "Bash",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236d7-0f55-7462-84b3-26453f8f23ac"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PostToolUse",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236d6-c7cf-7850-bf42-ad91cfe27004",
+        "tool_input": {
+          "command": "echo second-ok"
+        },
+        "tool_name": "Bash",
+        "tool_response": "second-ok\n",
+        "tool_use_id": "exec-d1871ab0-0e61-4a90-a381-d7389996cfa2",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236d7-0f55-7462-84b3-26453f8f23ac"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "finished"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "The escalated command was rejected with \u201cBlocked by test policy.\u201d The fallback ran in the normal sandbox and printed `second-ok`.",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236d6-c7cf-7850-bf42-ad91cfe27004",
+        "stop_hook_active": false,
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236d7-0f55-7462-84b3-26453f8f23ac"
+      }
+    }
+  ],
+  "scenario": "permission denied by another PermissionRequest hook: PostToolUse of a different command is the next progress",
+  "source": "codex-cli 0.170.0 live pty capture (approvals_reviewer=user)"
+}

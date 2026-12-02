@@ -1,0 +1,97 @@
+{
+  "agent": "grok",
+  "events": [
+    {
+      "hookArgs": [
+        "grok",
+        "ready"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hookEventName": "session_start",
+        "sessionId": "grok-session"
+      }
+    },
+    {
+      "hookArgs": [
+        "grok",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hookEventName": "user_prompt_submit",
+        "promptId": "p1",
+        "sessionId": "grok-session"
+      }
+    },
+    {
+      "hookArgs": [
+        "grok",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hookEventName": "pre_tool_use",
+        "promptId": "p1",
+        "sessionId": "grok-session",
+        "toolName": "run_terminal_command",
+        "toolUseId": "call-a"
+      }
+    },
+    {
+      "hookArgs": [
+        "grok",
+        "awaitingInput"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hookEventName": "notification",
+        "notificationType": "permission_prompt",
+        "promptId": "p1",
+        "sessionId": "grok-session"
+      }
+    },
+    {
+      "hookArgs": [
+        "grok",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hookEventName": "permission_denied",
+        "promptId": "p1",
+        "sessionId": "grok-session",
+        "toolName": "run_terminal_command",
+        "toolUseId": "call-a"
+      }
+    },
+    {
+      "hookArgs": [
+        "grok",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hookEventName": "pre_tool_use",
+        "promptId": "p1",
+        "sessionId": "grok-session",
+        "toolName": "run_terminal_command",
+        "toolUseId": "call-b"
+      }
+    },
+    {
+      "hookArgs": [
+        "grok",
+        "finished"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hookEventName": "stop",
+        "promptId": "p1",
+        "sessionId": "grok-session"
+      }
+    }
+  ],
+  "scenario": "a denied tool reports permission_denied; the wait clears when the tool it asked about settles",
+  "source": "documented schema, not a live capture: grok 2.0.5 is installed but not signed in, so no session could be driven. Field names follow the shapes the existing hook tests and docs/research/agent-parity.md record."
+}

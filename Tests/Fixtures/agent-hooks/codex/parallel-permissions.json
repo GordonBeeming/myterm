@@ -1,0 +1,150 @@
+{
+  "agent": "codex",
+  "events": [
+    {
+      "hookArgs": [
+        "codex",
+        "ready"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "SessionStart",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "source": "startup",
+        "transcript_path": "/transcript.jsonl"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "UserPromptSubmit",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "prompt": "In parallel in a single step, run two shell commands: 'touch pa.txt; sleep 2; echo A' and 'touch pb.txt; sleep 2; echo B'.",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236ec-1f69-72a3-b110-ea32f5df494d"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "awaitingInput"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PermissionRequest",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "tool_input": {
+          "command": "touch pa.txt; sleep 2; echo A",
+          "description": "Allow the command that touches pa.txt and prints A?"
+        },
+        "tool_name": "Bash",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236ec-1f69-72a3-b110-ea32f5df494d"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "awaitingInput"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PermissionRequest",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "tool_input": {
+          "command": "touch pb.txt; sleep 2; echo B",
+          "description": "Allow the command that touches pb.txt and prints B?"
+        },
+        "tool_name": "Bash",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236ec-1f69-72a3-b110-ea32f5df494d"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PostToolUse",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "tool_input": {
+          "command": "touch pa.txt; sleep 2; echo A"
+        },
+        "tool_name": "Bash",
+        "tool_response": "A\n",
+        "tool_use_id": "exec-117580b1-5995-45e1-894b-b0aa79585e74",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236ec-1f69-72a3-b110-ea32f5df494d"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PostToolUse",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "tool_input": {
+          "command": "touch pb.txt; sleep 2; echo B"
+        },
+        "tool_name": "Bash",
+        "tool_response": "B\n",
+        "tool_use_id": "exec-2e184f82-3216-4dd9-a8a0-19ea2da1627c",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236ec-1f69-72a3-b110-ea32f5df494d"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "finished"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "Submitted both commands in parallel in a single step. Both exited successfully. The `pa.txt` command printed `A`, and the `pb.txt` command printed `B`.",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "stop_hook_active": false,
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236ec-1f69-72a3-b110-ea32f5df494d"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "exited"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "SessionEnd",
+        "reason": "other",
+        "session_id": "01a236eb-fc37-7f61-80f4-3ba6c6e986c0",
+        "transcript_path": "/transcript.jsonl"
+      }
+    }
+  ],
+  "scenario": "two parallel shell commands each needing approval: two PermissionRequests, then one PostToolUse each",
+  "source": "codex-cli 0.170.0 live pty capture (approvals_reviewer=user)"
+}

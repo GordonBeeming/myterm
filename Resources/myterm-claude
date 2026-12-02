@@ -1,5 +1,7 @@
 #!/bin/sh
-# The caller opts in for this invocation by using this command in a MyTerm pane.
+# Panes load the activity mod through CLAUDE_CODE_PLUGIN_DIRS, so running claude
+# directly and through this command behave the same. A pane opened before that
+# variable existed has no mod loaded, so this command stages and loads it for them.
 set -eu
 
 if ! command -v claude >/dev/null 2>&1; then
@@ -9,12 +11,26 @@ fi
 if [ -z "${MYTERM_PANE_ID:-}" ] || [ -z "${MYTERM_RESOURCE_DIR:-}" ]; then
   exec claude "$@"
 fi
+# Only a directory MyTerm staged counts: `myterm-claude-activity-` and a 64 character lowercase
+# SHA-256. A stale path, or a user's own plugin that shares the prefix, does not load the mod.
+mod_already_loaded() {
+  set -f
+  saved_ifs=$IFS
+  IFS=:
+  loaded=1
+  for dir in ${CLAUDE_CODE_PLUGIN_DIRS:-}; do
+    digest=${dir##*/myterm-claude-activity-}
+    [ "$digest" != "$dir" ] && [ "${#digest}" -eq 64 ] || continue
+    case "$digest" in *[!0-9a-f]*) continue;; esac
+    if [ -d "$dir" ]; then loaded=0; break; fi
+  done
+  IFS=$saved_ifs
+  set +f
+  return "$loaded"
+}
+if mod_already_loaded; then exec claude "$@"; fi
 
 mod="$MYTERM_RESOURCE_DIR/myterm-claude-activity"
-if ! version=$(claude --version 2>/dev/null) || [ "$version" != '2.1.331 (Claude Code)' ]; then
-  echo 'myterm: Claude activity mod requires Claude Code 2.1.331. Using standard hooks.' >&2
-  exec claude "$@"
-fi
 
 # Claude generates declarations beside the mod it loads. Stage its files
 # outside the signed app, with a new path when the shipped contents change.

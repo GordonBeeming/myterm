@@ -20,7 +20,7 @@ public enum AgentActivity: String, Codable, Equatable, Hashable, Sendable {
 
 public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case agent, activity, sessionID, workingDirectory, codexLauncher, toolRequestID, sessionTitle, turnID, beginsTurn, isStatusSnapshot, isWorkStart, toolCallID, capturedAt, claudeConfiguration, isNativeClaudeEvent
+        case agent, activity, sessionID, workingDirectory, codexLauncher, toolRequestID, sessionTitle, turnID, beginsTurn, isStatusSnapshot, isWorkStart, toolCallID, capturedAt, claudeConfiguration, isNativeClaudeEvent, observerSequence
     }
 
     // Socket reports must obey the same resume-identifier limits as terminal hook reports.
@@ -41,7 +41,8 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
             toolCallID: try values.decodeIfPresent(String.self, forKey: .toolCallID),
             capturedAt: try values.decodeIfPresent(Double.self, forKey: .capturedAt),
             claudeConfiguration: try values.decodeIfPresent(ClaudeConfiguration.self, forKey: .claudeConfiguration),
-            isNativeClaudeEvent: try values.decodeIfPresent(Bool.self, forKey: .isNativeClaudeEvent) ?? false
+            isNativeClaudeEvent: try values.decodeIfPresent(Bool.self, forKey: .isNativeClaudeEvent) ?? false,
+            observerSequence: try values.decodeIfPresent(Int.self, forKey: .observerSequence)
         )
     }
 
@@ -70,8 +71,11 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
     /// Nil for other agents, and for hooks too old to say.
     public let claudeConfiguration: ClaudeConfiguration?
     public let isNativeClaudeEvent: Bool
+    /// Where a Claude activity mod snapshot falls in its turn. A higher number describes the turn
+    /// later, whatever order the reports arrive in. Nil for every other report.
+    public let observerSequence: Int?
 
-    public init(agent: String, activity: AgentActivity, sessionID: String? = nil, workingDirectory: URL? = nil, codexLauncher: CodexLauncher? = nil, toolRequestID: String? = nil, sessionTitle: String? = nil, turnID: String? = nil, beginsTurn: Bool = false, isStatusSnapshot: Bool = false, isWorkStart: Bool = false, toolCallID: String? = nil, capturedAt: Double? = nil, claudeConfiguration: ClaudeConfiguration? = nil, isNativeClaudeEvent: Bool = false) {
+    public init(agent: String, activity: AgentActivity, sessionID: String? = nil, workingDirectory: URL? = nil, codexLauncher: CodexLauncher? = nil, toolRequestID: String? = nil, sessionTitle: String? = nil, turnID: String? = nil, beginsTurn: Bool = false, isStatusSnapshot: Bool = false, isWorkStart: Bool = false, toolCallID: String? = nil, capturedAt: Double? = nil, claudeConfiguration: ClaudeConfiguration? = nil, isNativeClaudeEvent: Bool = false, observerSequence: Int? = nil) {
         self.agent = agent
         self.activity = activity
         self.sessionID = AgentSessionHandle.validatedSessionID(sessionID)
@@ -89,6 +93,7 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
         self.toolRequestID = Self.validFingerprint(toolRequestID)
         self.claudeConfiguration = claudeConfiguration
         self.isNativeClaudeEvent = agent == "claude" && isNativeClaudeEvent
+        self.observerSequence = self.isNativeClaudeEvent ? observerSequence.flatMap { $0 > 0 ? $0 : nil } : nil
     }
 
     private static func validFingerprint(_ value: String?) -> String? {
@@ -102,7 +107,7 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
              codexLauncher: codexLauncher, toolRequestID: toolRequestID, sessionTitle: sessionTitle,
              turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot ?? self.isStatusSnapshot,
              isWorkStart: isWorkStart, toolCallID: toolCallID, capturedAt: capturedAt,
-             claudeConfiguration: claudeConfiguration, isNativeClaudeEvent: isNativeClaudeEvent)
+             claudeConfiguration: claudeConfiguration, isNativeClaudeEvent: isNativeClaudeEvent, observerSequence: observerSequence)
     }
 
     public func replacingClaudeConfiguration(_ claudeConfiguration: ClaudeConfiguration?) -> Self {
@@ -110,7 +115,7 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
              codexLauncher: codexLauncher, toolRequestID: toolRequestID, sessionTitle: sessionTitle,
              turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart,
              toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration,
-             isNativeClaudeEvent: isNativeClaudeEvent)
+             isNativeClaudeEvent: isNativeClaudeEvent, observerSequence: observerSequence)
     }
 
     public func replacingTurnID(_ turnID: String?) -> Self {
@@ -118,7 +123,7 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
              codexLauncher: codexLauncher, toolRequestID: toolRequestID, sessionTitle: sessionTitle,
              turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart,
              toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration,
-             isNativeClaudeEvent: isNativeClaudeEvent)
+             isNativeClaudeEvent: isNativeClaudeEvent, observerSequence: observerSequence)
     }
 }
 
@@ -151,6 +156,7 @@ public enum AgentActivityMarker {
         var claudeConfiguration: ClaudeConfiguration?
         var validRecoveryMetadata = true
         var isNativeClaudeEvent = false
+        var observerSequence: Int?
 
         for field in payload.split(separator: ";", omittingEmptySubsequences: true) {
             let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -194,6 +200,8 @@ public enum AgentActivityMarker {
                 toolCallID = String(value)
             case "captured":
                 capturedAt = Double(value)
+            case "seq":
+                observerSequence = sequence(value)
             case "config":
                 if value == "default" { claudeConfiguration = .standard }
             case "config64":
@@ -204,7 +212,14 @@ public enum AgentActivityMarker {
         }
 
         guard let agent, let activity else { return nil }
-        return AgentActivityReport(agent: agent, activity: activity, sessionID: validRecoveryMetadata ? sessionID : nil, workingDirectory: directory, codexLauncher: launcher, toolRequestID: toolRequestID, sessionTitle: sessionTitle, turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart, toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration, isNativeClaudeEvent: isNativeClaudeEvent)
+        return AgentActivityReport(agent: agent, activity: activity, sessionID: validRecoveryMetadata ? sessionID : nil, workingDirectory: directory, codexLauncher: launcher, toolRequestID: toolRequestID, sessionTitle: sessionTitle, turnID: turnID, beginsTurn: beginsTurn, isStatusSnapshot: isStatusSnapshot, isWorkStart: isWorkStart, toolCallID: toolCallID, capturedAt: capturedAt, claudeConfiguration: claudeConfiguration, isNativeClaudeEvent: isNativeClaudeEvent, observerSequence: observerSequence)
+    }
+
+    /// Plain decimal digits only: a sign, a leading zero or an exponent is not something the mod sends.
+    private static func sequence(_ value: String) -> Int? {
+        guard (1...15).contains(value.utf8.count), value.utf8.first != 48,
+              value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int(value)
     }
 
     private static func absoluteDirectory(base64 value: String) -> URL? {

@@ -17,13 +17,46 @@ process and is not synchronized between devices.
 
 ### Claude Code activity observer
 
-In a MyTerm terminal, run `myterm-claude` to opt in for that Claude Code invocation.
-It accepts the usual Claude arguments, including `--resume`. The observer is gated
-to Claude Code 2.1.331, the version checked for native cancellation signals. Other
-versions start with their usual hooks and a message explaining that the observer
-is unavailable. The launcher loads the bundled mod for one session. Managed
-Claude configurations can restrict the events the observer receives. In that
-case MyTerm continues to use the standard hooks.
+Every Claude Code session started in a MyTerm terminal loads the bundled activity mod,
+whether you run `claude` or `myterm-claude`. MyTerm copies the mod to its runtime
+directory and appends that path to `CLAUDE_CODE_PLUGIN_DIRS`, keeping any value you already
+set. Your Claude settings don't change, so there's nothing to approve again. A pane opened
+before an update doesn't have the variable yet; running `myterm-claude` there stages the mod
+for that one session.
+
+The mod keeps track of every dialog open in the current turn and, after each change, reports
+the whole turn: waiting while any dialog is open, working once they are all answered, and
+finished or interrupted at the end. Reports are numbered within the turn and sent one at a
+time, so a slow report can't make the pane show an older state. If a report fails, MyTerm
+sends the latest state again on the next event in the turn, or after a short backoff of up to
+about thirty seconds.
+
+A permission or question is matched to its tool call and closes when that call runs, or
+when it finishes without running because it was denied. A dialog that can't be matched
+closes when the next tool runs, oldest first, since Claude shows queued dialogs one at a
+time. A tool that was already running when the dialog opened can't close it by finishing.
+
+While the mod covers a turn, MyTerm ignores the standard hooks' notifications for it. A
+standard `Stop` still shows the turn finished, and a stop hook that sends Claude back to work
+shows working again. The mod is not pinned to a Claude Code version. When it can't observe a
+turn, or a managed configuration restricts its events, MyTerm uses the standard hooks, which
+decide on the notification type (`permission_prompt`, `elicitation_dialog`) and settle on
+the next finished report or prompt. An older copy of the mod that doesn't number its reports
+is ignored, and that pane runs on the standard hooks.
+
+### Codex, Grok and Antigravity waits
+
+A permission or question shows the pane as waiting until the agent makes progress in the
+same turn, and never shows working while a dialog may still be open. Declining a Codex
+permission with "No, and tell Codex what to do differently" returns the pane to ready.
+
+Grok clears a wait when a tool starts after it, or when the tools that were running at the
+wait have all settled. Antigravity clears when its question tool completes, and also when the
+next model invocation starts. A tool that was already running finishing never clears a wait.
+
+Known limit: Codex sends MyTerm no tool starts, so a command finishing cannot be told apart
+from one that was already running when the dialog opened. A Codex permission that another hook
+denies therefore stays waiting until the turn ends.
 
 ## Compose a reply
 
