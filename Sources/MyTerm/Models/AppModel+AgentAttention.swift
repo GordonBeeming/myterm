@@ -50,13 +50,13 @@ extension AppModel {
         if isRestoration {
             // The helper remembers process state, not which user already read its last turn.
             // Reconstruct questions/working state without manufacturing a fresh inbox event.
-            agentAttention[tabID] = report.activity == .finished
+            setIfChanged(\.agentAttention, forTab: tabID, to: report.activity == .finished
                 ? (agentInbox.activity(forTab: tabID) == .finished ? .finished : nil)
-                : (isInFrontOfUser ? shown.flatMap(\.afterReading) : shown)
+                : (isInFrontOfUser ? shown.flatMap(\.afterReading) : shown))
             companionHost.workspaceDidChange()
             return
         }
-        agentAttention[tabID] = isInFrontOfUser ? shown.flatMap(\.afterReading) : shown
+        setIfChanged(\.agentAttention, forTab: tabID, to: isInFrontOfUser ? shown.flatMap(\.afterReading) : shown)
         if let sessionID = store.workspaces
             .first(where: { $0.id == workspaceID })?
             .tab(groupID: tabGroupID, tabID: tabID)?
@@ -70,13 +70,15 @@ extension AppModel {
             )
         }
         // The bell keeps the same answer as the cook: a tab in front of the user has nothing to file.
-        agentInbox.record(
-            report.activity,
-            workspaceID: workspaceID,
-            tabGroupID: tabGroupID,
-            tabID: tabID,
-            isTabVisible: isInFrontOfUser
-        )
+        updateAgentInbox {
+            $0.record(
+                report.activity,
+                workspaceID: workspaceID,
+                tabGroupID: tabGroupID,
+                tabID: tabID,
+                isTabVisible: isInFrontOfUser
+            )
+        }
         companionHost.workspaceDidChange()
         // A banner is for being away from the app. With MyTerm in front, the cook has already said it.
         guard !isApplicationActive() else { return }
@@ -100,17 +102,17 @@ extension AppModel {
     }
 
     func markAsRead(tabID: TabID) {
-        let didRead = agentInbox.markRead(tabID: tabID)
+        let didRead = updateAgentInbox { $0.markRead(tabID: tabID) }
         let activity = agentAttention[tabID]
-        agentAttention[tabID] = activity?.afterReading
+        setIfChanged(\.agentAttention, forTab: tabID, to: activity?.afterReading)
         if didRead || activity != agentAttention[tabID] {
             companionHost.workspaceDidChange()
         }
     }
 
     func forgetAgentAttention(forTab tabID: TabID) {
-        agentInbox.markRead(tabID: tabID)
-        agentAttention.removeValue(forKey: tabID)
+        updateAgentInbox { $0.markRead(tabID: tabID) }
+        setIfChanged(\.agentAttention, forTab: tabID, to: nil)
     }
 
     /// Brings a tab forward, for a banner the user clicked.

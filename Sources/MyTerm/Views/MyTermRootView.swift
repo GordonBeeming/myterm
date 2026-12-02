@@ -448,6 +448,7 @@ private struct SidebarDropSession {
     let storedWorkspaces: [Workspace]
     let previewing: SidebarDropPreviewing
     let commit: (SidebarDropFeedback) -> Bool
+    let slots: [SidebarDropSlot]
 }
 
 private struct WorkspaceSidebar: View {
@@ -479,7 +480,8 @@ private struct WorkspaceSidebar: View {
             folders: previewedFolders,
             storedWorkspaces: model.workspaces,
             previewing: SidebarDropPreviewing(apply: applyDropFeedback, exited: rowDropExited),
-            commit: commitDrop
+            commit: commitDrop,
+            slots: previewedWorkspaces.map { SidebarDropSlot(id: $0.id, folderID: $0.folderID, isPinned: $0.isPinned) }
         )
     }
 
@@ -506,12 +508,13 @@ private struct WorkspaceSidebar: View {
             ForEach(ungroupedWorkspaces) { workspace in
                 WorkspaceSidebarRow(
                     model: model,
-                    workspace: workspace,
+                    row: SidebarWorkspaceRowModel(workspace: workspace, model: model),
                     rowHeight: sidebarRowHeight,
                     indentation: 0,
                     activeDragItem: $activeDragItem,
                     dropSession: dropSession
                 )
+                .equatable()
             }
         }
         .listStyle(.sidebar)
@@ -617,12 +620,13 @@ private struct WorkspaceSidebar: View {
             if let workspace = workspacesByID[workspaceID] {
                 WorkspaceSidebarRow(
                     model: model,
-                    workspace: workspace,
+                    row: SidebarWorkspaceRowModel(workspace: workspace, model: model),
                     rowHeight: sidebarRowHeight,
                     indentation: SidebarRowMetrics.filedWorkspaceIndent,
                     activeDragItem: $activeDragItem,
                     dropSession: dropSession
                 )
+                .equatable()
             }
         }
     }
@@ -739,9 +743,9 @@ private enum SidebarRowMetrics {
     static let filedWorkspaceIndent = disclosureWidth + disclosureSpacing + folderIconWidth + disclosureSpacing
 }
 
-private struct WorkspaceSidebarRow: View {
+private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
     let model: AppModel
-    let workspace: Workspace
+    let row: SidebarWorkspaceRowModel
     let rowHeight: CGFloat
     let indentation: CGFloat
     @Binding var activeDragItem: SidebarDragItem?
@@ -752,29 +756,35 @@ private struct WorkspaceSidebarRow: View {
     @State private var renderedRowHeight: CGFloat = 0
     @State private var isHovering = false
 
-    private var agentAttention: AgentActivity? {
-        model.agentAttention(forWorkspace: workspace.id)
+    /// What decides whether the row needs drawing again. The drop session carries closures and the
+    /// whole workspace list, which would make every row unequal on every change, so only the slots
+    /// a drag reads from other rows take part. The bindings and the observation of the body
+    /// invalidate the row on their own.
+    static func == (lhs: WorkspaceSidebarRow, rhs: WorkspaceSidebarRow) -> Bool {
+        lhs.row == rhs.row
+            && lhs.rowHeight == rhs.rowHeight
+            && lhs.indentation == rhs.indentation
+            && lhs.dropSession.slots == rhs.dropSession.slots
     }
 
-    private var claudeAccount: ClaudeAccount? {
-        model.showsClaudeAccountBadge(forWorkspace: workspace.id)
-    }
+    private var agentAttention: AgentActivity? { row.attention }
 
-    private var hasTerminalNotice: Bool {
-        model.hasTerminalNotice(inWorkspace: workspace.id)
-    }
+    private var claudeAccount: ClaudeAccount? { row.claudeAccount }
+
+    private var hasTerminalNotice: Bool { row.hasTerminalNotice }
+
+    private var workspace: SidebarWorkspaceRowModel { row }
 
     private var accessibilityLabel: String {
         let pinned = workspace.isPinned
             ? "Pinned workspace \(workspace.displayTitle)"
             : "Workspace \(workspace.displayTitle)"
         let flagged = hasTerminalNotice ? "\(pinned), terminal needs attention" : pinned
-        let name = claudeAccount.map { "\(flagged), Claude account \(model.claudeAccountLabel(for: $0))" } ?? flagged
+        let name = row.claudeAccountLabel.map { "\(flagged), Claude account \($0)" } ?? flagged
         if let agentAttention, agentAttention.showsCook {
             return "\(name), \(agentAttention.attentionDescription)"
         }
-        if model.showsIdleAgentIcon(forWorkspace: workspace.id),
-           let identity = model.agentIdentity(forWorkspace: workspace.id) {
+        if row.showsIdleAgentIcon, let identity = row.agentIdentity {
             return "\(name), running \(identity.displayName)"
         }
         return name
@@ -809,13 +819,13 @@ private struct WorkspaceSidebarRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if let claudeAccount {
-                ClaudeAccountBadge(account: claudeAccount, label: model.claudeAccountLabel(for: claudeAccount))
+                ClaudeAccountBadge(account: claudeAccount, label: row.claudeAccountLabel ?? "")
                     .layoutPriority(1)
             }
             AgentSlot(
                 attention: agentAttention,
-                identity: model.agentIdentity(forWorkspace: workspace.id),
-                showsIdleIdentity: model.showsIdleAgentIcon(forWorkspace: workspace.id)
+                identity: row.agentIdentity,
+                showsIdleIdentity: row.showsIdleAgentIcon
             )
             .accessibilityHidden(true)
             .padding(.trailing, 2)
@@ -950,7 +960,7 @@ private struct WorkspaceSidebarRow: View {
 
     // A reorder previews as the rows sliding apart, so this row keeps showing its own colour
     // rather than tinting as though the drop landed inside it.
-    private var isSelected: Bool { model.store.selectedWorkspaceID == workspace.id }
+    private var isSelected: Bool { row.isSelected }
 
     private func closeWorkspace() {
         model.deleteWorkspace(workspace.id)
@@ -973,9 +983,10 @@ private struct WorkspaceSidebarRow: View {
         SidebarRowDropDelegate(
             renderedHeight: { renderedRowHeightValue },
             feedback: { location in
-                SidebarDropCalculations.workspaceRowFeedback(
+                guard let target = dropSession.workspaces.first(where: { $0.id == row.id }) else { return .none }
+                return SidebarDropCalculations.workspaceRowFeedback(
                     activeDragItem,
-                    target: workspace,
+                    target: target,
                     locationY: location.y,
                     renderedHeight: renderedRowHeightValue,
                     in: dropSession.workspaces

@@ -70,7 +70,7 @@ extension AppModel {
         for entry in agentInbox.items {
             markAsRead(tabID: entry.tabID)
         }
-        agentInbox.markAllRead()
+        updateAgentInbox { $0.markAllRead() }
     }
 
     /// The history outlives a launch. Written whole on every change: it is small, and a change is

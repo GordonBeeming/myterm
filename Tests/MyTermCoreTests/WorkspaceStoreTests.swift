@@ -1621,4 +1621,73 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertTrue(persisted.contains("carried-output"))
     }
 
+    func testAWriteThatChangesNothingLeavesTheStoreAlone() async throws {
+        let url = temporaryURL()
+        let store = try WorkspaceStore(persistenceURL: url)
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let directory = URL(fileURLWithPath: "/tmp/project", isDirectory: true)
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: directory
+        )
+        try store.flush()
+        let revision = store.viewRevision
+
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: directory
+        )
+
+        XCTAssertEqual(store.viewRevision, revision)
+        XCTAssertFalse(store.hasUnsavedChanges, "a repeated value has nothing to write")
+    }
+
+    func testARealChangeIsReportedToViewsAndMarksTheStoreUnsaved() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL())
+        let revision = store.viewRevision
+
+        try store.renameWorkspace(store.selectedWorkspaceID, title: "Renamed")
+
+        XCTAssertEqual(store.viewRevision, revision + 1)
+        XCTAssertTrue(store.hasUnsavedChanges)
+    }
+
+    func testRecentOutputIsSavedWithoutAskingViewsToRedraw() async throws {
+        let url = temporaryURL()
+        let store = try WorkspaceStore(persistenceURL: url, deferredFlushInterval: 0.05)
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let revision = store.viewRevision
+
+        try store.updateTerminalRecentText(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, recentText: "output-nobody-draws"
+        )
+
+        XCTAssertEqual(store.viewRevision, revision, "no view reads recent output")
+        XCTAssertTrue(store.hasUnsavedChanges)
+        let deadline = ContinuousClock().now.advanced(by: .seconds(10))
+        while store.hasUnsavedChanges, ContinuousClock().now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.hasUnsavedChanges)
+        XCTAssertTrue(try persistedText(url).contains("output-nobody-draws"))
+    }
+
+    func testRepeatingTheSameRecentOutputChangesNothing() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL(), deferredFlushInterval: 600)
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        try store.updateTerminalRecentText(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, recentText: "same"
+        )
+        try store.flush()
+
+        try store.updateTerminalRecentText(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, recentText: "same"
+        )
+
+        XCTAssertFalse(store.hasUnsavedChanges)
+    }
 }

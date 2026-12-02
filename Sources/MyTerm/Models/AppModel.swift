@@ -3092,7 +3092,7 @@ final class AppModel {
             let identity = name.flatMap {
                 AgentIdentity(agentName: $0 == CodexLauncher.statusline.rawValue ? "codex" : $0)
             }
-            foregroundAgentTabs[tabID] = identity
+            setIfChanged(\.foregroundAgentTabs, forTab: tabID, to: identity)
             updateForegroundClaudeAccount(
                 identity == .claude ? terminalSessions[sessionID]?.foregroundClaudeConfiguration : nil,
                 forTab: tabID
@@ -3248,7 +3248,7 @@ final class AppModel {
         }
         forgetAgentAttention(forTab: tab.id)
         forgetAgentPresence(forTab: tab.id)
-        retiredAgentSessions.removeValue(forKey: tab.id)
+        if retiredAgentSessions[tab.id] != nil { retiredAgentSessions.removeValue(forKey: tab.id) }
     }
 
     private func closeTab(
@@ -3710,11 +3710,14 @@ final class AppModel {
 
     func perform(_ action: () throws -> Void) {
         let previousWorkspace = store.selectedWorkspace
+        let revisionBefore = store.viewRevision
         do {
             try action()
             rememberDepartingTerminal(in: previousWorkspace)
             recordTerminalSelection(departing: previousWorkspace)
-            stateVersion += 1
+            // Every view that reads the store re-evaluates on a bump, so only a change a view could
+            // show earns one. A repeated working directory or a captured snapshot does not.
+            if store.viewRevision != revisionBefore { stateVersion += 1 }
         } catch {
             present(error)
         }
@@ -3759,8 +3762,9 @@ final class AppModel {
 
     @discardableResult
     func performCompanionMutation<Value>(_ action: () throws -> Value) throws -> Value {
+        let revisionBefore = store.viewRevision
         let value = try action()
-        stateVersion += 1
+        if store.viewRevision != revisionBefore { stateVersion += 1 }
         return value
     }
 
