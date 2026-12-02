@@ -592,6 +592,27 @@ test("an unmatched permission that was approved without a dialog is retired when
   await Promise.all([a.finish({}), b.finish({})]);
 });
 
+test("a dialog several calls could have opened closes once all of them are denied", async () => {
+  const { start, requestPermission, notify, call, run, states } = harness();
+  await start();
+  const running = call("Read", "running", { file_path: "/r" });
+  await running.entered;
+  await run("Read", "running", { file_path: "/r" });
+  const first = call("Bash", "first", { command: "echo one" });
+  const second = call("Bash", "second", { command: "echo two" });
+  await Promise.all([first.entered, second.entered]);
+  await requestPermission("Bash", { command: "reshaped one" });
+  await requestPermission("Bash", { command: "reshaped two" });
+  await notify();
+  assert.deepEqual(states(), ["start", "waiting"]);
+  await running.finish({});
+  assert.deepEqual(states(), ["start", "waiting"], "a tool already running says nothing about the dialog");
+  await first.finish({ deny: "no" });
+  assert.deepEqual(states(), ["start", "waiting"], "the other call may still be the one asking");
+  await second.finish({ deny: "no" });
+  assert.deepEqual(states(), ["start", "waiting", "working"]);
+});
+
 test("Claude Code accepts the mod", { skip: spawnSync("claude", ["--version"]).error ? "claude is not on PATH" : false }, () => {
   const mod = fileURLToPath(new URL("../Resources/myterm-claude-activity", import.meta.url));
   const result = spawnSync("claude", ["plugin", "validate", mod], { encoding: "utf8", timeout: 60000 });

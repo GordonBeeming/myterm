@@ -132,7 +132,9 @@ struct ClaudeReportState: Sendable {
     }
 
     private mutating func show(_ report: AgentActivityReport) -> AgentActivityReport? {
-        if let shown, shown.activity == report.activity, shown.sessionID == report.sessionID,
+        // A new turn is passed on even when the pane already shows working: whoever caches the
+        // latest report (the session host, for reattach) must not keep the turn it replaced.
+        if !report.beginsTurn, let shown, shown.activity == report.activity, shown.sessionID == report.sessionID,
            shown.turnID == nil || report.turnID == nil || shown.turnID == report.turnID {
             return nil
         }

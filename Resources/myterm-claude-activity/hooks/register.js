@@ -36,8 +36,10 @@ function turnState(context) {
 
 // Claude can ask in a dialog the mod cannot tie to one call. Claude shows queued dialogs one
 // at a time, so the oldest is the one on screen and the next call allowed to run answered it.
-function openUnkeyed(context) {
-  context.unkeyed.push({ openedAt: context.callCount });
+// When several calls could have asked, the dialog also closes once every one of them has
+// finished without running, since a denied call never runs.
+function openUnkeyed(context, candidates) {
+  context.unkeyed.push({ openedAt: context.callCount, candidates: new Set(candidates ?? []) });
 }
 
 // A call answers at most one dialog in its whole life: its own, or else the oldest unmatched one.
@@ -60,7 +62,17 @@ function closeAtRun(context, call) {
 }
 
 function closeAtCompletion(context, call) {
+  // Leaves every dialog it could have opened, whether or not it answered one.
+  let emptied = -1;
+  context.unkeyed.forEach((dialog, index) => {
+    if (dialog.candidates.delete(call) && dialog.candidates.size === 0 && emptied < 0) emptied = index;
+  });
   if (call.closedDialog) return;
+  if (emptied >= 0 && !context.keyed.has(call)) {
+    context.unkeyed.splice(emptied, 1);
+    call.closedDialog = true;
+    return;
+  }
   if (context.keyed.delete(call)) {
     call.closedDialog = true;
   } else if (context.unkeyed.length > 0 && call.order > context.unkeyed[0].openedAt) {
@@ -250,8 +262,10 @@ export function register(on) {
           context.keyed.add(candidates[0]);
         } else {
           // No call, or more than one, could be the one asking. The dialog is open all the same.
+          // Only when no unmatched request is waiting is it certain one of the candidates asked.
+          const explained = context.unknownRequests.length === 0;
           context.unknownRequests.shift();
-          openUnkeyed(context);
+          openUnkeyed(context, explained ? candidates : []);
         }
       } else if (event.notification_type === "elicitation_dialog") {
         openUnkeyed(context);

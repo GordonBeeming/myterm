@@ -191,7 +191,8 @@ final class AgentReportFilterTests: XCTestCase {
         _ = filter.process(snapshot(.working, 1, at: 1, turn: "one", starts: true))
         _ = filter.process(snapshot(.finished, 2, at: 2, turn: "one"))
         XCTAssertEqual(filter.process(classicClaude(.working, at: 3, starts: true))?.activity, .working)
-        XCTAssertNil(filter.process(snapshot(.working, 1, at: 4, turn: "two", starts: true)), "already working")
+        XCTAssertEqual(filter.process(snapshot(.working, 1, at: 4, turn: "two", starts: true))?.turnID, "two",
+                       "a turn's start is always passed on, so a cached latest report names the turn")
         XCTAssertEqual(filter.process(snapshot(.awaitingInput, 2, at: 5, turn: "two"))?.activity, .awaitingInput)
         XCTAssertNil(filter.process(classicClaude(.working, at: 2.5, starts: true)), "a late prompt is not a new turn")
         XCTAssertEqual(filter.pendingReports.count, 1)
@@ -200,8 +201,8 @@ final class AgentReportFilterTests: XCTestCase {
     func testARetriedInterruptionOfAnOldTurnCannotOverrideANewerClassicPrompt() {
         var filter = AgentReportFilter()
         XCTAssertNotNil(filter.process(snapshot(.working, 1, at: 1, turn: "old", starts: true)))
-        XCTAssertNil(filter.process(classicClaude(.working, at: 10, starts: true)),
-                     "a turn the mod could not observe; the pane already shows working")
+        XCTAssertEqual(filter.process(classicClaude(.working, at: 10, starts: true))?.beginsTurn, true,
+                       "a turn the mod could not observe")
         XCTAssertTrue(filter.restorationReports.isEmpty, "the classic prompt replaced the observed turn")
         XCTAssertNil(filter.process(snapshot(.ready, 3, at: 8, turn: "old")),
                      "the old turn's interruption, resent late but dated when it was taken")
@@ -250,6 +251,23 @@ final class AgentReportFilterTests: XCTestCase {
         XCTAssertEqual(filter.process(snapshot(.awaitingInput, 2, at: 3))?.activity, .awaitingInput, "the turn is still observed")
         XCTAssertEqual(filter.process(.init(agent: "claude", activity: .ready, sessionID: "cleared", capturedAt: 4))?.sessionID,
                        "cleared", "another conversation still starts")
+    }
+
+    func testAClassicPromptReplacingAnObservedTurnIsWhatReattachRestores() {
+        var host = AgentReportFilter()
+        XCTAssertNotNil(host.process(snapshot(.working, 1, at: 1, turn: "old", starts: true)))
+        // The mod cannot observe the next turn; only the classic prompt reports it.
+        let prompt = host.process(classicClaude(.working, at: 5, starts: true))
+        XCTAssertEqual(prompt?.beginsTurn, true, "a new turn is never dropped as a repeat, so the host keeps it as its latest state")
+        XCTAssertTrue(host.restorationReports.isEmpty, "the old observed turn is not restored")
+
+        // The session host restores its latest accepted report when the filter has nothing pending.
+        var restored = AgentReportFilter()
+        for report in host.restorationReports.isEmpty ? [prompt].compactMap({ $0 }) : host.restorationReports {
+            _ = restored.process(report)
+        }
+        XCTAssertEqual(restored.process(classicClaude(.awaitingInput, at: 6))?.activity, .awaitingInput,
+                       "classic hooks drive the restored pane")
     }
 
     func testAnotherConversationsSnapshotStartsItsOwnTurn() {
