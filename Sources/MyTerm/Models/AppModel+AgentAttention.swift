@@ -16,7 +16,12 @@ extension AppModel {
               let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else {
             return nil
         }
-        return AgentActivity.mostUrgent(of: workspace.allTabs.compactMap { agentAttention[$0.id] })
+        return AgentActivity.mostUrgent(of: workspace.allTabs.compactMap { tab in
+            let activity = agentAttention[tab.id]
+            // Opening the workspace is the row's way of reading a finished turn. The tab behind
+            // another one keeps its own marker until the user opens that tab.
+            return activity == .finished && rowAcknowledgedFinishedTabs.contains(tab.id) ? nil : activity
+        })
     }
 
     func recordAgentActivity(
@@ -47,6 +52,11 @@ extension AppModel {
         // Setting nil removes the entry, which is how a read tab loses its cook. A session that
         // only started, or has ended, has no cook to show and clears the tab the same way.
         let shown: AgentActivity? = report.activity.showsCook ? report.activity : nil
+        // A replayed finished state is old news for a row the user already opened; anything else
+        // is a real change, so the tab counts for the row again.
+        if !(isRestoration && report.activity == .finished) {
+            rowAcknowledgedFinishedTabs.remove(tabID)
+        }
         if isRestoration {
             // The helper remembers process state, not which user already read its last turn.
             // Reconstruct questions/working state without manufacturing a fresh inbox event.
@@ -95,6 +105,13 @@ extension AppModel {
         for group in workspace.orderedGroups where isPaneOnScreen(group.id, in: workspaceID) {
             markAsRead(tabID: group.selectedTabID)
         }
+        // The row has only been seen when MyTerm is in front. Coming to the front runs this again.
+        guard isApplicationActive() else { return }
+        var rowChanged = false
+        for tab in workspace.allTabs where agentAttention[tab.id] == .finished {
+            if rowAcknowledgedFinishedTabs.insert(tab.id).inserted { rowChanged = true }
+        }
+        if rowChanged { companionHost.workspaceDidChange() }
     }
 
     func markVisibleTabsAsRead() {
@@ -113,6 +130,7 @@ extension AppModel {
     func forgetAgentAttention(forTab tabID: TabID) {
         updateAgentInbox { $0.markRead(tabID: tabID) }
         setIfChanged(\.agentAttention, forTab: tabID, to: nil)
+        if rowAcknowledgedFinishedTabs.contains(tabID) { rowAcknowledgedFinishedTabs.remove(tabID) }
     }
 
     /// Brings a tab forward, for a banner the user clicked.

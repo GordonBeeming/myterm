@@ -184,6 +184,28 @@ final class AgentHookCommandTests: XCTestCase {
         XCTAssertEqual(waiting.turnID, ended.turnID)
         XCTAssertEqual(ended.sessionID, "conversation")
         XCTAssertEqual(ended.workingDirectory?.path, "/tmp/a project")
+        XCTAssertNil(ended.observerSequence, "an older mod sends no sequence")
+
+        let snapshot = try XCTUnwrap(report(in: run(stdin: "", rawMode: "observer",
+                                                   rawArguments: ["waiting"] + arguments + ["", "12"])))
+        XCTAssertEqual(snapshot.activity, .awaitingInput)
+        XCTAssertNil(snapshot.toolCallID)
+        XCTAssertEqual(snapshot.observerSequence, 12)
+        XCTAssertEqual(snapshot.turnID, ended.turnID)
+        let working = try XCTUnwrap(report(in: run(stdin: "", rawMode: "observer",
+                                                  rawArguments: ["working"] + arguments + ["", "13"])))
+        XCTAssertEqual(working.activity, .working)
+        XCTAssertFalse(working.beginsTurn)
+        XCTAssertEqual(working.observerSequence, 13)
+        XCTAssertNotNil(working.capturedAt)
+
+        // A resent snapshot is dated from when the mod took it, on the hooks' monotonic clock.
+        let takenAt = String(Int64((Date().timeIntervalSince1970 - 30) * 1000))
+        let resent = try XCTUnwrap(report(in: run(stdin: "", environment: ["MYTERM_PANE_ID": "pane", "MYTERM_OBSERVER_TAKEN_AT_MS": takenAt],
+                                                 rawMode: "observer", rawArguments: ["working"] + arguments + ["", "14"])))
+        let age = try XCTUnwrap(working.capturedAt) - XCTUnwrap(resent.capturedAt)
+        XCTAssertGreaterThan(age, 25, "taken thirty seconds before the fresh report")
+        XCTAssertLessThan(age, 40)
     }
 
     func testAnAbsoluteClientPathReportsItsLauncherWithoutTheShim() throws {
@@ -286,6 +308,24 @@ final class AgentHookCommandTests: XCTestCase {
         XCTAssertEqual(report.sessionID, "abc", "the payload is read once, and the identifier comes off the same read")
     }
 
+    func testClaudeNotificationTypeDecidesWhetherAQuestionIsWaiting() throws {
+        let notification = try XCTUnwrap(AgentHookTarget.claude.events.first { $0.name == "Notification" })
+        for (type, message, reports) in [
+            ("idle_prompt", "Claude has been idle for a while", false),
+            ("idle_prompt", "Claude needs your permission to use Bash", false),
+            ("permission_prompt", "Claude is waiting for your input", true),
+            ("elicitation_dialog", "Claude is waiting for your input", true),
+            ("auth_success", "Signed in", false),
+        ] {
+            try? FileManager.default.removeItem(at: output)
+            let written = try run(
+                notification.activity,
+                stdin: #"{"session_id":"abc","hook_event_name":"Notification","notification_type":"\#(type)","message":"\#(message)"}"#
+            )
+            XCTAssertEqual(report(in: written)?.activity == .awaitingInput, reports, "\(type): \(message)")
+        }
+    }
+
     func testAPayloadWithNoSessionStillReportsTheEvent() throws {
         let written = try run(.awaitingInput, stdin: "{}")
         let report = try XCTUnwrap(report(in: written))
@@ -319,6 +359,57 @@ final class AgentHookCommandTests: XCTestCase {
             #"{"sessionId":"child","subagentType":"explorer"}"#), "")
         XCTAssertEqual(try run(.finished, stdin: #"{"sessionId":"grok-session"}"#,
             environment: ["MYTERM_PANE_ID": "pane", "GROK_HOOK_EVENT": "Stop"]), "")
+    }
+
+    func testMyTermClaudeLoadsTheModOnlyWhenThePaneDidNotAlready() throws {
+        let fake = directory.appending(path: "bin/claude")
+        try "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MYTERM_ARGS_FILE\"\n".write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appending(path: "Resources")
+        let arguments = directory.appending(path: "claude-arguments")
+        func launch(_ extra: [String: String]) throws -> [String] {
+            try? FileManager.default.removeItem(at: arguments)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [resources.appending(path: "myterm-claude").path, "--resume"]
+            var env = ["PATH": directory.appending(path: "bin").path + ":/usr/bin:/bin", "MYTERM_ARGS_FILE": arguments.path,
+                       "MYTERM_PANE_ID": "pane", "MYTERM_RESOURCE_DIR": resources.path]
+            env.merge(extra) { $1 }
+            process.environment = env
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            return try String(contentsOf: arguments, encoding: .utf8).split(separator: "\n").map(String.init)
+        }
+        let old = try launch([:])
+        XCTAssertEqual(old.first, "--plugin-dir")
+        XCTAssertTrue(try XCTUnwrap(old.dropFirst().first).contains("/myterm-claude-activity-"))
+        XCTAssertFalse(try XCTUnwrap(old.dropFirst().first).hasPrefix(resources.path), "the mod is loaded from outside the signed bundle")
+        XCTAssertEqual(old.last, "--resume")
+        let staged = directory.appending(path: "elsewhere/myterm-claude-activity-" + String(repeating: "a", count: 64))
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+        XCTAssertEqual(try launch(["CLAUDE_CODE_PLUGIN_DIRS": "/own:" + staged.path]), ["--resume"])
+        let stale = "/gone/myterm-claude-activity-" + String(repeating: "b", count: 64)
+        let custom = directory.appending(path: "plugins/myterm-claude-activity-custom")
+        try FileManager.default.createDirectory(at: custom, withIntermediateDirectories: true)
+        let uppercase = directory.appending(path: "plugins/myterm-claude-activity-" + String(repeating: "A", count: 64))
+        try FileManager.default.createDirectory(at: uppercase, withIntermediateDirectories: true)
+        for unrelated in [stale, custom.path, uppercase.path, "/own/myterm-claude-activity"] {
+            XCTAssertEqual(try launch(["CLAUDE_CODE_PLUGIN_DIRS": unrelated]).first, "--plugin-dir",
+                           "\(unrelated) is not a loaded copy of the mod")
+        }
+        XCTAssertEqual(try launch(["MYTERM_PANE_ID": ""]), ["--resume"])
+    }
+
+    func testGrokPermissionNotificationsCarryACaptureTimeLikeToolStarts() throws {
+        let permission = try XCTUnwrap(report(in: run(.awaitingInput, agent: "grok", stdin:
+            #"{"sessionId":"session","hookEventName":"notification","notificationType":"permission_prompt"}"#)))
+        XCTAssertNotNil(permission.capturedAt)
+        try FileManager.default.removeItem(at: output)
+        let start = try XCTUnwrap(report(in: run(.working, agent: "grok", stdin:
+            #"{"sessionId":"session","hookEventName":"pre_tool_use"}"#)))
+        XCTAssertGreaterThan(try XCTUnwrap(start.capturedAt), try XCTUnwrap(permission.capturedAt))
     }
 
     func testGrokNativeEventNamesStartTurnsAndQuestionCompletionMatchesItsNotification() throws {

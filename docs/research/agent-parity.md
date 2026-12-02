@@ -92,3 +92,28 @@ Existing terminal hosts continue using their previous executable and do not reta
 The complete desktop suite passed with four workers: 1,090 XCTest cases and 19 Swift Testing cases. The initial unbounded parallel run hit two existing terminal-host stress failures; both passed in isolation and in subsequent bounded full-suite runs. Production bundle verification, lint, shell integration, services, remote protocol and browser checks passed locally. The local companion build completed but its simulator runner could not launch; the original PR head passed all three simulator jobs on CI's pinned runtime. The review-fix head is checked by CI again before merge.
 
 Targeted coverage includes a real helper retained across three detach/reattach cycles, with two native waits completed in reverse order. Independent review verified the event-correlation, capture-ordering and structured-title fixes.
+
+
+## Wait clearing on the next progress (2 December 2026 AEST)
+
+Rechecked on Codex 0.170.0, Grok 2.0.5 (public 1.0.96) and Antigravity 1.5.9. The earlier sections used Antigravity 1.4.12 and Grok 1.0.70. Hook definitions are unchanged, so users do not re-approve anything; the shipped script, `myterm-agent-normalize.js` and `AgentReportFilter` changed. Fixtures live in `Tests/Fixtures/agent-hooks/<agent>/`, and each states whether it was captured live.
+
+The live loop ran each CLI in an expect-driven pseudoterminal against a fake resource directory whose hook only appended its arguments and stdin to a log. Codex ran in an isolated `CODEX_HOME` with only the MyTerm hooks, `approvals_reviewer = "user"` and a read-only sandbox, so commands that write needed approval.
+
+### Codex 0.170.0 (live)
+
+- Permission approved: `SessionStart`, `UserPromptSubmit`, `PermissionRequest` (`tool_name` `Bash`, input has `command` plus an approval `description`, no `tool_use_id`), `PostToolUse` (`tool_use_id` `exec-...`, input has only `command`), `Stop`.
+- Permission denied by another `PermissionRequest` hook: `PermissionRequest`, then a `PostToolUse` for a different command (the agent's fallback). The denied command never gets a `PostToolUse`, so a wait keyed to its input never clears. This stays waiting until `Stop`: Codex sends no tool starts, so a different command finishing cannot be told apart from one already running when the dialog opened, and the pane must never show working while a dialog may be open. Known limit.
+- "No, and tell Codex what to do differently": `Interrupt` hook only. It already maps to ready.
+- Two parallel commands each needing approval: two `PermissionRequest` hooks about 60 ms apart; dialogs are shown one after the other; one `PostToolUse` per command.
+- `request_user_input` is asynchronous here: only `PostToolUse` with `tool_name` `request_user_input_async`, which the script ignores, so no question wait is raised.
+- The installed registration sends `PreToolUse` to MyTerm only for `^request_user_input$`. Other tools' `PreToolUse` never reaches the script, so a finished tool (`PostToolUse`, which has no matcher) is the only progress signal.
+
+### Antigravity 1.5.9 (live)
+
+- Interactive sign-in expired during the run, so permission dialogs could not be driven; the interactive session was in auto mode and ran its command without a dialog. Print mode auto-denies a command that needs a permission, without any hook. Permission waits therefore still rest on the documented `tool_confirmation_pending` and `agent_state` `reviewing` snapshots.
+- Question (print mode): `PreInvocation` (`invocationNum` 0), `PreToolUse` `ask_question`, `PostToolUse` `ask_question` (no `invocationNum`), `PreInvocation` (`invocationNum` 1), `Stop`. A tool hook's `invocationNum` is no longer treated as a work start; `PreInvocation` is.
+
+### Grok 2.0.5 (not live)
+
+Not signed in (`grok login` needs a browser), so no session could run. The question tool name `ask_user_question` is confirmed in the 2.0.5 binary. The Grok fixtures are written from the documented schema and say so. Live permission dialogs remain unverified.

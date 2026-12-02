@@ -1,0 +1,157 @@
+{
+  "agent": "antigravity",
+  "events": [
+    {
+      "hookArgs": [
+        "antigravity",
+        "ready"
+      ],
+      "payload": {
+        "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/99fa0c30-1943-47a7-b387-1eb819992da1",
+        "conversationId": "99fa0c30-1943-47a7-b387-1eb819992da1",
+        "cwd": "/work/project",
+        "hookEventName": "SessionStart",
+        "lastUserInput": "Run this exact shell command and nothing else: touch approved.txt && sleep 3 && echo done-approve",
+        "modelName": "gemini-4-hydrogen-low",
+        "transcriptPath": "/transcript.jsonl",
+        "workspacePaths": [
+          "/work/project"
+        ]
+      }
+    },
+    {
+      "hookArgs": [
+        "antigravity",
+        "working"
+      ],
+      "payload": {
+        "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/99fa0c30-1943-47a7-b387-1eb819992da1",
+        "conversationId": "99fa0c30-1943-47a7-b387-1eb819992da1",
+        "cwd": "/work/project",
+        "hookEventName": "PreInvocation",
+        "initialNumSteps": 1,
+        "invocationNum": 0,
+        "lastUserInput": "Run this exact shell command and nothing else: touch approved.txt && sleep 3 && echo done-approve",
+        "modelName": "gemini-4-hydrogen-low",
+        "transcriptPath": "/transcript.jsonl",
+        "workspacePaths": [
+          "/work/project"
+        ]
+      }
+    },
+    {
+      "hookArgs": [
+        "antigravity",
+        "finished"
+      ],
+      "payload": {
+        "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/99fa0c30-1943-47a7-b387-1eb819992da1",
+        "continuationActive": false,
+        "conversationId": "99fa0c30-1943-47a7-b387-1eb819992da1",
+        "cwd": "/work/project",
+        "error": "",
+        "executionNum": 0,
+        "fullyIdle": true,
+        "hookEventName": "Stop",
+        "lastUserInput": "Run this exact shell command and nothing else: touch approved.txt && sleep 3 && echo done-approve",
+        "modelName": "gemini-4-hydrogen-low",
+        "terminationReason": "NO_TOOL_CALL",
+        "transcriptPath": "/transcript.jsonl",
+        "workspacePaths": [
+          "/work/project"
+        ]
+      }
+    }
+  ],
+  "scenario": "a tool run without hook-visible tool events: hooks plus status snapshots",
+  "source": "agy 1.5.9 live capture (interactive TUI, auto mode so no permission dialog appeared)",
+  "statusSnapshots": [
+    {
+      "hookArgs": [
+        "antigravity",
+        "status"
+      ],
+      "payload": {
+        "agent_state": "working",
+        "context_window": {
+          "context_window_size": 1048576,
+          "current_usage": null,
+          "remaining_percentage": 100,
+          "total_input_tokens": 0,
+          "total_output_tokens": 0,
+          "used_percentage": 0
+        },
+        "conversation_id": "99fa0c30-1943-47a7-b387-1eb819992da1",
+        "cwd": "/work/project",
+        "cycle_mode": "auto",
+        "exceeds_200k_tokens": null,
+        "model": {
+          "display_name": "Gemini 4 Hydrogen (Low)",
+          "effort": "low",
+          "id": "Gemini 4 Hydrogen (Low)"
+        },
+        "product": "antigravity",
+        "sandbox": {
+          "enabled": false
+        },
+        "session_id": "99fa0c30-1943-47a7-b387-1eb819992da1",
+        "terminal_width": 130,
+        "transcript_path": "/transcript.jsonl",
+        "vcs": {
+          "type": "git"
+        },
+        "version": "1.5.9",
+        "workspace": {
+          "current_dir": "/work/project",
+          "project_dir": "/work/project"
+        }
+      }
+    },
+    {
+      "hookArgs": [
+        "antigravity",
+        "status"
+      ],
+      "payload": {
+        "agent_state": "idle",
+        "context_window": {
+          "context_window_size": 1048576,
+          "current_usage": {
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 11005,
+            "input_tokens": 2331,
+            "output_tokens": 79
+          },
+          "remaining_percentage": 98.22015762329102,
+          "total_input_tokens": 18663,
+          "total_output_tokens": 265,
+          "used_percentage": 1.7798423767089844
+        },
+        "conversation_id": "99fa0c30-1943-47a7-b387-1eb819992da1",
+        "cwd": "/work/project",
+        "cycle_mode": "auto",
+        "exceeds_200k_tokens": false,
+        "model": {
+          "display_name": "Gemini 4 Hydrogen (Low)",
+          "effort": "low",
+          "id": "Gemini 4 Hydrogen (Low)"
+        },
+        "product": "antigravity",
+        "sandbox": {
+          "enabled": false
+        },
+        "session_id": "99fa0c30-1943-47a7-b387-1eb819992da1",
+        "terminal_width": 130,
+        "transcript_path": "/transcript.jsonl",
+        "vcs": {
+          "type": "git"
+        },
+        "version": "1.5.9",
+        "workspace": {
+          "current_dir": "/work/project",
+          "project_dir": "/work/project"
+        }
+      }
+    }
+  ]
+}

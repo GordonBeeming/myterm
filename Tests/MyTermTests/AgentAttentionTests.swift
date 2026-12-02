@@ -87,6 +87,103 @@ final class AgentAttentionTests: XCTestCase {
         XCTAssertEqual(model.agentAttention(forWorkspace: workspace.id), .awaitingInput)
     }
 
+    func testFocusingASplitPaneMarksItsFinishedTabRead() throws {
+        let harness = try makeHarness()
+        let model = harness.model
+        let workspaceID = model.store.selectedWorkspaceID
+        let firstGroupID = model.selectedWorkspace.focusedTabGroupID
+        let firstTab = try XCTUnwrap(model.selectedTab)
+        let firstSessionID = try XCTUnwrap(firstTab.terminalSession?.id)
+        model.splitFocusedTerminal(orientation: .horizontal)
+
+        // Arrives while the app is behind another, so the pane being on screen has not read it.
+        harness.isApplicationActive = false
+        harness.record(.finished, workspaceID: workspaceID, tabGroupID: firstGroupID, tabID: firstTab.id)
+        XCTAssertEqual(model.agentAttention(forTab: firstTab.id), .finished)
+
+        model.terminalDidBecomeFirstResponder(
+            workspaceID: workspaceID, tabGroupID: firstGroupID, tabID: firstTab.id, sessionID: firstSessionID
+        )
+        XCTAssertEqual(model.agentAttention(forTab: firstTab.id), .finished, "A background app has not been looked at")
+
+        harness.isApplicationActive = true
+        model.splitFocusedTerminal(orientation: .horizontal)
+        model.terminalDidBecomeFirstResponder(
+            workspaceID: workspaceID, tabGroupID: firstGroupID, tabID: firstTab.id, sessionID: firstSessionID
+        )
+        XCTAssertNil(model.agentAttention(forTab: firstTab.id))
+    }
+
+    func testOpeningAWorkspaceClearsItsRowButHiddenTabsKeepTheirOwnMarker() throws {
+        let harness = try makeHarness()
+        let model = harness.model
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.orderedGroups.first)
+        let hiddenTabID = group.selectedTabID
+        model.createTerminalTab()
+        let frontTabID = try XCTUnwrap(model.selectedWorkspace.orderedGroups.first?.selectedTabID)
+        model.createWorkspace()
+
+        harness.record(.finished, workspaceID: workspace.id, tabGroupID: group.id, tabID: hiddenTabID)
+        XCTAssertEqual(model.agentAttention(forWorkspace: workspace.id), .finished)
+
+        model.selectWorkspace(workspace.id)
+        XCTAssertNil(model.agentAttention(forWorkspace: workspace.id), "The row has shown it")
+        XCTAssertEqual(model.agentAttention(forTab: hiddenTabID), .finished, "The tab still waits to be opened")
+
+        harness.record(.finished, workspaceID: workspace.id, tabGroupID: group.id, tabID: hiddenTabID)
+        XCTAssertEqual(model.agentAttention(forTab: hiddenTabID), .finished)
+        model.createWorkspace()
+        harness.record(.finished, workspaceID: workspace.id, tabGroupID: group.id, tabID: hiddenTabID)
+        XCTAssertEqual(model.agentAttention(forWorkspace: workspace.id), .finished, "A new report counts again")
+        _ = frontTabID
+    }
+
+    func testABackgroundWorkspaceSwitchLeavesTheRowLitUntilMyTermIsInFront() throws {
+        let harness = try makeHarness()
+        let model = harness.model
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.orderedGroups.first)
+        let hiddenTabID = group.selectedTabID
+        model.createTerminalTab()
+        model.createWorkspace()
+        harness.record(.finished, workspaceID: workspace.id, tabGroupID: group.id, tabID: hiddenTabID)
+
+        harness.isApplicationActive = false
+        model.selectWorkspace(workspace.id)
+        XCTAssertEqual(model.agentAttention(forWorkspace: workspace.id), .finished, "nobody has seen the row yet")
+
+        harness.isApplicationActive = true
+        model.markVisibleTabsAsRead()
+        XCTAssertNil(model.agentAttention(forWorkspace: workspace.id), "coming to MyTerm shows it")
+        XCTAssertEqual(model.agentAttention(forTab: hiddenTabID), .finished)
+    }
+
+    func testReplayedFinishedStateDoesNotRelightAnOpenedRow() throws {
+        let harness = try makeHarness()
+        let model = harness.model
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.orderedGroups.first)
+        let hiddenTabID = group.selectedTabID
+        model.createTerminalTab()
+        model.createWorkspace()
+
+        harness.record(.finished, workspaceID: workspace.id, tabGroupID: group.id, tabID: hiddenTabID)
+        model.selectWorkspace(workspace.id)
+        model.createWorkspace()
+        XCTAssertNil(model.agentAttention(forWorkspace: workspace.id))
+
+        model.recordAgentActivity(
+            AgentActivityReport(agent: "claude", activity: .finished),
+            workspaceID: workspace.id,
+            tabGroupID: group.id,
+            tabID: hiddenTabID,
+            isRestoration: true
+        )
+        XCTAssertEqual(model.agentAttention(forTab: hiddenTabID), .finished)
+        XCTAssertNil(model.agentAttention(forWorkspace: workspace.id), "A replay is not news")
+    }
+
     func testClosingAMarkedTabForgetsIt() throws {
         let harness = try makeHarness()
         let model = harness.model

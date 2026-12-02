@@ -51,7 +51,10 @@ function run(args) {
         result.session_id = p.conversationId || p.conversation_id || p.session_id;
         result.cwd = p.cwd || (Array.isArray(p.workspacePaths) ? p.workspacePaths[0] : undefined);
         result.session_title = p.conversation_title;
-        result.work_start = activity !== 'status' && Object.prototype.hasOwnProperty.call(p, 'invocationNum');
+        // Only the invocation hook starts work. A tool hook can carry the invocation number
+        // of the step it belongs to, and counting that as a start would refuse to clear the
+        // wait that tool's own completion is there to resolve.
+        result.work_start = activity !== 'status' && !p.toolCall && Object.prototype.hasOwnProperty.call(p, 'invocationNum');
         if (activity === 'finished' && p.fullyIdle === false) activity = 'working';
         if (activity === 'status') {
             result.snapshot = true;

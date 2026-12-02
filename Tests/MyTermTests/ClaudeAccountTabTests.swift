@@ -207,6 +207,85 @@ final class ClaudeAccountTabTests: XCTestCase {
         XCTAssertEqual(model.claudeAccount(forTab: group.selectedTabID)?.configuration, .directory(first))
     }
 
+    func testADroppedReportFromAnotherConversationKeepsTheRecoverySessionAndAccount() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-claude-account-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let engine = AccountEngine()
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory.appending(path: "support", directoryHint: .isDirectory),
+            terminalEngine: engine,
+            startsTerminalProcesses: true
+        )
+        let home = directory.appending(path: "home", directoryHint: .isDirectory)
+        model.claudeAccountHome = home
+        let current = home.appending(path: ".claude-accounts/current", directoryHint: .isDirectory)
+        let other = home.appending(path: ".claude-accounts/other", directoryHint: .isDirectory)
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.focusedTabGroup)
+        let session = try XCTUnwrap(engine.sessions.first)
+        session.activeForegroundProcessName = "claude"
+        func saved() -> AgentSessionHandle? {
+            model.tab(workspaceID: workspace.id, tabGroupID: group.id, tabID: group.selectedTabID)?.terminalSession?.agentSession
+        }
+
+        session.emit(.agentActivity(AgentActivityReport(
+            agent: "claude", activity: .working, sessionID: "current", turnID: "turn", beginsTurn: true, capturedAt: 10,
+            claudeConfiguration: .directory(current), isNativeClaudeEvent: true, observerSequence: 1)))
+        XCTAssertEqual(saved()?.sessionID, "current")
+
+        // A straggler from a conversation this pane never recorded: the observed turn drops it.
+        session.emit(.agentActivity(AgentActivityReport(
+            agent: "claude", activity: .awaitingInput, sessionID: "straggler", capturedAt: 11,
+            claudeConfiguration: .directory(other))))
+        XCTAssertEqual(saved()?.sessionID, "current", "a dropped report never moves the pane to another conversation")
+        XCTAssertEqual(model.claudeAccount(forTab: group.selectedTabID)?.configuration, .directory(current))
+
+        session.emit(.agentActivity(AgentActivityReport(
+            agent: "claude", activity: .awaitingInput, sessionID: "current", turnID: "turn", capturedAt: 12,
+            claudeConfiguration: .directory(current), isNativeClaudeEvent: true, observerSequence: 2)))
+        XCTAssertEqual(model.agentAttention[group.selectedTabID], .awaitingInput, "the current conversation still reports")
+        XCTAssertEqual(saved()?.sessionID, "current")
+    }
+
+    func testADroppedRepeatThatNamesItsAccountUpdatesTheSavedConversation() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-claude-account-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let engine = AccountEngine()
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory.appending(path: "support", directoryHint: .isDirectory),
+            terminalEngine: engine,
+            startsTerminalProcesses: true
+        )
+        let home = directory.appending(path: "home", directoryHint: .isDirectory)
+        model.claudeAccountHome = home
+        let work = home.appending(path: ".claude-accounts/work", directoryHint: .isDirectory)
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.focusedTabGroup)
+        let session = try XCTUnwrap(engine.sessions.first)
+        session.activeForegroundProcessName = "claude"
+        func saved() -> AgentSessionHandle? {
+            model.tab(workspaceID: workspace.id, tabGroupID: group.id, tabID: group.selectedTabID)?.terminalSession?.agentSession
+        }
+
+        session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .working, sessionID: "abc",
+                                                        beginsTurn: true, capturedAt: 1)))
+        XCTAssertEqual(saved()?.sessionID, "abc")
+        XCTAssertNil(saved()?.claudeConfiguration)
+
+        // The same prompt again, now naming the account: the filter drops it as a repeat.
+        session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .working, sessionID: "abc",
+                                                        beginsTurn: true, capturedAt: 1, claudeConfiguration: .directory(work))))
+        XCTAssertEqual(saved()?.sessionID, "abc")
+        XCTAssertEqual(saved()?.claudeConfiguration, .directory(work), "recovery resumes under the account the hook named")
+        XCTAssertEqual(model.agentAttention[group.selectedTabID], .working)
+    }
+
     private func makeModel() throws -> (AppModel, URL) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("myterm-claude-account-\(UUID().uuidString)", isDirectory: true)

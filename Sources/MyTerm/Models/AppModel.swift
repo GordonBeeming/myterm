@@ -83,6 +83,9 @@ final class AppModel {
     /// What each tab's agent is doing. A tab with nothing to say is simply absent.
     /// Runtime only: an indicator that survived a relaunch would point at work the user has moved on from.
     var agentAttention: [TabID: AgentActivity] = [:]
+    /// Tabs whose finished turn the workspace row has already shown. The tab keeps its own marker;
+    /// only the row stops counting it.
+    var rowAcknowledgedFinishedTabs: Set<TabID> = []
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
     /// Runtime only: it says what is running now, which is the one thing a saved handle cannot say.
     var liveAgentTabs: [TabID: String] = [:]
@@ -2084,11 +2087,13 @@ final class AppModel {
             && workspace.focusedTabGroupID == tabGroupID
             && workspace.group(id: tabGroupID)?.selectedTabID == tabID
         if alreadyFocused {
+            if isApplicationActive() { markAsRead(tabID: tabID) }
             if focusContent { self.focusContent(of: locatedTab) }
             return
         }
         perform {
-            if store.selectedWorkspaceID != workspaceID {
+            let switchesWorkspace = store.selectedWorkspaceID != workspaceID
+            if switchesWorkspace {
                 try store.selectWorkspace(workspaceID)
             }
             try store.focusPane(
@@ -2098,6 +2103,10 @@ final class AppModel {
                 paneID: paneID
             )
             restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: tabGroupID)
+            if isApplicationActive() {
+                if switchesWorkspace { markVisibleTabsAsRead(in: workspaceID) }
+                markAsRead(tabID: tabID)
+            }
             if focusContent,
                let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID) {
                 self.focusContent(of: tab)
@@ -3141,7 +3150,29 @@ final class AppModel {
                isReportOfALeftConversation(report, tabID: tabID, in: terminal) {
                 return
             }
-            guard let accepted = nativeAgentReportFilters[tabID, default: AgentReportFilter()].process(report) else { return }
+            guard let accepted = nativeAgentReportFilters[tabID, default: AgentReportFilter()].process(report) else {
+                // A dropped report is a repeat or a straggler, so it never changes which conversation
+                // the pane holds. A repeat from the conversation it does hold still says which
+                // account that Claude signed in with.
+                if report.agent == AgentIdentity.claude.rawValue, report.activity != .exited,
+                   report.claudeConfiguration != nil, let reportedSession = report.sessionID,
+                   let saved = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?
+                       .terminalSession?.agentSession,
+                   saved.agent == report.agent, saved.sessionID == reportedSession {
+                    recordClaudeAccount(report, tabID: tabID)
+                    // An account the hook itself named, not one looked up from the process, is
+                    // what recovery should resume under.
+                    if let confirmed = incomingReport.claudeConfiguration, saved.claudeConfiguration != confirmed,
+                       let updated = AgentSessionHandle(agent: saved.agent, sessionID: saved.sessionID,
+                                                        workingDirectory: saved.workingDirectory,
+                                                        codexLauncher: saved.codexLauncher,
+                                                        claudeConfiguration: confirmed) {
+                        updateAgentSession(updated, workspaceID: workspaceID, tabGroupID: tabGroupID,
+                                           tabID: tabID, current: saved)
+                    }
+                }
+                return
+            }
             report = accepted
             recordAgentActivity(
                 report,
