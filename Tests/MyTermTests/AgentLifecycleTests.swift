@@ -675,6 +675,17 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.session.restoreCommands.last?.directory, agentDirectory.standardizedFileURL)
     }
 
+    func testOnlyAConversationStartingRearmsAFinishedCommand() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        XCTAssertEqual(fixture.session.rearmed.last, true, "the agent started a conversation")
+
+        // A setting change only reports what the app already holds.
+        fixture.model.updateGlobalSettings { $0.fontSize += 1 }
+        XCTAssertEqual(fixture.session.rearmed.last, false)
+    }
+
     func testTheServerForgetsTheResumeCommandWhenTheConversationEnds() throws {
         let fixture = try makeFixture(isActive: false)
         fixture.session.activeForegroundProcessName = "claude"
@@ -1007,7 +1018,9 @@ private final class CapturingSession: TerminalProcessSession {
     func emit(_ event: TerminalSessionEvent) { onEvent?(event) }
 
     private(set) var restoreCommands: [(command: String?, directory: URL?)] = []
-    func setRestoreCommand(_ command: String?, directory: URL?) {
+    private(set) var rearmed: [Bool] = []
+    func setRestoreCommand(_ command: String?, directory: URL?, rearms: Bool) {
         restoreCommands.append((command, directory))
+        rearmed.append(rearms)
     }
 }

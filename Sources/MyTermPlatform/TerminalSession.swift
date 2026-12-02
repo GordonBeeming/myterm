@@ -39,11 +39,18 @@ public protocol TerminalProcessSession: AnyObject {
     /// Tells the engine what to run in this pane's folder if its shell is lost and has to be
     /// started again, such as after a restart. Nil clears it. Engines that cannot restart a lost
     /// shell on their own ignore it.
-    func setRestoreCommand(_ command: String?, directory: URL?)
+    ///
+    /// `rearms` says the command comes from a decision just made, such as the agent starting a
+    /// conversation, so it may run again even if the same command already ran to a clean finish.
+    func setRestoreCommand(_ command: String?, directory: URL?, rearms: Bool)
 }
 
 public extension TerminalProcessSession {
-    func setRestoreCommand(_ command: String?, directory: URL?) {}
+    func setRestoreCommand(_ command: String?, directory: URL?, rearms: Bool) {}
+
+    func setRestoreCommand(_ command: String?, directory: URL?) {
+        setRestoreCommand(command, directory: directory, rearms: false)
+    }
 }
 
 public struct TerminalRemoteOutput: Equatable, Sendable {

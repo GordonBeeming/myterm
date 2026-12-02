@@ -268,6 +268,11 @@ struct MacServerSupervisor {
         try MacServerFiles.check(state, owner: uid, type: S_IFDIR, forbidden: 0o077)
         try checkCredentials(in: state, server: executable, fileKeysAllowed: fileKeysAllowed)
         try MacServerFiles.directory(socket.deletingLastPathComponent(), owner: uid, group: getegid())
+        // A foreground run is not started from a plist, so it has no environment of its own. Saved
+        // panes still have to outlive a restart. A plist that set the variable keeps its value.
+        guard setenv("MYTERM_RESTORE_DIRECTORY", state.appendingPathComponent("restore").path, 0) == 0 else {
+            throw MacServerFiles.system("choose where saved panes are kept")
+        }
         if role == .frontend {
             guard setenv("MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER", "1", 1) == 0 else {
                 throw MacServerFiles.system("require the supervised session owner")

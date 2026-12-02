@@ -739,11 +739,11 @@ fn saved_state_keeps_only_harmless_environment_and_is_written_privately() -> io:
         &owner,
         &directory.0,
         "/bin/sh",
-        r#","AWS_SECRET_ACCESS_KEY":"hunter2","OPENAI_API_KEY":"sk-nope","MYTERM_PRIVATE_TOKEN":"nope","PATH":"/usr/bin:/bin","LC_ALL":"C""#,
+        r#","AWS_SECRET_ACCESS_KEY":"hunter2","OPENAI_API_KEY":"sk-nope","MYTERM_PRIVATE_TOKEN":"nope","PATH":"/usr/bin:/bin","LC_ALL":"C","LC_CUSTOM":"nope-lc","TERM_CUSTOM":"nope-term""#,
     )?;
     wait_for("the state file", || stored(&store).contains("sessions"));
     let saved = stored(&store);
-    for secret in ["hunter2", "sk-nope", "MYTERM_PRIVATE_TOKEN", "AWS_SECRET"] {
+    for secret in ["hunter2", "sk-nope", "MYTERM_PRIVATE_TOKEN", "AWS_SECRET", "LC_CUSTOM", "TERM_CUSTOM"] {
         assert!(!saved.contains(secret), "{secret} reached disk");
     }
     assert!(saved.contains("/usr/bin:/bin") && saved.contains("LC_ALL") && saved.contains("MYTERM_TEST"));
@@ -787,6 +787,7 @@ fn idle_shell(scripts: &Path) -> ShellState<'_> {
     ShellState {
         prompt_ready: true,
         foreground_idle: true,
+        input_idle: true,
         pid: std::process::id(),
         network: true,
         scripts: Some(scripts),
@@ -877,9 +878,23 @@ fn a_completed_command_is_not_accepted_again_and_the_client_is_told() -> io::Res
         );
     }
     assert!(!stored(&directory.0.join("restore.json")).contains("\"command\":"));
+    // An old request that merely repeats what the app remembers stays refused, even if it says
+    // it is deliberate, because it is older than the run that finished.
+    assert_eq!(
+        set_restore(&owner, r#"{"command":"echo x >> runs","revision":1,"rearm":true}"#)?,
+        b"Terminal restore saved",
+        "a request older than one already seen is ignored"
+    );
+    assert!(!stored(&directory.0.join("restore.json")).contains("\"command\":"));
+    // The person rejoining the same conversation later is a new run.
+    assert_eq!(
+        set_restore(&owner, r#"{"command":"echo x >> runs","revision":90,"rearm":true}"#)?,
+        b"Terminal restore saved"
+    );
+    assert!(stored(&directory.0.join("restore.json")).contains("echo x >> runs"));
     // A different conversation is a new decision.
     assert_eq!(
-        set_restore(&owner, r#"{"command":"echo other","revision":60}"#)?,
+        set_restore(&owner, r#"{"command":"echo other","revision":100}"#)?,
         b"Terminal restore saved"
     );
     assert!(stored(&directory.0.join("restore.json")).contains("echo other"));
@@ -1101,4 +1116,86 @@ fn a_shell_known_to_lack_the_startup_integration_is_reported_at_once() {
         .missing_integration(default)
         .is_some());
     assert!(spec(r#"{"shell":"/bin/unknown-shell"}"#).missing_integration(default).is_none());
+}
+
+#[test]
+fn interrupting_a_restored_agent_does_not_start_it_again() {
+    let directory = TestDirectory::new().expect("directory");
+    let timing = fast_timing();
+    let mut run = RestoreRun::new("agent".into(), None, "t4".into());
+    let shell = idle_shell(&directory.0);
+    let launcher = typed_launcher(&run.advance(&shell, &timing));
+    // Ctrl-C reaches the pane, then the agent exits non-zero well inside the early window.
+    run.cancel_injection();
+    fs::write(launcher.with_extension("status"), "130").expect("status");
+    assert!(run.advance(&shell, &timing).is_empty(), "no retry and no notice");
+    assert!(run.is_finished());
+}
+
+#[test]
+fn a_retry_waits_for_the_shell_to_be_idle_again() {
+    let directory = TestDirectory::new().expect("directory");
+    let mut timing = fast_timing();
+    timing.backoff = vec![Duration::from_millis(10)];
+    let mut run = RestoreRun::new("agent".into(), None, "t5".into());
+    let mut shell = idle_shell(&directory.0);
+    let launcher = typed_launcher(&run.advance(&shell, &timing));
+    fs::write(launcher.with_extension("status"), "1").expect("status");
+    assert!(run.advance(&shell, &timing).is_empty());
+    thread::sleep(Duration::from_millis(30));
+    shell.input_idle = false;
+    assert!(run.advance(&shell, &timing).is_empty(), "input is in flight");
+    shell.input_idle = true;
+    shell.foreground_idle = false;
+    assert!(run.advance(&shell, &timing).is_empty(), "something else is in front");
+    shell.foreground_idle = true;
+    assert!(matches!(run.advance(&shell, &timing).as_slice(), [Effect::Type(_)]));
+}
+
+#[test]
+fn the_launcher_checks_the_physical_folder_and_follows_a_symlink() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let real = directory.0.join("real");
+    fs::create_dir(&real)?;
+    let link = directory.0.join("link");
+    std::os::unix::fs::symlink(&real, &link)?;
+    let (_owner, _terminal) = restart_with_command(&directory, &link, "echo x >> runs", online())?;
+    wait_for("the command", || runs(&real, "runs") == 1);
+    Ok(())
+}
+
+#[test]
+fn a_close_marker_outlives_a_failed_save_and_no_replay_range_is_served() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TestDirectory::new()?;
+    let state = directory.0.join("state");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
+    }
+    let store = state.join("restore.json");
+    {
+        let owner = Owner::start(&directory.0, "first", &store, false)?;
+        let _terminal = launch(&owner, &directory.0)?;
+        wait_for("the session", || stored(&store).contains(&"47".repeat(16)));
+    }
+    // One pane was closed offline and another would be restored, and the state cannot be written.
+    let closed = state.join("closed");
+    fs::create_dir(&closed)?;
+    let marker = closed.join("49".repeat(16));
+    fs::write(&marker, "")?;
+    let before = stored(&store);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500))?;
+    let result = (|| -> io::Result<()> {
+        let owner = Owner::start(&directory.0, "second", &store, true)?;
+        let mut terminal = attach(&owner)?;
+        let (kind, _) = receive(&mut terminal)?;
+        assert_eq!(kind, END, "a range that could not be recorded must not be served");
+        Ok(())
+    })();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    result?;
+    assert!(marker.exists(), "the marker is only removed once the filtered state is saved");
+    assert_eq!(stored(&store), before, "the saved specs are untouched");
+    Ok(())
 }

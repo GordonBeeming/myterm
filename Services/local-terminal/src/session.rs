@@ -190,6 +190,22 @@ fn restorable_variable(name: &str) -> bool {
         "TMPDIR",
         "ZDOTDIR",
         "COLORTERM",
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "LC_ALL",
+        "LC_COLLATE",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "LC_ADDRESS",
+        "LC_IDENTIFICATION",
+        "LC_MEASUREMENT",
+        "LC_NAME",
+        "LC_PAPER",
+        "LC_TELEPHONE",
         "EDITOR",
         "VISUAL",
         "PAGER",
@@ -213,7 +229,7 @@ fn restorable_variable(name: &str) -> bool {
     if SECRET_WORDS.iter().any(|word| name.contains(word)) {
         return false;
     }
-    EXACT.contains(&name) || TESTING.contains(&name) || name.starts_with("LC_") || name.starts_with("TERM")
+    EXACT.contains(&name) || TESTING.contains(&name)
 }
 
 pub struct Shell {
