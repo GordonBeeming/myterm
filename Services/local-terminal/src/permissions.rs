@@ -5,7 +5,7 @@
 //! child of it) is the only way to report what a shell will actually get.
 
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -188,23 +188,48 @@ impl PendingCheck {
 /// repeated.
 pub(crate) fn begin_request(permission: u8) -> io::Result<()> {
     let name = flag(permission).ok_or_else(|| io::Error::other("Invalid permission request"))?;
+    begin_request_with(permission, || {
+        Command::new(std::env::current_exe()?)
+            .arg("--permission-request")
+            .arg(name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    })
+}
+
+/// The waiter thread starts before the child, so a failure to create the thread leaves no child
+/// to track and a failure to start the child leaves no thread waiting: either way the slot is
+/// released and the caller gets the error instead of a panic on the owner's event loop.
+fn begin_request_with(
+    permission: u8,
+    spawn_child: impl FnOnce() -> io::Result<Child>,
+) -> io::Result<()> {
     let Some(slot) = REQUESTS.claim(permission) else {
         return Ok(());
     };
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--permission-request")
-        .arg(name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let (send, receive) = mpsc::channel::<Child>();
     // Reap the child when the person answers; the owner never joins it.
-    std::thread::spawn(move || {
-        let _slot = slot;
-        if let Err(error) = child.wait() {
-            eprintln!("Could not wait for the permission request: {error}");
-        }
-    });
+    std::thread::Builder::new()
+        .name("permission-request".into())
+        .spawn(move || {
+            let _slot = slot;
+            // A closed channel means the child never started.
+            let Ok(mut child) = receive.recv() else {
+                return;
+            };
+            if let Err(error) = child.wait() {
+                eprintln!("Could not wait for the permission request: {error}");
+            }
+        })?;
+    let child = spawn_child()?;
+    if let Err(mpsc::SendError(mut orphan)) = send.send(child) {
+        // The waiter is gone, so nothing would reap the child.
+        let _ = orphan.kill();
+        let _ = orphan.wait();
+        return Err(io::Error::other("The permission request waiter stopped"));
+    }
     Ok(())
 }
 
@@ -482,6 +507,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(state, State::Denied);
+    }
+
+    #[test]
+    fn a_child_that_cannot_start_leaves_no_waiter_and_releases_the_slot() {
+        let error = begin_request_with(ACCESSIBILITY, || Err(io::Error::other("no child")))
+            .expect_err("the failure is reported");
+        assert_eq!(error.to_string(), "no child");
+        // The waiter sees the closed channel and drops its slot.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(slot) = REQUESTS.claim(ACCESSIBILITY) {
+                drop(slot);
+                break;
+            }
+            assert!(Instant::now() < deadline, "the slot was never released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_started_child_is_reaped_and_its_slot_released() {
+        begin_request_with(AUTOMATION, || Command::new("/usr/bin/true").spawn()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(slot) = REQUESTS.claim(AUTOMATION) {
+                drop(slot);
+                break;
+            }
+            assert!(Instant::now() < deadline, "the slot was never released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[cfg(target_os = "macos")]
