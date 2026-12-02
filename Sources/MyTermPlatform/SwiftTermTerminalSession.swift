@@ -35,10 +35,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     public var activeForegroundProcessName: String? {
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
-            guard isRunning, rustShellPID != nil else { return nil }
-            // The poll already asked the kernel; repeating it on the main thread for every caller
-            // is what the poll moved off it. Before its first answer, ask directly.
-            if let polled = foregroundProcessPoller?.latestSample { return polled.name }
+            // Always asked live: close confirmation, quit cleanup and agent recovery act on this, and
+            // a command started since the last poll must count. The poll is for status only.
             return rustForegroundProcess()?.name
         }
         #endif

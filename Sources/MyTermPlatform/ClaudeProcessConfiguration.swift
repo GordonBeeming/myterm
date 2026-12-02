@@ -30,16 +30,18 @@ enum ClaudeProcessConfiguration {
         let identity = ClaudeProcessIdentity(
             pid: processID, startSeconds: info.pbi_start_tvsec,
             startMicroseconds: info.pbi_start_tvusec, name: name)
-        return isClaudeProcess(identity: identity, cache: cache) { isClaudeProcess($0.pid) }
+        return isClaudeProcess(identity: identity, cache: cache) { arguments(of: $0.pid)?.isClaude }
     }
 
     static func isClaudeProcess(
         identity: ClaudeProcessIdentity,
         cache: ClaudeProcessVerdictCache,
-        probe: (ClaudeProcessIdentity) -> Bool
+        probe: (ClaudeProcessIdentity) -> Bool?
     ) -> Bool {
         if let cached = cache.verdict(for: identity) { return cached }
-        let verdict = probe(identity)
+        // Nil is a read that failed, not an answer. A process whose arguments were briefly
+        // unreadable would otherwise stay "not Claude" for its whole life.
+        guard let verdict = probe(identity) else { return false }
         cache.record(verdict, for: identity)
         return verdict
     }

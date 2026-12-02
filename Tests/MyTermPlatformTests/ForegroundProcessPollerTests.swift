@@ -84,25 +84,6 @@ final class ForegroundProcessPollerTests: XCTestCase {
         XCTAssertEqual(peak.value, 1)
     }
 
-    func testLatestSampleIsNilUntilFirstLookupAndAfterStop() {
-        let first = expectation(description: "first lookup")
-        first.assertForOverFulfill = false
-        let poller = ForegroundProcessPoller<Int>(
-            interval: 0.05,
-            snapshot: { 1 },
-            lookup: { _ in first.fulfill(); return ForegroundProcessSample(name: "claude", pid: 9) },
-            onChange: { _ in }
-        )
-        XCTAssertNil(poller.latestSample)
-        poller.start()
-        wait(for: [first], timeout: 5)
-        let published = NSPredicate { _, _ in poller.latestSample != nil }
-        wait(for: [XCTNSPredicateExpectation(predicate: published, object: nil)], timeout: 5)
-        XCTAssertEqual(poller.latestSample, sample("claude", 9))
-        poller.stop()
-        XCTAssertNil(poller.latestSample)
-    }
-
     func testNilSnapshotReportsNothingToLookAt() {
         let looked = Locked(0)
         let ticked = expectation(description: "snapshot asked")
@@ -126,7 +107,7 @@ final class ClaudeProcessVerdictCacheTests: XCTestCase {
     }
 
     private func ask(_ id: ClaudeProcessIdentity, cache: ClaudeProcessVerdictCache,
-                     answer: Bool = true, probes: Locked<Int>) -> Bool {
+                     answer: Bool? = true, probes: Locked<Int>) -> Bool {
         ClaudeProcessConfiguration.isClaudeProcess(identity: id, cache: cache) { _ in
             probes.mutate { $0 += 1 }
             return answer
@@ -139,6 +120,16 @@ final class ClaudeProcessVerdictCacheTests: XCTestCase {
         XCTAssertTrue(ask(identity(10), cache: cache, probes: probes))
         XCTAssertTrue(ask(identity(10), cache: cache, answer: false, probes: probes))
         XCTAssertEqual(probes.value, 1)
+    }
+
+    func testAnUnreadableProcessIsAskedAgainRatherThanCachedAsNotClaude() {
+        let cache = ClaudeProcessVerdictCache()
+        let probes = Locked(0)
+        XCTAssertFalse(ask(identity(10), cache: cache, answer: nil, probes: probes))
+        XCTAssertEqual(cache.count, 0)
+        XCTAssertTrue(ask(identity(10), cache: cache, answer: true, probes: probes))
+        XCTAssertTrue(ask(identity(10), cache: cache, answer: nil, probes: probes))
+        XCTAssertEqual(probes.value, 2, "the readable answer is cached, the unreadable one never was")
     }
 
     func testNegativeVerdictIsCachedToo() {
