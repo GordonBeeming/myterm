@@ -32,6 +32,10 @@ pub(crate) struct SavedSession {
     /// Where the restored shell starts when it differs from where the first one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<PathBuf>,
+    /// The command whose run ended cleanly. The app may not have heard that the agent exited, so
+    /// this is what stops it putting the same command back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_command: Option<String>,
     saved_at: u64,
 }
 
@@ -49,6 +53,7 @@ impl SavedSession {
             options: options.for_restore(),
             command: None,
             directory: None,
+            completed_command: None,
             saved_at: now(),
         }
     }
@@ -84,8 +89,68 @@ impl SavedSession {
         self.directory = directory;
     }
 
-    pub(crate) fn clear_command(&mut self) {
-        self.command = None;
+    /// The saved command finished by itself: remember which one, so a late or repeated request
+    /// carrying it does not bring it back.
+    pub(crate) fn complete(&mut self) {
+        if let Some(command) = self.command.take() {
+            self.completed_command = Some(command);
+        }
+    }
+
+    pub(crate) fn completed_command_value(&self) -> Option<String> {
+        self.completed_command.clone()
+    }
+
+    pub(crate) fn already_completed(&self, command: Option<&str>) -> bool {
+        command.is_some() && self.completed_command.as_deref() == command
+    }
+
+    pub(crate) fn forget_completion(&mut self) {
+        self.completed_command = None;
+    }
+
+    /// Specs read from disk are as untrusted as a client's request, and are written back as they
+    /// are held, so they are cleaned once, on the way in.
+    pub(crate) fn sanitize(&mut self) {
+        self.options = self.options.for_restore();
+    }
+
+    /// Why this spec's shell can never announce a prompt, when that is knowable. Waiting for an
+    /// announcement that cannot come would only hide the reason.
+    pub(crate) fn missing_integration(&self, default_shell: &Path) -> Option<String> {
+        let shell = self.options.shell_path().unwrap_or(default_shell);
+        let name = shell.file_name()?.to_string_lossy().into_owned();
+        let readable = |path: PathBuf| fs::metadata(path).is_ok_and(|meta| meta.is_file());
+        match name.as_str() {
+            "zsh" => {
+                let found = self
+                    .options
+                    .environment_value("ZDOTDIR")
+                    .is_some_and(|dir| readable(Path::new(dir).join("_myterm_startup")));
+                (!found).then(|| "zsh has no MyTerm startup integration here".to_owned())
+            }
+            "fish" => {
+                let found = self
+                    .options
+                    .arguments()
+                    .iter()
+                    .any(|argument| argument.contains("myterm-fish-startup"));
+                (!found).then(|| "fish was started without MyTerm's startup integration".to_owned())
+            }
+            "bash" => {
+                let resources = self.options.environment_value("MYTERM_RESOURCE_DIR");
+                let home = self.options.environment_value("HOME");
+                let hooked = home.is_some_and(|home| {
+                    [".bash_profile", ".bash_login", ".profile"].iter().any(|name| {
+                        fs::read_to_string(Path::new(home).join(name))
+                            .is_ok_and(|text| text.contains("myterm-managed-bash-startup"))
+                    })
+                });
+                let present = resources.is_some_and(|dir| readable(Path::new(dir).join("myterm-bash-startup")));
+                (!(present && hooked)).then(|| "bash has no MyTerm startup hook".to_owned())
+            }
+            _ => None,
+        }
     }
 
     /// The folder a restored shell belongs in.
@@ -138,7 +203,15 @@ fn now() -> u64 {
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u8,
+    /// The next shell generation to hand out. It only grows, so two shells never share a
+    /// replay range, however close together they start.
+    #[serde(default = "first_generation")]
+    next_generation: u64,
     sessions: Vec<SavedSession>,
+}
+
+fn first_generation() -> u64 {
+    1
 }
 
 pub(crate) struct RestoreStore {
@@ -150,10 +223,20 @@ impl RestoreStore {
         Self { path }
     }
 
-    pub(crate) fn load(&self) -> io::Result<Vec<SavedSession>> {
+    pub(crate) fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn load(&self) -> io::Result<(u64, Vec<SavedSession>)> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((first_generation(), Vec::new()))
+            }
             Err(error) => return Err(error),
         };
         let document: Document = serde_json::from_slice(&bytes).map_err(|error| {
@@ -168,15 +251,20 @@ impl RestoreStore {
                 "Restore state was written by an incompatible server",
             ));
         }
-        Ok(document.sessions)
+        Ok((document.next_generation.max(1), document.sessions))
     }
 
     /// Replace the file in one rename so a crash mid-write leaves the previous state intact. The
     /// temporary file is created fresh and refuses a link, so a planted file cannot redirect the
     /// write or keep looser permissions.
-    pub(crate) fn save(&self, sessions: &BTreeMap<Identifier, SavedSession>) -> io::Result<()> {
+    pub(crate) fn save(
+        &self,
+        next_generation: u64,
+        sessions: &BTreeMap<Identifier, SavedSession>,
+    ) -> io::Result<()> {
         let document = Document {
             version: FORMAT_VERSION,
+            next_generation,
             sessions: sessions.values().cloned().collect(),
         };
         let bytes = serde_json::to_vec(&document).map_err(io::Error::other)?;
@@ -206,6 +294,32 @@ impl RestoreStore {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, &self.path)
+    }
+
+    /// Panes the app closed while no server was running. It cannot stop what is not there, so it
+    /// leaves a marker here for the next owner, which must not bring those panes back.
+    pub(crate) fn closed_directory(&self) -> Option<PathBuf> {
+        self.path.parent().map(|parent| parent.join("closed"))
+    }
+
+    pub(crate) fn take_closed(&self) -> Vec<Identifier> {
+        let Some(directory) = self.closed_directory() else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Vec::new();
+        };
+        let mut closed = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(id) = identifier(&name) {
+                closed.push(id);
+            }
+            if let Err(error) = fs::remove_file(entry.path()) {
+                eprintln!("Could not remove a closed-pane marker: {error}");
+            }
+        }
+        closed
     }
 
     /// An unreadable file is set aside so a stuck file cannot block every later start, and the
@@ -252,6 +366,8 @@ pub struct RestoreTiming {
     /// After this long without a network the resume is abandoned, so it cannot fire days later.
     pub network_expiry: Duration,
     pub network_poll: Duration,
+    /// How long a typed launcher may take to start before it is counted as having failed.
+    pub launch_wait: Duration,
 }
 
 impl Default for RestoreTiming {
@@ -267,6 +383,7 @@ impl Default for RestoreTiming {
             network_wait_cap: Duration::from_secs(120),
             network_expiry: Duration::from_secs(24 * 60 * 60),
             network_poll: Duration::from_secs(1),
+            launch_wait: Duration::from_secs(15),
         }
     }
 }
@@ -282,6 +399,8 @@ enum Phase {
 /// What a run needs from the shell it belongs to.
 pub(crate) struct ShellState<'a> {
     pub prompt_ready: bool,
+    /// The shell itself, not a program it started, is in front of the terminal.
+    pub foreground_idle: bool,
     pub pid: u32,
     pub network: bool,
     /// Where the run may place its launcher. Its path must be safe to type unquoted.
@@ -302,17 +421,26 @@ struct ScriptFiles {
     script: PathBuf,
     command: PathBuf,
     status: PathBuf,
+    pid: PathBuf,
 }
 
 impl ScriptFiles {
     fn remove(&self) {
-        for path in [&self.script, &self.command, &self.status] {
+        for path in [&self.script, &self.command, &self.status, &self.pid] {
             if let Err(error) = fs::remove_file(path) {
                 if error.kind() != io::ErrorKind::NotFound {
                     eprintln!("Could not remove a terminal restore launcher: {error}");
                 }
             }
         }
+    }
+
+    /// `None` until the launcher has started.
+    fn launcher_alive(&self) -> Option<bool> {
+        let pid: libc::pid_t = fs::read_to_string(&self.pid).ok()?.trim().parse().ok()?;
+        // SAFETY: signal 0 only checks that the process exists.
+        let found = unsafe { libc::kill(pid, 0) } == 0;
+        Some(found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
     }
 }
 
@@ -327,7 +455,11 @@ pub(crate) struct RestoreRun {
     retries: usize,
     created: Instant,
     waiting_for_network_since: Option<Instant>,
+    busy_since: Option<Instant>,
     offline_notice_sent: bool,
+    /// Set when the shell's startup integration is known to be absent, so no prompt will ever be
+    /// announced and waiting would only delay the explanation.
+    missing_integration: Option<String>,
 }
 
 impl RestoreRun {
@@ -340,16 +472,23 @@ impl RestoreRun {
             retries: 0,
             created: Instant::now(),
             waiting_for_network_since: None,
+            busy_since: None,
             offline_notice_sent: false,
+            missing_integration: None,
         }
+    }
+
+    pub(crate) fn without_integration(mut self, reason: Option<String>) -> Self {
+        self.missing_integration = reason;
+        self
     }
 
     pub(crate) fn is_finished(&self) -> bool {
         matches!(self.phase, Phase::Finished)
     }
 
-    /// Stop everything not yet started and forget any launcher. A command already running is the
-    /// person's to end.
+    /// Stop everything, including a launcher that is still running. Used when the saved command
+    /// itself changed or was cleared.
     pub(crate) fn cancel(&mut self) {
         if let Phase::Running { files, .. } = &self.phase {
             files.remove();
@@ -357,10 +496,26 @@ impl RestoreRun {
         self.phase = Phase::Finished;
     }
 
+    /// Stop anything not yet typed. A launcher already running is the person's to use, and its
+    /// outcome is still worth recording, so it is left alone.
+    pub(crate) fn cancel_injection(&mut self) {
+        if !matches!(self.phase, Phase::Running { .. }) {
+            self.phase = Phase::Finished;
+        }
+    }
+
     pub(crate) fn advance(&mut self, shell: &ShellState<'_>, timing: &RestoreTiming) -> Vec<Effect> {
         let now = Instant::now();
         match &self.phase {
             Phase::AwaitingPrompt => {
+                if let Some(reason) = &self.missing_integration {
+                    let notice = format!(
+                        "{reason}, so the saved command was not run. Run it when ready: {}",
+                        self.command
+                    );
+                    self.phase = Phase::Finished;
+                    return vec![Effect::Notice(notice)];
+                }
                 if shell.prompt_ready {
                     self.phase = Phase::Ready;
                     return self.advance(shell, timing);
@@ -380,15 +535,24 @@ impl RestoreRun {
             }
             Phase::Ready => self.start_or_wait(shell, timing),
             Phase::Running { started, files } => {
-                let Ok(text) = fs::read_to_string(&files.status) else {
-                    return Vec::new();
+                let started = *started;
+                if let Some(status) = fs::read_to_string(&files.status)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    files.remove();
+                    return self.finish_attempt(status, started.elapsed(), timing);
+                }
+                // A launcher that died, or never started, would otherwise be waited for forever.
+                let lost = match files.launcher_alive() {
+                    Some(alive) => !alive,
+                    None => started.elapsed() >= timing.launch_wait,
                 };
-                let Ok(status) = text.trim().parse::<i32>() else {
-                    return Vec::new();
-                };
-                let elapsed = started.elapsed();
-                files.remove();
-                self.finish_attempt(status, elapsed, timing)
+                if lost {
+                    files.remove();
+                    return self.finish_attempt(255, started.elapsed(), timing);
+                }
+                Vec::new()
             }
             Phase::Backoff { .. } | Phase::Finished => Vec::new(),
         }
@@ -427,6 +591,19 @@ impl RestoreRun {
 
     fn start_or_wait(&mut self, shell: &ShellState<'_>, timing: &RestoreTiming) -> Vec<Effect> {
         let now = Instant::now();
+        if !shell.foreground_idle {
+            // Something is running in front of the shell, so typing would go to that program.
+            let since = *self.busy_since.get_or_insert(now);
+            if now.duration_since(since) >= timing.prompt_wait {
+                self.phase = Phase::Finished;
+                return vec![Effect::Notice(
+                    "the pane is busy, so the saved command was not run.".to_owned(),
+                )];
+            }
+            return Vec::new();
+        }
+        self.busy_since = None;
+        let mut physical = None;
         if let Some(expected) = &self.expected_directory {
             if !same_directory(expected, process_directory(shell.pid).as_deref()) {
                 self.phase = Phase::Finished;
@@ -435,6 +612,7 @@ impl RestoreRun {
                     expected.display()
                 ))];
             }
+            physical = expected.canonicalize().ok();
         }
         if !shell.network {
             let since = *self.waiting_for_network_since.get_or_insert(now);
@@ -460,7 +638,7 @@ impl RestoreRun {
                 "no safe place to start the saved command, so it was not run.".to_owned(),
             )];
         };
-        match self.write_launcher(directory) {
+        match self.write_launcher(directory, physical.as_deref()) {
             Ok(files) => {
                 let line = format!("{}\n", files.script.display()).into_bytes();
                 self.phase = Phase::Running {
@@ -480,15 +658,14 @@ impl RestoreRun {
     }
 
     /// The typed line is only the launcher's path, which every shell reads the same way. The
-    /// launcher runs the command in the person's own shell and leaves its exit status in a file,
-    /// so nothing shell-specific is typed and no marker needs parsing out of the output.
-    fn write_launcher(&self, directory: &Path) -> io::Result<ScriptFiles> {
+    /// launcher moves into the saved folder, runs the command in the person's own shell, and
+    /// leaves the exit status in a file, so nothing shell-specific is typed. That shell's own
+    /// startup files can change folders, so the command itself first checks `$PWD`, which every
+    /// supported shell keeps, and refuses to run anywhere else.
+    fn write_launcher(&self, directory: &Path, folder: Option<&Path>) -> io::Result<ScriptFiles> {
         let stem = directory.join(format!("run-{}-{}", self.token, self.retries));
         let text = stem.to_string_lossy();
-        if !text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
-        {
+        if !safe_path(&text) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "The launcher path cannot be typed without quoting",
@@ -498,20 +675,63 @@ impl RestoreRun {
             script: PathBuf::from(format!("{text}.sh")),
             command: PathBuf::from(format!("{text}.cmd")),
             status: PathBuf::from(format!("{text}.status")),
+            pid: PathBuf::from(format!("{text}.pid")),
         };
         files.remove();
-        create_private(&files.command, 0o600, self.command.as_bytes())?;
-        let script = "#!/bin/sh\n\
-            stem=${0%.sh}\n\
-            command=$(cat \"$stem.cmd\") || exit 1\n\
-            \"${SHELL:-/bin/sh}\" -i -c \"$command\"\n\
-            code=$?\n\
+        let mut command = self.command.clone();
+        let mut change_directory = String::new();
+        if let Some(folder) = folder {
+            let folder = folder.to_string_lossy();
+            // Single quotes mean the same thing in every supported shell as long as the text has
+            // no quote or backslash in it.
+            if folder.contains(['\'', '\\']) || folder.chars().any(char::is_control) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "The saved folder cannot be checked without quoting",
+                ));
+            }
+            command = format!("test \"$PWD\" = '{folder}' && {command}");
+            change_directory = format!("cd '{folder}' || code=126\n");
+        }
+        create_private(&files.command, 0o600, command.as_bytes())?;
+        let script = format!(
+            "#!/bin/sh\n\
+            stem=${{0%.sh}}\n\
+            printf '%s' \"$$\" > \"$stem.pid\"\n\
+            code=0\n\
+            {change_directory}\
+            if [ \"$code\" = 0 ]; then\n\
+            \x20 command=$(cat \"$stem.cmd\")\n\
+            \x20 \"${{SHELL:-/bin/sh}}\" -i -c \"$command\"\n\
+            \x20 code=$?\n\
+            fi\n\
             rm -f \"$stem.cmd\"\n\
             printf '%s' \"$code\" > \"$stem.status.tmp\" && mv \"$stem.status.tmp\" \"$stem.status\"\n\
-            exit \"$code\"\n";
+            exit \"$code\"\n"
+        );
         create_private(&files.script, 0o700, script.as_bytes())?;
         Ok(files)
     }
+}
+
+/// Paths typed at a prompt must read the same in every shell without quoting.
+pub(crate) fn safe_path(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+}
+
+/// The directory for one owner's launchers. It is derived from the owner's endpoint, so another
+/// owner never shares it, and its name is built from characters that need no quoting however the
+/// socket's own directory is spelled, such as under "Application Support".
+pub(crate) fn launcher_directory(owner_endpoint: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(owner_endpoint.as_os_str().as_encoded_bytes());
+    // SAFETY: geteuid has no preconditions.
+    let account = unsafe { libc::geteuid() };
+    PathBuf::from(format!(
+        "/private/tmp/myterm-run-{account}-{}",
+        hex::encode(&digest[..8])
+    ))
 }
 
 fn create_private(path: &Path, mode: u32, bytes: &[u8]) -> io::Result<()> {
@@ -625,10 +845,8 @@ pub(crate) fn network_available() -> bool {
     true
 }
 
-/// A fresh sequence base for a restored shell. Cursors from the shell it replaces count up from
-/// a smaller base, so a client holding one is refused instead of continuing into the wrong run.
-pub(crate) fn sequence_base() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs().saturating_mul(1_000_000))
+/// The replay sequence a restored shell starts from. Each generation owns a range of 2^32
+/// events, and generations only grow, so a cursor from the shell it replaces is always below it.
+pub(crate) fn sequence_for_generation(generation: u64) -> u64 {
+    generation.saturating_mul(1 << 32)
 }

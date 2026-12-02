@@ -116,8 +116,20 @@ final class LocalRustWorkspaceBackend {
     }
 
     func connect(_ selection: Selection, starting: Bool) async throws -> LocalRustTerminalConnection {
-        try await connectToRoute(selection.route, starting)
+        let connection = try await connectToRoute(selection.route, starting)
+        drainPendingStopsSoon()
+        return connection
     }
+
+    /// Any working connection is a chance to finish a stop that had to wait for the server.
+    private func drainPendingStopsSoon() {
+        guard !drainingPendingStops,
+              ((try? FileManager.default.contentsOfDirectory(atPath: pendingStopDirectory.path)) ?? []).isEmpty == false
+        else { return }
+        Task { @MainActor [self] in await completePendingStops() }
+    }
+
+    private var drainingPendingStops = false
 
     nonisolated var permissionProbe: any ServerPermissionProbing {
         let connectToRoute = connectToRoute
@@ -136,13 +148,30 @@ final class LocalRustWorkspaceBackend {
     /// when it starts. The stop is remembered and sent once the server is reachable again.
     private var pendingStopDirectory: URL { namespace.appendingPathComponent("pending-stops", isDirectory: true) }
 
+    private static func markerName(_ id: UUID) -> String {
+        withUnsafeBytes(of: id.uuid) { $0.map { String(format: "%02x", $0) }.joined() }
+    }
+
+    private var closedMarkerDirectory: URL {
+        namespace.resolvingSymlinksInPath().appendingPathComponent("restore-state/closed", isDirectory: true)
+    }
+
     private func recordPendingStop(_ selection: Selection, paneID: UUID) throws {
+        // The owner reads these before it restores anything, so a server that starts next does not
+        // bring the pane back even if no client connects before it does.
+        try SessionHostSocket.prepareDirectory(closedMarkerDirectory.deletingLastPathComponent())
+        try SessionHostSocket.prepareDirectory(closedMarkerDirectory)
+        try Data().write(to: closedMarkerDirectory.appendingPathComponent(Self.markerName(selection.sessionID)),
+                         options: .atomic)
         try SessionHostSocket.prepareDirectory(pendingStopDirectory)
         try JSONEncoder().encode(selection)
             .write(to: pendingStopDirectory.appendingPathComponent(paneID.uuidString + ".json"), options: .atomic)
     }
 
     func completePendingStops() async {
+        guard !drainingPendingStops else { return }
+        drainingPendingStops = true
+        defer { drainingPendingStops = false }
         let files = (try? FileManager.default.contentsOfDirectory(
             at: pendingStopDirectory, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "json" {
@@ -151,6 +180,8 @@ final class LocalRustWorkspaceBackend {
                 do { try await stop(selection, observed: nil, beforeStopping: nil) }
                 catch LocalRustTerminalError.missingSession { /* Already gone. */ }
                 try FileManager.default.removeItem(at: file)
+                try? FileManager.default.removeItem(
+                    at: closedMarkerDirectory.appendingPathComponent(Self.markerName(selection.sessionID)))
             } catch {
                 // The server is still down or busy. The stop stays recorded for the next connection.
                 Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
@@ -184,13 +215,28 @@ final class LocalRustWorkspaceBackend {
     /// The server keeps this for the pane's shell, so a restart can bring the work back without a
     /// client. False means the server could not take it and the app must do the restart itself.
     func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false,
-                     revision: UInt64 = 0) async throws -> Bool {
+                     revision: UInt64 = 0) async throws -> LocalRustTerminalConnection.RestoreOutcome {
+        do {
+            return try await sendRestore(selection, command, directory, runNow, revision: restoreRevisionsAccepted ? revision : nil)
+        } catch LocalRustTerminalError.server(let message)
+            where message == LocalRustTerminalConnection.olderRestoreSchemaMessage && restoreRevisionsAccepted {
+            // An owner that started before requests were ordered refuses the extra field. It keeps
+            // running across updates, so the app has to speak its dialect until it restarts.
+            restoreRevisionsAccepted = false
+            return try await sendRestore(selection, command, directory, runNow, revision: nil)
+        }
+    }
+
+    private func sendRestore(_ selection: Selection, _ command: String?, _ directory: URL?, _ runNow: Bool,
+                             revision: UInt64?) async throws -> LocalRustTerminalConnection.RestoreOutcome {
         let connection = try await connect(selection, starting: false)
         defer { connection.disconnect() }
         return try await connection.saveWorkspaceRestore(
             sessionID: selection.sessionID, clientID: selection.clientID, command: command, directory: directory,
             runNow: runNow, revision: revision)
     }
+
+    private var restoreRevisionsAccepted = true
 
     func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil,
                       beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {

@@ -101,6 +101,18 @@ impl LaunchOptions {
         Self::parse(&payload)
     }
 
+    pub fn shell_path(&self) -> Option<&std::path::Path> {
+        self.shell.as_deref()
+    }
+
+    pub fn arguments(&self) -> &[String] {
+        self.arguments.as_deref().unwrap_or(&[])
+    }
+
+    pub fn environment_value(&self, name: &str) -> Option<&str> {
+        self.environment.as_ref()?.get(name).map(String::as_str)
+    }
+
     pub fn working_directory(&self) -> Option<&std::path::Path> {
         self.cwd.as_deref()
     }
@@ -167,18 +179,41 @@ impl LaunchOptions {
 /// a credential. The app's own environment is passed through wholesale at launch, so the safe
 /// default is to forget what is not known to be harmless.
 fn restorable_variable(name: &str) -> bool {
+    // Exact names only. A prefix would also admit whatever else the app's own environment holds.
     const EXACT: &[&str] = &[
-        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "ZDOTDIR", "COLORTERM",
-        "EDITOR", "VISUAL", "PAGER", "BROWSER",
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TMPDIR",
+        "ZDOTDIR",
+        "COLORTERM",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "BROWSER",
+        "MYTERM_WORKSPACE_ID",
+        "MYTERM_TAB_ID",
+        "MYTERM_PANE_ID",
+        "MYTERM_RESOURCE_DIR",
+        "MYTERM_ORIGINAL_ZDOTDIR",
+        "MYTERM_ORIGINAL_BASH_ENV",
+        "MYTERM_PERSISTENT_SCROLLBACK_LINES",
+        "MYTERM_PERSISTENT_IMAGE_GEOMETRY",
+        "MYTERM_OPEN_SHIM",
+        "MYTERM_APPLICATION_SUPPORT_DIRECTORY",
     ];
+    #[cfg(test)]
+    const TESTING: &[&str] = &["MYTERM_TEST", "MYTERM_TEST_CD", "MYTERM_TEST_CD_ON_COMMAND"];
+    #[cfg(not(test))]
+    const TESTING: &[&str] = &[];
     const SECRET_WORDS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
     if SECRET_WORDS.iter().any(|word| name.contains(word)) {
         return false;
     }
-    EXACT.contains(&name)
-        || name.starts_with("LC_")
-        || name.starts_with("TERM")
-        || name.starts_with("MYTERM_")
+    EXACT.contains(&name) || TESTING.contains(&name) || name.starts_with("LC_") || name.starts_with("TERM")
 }
 
 pub struct Shell {
@@ -237,6 +272,10 @@ impl Shell {
             directory: None,
             login: false,
         }
+    }
+
+    pub fn executable(&self) -> &std::path::Path {
+        &self.executable
     }
 
     pub fn start(&self, mut options: LaunchOptions) -> io::Result<Session> {

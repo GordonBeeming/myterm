@@ -170,7 +170,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
             sessionID: session, clientID: client, command: "claude --resume 'abc'",
             directory: URL(fileURLWithPath: "/tmp/agent folder", isDirectory: true))
 
-        XCTAssertTrue(saved)
+        XCTAssertEqual(saved, .saved)
         let (kind, payload) = try await server.value
         XCTAssertEqual(kind, 21)
         XCTAssertEqual(payload.prefix(32), Data([
@@ -231,8 +231,63 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         let saved = try await connection.saveWorkspaceRestore(
             sessionID: UUID(), clientID: UUID(), command: "claude --resume 'abc'", directory: nil)
 
-        XCTAssertFalse(saved, "an older pairing must not be reported as a failure")
+        XCTAssertEqual(saved, .unsupported, "an older pairing must not be reported as a failure")
         try await server.value
+    }
+
+    func testAServerThatAlreadyFinishedTheCommandSaysSo() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore completed".utf8)))
+        }
+        let outcome = try await connection.saveWorkspaceRestore(
+            sessionID: UUID(), clientID: UUID(), command: "claude --resume 'abc'", directory: nil)
+        XCTAssertEqual(outcome, .completed)
+        try await server.value
+    }
+
+    func testAnOwnerFromBeforeRequestsWereOrderedIsSpokenToWithoutARevision() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let (first, firstPeer) = try makeConnection()
+        let (second, secondPeer) = try makeConnection()
+        let queue = ConnectionQueue([first, second])
+        let backend = LocalRustWorkspaceBackend(namespace: namespace) { _ in try queue.next() }
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+
+        let owner = Task.detached { () -> [Data] in
+            // The first request carries a revision, which this owner's strict parser refuses.
+            let (_, withRevision) = try Self.readFrame(firstPeer)
+            try firstPeer.write(contentsOf: Self.frame(0x83, payload: Data("Invalid terminal restore settings".utf8)))
+            let (_, without) = try Self.readFrame(secondPeer)
+            try secondPeer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore saved".utf8)))
+            return [withRevision, without]
+        }
+        let outcome = try await backend.saveRestore(
+            selection: selection, command: "claude --resume 'abc'", directory: nil, revision: 7)
+
+        XCTAssertEqual(outcome, .saved)
+        let requests = try await owner.value
+        let sent = try requests.map { try XCTUnwrap(JSONSerialization.jsonObject(with: $0.dropFirst(32)) as? [String: Any]) }
+        XCTAssertEqual(sent[0]["revision"] as? Int, 7)
+        XCTAssertNil(sent[1]["revision"], "the older request format has no such field")
+        XCTAssertEqual(sent[1]["command"] as? String, "claude --resume 'abc'")
+    }
+
+    private final class ConnectionQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var connections: [LocalRustTerminalConnection]
+        init(_ connections: [LocalRustTerminalConnection]) { self.connections = connections }
+        func next() throws -> LocalRustTerminalConnection {
+            try lock.withLock {
+                guard !connections.isEmpty else { throw LocalRustTerminalError.missingServer }
+                return connections.removeFirst()
+            }
+        }
     }
 
     func testARealRestoreFailureIsNotMistakenForAnOlderServer() async throws {

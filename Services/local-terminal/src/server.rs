@@ -111,6 +111,9 @@ struct RestoreState {
     saved: BTreeMap<Identifier, SavedSession>,
     forgotten: Vec<Identifier>,
     dirty: bool,
+    next_generation: u64,
+    /// Where an earlier build kept its specs, which only survived the owner, not a restart.
+    legacy: Option<RestoreStore>,
 }
 
 
@@ -178,15 +181,32 @@ impl Server {
             saved: BTreeMap::new(),
             forgotten: Vec::new(),
             dirty: false,
+            next_generation: 1,
+            legacy: None,
         });
+        self
+    }
+
+    /// Specs saved beside the socket by an earlier build are moved to the durable store once.
+    pub fn with_legacy_restore_file(mut self, path: std::path::PathBuf) -> Self {
+        if let Some(restore) = &mut self.restore {
+            restore.legacy = Some(RestoreStore::new(path));
+        }
         self
     }
 
     /// Where resume launchers are written. The path is typed at a prompt, so it must need no
     /// quoting; a directory that does leaves the resume unrun, with a notice.
     pub fn with_run_directory(mut self, directory: std::path::PathBuf) -> Self {
-        restore::remove_stale_launchers(&directory);
-        self.run_directory = Some(directory);
+        // The directory is this owner's alone, and other accounts must not be able to place a
+        // launcher in it.
+        match restore::private_directory(&directory) {
+            Ok(()) => {
+                restore::remove_stale_launchers(&directory);
+                self.run_directory = Some(directory);
+            }
+            Err(error) => eprintln!("Resume launchers are unavailable: {error}"),
+        }
         self
     }
 
@@ -196,8 +216,9 @@ impl Server {
         let Some(restore) = &mut self.restore else {
             return;
         };
-        let specs = match restore.store.load() {
-            Ok(specs) => specs,
+        let mut migrated = false;
+        let (generation, mut specs) = match restore.store.load() {
+            Ok(loaded) => loaded,
             Err(error) => {
                 eprintln!("Could not read saved terminal sessions: {error}");
                 if let Err(error) = restore.store.quarantine() {
@@ -206,11 +227,38 @@ impl Server {
                 return;
             }
         };
+        restore.next_generation = generation;
+        if !restore.store.exists() {
+            if let Some(legacy) = &restore.legacy {
+                match legacy.load() {
+                    Ok((_, older)) => {
+                        migrated = !older.is_empty();
+                        specs = older;
+                    }
+                    Err(error) => eprintln!("Could not read earlier saved terminal sessions: {error}"),
+                }
+            }
+        }
+        // Panes the app closed while this owner was not running must stay closed.
+        let closed = restore.store.take_closed();
+        specs.retain(|spec| spec.session().is_ok_and(|id| !closed.contains(&id)));
         // Specs that are expired or cannot start are dropped by the rewrite that follows.
         restore.dirty = true;
         for spec in specs {
             if let Err(error) = self.restore_one(spec) {
                 eprintln!("Could not restore a saved terminal session: {error}");
+            }
+        }
+        if migrated {
+            match self.persist_now() {
+                Ok(()) => {
+                    if let Some(legacy) = self.restore.as_ref().and_then(|restore| restore.legacy.as_ref()) {
+                        if let Err(error) = std::fs::remove_file(legacy.path()) {
+                            eprintln!("Could not remove earlier saved terminal sessions: {error}");
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Could not move earlier saved terminal sessions: {error}"),
             }
         }
     }
@@ -234,17 +282,32 @@ impl Server {
         };
         // The shell's startup integration announces its first prompt with this token. That
         // announcement is the only proof the shell is ready for input.
+        spec.sanitize();
+        let generation = match &mut self.restore {
+            Some(restore) => {
+                let generation = restore.next_generation;
+                restore.next_generation += 1;
+                generation
+            }
+            None => 1,
+        };
         let options = options.with_startup_token(&startup_token());
         let readiness = options.readiness_marker().map(ShellReadiness::new);
         let state = options
             .checkpoint_settings(spec.checkpoint())?
             .map(|(geometry, scrollback)| {
-                LiveTerminalState::starting_after(geometry, scrollback, restore::sequence_base())
+                LiveTerminalState::starting_after(
+                    geometry,
+                    scrollback,
+                    restore::sequence_for_generation(generation),
+                )
             })
             .transpose()?;
         let pty = self.shell.start(options)?;
+        let missing = spec.missing_integration(self.shell.executable());
         let restore_run = spec.command().map(|command| {
             RestoreRun::new(command.to_owned(), spec.expected_directory(), hex_token(&id))
+                .without_integration(missing)
         });
         self.sessions.insert(
             id,
@@ -258,6 +321,7 @@ impl Server {
                 restore_ran: restore_run.is_some(),
                 restore_run,
                 restore_revision: 0,
+                user_input_seen: false,
             },
         );
         self.used_identifiers.insert(id, None);
@@ -291,7 +355,7 @@ impl Server {
             restore.dirty |= restore.saved.remove(&id).is_some();
         }
         if restore.dirty {
-            restore.store.save(&restore.saved)?;
+            restore.store.save(restore.next_generation, &restore.saved)?;
             restore.dirty = false;
         }
         Ok(())
@@ -343,12 +407,14 @@ impl Server {
             };
             let mut notices = Vec::new();
             let mut completed = false;
+            let foreground_idle = shell_is_foreground(&session);
             if let Some(run) = &mut session.restore_run {
                 let shell = ShellState {
                     prompt_ready: session
                         .readiness
                         .as_ref()
                         .is_some_and(ShellReadiness::complete),
+                    foreground_idle,
                     pid: session.pty.child.id(),
                     network,
                     scripts: scripts.as_deref(),
@@ -376,7 +442,7 @@ impl Server {
                 // The agent finished on its own, so a later restart has nothing to resume.
                 if let Some(restore) = &mut self.restore {
                     if let Some(spec) = restore.saved.get_mut(&id) {
-                        spec.clear_command();
+                        spec.complete();
                         restore.dirty = true;
                     }
                 }
@@ -426,6 +492,15 @@ impl Server {
             return Ok(());
         }
         session.restore_revision = settings.revision;
+        if spec.already_completed(settings.command.as_deref()) {
+            // This command already ran to a clean finish, and the client may not have heard.
+            // Saying so lets it drop the conversation instead of putting the command back.
+            client.end("Terminal restore completed");
+            return Ok(());
+        }
+        if settings.command != spec.completed_command_value() {
+            spec.forget_completion();
+        }
         if spec.command() != settings.command.as_deref() {
             if let Some(run) = &mut session.restore_run {
                 run.cancel();
@@ -436,13 +511,18 @@ impl Server {
         spec.set_restore(settings.command, settings.directory);
         restore.dirty = true;
         if let (true, Some(command)) = (settings.run, command) {
-            if !session.restore_ran {
+            // A person already working in the pane has moved on from where this would type.
+            if !session.restore_ran && !session.user_input_seen {
                 session.restore_ran = true;
-                session.restore_run = Some(RestoreRun::new(
-                    command,
-                    spec.expected_directory(),
-                    hex_token(&attachment.session),
-                ));
+                let missing = spec.missing_integration(self.shell.executable());
+                session.restore_run = Some(
+                    RestoreRun::new(
+                        command,
+                        spec.expected_directory(),
+                        hex_token(&attachment.session),
+                    )
+                    .without_integration(missing),
+                );
             }
         }
         self.persist_now()?;
@@ -863,6 +943,7 @@ impl Server {
                     restore_run: None,
                     restore_ran: false,
                     restore_revision: 0,
+                    user_input_seen: false,
                 },
             );
             self.used_identifiers.insert(id, None);
@@ -1114,11 +1195,12 @@ impl Server {
             }
             (STOP, [], Some(_)) => self.stop_session(client, id),
             (INPUT, _, _) => {
-                if input_is_manual(payload) {
-                    if let Some(run) = &mut session.restore_run {
-                        run.cancel();
-                    }
-                    session.restore_run = None;
+                // Any keystroke, arrow keys included, means a person is at the pane. The terminal's
+                // own replies to queries come from the server for checkpoint sessions, so none of
+                // this input needs excusing.
+                session.user_input_seen = true;
+                if let Some(run) = &mut session.restore_run {
+                    run.cancel_injection();
                 }
                 session.pending_input.extend(payload);
             }
@@ -1169,9 +1251,8 @@ impl Server {
                 if accepted {
                     // Whoever takes control did not ask for the saved command to be typed.
                     if let Some(run) = &mut session.restore_run {
-                        run.cancel();
+                        run.cancel_injection();
                     }
-                    session.restore_run = None;
                 }
                 let response = if accepted { CONTROL } else { CONTROL_REJECTED };
                 client.control(response, self.control_state(attachment, Some(client)));
@@ -1420,6 +1501,9 @@ struct ManagedSession {
     /// A resume is typed at most once for each shell, whoever asked for it.
     restore_ran: bool,
     restore_revision: u64,
+    /// A person has typed in this pane, so the shell may no longer be where a saved command
+    /// expects it.
+    user_input_seen: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -1758,39 +1842,10 @@ fn startup_token() -> String {
     )
 }
 
-/// Whether input came from a person typing. A terminal's own replies to queries are escape
-/// sequences, and a client that answers them for the server must not cancel a pending resume.
-fn input_is_manual(bytes: &[u8]) -> bool {
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != 0x1b {
-            return true;
-        }
-        index += 1;
-        match bytes.get(index) {
-            Some(b'[') => {
-                index += 1;
-                while bytes.get(index).is_some_and(|byte| !(0x40..=0x7e).contains(byte)) {
-                    index += 1;
-                }
-                index += 1;
-            }
-            Some(b']') => {
-                index += 1;
-                while let Some(byte) = bytes.get(index) {
-                    index += 1;
-                    if *byte == 0x07 {
-                        break;
-                    }
-                    if *byte == 0x1b {
-                        index += 1;
-                        break;
-                    }
-                }
-            }
-            Some(_) => index += 1,
-            None => {}
-        }
-    }
-    false
+/// Whether the shell, rather than a program it started, owns the terminal right now.
+fn shell_is_foreground(session: &ManagedSession) -> bool {
+    // SAFETY: the descriptor is the session's own open terminal.
+    let foreground = unsafe { libc::tcgetpgrp(session.pty.master.as_raw_fd()) };
+    // The shell leads its own session, so its process group is its process ID.
+    foreground > 0 && foreground as u32 == session.pty.child.id()
 }

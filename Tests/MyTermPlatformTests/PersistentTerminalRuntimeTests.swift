@@ -348,6 +348,13 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         // Still down: the stop stays recorded.
         await backend.completePendingStops()
         XCTAssertTrue(FileManager.default.fileExists(atPath: tombstone.path))
+        // The next owner reads this before restoring, so the pane stays closed even if no client
+        // reconnects first.
+        let marker = namespace.resolvingSymlinksInPath().appendingPathComponent(
+            "restore-state/closed/" + withUnsafeBytes(of: selection.sessionID.uuid) {
+                $0.map { String(format: "%02x", $0) }.joined()
+            })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
     }
 
     private final class Outage: @unchecked Sendable {
