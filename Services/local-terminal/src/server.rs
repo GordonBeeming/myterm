@@ -2,7 +2,9 @@ use crate::checkpoint_stream::{
     LiveTerminalState, SnapshotDelivery, REPLAY_GAP, REPLAY_GEOMETRY, REPLAY_OUTPUT,
 };
 use crate::permissions;
-use crate::restore::{self, RestoreRun, RestoreStore, RestoreTiming, SavedSession};
+use crate::restore::{
+    self, Effect, RestoreRun, RestoreStore, RestoreTiming, SavedSession, ShellState,
+};
 use crate::session::{check, LaunchOptions, Session, Shell, StoppingShell};
 use crate::socket::PeerEvents;
 #[cfg(test)]
@@ -101,6 +103,7 @@ pub struct Server {
     restore_timing: RestoreTiming,
     network_available: Box<dyn Fn() -> bool + Send>,
     network_checked: Option<(Instant, bool)>,
+    run_directory: Option<std::path::PathBuf>,
 }
 
 struct RestoreState {
@@ -152,6 +155,7 @@ impl Server {
             restore_timing: RestoreTiming::default(),
             network_available: Box::new(restore::network_available),
             network_checked: None,
+            run_directory: None,
         })
     }
 
@@ -175,6 +179,14 @@ impl Server {
             forgotten: Vec::new(),
             dirty: false,
         });
+        self
+    }
+
+    /// Where resume launchers are written. The path is typed at a prompt, so it must need no
+    /// quoting; a directory that does leaves the resume unrun, with a notice.
+    pub fn with_run_directory(mut self, directory: std::path::PathBuf) -> Self {
+        restore::remove_stale_launchers(&directory);
+        self.run_directory = Some(directory);
         self
     }
 
@@ -220,12 +232,20 @@ impl Server {
             // there. Leaving the pane to its client keeps the choice with the person.
             return Ok(());
         };
+        // The shell's startup integration announces its first prompt with this token. That
+        // announcement is the only proof the shell is ready for input.
+        let options = options.with_startup_token(&startup_token());
+        let readiness = options.readiness_marker().map(ShellReadiness::new);
         let state = options
             .checkpoint_settings(spec.checkpoint())?
-            .map(|(geometry, scrollback)| LiveTerminalState::new(geometry, scrollback))
+            .map(|(geometry, scrollback)| {
+                LiveTerminalState::starting_after(geometry, scrollback, restore::sequence_base())
+            })
             .transpose()?;
         let pty = self.shell.start(options)?;
-        let restore_run = spec.command().map(|command| RestoreRun::new(command.to_owned()));
+        let restore_run = spec.command().map(|command| {
+            RestoreRun::new(command.to_owned(), spec.expected_directory(), hex_token(&id))
+        });
         self.sessions.insert(
             id,
             ManagedSession {
@@ -234,9 +254,10 @@ impl Server {
                 pending_input: VecDeque::new(),
                 reply_overflow_logged: false,
                 state,
-                readiness: None,
+                readiness,
                 restore_ran: restore_run.is_some(),
                 restore_run,
+                restore_revision: 0,
             },
         );
         self.used_identifiers.insert(id, None);
@@ -250,27 +271,44 @@ impl Server {
     /// Write changes made since the last call. Shutdown is when shells die in bulk, and those
     /// endings are not decisions to forget the sessions, so a stopping owner drops them.
     pub fn persist_restore_state(&mut self, owner_running: bool) {
-        let Some(restore) = &mut self.restore else {
-            return;
-        };
-        let forgotten = std::mem::take(&mut restore.forgotten);
-        if owner_running {
-            for id in forgotten {
-                restore.dirty |= restore.saved.remove(&id).is_some();
+        if !owner_running {
+            if let Some(restore) = &mut self.restore {
+                restore.forgotten.clear();
             }
         }
-        if !restore.dirty {
-            return;
-        }
-        match restore.store.save(&restore.saved) {
-            Ok(()) => restore.dirty = false,
-            Err(error) => eprintln!("Could not save terminal restore state: {error}"),
+        if let Err(error) = self.persist_now() {
+            eprintln!("Could not save terminal restore state: {error}");
         }
     }
 
+    /// Changes that a client is told about must be on disk first, so an acknowledgement is never
+    /// followed by a restart that undoes it.
+    fn persist_now(&mut self) -> io::Result<()> {
+        let Some(restore) = &mut self.restore else {
+            return Ok(());
+        };
+        for id in std::mem::take(&mut restore.forgotten) {
+            restore.dirty |= restore.saved.remove(&id).is_some();
+        }
+        if restore.dirty {
+            restore.store.save(&restore.saved)?;
+            restore.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// For endings that the owner only observes, such as a shell exiting. They are queued, so a
+    /// shutdown that kills every shell can drop them without forgetting any pane.
     fn forget_saved_session(&mut self, id: Identifier) {
         if let Some(restore) = &mut self.restore {
             restore.forgotten.push(id);
+        }
+    }
+
+    /// For endings a client asked for. Nothing queued, nothing a shutdown can undo.
+    fn remove_saved_session(&mut self, id: Identifier) {
+        if let Some(restore) = &mut self.restore {
+            restore.dirty |= restore.saved.remove(&id).is_some();
         }
     }
 
@@ -287,25 +325,63 @@ impl Server {
     }
 
     fn advance_restore_runs(&mut self) {
-        if !self
+        let due: Vec<Identifier> = self
             .sessions
-            .values()
-            .any(|session| session.restore_run.as_ref().is_some_and(RestoreRun::needs_network))
-        {
+            .iter()
+            .filter(|(_, session)| session.restore_run.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        if due.is_empty() {
             return;
         }
         let network = self.network_satisfied();
         let timing = self.restore_timing.clone();
-        for (id, session) in &mut self.sessions {
-            let Some(run) = &mut session.restore_run else {
+        let scripts = self.run_directory.clone();
+        for id in due {
+            let Some(mut session) = self.sessions.remove(&id) else {
                 continue;
             };
-            if let Some(input) = run.advance(&hex_token(id), network, &timing) {
-                session.pending_input.extend(input);
+            let mut notices = Vec::new();
+            let mut completed = false;
+            if let Some(run) = &mut session.restore_run {
+                let shell = ShellState {
+                    prompt_ready: session
+                        .readiness
+                        .as_ref()
+                        .is_some_and(ShellReadiness::complete),
+                    pid: session.pty.child.id(),
+                    network,
+                    scripts: scripts.as_deref(),
+                };
+                for effect in run.advance(&shell, &timing) {
+                    match effect {
+                        Effect::Type(bytes) => session.pending_input.extend(bytes),
+                        Effect::Notice(text) => notices.push(text),
+                        Effect::Completed => completed = true,
+                    }
+                }
+                if run.is_finished() {
+                    session.restore_run = None;
+                }
             }
-            if run.is_finished() {
-                session.restore_run = None;
+            // A notice is output the pane draws, not input the shell reads, so it can never end
+            // up as text in whatever program is in front.
+            for text in notices {
+                let line = format!("\r\n\x1b[33mMyTerm: {text}\x1b[0m\r\n");
+                if let Err(error) = self.publish_output(id, &mut session, line.as_bytes()) {
+                    eprintln!("Could not show a terminal restore notice: {error}");
+                }
             }
+            if completed {
+                // The agent finished on its own, so a later restart has nothing to resume.
+                if let Some(restore) = &mut self.restore {
+                    if let Some(spec) = restore.saved.get_mut(&id) {
+                        spec.clear_command();
+                        restore.dirty = true;
+                    }
+                }
+            }
+            self.sessions.insert(id, session);
         }
     }
 
@@ -313,16 +389,6 @@ impl Server {
         let invalid = || io::Error::other("A session, client and restore settings are required");
         let (identity, settings) = payload.split_first_chunk::<32>().ok_or_else(invalid)?;
         let (attachment, _) = Attachment::parse(VIEW_ATTACH, identity)?;
-        let session = self
-            .sessions
-            .get(&attachment.session)
-            .filter(|session| !session.controller.is_legacy())
-            .ok_or_else(|| io::Error::other("No live terminal session matches this identifier"))?;
-        if !session.controller.permits(attachment.client) {
-            return Err(io::Error::other(
-                "Terminal control changed. Refresh and try again.",
-            ));
-        }
         let settings: RestoreSettings = serde_json::from_slice(settings)
             .map_err(|_| io::Error::other("Invalid terminal restore settings"))?;
         if settings
@@ -336,6 +402,16 @@ impl Server {
         {
             return Err(io::Error::other("Invalid terminal restore settings"));
         }
+        let session = self
+            .sessions
+            .get_mut(&attachment.session)
+            .filter(|session| !session.controller.is_legacy())
+            .ok_or_else(|| io::Error::other("No live terminal session matches this identifier"))?;
+        if !session.controller.permits(attachment.client) {
+            return Err(io::Error::other(
+                "Terminal control changed. Refresh and try again.",
+            ));
+        }
         let restore = self
             .restore
             .as_mut()
@@ -344,17 +420,32 @@ impl Server {
             .saved
             .get_mut(&attachment.session)
             .ok_or_else(|| io::Error::other("No live terminal session matches this identifier"))?;
+        // An older request that arrives late must not undo a newer one, such as a clear.
+        if settings.revision < session.restore_revision {
+            client.end("Terminal restore saved");
+            return Ok(());
+        }
+        session.restore_revision = settings.revision;
+        if spec.command() != settings.command.as_deref() {
+            if let Some(run) = &mut session.restore_run {
+                run.cancel();
+            }
+            session.restore_run = None;
+        }
         let command = settings.command.clone();
         spec.set_restore(settings.command, settings.directory);
         restore.dirty = true;
         if let (true, Some(command)) = (settings.run, command) {
-            if let Some(session) = self.sessions.get_mut(&attachment.session) {
-                if !session.restore_ran {
-                    session.restore_ran = true;
-                    session.restore_run = Some(RestoreRun::new(command));
-                }
+            if !session.restore_ran {
+                session.restore_ran = true;
+                session.restore_run = Some(RestoreRun::new(
+                    command,
+                    spec.expected_directory(),
+                    hex_token(&attachment.session),
+                ));
             }
         }
+        self.persist_now()?;
         client.end("Terminal restore saved");
         Ok(())
     }
@@ -771,6 +862,7 @@ impl Server {
                     readiness,
                     restore_run: None,
                     restore_ran: false,
+                    restore_revision: 0,
                 },
             );
             self.used_identifiers.insert(id, None);
@@ -972,8 +1064,16 @@ impl Server {
             final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
             self.stopping_shells.push(session.pty.begin_stop());
         }
+        self.remove_saved_session(id);
+        let saved = self.persist_now();
         self.finish_session(id, "Terminal session stopped", final_sequence);
-        client.end("Terminal session stopped");
+        match saved {
+            Ok(()) => client.end("Terminal session stopped"),
+            Err(error) => {
+                eprintln!("Could not save terminal restore state: {error}");
+                client.end("Could not save the stopped terminal session");
+            }
+        }
     }
 
     fn handle_message(
@@ -1013,7 +1113,15 @@ impl Server {
                 );
             }
             (STOP, [], Some(_)) => self.stop_session(client, id),
-            (INPUT, _, _) => session.pending_input.extend(payload),
+            (INPUT, _, _) => {
+                if input_is_manual(payload) {
+                    if let Some(run) = &mut session.restore_run {
+                        run.cancel();
+                    }
+                    session.restore_run = None;
+                }
+                session.pending_input.extend(payload);
+            }
             (RESIZE, [a, b, c, d], _) if !attachment.checkpoint => {
                 session
                     .pty
@@ -1058,6 +1166,13 @@ impl Server {
                     io::Error::other("A terminal controller identity and revision are required")
                 })?;
                 let accepted = session.controller.change(kind, requester, expected)?;
+                if accepted {
+                    // Whoever takes control did not ask for the saved command to be typed.
+                    if let Some(run) = &mut session.restore_run {
+                        run.cancel();
+                    }
+                    session.restore_run = None;
+                }
                 let response = if accepted { CONTROL } else { CONTROL_REJECTED };
                 client.control(response, self.control_state(attachment, Some(client)));
             }
@@ -1137,6 +1252,58 @@ impl Server {
         Ok(true)
     }
 
+    /// Show `packet` in the pane: advance the terminal state and queue it for every attached client.
+    fn publish_output(
+        &mut self,
+        id: Identifier,
+        session: &mut ManagedSession,
+        packet: &[u8],
+    ) -> io::Result<()> {
+            if let Some(state) = &mut session.state {
+                let budget = (MAX_QUEUE + MAX_PENDING_REPLIES)
+                    .saturating_sub(session.pending_input.len());
+                let replies = state.advance(packet, budget)?;
+                session.pending_input.extend(replies.bytes);
+                if replies.overflow && !session.reply_overflow_logged {
+                    // Pausing reads here can deadlock a process writing queries
+                    // before it reads replies. Keep the display current and
+                    // report deliberate loss of replies past the hard bound.
+                    eprintln!("Local terminal session {id:x?} exceeded its reply budget; some query replies were dropped");
+                    session.reply_overflow_logged = true;
+                }
+            }
+            let sequenced = session
+                .state
+                .as_ref()
+                .and_then(LiveTerminalState::last_event);
+            for client in self.active_attachments(id) {
+                let (kind, packet) = if client.sequenced {
+                    (
+                        REPLAY_OUTPUT,
+                        sequenced.ok_or_else(|| io::Error::other(REPLAY_GAP))?,
+                    )
+                } else {
+                    (OUTPUT, packet)
+                };
+                let reserve = if client
+                    .attachment
+                    .is_some_and(|active| active.client.is_some())
+                {
+                    CONTROL_RESERVE
+                } else {
+                    0
+                };
+                if client.outgoing.len() + HEADER_SIZE + packet.len() <= MAX_QUEUE - reserve
+                {
+                    client.queue(kind, packet);
+                } else {
+                    client.end("Local terminal output fell behind. Reattach to continue.");
+                }
+            }
+
+        Ok(())
+    }
+
     fn read_output(&mut self, id: Identifier, session: &mut ManagedSession) -> io::Result<bool> {
         let mut bytes = [0; READ_SIZE];
         for _ in 0..4 {
@@ -1147,59 +1314,10 @@ impl Server {
             match session.pty.master.read(&mut bytes[..capacity]) {
                 Ok(0) => return Ok(true),
                 Ok(count) => {
-                    if let Some(run) = &mut session.restore_run {
-                        if let Some(input) = run.observe_output(&bytes[..count], &self.restore_timing) {
-                            session.pending_input.extend(input);
-                        }
-                        if run.is_finished() {
-                            session.restore_run = None;
-                        }
-                    }
                     if let Some(readiness) = &mut session.readiness {
                         readiness.observe(&bytes[..count]);
                     }
-                    if let Some(state) = &mut session.state {
-                        let budget = (MAX_QUEUE + MAX_PENDING_REPLIES)
-                            .saturating_sub(session.pending_input.len());
-                        let replies = state.advance(&bytes[..count], budget)?;
-                        session.pending_input.extend(replies.bytes);
-                        if replies.overflow && !session.reply_overflow_logged {
-                            // Pausing reads here can deadlock a process writing queries
-                            // before it reads replies. Keep the display current and
-                            // report deliberate loss of replies past the hard bound.
-                            eprintln!("Local terminal session {id:x?} exceeded its reply budget; some query replies were dropped");
-                            session.reply_overflow_logged = true;
-                        }
-                    }
-                    let packet = &bytes[..count];
-                    let sequenced = session
-                        .state
-                        .as_ref()
-                        .and_then(LiveTerminalState::last_event);
-                    for client in self.active_attachments(id) {
-                        let (kind, packet) = if client.sequenced {
-                            (
-                                REPLAY_OUTPUT,
-                                sequenced.ok_or_else(|| io::Error::other(REPLAY_GAP))?,
-                            )
-                        } else {
-                            (OUTPUT, packet)
-                        };
-                        let reserve = if client
-                            .attachment
-                            .is_some_and(|active| active.client.is_some())
-                        {
-                            CONTROL_RESERVE
-                        } else {
-                            0
-                        };
-                        if client.outgoing.len() + HEADER_SIZE + packet.len() <= MAX_QUEUE - reserve
-                        {
-                            client.queue(kind, packet);
-                        } else {
-                            client.end("Local terminal output fell behind. Reattach to continue.");
-                        }
-                    }
+                    self.publish_output(id, session, &bytes[..count])?;
                 }
                 // Some Unix PTYs report EIO when the last slave descriptor closes.
                 Err(error)
@@ -1301,6 +1419,7 @@ struct ManagedSession {
     restore_run: Option<RestoreRun>,
     /// A resume is typed at most once for each shell, whoever asked for it.
     restore_ran: bool,
+    restore_revision: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -1311,6 +1430,9 @@ struct RestoreSettings {
     /// Run the command now instead of waiting for a restart.
     #[serde(default)]
     run: bool,
+    /// Orders requests from one client, so a late one cannot undo a newer one.
+    #[serde(default)]
+    revision: u64,
 }
 
 struct ShellReadiness {
@@ -1621,4 +1743,54 @@ mod tests;
 mod permission_tests;
 fn hex_token(id: &Identifier) -> String {
     id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn startup_token() -> String {
+    let bytes: [u8; 16] = rand::random();
+    let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &text[..8],
+        &text[8..12],
+        &text[12..16],
+        &text[16..20],
+        &text[20..]
+    )
+}
+
+/// Whether input came from a person typing. A terminal's own replies to queries are escape
+/// sequences, and a client that answers them for the server must not cancel a pending resume.
+fn input_is_manual(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != 0x1b {
+            return true;
+        }
+        index += 1;
+        match bytes.get(index) {
+            Some(b'[') => {
+                index += 1;
+                while bytes.get(index).is_some_and(|byte| !(0x40..=0x7e).contains(byte)) {
+                    index += 1;
+                }
+                index += 1;
+            }
+            Some(b']') => {
+                index += 1;
+                while let Some(byte) = bytes.get(index) {
+                    index += 1;
+                    if *byte == 0x07 {
+                        break;
+                    }
+                    if *byte == 0x1b {
+                        index += 1;
+                        break;
+                    }
+                }
+            }
+            Some(_) => index += 1,
+            None => {}
+        }
+    }
+    false
 }

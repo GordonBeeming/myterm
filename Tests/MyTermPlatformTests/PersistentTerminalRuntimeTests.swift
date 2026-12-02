@@ -328,6 +328,28 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
                                                 from: Data(contentsOf: selectionFile)), selection)
     }
 
+    @MainActor
+    func testClosingAPaneWhileTheServerIsDownRemembersToStopItWhenTheServerReturns() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let pane = UUID()
+        let backend = LocalRustWorkspaceBackend(namespace: namespace) { _ in throw LocalRustTerminalError.missingServer }
+        let selection = try backend.recordLaunch(paneID: pane, replacing: nil)
+
+        try await backend.stopExisting(paneID: pane)
+
+        XCTAssertNil(try backend.selection(paneID: pane))
+        let tombstone = namespace.appendingPathComponent("pending-stops/\(pane.uuidString).json")
+        XCTAssertEqual(try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                from: Data(contentsOf: tombstone)), selection,
+                       "a server that restores its saved panes would bring the closed pane back")
+        // Still down: the stop stays recorded.
+        await backend.completePendingStops()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tombstone.path))
+    }
+
     private final class Outage: @unchecked Sendable {
         private let lock = NSLock()
         private var ongoing = true

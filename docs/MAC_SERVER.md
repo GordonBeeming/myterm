@@ -71,9 +71,13 @@ For a bundled workspace profile in a signed rehearsal, use the destination manag
 
 ## After a restart
 
-A restart ends every shell, and the session owner with them. The owner keeps each pane’s launch settings in a private file beside its socket, so the next owner starts those shells again in their folders before any client connects. When MyTerm has recorded an agent conversation for a pane, the owner also types its resume command once, after the shell has drawn its prompt and the Mac has a usable network. After two minutes offline it prints a notice in the pane and keeps waiting. A resume that exits non-zero within 30 seconds is retried after 5, 15 and 45 seconds, then left at a prompt with a notice. One that ran longer, or exited cleanly, is never retried. A pane whose folder no longer exists is left to the app, which starts a plain shell instead of resuming into the wrong place. Panes closed on purpose are forgotten, and saved panes unused for 30 days are dropped.
+A restart ends every shell, and the session owner with them. The owner keeps each pane's launch settings in a private file in the instance's own state directory (`MYTERM_RESTORE_DIRECTORY`), so the next owner starts those shells again in their folders before any client connects. The file holds only harmless environment variables, never credentials, and is written with a fresh private temporary file and an atomic rename. A desktop install starts its server when MyTerm opens, or at login for an installation set to start at login. Closing a pane while the server is down is remembered and sent when it returns, so the pane is not brought back.
 
-An older server does not save panes. The app notices that the shell is gone and starts the replacement itself, running only the agent’s resume command.
+When MyTerm has recorded an agent conversation for a pane, the owner runs its resume command once, and only when all of these hold: the shell's startup integration has announced its first prompt, the shell is in the pane's folder, and the Mac has a usable network. It never types into a shell that gave no prompt signal. It prints a notice in the pane instead. Typing in the pane, taking control, or clearing the saved command cancels a command that is still waiting. After two minutes offline the owner prints a notice and keeps waiting, and it gives up after 24 hours.
+
+The command runs through a small launcher script that reports its exit status in a file, so no shell-specific syntax is typed. A resume that exits non-zero within 30 seconds is retried after 5, 15 and 45 seconds, then left at a prompt with a notice. One that ran longer, or exited cleanly, is never retried, and a clean exit clears the saved command. A pane whose folder no longer exists is left to the app. Panes closed on purpose are forgotten, and saved panes unused for 30 days are dropped.
+
+An older server does not save panes. The app notices that the shell is gone and starts the replacement itself, running only the agent's resume command.
 
 ## Managed unattended setup
 

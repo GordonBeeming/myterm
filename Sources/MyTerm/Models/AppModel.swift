@@ -3016,6 +3016,7 @@ final class AppModel {
                     workingDirectory: directory
                 )
             }
+            syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
             companionHost.workspaceDidChange()
         case .openURL(let url):
             guard let tab = tab(
@@ -3449,6 +3450,8 @@ final class AppModel {
             for tab in workspace.allTabs {
                 if let sessionID = tab.terminalSession?.id {
                     terminalSessions[sessionID]?.apply(runtimeConfiguration: configuration)
+                    // Whether a conversation is resumed is a setting, and the server holds a copy.
+                    syncServerRestoreCommand(tab: tab, workspaceID: workspaceID)
                 }
                 if let browserID = tab.browserSession?.id {
                     browserControllers[browserID]?.allowsLocalFileJavaScript = settings.allowsLocalFileJavaScript

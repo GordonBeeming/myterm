@@ -81,10 +81,18 @@ impl LaunchOptions {
     pub fn for_restore(&self) -> Self {
         let mut options = self.clone();
         if let Some(environment) = &mut options.environment {
-            environment.remove("MYTERM_STARTUP_TOKEN");
-            environment.remove("MYTERM_STARTUP_PARENT_PID");
+            environment.retain(|name, _| restorable_variable(name));
         }
         options
+    }
+
+    /// Ask the shell's startup integration to announce its first prompt with this token.
+    pub fn with_startup_token(mut self, token: &str) -> Self {
+        let environment = self.environment.get_or_insert_with(BTreeMap::new);
+        environment.insert("MYTERM_STARTUP_TOKEN".into(), token.into());
+        // The owner replaces this with its own process ID when it starts the shell.
+        environment.insert("MYTERM_STARTUP_PARENT_PID".into(), "0".into());
+        self
     }
 
     /// Settings read back from disk are as untrusted as a client's launch request.
@@ -152,6 +160,25 @@ impl LaunchOptions {
             )),
         }
     }
+}
+
+/// A saved launch is read back long after the app that built it is gone, and sits on disk. Keep
+/// the variables a shell needs to look and behave the same, and leave out anything that could be
+/// a credential. The app's own environment is passed through wholesale at launch, so the safe
+/// default is to forget what is not known to be harmless.
+fn restorable_variable(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "ZDOTDIR", "COLORTERM",
+        "EDITOR", "VISUAL", "PAGER", "BROWSER",
+    ];
+    const SECRET_WORDS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
+    if SECRET_WORDS.iter().any(|word| name.contains(word)) {
+        return false;
+    }
+    EXACT.contains(&name)
+        || name.starts_with("LC_")
+        || name.starts_with("TERM")
+        || name.starts_with("MYTERM_")
 }
 
 pub struct Shell {

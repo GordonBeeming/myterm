@@ -3,6 +3,7 @@ import Foundation
 import Darwin
 import MyTermContinuity
 import Observation
+import os
 
 /// A workspace’s saved shell belongs to its local server. Launch and recovery use that same authority.
 @MainActor
@@ -128,6 +129,34 @@ final class LocalRustWorkspaceBackend {
         let connection = try await connectToRoute(newRoute, true)
         defer { connection.disconnect() }
         if newRoute != nil { try await connection.negotiateWorkspaceReplay() }
+        await completePendingStops()
+    }
+
+    /// A pane closed while its server was down is still saved there, and the server brings it back
+    /// when it starts. The stop is remembered and sent once the server is reachable again.
+    private var pendingStopDirectory: URL { namespace.appendingPathComponent("pending-stops", isDirectory: true) }
+
+    private func recordPendingStop(_ selection: Selection, paneID: UUID) throws {
+        try SessionHostSocket.prepareDirectory(pendingStopDirectory)
+        try JSONEncoder().encode(selection)
+            .write(to: pendingStopDirectory.appendingPathComponent(paneID.uuidString + ".json"), options: .atomic)
+    }
+
+    func completePendingStops() async {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: pendingStopDirectory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "json" {
+            do {
+                let selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: file))
+                do { try await stop(selection, observed: nil, beforeStopping: nil) }
+                catch LocalRustTerminalError.missingSession { /* Already gone. */ }
+                try FileManager.default.removeItem(at: file)
+            } catch {
+                // The server is still down or busy. The stop stays recorded for the next connection.
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                    .trace("A pending terminal stop could not be sent yet: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     func selection(paneID: UUID) throws -> Selection? {
@@ -154,12 +183,13 @@ final class LocalRustWorkspaceBackend {
 
     /// The server keeps this for the pane's shell, so a restart can bring the work back without a
     /// client. False means the server could not take it and the app must do the restart itself.
-    func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false) async throws -> Bool {
+    func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false,
+                     revision: UInt64 = 0) async throws -> Bool {
         let connection = try await connect(selection, starting: false)
         defer { connection.disconnect() }
         return try await connection.saveWorkspaceRestore(
             sessionID: selection.sessionID, clientID: selection.clientID, command: command, directory: directory,
-            runNow: runNow)
+            runNow: runNow, revision: revision)
     }
 
     func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil,
@@ -172,7 +202,9 @@ final class LocalRustWorkspaceBackend {
                 try await stop(selection, observed: nil, beforeStopping: beforeStopping)
             }
         } catch LocalRustTerminalError.missingServer {
-            // Neither the frontend nor an owner could still hold this session.
+            // With no server running nothing is holding this session now, but a server that starts
+            // later restores what it saved. Without a recorded stop, a closed pane would return.
+            try recordPendingStop(selection, paneID: paneID)
         } catch LocalRustTerminalError.missingSession {
             // The live daemon has no session with this identity.
         }

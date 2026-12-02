@@ -432,15 +432,23 @@ struct MacServerSupervisor {
            let association = MacServerPermissionIdentity.launchdAssociation(managed: paths.managed) {
             definition["AssociatedBundleIdentifiers"] = association
         }
+        // Saved panes must outlive a restart, so they go in the instance's own state, not the
+        // runtime directory under /private/tmp.
+        let restoreDirectory = (paths.bundledNamespace ?? paths.state)
+            .appendingPathComponent(paths.bundledNamespace == nil ? "restore" : "restore-state", isDirectory: true)
         if role == .updates {
             definition["RunAtLoad"] = false
             definition["StartInterval"] = 60 * 60
         } else if paths.bundledNamespace != nil {
             definition["StandardErrorPath"] = paths.runtime.appendingPathComponent("service.stderr").path
-            definition["EnvironmentVariables"] = ["MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER": "1"]
+            definition["EnvironmentVariables"] = [
+                "MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER": "1",
+                "MYTERM_RESTORE_DIRECTORY": restoreDirectory.path,
+            ]
         } else {
             definition["KeepAlive"] = ["SuccessfulExit": false]
             definition["ThrottleInterval"] = 10
+            definition["EnvironmentVariables"] = ["MYTERM_RESTORE_DIRECTORY": restoreDirectory.path]
         }
         if paths.managed { definition["UserName"] = paths.owner.name }
         let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)

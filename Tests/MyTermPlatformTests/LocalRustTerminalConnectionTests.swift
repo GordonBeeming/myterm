@@ -177,8 +177,9 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
             0xD0, 0x4F, 0xCE, 0x90, 0x76, 0xFD, 0x4C, 0x6B, 0xAE, 0xE7, 0xF0, 0, 0, 0, 0, 1,
             0xD0, 0x4F, 0xCE, 0x90, 0x76, 0xFD, 0x4C, 0x6B, 0xAE, 0xE7, 0xF0, 0, 0, 0, 0, 2,
         ]))
-        let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: String]
-        XCTAssertEqual(settings, ["command": "claude --resume 'abc'", "directory": "/tmp/agent folder"])
+        let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: Any]
+        XCTAssertEqual(settings?["command"] as? String, "claude --resume 'abc'")
+        XCTAssertEqual(settings?["directory"] as? String, "/tmp/agent folder")
     }
 
     func testClearingTheRestoreCommandSendsNoCommand() async throws {
@@ -194,7 +195,9 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
 
         let payload = try await server.value
         let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: Any]
-        XCTAssertEqual(settings?.isEmpty, true)
+        XCTAssertNil(settings?["command"])
+        XCTAssertNil(settings?["directory"])
+        XCTAssertNil(settings?["run"])
     }
 
     func testAReplacementShellAsksTheServerToRunTheResumeNow() async throws {
@@ -212,6 +215,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         let payload = try await server.value
         let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: Any]
         XCTAssertEqual(settings?["run"] as? Bool, true)
+        XCTAssertNotNil(settings?["revision"] as? UInt64, "every request is ordered, so a late one cannot win")
         XCTAssertEqual(settings?["command"] as? String, "codex resume 'abc'")
     }
 
