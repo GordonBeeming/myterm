@@ -71,7 +71,7 @@ struct SettingsView: View {
                     case .browser: browserSettings
                     case .agents: agentSettings
                     case .companion: CompanionSettingsView(companion: model.companionHost)
-                    case .permissions: PermissionsSettingsView()
+                    case .permissions: PermissionsSettingsView(serverProbe: model.serverPermissionProbe)
                     }
                 }
                 .padding(28)

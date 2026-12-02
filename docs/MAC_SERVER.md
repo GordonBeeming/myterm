@@ -140,3 +140,7 @@ bash script/test_homebrew_upgrade.sh --live-server \
 ```
 
 The test alters a copy of the candidate’s sealed manifest and checks that the signed updater rejects it. It then verifies that Homebrew starts the new frontend and keeps the original session owner running. This test runs the server without desktop clients or terminal sessions. Open `signed-live.log` in the printed temporary directory for the versions and PIDs. The Homebrew logs and any failure details are in the same directory. Omit `--live-server` to verify package replacement and state retention from the published legacy DMG.
+
+## Privacy permissions
+
+The server runs from `MyTerm Server.app`, so macOS attributes Accessibility, Screen Recording and Automation requests from its shells to the stable bundle identifier `com.gordonbeeming.myterm.local-terminal`. A grant made once survives server updates. Settings → Permissions asks the running server for these three, and shows "Unknown — restart required" while an older server is still running. See [the decision record](adr/0001-server-runs-from-a-signed-app-bundle.md).

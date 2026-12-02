@@ -133,7 +133,7 @@ public struct MacServerManager {
     static func selectedLoginOwnerStartup(state: URL, registered: URL, uid: uid_t) throws -> MacServerActivation.Generation? {
         let root = state.deletingLastPathComponent()
         let payloads = root.appendingPathComponent("payloads")
-        let payload = registered.deletingLastPathComponent()
+        let payload = MacServerProvenance.payloadDirectory(of: registered)
         guard state.lastPathComponent == "state", MacServerProvenance.isServer(registered, in: payload),
               payload.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil,
               MacServerFiles.samePath(payload.deletingLastPathComponent().path, payloads.path) else {
@@ -544,7 +544,7 @@ public struct MacServerManager {
                 guard let manifest = generation.manifest else { throw MacServerError("The staged server manifest is missing.") }
                 var trial = installation
                 trial.manifest = manifest
-                trial.usesGenerationDirectory = generation.executable.deletingLastPathComponent().lastPathComponent == manifest.directoryName
+                trial.usesGenerationDirectory = MacServerProvenance.payloadDirectory(of: generation.executable).lastPathComponent == manifest.directoryName
                 try start(trial, paths: paths, persist: true)
             }
         }
@@ -556,7 +556,7 @@ public struct MacServerManager {
                       }) else {
                     throw MacServerError("The update journal points outside this instance’s verified payloads.")
                 }
-                let manager = generation.executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+                let manager = MacServerProvenance.manager(beside: generation.executable)
                 try checkPayload(generation.executable, paths: paths)
                 try checkPayload(manager, paths: paths)
                 try MacServerProvenance.checkDigest(generation.executable, manifest: manifest)
@@ -570,7 +570,7 @@ public struct MacServerManager {
                 }
                 saved.manifest = manifest
                 saved.startupPending = false
-                saved.usesGenerationDirectory = generation.executable.deletingLastPathComponent().lastPathComponent == manifest.directoryName
+                saved.usesGenerationDirectory = MacServerProvenance.payloadDirectory(of: generation.executable).lastPathComponent == manifest.directoryName
                 if context.activationRuntime == nil {
                     try supervisor(paths).prepareFutureOwner(executable: generation.executable, manifest: manifest,
                                                              startup: saved.startup, enabled: saved.enabled)
@@ -720,7 +720,8 @@ public struct MacServerManager {
     private func checkPayload(_ url: URL, paths: Paths) throws {
         let mode: mode_t = paths.managed ? 0o755 : 0o700
         try MacServerFiles.directory(paths.payloads, owner: paths.managerUID, group: paths.managerGID, mode: mode, create: false)
-        try MacServerFiles.directory(url.deletingLastPathComponent(), owner: paths.managerUID, group: paths.managerGID, mode: mode, create: false)
+        try MacServerFiles.directory(MacServerProvenance.payloadDirectory(of: url), owner: paths.managerUID,
+                                     group: paths.managerGID, mode: mode, create: false)
         try MacServerFiles.payload(url, owner: paths.managerUID, mode: mode)
     }
 

@@ -241,7 +241,9 @@ public struct BundledMacServer: Sendable {
                 MacServerProvenance.logCleanup("inspect obsolete local server payloads", path: paths.payloads, error: error)
             }
         }
-        if initial == nil, repair == nil, current == candidate.manifest,
+        // A release with a server bundle still replaces a legacy frontend: only the bundle
+        // gives macOS a stable identity to attribute privacy grants to.
+        if initial == nil, repair == nil, current == candidate.manifest, candidate.manifest.serverBundleSHA256 == nil,
            let frontend = live.frontend, supervisor.isLegacyBundledTool(frontend),
            try ApplicationUpdate.digest(frontend) == candidate.manifest.serverSHA256 {
             try updater.verify(next)
@@ -299,7 +301,7 @@ public struct BundledMacServer: Sendable {
         let updater = try activation(paths())
         let live = try updater.runtime.observe()
         if let frontend = live.frontend {
-            guard try ApplicationUpdate.digest(frontend) == current.serverSHA256 else { return nil }
+            guard try ApplicationUpdate.digest(frontend) == current.serverDigest(for: frontend) else { return nil }
         } else if live.owner != nil {
             return nil
         }

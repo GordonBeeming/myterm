@@ -33,8 +33,8 @@ public final class SystemPermissionController {
     }
 
     #if os(macOS)
-    public convenience init() {
-        self.init(provider: LiveSystemPermissionProvider())
+    public convenience init(serverProbe: (any ServerPermissionProbing)? = nil) {
+        self.init(provider: LiveSystemPermissionProvider(serverProbe: serverProbe))
     }
     #endif
 

@@ -53,6 +53,11 @@ final class AppModel {
     let companionStorageNamespace: String
 
     private let terminalEngine: (any TerminalEngine)?
+
+    /// Answers for the server that launches shells, or nil when this build has no such server.
+    var serverPermissionProbe: (any ServerPermissionProbing)? {
+        (terminalEngine as? LocalRustWorkspaceTerminalEngine)?.permissionProbe
+    }
     private let terminalContinuityDirectory: URL
     private let startsTerminalProcesses: Bool
     private let browserDataProfileResolver: BrowserDataProfileResolver

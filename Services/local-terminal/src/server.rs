@@ -1,6 +1,7 @@
 use crate::checkpoint_stream::{
     LiveTerminalState, SnapshotDelivery, REPLAY_GAP, REPLAY_GEOMETRY, REPLAY_OUTPUT,
 };
+use crate::permissions;
 use crate::session::{check, LaunchOptions, Session, Shell, StoppingShell};
 use crate::socket::PeerEvents;
 #[cfg(test)]
@@ -49,6 +50,7 @@ const REPLAY_LAUNCH: u8 = 17;
 const REPLAY_ATTACH: u8 = 18;
 const RESUME: u8 = 19;
 const LIST_SESSIONS: u8 = 20;
+const PERMISSION_STATUS: u8 = 22;
 const REPLAY_CAPABILITY: &[u8] = b"terminal-replay-v1";
 pub(crate) fn valid_relay_request(kind: u8, payload: &[u8], client: &[u8; 16]) -> bool {
     match (kind, payload.len()) {
@@ -74,6 +76,7 @@ const CONTROL_REJECTED: u8 = 0x85;
 const GEOMETRY: u8 = 0x88;
 const CAPABILITIES_REPLY: u8 = 0x89;
 const SESSION_LIST: u8 = 0x8a;
+const PERMISSION_STATUS_REPLY: u8 = 0x90;
 const SESSION_PAGE_SIZE: usize = 128;
 const SEQUENCE_SIZE: usize = 8;
 const GEOMETRY_FRAME_SIZE: usize = HEADER_SIZE + 4;
@@ -456,6 +459,9 @@ impl Server {
         if kind == LIST_SESSIONS {
             return self.list_sessions(client, payload);
         }
+        if kind == PERMISSION_STATUS {
+            return Self::permission_status(client, payload);
+        }
         if kind == CAPABILITIES {
             if payload != REPLAY_CAPABILITY {
                 return Err(io::Error::other("Incompatible terminal replay capability"));
@@ -641,6 +647,21 @@ impl Server {
         attachment.checkpoint = session.state.is_some();
         client.control(CONTROL, self.control_state(attachment, None));
         client.end("Local terminal control status sent");
+        Ok(())
+    }
+
+    /// Report the privacy grant of the identity that launches shells. A request also asks macOS
+    /// to prompt, then answers with the state before the person has responded.
+    fn permission_status(client: &mut Connection, payload: &[u8]) -> io::Result<()> {
+        let request = permissions::Request::parse(payload)?;
+        if request.request {
+            permissions::begin_request(request.permission)?;
+        }
+        let state = permissions::check(request.permission);
+        client.queue(
+            PERMISSION_STATUS_REPLY,
+            &permissions::reply(request.permission, state),
+        );
         Ok(())
     }
 
@@ -1337,3 +1358,7 @@ fn retryable(error: &io::Error) -> bool {
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "permission_tests.rs"]
+mod permission_tests;

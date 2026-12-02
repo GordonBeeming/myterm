@@ -15,6 +15,10 @@ public enum MacServerProvenance {
     public static let appIdentifier = "com.gordonbeeming.myterm"
     public static let serverIdentifier = appIdentifier + ".local-terminal"
     public static let managerIdentifier = appIdentifier + ".server-manager"
+    /// Directory name of the bundle whose executable is the server. macOS keys privacy grants for
+    /// code inside an app bundle on the bundle identifier, which survives every server update;
+    /// a bare executable is keyed on its path, which changes with each release.
+    public static let serverBundleName = "MyTerm Server.app"
 
     public struct Manifest: Codable, Equatable, Sendable {
         public let schema: Int
@@ -23,6 +27,9 @@ public enum MacServerProvenance {
         public let channel: UpdateCheck.Channel
         public let serverSHA256: String
         public let managerSHA256: String
+        /// Digest of the executable inside the release's `MyTerm Server.app`. Releases that ship the
+        /// bundle launch the server from it so macOS attributes privacy grants to a stable identity.
+        public let serverBundleSHA256: String?
 
         var directoryName: String {
             SHA256.hash(data: Data((serverSHA256 + managerSHA256).utf8))
@@ -30,13 +37,20 @@ public enum MacServerProvenance {
         }
 
         public init(schema: Int, version: String, build: String, channel: UpdateCheck.Channel,
-                    serverSHA256: String, managerSHA256: String) {
+                    serverSHA256: String, managerSHA256: String, serverBundleSHA256: String? = nil) {
             self.schema = schema
             self.version = version
             self.build = build
             self.channel = channel
             self.serverSHA256 = serverSHA256
             self.managerSHA256 = managerSHA256
+            self.serverBundleSHA256 = serverBundleSHA256
+        }
+
+        /// The digest the server at `executable` must have: the bundle's executable for the bundle
+        /// layout and the standalone one for the original layout.
+        func serverDigest(for executable: URL) -> String {
+            MacServerProvenance.isBundledServer(executable) ? (serverBundleSHA256 ?? "") : serverSHA256
         }
     }
 
@@ -50,6 +64,9 @@ public enum MacServerProvenance {
         try ApplicationUpdate.assessNotarized(app, diskImage: false)
         let manifest = try readManifest(app)
         try verifyInstalledServer(bundledServer(in: app), manifest: manifest)
+        if manifest.serverBundleSHA256 != nil {
+            try verifyInstalledServer(bundledServerBundleExecutable(in: app), manifest: manifest)
+        }
         try verifyInstalledManager(executable(managerName, in: app), manifest: manifest)
         return manifest
     }
@@ -145,11 +162,23 @@ public enum MacServerProvenance {
         let destination = payloads.appendingPathComponent(legacyLayout ? manifest.serverSHA256 : manifest.directoryName)
         try MacServerFiles.directory(destination, owner: owner, group: group, mode: fileMode)
         let sourceServer = try bundledServer(in: snapshot)
+        // A release that ships the server bundle runs from it. Releases that predate the bundle
+        // keep their standalone executable, which an older updater may still have selected.
+        let bundled = manifest.serverBundleSHA256 != nil
         let selected = try installedServer(in: destination)
-        let server = try MacServerFiles.exists(selected)
-            ? selected : destination.appendingPathComponent(sourceServer.lastPathComponent)
+        let server: URL
+        if bundled {
+            server = serverInBundle(payload: destination)
+        } else {
+            server = try MacServerFiles.exists(selected) ? selected : destination.appendingPathComponent(sourceServer.lastPathComponent)
+        }
         let manager = destination.appendingPathComponent(managerName)
-        for target in [server, manager] {
+        if bundled {
+            try stageServerBundle(from: bundledServerBundle(in: snapshot), into: destination, stage: stage,
+                                  manifest: manifest, owner: owner, group: group, fileMode: fileMode,
+                                  verifyServer: verifyServer, authorizeRepair: authorizeRepair)
+        }
+        for target in [server, manager] where !(bundled && target == server) {
             func verify(_ file: URL) throws {
                 try MacServerFiles.payload(file, owner: owner, mode: fileMode)
                 if target == server {
@@ -186,6 +215,43 @@ public enum MacServerProvenance {
         try MacServerFiles.syncDirectory(payloads)
         preparePermissionIdentity(from: snapshot, managed: managed)
         return Payload(manifest: manifest, executable: server, manager: manager)
+    }
+
+    /// Copy the signed server bundle as one unit: its signature seals the Info.plist and resources
+    /// next to the executable, so the executable alone would no longer verify.
+    private static func stageServerBundle(
+        from source: URL, into destination: URL, stage: URL, manifest: Manifest, owner: uid_t, group: gid_t,
+        fileMode: mode_t, verifyServer: (URL, Manifest) throws -> Void, authorizeRepair: (() throws -> Void)?
+    ) throws {
+        let bundle = destination.appendingPathComponent(serverBundleName, isDirectory: true)
+        func verify(_ executable: URL) throws {
+            try MacServerFiles.payload(executable, owner: owner, mode: fileMode)
+            try checkDigest(executable, manifest: manifest)
+            try verifyServer(executable, manifest)
+        }
+        var replace = false
+        if try MacServerFiles.exists(bundle) {
+            do {
+                try verify(serverInBundle(payload: destination))
+                return
+            } catch {
+                guard let authorizeRepair else { throw error }
+                try authorizeRepair()
+                replace = true
+            }
+        }
+        guard try MacServerFiles.exists(source) else {
+            throw MacServerError("The release declares a server bundle that it does not contain.")
+        }
+        let candidate = stage.appendingPathComponent(serverBundleName, isDirectory: true)
+        try MacServerFiles.copyBundle(from: source, to: candidate, owner: owner, group: group, mode: fileMode)
+        try verify(serverInBundle(payload: stage))
+        // A directory can only replace another by exchange, and the stage cleanup then removes the old one.
+        let options: UInt32 = replace ? UInt32(RENAME_SWAP) : UInt32(RENAME_EXCL)
+        if renamex_np(candidate.path, bundle.path, options) != 0 {
+            guard !replace, errno == EEXIST else { throw MacServerFiles.system("publish the verified server bundle") }
+            try verify(serverInBundle(payload: destination))
+        }
     }
 
     static func preparePermissionIdentity(from app: URL, managed: Bool) {
@@ -246,7 +312,46 @@ public enum MacServerProvenance {
         try installedServer(in: app.appendingPathComponent("Contents/MacOS"))
     }
 
+    /// The server bundle a release ships beside its helpers.
+    static func bundledServerBundle(in app: URL) -> URL {
+        app.appendingPathComponent("Contents/Helpers").appendingPathComponent(serverBundleName, isDirectory: true)
+    }
+
+    static func bundledServerBundleExecutable(in app: URL) -> URL {
+        bundledServerBundle(in: app).appendingPathComponent("Contents/MacOS").appendingPathComponent(serverName)
+    }
+
+    /// Where the server runs from inside one installed payload directory.
+    static func serverInBundle(payload: URL) -> URL {
+        payload.appendingPathComponent(serverBundleName, isDirectory: true)
+            .appendingPathComponent("Contents/MacOS").appendingPathComponent(serverName)
+    }
+
+    /// True for `<payload>/MyTerm Server.app/Contents/MacOS/<server>`.
+    static func isBundledServer(_ url: URL) -> Bool {
+        let macOS = url.deletingLastPathComponent()
+        let contents = macOS.deletingLastPathComponent()
+        return LocalRustWorkspaceServerLocation.isServerExecutableName(url.lastPathComponent)
+            && macOS.lastPathComponent == "MacOS" && contents.lastPathComponent == "Contents"
+            && contents.deletingLastPathComponent().lastPathComponent == serverBundleName
+    }
+
+    /// The payload directory holding a server or manager, whichever layout it uses.
+    static func payloadDirectory(of tool: URL) -> URL {
+        isBundledServer(tool)
+            ? tool.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            : tool.deletingLastPathComponent()
+    }
+
+    /// The manager always sits in the payload directory, beside the server or its bundle.
+    static func manager(beside server: URL) -> URL {
+        payloadDirectory(of: server).appendingPathComponent(managerName)
+    }
+
     static func installedServer(in directory: URL) throws -> URL {
+        let bundled = directory.appendingPathComponent(serverBundleName, isDirectory: true)
+            .appendingPathComponent("Contents/MacOS").appendingPathComponent(serverName)
+        if try MacServerFiles.exists(bundled) { return bundled }
         let current = directory.appendingPathComponent(serverName)
         if try MacServerFiles.exists(current) { return current }
         let previous = directory.appendingPathComponent(LocalRustWorkspaceServerLocation.previousExecutableName)
@@ -256,7 +361,7 @@ public enum MacServerProvenance {
     static func isServer(_ executable: URL, in directory: URL) -> Bool {
         executable.isFileURL && (executable.host == nil || executable.host == "")
             && LocalRustWorkspaceServerLocation.isServerExecutableName(executable.lastPathComponent)
-            && MacServerFiles.samePath(executable.deletingLastPathComponent().path, directory.path)
+            && MacServerFiles.samePath(payloadDirectory(of: executable).path, directory.path)
     }
 
     public static func verifyInstalledServer(_ url: URL, manifest: Manifest) throws {
@@ -276,7 +381,7 @@ public enum MacServerProvenance {
     }
 
     static func checkDigest(_ url: URL, manifest: Manifest) throws {
-        guard try ApplicationUpdate.digest(url) == manifest.serverSHA256 else {
+        guard try ApplicationUpdate.digest(url) == manifest.serverDigest(for: url) else {
             throw MacServerError("The server payload failed its SHA-256 check. Use a verified copy of the release.")
         }
     }
@@ -315,7 +420,8 @@ public enum MacServerProvenance {
               manifest.build == (info["CFBundleVersion"] as? String),
               manifest.channel.rawValue == (info["MyTermReleaseChannel"] as? String),
               manifest.serverSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil,
-              manifest.managerSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+              manifest.managerSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+              manifest.serverBundleSHA256.map({ $0.wholeMatch(of: /[0-9a-f]{64}/) != nil }) ?? true else {
             throw MacServerError("The signed server manifest does not describe this release.")
         }
         return manifest
