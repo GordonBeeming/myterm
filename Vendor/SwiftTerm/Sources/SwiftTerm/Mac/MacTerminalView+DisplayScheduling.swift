@@ -53,38 +53,39 @@ extension TerminalView {
 
     /// Safe to read from any thread.
     var isDisplayVisible: Bool {
-        displayVisibilityLock.lock()
-        defer { displayVisibilityLock.unlock() }
+        displayStallLock.lock()
+        defer { displayStallLock.unlock() }
         return displayVisible
     }
 
-    /// When the view is hidden, records that a repaint is owed and makes sure no
-    /// timer stays armed for it. Returns true when the caller must not paint.
+    /// When the view is hidden, records that a repaint is owed and detaches any
+    /// armed watchdog, in one step. Returns true when the caller must not paint.
     ///
     /// Safe to call from any thread.
     func deferDisplayIfHidden() -> Bool {
-        displayVisibilityLock.lock()
+        displayStallLock.lock()
         let hidden = !displayVisible
+        var cancel: DispatchWorkItem?
         if hidden {
             displayOwedWhileHidden = true
-        }
-        displayVisibilityLock.unlock()
-        if hidden {
             // Without this the watchdog would force a full redraw every
             // displayStallTimeout for a view nobody is looking at.
-            disarmDisplayStallWatchdog()
+            cancel = takeDisplayStallWatchdogLocked()
         }
+        displayStallLock.unlock()
+        cancel?.cancel()
         return hidden
     }
 
     /// Main thread. Applies a visibility change and, on the way to visible,
     /// pays back any repaint that was skipped while hidden.
     func setDisplayVisible(_ visible: Bool) {
-        displayVisibilityLock.lock()
-        let changed = displayVisible != visible
+        displayStallLock.lock()
+        guard displayVisible != visible else {
+            displayStallLock.unlock()
+            return
+        }
         displayVisible = visible
-        displayVisibilityLock.unlock()
-        guard changed else { return }
 
         if !visible {
             // Anything outstanding becomes debt: a requested frame, an armed
@@ -92,24 +93,23 @@ extension TerminalView {
             // requesting a frame), or an open synchronized window itself. The
             // gate is released too, because the display link is dropped on a
             // window change and later requests would otherwise coalesce into a
-            // frame that never comes.
-            let hadDebt = isDisplayRequestPending
-                || isDisplayStallWatchdogArmed
-                || terminal.synchronizedOutputActive
-            consumeDisplayRequest()
-            disarmDisplayStallWatchdog()
+            // frame that never comes. Feed takes this same lock to check
+            // visibility and claim a frame, so it either lands before this
+            // (and is counted here) or after it (and sees hidden).
+            let hadDebt = pendingDisplay || displayStallArmed || terminal.synchronizedOutputActive
+            pendingDisplay = false
+            let cancel = takeDisplayStallWatchdogLocked()
             if hadDebt {
-                displayVisibilityLock.lock()
                 displayOwedWhileHidden = true
-                displayVisibilityLock.unlock()
             }
+            displayStallLock.unlock()
+            cancel?.cancel()
             return
         }
 
-        displayVisibilityLock.lock()
         let owed = displayOwedWhileHidden
         displayOwedWhileHidden = false
-        displayVisibilityLock.unlock()
+        displayStallLock.unlock()
         guard owed else { return }
 
         terminal.updateFullScreen()
@@ -171,9 +171,9 @@ extension TerminalView {
     /// a visible window, which then settles the debt in one repaint.
     public func startDisplayHidden() {
         setDisplayVisible(false)
-        displayVisibilityLock.lock()
+        displayStallLock.lock()
         displayOwedWhileHidden = true
-        displayVisibilityLock.unlock()
+        displayStallLock.unlock()
     }
 
     func stopObservingWindowVisibility() {
@@ -217,18 +217,6 @@ extension TerminalView {
         ) { [weak self] in
             self?.runScheduledDisplay()
         }
-    }
-
-    /// Main thread. The body of a scheduled frame.
-    func runScheduledDisplay() {
-        // Another path (a keystroke echo, a stall recovery) may already have
-        // painted and released the gate.
-        guard isDisplayRequestPending else { return }
-        if deferDisplayIfHidden() {
-            consumeDisplayRequest()
-            return
-        }
-        updateDisplay()
     }
 
     func shouldPostAccessibilityNotifications() -> Bool {

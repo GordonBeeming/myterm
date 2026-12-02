@@ -218,16 +218,18 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     var displayStallWatchdog: DispatchWorkItem?
     var displayStallArmed: Bool = false
     let displayStallLock = NSLock()
-    /// Whether the view can currently be seen. Written on the main thread when
-    /// the window, its occlusion or its miniaturized state changes; read from
-    /// the (possibly background) feed thread in queuePendingDisplay, so both go
-    /// through displayVisibilityLock. Starts true so a view that was never put
+    /// Whether the view can currently be seen. Guarded by displayStallLock with
+    /// the rest of the display state. Starts true so a view that was never put
     /// in a window (embedded offscreen, tests) paints as it always has.
     var displayVisible: Bool = true
     /// A repaint was requested while the view was hidden and has not been
     /// painted yet. Settled by the first repaint after the view is visible.
     var displayOwedWhileHidden: Bool = false
-    let displayVisibilityLock = NSLock()
+    /// Tells a stale watchdog timer apart from the one that replaced it.
+    var displayStallGeneration: Int = 0
+    /// A frame completed outside a synchronized window is waiting for Metal to
+    /// present it. See metalDrawAllowed.
+    var metalCompletedFramePending: Bool = false
     var displayVisibilityObservers: [NSObjectProtocol] = []
     /// Replaces the display-link / timer that coalesces repaints. Tests use it
     /// to drive frames by hand. It must eventually call the closure on the main

@@ -193,5 +193,102 @@ final class DisplaySchedulingTests {
         #expect(!view.metalDrawAllowed)
         view.terminal.feed(text: "\u{1b}[?2026l")
     }
+
+    @Test func testAStaleWatchdogTimerDoesNotClearTheOneThatReplacedIt() {
+        let view = makeView()
+        view.armDisplayStallWatchdog()
+        let stale = view.displayStallGeneration
+        view.disarmDisplayStallWatchdog()
+        view.armDisplayStallWatchdog()
+        #expect(view.displayStallGeneration != stale)
+
+        view.fireDisplayStallWatchdog(generation: stale)
+
+        #expect(view.displayStallArmed)
+        view.disarmDisplayStallWatchdog()
+    }
+
+    @Test func testAFeedAfterRevealKeepsItsWatchdogWhenAHiddenFeedFinishesLate() {
+        let view = makeView()
+        view.terminal.feed(text: "\u{1b}[?2026h")
+        view.setDisplayVisible(false)
+        view.setDisplayVisible(true)
+        #expect(view.displayStallArmed)
+
+        // A visible view's check neither disarms nor records debt.
+        #expect(!view.deferDisplayIfHidden())
+
+        #expect(view.displayStallArmed)
+        view.terminal.feed(text: "\u{1b}[?2026l")
+    }
+
+    @Test func testOutputRacingTheHideIsEitherPaintedOrOwedNeverLost() {
+        let view = makeView()
+        view.displayFrameScheduler = { _ in }
+        output(view, "a\r\n")
+        view.setDisplayVisible(false)
+        // Whichever side of the hide the feed fell on, debt exists.
+        #expect(view.displayOwedWhileHidden)
+        #expect(!view.pendingDisplay)
+        output(view, "b\r\n")
+        #expect(view.displayOwedWhileHidden)
+        #expect(!view.displayStallArmed)
+    }
+
+    @Test func testTakingTheUpdateRangeLeavesLaterRowsForTheNextFrame() {
+        let view = makeView()
+        view.terminal.feed(text: "first\r\n")
+        let taken = view.terminal.takeUpdateRange()
+        #expect(taken != nil)
+        #expect(view.terminal.getUpdateRange() == nil)
+
+        view.terminal.feed(text: "second\r\n")
+        #expect(view.terminal.getUpdateRange() != nil)
+    }
+
+    @Test func testBackToBackSynchronizedUpdatesStillPresentEachCompletedFrame() {
+        let view = makeView()
+        let esc = "\u{1b}"
+        for round in 0..<3 {
+            view.terminal.feed(text: "\(esc)[?2026h")
+            view.terminal.feed(text: "round \(round)\r\n")
+            // The end marker paints and requests the Metal frame, and the same
+            // feed opens the next update before MTKView gets to draw it. MTKView
+            // cannot run here, so this drives the request and the draw gate
+            // directly, which is where the frame used to be dropped.
+            view.terminal.feed(text: "\(esc)[?2026l")
+            view.requestMetalDisplay()
+            view.terminal.feed(text: "\(esc)[?2026h")
+            #expect(view.terminal.synchronizedOutputActive)
+
+            #expect(view.metalDrawAllowed)
+            // Only the completed frame: later draws wait for the next end marker.
+            #expect(!view.metalDrawAllowed)
+            view.terminal.feed(text: "\(esc)[?2026l")
+        }
+    }
+
+    @Test func testRowsDirtiedWhileTheRangeIsTakenAreNeverErased() {
+        let view = makeView()
+        guard let terminal = view.terminal else {
+            Issue.record("view has no terminal")
+            return
+        }
+        let rows = terminal.rows
+        // Each writer pass dirties exactly one row, so a take that erased a row
+        // dirtied after it read the range would leave that row uncovered.
+        let writer = Thread {
+            for i in 0..<20_000 { terminal.updateRange(i % rows) }
+        }
+        writer.start()
+        var covered = Set<Int>()
+        func collect() {
+            guard let range = terminal.takeUpdateRange() else { return }
+            for y in range.startY...min(range.endY, rows - 1) { covered.insert(y) }
+        }
+        while !writer.isFinished { collect() }
+        collect()
+        #expect(covered == Set(0..<rows))
+    }
 }
 #endif

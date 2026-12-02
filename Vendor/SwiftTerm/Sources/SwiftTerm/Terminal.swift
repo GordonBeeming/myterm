@@ -436,6 +436,11 @@ open class Terminal {
     var kittyGraphicsState = KittyGraphicsState()
     var kittyPlacementContext: KittyPlacementContext?
     
+    /// Guards the four refresh fields below. A feed on a background thread
+    /// widens the range while the main thread reads and clears it for a frame,
+    /// and a read-then-clear that a feed could slip between would erase rows
+    /// that frame never painted.
+    let refreshRangeLock = NSLock()
     var refreshStart = Int.max
     var refreshEnd = -1
     var scrollInvariantRefreshStart = Int.max
@@ -5043,7 +5048,9 @@ open class Terminal {
      * scroll-invariant update ranges.
      */
     func updateRange (_ y: Int, scrolling: Bool = false)
-    {        
+    {
+        refreshRangeLock.lock()
+        defer { refreshRangeLock.unlock() }
         if !scrolling {
             let effectiveY = buffer._yDisp + y
             if effectiveY >= 0 {
@@ -5068,6 +5075,8 @@ open class Terminal {
 
     func updateRange (borrowing buffer: borrowing Buffer, _ y: Int, scrolling: Bool = false)
     {
+        refreshRangeLock.lock()
+        defer { refreshRangeLock.unlock() }
         if !scrolling {
             let effectiveY = buffer._yDisp + y
             if effectiveY >= 0 {
@@ -5098,6 +5107,8 @@ open class Terminal {
     
     public func updateFullScreen ()
     {
+        refreshRangeLock.lock()
+        defer { refreshRangeLock.unlock() }
         refreshStart = 0
         refreshEnd = rows
         
@@ -5116,6 +5127,8 @@ open class Terminal {
      */
     public func getUpdateRange () -> (startY: Int, endY: Int)?
     {
+        refreshRangeLock.lock()
+        defer { refreshRangeLock.unlock() }
         if refreshEnd == -1 && refreshStart == Int.max {
             //print ("Emtpy update range")
             return nil
@@ -5173,6 +5186,8 @@ open class Terminal {
      */
     public func getScrollInvariantUpdateRange () -> (startY: Int, endY: Int)?
     {
+        refreshRangeLock.lock()
+        defer { refreshRangeLock.unlock() }
         if scrollInvariantRefreshEnd == -1 && scrollInvariantRefreshStart == Int.max {
             //print ("Emtpy update range")
             return nil
@@ -5181,11 +5196,31 @@ open class Terminal {
         return (scrollInvariantRefreshStart, scrollInvariantRefreshEnd)
     }
     
+    /// Returns the rows that need repainting and clears them in the same step,
+    /// so rows dirtied afterwards belong to the next repaint rather than being
+    /// erased by this one.
+    public func takeUpdateRange () -> (startY: Int, endY: Int)?
+    {
+        refreshRangeLock.lock()
+        defer { refreshRangeLock.unlock() }
+        guard refreshEnd != -1 || refreshStart != Int.max else {
+            return nil
+        }
+        let range = (startY: refreshStart, endY: refreshEnd)
+        refreshStart = Int.max
+        refreshEnd = -1
+        scrollInvariantRefreshStart = Int.max
+        scrollInvariantRefreshEnd = -1
+        return range
+    }
+
     /**
      * Clears the state of the pending display redraw region as well as the dirtyLines set.
      */
     public func clearUpdateRange ()
     {
+        refreshRangeLock.lock()
+        defer { refreshRangeLock.unlock() }
         refreshStart = Int.max
         refreshEnd = -1
         
