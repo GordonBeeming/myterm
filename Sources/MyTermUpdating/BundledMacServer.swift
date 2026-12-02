@@ -322,7 +322,9 @@ public struct BundledMacServer: Sendable {
             guard selected.channel == current.channel,
                   let installedVersion = AppVersion(current.version), let selectedVersion = AppVersion(selected.version),
                   installedVersion > selectedVersion || installedVersion == selectedVersion
-                    && (UInt64(current.build) ?? 0) > (UInt64(selected.build) ?? 0) else { return nil }
+                    && (UInt64(current.build) ?? 0) > (UInt64(selected.build) ?? 0)
+                    // The same release gaining its server bundle still has to switch the frontend.
+                    || current.addsServerBundle(to: selected) else { return nil }
             return try update(from: app, current: selected, channel: current.channel, automatic: true)
         }
         // Record a verified baseline for future cask upgrades. An older untracked live

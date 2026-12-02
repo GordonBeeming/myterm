@@ -58,6 +58,17 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def payload_directory(executable):
+    """The generation directory of a server or manager. A bundled server sits three levels
+    deeper, in MyTerm Server.app/Contents/MacOS, so its immediate parent is not the directory."""
+    executable = Path(executable)
+    if executable.name in SERVER_NAMES and executable.parent.name == "MacOS" \
+            and executable.parent.parent.name == "Contents" \
+            and executable.parent.parent.parent.name == "MyTerm Server.app":
+        return executable.parent.parent.parent.parent
+    return executable.parent
+
+
 def url_path(value):
     parsed = urlparse(value)
     check(parsed.scheme == "file" and not parsed.netloc, "Unexpected path in manager status.")
@@ -264,7 +275,7 @@ class Trial:
         folder = self.install_root / self.primary / "payloads" / fault["generation"]
         executable = process_executable(pid).resolve()
         check(re.fullmatch(r"[0-9a-f]{64}", fault["generation"])
-              and executable.name in SERVER_NAMES and executable.parent == folder.resolve(),
+              and executable.name in SERVER_NAMES and payload_directory(executable) == folder.resolve(),
               "The recorded frontend PID now belongs to a different executable.")
         try:
             os.kill(pid, signal.SIGCONT)
@@ -350,7 +361,7 @@ class Trial:
         arguments = [app_manager(candidate), "update", "--instance", self.primary, "--source-app", candidate]
         with (self.directory / "fault-update.log").open("x+") as diagnostic:
             fault = {"pid": pid, "started": initial_start,
-                     "generation": url_path(before["executable"]).parent.name}
+                     "generation": payload_directory(url_path(before["executable"])).name}
             write_json(self.fault_path, fault)
             update = None
             injected = False
@@ -362,7 +373,7 @@ class Trial:
                     if journal.is_file():
                         record = json.loads(journal.read_text())
                         if record["phase"] == "switching":
-                            check(url_path(record["candidate"]["executable"]).parent == manager.parent
+                            check(payload_directory(url_path(record["candidate"]["executable"])) == manager.parent
                                   and record["owner"]["pid"] == before["sessionOwnerPID"],
                                   "The activation journal refers to a different owner or payload.")
                             check(executable_digest(manager) == signed["managerSHA256"],

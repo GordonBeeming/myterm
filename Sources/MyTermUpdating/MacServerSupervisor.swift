@@ -188,7 +188,7 @@ struct MacServerSupervisor {
         let arguments: [String]
         if let manifest = next.manifest, paths.bundledNamespace == nil {
             let manager = MacServerProvenance.manager(beside: next.executable)
-            arguments = [manager.path, "--service-entry"] + entryArguments(executable: next.executable, manifest: manifest, role: role)
+            arguments = try [manager.path, "--service-entry"] + entryArguments(executable: next.executable, manifest: manifest, role: role)
         } else {
             arguments = [next.executable.path, paths.publicSocket.path]
         }
@@ -218,9 +218,14 @@ struct MacServerSupervisor {
         }
     }
 
-    func entryArguments(executable: URL, manifest: MacServerProvenance.Manifest, role: Role) -> [String] {
-        [executable.path, paths.publicSocket.path, paths.state.path, String(paths.owner.uid),
-         manifest.serverDigest(for: executable), role.rawValue, paths.managed ? "keychain" : "file", manifest.managerSHA256]
+    /// The session owner outlives updates, so launchd can keep an older manager loaded and let it
+    /// restart the owner from this definition. That manager only accepts a server beside itself.
+    /// The owner entry therefore names the standalone copy, and a manager that knows the bundle
+    /// switches to it when it starts the owner.
+    func entryArguments(executable: URL, manifest: MacServerProvenance.Manifest, role: Role) throws -> [String] {
+        let program = role == .owner ? try MacServerProvenance.standaloneServer(beside: executable) ?? executable : executable
+        return [program.path, paths.publicSocket.path, paths.state.path, String(paths.owner.uid),
+         manifest.serverDigest(for: program), role.rawValue, paths.managed ? "keychain" : "file", manifest.managerSHA256]
     }
 
     static func runEntry(_ arguments: [String]) throws {
@@ -349,7 +354,7 @@ struct MacServerSupervisor {
             if !persist, role == .foreground, running.frontend != nil { continue }
             if enable { try launch(["enable", target(role)]) }
             let plist = paths.plist(persist ? startup : .manual, label: role.label(in: paths))
-            let arguments = [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
+            let arguments = try [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
             let active = role == .owner ? running.owner : running.frontend
             var registered = try registeredJob(role)
             if let loaded = registered, active == nil, loaded.process == nil {
@@ -408,6 +413,14 @@ struct MacServerSupervisor {
                   try ApplicationUpdate.digest(server) == arguments[6] else {
                 throw MacServerError("The selected managed owner payload changed. Run repair --action payload.")
             }
+            // This manager knows the bundle, so the owner and its shells run from it. The payload
+            // directory is root-owned and the signature pins identifier and team; the plist can
+            // carry only the standalone digest, so the bundle is not digest-checked here.
+            if let bundled = try MacServerProvenance.bundledCounterpart(of: server) {
+                try MacServerFiles.payload(bundled, owner: 0, mode: 0o755)
+                try MacServerProvenance.verifyExecutable(bundled, identifier: MacServerProvenance.serverIdentifier)
+                return bundled
+            }
             return server
         }
         throw MacServerError("The managed owner’s startup definition is missing. Run repair --action startup.")
@@ -461,7 +474,7 @@ struct MacServerSupervisor {
         let role = Role.owner
         let manager = MacServerProvenance.manager(beside: executable)
         let plist = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
-        let arguments = [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
+        let arguments = try [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
         try writeRegistration(plist, arguments: arguments, role: role, persist: enabled)
     }
 

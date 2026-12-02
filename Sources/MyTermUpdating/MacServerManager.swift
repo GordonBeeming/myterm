@@ -514,7 +514,7 @@ public struct MacServerManager {
             verifyApp: { snapshot in
                 let manifest = try verifySource(snapshot)
                 try policy?(manifest)
-                if let expected, expected != manifest, !manifest.addsServerBundle(to: expected) {
+                if let expected, expected != manifest {
                     throw MacServerError("Use the staged updater to change releases, or supply the currently installed release for repair.")
                 }
                 if let retained {
@@ -748,7 +748,7 @@ public struct MacServerManager {
             let server = try paths.server(installation.manifest, generationLayout: installation.usesGenerationDirectory == true)
             try verifyInstalled(server, installation.manifest)
             scheduleAutomaticUpdates(installation, paths: paths)
-            try MacServerSupervisor.runEntry(supervisor.entryArguments(executable: server, manifest: installation.manifest,
+            try MacServerSupervisor.runEntry(try supervisor.entryArguments(executable: server, manifest: installation.manifest,
                                                                        role: .foreground))
         case "start":
             try start(installation, paths: paths, persist: installation.enabled)
