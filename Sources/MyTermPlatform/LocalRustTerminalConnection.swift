@@ -217,6 +217,8 @@ struct LocalRustTerminalEndpoint: Sendable {
             "ProgramArguments": [executable.path, path],
             "RunAtLoad": true,
             "StandardErrorPath": serviceLog.path,
+            // Saved panes must outlive a restart, and the runtime directory is under /private/tmp.
+            "EnvironmentVariables": ["MYTERM_RESTORE_DIRECTORY": location.restoreDirectory.path],
         ]
         if let association = MacServerPermissionIdentity.launchdAssociation(managed: false) {
             definition["AssociatedBundleIdentifiers"] = association
@@ -556,9 +558,10 @@ final class LocalRustTerminalConnection: Sendable {
     /// does not know the way it answers one sent before an attachment, which is how an older
     /// pairing is told apart from a real failure.
     func saveWorkspaceRestore(sessionID: UUID, clientID: UUID, command: String?, directory: URL?,
-                              runNow: Bool = false) async throws -> Bool {
+                              runNow: Bool = false, revision: UInt64 = 0) async throws -> Bool {
         let settings = try JSONEncoder().encode(
-            RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil))
+            RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil,
+                            revision: revision))
         return try await receive { connection in
             try connection.send(.setRestore, bytes: Self.uuidBytes(sessionID) + Self.uuidBytes(clientID) + settings)
             let (kind, payload) = try connection.readFrame()
@@ -574,6 +577,7 @@ final class LocalRustTerminalConnection: Sendable {
         let command: String?
         let directory: String?
         let run: Bool?
+        let revision: UInt64
     }
 
     private static func workspaceFailure(_ data: Data) -> LocalRustTerminalError {

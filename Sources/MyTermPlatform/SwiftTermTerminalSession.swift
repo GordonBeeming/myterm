@@ -133,6 +133,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// The resume for a shell this app just replaced. The server runs it, with its network wait and
     /// retries, once the replacement is attached.
     private var deferredRestoreRun: String?
+    private var restoreRevision: UInt64 = 0
+    private var restorePublishTask: Task<Void, Never>?
     private var runtimeConfiguration: TerminalRuntimeConfiguration
     private let terminal: MyTermLocalProcessTerminalView
     private var persistentConnection: PersistentTerminalConnection?
@@ -322,9 +324,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startupCommandOverdue = false
         var arguments = configuration.shellArguments
         var startupFailure: TerminalSessionFailure?
-        if runInitialCommand, configuration.initialCommand?.isEmpty == false {
-            startupToken = UUID().uuidString
-            environment["MYTERM_STARTUP_TOKEN"] = startupToken
+        // A resume the server will run needs the same proof the shell is at a prompt, but it is the
+        // server that waits for it, so the app keeps no startup token for it.
+        let commandPending = runInitialCommand && configuration.initialCommand?.isEmpty == false
+        if commandPending || deferredRestoreRun != nil {
+            let token = UUID().uuidString
+            startupToken = commandPending ? token : nil
+            environment["MYTERM_STARTUP_TOKEN"] = token
             environment["MYTERM_STARTUP_PARENT_PID"] = String(getpid())
             do {
                 switch configuration.shell.lastPathComponent {
@@ -458,7 +464,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         switch startup {
         case .restore:
             if let selection = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) {
-                startRustAttachment(selection: selection, restoresLostShell: true)
+                startRustAttachment(selection: selection, restoresLostShell: true, rejoinsAgentWhenLost: true)
             } else if let identifier = configuration.continuityIdentifier,
                       let directory = configuration.continuityDirectory {
                 attachLegacyWorkspaceHost(identifier: identifier, directory: directory)
@@ -498,26 +504,54 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard restoreCommand != command || restoreDirectory != directory else { return }
         restoreCommand = command
         restoreDirectory = directory
-        publishRestoreCommand()
+        // A shell reports its folder on every cd. Only where it settles needs to reach the server.
+        restorePublishTask?.cancel()
+        restorePublishTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            self?.publishRestoreCommand()
+        }
     }
 
-    /// The server keeps the command so it can bring the pane back on its own. A server that cannot
-    /// leaves that to this app, which restarts the shell when it finds it lost.
+    private func nextRestoreRevision() -> UInt64 {
+        // Time-based, so a later run of the app is ahead of an earlier one the server still knows.
+        restoreRevision = max(restoreRevision + 1, UInt64(Date().timeIntervalSince1970 * 1_000))
+        return restoreRevision
+    }
+
+    /// The server keeps the command so it can bring the pane back on its own, and runs it, with
+    /// its waits and retries, when asked to. Each request carries a revision so an older one that
+    /// arrives late cannot undo a newer one, and a request whose reply was lost is repeated, not
+    /// replaced by typing the command here. Only a server that says it cannot do this leaves the
+    /// typing to the app, and only for the attachment the request was made for.
     private func publishRestoreCommand(runningNow: String? = nil) {
         guard let rustWorkspace, let selection = rustSelection else { return }
         let (command, directory) = (restoreCommand, restoreDirectory)
+        let revision = nextRestoreRevision()
+        let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
         Task { @MainActor in
-            do {
-                let saved = try await rustWorkspace.backend.saveRestore(
-                    selection: selection, command: command ?? runningNow, directory: directory,
-                    runNow: runningNow != nil)
-                if !saved, let runningNow { typeRestoreCommand(runningNow) }
-                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
-                    .trace("Server restore command \(saved ? "saved" : "unsupported", privacy: .public)")
-            } catch {
-                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
-                    .trace("Could not save the server restore command: \(error.localizedDescription, privacy: .public)")
-                if let runningNow { typeRestoreCommand(runningNow) }
+            var attempt = 0
+            while rustSelection == selection {
+                do {
+                    let saved = try await rustWorkspace.backend.saveRestore(
+                        selection: selection, command: command ?? runningNow, directory: directory,
+                        runNow: runningNow != nil, revision: revision)
+                    logger.trace("Server restore command \(saved ? "saved" : "unsupported", privacy: .public)")
+                    if !saved, let runningNow, rustSelection == selection { typeRestoreCommand(runningNow) }
+                    return
+                } catch LocalRustTerminalError.missingSession {
+                    return
+                } catch {
+                    attempt += 1
+                    logger.trace("Could not save the server restore command: \(error.localizedDescription, privacy: .public)")
+                    guard attempt < 4 else {
+                        if runningNow != nil {
+                            onEvent?(.runtimeNotice("MyTerm could not confirm that the saved agent command started. Run it yourself if the agent is not back."))
+                        }
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(attempt))
+                }
             }
         }
     }
@@ -808,7 +842,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 rustReadTask = Task { @MainActor in
                     await Self.readRustEvents(attached.connection, session: currentSession)
                 }
-                if attached.launched, startupToken == nil, (!runInitialCommand || configuration.initialCommand == nil) {
+                // A pane whose agent is about to be resumed is not idle, and reporting it so would make
+                // the app forget the conversation it is about to rejoin.
+                if attached.launched, startupToken == nil, runNow == nil,
+                   (!runInitialCommand || configuration.initialCommand == nil) {
                     onEvent?(.idleShellStarted)
                 }
             } catch {

@@ -238,13 +238,17 @@ extension AppModel {
         syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
     }
 
-    /// Tells the terminal's server what to run if this pane's shell is lost, such as in a restart,
-    /// so the conversation comes back without anyone opening the app. It follows the same rule as
-    /// a pane restored by the app: the setting must allow it, and the conversation belongs to its
-    /// own folder, so a folder that is gone leaves nothing to resume.
+    /// Tells the terminal's server where to bring this pane back and what to run there if its shell
+    /// is lost, such as in a restart, so the pane returns without anyone opening the app. It follows
+    /// the same rule as a pane restored by the app: the setting must allow it, and the conversation
+    /// belongs to its own folder, so a folder that is gone leaves nothing to resume.
     func syncServerRestoreCommand(workspaceID: WorkspaceID, tabGroupID: TabGroupID, tabID: TabID) {
-        guard let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID),
-              let session = tab.terminalSession,
+        guard let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID) else { return }
+        syncServerRestoreCommand(tab: tab, workspaceID: workspaceID)
+    }
+
+    func syncServerRestoreCommand(tab: Tab, workspaceID: WorkspaceID) {
+        guard let session = tab.terminalSession,
               let process = terminalSessions[session.id] else { return }
         var command: String?
         var directory: URL?
@@ -258,6 +262,10 @@ extension AppModel {
             } else {
                 command = resume
             }
+        }
+        // A pane with nothing to resume still comes back where it was.
+        if directory == nil {
+            directory = session.workingDirectory.flatMap(validDirectory)
         }
         process.setRestoreCommand(command, directory: directory)
     }

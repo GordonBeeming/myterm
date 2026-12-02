@@ -29,9 +29,15 @@ struct ReplayFrame {
 
 impl LiveTerminalState {
     pub fn new(geometry: Geometry, scrollback: usize) -> io::Result<Self> {
+        Self::starting_after(geometry, scrollback, 0)
+    }
+
+    /// A shell that replaces a lost one must not look like its continuation to a client holding
+    /// the old shell's cursor, so its sequence starts beyond anything that run could have reached.
+    pub fn starting_after(geometry: Geometry, scrollback: usize, sequence: u64) -> io::Result<Self> {
         Ok(Self {
             terminal: TerminalState::with_scrollback(geometry, scrollback)?,
-            sequence: 0,
+            sequence,
             replay: VecDeque::new(),
             replay_bytes: 0,
         })

@@ -684,7 +684,6 @@ final class AgentLifecycleTests: XCTestCase {
         fixture.emit(.exited, session: "abc")
 
         XCTAssertNil(fixture.session.restoreCommands.last?.command)
-        XCTAssertNil(fixture.session.restoreCommands.last?.directory)
     }
 
     func testTheServerIsNeverToldToResumeWhenRecoveryIsOff() throws {
@@ -704,6 +703,29 @@ final class AgentLifecycleTests: XCTestCase {
             sessionID: "abc", workingDirectory: gone)))
 
         XCTAssertNil(fixture.session.restoreCommands.compactMap(\.command).last)
+    }
+
+    func testTurningRecoveryOffTellsTheServerToForgetTheCommand() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+
+        fixture.model.updateGlobalSettings { $0.restoresAgentSessions = false }
+
+        XCTAssertNil(fixture.session.restoreCommands.last?.command,
+                     "a setting that stops restores must also stop the server's copy")
+    }
+
+    func testAPaneWithNoConversationStillTellsTheServerWhereItIs() throws {
+        let fixture = try makeFixture(isActive: false)
+        let folder = fixture.directory.appending(path: "project", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        fixture.session.emit(.workingDirectoryChanged(folder))
+
+        XCTAssertNil(fixture.session.restoreCommands.last?.command)
+        XCTAssertEqual(fixture.session.restoreCommands.last?.directory, folder.standardizedFileURL)
     }
 
     func testBothAgentsLeaveNothingToResumeAfterAnExplicitExitOrReturnToShell() throws {
