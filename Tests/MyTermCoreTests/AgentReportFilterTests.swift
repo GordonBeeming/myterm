@@ -208,6 +208,40 @@ final class AgentReportFilterTests: XCTestCase {
         XCTAssertEqual(filter.process(classicClaude(.awaitingInput, at: 11))?.activity, .awaitingInput)
     }
 
+    func testARepeatedStopStillMovesTheBarrierForOlderReports() {
+        var filter = AgentReportFilter()
+        XCTAssertNotNil(filter.process(classicClaude(.working, at: 1, starts: true)))
+        XCTAssertEqual(filter.process(classicClaude(.finished, at: 3))?.activity, .finished)
+        XCTAssertNil(filter.process(classicClaude(.finished, at: 6)), "already finished")
+        XCTAssertNil(filter.process(classicClaude(.awaitingInput, at: 5)), "captured before the newest Stop")
+        XCTAssertTrue(filter.pendingReports.isEmpty)
+    }
+
+    func testARepeatedStopInsideAnObservedTurnKeepsTheNewest() {
+        var filter = AgentReportFilter()
+        XCTAssertNotNil(filter.process(snapshot(.working, 1, at: 1, starts: true)))
+        XCTAssertEqual(filter.process(classicClaude(.finished, at: 3))?.activity, .finished)
+        XCTAssertNil(filter.process(classicClaude(.finished, at: 6)))
+        XCTAssertNil(filter.process(snapshot(.awaitingInput, 2, at: 5)), "captured before the newest Stop")
+        XCTAssertEqual(filter.process(snapshot(.awaitingInput, 3, at: 7))?.activity, .awaitingInput)
+    }
+
+    func testOnlyASessionStartOrPromptMovesClassicClaudeToAnotherConversation() {
+        var filter = AgentReportFilter()
+        XCTAssertNotNil(filter.process(snapshot(.working, 1, at: 1, starts: true)))
+        XCTAssertNotNil(filter.process(snapshot(.finished, 2, at: 2)))
+        func other(_ activity: AgentActivity, at time: Double, starts: Bool = false) -> AgentActivityReport {
+            .init(agent: "claude", activity: activity, sessionID: "unseen", beginsTurn: starts, capturedAt: time)
+        }
+        XCTAssertNil(filter.process(other(.awaitingInput, at: 3)))
+        XCTAssertNil(filter.process(other(.finished, at: 4)))
+        XCTAssertEqual(filter.process(classicClaude(.awaitingInput, at: 5))?.activity, .awaitingInput,
+                       "the conversation the pane holds still reports")
+        XCTAssertEqual(filter.process(other(.working, at: 6, starts: true))?.sessionID, "unseen", "a new prompt switches")
+        XCTAssertEqual(filter.process(.init(agent: "claude", activity: .ready, sessionID: "third", capturedAt: 7))?.sessionID,
+                       "third", "so does a session start")
+    }
+
     func testAnotherConversationsSnapshotStartsItsOwnTurn() {
         var filter = AgentReportFilter()
         _ = filter.process(snapshot(.working, 1, at: 1, starts: true))

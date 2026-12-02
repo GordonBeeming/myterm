@@ -109,7 +109,16 @@ function startDrain($, state) {
 // Makes sure the pane will hear the turn's current state: sends it when it differs from what
 // the pane last took, then checks again once any send already under way has finished.
 async function publish($, state, context, final) {
-  const takenAt = await $.clock.now();
+  if (final) context.final = final;
+  let takenAt;
+  try {
+    takenAt = await $.clock.now();
+  } catch {
+    // Without a time the report cannot be dated, so it is skipped rather than let the failure
+    // reach the tool call or turn this hook runs in. The next callback or a retry tries again.
+    reportUnavailable($);
+    return;
+  }
   // Each round either sends or waits out a send already under way; a few rounds always settle.
   for (let round = 0; round < 8; round++) {
     // A turn's end is final. A callback still settling after it neither reopens the turn nor
@@ -119,7 +128,6 @@ async function publish($, state, context, final) {
     if (!final && context.deliveredStatus === status && context.delivered === context.latest.sequence) return;
     if (final || context.failed || context.latest.status !== status) {
       if (context.latest.status !== status) cancelRetry(context);
-      if (final) context.final = final;
       context.latest = { sequence: context.latest.sequence + 1, status, takenAt };
       context.failed = false;
       if (!state.outbox.includes(context)) state.outbox.push(context);
@@ -190,7 +198,7 @@ export function register(on) {
       if (state.prompt && typeof event.turnId === "string") {
         const context = {
           ...state.prompt, id: event.turnId, calls: new Map(), callCount: 0, keyed: new Set(), unkeyed: [],
-          unknownPermission: false, latest: { sequence: 0, status: undefined, takenAt: 0 }, delivered: 0,
+          unknownRequests: [], latest: { sequence: 0, status: undefined, takenAt: 0 }, delivered: 0,
           deliveredStatus: undefined, failed: false, started: false, retry: null, final: undefined,
         };
         state.prompt = undefined;
@@ -210,10 +218,11 @@ export function register(on) {
 
   on("classic.PermissionRequest", async ($, event, next) => {
     const context = state.turn;
-    if (context && event.session_id === context.session &&
-        (event.agent_id || event.prompt_id === undefined || event.prompt_id === context.promptID)) {
+    // A subagent's request is shown, if at all, by its own dialog the parent's calls cannot answer.
+    if (context && !event.agent_id && event.session_id === context.session &&
+        (event.prompt_id === undefined || event.prompt_id === context.promptID)) {
       // A call that has started running was already allowed, so it cannot be the one asking.
-      const sameTool = event.agent_id ? [] : [...context.calls.values()].filter(call => !call.ran && call.event.tool === event.tool_name);
+      const sameTool = [...context.calls.values()].filter(call => !call.ran && call.event.tool === event.tool_name);
       const byInput = event.tool_input && typeof event.tool_input === "object"
         ? sameTool.filter(call => Object.entries(event.tool_input).every(([key, value]) =>
           JSON.stringify(call.event[key]) === JSON.stringify(value)))
@@ -221,7 +230,9 @@ export function register(on) {
       // Claude may reshape a tool's input before asking (a question picker adds
       // fields), so a tool name is the next best evidence of which call asked.
       const matches = byInput.length > 0 ? byInput : sameTool;
-      if (matches.length === 0) context.unknownPermission = true;
+      // A request no call explains is remembered until a dialog shows it or its tool runs,
+      // which means it was approved without one.
+      if (matches.length === 0 && context.unknownRequests.length < 64) context.unknownRequests.push(event.tool_name);
       for (const call of matches) call.permissionRequested = true;
       await sync($, state, context);
     }
@@ -235,11 +246,11 @@ export function register(on) {
       if (event.notification_type === "permission_prompt") {
         const candidates = [...context.calls.values()]
           .filter(call => call.permissionRequested && !call.ran && !context.keyed.has(call));
-        if (!context.unknownPermission && candidates.length === 1) {
+        if (context.unknownRequests.length === 0 && candidates.length === 1) {
           context.keyed.add(candidates[0]);
         } else {
           // No call, or more than one, could be the one asking. The dialog is open all the same.
-          context.unknownPermission = false;
+          context.unknownRequests.shift();
           openUnkeyed(context);
         }
       } else if (event.notification_type === "elicitation_dialog") {
@@ -253,7 +264,12 @@ export function register(on) {
   on("tool.run", async ($, event, next) => {
     const context = state.turn;
     if (context && !event.agentId) {
-      closeAtRun(context, context.calls.get(event.tool_use_id));
+      const call = context.calls.get(event.tool_use_id);
+      if (!call) {
+        const unknown = context.unknownRequests.indexOf(event.tool);
+        if (unknown >= 0) context.unknownRequests.splice(unknown, 1);
+      }
+      closeAtRun(context, call);
       await sync($, state, context, next.signal);
     }
     return next(event);

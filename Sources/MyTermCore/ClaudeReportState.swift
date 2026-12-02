@@ -63,13 +63,22 @@ struct ClaudeReportState: Sendable {
     mutating func classic(_ report: AgentActivityReport) -> AgentActivityReport? {
         if let captured = report.capturedAt, let floor, captured < floor { return nil }
         let sameSession = report.sessionID == session
+        // Only a session start or a new prompt moves the pane to another conversation. Anything
+        // else from a conversation it doesn't hold is a straggler, or another Claude's report.
+        if session != nil, let reported = report.sessionID, reported != session,
+           report.activity == .awaitingInput || report.activity == .finished {
+            return nil
+        }
         if live {
             switch report.activity {
             case .awaitingInput:
                 // The mod sees the same notification and reports the dialog in its snapshot.
                 return nil
             case .finished:
-                guard sameSession, stop == nil, Self.provably(report, after: observedAt) else { return nil }
+                guard sameSession, Self.provably(report, after: observedAt) else { return nil }
+                // A repeated Stop shows nothing new, but the newest one is the barrier that older
+                // reports must be captured after.
+                if let stop, !Self.provably(report, after: stop.capturedAt) { return nil }
                 stop = report
                 raiseFloor(report)
                 return show(report)
@@ -86,7 +95,10 @@ struct ClaudeReportState: Sendable {
             classicSettled = false
         case .finished:
             if !sameSession { begin(session: report.sessionID) }
-            guard !classicSettled else { return nil }
+            guard !classicSettled else {
+                raiseFloor(report)
+                return nil
+            }
             classicWait = nil
             classicSettled = true
         case .working, .ready, .exited:

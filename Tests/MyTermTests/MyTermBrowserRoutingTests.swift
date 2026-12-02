@@ -158,6 +158,31 @@ final class MyTermBrowserRoutingTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: runtime.path)[.posixPermissions] as? Int, 0o700)
     }
 
+    func testAFailedStagingDropsInheritedStagedCopiesButKeepsTheUsersPlugins() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = try makeModResources(in: root)
+        let shared = root.appendingPathComponent("shared")
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let linked = root.appendingPathComponent("linked-runtime")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: shared)
+        let executable = resources.appendingPathComponent("myterm-browser")
+        let inherited = "/parent/myterm-claude-activity-" + String(repeating: "ab12", count: 16)
+
+        let mixed = try MyTermBrowserLauncher.preparedEnvironment(
+            executableURL: executable, baseEnvironment: ["CLAUDE_CODE_PLUGIN_DIRS": "/users/own:" + inherited],
+            runtimeDirectory: linked)
+        XCTAssertEqual(mixed["CLAUDE_CODE_PLUGIN_DIRS"], "/users/own", "the rejected copy is not loaded through the parent's path")
+
+        let onlyStaged = try MyTermBrowserLauncher.preparedEnvironment(
+            executableURL: executable, baseEnvironment: ["CLAUDE_CODE_PLUGIN_DIRS": inherited], runtimeDirectory: linked)
+        XCTAssertEqual(onlyStaged["CLAUDE_CODE_PLUGIN_DIRS"], "")
+
+        let untouched = try MyTermBrowserLauncher.preparedEnvironment(
+            executableURL: executable, baseEnvironment: ["CLAUDE_CODE_PLUGIN_DIRS": "/users/own"], runtimeDirectory: linked)
+        XCTAssertNil(untouched["CLAUDE_CODE_PLUGIN_DIRS"], "nothing MyTerm staged, so the user's value passes through")
+    }
+
     func testConcurrentStagingByTwoMyTermsBothSucceed() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

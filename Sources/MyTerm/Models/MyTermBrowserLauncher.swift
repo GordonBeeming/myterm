@@ -109,9 +109,17 @@ enum MyTermBrowserLauncher {
            !isZshShimDirectory(atPath: originalZDOTDIR) {
             environment[originalZDOTDIREnvironmentKey] = originalZDOTDIR
         }
+        let inheritedPluginDirectories = baseEnvironment[claudePluginDirectoriesEnvironmentKey]
         if let claudeActivityDirectory {
             environment[claudePluginDirectoriesEnvironmentKey] = claudePluginDirectories(
-                existing: baseEnvironment[claudePluginDirectoriesEnvironmentKey], adding: claudeActivityDirectory)
+                existing: inheritedPluginDirectories, adding: claudeActivityDirectory)
+        } else if let inheritedPluginDirectories {
+            // Staging failed, so a copy a parent MyTerm staged must not stand in for the one this
+            // pane rejected. An empty value is how an override says no plugin directories.
+            let kept = userPluginDirectories(inheritedPluginDirectories)
+            if kept.count != pluginDirectoryEntries(inheritedPluginDirectories).count {
+                environment[claudePluginDirectoriesEnvironmentKey] = kept.joined(separator: ":")
+            }
         }
         if let workspaceID {
             environment[workspaceIDEnvironmentKey] = workspaceID.description
@@ -267,8 +275,15 @@ enum MyTermBrowserLauncher {
     /// Keeps the user's own plugin directories. A path staged by another MyTerm (this one may run
     /// inside one of its panes) is dropped so Claude never loads two copies of the mod.
     static func claudePluginDirectories(existing: String?, adding directory: URL) -> String {
-        let kept = (existing ?? "").split(separator: ":").map(String.init).filter { !isStagedClaudeActivityMod(path: $0) }
-        return (kept + [directory.path]).joined(separator: ":")
+        (userPluginDirectories(existing ?? "") + [directory.path]).joined(separator: ":")
+    }
+
+    private static func pluginDirectoryEntries(_ value: String) -> [String] {
+        value.split(separator: ":").map(String.init)
+    }
+
+    private static func userPluginDirectories(_ value: String) -> [String] {
+        pluginDirectoryEntries(value).filter { !isStagedClaudeActivityMod(path: $0) }
     }
 
     /// A staged copy is named `<mod>-<sha256 hex>`; a user's own directory that only shares the prefix stays.

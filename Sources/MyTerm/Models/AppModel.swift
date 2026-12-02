@@ -3146,6 +3146,16 @@ final class AppModel {
                        .terminalSession?.agentSession,
                    saved.agent == report.agent, saved.sessionID == reportedSession {
                     recordClaudeAccount(report, tabID: tabID)
+                    // An account the hook itself named, not one looked up from the process, is
+                    // what recovery should resume under.
+                    if let confirmed = incomingReport.claudeConfiguration, saved.claudeConfiguration != confirmed,
+                       let updated = AgentSessionHandle(agent: saved.agent, sessionID: saved.sessionID,
+                                                        workingDirectory: saved.workingDirectory,
+                                                        codexLauncher: saved.codexLauncher,
+                                                        claudeConfiguration: confirmed) {
+                        updateAgentSession(updated, workspaceID: workspaceID, tabGroupID: tabGroupID,
+                                           tabID: tabID, current: saved)
+                    }
                 }
                 return
             }

@@ -15,11 +15,15 @@ function harness() {
   let available = true;
   const holds = [];
   const takenAt = [];
+  let clockFails = false;
   let now = 0;
   const timers = [];
   const api = {
     clock: {
-      now: async () => 1_000_000 + now,
+      now: async () => {
+        if (clockFails) throw new Error("clock unavailable");
+        return 1_000_000 + now;
+      },
       after: (ms, callback) => {
         assert.ok(Number.isFinite(ms) && ms >= 0);
         const timer = { at: now + ms, callback, cancelled: false };
@@ -106,6 +110,7 @@ function harness() {
   const states = () => reports.map(fields => fields[0]);
   const latest = () => reports.at(-1)[0];
   return { send, start, ask, notify, requestPermission, call, run, reports, notices, states, latest, holdReport, advance, pendingTimers, takenAt,
+    failClock: () => { clockFails = true; },
     failReporting: () => { available = false; }, restoreReporting: () => { available = true; } };
 }
 
@@ -534,6 +539,57 @@ test("a retry carries the time its snapshot was taken, not the time it is resent
   await advance(500);
   assert.deepEqual(states(), ["start", "waiting"]);
   assert.deepEqual(takenAt, ["1000000", "1000100"]);
+});
+
+test("a clock that fails skips the report and never touches the tool call", async () => {
+  const { send, start, failClock, notices } = harness();
+  await start();
+  failClock();
+  let calls = 0;
+  const result = await send("tool.call", { tool: "Bash", tool_use_id: "x", command: "echo x" }, async () => {
+    calls++;
+    return { result: "x" };
+  });
+  assert.deepEqual(result, { result: "x" });
+  assert.equal(calls, 1);
+  const original = new Error("tool failed");
+  await assert.rejects(send("tool.call", { tool: "Bash", tool_use_id: "y", command: "echo y" }, async () => { throw original; }),
+    error => error === original);
+  await assert.doesNotReject(send("turn.complete", { turnId: "turn", isAborted: false }));
+  assert.ok(notices.length >= 1);
+});
+
+test("a subagent's permission request does not make the next parent dialog unmatched", async () => {
+  const { send, start, ask, call, run, states } = harness();
+  await start();
+  await send("classic.PermissionRequest", {
+    session_id: "session", prompt_id: "prompt", agent_id: "child", tool_name: "Bash", tool_input: { command: "child" },
+  });
+  const a = call("Bash", "a", { command: "echo a" });
+  const b = call("Read", "b", { file_path: "/b" });
+  await Promise.all([a.entered, b.entered]);
+  await ask("Bash", { command: "echo a" });
+  await run("Read", "b", { file_path: "/b" });
+  assert.deepEqual(states(), ["start", "waiting"], "B running does not answer A's dialog");
+  await run("Bash", "a", { command: "echo a" });
+  assert.deepEqual(states(), ["start", "waiting", "working"]);
+  await Promise.all([a.finish({}), b.finish({})]);
+});
+
+test("an unmatched permission that was approved without a dialog is retired when its tool runs", async () => {
+  const { start, requestPermission, ask, call, run, send, states } = harness();
+  await start();
+  await requestPermission("Mystery", { x: 1 });
+  await send("tool.run", { tool: "Mystery", tool_use_id: "unregistered", x: 1 });
+  const a = call("Bash", "a", { command: "echo a" });
+  const b = call("Read", "b", { file_path: "/b" });
+  await Promise.all([a.entered, b.entered]);
+  await ask("Bash", { command: "echo a" });
+  await run("Read", "b", { file_path: "/b" });
+  assert.deepEqual(states(), ["start", "waiting"], "A's dialog is matched to A, so B running does not close it");
+  await run("Bash", "a", { command: "echo a" });
+  assert.deepEqual(states(), ["start", "waiting", "working"]);
+  await Promise.all([a.finish({}), b.finish({})]);
 });
 
 test("Claude Code accepts the mod", { skip: spawnSync("claude", ["--version"]).error ? "claude is not on PATH" : false }, () => {
