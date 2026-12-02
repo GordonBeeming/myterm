@@ -431,6 +431,9 @@ struct MacServerSupervisor {
             // carries only the standalone digest, so the bundle's digest comes from the root-owned
             // record the installer wrote beside it. A bundle without a matching record is refused.
             if let bundled = try MacServerProvenance.bundledCounterpart(of: server) {
+                guard try MacServerFiles.exists(bundled) else {
+                    throw MacServerError("The selected managed owner's server bundle is missing. Run repair --action payload.")
+                }
                 let expected = try MacServerProvenance.serverBundleDigest(
                     in: MacServerProvenance.payloadDirectory(of: bundled), owner: 0)
                 try MacServerFiles.payload(bundled, owner: 0, mode: 0o755)

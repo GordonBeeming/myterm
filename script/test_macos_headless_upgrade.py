@@ -171,10 +171,17 @@ class Trial:
         # A baseline manager that predates the server bundle rejects a live frontend running from
         # it, so status and uninstall after the upgrade use the manager that performed it. The
         # record survives into a later cleanup run, which only receives the baseline app.
-        self.upgraded_record = directory / "upgraded-app"
+        self.upgraded_record = directory / "upgraded-app.json"
         self.manager_app = baseline
         if self.upgraded_record.is_file():
-            self.manager_app = Path(self.upgraded_record.read_text().strip())
+            # The record was written by an earlier run. The manager it names runs against live
+            # state, so it has to pass the same signature and digest checks as the baseline.
+            record = json.loads(self.upgraded_record.read_text())
+            app = Path(record["app"])
+            verify_app(app)
+            check(executable_digest(Path(app_manager(app))) == record["managerSHA256"],
+                  "The recorded cleanup manager changed since the upgrade started.")
+            self.manager_app = app
         self.install_root = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve() / INSTALL_ROOT
         self.fault_path = directory / "fault.json"
 
@@ -197,7 +204,10 @@ class Trial:
         return status
 
     def use_upgraded_manager(self, app):
-        self.upgraded_record.write_text(str(app))
+        """Record the verified manager that will clean up. Call before the first activation: an
+        interrupted run may leave a frontend a baseline manager rejects."""
+        write_json(self.upgraded_record, {"app": str(app),
+                                          "managerSHA256": executable_digest(Path(app_manager(app)))})
         self.manager_app = app
 
     def status(self, instance):
@@ -488,6 +498,7 @@ def run_trial(trial, candidate):
             check(attachment["frontendPID"] == previous["frontendPID"], "The probe attached to a different frontend.")
             original_processes = process_identity(attachment, foreground)
 
+            trial.use_upgraded_manager(candidate)
             pin_error = trial.manager(app_manager(candidate), "update", trial.pinned, "--source-app", candidate,
                                       failure="pinned version")
             check(not pinned["automaticActivation"] and pinned["pinnedVersion"] == pinned["version"],
@@ -516,7 +527,6 @@ def run_trial(trial, candidate):
                       "Rollback changed the shell, foreground process, PTY or enrollment identity.")
 
             current = trial.activate(candidate)
-            trial.use_upgraded_manager(candidate)
             same_instance(previous, current)
             expected = manifest(candidate)
             check(current["version"] == expected["version"] and current["build"] == expected["build"]
