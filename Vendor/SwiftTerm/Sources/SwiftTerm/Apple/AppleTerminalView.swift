@@ -2207,8 +2207,16 @@ extension TerminalView {
             // frame, where dropping it is unbounded staleness.
             guard metalCompletedFramePending else { return false }
         }
-        metalCompletedFramePending = false
         return true
+    }
+
+    /// A frame was handed to Metal for presentation, so the completed frame
+    /// that justified drawing inside a synchronized window is delivered. Only
+    /// the draw path calls this: eligibility checks must not consume the flag,
+    /// or a draw that then fails to get a drawable or encoder would be retried
+    /// as if there were nothing left to present.
+    func metalFrameSubmitted() {
+        metalCompletedFramePending = false
     }
 
     func requestMetalDisplay() {
