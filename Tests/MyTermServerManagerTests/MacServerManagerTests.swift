@@ -975,6 +975,21 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertThrowsError(try MacServerProvenance.serverBundleDigest(in: payload, owner: getuid()))
     }
 
+    func testAMissingBundleWithItsRecordIsStillTheSelectedServer() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "gone", "--startup", "manual")
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+        let standalone = payload.appendingPathComponent("myterm-server")
+        try FileManager.default.removeItem(at: payload.appendingPathComponent("MyTerm Server.app"))
+
+        // The record says this release selected the bundle, so the caller must fail rather than
+        // fall back to the standalone copy that is still there.
+        XCTAssertEqual(try MacServerProvenance.bundledCounterpart(of: standalone), installed.executable)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installed.executable.path))
+        try FileManager.default.removeItem(at: payload.appendingPathComponent(MacServerProvenance.serverBundleRecordName))
+        XCTAssertNil(try MacServerProvenance.bundledCounterpart(of: standalone))
+    }
+
     func testOwnerEntryNamesTheBundleForLoginOwnersAndTheStandaloneOnlyForManagedOnes() throws {
         let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
         let installed = try fixture.run("install", "--instance", "login", "--startup", "manual")

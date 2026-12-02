@@ -415,11 +415,16 @@ public enum MacServerProvenance {
         return nil
     }
 
-    /// The bundled server beside a standalone one, when the payload has both.
+    /// The bundled server beside a standalone one. A payload whose release selected the bundle
+    /// has its digest record, so a bundle that is gone is damage to report, never a reason to
+    /// run the standalone copy.
     static func bundledCounterpart(of standalone: URL) throws -> URL? {
         guard !isBundledServer(standalone) else { return nil }
-        let bundled = serverInBundle(payload: payloadDirectory(of: standalone))
-        return try MacServerFiles.exists(bundled) ? bundled : nil
+        let payload = payloadDirectory(of: standalone)
+        let bundled = serverInBundle(payload: payload)
+        let selected = try MacServerFiles.exists(bundled)
+            || MacServerFiles.exists(payload.appendingPathComponent(serverBundleRecordName))
+        return selected ? bundled : nil
     }
 
     static func isServer(_ executable: URL, in directory: URL) -> Bool {
