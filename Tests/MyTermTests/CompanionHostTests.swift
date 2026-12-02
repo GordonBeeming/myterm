@@ -107,11 +107,13 @@ final class CompanionHostTests: XCTestCase {
         XCTAssertEqual(location.relayOrigin, relay.canonicalOrigin)
         XCTAssertEqual(location.relayAccountId, accountID.uuidString.lowercased())
         let credential = try ServerEnrollmentCredential.verified(signed, binding: binding, pinnedAnchor: anchor)
+        var lastRemoval: SignedAccountEnrollment?
         for _ in 1..<128 {
             let target = EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey)
             let removal = ManageServerEnrollment(account: anchor, actor: actor, change: .removeIdentity(target))
-            _ = try await authority.manage(SignedAccountEnrollment(removal, signer: approver))
+            lastRemoval = try await authority.manage(SignedAccountEnrollment(removal, signer: approver))
         }
+        let snapshotEvent = try XCTUnwrap(lastRemoval).verify(EnrollmentMembershipEvent.self, signer: routingSigner)
         let backup = temporary.appending(path: "backup")
         try FileManager.default.copyItem(at: partition, to: backup)
 
@@ -128,8 +130,10 @@ final class CompanionHostTests: XCTestCase {
         try FileManager.default.moveItem(at: partition, to: backup)
         try FileManager.default.moveItem(at: current, to: partition)
         try await links.revokeDeploymentCredential(credential.id, relay: relay, accountID: accountID, executable: executable)
-        let events = try await authority.events(after: 128)
+        let events = try await authority.events(after: snapshotEvent.sequence)
         XCTAssertEqual(events.count, 1)
+        let revoked = try XCTUnwrap(events.last).verify(EnrollmentMembershipEvent.self, signer: routingSigner)
+        XCTAssertEqual(revoked.change, .revokeCredential(credential.id))
 
         async let first = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
         async let second = links.prepare(relay: relay, accountID: accountID, authorityExecutable: executable)
