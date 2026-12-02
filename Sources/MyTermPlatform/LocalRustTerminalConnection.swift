@@ -559,10 +559,10 @@ final class LocalRustTerminalConnection: Sendable {
     /// pairing is told apart from a real failure.
     func saveWorkspaceRestore(sessionID: UUID, clientID: UUID, command: String?, directory: URL?,
                               runNow: Bool = false, revision: UInt64 = 0,
-                              rearm: Bool = false) async throws -> RestoreOutcome {
+                              rearm: String? = nil) async throws -> RestoreOutcome {
         let settings = try JSONEncoder().encode(
             RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil,
-                            revision: revision, rearm: rearm ? true : nil))
+                            revision: revision, rearm: rearm))
         return try await receive { connection in
             try connection.send(.setRestore, bytes: Self.uuidBytes(sessionID) + Self.uuidBytes(clientID) + settings)
             let (kind, payload) = try connection.readFrame()
@@ -590,13 +590,17 @@ final class LocalRustTerminalConnection: Sendable {
         let directory: String?
         let run: Bool?
         let revision: UInt64
-        /// The command comes from a decision just made, not from what the app remembers.
-        let rearm: Bool?
+        /// Names the agent run the command belongs to. A run that already finished is not
+        /// started again by a repeat of its own name, and a new name is a new decision.
+        let rearm: String?
     }
 
     private static func workspaceFailure(_ data: Data) -> LocalRustTerminalError {
         let message = String(decoding: data, as: UTF8.self)
         if message == "No live terminal session matches this identifier" { return .missingSession }
+        // Saved panes are waiting for the server to restore them. They are not gone, so nothing
+        // may start a replacement for them.
+        if message == "Terminal restore is unavailable. Try again shortly." { return .frontendUnavailable }
         if message == "Terminal output continuity is unavailable" { return .replayGap }
         if message == "Local terminal output fell behind. Reattach to continue." { return .disconnected }
 

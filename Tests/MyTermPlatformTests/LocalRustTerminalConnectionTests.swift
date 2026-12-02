@@ -274,10 +274,26 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
             return payload
         }
         _ = try await connection.saveWorkspaceRestore(
-            sessionID: UUID(), clientID: UUID(), command: "x", directory: nil, revision: 9, rearm: true)
+            sessionID: UUID(), clientID: UUID(), command: "x", directory: nil, revision: 9, rearm: "run-1")
         let settings = try JSONSerialization.jsonObject(with: try await server.value.dropFirst(32)) as? [String: Any]
-        XCTAssertEqual(settings?["rearm"] as? Bool, true)
+        XCTAssertEqual(settings?["rearm"] as? String, "run-1")
         XCTAssertEqual(settings?["revision"] as? Int, 9)
+    }
+
+    func testAServerWaitingToRestoreItsPanesIsNotReportedAsHavingLostThem() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore is unavailable. Try again shortly.".utf8)))
+        }
+        do {
+            _ = try await connection.saveWorkspaceRestore(sessionID: UUID(), clientID: UUID(), command: "x", directory: nil)
+            XCTFail("A server that has not restored the pane cannot take its settings")
+        } catch LocalRustTerminalError.frontendUnavailable {
+            // Retryable, so no replacement shell is started for a pane that is coming back.
+        }
+        try await server.value
     }
 
     func testARealRestoreFailureIsNotMistakenForAnOlderServer() async throws {
