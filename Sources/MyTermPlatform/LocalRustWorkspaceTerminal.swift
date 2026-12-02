@@ -146,7 +146,15 @@ final class LocalRustWorkspaceBackend {
     func checkServerForNewSessions() async throws {
         let connection = try await connectToRoute(newRoute, true)
         defer { connection.disconnect() }
-        if newRoute != nil { try await connection.negotiateWorkspaceReplay() }
+        if newRoute != nil {
+            do { try await connection.negotiateWorkspaceReplay() }
+            catch LocalRustTerminalError.incompatibleReplay { throw LocalRustTerminalError.incompatibleReplay }
+            catch {
+                // The server did start, and with it whatever panes it restores. That it cannot be
+                // spoken to yet is a reason to wait, not to replace what it brought back.
+                throw LocalRustTerminalError.restorePending
+            }
+        }
         await completePendingStops()
     }
 

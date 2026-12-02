@@ -227,7 +227,7 @@ impl Server {
             return;
         };
         let mut migrated = false;
-        let (generation, mut specs) = match restore.store.load() {
+        let (mut generation, mut specs) = match restore.store.load() {
             Ok(loaded) => loaded,
             Err(error) => {
                 eprintln!("Could not read saved terminal sessions: {error}");
@@ -241,9 +241,12 @@ impl Server {
         if !restore.store.exists() {
             if let Some(legacy) = &restore.legacy {
                 match legacy.load() {
-                    Ok((_, older)) => {
+                    Ok((older_generation, older)) => {
                         migrated = !older.is_empty();
                         specs = older;
+                        // Ranges the earlier build handed out stay spent.
+                        generation = generation.max(older_generation);
+                        restore.next_generation = generation;
                     }
                     Err(error) => eprintln!("Could not read earlier saved terminal sessions: {error}"),
                 }
@@ -253,6 +256,11 @@ impl Server {
         // stay until the specs without them are saved, so a crash cannot undo the close.
         let closed = restore.store.closed_ids();
         specs.retain(|spec| spec.session().is_ok_and(|id| !closed.contains(&id)));
+        // A pane kept from an earlier failed attempt, closed since, must not be written back.
+        for id in &closed {
+            restore.saved.remove(id);
+            self.unavailable.remove(id);
+        }
         // What was on disk, kept so a restore that cannot be saved leaves it exactly as it was.
         let originals = specs.clone();
         // Specs that are expired or cannot start are dropped by the rewrite that follows.
@@ -384,6 +392,7 @@ impl Server {
         let missing = spec.missing_integration(self.shell.executable());
         let restore_run = spec.command().map(|command| {
             RestoreRun::new(command.to_owned(), spec.expected_directory(), hex_token(&id))
+                .with_rearm(spec.command_rearm())
                 .without_integration(missing)
         });
         self.sessions.insert(
@@ -399,6 +408,7 @@ impl Server {
                 restore_run,
                 restore_revision: 0,
                 injection: VecDeque::new(),
+                injection_partial: false,
                 user_input_seen: false,
             },
         );
@@ -484,7 +494,8 @@ impl Server {
                 continue;
             };
             let mut notices = Vec::new();
-            let mut completed = false;
+            let mut completed = None;
+            let mut drop_injection = false;
             let foreground_idle = shell_is_foreground(&session);
             let input_idle = session.pending_input.is_empty() && session.injection.is_empty();
             if let Some(run) = &mut session.restore_run {
@@ -504,19 +515,26 @@ impl Server {
                         Effect::Type(bytes) => {
                             // Written at once, in the step that checked the pane, so nothing a
                             // person types can slip in between the check and the line.
+                            let total = bytes.len();
                             session.injection.extend(bytes);
                             if let Err(error) = flush(&mut session.injection, &mut session.pty.master) {
                                 eprintln!("Could not type the saved command: {error}");
-                                session.injection.clear();
+                                drop_injection = true;
+                            } else {
+                                session.injection_partial =
+                                    !session.injection.is_empty() && session.injection.len() < total;
                             }
                         }
                         Effect::Notice(text) => notices.push(text),
-                        Effect::Completed => completed = true,
+                        Effect::Completed { command, rearm } => completed = Some((command, rearm)),
                     }
                 }
                 if run.is_finished() {
                     session.restore_run = None;
                 }
+            }
+            if drop_injection {
+                session.cancel_injection_buffer();
             }
             // A notice is output the pane draws, not input the shell reads, so it can never end
             // up as text in whatever program is in front.
@@ -526,11 +544,12 @@ impl Server {
                     eprintln!("Could not show a terminal restore notice: {error}");
                 }
             }
-            if completed {
-                // The agent finished on its own, so a later restart has nothing to resume.
+            if let Some((command, rearm)) = completed {
+                // The agent finished on its own, so a later restart has nothing to resume. What
+                // finished is the run that was launched, not whatever is saved by now.
                 if let Some(restore) = &mut self.restore {
                     if let Some(spec) = restore.saved.get_mut(&id) {
-                        spec.complete();
+                        spec.complete_run(&command, rearm.as_deref());
                         restore.dirty = true;
                     }
                 }
@@ -587,31 +606,39 @@ impl Server {
             return Ok(());
         }
         if spec.command() != settings.command.as_deref() {
+            session.cancel_injection_buffer();
             if let Some(run) = &mut session.restore_run {
+                // Nothing more is typed for the old command, but an agent it already started
+                // keeps being tracked.
                 run.cancel();
+                if run.is_finished() {
+                    session.restore_run = None;
+                }
             }
-            session.restore_run = None;
-            session.injection.clear();
         }
         let command = settings.command.clone();
+        let rearm = settings.rearm.clone();
         spec.set_restore(settings.command, settings.directory, settings.rearm);
         restore.dirty = true;
+        // Staged: the run is armed only once the request is on disk, so a failed save cannot
+        // leave something that types into the shell for a request the client was told failed.
+        let mut staged = None;
         if let (true, Some(command)) = (settings.run, command) {
             // A person already working in the pane has moved on from where this would type.
             if !session.restore_ran && !session.user_input_seen {
-                session.restore_ran = true;
                 let missing = spec.missing_integration(self.shell.executable());
-                session.restore_run = Some(
-                    RestoreRun::new(
-                        command,
-                        spec.expected_directory(),
-                        hex_token(&attachment.session),
-                    )
-                    .without_integration(missing),
+                staged = Some(
+                    RestoreRun::new(command, spec.expected_directory(), hex_token(&attachment.session))
+                        .with_rearm(rearm)
+                        .without_integration(missing),
                 );
             }
         }
         self.persist_now()?;
+        if let (Some(run), Some(session)) = (staged, self.sessions.get_mut(&attachment.session)) {
+            session.restore_ran = true;
+            session.restore_run = Some(run);
+        }
         client.end("Terminal restore saved");
         Ok(())
     }
@@ -1036,6 +1063,7 @@ impl Server {
                     restore_ran: false,
                     restore_revision: 0,
                     injection: VecDeque::new(),
+                    injection_partial: false,
                     user_input_seen: false,
                 },
             );
@@ -1258,21 +1286,26 @@ impl Server {
     }
 
     fn stop_session(&mut self, client: &mut Connection, id: Identifier) {
+        // The removal is made durable first. If it cannot be, the shell is left running and the
+        // stop can be asked for again, instead of a pane that is half stopped and would come back
+        // after an owner restart.
+        let backup = self.restore.as_ref().and_then(|restore| restore.saved.get(&id).cloned());
+        self.remove_saved_session(id);
+        if let Err(error) = self.persist_now() {
+            eprintln!("Could not save terminal restore state: {error}");
+            if let (Some(restore), Some(spec)) = (&mut self.restore, backup) {
+                restore.saved.insert(id, spec);
+            }
+            client.end("Could not save the stopped terminal session. Try again.");
+            return;
+        }
         let mut final_sequence = None;
         if let Some(session) = self.sessions.remove(&id) {
             final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
             self.stopping_shells.push(session.pty.begin_stop());
         }
-        self.remove_saved_session(id);
-        let saved = self.persist_now();
         self.finish_session(id, "Terminal session stopped", final_sequence);
-        match saved {
-            Ok(()) => client.end("Terminal session stopped"),
-            Err(error) => {
-                eprintln!("Could not save terminal restore state: {error}");
-                client.end("Could not save the stopped terminal session");
-            }
-        }
+        client.end("Terminal session stopped");
     }
 
     fn handle_message(
@@ -1317,7 +1350,7 @@ impl Server {
                 // own replies to queries come from the server for checkpoint sessions, so none of
                 // this input needs excusing.
                 session.user_input_seen = true;
-                session.injection.clear();
+                session.cancel_injection_buffer();
                 if let Some(run) = &mut session.restore_run {
                     run.cancel_injection();
                 }
@@ -1368,8 +1401,10 @@ impl Server {
                 })?;
                 let accepted = session.controller.change(kind, requester, expected)?;
                 if accepted {
-                    // Whoever takes control did not ask for the saved command to be typed.
-                    session.injection.clear();
+                    // Whoever takes control did not ask for the saved command to be typed, and
+                    // starts their own sequence of requests.
+                    session.restore_revision = 0;
+                    session.cancel_injection_buffer();
                     if let Some(run) = &mut session.restore_run {
                         run.cancel_injection();
                     }
@@ -1437,6 +1472,9 @@ impl Server {
             // it, so the two never interleave.
             if session.pending_input.is_empty() {
                 flush(&mut session.injection, &mut session.pty.master)?;
+                if session.injection.is_empty() {
+                    session.injection_partial = false;
+                }
             }
             flush(&mut session.pending_input, &mut session.pty.master)?;
             if session.pending_input.is_empty() {
@@ -1629,6 +1667,8 @@ struct ManagedSession {
     /// The line that starts a resume, kept apart from the person's own input so that a
     /// cancellation can drop what was not yet written.
     injection: VecDeque<u8>,
+    /// Part of the launcher line is already in the shell, so a cancellation must clear it.
+    injection_partial: bool,
     /// A person has typed in this pane, so the shell may no longer be where a saved command
     /// expects it.
     user_input_seen: bool,
@@ -1973,6 +2013,27 @@ fn startup_token() -> String {
         &text[16..20],
         &text[20..]
     )
+}
+
+impl ManagedSession {
+    /// Drops what was not yet written of a typed launcher line. If some of it was written, the
+    /// shell holds a fragment, so its line is cleared before anything else is sent, or the next
+    /// thing typed would join it. Control-U clears the line in sh, bash, zsh and fish.
+    fn cancel_injection_buffer(&mut self) {
+        drop_injection(&mut self.pending_input, &mut self.injection, &mut self.injection_partial);
+    }
+}
+
+pub(crate) fn drop_injection(
+    pending_input: &mut VecDeque<u8>,
+    injection: &mut VecDeque<u8>,
+    partial: &mut bool,
+) {
+    if *partial && !injection.is_empty() {
+        pending_input.push_back(0x15);
+    }
+    injection.clear();
+    *partial = false;
 }
 
 /// Whether the shell, rather than a program it started, owns the terminal right now.
