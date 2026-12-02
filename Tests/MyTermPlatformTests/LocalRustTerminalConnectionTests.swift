@@ -324,6 +324,28 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
                       "the owner reads this before it restores anything")
     }
 
+    func testAServerThatStartedButCannotBeSpokenToYetLeavesTheShellAlone() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let (connection, peer) = try makeConnection()
+        let queue = ConnectionQueue([connection])
+        let backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: .bundled) { _, _ in try queue.next() }
+        // The connection opens, then the server goes away before it answers the replay request.
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            shutdown(peer.fileDescriptor, SHUT_RDWR)
+        }
+        do {
+            try await backend.checkServerForNewSessions()
+            XCTFail("An unreachable server cannot confirm anything")
+        } catch LocalRustTerminalError.restorePending {
+            // Retryable, and not the original "no server", which would replace the shell.
+        }
+        try await server.value
+    }
+
     func testAServerWaitingToRestoreItsPanesIsNotReportedAsHavingLostThem() async throws {
         let (connection, peer) = try makeConnection()
         defer { connection.disconnect() }

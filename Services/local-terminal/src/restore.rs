@@ -78,6 +78,10 @@ impl SavedSession {
         self.checkpoint
     }
 
+    pub(crate) fn command_rearm(&self) -> Option<String> {
+        self.command_rearm.clone()
+    }
+
     pub(crate) fn command(&self) -> Option<&str> {
         self.command.as_deref()
     }
@@ -109,10 +113,13 @@ impl SavedSession {
 
     /// The saved command finished by itself: remember which run it was, so a late or repeated
     /// request for that run does not bring it back.
-    pub(crate) fn complete(&mut self) {
-        if let Some(command) = self.command.take() {
-            self.completed_command = Some(command);
-            self.completed_rearm = self.command_rearm.take();
+    pub(crate) fn complete_run(&mut self, command: &str, rearm: Option<&str>) {
+        self.completed_command = Some(command.to_owned());
+        self.completed_rearm = rearm.map(str::to_owned);
+        // A newer run that was saved while this one ran stays pending.
+        if self.command.as_deref() == Some(command) && self.command_rearm.as_deref() == rearm {
+            self.command = None;
+            self.command_rearm = None;
         }
     }
 
@@ -466,8 +473,9 @@ pub(crate) enum Effect {
     Type(Vec<u8>),
     /// Shown in the pane. It never reaches the shell.
     Notice(String),
-    /// The agent exited cleanly, so a restart has nothing left to resume.
-    Completed,
+    /// The agent exited cleanly, so a restart has nothing left to resume. It names the run that
+    /// was launched, which may no longer be the one that is saved.
+    Completed { command: String, rearm: Option<String> },
 }
 
 struct ScriptFiles {
@@ -488,6 +496,10 @@ impl ScriptFiles {
         }
     }
 
+    fn read_status(&self) -> Option<i32> {
+        fs::read_to_string(&self.status).ok()?.trim().parse().ok()
+    }
+
     /// `None` until the launcher has started.
     fn launcher_alive(&self) -> Option<bool> {
         let pid: libc::pid_t = fs::read_to_string(&self.pid).ok()?.trim().parse().ok()?;
@@ -504,6 +516,7 @@ pub(crate) struct RestoreRun {
     command: String,
     expected_directory: Option<PathBuf>,
     token: String,
+    rearm: Option<String>,
     phase: Phase,
     retries: usize,
     created: Instant,
@@ -523,6 +536,7 @@ impl RestoreRun {
             command,
             expected_directory,
             token,
+            rearm: None,
             phase: Phase::AwaitingPrompt,
             retries: 0,
             created: Instant::now(),
@@ -534,6 +548,11 @@ impl RestoreRun {
         }
     }
 
+    pub(crate) fn with_rearm(mut self, rearm: Option<String>) -> Self {
+        self.rearm = rearm;
+        self
+    }
+
     pub(crate) fn without_integration(mut self, reason: Option<String>) -> Self {
         self.missing_integration = reason;
         self
@@ -543,13 +562,11 @@ impl RestoreRun {
         matches!(self.phase, Phase::Finished)
     }
 
-    /// Stop everything, including a launcher that is still running. Used when the saved command
-    /// itself changed or was cleared.
+    /// The saved command changed or was cleared. Nothing more is typed for it. An agent already
+    /// running is the person's, and ending the conversation elsewhere does not end it here, so the
+    /// launcher stays and its result is still recorded, without a retry.
     pub(crate) fn cancel(&mut self) {
-        if let Phase::Running { files, .. } = &self.phase {
-            files.remove();
-        }
-        self.phase = Phase::Finished;
+        self.cancel_injection();
     }
 
     /// Stop anything not yet typed. A launcher already running is the person's to use, and its
@@ -593,10 +610,7 @@ impl RestoreRun {
             Phase::Ready => self.start_or_wait(shell, timing),
             Phase::Running { started, files } => {
                 let started = *started;
-                if let Some(status) = fs::read_to_string(&files.status)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<i32>().ok())
-                {
+                if let Some(status) = files.read_status() {
                     files.remove();
                     return self.finish_attempt(status, started.elapsed(), timing);
                 }
@@ -606,8 +620,10 @@ impl RestoreRun {
                     None => started.elapsed() >= timing.launch_wait,
                 };
                 if lost {
+                    // It may have published its result between the read above and the check.
+                    let status = files.read_status().unwrap_or(255);
                     files.remove();
-                    return self.finish_attempt(255, started.elapsed(), timing);
+                    return self.finish_attempt(status, started.elapsed(), timing);
                 }
                 Vec::new()
             }
@@ -623,7 +639,10 @@ impl RestoreRun {
     ) -> Vec<Effect> {
         if status == 0 {
             self.phase = Phase::Finished;
-            return vec![Effect::Completed];
+            return vec![Effect::Completed {
+                command: self.command.clone(),
+                rearm: self.rearm.clone(),
+            }];
         }
         // Someone interrupting the agent is not a failure to retry.
         if elapsed >= timing.early_failure_window || self.injection_cancelled {
@@ -664,14 +683,23 @@ impl RestoreRun {
         self.busy_since = None;
         let mut physical = None;
         if let Some(expected) = &self.expected_directory {
-            if !same_directory(expected, process_directory(shell.pid).as_deref()) {
+            // Resolved once. The shell's folder is compared with this, and the launcher is given
+            // this, so a link retargeted in between cannot make the two disagree.
+            let Ok(resolved) = expected.canonicalize() else {
+                self.phase = Phase::Finished;
+                return vec![Effect::Notice(format!(
+                    "{} cannot be resolved, so the saved command was not run.",
+                    expected.display()
+                ))];
+            };
+            if !same_directory(&resolved, process_directory(shell.pid).as_deref()) {
                 self.phase = Phase::Finished;
                 return vec![Effect::Notice(format!(
                     "the shell is not in {}, so the saved command was not run.",
                     expected.display()
                 ))];
             }
-            physical = expected.canonicalize().ok();
+            physical = Some(resolved);
         }
         if !shell.network {
             let since = *self.waiting_for_network_since.get_or_insert(now);
@@ -813,11 +841,11 @@ fn create_private(path: &Path, mode: u32, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn same_directory(expected: &Path, actual: Option<&Path>) -> bool {
-    let (Ok(expected), Some(actual)) = (expected.canonicalize(), actual) else {
-        return false;
-    };
-    actual.canonicalize().is_ok_and(|actual| actual == expected)
+/// `resolved` is already canonical.
+fn same_directory(resolved: &Path, actual: Option<&Path>) -> bool {
+    actual
+        .and_then(|actual| actual.canonicalize().ok())
+        .is_some_and(|actual| actual == resolved)
 }
 
 /// The shell's current folder as the kernel reports it. Its own idea of `$PWD` can be changed by

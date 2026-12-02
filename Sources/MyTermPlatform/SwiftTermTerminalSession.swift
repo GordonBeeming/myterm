@@ -939,6 +939,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                         startedServerForLostShell = true
                         retryAfterServerStart = true
                         return
+                    } catch LocalRustTerminalError.restorePending {
+                        // Started, but not reachable yet. A replacement now could duplicate a shell
+                        // the server just restored, so the pane waits and can be reattached.
+                        rustAttachmentFailed(LocalRustTerminalError.restorePending)
+                        return
                     } catch {
                         Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
                             .trace("Could not start the server before replacing a lost shell: \(error.localizedDescription, privacy: .public)")
