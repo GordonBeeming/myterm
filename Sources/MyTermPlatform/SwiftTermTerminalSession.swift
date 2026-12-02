@@ -133,6 +133,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// The resume for a shell this app just replaced. The server runs it, with its network wait and
     /// retries, once the replacement is attached.
     private var deferredRestoreRun: String?
+    /// The app-side fallback for a server that cannot run the resume. It waits for the shell to
+    /// announce its prompt, like any startup command, and is dropped if that integration fails.
+    private var fallbackResume = DeferredResume()
     private var restoreRevision: UInt64 = 0
     private var restoreRearmID: String?
     private var restorePublishTask: Task<Void, Never>?
@@ -337,7 +340,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         let commandPending = runInitialCommand && configuration.initialCommand?.isEmpty == false
         if commandPending || deferredRestoreRun != nil {
             let token = UUID().uuidString
-            startupToken = commandPending ? token : nil
+            // A resume the app may have to type itself waits for this token like any startup command.
+            startupToken = token
             environment["MYTERM_STARTUP_TOKEN"] = token
             environment["MYTERM_STARTUP_PARENT_PID"] = String(getpid())
             do {
@@ -366,6 +370,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
             } catch {
                 startupFailure = TerminalSessionFailure(message: error.localizedDescription)
+                // Without the integration no prompt is ever announced, so nothing is typed. The
+                // failure is shown, and the command stays the person's to run.
+                fallbackResume.block()
                 startupToken = nil
                 environment.removeValue(forKey: "MYTERM_STARTUP_TOKEN")
                 environment.removeValue(forKey: "MYTERM_STARTUP_PARENT_PID")
@@ -502,6 +509,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // The server runs it after attaching, so a resume that fails early is retried the way a
         // restore after a restart is. Nothing is typed at launch.
         deferredRestoreRun = command?.isEmpty == false ? command : nil
+        fallbackResume = DeferredResume(command: deferredRestoreRun)
         configuration = configuration.restarting(running: nil, in: directory)
         return false
     }
@@ -556,7 +564,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     case .saved:
                         break
                     case .unsupported:
-                        if let runningNow { typeRestoreCommand(runningNow) }
+                        fallbackResume.serverCannotRun()
+                        typeFallbackResumeIfReady()
                     case .completed:
                         // The agent already finished on its own, which this pane was not told. It
                         // is at a prompt with no conversation to rejoin.
@@ -579,6 +588,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
             }
         }
+    }
+
+    private func typeFallbackResumeIfReady() {
+        if let command = fallbackResume.take() { typeRestoreCommand(command) }
     }
 
     /// A server that cannot run the resume leaves it to the app, without retries.
@@ -1313,6 +1326,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startupReadinessTimer = nil
         startupToken = nil
         let sent = sendInitialCommand()
+        fallbackResume.shellReady()
+        typeFallbackResumeIfReady()
         if startupCommandOverdue {
             startupCommandOverdue = false
             if sent { onEvent?(.initialCommandSentAfterDelay) }
@@ -1339,7 +1354,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     guard let self, self.isRunning, self.startupToken != nil else { return }
                     self.startupReadinessTimer = nil
                     self.startupCommandOverdue = true
-                    let command = self.configuration.initialCommand ?? ""
+                    let command = self.configuration.initialCommand ?? self.fallbackResume.command ?? ""
                     self.onEvent?(.runtimeNotice(
                         "Shell startup is taking longer than usual. The saved command will run when the shell is ready. If the prompt appears and it does not run, run it manually: \(command)"
                     ))
@@ -2556,5 +2571,27 @@ extension SwiftTermTerminalSession: @preconcurrency LocalProcessTerminalViewDele
 
     public func processTerminated(source: TerminalView, exitCode: Int32?) {
         emitTermination(exitCode: exitCode)
+    }
+}
+
+/// A resume the app types itself, for a server that cannot run it. Both things must be true before
+/// it goes out: the server has said it will not, and the shell has announced its prompt. If the
+/// shell's integration failed, it never goes out.
+struct DeferredResume: Equatable {
+    private(set) var command: String?
+    private var serverDeclined = false
+    private var shellIsReady = false
+    private var blocked = false
+
+    init(command: String? = nil) { self.command = command }
+
+    mutating func serverCannotRun() { serverDeclined = true }
+    mutating func shellReady() { shellIsReady = true }
+    mutating func block() { blocked = true }
+
+    mutating func take() -> String? {
+        guard serverDeclined, shellIsReady, !blocked, let command else { return nil }
+        self.command = nil
+        return command
     }
 }
