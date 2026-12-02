@@ -1770,6 +1770,10 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     private var wordSelectionInput = TerminalWordSelectionInputState()
     private var wordSelectionResolutionGeneration = 0
     private var emacsWordSelectionEnabled = true
+    /// What the user asked for. Metal can only be switched on once the view has a window, and
+    /// is rebuilt on each window change, so the wish is kept and re-applied from there.
+    private var wantsGPURendering = false
+    private static let renderingLogger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-rendering")
     private var remoteControlBanner: RemoteControlBannerView?
     private var connectionPendingLabel: NSTextField?
     private var pendingLinkClickRowText: String?
@@ -1899,6 +1903,7 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil { onPersistentImageGeometryChanged?() }
+        applyGPURendering()
         guard window != nil, shouldFocusWhenAttachedToWindow else { return }
         focusWhenPossible()
     }
@@ -1963,6 +1968,8 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         )
         optionAsMetaKey = runtimeConfiguration.optionAsMeta
         emacsWordSelectionEnabled = runtimeConfiguration.emacsWordSelectionEnabled
+        wantsGPURendering = runtimeConfiguration.gpuRendering
+        applyGPURendering()
         changeScrollback(runtimeConfiguration.scrollbackLines)
         getTerminal().setCursorStyle(runtimeConfiguration.appearance.cursor.swiftTermStyle)
         let foreground = runtimeConfiguration.appearance.foreground?.nsColor ?? .textColor
@@ -1977,6 +1984,21 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         caretTextColor = background
         updateCaretColor()
         needsDisplay = true
+    }
+
+    /// Switches the renderer to match the preference. Metal needs a window to bind to, so a
+    /// view that is not in one yet waits for `viewDidMoveToWindow`. A pane that cannot get
+    /// Metal stays on CoreGraphics: the preference is global, but the hardware is per pane.
+    private func applyGPURendering() {
+        guard window != nil else { return }
+        guard isUsingMetalRenderer != wantsGPURendering else { return }
+        do {
+            try setUseMetal(wantsGPURendering)
+        } catch {
+            Self.renderingLogger.trace(
+                "Staying on CoreGraphics: Metal could not start: \(String(describing: error), privacy: .public)"
+            )
+        }
     }
 
     func renderedText(maximumCharacters: Int) -> String {

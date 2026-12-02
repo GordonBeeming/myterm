@@ -183,6 +183,7 @@ public struct TerminalRuntimeConfiguration: Equatable, Sendable {
     public let scrollbackLines: Int
     public let optionAsMeta: Bool
     public let emacsWordSelectionEnabled: Bool
+    public let gpuRendering: Bool
 
     public init(
         fontName: String? = nil,
@@ -190,7 +191,8 @@ public struct TerminalRuntimeConfiguration: Equatable, Sendable {
         appearance: TerminalAppearance = TerminalAppearance(),
         scrollbackLines: Int = 5_000,
         optionAsMeta: Bool = true,
-        emacsWordSelectionEnabled: Bool = true
+        emacsWordSelectionEnabled: Bool = true,
+        gpuRendering: Bool = false
     ) {
         self.fontName = fontName
         self.fontSize = max(fontSize, 1)
@@ -198,6 +200,7 @@ public struct TerminalRuntimeConfiguration: Equatable, Sendable {
         self.scrollbackLines = max(scrollbackLines, 0)
         self.optionAsMeta = optionAsMeta
         self.emacsWordSelectionEnabled = emacsWordSelectionEnabled
+        self.gpuRendering = gpuRendering
     }
 }
 

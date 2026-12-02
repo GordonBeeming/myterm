@@ -707,6 +707,25 @@ struct SettingsView: View {
                         .labelsHidden()
                 }
 
+                // Global only: how this Mac draws has no per-workspace meaning.
+                if scope == .global {
+                    HStack(spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("GPU rendering (experimental)").font(Theme.Font.ui(13, weight: .medium))
+                            Text("Draws terminals with Metal. Turn off if text looks wrong.")
+                                .font(Theme.Font.ui(12))
+                                .foregroundStyle(Theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("GPU rendering (experimental)", isOn: Binding(
+                            get: { model.store.globalSettings.gpuRendering },
+                            set: { isOn in model.updateGlobalSettings { $0.gpuRendering = isOn } }
+                        ))
+                        .labelsHidden()
+                    }
+                }
+
                 ScopedSettingRow(
                     model: model,
                     scope: scope,

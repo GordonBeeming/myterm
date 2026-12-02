@@ -447,7 +447,14 @@ extension TerminalView {
             // active again and skip it, so a stream emitting BSUs faster than the
             // throttle would never get a frame on screen. The watchdog always
             // fires on the main queue, so its recovery always takes this path.
-            if Thread.isMainThread {
+            #if os(macOS)
+            let hidden = deferDisplayIfHidden()
+            #else
+            let hidden = false
+            #endif
+            if hidden {
+                // Only mark the repaint as owed; it is painted on becoming visible.
+            } else if Thread.isMainThread {
                 updateDisplay()
             } else {
                 queuePendingDisplay()
@@ -1909,8 +1916,10 @@ extension TerminalView {
             UIAccessibility.post(notification: .layoutChanged, argument: nil)
             #endif
             #if os(macOS)
-            NSAccessibility.post (element: self, notification: .valueChanged)
-            NSAccessibility.post (element: self, notification: .selectedTextChanged)
+            if shouldPostAccessibilityNotifications() {
+                NSAccessibility.post (element: self, notification: .valueChanged)
+                NSAccessibility.post (element: self, notification: .selectedTextChanged)
+            }
             #endif
         }
     }
@@ -1965,6 +1974,14 @@ extension TerminalView {
     // It is also cheap, so should be called when new data has been posted or received.
     func queuePendingDisplay ()
     {
+        #if os(macOS)
+        // Nothing can be seen, so nothing is scheduled and no watchdog is armed;
+        // the repaint is paid back when the view becomes visible.
+        if deferDisplayIfHidden() {
+            SyncDebug.log("queuePendingDisplay deferred: view is hidden")
+            return
+        }
+        #endif
         // Whatever happens below, a repaint is now owed, and the watchdog is what
         // guarantees one arrives even if the gate this request passes through
         // never reopens.
@@ -1980,9 +1997,13 @@ extension TerminalView {
             let fpsDelay = fps60
             pendingDisplay = true
             SyncDebug.log("queuePendingDisplay scheduled")
+            #if os(macOS)
+            scheduleDisplayFrame()
+            #else
             DispatchQueue.main.asyncAfter(
                 deadline: DispatchTime (uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds + UInt64 (fpsDelay)),
                 execute: updateDisplay)
+            #endif
         } else {
             SyncDebug.log("queuePendingDisplay coalesced: a redraw is already pending")
         }
@@ -2038,6 +2059,14 @@ extension TerminalView {
             // The repaint landed through some other path; nothing is owed.
             return
         }
+        #if os(macOS)
+        // Raced with the view being hidden after this was armed: leave the
+        // repaint owed rather than draw for nobody.
+        if deferDisplayIfHidden() {
+            pendingDisplay = false
+            return
+        }
+        #endif
         SyncDebug.log("display stall watchdog fired: pendingDisplay=\(pendingDisplay) synchronizedOutputActive=\(synchronized); forcing a full redraw")
         if synchronized {
             terminal.endSynchronizedOutputAfterStall()
@@ -2306,6 +2335,11 @@ extension TerminalView {
     }
 
     private func displayImmediately() {
+        #if os(macOS)
+        if deferDisplayIfHidden() {
+            return
+        }
+        #endif
         armDisplayStallWatchdog()
         guard !Thread.isMainThread else {
             updateDisplay()
@@ -2324,7 +2358,11 @@ extension TerminalView {
         pendingDisplay = true
         SyncDebug.log("displayImmediately scheduled")
         DispatchQueue.main.async { [weak self] in
+            #if os(macOS)
+            self?.runScheduledDisplay()
+            #else
             self?.updateDisplay()
+            #endif
         }
     }
 

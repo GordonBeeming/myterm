@@ -254,6 +254,9 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
     public var cursorBlink: Bool
     public var optionAsMeta: Bool
     public var lineEditingMode: TerminalLineEditingMode
+    /// Draws terminals with Metal instead of CoreGraphics. Global: it picks how this Mac draws,
+    /// so no workspace override carries it.
+    public var gpuRendering: Bool
 
     public init(
         browserDataScope: BrowserDataScope = .appWide,
@@ -289,7 +292,8 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         cursorShape: TerminalCursorShape = .beam,
         cursorBlink: Bool = true,
         optionAsMeta: Bool = true,
-        lineEditingMode: TerminalLineEditingMode = .emacs
+        lineEditingMode: TerminalLineEditingMode = .emacs,
+        gpuRendering: Bool = false
     ) {
         self.browserDataScope = browserDataScope
         self.webLinkDestination = webLinkDestination
@@ -325,6 +329,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         self.cursorBlink = cursorBlink
         self.optionAsMeta = optionAsMeta
         self.lineEditingMode = lineEditingMode
+        self.gpuRendering = gpuRendering
     }
 
     public static let `default` = TerminalPreferences()
@@ -368,7 +373,8 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
             cursorShape: cursorShape,
             cursorBlink: cursorBlink,
             optionAsMeta: optionAsMeta,
-            lineEditingMode: lineEditingMode
+            lineEditingMode: lineEditingMode,
+            gpuRendering: gpuRendering
         )
     }
 
@@ -409,6 +415,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         try container.encode(cursorBlink, forKey: .cursorBlink)
         try container.encode(optionAsMeta, forKey: .optionAsMeta)
         try container.encode(lineEditingMode, forKey: .lineEditingMode)
+        try container.encode(gpuRendering, forKey: .gpuRendering)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -446,6 +453,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         case cursorBlink
         case optionAsMeta
         case lineEditingMode
+        case gpuRendering
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -494,7 +502,8 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
             cursorShape: (try? container.decode(TerminalCursorShape.self, forKey: .cursorShape)) ?? Self.legacy.cursorShape,
             cursorBlink: (try? container.decode(Bool.self, forKey: .cursorBlink)) ?? true,
             optionAsMeta: (try? container.decode(Bool.self, forKey: .optionAsMeta)) ?? true,
-            lineEditingMode: (try? container.decode(TerminalLineEditingMode.self, forKey: .lineEditingMode)) ?? .emacs
+            lineEditingMode: (try? container.decode(TerminalLineEditingMode.self, forKey: .lineEditingMode)) ?? .emacs,
+            gpuRendering: (try? container.decode(Bool.self, forKey: .gpuRendering)) ?? false
         )
     }
 
@@ -689,7 +698,9 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
             cursorShape: cursorShape ?? base.cursorShape,
             cursorBlink: cursorBlink ?? base.cursorBlink,
             optionAsMeta: optionAsMeta ?? base.optionAsMeta,
-            lineEditingMode: lineEditingMode ?? base.lineEditingMode
+            lineEditingMode: lineEditingMode ?? base.lineEditingMode,
+            // Global only: how this Mac draws is not something a workspace can have an opinion on.
+            gpuRendering: base.gpuRendering
         )
     }
 }
