@@ -1313,6 +1313,11 @@ fn a_restore_that_cannot_be_saved_is_unavailable_not_missing_and_recovers() -> i
         let mut query = owner.connect()?;
         send(&mut query, 15, &[&[71u8; 16][..], &[72u8; 16][..]].concat())?;
         assert_eq!(receive(&mut query)?, (END, crate::server::RESTORE_UNAVAILABLE.as_bytes().to_vec()));
+        // Updating the pane's restore command must also say "try again", or the app stops
+        // retrying and the command is lost when the pane comes back.
+        let mut update = owner.connect()?;
+        send(&mut update, SET_RESTORE, &[&[71u8; 16][..], &[72u8; 16][..], br#"{"revision":1}"#.as_ref()].concat())?;
+        assert_eq!(receive(&mut update)?, (END, crate::server::RESTORE_UNAVAILABLE.as_bytes().to_vec()));
         assert!(marker.exists(), "only the owner removes a marker, and only after a save");
         assert_eq!(stored(&store), before, "the saved specs are untouched");
         // A pane opened while the rest wait is not part of the restore, and a retry that fails

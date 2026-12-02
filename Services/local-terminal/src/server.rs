@@ -575,6 +575,11 @@ impl Server {
         {
             return Err(io::Error::other("Invalid terminal restore settings"));
         }
+        // A pane whose restore could not be saved yet is coming back, not gone, so the client
+        // keeps retrying instead of forgetting the command.
+        if self.unavailable.contains(&attachment.session) {
+            return Err(io::Error::other(RESTORE_UNAVAILABLE));
+        }
         let session = self
             .sessions
             .get_mut(&attachment.session)
