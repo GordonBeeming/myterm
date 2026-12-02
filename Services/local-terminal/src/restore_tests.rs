@@ -90,7 +90,7 @@ impl Owner {
 
     fn connect(&self) -> io::Result<UnixStream> {
         let client = UnixStream::connect(&self.path)?;
-        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        client.set_read_timeout(Some(Duration::from_secs(30)))?;
         Ok(client)
     }
 
@@ -115,10 +115,12 @@ impl Drop for Owner {
 
 fn fast_timing() -> RestoreTiming {
     RestoreTiming {
-        prompt_wait: Duration::from_secs(3),
+        // Generous, so a loaded machine cannot turn slowness into a failure. Tests that need a
+        // window to pass set a short one and make their command outlast it.
+        prompt_wait: Duration::from_secs(30),
         network_expiry: Duration::from_secs(60),
-        launch_wait: Duration::from_millis(600),
-        early_failure_window: Duration::from_millis(800),
+        launch_wait: Duration::from_secs(15),
+        early_failure_window: Duration::from_secs(20),
         backoff: vec![Duration::from_millis(60); 3],
         network_wait_cap: Duration::from_millis(400),
         network_poll: Duration::from_millis(20),
@@ -132,46 +134,49 @@ fn online() -> Arc<AtomicBool> {
 const SESSION: [u8; 16] = [71; 16];
 const CLIENT: [u8; 16] = [72; 16];
 
-/// A shell that behaves as one with MyTerm's startup integration: it announces its first prompt
-/// with the startup token, and runs `-c` commands like any shell.
-fn integrated_shell(owner: &Owner) -> io::Result<PathBuf> {
-    // `-c` runs the command the way a login shell would, after a startup file that may move it.
-    shell_script(
-        owner,
-        "integrated-shell.sh",
-        "if [ \"$2\" = \"-c\" ]; then [ -z \"$MYTERM_TEST_CD_ON_COMMAND\" ] || cd \"$MYTERM_TEST_CD_ON_COMMAND\"; exec /bin/sh -c \"$3\"; fi\n\
-         [ -z \"$MYTERM_TEST_CD\" ] || cd \"$MYTERM_TEST_CD\"\n\
-         printf '\\033]7338;%s\\007' \"$MYTERM_STARTUP_TOKEN\"\n\
-         exec /bin/sh -i\n",
-    )
-}
-
-/// A shell that announces its prompt and then ignores everything typed at it.
-fn deaf_shell(owner: &Owner) -> io::Result<PathBuf> {
-    shell_script(
-        owner,
-        "deaf-shell.sh",
-        "printf '\\033]7338;%s\\007' \"$MYTERM_STARTUP_TOKEN\"\nexec cat > /dev/null\n",
-    )
-}
-
-fn shell_script(owner: &Owner, name: &str, body: &str) -> io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+/// Startup file for a plain `sh`, read by every interactive instance, the launcher's included. It
+/// announces the first prompt the way MyTerm's integration does. Nothing executable is written, so
+/// no test can hit a "text file busy" race with another thread's fork.
+fn env_file(owner: &Owner, name: &str, body: &str) -> io::Result<PathBuf> {
     let path = owner
         .path
         .parent()
         .ok_or_else(|| io::Error::other("no directory"))?
         .join(name);
     if !path.exists() {
-        fs::write(&path, format!("#!/bin/sh\n{body}"))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        let temporary = path.with_extension("tmp");
+        fs::write(&temporary, body)?;
+        fs::rename(&temporary, &path)?;
     }
     Ok(path)
 }
 
+fn integrated_env(owner: &Owner) -> io::Result<String> {
+    let path = env_file(
+        owner,
+        "integrated.env",
+        "[ -z \"$MYTERM_TEST_CD\" ] || cd \"$MYTERM_TEST_CD\"\n\
+         if [ -n \"$MYTERM_TEST_FLAG\" ]; then\n\
+           if [ -e \"$MYTERM_TEST_FLAG\" ]; then echo x >> \"$MYTERM_TEST_FLAG.seen\"; cd \"$MYTERM_TEST_AFTER_FLAG_CD\"; else echo x >> \"$MYTERM_TEST_FLAG.started\"; fi\n\
+         fi\n\
+         printf '\\033]7338;%s\\007' \"$MYTERM_STARTUP_TOKEN\"\n",
+    )?;
+    Ok(format!(r#","ENV":"{}""#, path.display()))
+}
+
+/// A shell that announces its prompt and then ignores everything typed at it.
+fn deaf_env(owner: &Owner) -> io::Result<String> {
+    let path = env_file(
+        owner,
+        "deaf.env",
+        "printf '\\033]7338;%s\\007' \"$MYTERM_STARTUP_TOKEN\"\nexec cat > /dev/null\n",
+    )?;
+    Ok(format!(r#","ENV":"{}""#, path.display()))
+}
+
 fn launch(owner: &Owner, directory: &Path) -> io::Result<UnixStream> {
-    let shell = integrated_shell(owner)?;
-    launch_with(owner, directory, &shell.to_string_lossy(), "")
+    let environment = integrated_env(owner)?;
+    launch_with(owner, directory, "/bin/sh", &environment)
 }
 
 fn launch_with(
@@ -219,7 +224,7 @@ fn set_restore(owner: &Owner, settings: &str) -> io::Result<Vec<u8>> {
 }
 
 fn wait_for(description: &str, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !condition() {
         assert!(Instant::now() < deadline, "Timed out waiting for {description}");
         thread::sleep(Duration::from_millis(20));
@@ -418,6 +423,16 @@ fn restart_with_command(
     command: &str,
     network: Arc<AtomicBool>,
 ) -> io::Result<(Owner, UnixStream)> {
+    restart_with_timing(directory, work, command, network, fast_timing())
+}
+
+fn restart_with_timing(
+    directory: &TestDirectory,
+    work: &Path,
+    command: &str,
+    network: Arc<AtomicBool>,
+    timing: RestoreTiming,
+) -> io::Result<(Owner, UnixStream)> {
     let store = directory.0.join("restore.json");
     {
         let owner = Owner::start(&directory.0, "first", &store, false)?;
@@ -428,7 +443,7 @@ fn restart_with_command(
             stored(&store).contains("command")
         });
     }
-    let owner = Owner::start_with(&directory.0, "second", &store, true, fast_timing(), network)?;
+    let owner = Owner::start_with(&directory.0, "second", &store, true, timing, network)?;
     let mut terminal = attach(&owner)?;
     expect_ready(&mut terminal)?;
     Ok((owner, terminal))
@@ -499,11 +514,14 @@ fn a_command_that_exits_cleanly_is_never_run_again() -> io::Result<()> {
 fn a_command_that_ran_past_the_window_is_not_retried() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
-    let (_owner, _terminal) = restart_with_command(
+    let mut timing = fast_timing();
+    timing.early_failure_window = Duration::from_millis(500);
+    let (_owner, _terminal) = restart_with_timing(
         &directory,
         &work,
-        "echo x >> runs; sleep 1.2; false",
+        "echo x >> runs; sleep 1.5; false",
         online(),
+        timing,
     )?;
     wait_for("the command", || runs(&work, "runs") == 1);
     thread::sleep(Duration::from_secs(2));
@@ -560,6 +578,10 @@ fn a_requested_run_goes_through_the_same_rules_and_happens_once() -> io::Result<
     let settings = r#"{"command":"echo x >> runs","run":true}"#;
     assert_eq!(set_restore(&owner, settings)?, b"Terminal restore saved");
     wait_for("the command", || runs(&work, "runs") == 1);
+    // The file shows the run as finished only once the owner has read its status.
+    wait_for("the run to be recorded as finished", || {
+        stored(&store).contains("completed_command")
+    });
     // The command finished cleanly, so offering it again is refused instead of run again.
     assert_eq!(set_restore(&owner, settings)?, b"Terminal restore completed");
     thread::sleep(Duration::from_secs(1));
@@ -602,12 +624,12 @@ fn the_resume_is_not_typed_when_a_startup_file_moved_the_shell() -> io::Result<(
     let store = directory.0.join("restore.json");
     {
         let owner = Owner::start(&directory.0, "first", &store, false)?;
-        let shell = integrated_shell(&owner)?;
+        let environment = integrated_env(&owner)?;
         let _terminal = launch_with(
             &owner,
             &work,
-            &shell.to_string_lossy(),
-            r#","MYTERM_TEST_CD":"/""#,
+            "/bin/sh",
+            &format!(r#"{environment},"MYTERM_TEST_CD":"/""#),
         )?;
         set_restore(&owner, r#"{"command":"echo x >> runs"}"#)?;
         wait_for("the command to reach disk", || stored(&store).contains("runs"));
@@ -796,7 +818,12 @@ fn idle_shell(scripts: &Path) -> ShellState<'_> {
 
 fn typed_launcher(effects: &[Effect]) -> PathBuf {
     match effects {
-        [Effect::Type(line)] => PathBuf::from(String::from_utf8_lossy(line).trim_end()),
+        [Effect::Type(line)] => {
+            let text = String::from_utf8_lossy(line);
+            let (shell, path) = text.trim_end().split_once(' ').expect("sh and a path");
+            assert_eq!(shell, "/bin/sh");
+            PathBuf::from(path)
+        }
         other => panic!("expected one typed line, got {other:?}"),
     }
 }
@@ -838,21 +865,38 @@ fn a_startup_file_that_moves_the_launcher_shell_stops_the_command() -> io::Resul
     let work = work_directory(&directory)?;
     let elsewhere = directory.0.join("elsewhere");
     fs::create_dir(&elsewhere)?;
+    let flag = directory.0.join("flag");
     let store = directory.0.join("restore.json");
     {
         let owner = Owner::start(&directory.0, "first", &store, false)?;
-        let shell = integrated_shell(&owner)?;
+        let environment = integrated_env(&owner)?;
         let _terminal = launch_with(
             &owner,
             &work,
-            &shell.to_string_lossy(),
-            &format!(r#","MYTERM_TEST_CD_ON_COMMAND":"{}""#, elsewhere.display()),
+            "/bin/sh",
+            &format!(
+                r#"{environment},"MYTERM_TEST_FLAG":"{}","MYTERM_TEST_AFTER_FLAG_CD":"{}""#,
+                flag.display(),
+                elsewhere.display()
+            ),
         )?;
         set_restore(&owner, r#"{"command":"echo x >> runs"}"#)?;
         wait_for("the command to reach disk", || stored(&store).contains("runs"));
+        wait_for("the first shell to start", || runs(&directory.0, "flag.started") == 1);
     }
-    let _owner = Owner::start(&directory.0, "second", &store, true)?;
-    thread::sleep(Duration::from_millis(2000));
+    // The restored shell starts in its folder with no flag, so it passes the owner's check. The
+    // flag appears before the resume is released, so only the launcher's shell is moved by it.
+    let network = Arc::new(AtomicBool::new(false));
+    let owner = Owner::start_with(&directory.0, "second", &store, true, fast_timing(), Arc::clone(&network))?;
+    let mut terminal = attach(&owner)?;
+    expect_ready(&mut terminal)?;
+    // Shell startup is asynchronous, so the flag waits until the restored shell has read its
+    // startup file (the first shell wrote one line already).
+    wait_for("the restored shell to start", || runs(&directory.0, "flag.started") == 2);
+    fs::write(&flag, "")?;
+    network.store(true, Ordering::Release);
+    let seen = || runs(&directory.0, "flag.seen");
+    wait_for("every attempt to reach the moved shell", || seen() == 4);
     assert_eq!(runs(&work, "runs"), 0);
     assert_eq!(runs(&elsewhere, "runs"), 0, "the command must not run in the wrong folder");
     Ok(())
@@ -957,25 +1001,25 @@ fn a_launcher_that_never_starts_does_not_wait_forever() -> io::Result<()> {
     let store = directory.0.join("restore.json");
     {
         let owner = Owner::start(&directory.0, "first", &store, false)?;
-        let shell = deaf_shell(&owner)?;
-        let _terminal = launch_with(&owner, &work, &shell.to_string_lossy(), "")?;
+        let environment = deaf_env(&owner)?;
+        let _terminal = launch_with(&owner, &work, "/bin/sh", &environment)?;
         set_restore(&owner, r#"{"command":"echo x >> runs"}"#)?;
         wait_for("the command to reach disk", || stored(&store).contains("runs"));
     }
-    let _owner = Owner::start(&directory.0, "second", &store, true)?;
-    // Four attempts, each given the launch window, then nothing is left behind.
-    wait_for("the launchers to be cleaned up", || {
-        thread::sleep(Duration::from_millis(500));
-        fs::read_dir(&directory.0)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .all(|entry| !entry.file_name().to_string_lossy().starts_with("run-"))
-            })
-            .unwrap_or(false)
-            && stored(&store).contains("runs")
-    });
+    let mut timing = fast_timing();
+    timing.launch_wait = Duration::from_millis(500);
+    timing.backoff = vec![Duration::from_millis(50); 3];
+    let owner = Owner::start_with(&directory.0, "second", &store, true, timing, online())?;
+    let mut terminal = attach(&owner)?;
+    expect_ready(&mut terminal)?;
+    // The notice is drawn once the fourth attempt has been written off.
+    read_until(&mut terminal, "MyTerm: the agent could not be resumed automatically.")?;
     assert_eq!(runs(&work, "runs"), 0);
+    let leftovers = fs::read_dir(&directory.0)?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("run-"))
+        .count();
+    assert_eq!(leftovers, 0, "each failed attempt cleans up its launcher");
     Ok(())
 }
 

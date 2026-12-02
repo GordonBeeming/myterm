@@ -222,7 +222,13 @@ fn restorable_variable(name: &str) -> bool {
         "MYTERM_APPLICATION_SUPPORT_DIRECTORY",
     ];
     #[cfg(test)]
-    const TESTING: &[&str] = &["MYTERM_TEST", "MYTERM_TEST_CD", "MYTERM_TEST_CD_ON_COMMAND"];
+    const TESTING: &[&str] = &[
+        "ENV",
+        "MYTERM_TEST",
+        "MYTERM_TEST_CD",
+        "MYTERM_TEST_FLAG",
+        "MYTERM_TEST_AFTER_FLAG_CD",
+    ];
     #[cfg(not(test))]
     const TESTING: &[&str] = &[];
     const SECRET_WORDS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
