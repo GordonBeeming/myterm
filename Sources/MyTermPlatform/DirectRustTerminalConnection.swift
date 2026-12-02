@@ -2,6 +2,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MyTermRemote
 import Network
 import Security
 import os
@@ -113,7 +114,7 @@ struct DirectRustTerminalEndpoint: Sendable {
 final class DirectRustTerminalStream: Sendable {
     private static let applicationProtocol = "myterm-direct-terminal/1"
     private static let timeout = DispatchTimeInterval.seconds(5)
-    private static let maximumRecord = 16 * 1_024
+    private static let maximumRecord = NativeTerminalWire.maximumRecord
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let heartbeat: any DispatchSourceTimer & Sendable
@@ -262,8 +263,8 @@ final class DirectRustTerminalStream: Sendable {
             var remaining = recordRemaining.withLock { $0 }
             if remaining == 0 {
                 let header = try receive(exactly: 2)
-                remaining = header.reduce(0) { ($0 << 8) | Int($1) }
-                guard remaining <= Self.maximumRecord else { throw LocalRustTerminalError.invalidMessage }
+                do { remaining = try NativeTerminalWire.recordLength(header) }
+                catch { throw LocalRustTerminalError.invalidMessage }
                 if remaining == 0 { continue }
             }
             let needed = min(count - data.count, remaining)

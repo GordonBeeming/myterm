@@ -20,5 +20,6 @@ export CARGO_TARGET_DIR="$service/target"
 cargo +1.99.1 test --locked --manifest-path "$service/Cargo.toml"
 cargo +1.99.1 test --locked --manifest-path "$root/Services/local-terminal/Cargo.toml" -- --test-threads=1
 export MYTERM_ENROLLMENT_RUST_BINARY="$CARGO_TARGET_DIR/debug/myterm-server"
+python3 -B "$root/Vendor/MyTermApproval/prepare.py" --swift-host
 swift test --package-path "$root" --filter 'TerminalCheckpointTests|WezTermCheckpointTests|LocalRustTerminalConnectionTests|testWorkerLinkPreparationRejectsAnOlderAuthoritySnapshot'
 swift test --package-path "$root/Packages/MyTermRemote" --filter '[Ee]nrollment'

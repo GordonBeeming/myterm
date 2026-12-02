@@ -28,12 +28,21 @@ public actor EnrollmentMembershipStore {
     private static let pageSize = 128
     private static let catchUpPageLimit = 8
 
+    private struct DirectoryCheckpoint: Codable, Equatable {
+        let epoch: Int64
+        let digest: String
+    }
+
     private struct State: Codable {
         var checkpoint: EnrollmentMembershipCheckpoint
         var credentials: [String: ServerEnrollmentCredential] = [:]
         var revoked: Set<String> = []
         var removed: Set<String> = []
         var servers: [String: EnrolledServer] = [:]
+        var clients: [String: EnrollmentSigningIdentity]?
+        var directoryKeys: [String: DirectoryAgreementRegistration]?
+        var retiredDirectoryKeys: Set<String>?
+        var directoryCheckpoint: DirectoryCheckpoint?
         var observedTime: Int64 = 0
     }
 
@@ -67,6 +76,44 @@ public actor EnrollmentMembershipStore {
     public func servers() throws -> [EnrolledServer] {
         try requireCurrentSnapshot()
         return state.servers.sorted { $0.key < $1.key }.map(\.value)
+    }
+
+    public func approvedClients() throws -> [EnrollmentSigningIdentity] {
+        try requireCurrentSnapshot()
+        var clients = state.clients ?? [:]
+        let founderID = try firstClient.id
+        if !state.removed.contains(founderID) { clients[founderID] = firstClient }
+        return clients.sorted { $0.key < $1.key }.map(\.value)
+    }
+
+    public func directoryAgreementKeys() throws -> [DirectoryAgreementRegistration] {
+        try requireCurrentSnapshot()
+        return (state.directoryKeys ?? [:]).sorted { $0.key < $1.key }.map(\.value)
+    }
+
+    func directoryEncryptionState() throws -> (account: String, checkpoint: EnrollmentMembershipCheckpoint,
+                                                keys: [String: DirectoryAgreementRegistration]) {
+        try requireCurrentSnapshot()
+        var active = Set(try approvedClients().map { try $0.id })
+        active.formUnion(state.servers.compactMap { id, server in server.membership == .canonical ? id : nil })
+        let keys = state.directoryKeys ?? [:]
+        guard !active.isEmpty, Set(keys.keys) == active else { throw AccountEnrollmentError.invalidCheckpoint }
+        return (binding.anchor, state.checkpoint, keys)
+    }
+
+    func rememberDirectoryEpoch(_ receipt: DirectoryEpochReceipt, signed: SignedAccountEnrollment) throws {
+        try requireCurrentSnapshot()
+        let proposal = receipt.proposal
+        guard proposal.account == binding.anchor, proposal.membershipSequence == state.checkpoint.sequence,
+              proposal.membershipHead == state.checkpoint.digest else { throw AccountEnrollmentError.invalidCheckpoint }
+        let verified = DirectoryCheckpoint(epoch: receipt.epoch, digest: try signed.digest(DirectoryEpochReceipt.self))
+        if let previous = state.directoryCheckpoint {
+            if previous == verified { return }
+            guard verified.epoch > previous.epoch else { throw AccountEnrollmentError.invalidCheckpoint }
+        }
+        var next = state
+        next.directoryCheckpoint = verified
+        try persist(next)
     }
 
     public func credentials() throws -> [EnrollmentCredentialSummary] {
@@ -171,8 +218,10 @@ public actor EnrollmentMembershipStore {
     private func checkServerRole(
         _ server: EnrollmentSigningIdentity, credential: ServerEnrollmentCredential, in next: State
     ) throws {
-        if try next.removed.contains(server.id) { throw AccountEnrollmentError.identityRemoved }
+        let id = try server.id
+        if next.removed.contains(id) { throw AccountEnrollmentError.identityRemoved }
         guard server != authority, server != firstClient, server != credential.holder,
+              next.clients?[id] == nil,
               !next.credentials.values.contains(where: { $0.holder == server }) else {
             throw AccountEnrollmentError.identityConflict
         }
@@ -182,7 +231,8 @@ public actor EnrollmentMembershipStore {
         switch change {
         case .issue(let credential):
             try credential.validate()
-            guard credential.account == binding.anchor, next.credentials[credential.id] == nil else {
+            guard credential.account == binding.anchor, next.credentials[credential.id] == nil,
+                  try next.clients?[credential.holder.id] == nil else {
                 throw AccountEnrollmentError.invalidArtifact
             }
             next.credentials[credential.id] = credential
@@ -197,6 +247,11 @@ public actor EnrollmentMembershipStore {
             let id = try identity.id
             next.removed.insert(id)
             next.servers.removeValue(forKey: id)
+            next.clients?.removeValue(forKey: id)
+            if let prior = next.directoryKeys?.removeValue(forKey: id) {
+                if next.retiredDirectoryKeys == nil { next.retiredDirectoryKeys = [] }
+                next.retiredDirectoryKeys?.insert(prior.agreementKey)
+            }
         case .admit(let admission):
             let request = admission.request
             let id = try request.server.id
@@ -207,9 +262,7 @@ public actor EnrollmentMembershipStore {
             }
             try checkServerRole(request.server, credential: credential, in: next)
             if let confirmer = admission.confirmedBy {
-                let actor = try confirmer.id
-                guard !next.removed.contains(actor),
-                      confirmer == firstClient || next.servers[actor]?.membership == .canonical else {
+                guard try isApprovedActor(confirmer, in: next) else {
                     throw AccountEnrollmentError.invalidArtifact
                 }
             } else if next.revoked.contains(request.credential) {
@@ -221,9 +274,43 @@ public actor EnrollmentMembershipStore {
             }
             next.servers[id] = EnrolledServer(request: request, membership: .canonical,
                                               enrollmentDigest: admission.enrollmentDigest)
-        case .freshApprove:
+        case .admitClient(let admission):
+            let id = try admission.client.id
+            let proof = try admission.proof.verify(ClientApprovalProof.self, signer: admission.client)
+            guard try isApprovedActor(admission.approvedBy, in: next),
+                  proof.account == binding.anchor, proof.applicant == admission.client, proof.approver == admission.approvedBy,
+                  CloudflareRelayFrame.isDigest(proof.transcriptDigest),
+                  admission.client != firstClient, admission.client != authority,
+                  !next.removed.contains(id), next.clients?[id] == nil,
+                  next.servers[id] == nil,
+                  !next.credentials.values.contains(where: { $0.holder == admission.client }) else {
+                throw AccountEnrollmentError.invalidArtifact
+            }
+            if next.clients == nil { next.clients = [:] }
+            next.clients?[id] = admission.client
+        case .registerDirectoryKey(let registration):
+            let id = try registration.endpoint.id
+            guard try isApprovedActor(registration.endpoint, in: next),
+                  !(next.retiredDirectoryKeys ?? []).contains(registration.agreementKey),
+                  !(next.directoryKeys ?? [:]).contains(where: { $0.key != id && $0.value.agreementKey == registration.agreementKey }) else {
+                throw AccountEnrollmentError.invalidArtifact
+            }
+            _ = try registration.agreementPublicKey
+            if let prior = next.directoryKeys?[id], prior.agreementKey != registration.agreementKey {
+                if next.retiredDirectoryKeys == nil { next.retiredDirectoryKeys = [] }
+                next.retiredDirectoryKeys?.insert(prior.agreementKey)
+            }
+            if next.directoryKeys == nil { next.directoryKeys = [:] }
+            next.directoryKeys?[id] = registration
+        case .approveClient, .freshApprove, .proveDirectoryKey:
             throw AccountEnrollmentError.invalidArtifact
         }
+    }
+
+    private func isApprovedActor(_ identity: EnrollmentSigningIdentity, in state: State) throws -> Bool {
+        let id = try identity.id
+        return !state.removed.contains(id) && (identity == firstClient || state.clients?[id] != nil ||
+            state.servers[id]?.membership == .canonical)
     }
 
     private func requireCurrentSnapshot() throws {

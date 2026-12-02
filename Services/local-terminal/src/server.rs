@@ -48,7 +48,24 @@ const CAPABILITIES: u8 = 16;
 const REPLAY_LAUNCH: u8 = 17;
 const REPLAY_ATTACH: u8 = 18;
 const RESUME: u8 = 19;
+const LIST_SESSIONS: u8 = 20;
 const REPLAY_CAPABILITY: &[u8] = b"terminal-replay-v1";
+pub(crate) fn valid_relay_request(kind: u8, payload: &[u8], client: &[u8; 16]) -> bool {
+    match (kind, payload.len()) {
+        (VIEW_ATTACH | CHECKPOINT_ATTACH | REPLAY_ATTACH | QUERY_CONTROL, 32) | (RESUME, 40) => {
+            &payload[16..32] == client && client.iter().any(|byte| *byte != 0)
+        }
+        (CAPABILITIES, _) => payload == REPLAY_CAPABILITY,
+        (LIST_SESSIONS, 0 | 16)
+        | (RESIZE, 4 | 8)
+        | (TAKE_CONTROL | RELEASE_CONTROL, 24)
+        | (DETACH, 0)
+        | (CHECKPOINT_APPLIED, 8) => true,
+        (INPUT, length) => length > 0,
+        _ => false,
+    }
+}
+
 const READY: u8 = 0x81;
 const OUTPUT: u8 = 0x82;
 const END: u8 = 0x83;
@@ -56,6 +73,8 @@ const CONTROL: u8 = 0x84;
 const CONTROL_REJECTED: u8 = 0x85;
 const GEOMETRY: u8 = 0x88;
 const CAPABILITIES_REPLY: u8 = 0x89;
+const SESSION_LIST: u8 = 0x8a;
+const SESSION_PAGE_SIZE: usize = 128;
 const SEQUENCE_SIZE: usize = 8;
 const GEOMETRY_FRAME_SIZE: usize = HEADER_SIZE + 4;
 const CONTROL_FRAME_SIZE: usize = HEADER_SIZE + 25;
@@ -385,7 +404,12 @@ impl Server {
             };
             // An operation can generate an acknowledgement. Pause before
             // dispatch so the grant and its response cannot get separated.
-            if !client.can_queue(CONTROL_FRAME_SIZE) || self.waiting_for_pty(client, kind, length) {
+            let reply_size = if kind == LIST_SESSIONS {
+                HEADER_SIZE + 1 + 16 * SESSION_PAGE_SIZE
+            } else {
+                CONTROL_FRAME_SIZE
+            };
+            if !client.can_queue(reply_size) || self.waiting_for_pty(client, kind, length) {
                 client.input_blocked = true;
                 break;
             }
@@ -428,6 +452,9 @@ impl Server {
     ) -> io::Result<()> {
         if kind == QUERY_CONTROL {
             return self.query_control(client, payload);
+        }
+        if kind == LIST_SESSIONS {
+            return self.list_sessions(client, payload);
         }
         if kind == CAPABILITIES {
             if payload != REPLAY_CAPABILITY {
@@ -614,6 +641,33 @@ impl Server {
         attachment.checkpoint = session.state.is_some();
         client.control(CONTROL, self.control_state(attachment, None));
         client.end("Local terminal control status sent");
+        Ok(())
+    }
+
+    fn list_sessions(&self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
+        let after = if payload.is_empty() {
+            None
+        } else {
+            let cursor: Identifier = payload
+                .try_into()
+                .map_err(|_| io::Error::other("Invalid session inventory cursor"))?;
+            Some(cursor)
+        };
+        let mut matching: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| {
+                (!session.controller.is_legacy() && after.is_none_or(|cursor| *id > cursor))
+                    .then_some(*id)
+            })
+            .collect();
+        matching.sort_unstable();
+        let mut reply = Vec::with_capacity(1 + 16 * matching.len().min(SESSION_PAGE_SIZE));
+        reply.push(u8::from(matching.len() > SESSION_PAGE_SIZE));
+        for id in matching.into_iter().take(SESSION_PAGE_SIZE) {
+            reply.extend_from_slice(&id);
+        }
+        client.queue(SESSION_LIST, &reply);
         Ok(())
     }
 

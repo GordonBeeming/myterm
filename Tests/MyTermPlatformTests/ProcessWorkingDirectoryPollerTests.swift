@@ -42,8 +42,10 @@ final class ProcessWorkingDirectoryPollerTests: XCTestCase {
     }
 
     func testPollerStopsWithoutEmittingLaterValues() {
-        let provider = StubProcessWorkingDirectoryProvider(values: ["/workspace", "/later"])
+        let provider = StubProcessWorkingDirectoryProvider(values: ["/workspace"])
         let changed = expectation(description: "first working directory change")
+        let laterValueObserved = expectation(description: "no later working directory change")
+        laterValueObserved.isInverted = true
         let directories = LockedDirectories()
 
         let poller = ProcessWorkingDirectoryPoller(
@@ -51,16 +53,18 @@ final class ProcessWorkingDirectoryPollerTests: XCTestCase {
             provider: provider,
             interval: 0.1
         ) { directory in
-            directories.append(directory)
-            changed.fulfill()
+            if directories.append(directory) == 1 {
+                changed.fulfill()
+            } else {
+                laterValueObserved.fulfill()
+            }
         }
 
         poller.start(initialDirectory: URL(fileURLWithPath: "/tmp"))
         wait(for: [changed], timeout: 1)
         poller.stop()
 
-        let laterValueObserved = expectation(description: "no later poll")
-        laterValueObserved.isInverted = true
+        provider.enqueue("/later")
         wait(for: [laterValueObserved], timeout: 0.25)
 
         XCTAssertEqual(directories.values, [URL(fileURLWithPath: "/workspace")])
@@ -77,10 +81,12 @@ private final class LockedDirectories: @unchecked Sendable {
         return storedValues
     }
 
-    func append(_ value: URL) {
+    @discardableResult
+    func append(_ value: URL) -> Int {
         lock.lock()
+        defer { lock.unlock() }
         storedValues.append(value)
-        lock.unlock()
+        return storedValues.count
     }
 }
 
@@ -90,6 +96,12 @@ private final class StubProcessWorkingDirectoryProvider: ProcessWorkingDirectory
 
     init(values: [String?]) {
         self.values = values
+    }
+
+    func enqueue(_ value: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        values.append(value)
     }
 
     func workingDirectory(for processID: pid_t) -> String? {

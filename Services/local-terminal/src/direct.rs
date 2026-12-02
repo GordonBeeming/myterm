@@ -5,6 +5,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +17,55 @@ const MAX_PENDING_DIRECT: usize = 8;
 const ALPN: &[u8] = b"myterm-direct-terminal/1";
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
-type TlsStream = StreamOwned<ServerConnection, TcpStream>;
+type TlsStream = StreamOwned<ServerConnection, TlsCarrier>;
+
+enum TlsCarrier {
+    Tcp(TcpStream),
+    Relay(UnixStream),
+}
+
+impl TlsCarrier {
+    fn shutdown_write(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.shutdown(Shutdown::Write),
+            Self::Relay(stream) => stream.shutdown(Shutdown::Write),
+        }
+    }
+}
+
+impl AsRawFd for TlsCarrier {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(stream) => stream.as_raw_fd(),
+            Self::Relay(stream) => stream.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for TlsCarrier {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(bytes),
+            Self::Relay(stream) => stream.read(bytes),
+        }
+    }
+}
+
+impl Write for TlsCarrier {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(bytes),
+            Self::Relay(stream) => stream.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Relay(stream) => stream.flush(),
+        }
+    }
+}
 
 pub struct DirectListener {
     pub listener: TcpListener,
@@ -82,7 +131,7 @@ impl DirectListener {
         let mut tls = ServerConnection::new(Arc::clone(&self.tls)).map_err(io::Error::other)?;
         tls.set_buffer_limit(Some(32 * 1024));
         Ok(Some(PendingDirect {
-            stream: StreamOwned::new(tls, socket),
+            stream: StreamOwned::new(tls, TlsCarrier::Tcp(socket)),
             source: address.ip().to_canonical(),
             deadline: Instant::now() + TIMEOUT,
             received: Zeroizing::new([0; 32]),
@@ -130,17 +179,7 @@ pub struct PendingDirect {
 
 impl PendingDirect {
     pub fn into_stream(self) -> DirectStream {
-        DirectStream {
-            stream: self.stream,
-            reader: RecordReader::default(),
-            pending: Vec::new(),
-            sent: 0,
-            health_queued: false,
-            next_health: Instant::now() + HEALTH_INTERVAL,
-            last_input: Instant::now(),
-            last_output: Instant::now(),
-            closing: false,
-        }
+        DirectStream::new(self.stream)
     }
 
     pub fn wants_write(&self) -> bool {
@@ -149,6 +188,54 @@ impl PendingDirect {
 }
 
 impl AsRawFd for PendingDirect {
+    fn as_raw_fd(&self) -> RawFd {
+        self.stream.sock.as_raw_fd()
+    }
+}
+
+pub struct PendingRelay {
+    stream: TlsStream,
+    deadline: Instant,
+}
+
+impl PendingRelay {
+    pub fn new(socket: UnixStream, connection: ServerConnection) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            stream: StreamOwned::new(connection, TlsCarrier::Relay(socket)),
+            deadline: Instant::now() + TIMEOUT,
+        })
+    }
+
+    pub fn authenticate(&mut self) -> io::Result<bool> {
+        if Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let result = self.stream.conn.complete_io(&mut self.stream.sock);
+        match result {
+            Ok(_) if self.stream.conn.is_handshaking() => return Ok(false),
+            Err(error) if retryable(&error) => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        if self.stream.conn.alpn_protocol() != Some(myterm_server::enrollment::relay_channel::ALPN)
+            || self.stream.conn.peer_certificates().is_none()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(true)
+    }
+
+    pub fn into_stream(self) -> DirectStream {
+        DirectStream::new(self.stream)
+    }
+
+    pub fn wants_write(&self) -> bool {
+        self.stream.conn.wants_write()
+    }
+}
+
+impl AsRawFd for PendingRelay {
     fn as_raw_fd(&self) -> RawFd {
         self.stream.sock.as_raw_fd()
     }
@@ -176,6 +263,20 @@ struct RecordReader {
 }
 
 impl DirectStream {
+    fn new(stream: TlsStream) -> Self {
+        Self {
+            stream,
+            reader: RecordReader::default(),
+            pending: Vec::new(),
+            sent: 0,
+            health_queued: false,
+            next_health: Instant::now() + HEALTH_INTERVAL,
+            last_input: Instant::now(),
+            last_output: Instant::now(),
+            closing: false,
+        }
+    }
+
     pub fn is_at_record_boundary(&self) -> bool {
         self.reader.received == 0 && self.reader.remaining == 0
     }
@@ -213,7 +314,7 @@ impl DirectStream {
         if self.wants_write() {
             return Ok(false);
         }
-        self.stream.sock.shutdown(Shutdown::Write)?;
+        self.stream.sock.shutdown_write()?;
         Ok(true)
     }
 

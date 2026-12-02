@@ -1,7 +1,37 @@
 import { DurableObject } from "cloudflare:workers";
+import { approvalRendezvous, initializeApprovalRendezvous } from "./approval-rendezvous";
+import { acknowledgeOperation, enqueueOperation, listOperations, readState, writeState } from "./account-storage";
+import { adoptWriteLeases, installWriteLease, offerWriteLease, writeLeaseGate,
+  type WriteLeaseAdoptionPin, type WriteLeaseGate, type WriteLeaseScope } from "./account-write-leases";
+import { sourceMovePasskeyOptions, sourceMovePasskeyProof } from "./accounts";
+import { verifyCanonicalRoute, verifyRoutingRemovalPage, type VerifiedRoutingAuthorization } from "./canonical-routing";
+import { moveForwardingLifetime, writeLeaseControlsAvailable } from "./config";
 import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
 import { endpointId, validSigningKey, verifyProof } from "./endpoint-proof";
 import { bearer, error, json, parseObject, RelayRequestError } from "./http";
+import { activatedMoveKey, movedLocationReady, unsealMovedLocation, type ActivationScope, type VerifiedActivation } from "./move-activation";
+import { vacantMoveStorage } from "./move-installation";
+import {
+  hasMoveReservation, issueMoveReservation, privateMovePartition, purgeMoveReservationPartition, sourceMoveSigningKey, type MoveRequest,
+} from "./move-reservation";
+import {
+  abortSourceFence, commitSourceFence, sourceFence, sourceFenceResponse, sourceMoveAborted, sourceMoveMatches,
+  verifyDestinationPin, verifySourceAbort, verifySourceMove, type SourceFence, type SourceMoveBinding, type SourceMoveState,
+} from "./move-source";
+import {
+  activatedReceipt, hasMovedSource, isForwardingPurpose, readActivationReceipt, readForwarding, scheduleForwardingCleanup, writeForwarding,
+  writeRecoveryForwarding,
+} from "./move-forwarding";
+import { sourceMoveStorage } from "./move-source-storage";
+import { sourceMoveManifest } from "./move-source-manifest";
+import { verifyRecoveryInboxFrame } from "./recovery-inbox";
+import { readyRestoreGate, restoreGenerationIsReady } from "./restore-interlock";
+import { verifiedCurrentState } from "./state-write-witness";
+import { readRecoveryCommit, readVerifiedMoveActivation, stageMove, type StagePurpose } from "./move-stage";
+import {
+  abortSourceMoveWriteFence, persistSourceMoveWriteFence, sourceMoveBlocksWrites,
+  sourceMoveWriteFenceMatches, sourceMoveWriteRequestAborted, sourceMoveRetired,
+} from "./source-move-write-fence";
 
 const challengeLifetime = 60_000;
 const proofInterval = 30_000;
@@ -12,6 +42,14 @@ const maxSockets = 64;
 const maxOutstandingBytes = 256 * 1024;
 const maxOutstandingFrames = 24;
 const maxPayload = 64 * 1024;
+const maxRouterRequests = 128;
+const maxQueuedFrames = 64;
+const maxQueuedControlsPerSocket = maxOutstandingFrames + 8;
+const maxQueuedSuspensions = 4;
+const maxStorageRequests = 8;
+const storageRequestTimeout = 5_000;
+const sourceMoveStepUp = "source-move-step-up-v1";
+const writeLeaseAdoptionKey = "account-write-lease-adoption-v1";
 
 type Endpoint = { id: string; signing_key: string; kind: "client" | "server"; relay_enabled: number; revision: number };
 type State = { anchor: string | null; suspended: number; last_contact: number | null; grace_deadline: number | null };
@@ -28,8 +66,25 @@ type Socket = {
 
 type Challenge = { endpoint_id: string; purpose: string; expires_at: number };
 type ConnectTicket = { endpoint_id: string; expires_at: number };
-export type EndpointPurpose = "genesis" | "admit" | "revoke" | "connect" | "relay-setting";
-export const purposes = new Set<EndpointPurpose>(["genesis", "admit", "revoke", "connect", "relay-setting"]);
+type RoutingProjection = { location_digest: string; location_sequence: number; sequence: number; digest: string };
+type AdmissionAttempt = { nonce: string; expiresAt: number; payloadDigest: string; signature: string; alreadyUsed: boolean };
+export type EndpointPurpose = "genesis" | "admit" | "revoke" | "connect" | "relay-setting" | "state-read" | "state-write" |
+  "inbox-enqueue" | "inbox-list" | "inbox-ack" | "canonical-route-check" | "canonical-route-admit" | "canonical-route-removals" |
+  "move-source-storage" | "move-source-manifest" | "approval-applicant" | "approval-approver" | "move-forwarding-write" | "move-forwarding-read" |
+  "write-lease-adoption-options" | "write-lease-adopt" | "write-lease-offer" | "write-lease-install";
+export const purposes = new Set<EndpointPurpose>([
+  "genesis", "admit", "revoke", "connect", "relay-setting", "state-read", "state-write",
+  "inbox-enqueue", "inbox-list", "inbox-ack", "canonical-route-check", "canonical-route-admit", "canonical-route-removals",
+  "move-source-storage", "move-source-manifest", "approval-applicant", "approval-approver", "move-forwarding-write", "move-forwarding-read",
+  "write-lease-adoption-options", "write-lease-adopt", "write-lease-offer", "write-lease-install",
+]);
+
+function isWriteLeaseAction(purpose: EndpointPurpose): boolean {
+  return purpose === "write-lease-adopt" || purpose === "write-lease-offer" || purpose === "write-lease-install";
+}
+
+type StorageResponse = { response: Promise<Response> };
+type StorageGuard = () => void;
 
 function idBytes(id: string): Uint8Array {
   return Uint8Array.from({ length: 32 }, (_, offset) => Number.parseInt(id.slice(offset * 2, offset * 2 + 2), 16));
@@ -42,12 +97,19 @@ function bytesId(data: Uint8Array): string {
 export class AccountRouter extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private tail: Promise<unknown> = Promise.resolve();
-  private pending = 0;
+  private pendingRequests = 0;
+  private pendingFrames = 0;
+  private readonly pendingControls = new WeakMap<WebSocket, number>();
+  private pendingSuspensions = 0;
+  private storageTail: Promise<unknown> = Promise.resolve();
+  private storagePending = 0;
+  private suspensionGeneration = 0;
   private challengeKey?: CryptoKey;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    initializeApprovalRendezvous(this.sql);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS account_state (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -88,18 +150,141 @@ export class AccountRouter extends DurableObject<Env> {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS connect_ticket_expiry ON connect_tickets(expires_at);
       CREATE INDEX IF NOT EXISTS connect_ticket_actor ON connect_tickets(endpoint_id);
+      CREATE TABLE IF NOT EXISTS canonical_routing_checkpoint (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        location_digest TEXT NOT NULL,
+        location_sequence INTEGER NOT NULL,
+        sequence INTEGER NOT NULL,
+        digest TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS canonical_routing_tombstones (
+        endpoint_id TEXT PRIMARY KEY
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS canonical_admission_receipts (
+        nonce TEXT PRIMARY KEY,
+        payload_digest TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        status INTEGER NOT NULL CHECK (status IN (200, 201)),
+        expires_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS canonical_admission_receipt_expiry ON canonical_admission_receipts(expires_at);
     `);
   }
 
-  // Durable Object events may interleave while a proof or storage check is pending.
-  // A single bounded queue orders changes and delivery across those await points.
+  // Keep membership, proofs and delivery ordered even when their admission limits differ.
   private serialize<T>(work: () => Promise<T> | T): Promise<T> {
-    if (this.pending >= 128) throw new RelayRequestError(503, "account_busy");
-    this.pending++;
-    const previous = this.tail;
-    const result = previous.then(work).finally(() => { this.pending--; });
+    const result = this.tail.then(work);
     this.tail = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  private serializeRequest<T>(work: () => Promise<T>): Promise<T | Response> {
+    if (this.pendingRequests >= maxRouterRequests) return Promise.resolve(error(503, "account_busy"));
+    this.pendingRequests++;
+    return this.serialize(work).finally(() => { this.pendingRequests--; });
+  }
+
+  private queueStorage(
+    endpoint: Endpoint, restoreGeneration: string | null, work: (guard: StorageGuard) => Promise<Response | (() => Response)>,
+  ): Response | StorageResponse {
+    if (this.storagePending >= maxStorageRequests) return error(503, "account_storage_busy");
+    this.storagePending++;
+    const generation = this.suspensionGeneration;
+    const deadline = Date.now() + storageRequestTimeout;
+    const guard = () => {
+      if (Date.now() >= deadline) throw new RelayRequestError(503, "account_storage_timeout");
+      const current = this.endpoint(endpoint.id);
+      if (!current?.relay_enabled || current.revision !== endpoint.revision ||
+          generation !== this.suspensionGeneration || !this.usable(this.state(), Date.now())) {
+        throw new RelayRequestError(401, "endpoint_unauthorized");
+      }
+    };
+    const result = this.storageTail.then(async () => {
+      try {
+        if (!await restoreGenerationIsReady(this.leaseStore(), restoreGeneration)) {
+          return error(503, "relay_restore_unavailable");
+        }
+        guard();
+        const response = await work(guard);
+        if (!await restoreGenerationIsReady(this.leaseStore(), restoreGeneration)) {
+          return error(503, "relay_restore_unavailable");
+        }
+        guard();
+        return typeof response === "function" ? response() : response;
+      } catch (cause) {
+        if (cause instanceof RelayRequestError) return error(cause.status, cause.code);
+        if (cause instanceof Error && cause.message.includes("relay_write_lease_required")) {
+          return error(409, "relay_write_lease_required");
+        }
+        throw cause;
+      }
+    }).finally(() => { this.storagePending--; });
+    this.storageTail = result.then(() => undefined, () => undefined);
+
+    // D1 and R2 cannot cancel dispatched mutations. Keep their queue slots until they settle.
+    this.ctx.waitUntil(this.storageTail);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<Response>((resolve) => {
+      timer = setTimeout(() => resolve(error(503, "account_storage_timeout")), storageRequestTimeout);
+    });
+    return { response: Promise.race([result, timeout]).finally(() => clearTimeout(timer)) };
+  }
+
+  private async drainStorage(): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), storageRequestTimeout); });
+    return Promise.race([this.storageTail.then(() => true), timeout]).finally(() => clearTimeout(timer));
+  }
+
+  private leaseStore() {
+    return { db: this.env.ACCOUNT_DB, control: this.env.SECURITY_CONTROL };
+  }
+
+  private leaseScope(anchor: string, origin: string, accountId: string): WriteLeaseScope {
+    const projected = this.routingProjection();
+    const local = this.ctx.storage.kv.get<WriteLeaseAdoptionPin>(writeLeaseAdoptionKey);
+    const location = this.expectedRoutingLocation() ?? (projected ? {
+      digest: projected.location_digest, sequence: projected.location_sequence,
+    } : local && { digest: local.locationDigest, sequence: local.locationSequence });
+    return { anchor, origin, accountId, location };
+  }
+
+  private async leaseGate(scope: WriteLeaseScope, allowInstallRepair = false): Promise<WriteLeaseGate> {
+    const gate = await writeLeaseGate(this.leaseStore(), scope, allowInstallRepair);
+    const local = this.ctx.storage.kv.get<WriteLeaseAdoptionPin>(writeLeaseAdoptionKey);
+    if (gate === false && local === undefined) {
+      // A moved location may install sealed storage before adoption, but once
+      // lease enforcement is enabled it cannot acquire writable routing first.
+      const activated = this.activationScope();
+      return activated && (activated.inboxGeneration || writeLeaseControlsAvailable(this.env)) ? null : false;
+    }
+    if (!gate || !local || local.challenge !== gate.adoption_challenge ||
+        local.locationDigest !== gate.location_digest || local.locationSequence !== gate.location_sequence) return null;
+    return gate;
+  }
+
+  private async leaseMutationGate(scope: WriteLeaseScope, allowInstallRepair = false): Promise<WriteLeaseGate> {
+    const lease = await this.leaseGate(scope, allowInstallRepair);
+    if (lease && await sourceMoveBlocksWrites(this.env.SECURITY_CONTROL, scope.accountId, scope.anchor, lease.location_digest)) {
+      return null;
+    }
+    return lease;
+  }
+
+  private async sourceExportAvailable(scope: WriteLeaseScope): Promise<boolean> {
+    const lease = await this.leaseGate(scope);
+    if (lease === false) return true;
+    if (!lease) return false;
+    const fence = await sourceFence(this.env.ACCOUNT_DB, scope.accountId);
+    return !!fence && fence.account_anchor === scope.anchor && fence.location_digest === lease.location_digest &&
+      await sourceMoveWriteFenceMatches(this.env.SECURITY_CONTROL, scope.accountId, fence);
+  }
+
+  private assertWriteLease(gate: WriteLeaseGate): void {
+    if (gate === false) return;
+    if (!gate || !this.sql.exec<{ valid: number }>(
+      "SELECT COALESCE(unixepoch('subsec') * 1000 < ?, 0) AS valid", gate.expires_at,
+    ).one().valid) throw new RelayRequestError(409, "relay_write_lease_required");
   }
 
   private state(): State {
@@ -112,13 +297,332 @@ export class AccountRouter extends DurableObject<Env> {
     return this.sql.exec<Endpoint>("SELECT id, signing_key, kind, relay_enabled, revision FROM endpoints WHERE id = ?", id).toArray()[0];
   }
 
+  private founderKey(): string | undefined {
+    return this.sql.exec<{ signing_key: string }>(
+      "SELECT signing_key FROM endpoints JOIN account_approver ON endpoints.id = account_approver.endpoint_id",
+    ).toArray()[0]?.signing_key;
+  }
+
+  private routingTombstoned(id: string): boolean {
+    return this.sql.exec("SELECT 1 FROM canonical_routing_tombstones WHERE endpoint_id = ?", id).toArray().length > 0;
+  }
+
+  private routingProjection(): RoutingProjection | undefined {
+    return this.sql.exec<RoutingProjection>(
+      "SELECT location_digest, location_sequence, sequence, digest FROM canonical_routing_checkpoint WHERE singleton = 1",
+    ).toArray()[0];
+  }
+
   private usable(state: State, now: number): boolean {
     return !state.suspended &&
       (state.grace_deadline === null || now < state.grace_deadline) &&
       (state.last_contact === null || now < state.last_contact + inactivity);
   }
 
-  private async challengeTag(actor: string, purpose: EndpointPurpose, prefix: Uint8Array): Promise<Uint8Array> {
+  private endpointPurposeUsable(state: State, purpose: EndpointPurpose, now: number): boolean {
+    if (isWriteLeaseAction(purpose) && !writeLeaseControlsAvailable(this.env)) return false;
+    if (purpose === "connect" && this.activationScope()?.inboxGeneration) return false;
+    if (hasMovedSource(this.ctx.storage)) return isForwardingPurpose(purpose) && !!state.anchor && !state.suspended;
+    return this.usable(state, now);
+  }
+
+  private endpointPurposeAllowed(endpoint: Endpoint, purpose: EndpointPurpose): boolean {
+    if (endpoint.relay_enabled || purpose === "relay-setting") return true;
+    if (purpose === "canonical-route-removals" && this.activationScope() && endpoint.signing_key === this.founderKey()) {
+      return true;
+    }
+    if (isWriteLeaseAction(purpose) && this.activationScope() && endpoint.signing_key === this.founderKey()) return true;
+    // Disabled servers retain their account membership. A disabled ordinary client was revoked;
+    // a moved account's founder can be present before its first destination route approval.
+    return isForwardingPurpose(purpose) && (endpoint.kind === "server" || endpoint.signing_key === this.founderKey());
+  }
+
+  private movePartition(accountId: string) {
+    return this.env.ACCOUNT_ROUTER.getByName(privateMovePartition(accountId));
+  }
+
+  moveSourceOptions(accountId: string, binding: SourceMoveBinding): Promise<Response> {
+    return this.serializeRequest(async () => {
+      if (hasMovedSource(this.ctx.storage) || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) {
+        return error(409, "move_source_committed");
+      }
+      const now = Date.now();
+      const state = this.state();
+      if (!state.anchor || !this.usable(state, now)) return error(409, "move_source_unavailable");
+      const lease = await this.leaseMutationGate(this.leaseScope(state.anchor, this.env.RELAY_ORIGIN, accountId));
+      if (lease === null || (lease && lease.location_digest !== binding.previous)) return error(409, "move_source_unavailable");
+      if (await sourceFence(this.env.ACCOUNT_DB, accountId)) return error(409, "move_source_fenced");
+      if (lease && await sourceMoveWriteRequestAborted(this.env.SECURITY_CONTROL, accountId, binding.requestId)) {
+        return error(409, "move_source_aborted");
+      }
+      if (await sourceMoveAborted(this.env.ACCOUNT_DB, accountId, binding.requestId)) return error(409, "move_source_aborted");
+      const current = this.ctx.storage.kv.get<SourceMoveState>(sourceMoveStepUp);
+      const pending = current && now < current.expiresAt
+        ? current : { ...binding, challenge: randomToken(), expiresAt: now + challengeLifetime };
+      if (!sourceMoveMatches(binding, pending)) return error(409, "move_source_confirmation_pending");
+      const publicKey = await sourceMovePasskeyOptions(this.env, pending.challenge, pending.expiresAt - now);
+      if (pending !== current) this.ctx.storage.kv.put(sourceMoveStepUp, pending);
+      return json({ publicKey, expiresAt: pending.expiresAt });
+    });
+  }
+
+  moveSourceFinish(accountId: string, payload: Uint8Array<ArrayBuffer>): Promise<Response> {
+    return this.serializeRequest(async () => {
+      if (hasMovedSource(this.ctx.storage) || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) {
+        return error(409, "move_source_committed");
+      }
+      const { anchor } = this.state();
+      if (!anchor) return error(401, "move_source_authorization_invalid");
+      const lease = await this.leaseGate(this.leaseScope(anchor, this.env.RELAY_ORIGIN, accountId));
+      if (lease === null) return error(409, "move_source_unavailable");
+      const body = parseObject(payload);
+      const finishDigest = await sha256(payload);
+      const existing = await sourceFence(this.env.ACCOUNT_DB, accountId);
+      if (existing) {
+        if (existing.finish_digest !== finishDigest || (lease && (existing.account_anchor !== anchor ||
+            existing.location_digest !== lease.location_digest))) return error(409, "move_source_fenced");
+        if (lease && !await persistSourceMoveWriteFence(this.env.SECURITY_CONTROL, accountId, existing)) {
+          return error(409, "source_move_write_fence_conflict");
+        }
+        return json(await sourceFenceResponse(this.env.SECURITY_CONTROL, accountId, existing));
+      }
+      if (lease && await sourceMoveBlocksWrites(this.env.SECURITY_CONTROL, accountId, anchor, lease.location_digest)) {
+        return error(409, "move_source_fenced");
+      }
+      const pending = this.ctx.storage.kv.get<SourceMoveState>(sourceMoveStepUp);
+      const founderKey = this.founderKey();
+      if (!pending || Date.now() >= pending.expiresAt || !founderKey || !this.usable(this.state(), Date.now())) {
+        return error(401, "move_source_authorization_invalid");
+      }
+      if (lease && pending.previous !== lease.location_digest) return error(409, "move_source_unavailable");
+      if (lease && await sourceMoveWriteRequestAborted(this.env.SECURITY_CONTROL, accountId, pending.requestId)) {
+        return error(409, "move_source_aborted");
+      }
+      const scope = { account: anchor, founderKey, sourceAccountId: accountId, sourceOrigin: this.env.RELAY_ORIGIN,
+        inboxGeneration: this.activationScope()?.inboxGeneration };
+      const proof = await verifySourceMove(body, scope, pending);
+      const checkpoint = this.routingProjection();
+      if (!proof || this.routingTombstoned(proof.issuerEndpointId) ||
+          (checkpoint ? (checkpoint.location_digest !== pending.previous || checkpoint.location_sequence !== proof.locationSequence ||
+            checkpoint.sequence !== proof.membershipSequence || checkpoint.digest !== proof.membershipHead) :
+            proof.membershipSequence !== 0)) {
+        return error(401, "move_source_authorization_invalid");
+      }
+      const asserted = await sourceMovePasskeyProof(this.env, accountId, pending.challenge, body.credential);
+      if (!asserted || !await verifyDestinationPin(proof)) return error(401, "move_source_authorization_invalid");
+      const signingKey = await sourceMoveSigningKey(this.env.SECURITY_CONTROL, scope.sourceOrigin);
+
+      // No new storage action can enter while this request holds the account's serialize turn.
+      // The tail tracks the actual D1/R2 operation even after that request's HTTP deadline.
+      if (!await this.drainStorage()) return error(503, "move_source_storage_busy");
+      if (await verifiedCurrentState(this.env.ACCOUNT_DB, this.env.SECURITY_CONTROL, accountId) === undefined) {
+        return error(409, "account_state_witness_conflict");
+      }
+      if (Date.now() >= proof.expiresAt) return error(401, "move_source_authorization_invalid");
+      if (!checkpoint) {
+        this.sql.exec("INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)",
+          pending.previous, proof.locationSequence, proof.membershipSequence, proof.membershipHead);
+      }
+      const saved = await commitSourceFence(this.env.ACCOUNT_DB, scope, pending, proof, {
+        id: asserted.passkey.credential_id, before: asserted.passkey.counter, after: asserted.newCounter,
+      }, finishDigest, signingKey);
+      if (!saved) return error(409, "move_source_conflict");
+      this.ctx.storage.kv.delete(sourceMoveStepUp);
+      if (lease && !await persistSourceMoveWriteFence(this.env.SECURITY_CONTROL, accountId, saved)) {
+        return error(409, "source_move_write_fence_conflict");
+      }
+      return json(await sourceFenceResponse(this.env.SECURITY_CONTROL, accountId, saved), 201);
+    });
+  }
+
+  moveSourceAbort(accountId: string, payload: Uint8Array<ArrayBuffer>): Promise<Response> {
+    return this.serializeRequest(async () => {
+      if (hasMovedSource(this.ctx.storage) || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) {
+        return error(409, "move_source_committed");
+      }
+      const { anchor } = this.state();
+      const founderKey = this.founderKey();
+      if (!anchor || !founderKey) return error(401, "move_source_abort_invalid");
+      const binding = await verifySourceAbort(parseObject(payload), {
+        account: anchor, founderKey, sourceAccountId: accountId, sourceOrigin: this.env.RELAY_ORIGIN,
+      });
+      if (!binding) return error(401, "move_source_abort_invalid");
+      const lease = await this.leaseGate(this.leaseScope(anchor, this.env.RELAY_ORIGIN, accountId));
+      if (lease === null) return error(409, "move_source_unavailable");
+      const fence = await sourceFence(this.env.ACCOUNT_DB, accountId);
+      if (fence && (binding.requestId !== fence.request_id || binding.ticketDigest !== fence.ticket_digest ||
+          binding.previous !== fence.location_digest)) return error(409, "move_source_fence_conflict");
+      if (lease && (binding.previous !== lease.location_digest ||
+          !await abortSourceMoveWriteFence(this.env.SECURITY_CONTROL, accountId, anchor, binding))) {
+        return error(409, "source_move_write_fence_conflict");
+      }
+      await abortSourceFence(this.env.ACCOUNT_DB, accountId, binding);
+      const pending = this.ctx.storage.kv.get<SourceMoveState>(sourceMoveStepUp);
+      if (pending && sourceMoveMatches(binding, pending)) this.ctx.storage.kv.delete(sourceMoveStepUp);
+      return json({ requestId: binding.requestId, aborted: true });
+    });
+  }
+
+  reserveMove(request: MoveRequest): Promise<Response> {
+    return this.serializeRequest(async () => {
+      const { destinationAccountId: accountId, destinationOrigin } = request;
+      if (destinationOrigin !== this.env.RELAY_ORIGIN || !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId))) {
+        return error(400, "invalid_move_reservation");
+      }
+      const state = this.state();
+      if (!this.usable(state, Date.now()) || state.anchor !== null ||
+          this.sql.exec("SELECT id FROM endpoints LIMIT 1").toArray().length > 0) {
+        return error(409, "move_destination_unavailable");
+      }
+      // A restore can leave the router and account database at different points in time.
+      if (!await vacantMoveStorage(this.env.ACCOUNT_DB, accountId)) return error(409, "move_destination_unavailable");
+      return this.movePartition(accountId).issuePrivateMove(request);
+    });
+  }
+
+  issuePrivateMove(request: MoveRequest): Promise<Response> {
+    if (request.destinationOrigin !== this.env.RELAY_ORIGIN ||
+        !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(request.destinationAccountId)))) {
+      return Promise.resolve(error(400, "invalid_move_reservation"));
+    }
+    return this.serializeRequest(() => issueMoveReservation(this.ctx.storage, this.env.SECURITY_CONTROL, request));
+  }
+
+  hasPrivateMove(accountId: string): boolean {
+    if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId)))) {
+      throw new RelayRequestError(400, "invalid_move_reservation");
+    }
+    return hasMoveReservation(this.ctx.storage, Date.now());
+  }
+
+  stageDestinationMove(accountId: string, purpose: StagePurpose, payload: Uint8Array<ArrayBuffer>): Promise<Response> {
+    if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId))) {
+      return Promise.resolve(error(400, "invalid_move_reservation"));
+    }
+    return this.serializeRequest(async () => {
+      const state = this.state();
+      const activation = purpose === "activate" || purpose === "activate-options";
+      if ((state.anchor !== null && (!activation || !this.activationScope())) ||
+          (purpose !== "abort" && !this.usable(state, Date.now()))) {
+        return error(409, "move_destination_unavailable");
+      }
+      if (purpose === "activate") {
+        const proof = await this.movePartition(accountId).verifyPrivateMoveActivation(accountId, payload);
+        if (proof instanceof Response) return proof;
+        return this.mountMovedLocation(proof, accountId);
+      }
+      return this.movePartition(accountId).stagePrivateMove(accountId, purpose, payload);
+    });
+  }
+
+  private activationScope(): ActivationScope | undefined {
+    return this.ctx.storage.kv.get<ActivationScope>(activatedMoveKey);
+  }
+
+  recoveryContinuation(accountId: string, payload: Uint8Array<ArrayBuffer>): Promise<Response> {
+    if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId))) {
+      return Promise.resolve(error(400, "move_recovery_continuation_invalid"));
+    }
+    return this.serializeRequest(async () => {
+      const body = parseObject(payload);
+      const { previous } = body;
+      if (Object.keys(body).length !== 1 || !endpointId(previous)) return error(400, "move_recovery_continuation_invalid");
+      const scope = this.activationScope();
+      if (!scope?.inboxGeneration || scope.destinationAccountId !== accountId ||
+          !this.usable(this.state(), Date.now()) || !await movedLocationReady(this.env.ACCOUNT_DB, scope)) {
+        return error(409, "move_recovery_continuation_unavailable");
+      }
+      const receipts = readActivationReceipt(this.ctx.storage, scope.commitDigest);
+      const commit = receipts && await this.movePartition(accountId).privateRecoveryCommit(accountId, scope.commitDigest, previous);
+      return receipts && commit ? json({ commit, ...receipts }) : error(409, "move_recovery_continuation_unavailable");
+    });
+  }
+
+  privateRecoveryCommit(accountId: string, commitDigest: string, previous: string) {
+    if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId)))) {
+      return Promise.resolve(undefined);
+    }
+    return this.serializeRequest(() => readRecoveryCommit(this.ctx.storage, commitDigest, previous));
+  }
+
+  projectMovedRouting(accountId: string, payload: Uint8Array<ArrayBuffer>): Promise<Response> {
+    return this.serializeRequest(async () => {
+      const scope = this.activationScope();
+      if (!scope || scope.destinationAccountId !== accountId || !this.usable(this.state(), Date.now()) ||
+          hasMovedSource(this.ctx.storage) || !await movedLocationReady(this.env.ACCOUNT_DB, scope)) {
+        return error(409, "move_destination_unavailable");
+      }
+      return this.projectRoutingRemovals(parseObject(payload), scope.account, scope.destinationOrigin, accountId);
+    });
+  }
+
+  private async activatedLocationAvailable(): Promise<boolean> {
+    const prepared = this.activationScope();
+    return !prepared || movedLocationReady(this.env.ACCOUNT_DB, prepared);
+  }
+
+  private expectedRoutingLocation() {
+    const activated = this.activationScope();
+    return activated && { digest: activated.locationDigest, sequence: activated.locationSequence };
+  }
+
+  private async mountMovedLocation(proof: VerifiedActivation, accountId: string): Promise<Response> {
+    const { account, commitDigest, destinationAccountId, destinationOrigin, expiresAt, founderKey, inboxGeneration,
+      locationDigest, locationSequence, membershipHead, membershipSequence, snapshotDigest, tombstones } = proof;
+    const now = Date.now();
+    if (destinationAccountId !== accountId || destinationOrigin !== this.env.RELAY_ORIGIN || expiresAt <= now) {
+      return error(401, "move_activation_proof_invalid");
+    }
+    const mounted = this.activationScope();
+    if (mounted) {
+      if (mounted.commitDigest !== commitDigest || mounted.locationDigest !== locationDigest ||
+          mounted.snapshotDigest !== snapshotDigest || mounted.inboxGeneration !== inboxGeneration) {
+        return error(409, "move_destination_unavailable");
+      }
+    } else {
+      const founder = await sha256(fromBase64Url(founderKey));
+      const scope: ActivationScope = { ...proof };
+      await this.ctx.storage.setAlarm(now + inactivity);
+      this.ctx.storage.transactionSync(() => {
+        if (this.state().anchor !== null || this.sql.exec("SELECT 1 FROM endpoints LIMIT 1").toArray().length > 0) {
+          throw new RelayRequestError(409, "move_destination_unavailable");
+        }
+        this.sql.exec("INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, 'client', 0)", founder, founderKey);
+        this.sql.exec("INSERT INTO account_approver(singleton, endpoint_id) VALUES (1, ?)", founder);
+        this.sql.exec("INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)",
+          locationDigest, locationSequence, membershipSequence, membershipHead);
+        for (const id of tombstones) this.sql.exec("INSERT INTO canonical_routing_tombstones VALUES (?)", id);
+        this.sql.exec("UPDATE account_state SET anchor = ?, last_contact = ? WHERE singleton = 1", account, now);
+        // No client is reachable until D1 has unsealed the exact installed rows.
+        this.ctx.storage.kv.put(activatedMoveKey, scope);
+      });
+    }
+    if (!await unsealMovedLocation(this.env.ACCOUNT_DB, proof)) return error(409, "move_installation_unavailable");
+    const receipt = await activatedReceipt(this.ctx.storage, this.env.SECURITY_CONTROL, proof);
+    return receipt ? json({ account, commitDigest, inboxGeneration, locationDigest, locationSequence, ...receipt })
+      : error(503, "move_activation_receipt_unavailable");
+  }
+
+  verifyPrivateMoveActivation(accountId: string, payload: Uint8Array<ArrayBuffer>): Promise<VerifiedActivation | Response> {
+    if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId)))) {
+      return Promise.resolve(error(400, "invalid_move_reservation"));
+    }
+    return this.serializeRequest(() => readVerifiedMoveActivation(this.ctx.storage, this.env.ACCOUNT_DB, parseObject(payload),
+      writeLeaseControlsAvailable(this.env)));
+  }
+
+  stagePrivateMove(accountId: string, purpose: StagePurpose, payload: Uint8Array<ArrayBuffer>): Promise<Response> {
+    if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId)))) {
+      return Promise.resolve(error(400, "invalid_move_reservation"));
+    }
+    return this.serializeRequest(() =>
+      stageMove(this.ctx.storage, this.env.ACCOUNT_DB, this.env.SECURITY_CONTROL, this.env.RELAY_ORIGIN, accountId,
+        purpose, parseObject(payload), writeLeaseControlsAvailable(this.env)));
+  }
+
+  private async challengeTag(
+    actor: string, purpose: EndpointPurpose, prefix: Uint8Array, restoreGeneration: string | null,
+  ): Promise<Uint8Array> {
     if (!this.challengeKey) {
       let stored = await this.ctx.storage.get<Uint8Array<ArrayBuffer>>("endpoint-challenge-key");
       if (!stored) {
@@ -127,82 +631,133 @@ export class AccountRouter extends DurableObject<Env> {
       }
       this.challengeKey = await crypto.subtle.importKey("raw", stored, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
     }
-    const binding = utf8(["myterm-relay-challenge-v1", this.env.RELAY_ORIGIN, actor, purpose, base64Url(prefix)].join("\n"));
+    const fields = ["myterm-relay-challenge-v1", this.env.RELAY_ORIGIN, actor, purpose, base64Url(prefix)];
+    if (restoreGeneration !== null) fields.push(restoreGeneration);
+    const binding = utf8(fields.join("\n"));
     return new Uint8Array(await crypto.subtle.sign("HMAC", this.challengeKey, binding)).subarray(0, 16);
   }
 
-  private async signedChallengeExpiry(actor: string, purpose: EndpointPurpose, nonce: string): Promise<number | undefined> {
+  private async signedChallengeExpiry(
+    actor: string, purpose: EndpointPurpose, nonce: string, restoreGeneration: string | null,
+  ): Promise<number | undefined> {
     const bytes = fromBase64Url(nonce);
     const expiry = Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0));
     if (!Number.isSafeInteger(expiry) || expiry <= Date.now()) return undefined;
-    const tag = await this.challengeTag(actor, purpose, bytes.subarray(0, 16));
+    const tag = await this.challengeTag(actor, purpose, bytes.subarray(0, 16), restoreGeneration);
     let difference = 0;
     for (let index = 0; index < tag.length; index++) difference |= tag[index]! ^ bytes[index + 16]!;
     return difference === 0 ? expiry : undefined;
   }
 
-  challenge(actor: string, purpose: EndpointPurpose, initialAccount: boolean): Promise<Response> {
-    return this.serialize(async () => {
+  challenge(actor: string, purpose: EndpointPurpose, initialAccount: boolean, restoreGeneration: string | null): Promise<Response> {
+    return this.serializeRequest(async () => {
+      if (!await restoreGenerationIsReady(this.leaseStore(), restoreGeneration)) return error(503, "relay_restore_unavailable");
       const now = Date.now();
       const state = this.state();
-      if (!this.usable(state, now)) return error(401, "endpoint_unauthorized");
+      if (!this.endpointPurposeUsable(state, purpose, now) || this.routingTombstoned(actor) || !await this.activatedLocationAvailable() ||
+          ((purpose === "admit" || purpose === "revoke") && this.activationScope())) return error(401, "endpoint_unauthorized");
       const existing = this.endpoint(actor);
       if (purpose === "genesis") {
         if (!initialAccount || state.anchor !== null) return error(409, "account_initialized");
-      } else if (!state.anchor || !existing || (!existing.relay_enabled && purpose !== "relay-setting")) {
+      } else if (purpose === "approval-applicant") {
+        if (!initialAccount || !state.anchor) return error(401, "endpoint_unauthorized");
+      } else if (purpose === "canonical-route-check" || purpose === "canonical-route-admit") {
+        if (!state.anchor) return error(401, "endpoint_unauthorized");
+      } else if (!state.anchor || !existing || !this.endpointPurposeAllowed(existing, purpose)) {
         return error(401, "endpoint_unauthorized");
       }
       const expiresAt = now + challengeLifetime;
       // Issuing a challenge does not reserve capacity under an endpoint's identity.
       const nonce = crypto.getRandomValues(new Uint8Array(32));
       new DataView(nonce.buffer).setBigUint64(0, BigInt(expiresAt));
-      nonce.set(await this.challengeTag(actor, purpose, nonce.subarray(0, 16)), 16);
-      return json({ nonce: base64Url(nonce), expiresAt });
+      nonce.set(await this.challengeTag(actor, purpose, nonce.subarray(0, 16), restoreGeneration), 16);
+      return json({ nonce: base64Url(nonce), expiresAt, ...(purpose === "approval-applicant" ? { anchor: state.anchor } : {}) });
     });
   }
 
-  act(
-    origin: string, purpose: EndpointPurpose, nonce: string, signature: string,
-    payload: Uint8Array<ArrayBuffer>, initialAccount: boolean,
+  async act(
+    origin: string, accountId: string, purpose: EndpointPurpose, nonce: string, signature: string,
+    payload: Uint8Array<ArrayBuffer>, initialAccount: boolean, restoreGeneration: string | null,
   ): Promise<Response> {
-    return this.serialize(async () => {
+    const decision = await this.serializeRequest(async () => {
+      if (!await restoreGenerationIsReady(this.leaseStore(), restoreGeneration)) return error(503, "relay_restore_unavailable");
       const body = parseObject(payload);
       const actor = body.endpointId;
       if (!endpointId(actor)) return error(400, "invalid_endpoint_id");
       const state = this.state();
-      if (!this.usable(state, Date.now())) return error(401, "endpoint_unauthorized");
+      if (!this.endpointPurposeUsable(state, purpose, Date.now()) || this.routingTombstoned(actor) || !await this.activatedLocationAvailable() ||
+          ((purpose === "admit" || purpose === "revoke") && this.activationScope())) return error(401, "endpoint_unauthorized");
 
-      const reservation = this.sql.exec<Challenge>(
+      const reservation = restoreGeneration === null ? this.sql.exec<Challenge>(
         "SELECT endpoint_id, purpose, expires_at FROM endpoint_challenges WHERE nonce = ?", nonce,
-      ).toArray()[0];
+      ).toArray()[0] : undefined;
       const expiresAt = reservation
         ? (reservation.endpoint_id === actor && reservation.purpose === purpose ? reservation.expires_at : undefined)
-        : await this.signedChallengeExpiry(actor, purpose, nonce);
+        : await this.signedChallengeExpiry(actor, purpose, nonce, restoreGeneration);
       const alreadyUsed = this.sql.exec("SELECT nonce FROM used_endpoint_challenges WHERE nonce = ?", nonce).toArray().length > 0;
-      if (!expiresAt || expiresAt <= Date.now() || alreadyUsed) {
+      if (!expiresAt || expiresAt <= Date.now() || (alreadyUsed && purpose !== "canonical-route-admit")) {
         return error(401, "endpoint_proof_invalid");
       }
 
       const endpoint = this.endpoint(actor);
       const anchor = purpose === "genesis" ? body.anchor : state.anchor;
-      const key = purpose === "genesis" ? body.signingKey : endpoint?.signing_key;
+      const canonicalRouting = purpose === "canonical-route-check" || purpose === "canonical-route-admit";
+      const candidate = purpose === "approval-applicant";
+      const key = purpose === "genesis" || canonicalRouting || candidate ? body.signingKey : endpoint?.signing_key;
       if (purpose === "genesis" && (!initialAccount || state.anchor !== null || !await validSigningKey(key, actor))) {
         return error(409, "account_initialized_or_proof_invalid");
       }
       if (!endpointId(anchor) || !canonicalBase64(key, 32) ||
+          (candidate && !initialAccount) || ((canonicalRouting || candidate) && !await validSigningKey(key, actor)) ||
           !await verifyProof(origin, anchor, actor, purpose, nonce, payload, key, signature)) {
         return error(401, "endpoint_proof_invalid");
       }
+      if (!isForwardingPurpose(purpose) && await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) {
+        return error(401, "endpoint_unauthorized");
+      }
+      const leaseScope = this.leaseScope(anchor, origin, accountId);
+
+      let canonicalRoute: VerifiedRoutingAuthorization | undefined;
+      if (canonicalRouting) {
+        const founderKey = this.founderKey();
+        canonicalRoute = founderKey ? await verifyCanonicalRoute(body, {
+          anchor, founderKey, origin, accountId, actor, routeKey: key, nonce, location: this.expectedRoutingLocation(),
+        }) : undefined;
+        if (!canonicalRoute) return error(401, "endpoint_proof_invalid");
+      }
+
+      if (purpose === "canonical-route-admit") {
+        if (await sourceFence(this.env.ACCOUNT_DB, accountId)) return error(409, "move_source_fenced");
+        const lease = await this.leaseMutationGate(leaseScope);
+        const payloadDigest = await sha256(payload);
+        if (!canonicalRoute || expiresAt <= Date.now() || !this.usable(state, Date.now())) return error(401, "endpoint_proof_invalid");
+        return this.admitCanonicalRoute(canonicalRoute, key, { nonce, expiresAt, payloadDigest, signature, alreadyUsed }, lease);
+      }
 
       const now = Date.now();
-      if (expiresAt <= now || !this.usable(state, now)) return error(401, "endpoint_proof_invalid");
+      if (expiresAt <= now || !this.endpointPurposeUsable(state, purpose, now)) return error(401, "endpoint_proof_invalid");
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("DELETE FROM endpoint_challenges WHERE expires_at <= ? OR nonce = ?", now, nonce);
         this.sql.exec("DELETE FROM used_endpoint_challenges WHERE expires_at <= ?", now);
+        this.sql.exec("DELETE FROM canonical_admission_receipts WHERE expires_at <= ?", now);
         if (!reservation) this.sql.exec("INSERT INTO used_endpoint_challenges VALUES (?, ?)", nonce, expiresAt);
       });
 
+      if (purpose === "canonical-route-check") return json(canonicalRoute);
+      if (purpose === "approval-applicant") {
+        const lease = await this.approvalWriteLease(leaseScope, body);
+        return this.ctx.storage.transactionSync(() => {
+          this.assertWriteLease(lease);
+          return approvalRendezvous(this.sql, { role: "applicant", id: actor }, body, now);
+        });
+      }
+
       if (purpose === "genesis") {
+        if (await this.movePartition(accountId).hasPrivateMove(accountId)) {
+          return error(409, "move_destination_reserved");
+        }
+        if (!await vacantMoveStorage(this.env.ACCOUNT_DB, accountId)) return error(409, "move_destination_unavailable");
+        if (await this.leaseGate(leaseScope) !== false) return error(409, "relay_write_lease_required");
         await this.ctx.storage.setAlarm(now + inactivity);
         this.ctx.storage.transactionSync(() => {
           this.sql.exec("INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, 'client', 1)", actor, key);
@@ -212,7 +767,7 @@ export class AccountRouter extends DurableObject<Env> {
         return json({ anchor, endpointId: actor }, 201);
       }
 
-      if (!endpoint || (!endpoint.relay_enabled && purpose !== "relay-setting")) {
+      if (!endpoint || !this.endpointPurposeAllowed(endpoint, purpose)) {
         return error(401, "endpoint_unauthorized");
       }
       if (purpose === "admit" || purpose === "revoke") {
@@ -222,20 +777,187 @@ export class AccountRouter extends DurableObject<Env> {
         if (approver?.endpoint_id !== actor) return error(403, "endpoint_approval_required");
       }
 
+      if ((purpose === "admit" || purpose === "state-write" || purpose === "inbox-enqueue" || purpose === "inbox-list") &&
+          await sourceFence(this.env.ACCOUNT_DB, accountId)) return error(409, "move_source_fenced");
+
+      if (purpose === "inbox-enqueue" || purpose === "inbox-list" || purpose === "inbox-ack") {
+        const generation = this.activationScope()?.inboxGeneration;
+        if (body.inboxGeneration !== generation) return error(409, "inbox_generation_mismatch");
+        if (generation && purpose === "inbox-enqueue" &&
+            !await verifyRecoveryInboxFrame(body, anchor, generation, actor, endpoint.signing_key)) {
+          return error(400, "invalid_pending_operation");
+        }
+      }
+      const inbox = { db: this.env.ACCOUNT_DB, control: this.env.SECURITY_CONTROL, accountId, actorId: actor, restoreGeneration };
       switch (purpose) {
+        case "approval-approver": {
+          const lease = await this.approvalWriteLease(leaseScope, body);
+          return this.ctx.storage.transactionSync(() => {
+            this.assertWriteLease(lease);
+            return approvalRendezvous(this.sql, { role: "approver", id: actor, kind: endpoint.kind }, body, now);
+          });
+        }
         case "admit":
-          return this.admit(body);
+          return this.admit(body, await this.leaseMutationGate(leaseScope));
         case "revoke":
           return this.revoke(actor, body);
+        case "canonical-route-removals": {
+          const { endpointId: _, ...submission } = body;
+          return this.projectRoutingRemovals(submission, anchor, origin, accountId);
+        }
         case "connect":
-          return this.createTicket(endpoint.id, now);
-        case "relay-setting":
-          return this.relaySetting(endpoint, body, state, now);
+          return this.createTicket(endpoint.id, now, restoreGeneration);
+        case "relay-setting": {
+          const lease = body.enabled === true ? await this.leaseMutationGate(leaseScope) : false;
+          if (lease && await sourceFence(this.env.ACCOUNT_DB, accountId)) return error(409, "move_source_fenced");
+          return this.relaySetting(endpoint, body, state, now, expiresAt, undefined, lease);
+        }
+        case "state-read":
+          return this.queueStorage(endpoint, restoreGeneration, () => readState(this.env.ACCOUNT_DB, this.env.SECURITY_CONTROL, accountId));
+        case "write-lease-adoption-options": {
+          if (Object.keys(body).length !== 1) return error(400, "invalid_write_lease_adoption_options");
+          const signingKey = await sourceMoveSigningKey(this.env.SECURITY_CONTROL, origin);
+          return json({ origin, signingKey });
+        }
+        case "write-lease-adopt":
+        case "write-lease-offer":
+        case "write-lease-install": {
+          const founderKey = this.founderKey();
+          if (!founderKey) return error(401, "endpoint_unauthorized");
+          const bound = { ...leaseScope, founderKey };
+          if (purpose === "write-lease-adopt") {
+            if (!await this.drainStorage()) return error(503, "account_storage_busy");
+            return adoptWriteLeases(this.leaseStore(), bound, body, (pin, alreadyPublished) => {
+              const existing = this.ctx.storage.kv.get<WriteLeaseAdoptionPin>(writeLeaseAdoptionKey);
+              if (existing) return existing.challenge === pin.challenge && existing.locationDigest === pin.locationDigest &&
+                existing.locationSequence === pin.locationSequence;
+              if (alreadyPublished) return false;
+              this.ctx.storage.kv.put(writeLeaseAdoptionKey, pin);
+              return true;
+            });
+          }
+          if (!await this.leaseMutationGate(bound, purpose === "write-lease-install")) return error(409, "relay_write_lease_required");
+          if (purpose === "write-lease-install") return installWriteLease(this.leaseStore(), bound, body);
+          if (Object.keys(body).length !== 1) return error(400, "invalid_write_lease_offer_request");
+          return offerWriteLease(this.leaseStore(), bound);
+        }
+        case "move-forwarding-read":
+          return readForwarding(this.ctx.storage, body);
+        case "move-forwarding-write": {
+          const lease = await this.leaseGate(leaseScope);
+          const lifetime = moveForwardingLifetime(this.env.RELAY_MOVE_FORWARDING_SECONDS);
+          if (lifetime === undefined) return error(503, "move_forwarding_configuration_invalid");
+          const closeRouting = () => {
+            this.sql.exec("DELETE FROM connect_tickets");
+            this.closeSockets(this.ctx.getWebSockets(), "account moved");
+          };
+          let response: Response;
+          if ("stop" in body) {
+            if (!lease) return error(409, "move_source_lease_not_exhausted");
+            if (!await this.drainStorage()) return error(503, "account_storage_busy");
+            response = await writeRecoveryForwarding(this.ctx.storage, this.env.ACCOUNT_DB, this.env.SECURITY_CONTROL, lease, body, lifetime, closeRouting);
+          } else {
+            const fence = await sourceFence(this.env.ACCOUNT_DB, accountId);
+            if (!fence || fence.account_anchor !== anchor || fence.source_origin !== origin ||
+                lease === null || (lease && lease.location_digest !== fence.location_digest)) return error(409, "move_source_not_frozen");
+            response = await writeForwarding(this.ctx.storage, this.env.SECURITY_CONTROL, accountId, fence, body, lifetime,
+              this.activationScope()?.inboxGeneration, !!lease, closeRouting);
+          }
+          if (response.ok) {
+            const expiresAt = scheduleForwardingCleanup(this.ctx.storage, Date.now());
+            if (expiresAt !== null) await this.ctx.storage.setAlarm(expiresAt);
+          }
+          return response;
+        }
+        case "move-source-storage":
+          if (!await this.sourceExportAvailable(leaseScope)) return error(409, "move_source_storage_unavailable");
+          return this.queueStorage(endpoint, restoreGeneration, (guard) => sourceMoveStorage(this.env.ACCOUNT_DB, this.env.SECURITY_CONTROL, accountId, actor, body, guard,
+            (fence, after) => this.sourceRoutingPage(fence, after)));
+        case "move-source-manifest":
+          if (!await this.sourceExportAvailable(leaseScope)) return error(409, "move_source_storage_unavailable");
+          return sourceMoveManifest(this.env.ACCOUNT_DB, this.env.SECURITY_CONTROL, { account: anchor, accountId, actor, origin }, body,
+            fence => this.sourceRoutingCount(fence), () => this.usable(this.state(), Date.now()) && !!this.endpoint(actor)?.relay_enabled);
+        case "state-write": {
+          const lease = await this.leaseMutationGate(leaseScope);
+          if (lease === null) return error(409, "relay_write_lease_required");
+          return this.queueStorage(endpoint, restoreGeneration, (guard) =>
+            writeState(this.env.ACCOUNT_DB, this.env.SECURITY_CONTROL, accountId, body, guard, lease, restoreGeneration));
+        }
+        case "inbox-enqueue": {
+          const lease = await this.leaseMutationGate(leaseScope);
+          if (lease === null) return error(409, "relay_write_lease_required");
+          return this.queueStorage(endpoint, restoreGeneration, (guard) => enqueueOperation({ ...inbox, lease }, body, Date.now(), (id) => {
+            const target = this.endpoint(id);
+            return target?.kind === "server" && !!target.relay_enabled;
+          }, (id) => {
+            const issuer = this.endpoint(id);
+            return issuer?.kind === "client" && !issuer.relay_enabled;
+          }, guard));
+        }
+        case "inbox-list":
+          if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
+          if (await this.leaseMutationGate(leaseScope) === null) return error(409, "relay_write_lease_required");
+          return this.queueStorage(endpoint, restoreGeneration, (guard) =>
+            listOperations(inbox, body, Date.now(), (id) => !!this.endpoint(id)?.relay_enabled, guard));
+        case "inbox-ack": {
+          if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
+          const lease = await this.leaseMutationGate(leaseScope);
+          const fenced = await sourceFence(this.env.ACCOUNT_DB, accountId) !== null;
+          if (fenced && lease === false) return error(409, "move_source_fenced");
+          return this.queueStorage(endpoint, restoreGeneration, (guard) =>
+            acknowledgeOperation({ ...inbox, lease: lease ?? undefined }, body, guard, lease !== null && !fenced));
+        }
       }
+    }).catch(cause => {
+      if (cause instanceof RelayRequestError) return error(cause.status, cause.code);
+      throw cause;
     });
+    return decision instanceof Response ? decision : decision.response;
   }
 
-  private async admit(body: Record<string, unknown>): Promise<Response> {
+  private sourceRoutingCheckpoint(fence: SourceFence) {
+    const projection = this.routingProjection();
+    if (projection && projection.location_digest === fence.location_digest &&
+        projection.sequence === fence.membership_sequence && projection.digest === fence.membership_head) return projection;
+  }
+
+  private sourceRoutingCount(fence: SourceFence): number | undefined {
+    if (!this.sourceRoutingCheckpoint(fence)) return undefined;
+    return this.sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM endpoints
+      WHERE NOT EXISTS(SELECT 1 FROM canonical_routing_tombstones WHERE endpoint_id = endpoints.id)`).one().count;
+  }
+
+  private sourceRoutingPage(fence: SourceFence, after?: string): Response {
+    if (after !== undefined && !endpointId(after)) return error(400, "invalid_source_move_storage_cursor");
+    const projection = this.sourceRoutingCheckpoint(fence);
+    if (!projection) return error(409, "source_move_routing_checkpoint_mismatch");
+    const limit = 64;
+    const entries = this.sql.exec<{ id: string; kind: "client" | "server" | null; relay_enabled: number | null;
+      revision: number | null; signing_key: string | null; tombstone: number }>(
+      `WITH identities AS (SELECT id FROM endpoints UNION SELECT endpoint_id AS id FROM canonical_routing_tombstones)
+       SELECT i.id, e.kind, e.relay_enabled, e.revision, e.signing_key, (t.endpoint_id IS NOT NULL) AS tombstone
+       FROM identities i LEFT JOIN endpoints e ON e.id = i.id
+       LEFT JOIN canonical_routing_tombstones t ON t.endpoint_id = i.id
+       WHERE i.id > ? ORDER BY i.id LIMIT ?`, after ?? "", limit + 1,
+    ).toArray();
+    const page = entries.slice(0, limit);
+    const records = page.flatMap(entry => !entry.tombstone && entry.kind && entry.signing_key && entry.revision !== null
+      ? [{ endpointId: entry.id, kind: entry.kind, relayEnabled: !!entry.relay_enabled, revision: entry.revision, signingKey: entry.signing_key }]
+      : []);
+    return json({ checkpoint: { locationDigest: projection.location_digest, locationSequence: projection.location_sequence,
+      membershipDigest: projection.digest, membershipSequence: projection.sequence }, records,
+      tombstones: page.filter(entry => entry.tombstone).map(entry => entry.id), version: 1,
+      next: entries.length > limit ? page.at(-1)?.id ?? null : null });
+  }
+
+  private async approvalWriteLease(scope: WriteLeaseScope, body: Record<string, unknown>): Promise<WriteLeaseGate> {
+    if (body.operation === "inspect" || body.operation === "receive") return false;
+    const lease = await this.leaseMutationGate(scope);
+    if (lease && await sourceFence(this.env.ACCOUNT_DB, scope.accountId)) throw new RelayRequestError(409, "move_source_fenced");
+    return lease;
+  }
+
+  private async admit(body: Record<string, unknown>, lease: WriteLeaseGate): Promise<Response> {
     const id = body.targetEndpointId;
     const key = body.signingKey;
     const kind = body.kind;
@@ -244,16 +966,101 @@ export class AccountRouter extends DurableObject<Env> {
         (kind !== "client" && kind !== "server") || typeof enabled !== "boolean" || (kind === "client" && !enabled)) {
       return error(400, "invalid_admission");
     }
+    if (this.routingTombstoned(id)) return error(409, "endpoint_revoked");
     const existing = this.endpoint(id);
     if (existing) {
       if (existing.kind === "client" && !existing.relay_enabled) return error(409, "endpoint_revoked");
       if (existing.kind !== kind || existing.signing_key !== key) return error(409, "endpoint_already_admitted");
       return json({ endpointId: id });
     }
-    this.sql.exec(
-      "INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, ?, ?)", id, key, kind, Number(enabled),
-    );
+    this.ctx.storage.transactionSync(() => {
+      this.assertWriteLease(lease);
+      this.sql.exec(
+        "INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, ?, ?)", id, key, kind, Number(enabled),
+      );
+    });
     return json({ endpointId: id }, 201);
+  }
+
+  private async projectRoutingRemovals(body: Record<string, unknown>, anchor: string, origin: string, accountId: string) {
+    const founderKey = this.founderKey();
+    const verified = founderKey && await verifyRoutingRemovalPage(body, {
+      anchor, founderKey, origin, accountId, location: this.expectedRoutingLocation(),
+    });
+    if (!verified) return error(401, "endpoint_proof_invalid");
+
+    const { page, locationDigest, locationSequence } = verified;
+    const saved = this.routingProjection();
+    if (saved && (saved.location_digest !== locationDigest || saved.location_sequence !== locationSequence)) {
+      return error(409, "canonical_routing_location_mismatch");
+    }
+    const checkpoint = saved ? { sequence: saved.sequence, digest: saved.digest } : { sequence: 0, digest: anchor };
+    if (!page || (page.through.sequence === checkpoint.sequence && page.through.digest === checkpoint.digest)) {
+      if (!saved) {
+        this.sql.exec("INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)",
+          locationDigest, locationSequence, checkpoint.sequence, checkpoint.digest);
+      }
+      return json({ checkpoint });
+    }
+    if (page.after.sequence !== checkpoint.sequence || page.after.digest !== checkpoint.digest) {
+      return json({ error: "canonical_routing_checkpoint_mismatch", checkpoint }, 409);
+    }
+
+    const removed = new Set(page.removals.map(({ endpointId }) => endpointId));
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(`INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET sequence = excluded.sequence, digest = excluded.digest`,
+        locationDigest, locationSequence, page.through.sequence, page.through.digest);
+      for (const id of removed) {
+        this.sql.exec("INSERT OR IGNORE INTO canonical_routing_tombstones VALUES (?)", id);
+        this.sql.exec("UPDATE endpoints SET relay_enabled = 0 WHERE id = ?", id);
+        this.sql.exec("DELETE FROM endpoint_challenges WHERE endpoint_id = ?", id);
+        this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", id);
+      }
+    });
+    for (const id of removed) this.closeSockets(this.ctx.getWebSockets(id), "endpoint access revoked");
+    return json({ checkpoint: page.through });
+  }
+
+  private admitCanonicalRoute(route: VerifiedRoutingAuthorization, key: string, attempt: AdmissionAttempt, lease: WriteLeaseGate): Response {
+    const projection = this.routingProjection();
+    if (!projection || projection.location_digest !== route.locationDigest ||
+        projection.location_sequence !== route.locationSequence) return error(409, "canonical_routing_checkpoint_mismatch");
+
+    const existing = this.endpoint(route.endpointId);
+    const matchesEndpoint = existing?.kind === route.role && existing.signing_key === key;
+    if (attempt.alreadyUsed) {
+      const receipt = this.sql.exec<{ payload_digest: string; signature: string; status: number }>(
+        "SELECT payload_digest, signature, status FROM canonical_admission_receipts WHERE nonce = ? AND expires_at > ?",
+        attempt.nonce, Date.now(),
+      ).toArray()[0];
+      if (!matchesEndpoint || !receipt || receipt.payload_digest !== attempt.payloadDigest || receipt.signature !== attempt.signature) {
+        return error(401, "endpoint_proof_invalid");
+      }
+      return json({ endpointId: route.endpointId }, receipt.status);
+    }
+
+    if (projection.sequence !== route.membershipSequence || projection.digest !== route.membershipHead) {
+      return error(409, "canonical_routing_checkpoint_mismatch");
+    }
+    if (existing && !matchesEndpoint) return error(409, "endpoint_already_admitted");
+    const status = existing ? 200 : 201;
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.assertWriteLease(lease);
+      if (!existing) this.sql.exec("INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, ?, ?)",
+        route.endpointId, key, route.role, Number(route.role === "client"));
+      if (existing && route.role === "client" && this.activationScope()) {
+        this.sql.exec("UPDATE endpoints SET relay_enabled = 1 WHERE id = ?", route.endpointId);
+      }
+      this.sql.exec("DELETE FROM endpoint_challenges WHERE expires_at <= ? OR nonce = ?", now, attempt.nonce);
+      this.sql.exec("DELETE FROM used_endpoint_challenges WHERE expires_at <= ?", now);
+      this.sql.exec("DELETE FROM canonical_admission_receipts WHERE expires_at <= ?", now);
+      this.sql.exec("INSERT INTO used_endpoint_challenges VALUES (?, ?)", attempt.nonce, attempt.expiresAt);
+      this.sql.exec("INSERT INTO canonical_admission_receipts VALUES (?, ?, ?, ?, ?)",
+        attempt.nonce, attempt.payloadDigest, attempt.signature, status, attempt.expiresAt);
+    });
+    return json({ endpointId: route.endpointId }, status);
   }
 
   private revoke(approver: string, body: Record<string, unknown>): Response {
@@ -270,11 +1077,11 @@ export class AccountRouter extends DurableObject<Env> {
     return json({ endpointId: id });
   }
 
-  private async createTicket(id: string, now: number): Promise<Response> {
+  private async createTicket(id: string, now: number, restoreGeneration: string | null): Promise<Response> {
     this.sql.exec("DELETE FROM connect_tickets WHERE expires_at <= ?", now);
     const ticket = randomToken();
     const expiresAt = now + challengeLifetime;
-    const hash = await sha256(utf8(ticket));
+    const hash = await this.connectTicketHash(ticket, restoreGeneration);
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", id);
       this.sql.exec("INSERT INTO connect_tickets VALUES (?, ?, ?)", hash, id, expiresAt);
@@ -282,7 +1089,14 @@ export class AccountRouter extends DurableObject<Env> {
     return json({ ticket, expiresAt });
   }
 
-  private async relaySetting(endpoint: Endpoint, body: Record<string, unknown>, state: State, now: number): Promise<Response> {
+  private connectTicketHash(ticket: string, restoreGeneration: string | null) {
+    return sha256(utf8(restoreGeneration === null ? ticket : restoreGeneration + "\0" + ticket));
+  }
+
+  private async relaySetting(
+    endpoint: Endpoint, body: Record<string, unknown>, state: State, now: number, proofExpiresAt: number,
+    receiptSocket?: WebSocket, lease: WriteLeaseGate = false,
+  ): Promise<Response> {
     const revision = body.revision;
     const enabled = body.enabled;
     if (endpoint.kind !== "server" || typeof revision !== "number" || !Number.isSafeInteger(revision) ||
@@ -295,19 +1109,34 @@ export class AccountRouter extends DurableObject<Env> {
     const startsGrace = !enabled && !!endpoint.relay_enabled && remaining === 0;
     const graceDeadline = startsGrace ? now + optOutGrace : state.grace_deadline;
     await this.schedule(now, graceDeadline);
-    this.ctx.storage.transactionSync(() => {
+    const applied = this.ctx.storage.transactionSync(() => {
+      const committedAt = Date.now();
+      if (committedAt >= proofExpiresAt || !this.usable(this.state(), committedAt)) return false;
+      if (enabled) this.assertWriteLease(lease);
       this.sql.exec("UPDATE endpoints SET relay_enabled = ?, revision = ? WHERE id = ?", Number(enabled), revision, endpoint.id);
       this.sql.exec(
         "UPDATE account_state SET last_contact = max(last_contact, ?), grace_deadline = ? WHERE singleton = 1",
         now, graceDeadline,
       );
       if (!enabled) this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", endpoint.id);
+      return true;
     });
-    if (!enabled) this.closeSockets(this.ctx.getWebSockets(endpoint.id), "relay access disabled");
+    if (!applied) return error(401, "endpoint_unauthorized");
+    if (!enabled) {
+      try {
+        if (receiptSocket?.readyState === WebSocket.OPEN) {
+          receiptSocket.send(JSON.stringify({ relaySetting: { revision, enabled } }));
+        }
+      } finally {
+        this.closeSockets(this.ctx.getWebSockets(endpoint.id), "relay access disabled");
+      }
+    }
     return json({ revision, enabled, graceDeadline });
   }
 
   suspend(suspended: boolean): Promise<Response> {
+    if (this.pendingSuspensions >= maxQueuedSuspensions) return Promise.resolve(error(503, "account_busy"));
+    this.pendingSuspensions++;
     return this.serialize(async () => {
       if (suspended) {
         await this.ctx.storage.delete("endpoint-challenge-key");
@@ -320,25 +1149,35 @@ export class AccountRouter extends DurableObject<Env> {
           this.sql.exec("DELETE FROM connect_tickets");
         }
       });
-      if (suspended) this.closeSockets(this.ctx.getWebSockets(), "relay access suspended");
+      if (suspended) {
+        this.suspensionGeneration++;
+        this.closeSockets(this.ctx.getWebSockets(), "relay access suspended");
+      }
       return json({ suspended });
-    });
+    }).finally(() => { this.pendingSuspensions--; });
   }
 
   override fetch(request: Request): Promise<Response> {
-    return this.serialize(async () => {
+    return this.serializeRequest(async () => {
       const ticket = bearer(request);
       if (!canonicalBase64(ticket, 32)) return error(401, "connect_ticket_invalid");
-      const hash = await sha256(utf8(ticket));
+      const restore = await readyRestoreGate(this.leaseStore());
+      if (!restore) return error(503, "relay_restore_unavailable");
+      const hash = await this.connectTicketHash(ticket, restore.generation);
       const now = Date.now();
       const state = this.state();
-      if (!this.usable(state, now)) return error(401, "endpoint_unauthorized");
+      if (hasMovedSource(this.ctx.storage) || this.activationScope()?.inboxGeneration ||
+          !this.usable(state, now) || !await this.activatedLocationAvailable()) {
+        return error(401, "endpoint_unauthorized");
+      }
       const reservation = this.sql.exec<ConnectTicket>(
         "SELECT endpoint_id, expires_at FROM connect_tickets WHERE token_hash = ?", hash,
       ).toArray()[0];
       if (!reservation || reservation.expires_at <= now || !this.endpoint(reservation.endpoint_id)?.relay_enabled) {
         return error(401, "connect_ticket_invalid");
       }
+      const accountId = new URL(request.url).pathname.split("/")[3];
+      if (accountId && await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) return error(401, "endpoint_unauthorized");
       const existing = this.ctx.getWebSockets(reservation.endpoint_id);
       if (this.ctx.getWebSockets().length >= maxSockets || existing.length >= 2) {
         return error(503, "simultaneous_connection_limit");
@@ -366,6 +1205,24 @@ export class AccountRouter extends DurableObject<Env> {
       this.closeSockets([webSocket], "relay frame too large", 4400);
       return;
     }
+    if (webSocket.readyState !== WebSocket.OPEN) return;
+    const control = typeof message === "string";
+    const queuedControls = this.pendingControls.get(webSocket) ?? 0;
+    if (control && queuedControls >= maxQueuedControlsPerSocket) {
+      this.closeSockets([webSocket], "relay control queue full", 4429);
+      return;
+    }
+    if (!control && this.pendingFrames >= maxQueuedFrames) {
+      const socket: Socket = webSocket.deserializeAttachment();
+      if (socket.flowControl && socket.authenticatedAt !== null && message.byteLength > 32) {
+        webSocket.send(JSON.stringify({ deferred: bytesId(new Uint8Array(message, 0, 32)) }));
+      } else {
+        this.closeSockets([webSocket], "relay frame queue full", 4429);
+      }
+      return;
+    }
+    if (control) this.pendingControls.set(webSocket, queuedControls + 1);
+    else this.pendingFrames++;
     try {
       await this.serialize(async () => {
         if (webSocket.readyState !== WebSocket.OPEN) return;
@@ -373,7 +1230,7 @@ export class AccountRouter extends DurableObject<Env> {
         const endpoint = this.endpoint(socket.endpointId);
         const now = Date.now();
         const state = this.state();
-        if (!endpoint?.relay_enabled || !state.anchor || !this.usable(state, now) ||
+        if (hasMovedSource(this.ctx.storage) || !endpoint?.relay_enabled || !state.anchor || !this.usable(state, now) ||
             now - (socket.authenticatedAt ?? socket.openedAt) >= leaseDuration) {
           webSocket.close(4403, "relay access denied");
           return;
@@ -386,11 +1243,50 @@ export class AccountRouter extends DurableObject<Env> {
       });
     } catch {
       this.closeSockets([webSocket], "relay frame rejected", 4400);
+    } finally {
+      if (control) this.pendingControls.set(webSocket, (this.pendingControls.get(webSocket) ?? 1) - 1);
+      else this.pendingFrames--;
     }
+  }
+
+  private async socketOptOut(socket: WebSocket, frame: Socket, endpoint: Endpoint, body: Record<string, unknown>,
+      anchor: string) {
+    const { nonce, proof, relaySetting } = body;
+    if (Object.keys(body).length !== 3 || !frame.previousProof || nonce !== frame.previousProof.nonce ||
+        !canonicalBase64(proof, 64) || frame.authenticatedAt === null || endpoint.kind !== "server" ||
+        !relaySetting || typeof relaySetting !== "object" || Array.isArray(relaySetting)) {
+      socket.close(4401, "relay setting proof rejected");
+      return;
+    }
+    const { endpointId: target, revision, enabled } = relaySetting as Record<string, unknown>;
+    if (Object.keys(relaySetting).length !== 3 || target !== endpoint.id || enabled !== false ||
+        typeof revision !== "number" || !Number.isSafeInteger(revision) || revision <= endpoint.revision ||
+        !await verifyProof(this.env.RELAY_ORIGIN, anchor, endpoint.id, "relay-setting", nonce,
+          utf8(JSON.stringify({ endpointId: target, revision, enabled })), endpoint.signing_key, proof)) {
+      socket.close(4401, "relay setting proof rejected");
+      return;
+    }
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    const state = this.state();
+    if (!this.usable(state, now) || now - frame.authenticatedAt >= leaseDuration) {
+      socket.close(4403, "relay access expired");
+      return;
+    }
+    // The nonce authenticates only this connection and admits at most one setting action.
+    delete frame.previousProof;
+    socket.serializeAttachment(frame);
+    const response = await this.relaySetting(endpoint, { revision, enabled }, state, now,
+      frame.authenticatedAt + leaseDuration, socket);
+    if (!response.ok) this.closeSockets([socket], "relay access expired");
   }
 
   private async controlFrame(socket: WebSocket, frame: Socket, endpoint: Endpoint, message: string, anchor: string, now: number) {
     const body = parseObject(utf8(message));
+    if (Object.hasOwn(body, "relaySetting")) {
+      await this.socketOptOut(socket, frame, endpoint, body, anchor);
+      return;
+    }
     if (canonicalBase64(body.ack, 16) && frame.pending[0]?.token === body.ack) {
       frame.pending.shift();
       socket.serializeAttachment(frame);
@@ -502,7 +1398,18 @@ export class AccountRouter extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.serialize(async () => {
+      if (!await readyRestoreGate(this.leaseStore())) {
+        this.sql.exec("DELETE FROM connect_tickets");
+        this.closeSockets(this.ctx.getWebSockets(), "relay restore paused");
+        return;
+      }
       const now = Date.now();
+      if (hasMovedSource(this.ctx.storage)) {
+        const forwardingExpiry = scheduleForwardingCleanup(this.ctx.storage, now);
+        if (forwardingExpiry !== null) await this.ctx.storage.setAlarm(forwardingExpiry);
+        return;
+      }
+      if (await purgeMoveReservationPartition(this.ctx.storage, now)) return;
       const state = this.state();
       const deadline = Math.min(state.grace_deadline ?? Number.POSITIVE_INFINITY, (state.last_contact ?? now) + inactivity);
       if (now >= deadline) {

@@ -256,6 +256,16 @@ impl Shell {
             command.pre_exec(|| {
                 check(libc::setsid())?;
                 check(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY.into(), 0))?;
+                #[cfg(target_os = "macos")]
+                {
+                    // XNU can discard unread output when a fast child closes its last
+                    // slave descriptor. A controlling-terminal reference makes exit
+                    // drain that output while the owner polls the nonblocking master.
+                    let tty = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                    if tty >= 0 {
+                        libc::close(tty);
+                    }
+                }
                 Ok(())
             });
         }

@@ -820,6 +820,8 @@ final class CompanionServices {
         case .authenticationRequired: "authentication_required"
         case .authenticationRevoked: "authentication_revoked"
         case .disconnected: "disconnected"
+        case .connectionInUse: "connection_in_use"
+        case .sessionUnavailable: "session_unavailable"
         case .offline: "offline"
         case .timedOut: "timed_out"
         case .unsafeRedirect: "unsafe_redirect"
