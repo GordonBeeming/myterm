@@ -322,7 +322,7 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             markPendingRedraw()
             return
         }
-        guard let terminalView = terminalView else {
+        guard let terminalView = terminalView, terminalView.metalDrawAllowed else {
             frameSemaphore.signal()
             return
         }
@@ -2706,6 +2706,14 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
                 cursorBlinkOn = true
                 cursorBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
                     guard let self = self, let view = self.view else {
+                        return
+                    }
+                    // Hidden or inside a synchronized window: stop ticking. The
+                    // next permitted draw restarts the timer.
+                    guard self.terminalView?.metalDrawAllowed == true else {
+                        self.cursorBlinkTimer?.invalidate()
+                        self.cursorBlinkTimer = nil
+                        self.cursorBlinkOn = true
                         return
                     }
                     self.cursorBlinkOn.toggle()

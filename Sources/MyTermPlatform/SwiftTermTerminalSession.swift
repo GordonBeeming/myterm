@@ -1819,6 +1819,9 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        // Background workspaces restore terminals that no window shows yet; they
+        // must not paint until one does.
+        startDisplayHidden()
         installKeyEventMonitor()
         applyDefaultCaretColors()
         installAgentActivityHandler()

@@ -87,17 +87,22 @@ extension TerminalView {
         guard changed else { return }
 
         if !visible {
-            // A frame that was already requested will find the view hidden and
-            // settle itself, but the display link is dropped on a window change,
-            // so release the gate here or later requests would coalesce into a
+            // Anything outstanding becomes debt: a requested frame, an armed
+            // watchdog (feed during a synchronized window arms one without
+            // requesting a frame), or an open synchronized window itself. The
+            // gate is released too, because the display link is dropped on a
+            // window change and later requests would otherwise coalesce into a
             // frame that never comes.
-            if pendingDisplay {
-                pendingDisplay = false
+            let hadDebt = isDisplayRequestPending
+                || isDisplayStallWatchdogArmed
+                || terminal.synchronizedOutputActive
+            consumeDisplayRequest()
+            disarmDisplayStallWatchdog()
+            if hadDebt {
                 displayVisibilityLock.lock()
                 displayOwedWhileHidden = true
                 displayVisibilityLock.unlock()
             }
-            disarmDisplayStallWatchdog()
             return
         }
 
@@ -130,8 +135,6 @@ extension TerminalView {
     /// Called whenever the view moves to a different window (or none).
     func observeWindowVisibility() {
         stopObservingWindowVisibility()
-        // The link is bound to the screen of the window it was created in.
-        tearDownDisplayLink()
 
         if let window {
             let center = NotificationCenter.default
@@ -147,6 +150,30 @@ extension TerminalView {
             }
         }
         refreshDisplayVisibility()
+        // The link is bound to the screen of the window it was created in.
+        resetDisplayLink()
+    }
+
+    /// Drops the display link and, when a frame was riding on it and the view is
+    /// still visible (a move from one visible window to another never passes
+    /// through hidden), requests that frame again on the new link.
+    func resetDisplayLink() {
+        let hadLink = displayLinkDriver != nil
+        tearDownDisplayLink()
+        if hadLink, isDisplayRequestPending, isDisplayVisible {
+            scheduleDisplayFrame()
+        }
+    }
+
+    /// For views whose lifetime starts before any window: MyTerm restores
+    /// terminals for background workspaces that are not shown yet. The view
+    /// reports hidden, so output paints nothing, until it is first attached to
+    /// a visible window, which then settles the debt in one repaint.
+    public func startDisplayHidden() {
+        setDisplayVisible(false)
+        displayVisibilityLock.lock()
+        displayOwedWhileHidden = true
+        displayVisibilityLock.unlock()
     }
 
     func stopObservingWindowVisibility() {
@@ -196,9 +223,9 @@ extension TerminalView {
     func runScheduledDisplay() {
         // Another path (a keystroke echo, a stall recovery) may already have
         // painted and released the gate.
-        guard pendingDisplay else { return }
+        guard isDisplayRequestPending else { return }
         if deferDisplayIfHidden() {
-            pendingDisplay = false
+            consumeDisplayRequest()
             return
         }
         updateDisplay()

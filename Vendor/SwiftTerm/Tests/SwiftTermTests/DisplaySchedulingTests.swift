@@ -118,5 +118,80 @@ final class DisplaySchedulingTests {
         #expect(view.terminal.getUpdateRange() != nil)
         #expect(view.displayOwedWhileHidden)
     }
+
+    @Test func testMovingBetweenVisibleWindowsRequeuesTheOutstandingFrame() {
+        let view = makeView()
+        var frames = 0
+        view.displayFrameScheduler = { _ in frames += 1 }
+        output(view, "queued\r\n")
+        #expect(frames == 1)
+        // Stands in for the display link bound to the old window.
+        view.displayLinkDriver = NSObject()
+
+        view.resetDisplayLink()
+
+        #expect(view.displayLinkDriver == nil)
+        #expect(frames == 2)
+        #expect(view.pendingDisplay)
+    }
+
+    @Test func testHidingDuringASynchronizedWindowKeepsTheDebtAndRearmsOnReveal() {
+        let view = makeView()
+        let esc = "\u{1b}"
+        view.terminal.feed(text: "\(esc)[?2026h")
+        // Output inside the window arms the watchdog without requesting a frame.
+        output(view, "held\r\n")
+        #expect(view.displayStallArmed)
+        #expect(!view.pendingDisplay)
+
+        view.setDisplayVisible(false)
+        #expect(!view.displayStallArmed)
+        #expect(view.displayOwedWhileHidden)
+
+        view.setDisplayVisible(true)
+        #expect(view.terminal.synchronizedOutputActive)
+        #expect(view.displayStallArmed)
+        view.terminal.feed(text: "\(esc)[?2026l")
+    }
+
+    @Test func testOutputArrivingDuringAFrameGetsItsOwnFrame() {
+        let view = makeView()
+        var frames: [() -> Void] = []
+        view.displayFrameScheduler = { frames.append($0) }
+        output(view, "one\r\n")
+        #expect(frames.count == 1)
+
+        // The frame has started (request consumed) when more output lands.
+        view.consumeDisplayRequest()
+        output(view, "two\r\n")
+
+        #expect(frames.count == 2)
+    }
+
+    @Test func testAViewStartedHiddenPaintsNothingUntilItIsRevealed() {
+        let view = makeView()
+        var frames = 0
+        view.displayFrameScheduler = { _ in frames += 1 }
+        view.startDisplayHidden()
+
+        output(view, "background\r\n")
+        #expect(frames == 0)
+        #expect(view.terminal.getUpdateRange() != nil)
+
+        view.setDisplayVisible(true)
+        #expect(view.terminal.getUpdateRange() == nil)
+    }
+
+    @Test func testMetalMayNotDrawWhileHiddenOrSynchronized() {
+        let view = makeView()
+        #expect(view.metalDrawAllowed)
+        view.setDisplayVisible(false)
+        #expect(!view.metalDrawAllowed)
+        #expect(view.displayOwedWhileHidden)
+        view.setDisplayVisible(true)
+        view.terminal.feed(text: "\u{1b}[?2026h")
+        #expect(!view.metalDrawAllowed)
+        view.terminal.feed(text: "\u{1b}[?2026l")
+    }
 }
 #endif
