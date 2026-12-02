@@ -139,6 +139,26 @@ final class AgentAttentionTests: XCTestCase {
         _ = frontTabID
     }
 
+    func testABackgroundWorkspaceSwitchLeavesTheRowLitUntilMyTermIsInFront() throws {
+        let harness = try makeHarness()
+        let model = harness.model
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.orderedGroups.first)
+        let hiddenTabID = group.selectedTabID
+        model.createTerminalTab()
+        model.createWorkspace()
+        harness.record(.finished, workspaceID: workspace.id, tabGroupID: group.id, tabID: hiddenTabID)
+
+        harness.isApplicationActive = false
+        model.selectWorkspace(workspace.id)
+        XCTAssertEqual(model.agentAttention(forWorkspace: workspace.id), .finished, "nobody has seen the row yet")
+
+        harness.isApplicationActive = true
+        model.markVisibleTabsAsRead()
+        XCTAssertNil(model.agentAttention(forWorkspace: workspace.id), "coming to MyTerm shows it")
+        XCTAssertEqual(model.agentAttention(forTab: hiddenTabID), .finished)
+    }
+
     func testReplayedFinishedStateDoesNotRelightAnOpenedRow() throws {
         let harness = try makeHarness()
         let model = harness.model

@@ -242,6 +242,16 @@ final class AgentReportFilterTests: XCTestCase {
                        "third", "so does a session start")
     }
 
+    func testASessionStartFromTheSameConversationDoesNotEndAnObservedTurn() {
+        var filter = AgentReportFilter()
+        XCTAssertNotNil(filter.process(snapshot(.working, 1, at: 1, starts: true)))
+        XCTAssertNil(filter.process(.init(agent: "claude", activity: .ready, sessionID: "session", capturedAt: 2)),
+                     "compaction restarts the session hooks while Claude keeps working")
+        XCTAssertEqual(filter.process(snapshot(.awaitingInput, 2, at: 3))?.activity, .awaitingInput, "the turn is still observed")
+        XCTAssertEqual(filter.process(.init(agent: "claude", activity: .ready, sessionID: "cleared", capturedAt: 4))?.sessionID,
+                       "cleared", "another conversation still starts")
+    }
+
     func testAnotherConversationsSnapshotStartsItsOwnTurn() {
         var filter = AgentReportFilter()
         _ = filter.process(snapshot(.working, 1, at: 1, starts: true))

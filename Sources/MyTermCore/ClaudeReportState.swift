@@ -84,6 +84,10 @@ struct ClaudeReportState: Sendable {
                 return show(report)
             case .working where !report.beginsTurn:
                 return nil
+            case .ready where sameSession:
+                // The same conversation's SessionStart mid-turn (compaction does this) doesn't
+                // stop Claude working; the turn's own end still comes from the mod.
+                return nil
             case .working, .ready, .exited:
                 break
             }

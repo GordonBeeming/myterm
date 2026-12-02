@@ -103,6 +103,8 @@ extension AppModel {
         for group in workspace.orderedGroups where isPaneOnScreen(group.id, in: workspaceID) {
             markAsRead(tabID: group.selectedTabID)
         }
+        // The row has only been seen when MyTerm is in front. Coming to the front runs this again.
+        guard isApplicationActive() else { return }
         var rowChanged = false
         for tab in workspace.allTabs where agentAttention[tab.id] == .finished {
             if rowAcknowledgedFinishedTabs.insert(tab.id).inserted { rowChanged = true }
