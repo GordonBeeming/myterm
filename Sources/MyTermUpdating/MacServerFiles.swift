@@ -83,6 +83,41 @@ enum MacServerFiles {
             throw MacServerError("The installed tool has unsafe permissions. Run repair --action payload.")
         }
         if owner == 0 { try requireNoACL(url) }
+        guard MacServerProvenance.isBundledServer(url) else { return }
+        // Inside the server bundle the executable is only as trustworthy as every directory above it.
+        var directory = url.deletingLastPathComponent()
+        for _ in 0..<3 {
+            let info = try check(directory, owner: owner, type: S_IFDIR, forbidden: 0o777 & ~mode)
+            guard info.st_mode & 0o7777 == mode, owner != 0 || info.st_gid == 0 else {
+                throw MacServerError("The installed server bundle has unsafe permissions. Run repair --action payload.")
+            }
+            if owner == 0 { try requireNoACL(directory) }
+            directory.deleteLastPathComponent()
+        }
+    }
+
+    /// Copy a signed bundle without owner, ACLs or extended attributes from the source, so a
+    /// user-owned app never lends its ownership to a privileged installation. Every entry then
+    /// gets the payload's owner and mode, keeping the executable bit only where the source had it.
+    static func copyBundle(from source: URL, to target: URL, owner: uid_t, group: gid_t, mode: mode_t) throws {
+        try ApplicationUpdate.run("/usr/bin/ditto", ["--noextattr", "--noacl", source.path, target.path])
+        guard let entries = FileManager.default.enumerator(at: target, includingPropertiesForKeys: nil, options: []) else {
+            throw MacServerError("Could not read the copied server bundle.")
+        }
+        for url in [target] + entries.compactMap({ $0 as? URL }) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { throw system("inspect \(url.lastPathComponent)") }
+            let entryMode: mode_t
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR: entryMode = mode
+            case S_IFREG: entryMode = info.st_mode & 0o111 != 0 ? mode : mode & 0o666
+            default: throw MacServerError("The server bundle contains a link or special file.")
+            }
+            if owner != geteuid() || geteuid() == 0, lchown(url.path, owner, group) != 0 {
+                throw system("assign \(url.lastPathComponent) to the server owner")
+            }
+            guard chmod(url.path, entryMode) == 0 else { throw system("set \(url.lastPathComponent) permissions") }
+        }
     }
 
     /// Read bytes into a fresh inode so the source owner, ACLs and extended attributes

@@ -2,6 +2,7 @@
 import Darwin
 import Foundation
 import MyTermContinuity
+import MyTermCore
 import MyTermRemote
 import os
 
@@ -289,11 +290,13 @@ final class LocalRustTerminalConnection: Sendable {
         case checkpointLaunch = 11, checkpointAttach = 12, checkpointApplied = 13
         case stopExisting = 14, readControl = 15
         case capabilities = 16, replayLaunch = 17, replayAttach = 18, resume = 19
+        case permissionStatus = 22
     }
 
     private enum Reply: UInt8 {
         case ready = 0x81, output, ended, control, controlRejected, checkpointBegin, checkpointChunk, geometry
         case capabilities, sequencedOutput, sequencedGeometry, replayEnd
+        case permissionStatus = 0x90
     }
 
     struct WorkspaceLaunch: Encodable, Sendable {
@@ -402,6 +405,23 @@ final class LocalRustTerminalConnection: Sendable {
             if kind == .ended { throw Self.workspaceFailure(payload) }
             guard kind == .capabilities, payload == capability else {
                 throw LocalRustTerminalError.incompatibleReplay
+            }
+        }
+    }
+
+    /// Asks the session owner for the grant its shells get. One request per connection: the server
+    /// answers and the caller disconnects.
+    func permissionStatus(of permission: SystemPermission, requesting: Bool) async throws -> ServerPermissionAnswer {
+        guard let payload = ServerPermissionAnswer.requestPayload(for: permission, requesting: requesting) else {
+            throw LocalRustTerminalError.invalidMessage
+        }
+        return try await receive { connection in
+            try connection.send(.permissionStatus, bytes: payload)
+            let (kind, reply) = try connection.readFrame()
+            switch kind {
+            case .permissionStatus: return ServerPermissionAnswer.decode(replyPayload: reply, for: permission)
+            case .ended: return ServerPermissionAnswer.decode(replyPayload: Data(), for: permission, endedWith: reply)
+            default: throw LocalRustTerminalError.invalidMessage
             }
         }
     }

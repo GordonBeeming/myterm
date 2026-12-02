@@ -5,12 +5,18 @@ import MyTermUI
 import SwiftUI
 
 struct PermissionsSettingsView: View {
-    @State private var permissions = SystemPermissionController()
+    @State private var permissions: SystemPermissionController
+
+    /// `serverProbe` answers for the server that launches shells. Without one the rows that
+    /// belong to the server read "Not checked" instead of borrowing the app's own grant.
+    init(serverProbe: (any ServerPermissionProbing)?) {
+        _permissions = State(initialValue: SystemPermissionController(serverProbe: serverProbe))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             Group {
-                Text("Permissions apply to every pane. macOS prompts when you request access here or a program asks for it.")
+                Text("Permissions apply to every pane. Accessibility, Screen recording and Automation are granted to the MyTerm server that runs your shells, and macOS prompts when you request access here or a program asks for it.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
             }
@@ -98,7 +104,7 @@ private struct PermissionRow: View {
         switch status {
         case .granted: Theme.success
         case .denied, .restricted: Theme.danger
-        case .notGranted, .notDetermined, .unknown, .informational: Theme.textSecondary
+        case .notGranted, .notDetermined, .unknown, .informational, .restartRequired: Theme.textSecondary
         }
     }
 }

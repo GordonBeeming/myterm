@@ -38,6 +38,14 @@ if [[ "$BUNDLE_ID" == com.gordonbeeming.myterm ]]; then
   verify_runtime_signature "$PERMISSION_APP" "$BUNDLE_ID.server-permissions"
   [[ "$(plutil -extract CFBundleDisplayName raw "$PERMISSION_APP/Contents/Info.plist")" == MyTerm ]]
   [[ "$(plutil -extract LSBackgroundOnly raw "$PERMISSION_APP/Contents/Info.plist")" == true ]]
+  SERVER_APP="$APP_BUNDLE/Contents/Helpers/MyTerm Server.app"
+  SERVER_IN_BUNDLE="$SERVER_APP/Contents/MacOS/myterm-server"
+  verify_runtime_signature "$SERVER_APP" "$BUNDLE_ID.local-terminal"
+  [[ "$(plutil -extract CFBundleIdentifier raw "$SERVER_APP/Contents/Info.plist")" == "$BUNDLE_ID.local-terminal" ]]
+  [[ "$(plutil -extract CFBundleExecutable raw "$SERVER_APP/Contents/Info.plist")" == myterm-server ]]
+  [[ "$(plutil -extract LSBackgroundOnly raw "$SERVER_APP/Contents/Info.plist")" == true ]]
+  # The signature must seal the Info.plist, or macOS would key privacy grants on the path instead.
+  [[ "$(codesign -dv "$SERVER_IN_BUNDLE" 2>&1)" != *"Info.plist=not bound"* ]]
   MANAGER="$APP_BUNDLE/Contents/MacOS/MyTermServerManager"
   MANIFEST="$APP_BUNDLE/Contents/Resources/MyTermServerManifest.json"
   [[ -x "$MANAGER" ]]
@@ -51,6 +59,9 @@ if [[ "$BUNDLE_ID" == com.gordonbeeming.myterm ]]; then
   [[ "$(plutil -extract serverSHA256 raw "$MANIFEST")" == "${server_sha256%% *}" ]]
   manager_sha256="$(/usr/bin/shasum -a 256 "$MANAGER")"
   [[ "$(plutil -extract managerSHA256 raw "$MANIFEST")" == "${manager_sha256%% *}" ]]
+  server_bundle_sha256="$(/usr/bin/shasum -a 256 "$SERVER_IN_BUNDLE")"
+  [[ "$(plutil -extract serverBundleSHA256 raw "$MANIFEST")" == "${server_bundle_sha256%% *}" ]]
+  [[ "$("$SERVER_IN_BUNDLE" --service-capabilities)" == session-owner-v1 ]]
   [[ "$("$SERVER" --service-capabilities)" == session-owner-v1 ]] || {
     echo "The distribution payload must support a supervised session owner." >&2
     exit 1

@@ -2,9 +2,10 @@ import Foundation
 
 /// A macOS privacy permission that programs running inside MyTerm may need.
 ///
-/// macOS checks a pane's child processes against MyTerm as the responsible app, so MyTerm has to
-/// declare the usage string and hardened-runtime entitlement for anything those programs touch,
-/// and a grant made here applies to every program started in a pane.
+/// macOS checks a pane's child processes against the MyTerm server that launched them, not the
+/// app a person clicks in. The usage string and hardened-runtime entitlement for anything those
+/// programs touch are therefore declared on both, and a grant made for the server applies to
+/// every program started in a pane.
 public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
     case microphone
     case camera
@@ -28,6 +29,25 @@ public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
     case inputMonitoring
 
     public var id: String { rawValue }
+
+    /// Permissions whose grant belongs to the server that launches shells. The app can't read
+    /// them for that identity, so the server answers and asks on its own behalf.
+    public var isServerRouted: Bool { serverWireID != nil }
+
+    /// The permission number the app and server use for this permission in a status request.
+    public var serverWireID: UInt8? {
+        switch self {
+        case .accessibility: 1
+        case .screenRecording: 2
+        case .automation: 3
+        default: nil
+        }
+    }
+
+    public init?(serverWireID: UInt8) {
+        guard let match = Self.allCases.first(where: { $0.serverWireID == serverWireID }) else { return nil }
+        self = match
+    }
 
     /// The Bonjour type the local network probe browses. It has to appear in `NSBonjourServices`.
     public static let localNetworkProbeServiceType = "_ssh._tcp"
@@ -239,7 +259,7 @@ public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
         case .prompt:
             switch status {
             case .notDetermined, .notGranted: "Request access"
-            case .granted, .denied, .restricted, .unknown, .informational: nil
+            case .granted, .denied, .restricted, .unknown, .informational, .restartRequired: nil
             }
         case .probe:
             // A probe only prompts the first time, but running it again still reports the current
@@ -248,7 +268,7 @@ public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
             switch status {
             case .unknown, .notDetermined: "Request access"
             case .granted, .denied, .notGranted: "Check Again"
-            case .restricted, .informational: nil
+            case .restricted, .informational, .restartRequired: nil
             }
         case .systemSettingsOnly, .informational:
             nil
@@ -268,6 +288,21 @@ public enum SystemPermissionStatus: Equatable, Sendable {
     case unknown
     /// Nothing to check or request ahead of time.
     case informational
+    /// The running server predates the status request, so its grant can't be read. The app's own
+    /// grant would be a different identity and is never shown in its place.
+    case restartRequired
+
+    /// Maps a state byte in a server's status reply. Nil means the byte is not part of the protocol.
+    public init?(serverWireState state: UInt8) {
+        switch state {
+        case 0: self = .unknown
+        case 1: self = .granted
+        case 2: self = .notGranted
+        case 3: self = .denied
+        case 4: self = .notDetermined
+        default: return nil
+        }
+    }
 
     public var label: String {
         switch self {
@@ -278,6 +313,7 @@ public enum SystemPermissionStatus: Equatable, Sendable {
         case .restricted: "Restricted"
         case .unknown: "Not checked"
         case .informational: "Asks on first use"
+        case .restartRequired: "Unknown — restart required"
         }
     }
 }

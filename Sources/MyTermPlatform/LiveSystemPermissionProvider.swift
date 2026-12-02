@@ -25,7 +25,18 @@ public final class LiveSystemPermissionProvider: SystemPermissionProviding {
     private var locationRequest: LocationAuthorizationRequest?
     private var bluetoothRequest: BluetoothAuthorizationRequest?
 
-    public init() {}
+    /// Answers for Accessibility, Screen Recording and Automation. Without one these read
+    /// "Not checked": the app's own grant is a different identity from the one shells get.
+    private let serverProbe: (any ServerPermissionProbing)?
+
+    public init(serverProbe: (any ServerPermissionProbing)? = nil) {
+        self.serverProbe = serverProbe
+    }
+
+    private func serverStatus(of permission: SystemPermission, requesting: Bool) async -> SystemPermissionStatus {
+        guard let serverProbe else { return .unknown }
+        return await serverProbe.status(of: permission, requesting: requesting).panelStatus
+    }
 
     public func currentStatus(of permission: SystemPermission) async -> SystemPermissionStatus {
         switch permission {
@@ -47,14 +58,10 @@ public final class LiveSystemPermissionProvider: SystemPermissionProviding {
             Self.status(from: CLLocationManager().authorizationStatus)
         case .speechRecognition:
             Self.status(from: SFSpeechRecognizer.authorizationStatus())
-        case .automation:
-            await Self.automationStatus(askUserIfNeeded: false)
+        case .automation, .accessibility, .screenRecording:
+            await serverStatus(of: permission, requesting: false)
         case .fullDiskAccess:
             await Self.fullDiskAccessStatus()
-        case .accessibility:
-            AXIsProcessTrusted() ? .granted : .notGranted
-        case .screenRecording:
-            CGPreflightScreenCaptureAccess() ? .granted : .notGranted
         case .inputMonitoring:
             Self.status(from: IOHIDCheckAccess(kIOHIDRequestTypeListenEvent))
         case .desktopFolder, .documentsFolder, .downloadsFolder, .localNetwork:
@@ -99,13 +106,11 @@ public final class LiveSystemPermissionProvider: SystemPermissionProviding {
             }
         case .automation:
             return await requestAutomation()
-        case .accessibility:
-            // The prompt only points at System Settings; the toggle there is the actual grant,
+        case .accessibility, .screenRecording:
+            // The server asks as itself, so the prompt and the resulting grant belong to the
+            // identity shells run under. The toggle in System Settings is the actual grant,
             // which the next refresh picks up when MyTerm becomes active again.
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-        case .screenRecording:
-            _ = CGRequestScreenCaptureAccess()
+            return await serverStatus(of: permission, requesting: true)
         case .inputMonitoring:
             _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         case .desktopFolder:
@@ -165,46 +170,9 @@ public final class LiveSystemPermissionProvider: SystemPermissionProviding {
             Self.logger.error("Could not launch System Events: \(error.localizedDescription, privacy: .public)")
             return .unknown
         }
-        return await Self.automationStatus(askUserIfNeeded: true)
-    }
-
-    /// Runs off the main actor because asking blocks until the user answers the prompt.
-    private nonisolated static func automationStatus(askUserIfNeeded: Bool) async -> SystemPermissionStatus {
-        await Task.detached(priority: .userInitiated) {
-            var target = AEAddressDesc()
-            let bundleIdentifier = Array(systemEventsBundleIdentifier.utf8)
-            let createStatus = bundleIdentifier.withUnsafeBytes { bytes in
-                AECreateDesc(DescType(typeApplicationBundleID), bytes.baseAddress, bytes.count, &target)
-            }
-            guard createStatus == noErr else {
-                logger.error("AECreateDesc failed with \(createStatus)")
-                return SystemPermissionStatus.unknown
-            }
-            defer { AEDisposeDesc(&target) }
-
-            // A wildcard event can be checked but not asked about, so use the Get Data event every
-            // `tell application "System Events" to get …` script sends.
-            let result = AEDeterminePermissionToAutomateTarget(
-                &target,
-                AEEventClass(kAECoreSuite),
-                AEEventID(kAEGetData),
-                askUserIfNeeded
-            )
-            switch Int(result) {
-            case Int(noErr):
-                return .granted
-            case Int(errAEEventNotPermitted):
-                return .denied
-            case Int(errAEEventWouldRequireUserConsent):
-                return .notDetermined
-            case Int(procNotFound):
-                // System Events isn't running, so macOS won't say; this is the normal idle case.
-                return .unknown
-            default:
-                logger.error("AEDeterminePermissionToAutomateTarget returned \(result)")
-                return .unknown
-            }
-        }.value
+        // The server asks as itself; its child blocks on the prompt while this call returns the
+        // state before the answer, and a later refresh reads the outcome.
+        return await serverStatus(of: .automation, requesting: true)
     }
 
     /// Reading the TCC database never prompts; it only succeeds with Full Disk Access.

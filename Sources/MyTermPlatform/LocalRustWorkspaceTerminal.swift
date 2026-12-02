@@ -54,6 +54,9 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     public func checkServerForNewSessions() async throws {
         try await backend.checkServerForNewSessions()
     }
+
+    /// Reads and requests privacy grants from the running server, the identity shells inherit.
+    public var permissionProbe: any ServerPermissionProbing { backend.permissionProbe }
 }
 
 @MainActor
@@ -113,6 +116,12 @@ final class LocalRustWorkspaceBackend {
 
     func connect(_ selection: Selection, starting: Bool) async throws -> LocalRustTerminalConnection {
         try await connectToRoute(selection.route, starting)
+    }
+
+    nonisolated var permissionProbe: any ServerPermissionProbing {
+        let connectToRoute = connectToRoute
+        let newRoute = newRoute
+        return LocalRustServerPermissionProbe { try await connectToRoute(newRoute, false) }
     }
 
     func checkServerForNewSessions() async throws {

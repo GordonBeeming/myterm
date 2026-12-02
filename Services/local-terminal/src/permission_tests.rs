@@ -1,0 +1,49 @@
+use super::*;
+use crate::tests::{receive, send, TestDirectory};
+
+#[test]
+fn a_permission_check_answers_with_the_owner_grant_and_leaves_no_session() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let path = directory.0.join("s");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?;
+    let mut socket = UnixStream::connect(&path)?;
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    send(
+        &mut socket,
+        PERMISSION_STATUS,
+        &[permissions::CHECK, permissions::SCREEN_RECORDING],
+    )?;
+    server.step(100)?;
+    server.step(100)?;
+    let (kind, payload) = receive(&mut socket)?;
+    assert_eq!(kind, PERMISSION_STATUS_REPLY);
+    assert_eq!(payload.len(), 2);
+    assert_eq!(payload[0], permissions::SCREEN_RECORDING);
+    assert!(payload[1] <= permissions::State::NotDetermined as u8);
+    assert!(server.sessions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_malformed_permission_request_ends_the_connection() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let path = directory.0.join("s");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?;
+    let mut socket = UnixStream::connect(&path)?;
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    send(&mut socket, PERMISSION_STATUS, &[permissions::CHECK, 9])?;
+    server.step(100)?;
+    server.step(100)?;
+    assert_eq!(receive(&mut socket)?.0, END);
+    Ok(())
+}
+
+#[test]
+fn permission_requests_are_not_accepted_from_remote_clients() {
+    let client = [1; 16];
+    assert!(!valid_relay_request(
+        PERMISSION_STATUS,
+        &[permissions::CHECK, permissions::ACCESSIBILITY],
+        &client
+    ));
+}

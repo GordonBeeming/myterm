@@ -187,7 +187,7 @@ struct MacServerSupervisor {
         }
         let arguments: [String]
         if let manifest = next.manifest, paths.bundledNamespace == nil {
-            let manager = next.executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+            let manager = MacServerProvenance.manager(beside: next.executable)
             arguments = [manager.path, "--service-entry"] + entryArguments(executable: next.executable, manifest: manifest, role: role)
         } else {
             arguments = [next.executable.path, paths.publicSocket.path]
@@ -220,7 +220,7 @@ struct MacServerSupervisor {
 
     func entryArguments(executable: URL, manifest: MacServerProvenance.Manifest, role: Role) -> [String] {
         [executable.path, paths.publicSocket.path, paths.state.path, String(paths.owner.uid),
-         manifest.serverSHA256, role.rawValue, paths.managed ? "keychain" : "file", manifest.managerSHA256]
+         manifest.serverDigest(for: executable), role.rawValue, paths.managed ? "keychain" : "file", manifest.managerSHA256]
     }
 
     static func runEntry(_ arguments: [String]) throws {
@@ -342,7 +342,7 @@ struct MacServerSupervisor {
                 throw MacServerError("A different server generation is running. Use the staged updater to switch releases.")
             }
         }
-        let manager = executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+        let manager = MacServerProvenance.manager(beside: executable)
         for role in roles(startup) {
             let running = try peers()
             // A manual foreground server, and an older supervised live owner, already own the socket.
@@ -399,7 +399,7 @@ struct MacServerSupervisor {
             let manager = URL(fileURLWithPath: arguments[0])
             let server = URL(fileURLWithPath: arguments[2])
             try MacServerFiles.directory(paths.payloads, owner: 0, group: 0, mode: 0o755, create: false)
-            try MacServerFiles.directory(server.deletingLastPathComponent(), owner: 0, group: 0, mode: 0o755, create: false)
+            try MacServerFiles.directory(MacServerProvenance.payloadDirectory(of: server), owner: 0, group: 0, mode: 0o755, create: false)
             try MacServerFiles.payload(manager, owner: 0, mode: 0o755)
             try MacServerFiles.payload(server, owner: 0, mode: 0o755)
             try verifyManager(manager)
@@ -451,7 +451,7 @@ struct MacServerSupervisor {
                             startup: MacServerManager.Startup, enabled: Bool) throws {
         guard startup != .manual else { return }
         let role = Role.owner
-        let manager = executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+        let manager = MacServerProvenance.manager(beside: executable)
         let plist = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
         let arguments = [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
         try writeRegistration(plist, arguments: arguments, role: role, persist: enabled)
@@ -460,7 +460,7 @@ struct MacServerSupervisor {
     func reconcileInactiveOwner(executable: URL, startup: MacServerManager.Startup, enabled: Bool) throws {
         guard startup != .manual else { return }
         let job = try registeredJob(.owner)
-        let selectedManager = executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+        let selectedManager = MacServerProvenance.manager(beside: executable)
         if let job, job.process != nil || MacServerFiles.samePath(job.program.path, selectedManager.path) { return }
         let plist = paths.plist(enabled ? startup : .manual, label: Role.owner.label(in: paths))
         if job == nil, try !registered(.frontend) { return }
@@ -712,7 +712,7 @@ struct MacServerSupervisor {
         references += try runningPayloads()
         if let process = Bundle.main.executableURL { references.append(process) }
         let retained = Set(references.compactMap { executable -> String? in
-            let folder = executable.deletingLastPathComponent()
+            let folder = MacServerProvenance.payloadDirectory(of: executable)
             guard MacServerFiles.samePath(folder.deletingLastPathComponent().path, paths.payloads.path) else { return nil }
             return folder.lastPathComponent
         })
@@ -790,7 +790,7 @@ struct MacServerSupervisor {
     }
 
     private func isInstalledTool(_ url: URL, leaf: String) -> Bool {
-        let build = url.deletingLastPathComponent()
+        let build = MacServerProvenance.payloadDirectory(of: url)
         return url.lastPathComponent == leaf
             && build.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil
             && MacServerFiles.samePath(build.deletingLastPathComponent().path, paths.payloads.path)
