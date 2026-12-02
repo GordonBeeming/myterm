@@ -118,6 +118,7 @@ struct RestoreState {
     forgotten: Vec<Identifier>,
     dirty: bool,
     next_generation: u64,
+    last_age_refresh: Instant,
     /// Where an earlier build kept its specs, which only survived the owner, not a restart.
     legacy: Option<RestoreStore>,
 }
@@ -190,6 +191,7 @@ impl Server {
             forgotten: Vec::new(),
             dirty: false,
             next_generation: 1,
+            last_age_refresh: Instant::now(),
             legacy: None,
         });
         self
@@ -309,6 +311,24 @@ impl Server {
                     }
                 }
                 self.restore_retry_at = Some(Instant::now() + self.restore_timing.restore_retry);
+            }
+        }
+    }
+
+    /// The age limit is meant to find abandoned panes. A pane that is still running is not one, so
+    /// its saved age follows the session for as long as it lives, however long the owner has been up.
+    fn refresh_saved_ages(&mut self) {
+        let Some(restore) = &mut self.restore else {
+            return;
+        };
+        if restore.last_age_refresh.elapsed() < self.restore_timing.age_refresh {
+            return;
+        }
+        restore.last_age_refresh = Instant::now();
+        for id in self.sessions.keys() {
+            if let Some(spec) = restore.saved.get_mut(id) {
+                spec.touch();
+                restore.dirty = true;
             }
         }
     }
@@ -686,6 +706,7 @@ impl Server {
         }
         self.advance_restore_runs();
         self.retry_restore_if_due();
+        self.refresh_saved_ages();
         reap_shells(&mut self.stopping_shells);
 
         #[cfg(test)]

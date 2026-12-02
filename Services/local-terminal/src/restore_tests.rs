@@ -122,6 +122,7 @@ fn fast_timing() -> RestoreTiming {
         launch_wait: Duration::from_secs(15),
         early_failure_window: Duration::from_secs(20),
         restore_retry: Duration::from_millis(100),
+        age_refresh: Duration::from_secs(3600),
         backoff: vec![Duration::from_millis(60); 3],
         network_wait_cap: Duration::from_millis(400),
         network_poll: Duration::from_millis(20),
@@ -1333,5 +1334,26 @@ fn a_restore_that_cannot_be_saved_is_unavailable_not_missing_and_recovers() -> i
             .is_ok_and(|(kind, _)| kind == READY)
     });
     wait_for("the close marker to be consumed", || !marker.exists());
+    Ok(())
+}
+
+#[test]
+fn a_pane_that_keeps_running_is_never_aged_out() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let mut timing = fast_timing();
+    timing.age_refresh = Duration::from_millis(100);
+    let owner = Owner::start_with(&directory.0, "first", &store, false, timing, online())?;
+    let _terminal = launch(&owner, &directory.0)?;
+    let saved_at = |text: &str| -> Option<u64> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        value["sessions"][0]["saved_at"].as_u64()
+    };
+    wait_for("the session to be saved", || saved_at(&stored(&store)).is_some());
+    let first = saved_at(&stored(&store)).expect("saved_at");
+    // The clock has second resolution, so a live pane's age must move on within a few seconds.
+    wait_for("the saved age to follow the live session", || {
+        saved_at(&stored(&store)).is_some_and(|now| now > first)
+    });
     Ok(())
 }

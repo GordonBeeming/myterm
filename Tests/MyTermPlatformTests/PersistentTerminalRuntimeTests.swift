@@ -357,6 +357,34 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
     }
 
+    func testTheAppTypesAFallbackResumeOnlyAfterTheServerDeclinesAndThePromptAppears() {
+        var either = DeferredResume(command: "claude --resume 'abc'")
+        XCTAssertNil(either.take())
+        either.serverCannotRun()
+        XCTAssertNil(either.take(), "the prompt has not appeared")
+        either.shellReady()
+        XCTAssertEqual(either.take(), "claude --resume 'abc'")
+        XCTAssertNil(either.take(), "once")
+
+        var promptFirst = DeferredResume(command: "x")
+        promptFirst.shellReady()
+        XCTAssertNil(promptFirst.take(), "the server may still be running it")
+        promptFirst.serverCannotRun()
+        XCTAssertEqual(promptFirst.take(), "x")
+    }
+
+    func testAFallbackResumeIsNeverTypedWhenTheShellIntegrationFailedOrNeverReports() {
+        var failed = DeferredResume(command: "x")
+        failed.block()
+        failed.serverCannotRun()
+        failed.shellReady()
+        XCTAssertNil(failed.take())
+
+        var silent = DeferredResume(command: "x")
+        silent.serverCannotRun()
+        XCTAssertNil(silent.take(), "no prompt ever announced, so nothing is typed")
+    }
+
     private final class Outage: @unchecked Sendable {
         private let lock = NSLock()
         private var ongoing = true

@@ -414,6 +414,8 @@ pub struct RestoreTiming {
     pub launch_wait: Duration,
     /// How soon a restore that could not be saved is tried again.
     pub restore_retry: Duration,
+    /// How often a live pane's saved age is brought up to date.
+    pub age_refresh: Duration,
 }
 
 impl Default for RestoreTiming {
@@ -431,6 +433,7 @@ impl Default for RestoreTiming {
             network_poll: Duration::from_secs(1),
             launch_wait: Duration::from_secs(15),
             restore_retry: Duration::from_secs(2),
+            age_refresh: Duration::from_secs(60 * 60),
         }
     }
 }
