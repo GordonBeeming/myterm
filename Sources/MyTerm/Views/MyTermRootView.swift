@@ -448,7 +448,9 @@ private struct SidebarDropSession {
     let storedWorkspaces: [Workspace]
     let previewing: SidebarDropPreviewing
     let commit: (SidebarDropFeedback) -> Bool
-    let slots: [SidebarDropSlot]
+    /// Changes only when the order, membership, folders or pinning a drag reads from other rows
+    /// change. Rows compare this one number instead of each building and comparing its own array.
+    let layoutKey: Int
 }
 
 private struct WorkspaceSidebar: View {
@@ -481,11 +483,12 @@ private struct WorkspaceSidebar: View {
             storedWorkspaces: model.workspaces,
             previewing: SidebarDropPreviewing(apply: applyDropFeedback, exited: rowDropExited),
             commit: commitDrop,
-            slots: previewedWorkspaces.map { SidebarDropSlot(id: $0.id, folderID: $0.folderID, isPinned: $0.isPinned) }
+            layoutKey: SidebarDropSlot.layoutKey(of: previewedWorkspaces)
         )
     }
 
     var body: some View {
+        let session = dropSession
         let folders = previewedFolders
         let foldersByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
         let workspacesByID = Dictionary(uniqueKeysWithValues: previewedWorkspaces.map { ($0.id, $0) })
@@ -501,7 +504,8 @@ private struct WorkspaceSidebar: View {
                     row,
                     foldersByID: foldersByID,
                     workspacesByID: workspacesByID,
-                    nextFolderIDs: nextFolderIDs
+                    nextFolderIDs: nextFolderIDs,
+                    dropSession: session
                 )
             }
 
@@ -512,7 +516,7 @@ private struct WorkspaceSidebar: View {
                     rowHeight: sidebarRowHeight,
                     indentation: 0,
                     activeDragItem: $activeDragItem,
-                    dropSession: dropSession
+                    dropSession: session
                 )
                 .equatable()
             }
@@ -602,7 +606,8 @@ private struct WorkspaceSidebar: View {
         _ row: SidebarVisibleRow,
         foldersByID: [WorkspaceFolderID: WorkspaceFolder],
         workspacesByID: [WorkspaceID: Workspace],
-        nextFolderIDs: [WorkspaceFolderID: WorkspaceFolderID]
+        nextFolderIDs: [WorkspaceFolderID: WorkspaceFolderID],
+        dropSession: SidebarDropSession
     ) -> some View {
         switch row {
         case .folder(let folderID):
@@ -764,7 +769,7 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
         lhs.row == rhs.row
             && lhs.rowHeight == rhs.rowHeight
             && lhs.indentation == rhs.indentation
-            && lhs.dropSession.slots == rhs.dropSession.slots
+            && lhs.dropSession.layoutKey == rhs.dropSession.layoutKey
     }
 
     private var agentAttention: AgentActivity? { row.attention }

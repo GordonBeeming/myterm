@@ -1690,4 +1690,41 @@ final class WorkspaceStoreTests: XCTestCase {
 
         XCTAssertFalse(store.hasUnsavedChanges)
     }
+
+    func testARepeatedReportRetriesASaveThatFailed() async throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("workspace-state.json")
+        let store = try WorkspaceStore(persistenceURL: url, deferredFlushInterval: 0.05)
+        try store.flush()
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let location = URL(fileURLWithPath: "/tmp/retry", isDirectory: true)
+        let failed = expectation(description: "the first write fails")
+        failed.assertForOverFulfill = false
+        store.onPersistenceFailure = { _ in failed.fulfill() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: location
+        )
+        await fulfillment(of: [failed], timeout: 10)
+        XCTAssertTrue(store.hasUnsavedChanges)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: location
+        )
+
+        let deadline = ContinuousClock().now.advanced(by: .seconds(10))
+        while store.hasUnsavedChanges, ContinuousClock().now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.hasUnsavedChanges)
+        XCTAssertTrue(try persistedText(url).contains("retry"))
+    }
 }

@@ -184,4 +184,21 @@ final class InvalidationTests: XCTestCase {
         XCTAssertEqual(attended.attention, .awaitingInput)
         XCTAssertNotEqual(renamed, attended)
     }
+
+    func testTheDropLayoutKeyIgnoresPaneChangesAndSeesMovesAndPins() throws {
+        let model = try makeModel()
+        model.createWorkspace()
+        let (workspaceID, groupID, tabID) = try pane(model)
+        let key = SidebarDropSlot.layoutKey(of: model.workspaces)
+
+        try model.store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID,
+            workingDirectory: URL(fileURLWithPath: "/tmp/elsewhere", isDirectory: true)
+        )
+        model.perform { try model.store.renameWorkspace(workspaceID, title: "Renamed") }
+        XCTAssertEqual(SidebarDropSlot.layoutKey(of: model.workspaces), key)
+
+        model.setWorkspacePinned(workspaceID, isPinned: true)
+        XCTAssertNotEqual(SidebarDropSlot.layoutKey(of: model.workspaces), key)
+    }
 }

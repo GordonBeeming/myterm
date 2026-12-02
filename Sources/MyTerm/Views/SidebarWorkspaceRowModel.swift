@@ -80,8 +80,18 @@ struct SidebarWorkspaceRowModel: Equatable {
 
 /// The part of a workspace a drag needs from a row other than its own: where it sits. A row that
 /// is skipped while nothing about it changed would otherwise keep a stale view of the order.
-struct SidebarDropSlot: Equatable {
+struct SidebarDropSlot: Hashable {
     let id: WorkspaceID
     let folderID: WorkspaceFolderID?
     let isPinned: Bool
+
+    /// One value for the whole order, so a row can tell whether any other row moved without
+    /// holding or comparing the list.
+    static func layoutKey(of workspaces: [Workspace]) -> Int {
+        var hasher = Hasher()
+        for workspace in workspaces {
+            hasher.combine(SidebarDropSlot(id: workspace.id, folderID: workspace.folderID, isPinned: workspace.isPinned))
+        }
+        return hasher.finalize()
+    }
 }
