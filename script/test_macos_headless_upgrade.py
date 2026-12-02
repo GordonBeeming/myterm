@@ -172,16 +172,13 @@ class Trial:
         # it, so status and uninstall after the upgrade use the manager that performed it. The
         # record survives into a later cleanup run, which only receives the baseline app.
         self.upgraded_record = directory / "upgraded-app.json"
-        self.manager_app = baseline
+        # Verifying the recorded app needs its volume mounted, which a resumed cleanup cannot
+        # assume. Fault cleanup (resume the frontend, remove the ACL) must not wait on that, so
+        # verification happens when a manager is first needed.
+        self.recorded_manager = None
+        self.verified_manager = None
         if self.upgraded_record.is_file():
-            # The record was written by an earlier run. The manager it names runs against live
-            # state, so it has to pass the same signature and digest checks as the baseline.
-            record = json.loads(self.upgraded_record.read_text())
-            app = Path(record["app"])
-            verify_app(app)
-            check(executable_digest(Path(app_manager(app))) == record["managerSHA256"],
-                  "The recorded cleanup manager changed since the upgrade started.")
-            self.manager_app = app
+            self.recorded_manager = json.loads(self.upgraded_record.read_text())
         self.install_root = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve() / INSTALL_ROOT
         self.fault_path = directory / "fault.json"
 
@@ -206,12 +203,30 @@ class Trial:
     def use_upgraded_manager(self, app):
         """Record the verified manager that will clean up. Call before the first activation: an
         interrupted run may leave a frontend a baseline manager rejects."""
-        write_json(self.upgraded_record, {"app": str(app),
-                                          "managerSHA256": executable_digest(Path(app_manager(app)))})
-        self.manager_app = app
+        record = {"app": str(app), "managerSHA256": executable_digest(Path(app_manager(app)))}
+        write_json(self.upgraded_record, record)
+        self.recorded_manager = record
+        self.verified_manager = app
+
+    def manager_app(self):
+        """The app whose manager runs status and uninstall: the baseline until an upgrade was
+        recorded, then that app after the same signature and digest checks as the baseline."""
+        if self.recorded_manager is None:
+            return self.baseline
+        if self.verified_manager is None:
+            app = Path(self.recorded_manager["app"])
+            try:
+                verify_app(app)
+                check(executable_digest(Path(app_manager(app))) == self.recorded_manager["managerSHA256"],
+                      "The recorded cleanup manager changed since the upgrade started.")
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(f"The upgraded app recorded for cleanup, {app}, cannot be verified ({error}). "
+                                   "Mount or restore it and run cleanup again; the frontend was already resumed.") from error
+            self.verified_manager = app
+        return self.verified_manager
 
     def status(self, instance):
-        return self.manager(app_manager(self.manager_app), "status", instance)
+        return self.manager(app_manager(self.manager_app()), "status", instance)
 
     def load(self):
         directory = self.directory.stat()
@@ -281,7 +296,7 @@ class Trial:
                     expected = next(self.descriptor[role] for role in ("primary", "pinned")
                                     if self.descriptor[role]["instance"] == instance)
                     check(status["instanceID"] == expected["instanceID"], "Cleanup found a different installation identity.")
-                result = self.manager(app_manager(self.manager_app), "uninstall", instance, "--confirm-stop", "--erase")
+                result = self.manager(app_manager(self.manager_app()), "uninstall", instance, "--confirm-stop", "--erase")
                 check(not result["installed"] and not (root / "state").exists(), "Disposable state was not removed.")
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
                 errors.append(f"{instance}: {error}")
