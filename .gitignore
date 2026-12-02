@@ -1,4 +1,6 @@
 .build/
+/Packages/MyTermRemote/.approval/
+/Vendor/MyTermApproval/.approval/
 dist/
 __pycache__/
 

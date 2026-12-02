@@ -45,6 +45,7 @@ if [[ -e "$result_path" ]]; then
   exit 1
 fi
 
+python3 -B Vendor/MyTermApproval/prepare.py --apple
 xcodebuild test \
   -project Companion/MyTermCompanion.xcodeproj \
   -scheme MyTermCompanion \

@@ -1,5 +1,6 @@
 use crate::direct::DirectListener;
 use crate::frontend;
+use crate::relay_ingress::RelayIngress;
 use crate::server::Server;
 use crate::session::Shell;
 use crate::socket::{peer_audit_token, PeerAuditToken, PeerEvents, Socket};
@@ -235,12 +236,33 @@ impl Lease {
     }
 }
 
+#[cfg(test)]
 pub fn run_frontend(
     path: &Path,
     start_owner: Option<impl FnOnce() -> io::Result<()>>,
     authenticate_owner: impl FnOnce(&UnixStream) -> io::Result<()>,
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
     direct: Option<DirectListener>,
+    stopping: impl Fn() -> bool,
+) -> io::Result<()> {
+    run_frontend_with_relay(
+        path,
+        start_owner,
+        authenticate_owner,
+        authenticate_client,
+        direct,
+        None,
+        stopping,
+    )
+}
+
+pub fn run_frontend_with_relay(
+    path: &Path,
+    start_owner: Option<impl FnOnce() -> io::Result<()>>,
+    authenticate_owner: impl FnOnce(&UnixStream) -> io::Result<()>,
+    authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
+    direct: Option<DirectListener>,
+    relay: Option<RelayIngress>,
     stopping: impl Fn() -> bool,
 ) -> io::Result<()> {
     // Retaining the public socket lock prevents simultaneous frontends for one
@@ -266,6 +288,7 @@ pub fn run_frontend(
         connect,
         authenticate_client,
         direct,
+        relay,
         stopping,
     )
 }

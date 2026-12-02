@@ -216,6 +216,7 @@ if [[ "$LOCAL_RUST_TERMINAL" == "1" && "$SIGNING_IDENTITY" == "-" ]]; then
 fi
 
 cd "$ROOT_DIR"
+python3 -B "$ROOT_DIR/Vendor/MyTermApproval/prepare.py" --swift-host
 swift build --product MyTerm "${BUILD_ARGS[@]}"
 swift build --product MyTermSessionHost "${BUILD_ARGS[@]}"
 swift build --product MyTermUpdateAgent "${BUILD_ARGS[@]}"

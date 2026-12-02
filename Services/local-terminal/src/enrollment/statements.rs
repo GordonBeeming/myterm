@@ -62,7 +62,7 @@ impl Signed {
     }
 }
 
-fn canonical<T: Serialize>(statement: &T) -> Result<Vec<u8>> {
+pub(super) fn canonical<T: Serialize>(statement: &T) -> Result<Vec<u8>> {
     // serde_json's maps sort object keys. Both native implementations reject signed JSON
     // whose exact bytes differ from the canonical representation of the typed statement.
     let mut value = serde_json::to_value(statement).map_err(|_| Error::InvalidArtifact)?;
@@ -113,7 +113,11 @@ pub struct SigningIdentity(String);
 
 impl SigningIdentity {
     pub fn from_key(key: &SigningKey) -> Self {
-        Self(URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes()))
+        Self::from_verifying_key(&key.verifying_key())
+    }
+
+    pub(super) fn from_verifying_key(key: &VerifyingKey) -> Self {
+        Self(URL_SAFE_NO_PAD.encode(key.as_bytes()))
     }
 
     pub fn key(&self) -> Result<VerifyingKey> {
@@ -369,6 +373,77 @@ impl Statement for ManagementRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ClientApprovalProof {
+    pub account: String,
+    pub applicant: SigningIdentity,
+    pub approver: SigningIdentity,
+    pub transcript_digest: String,
+    pub expires_at: i64,
+}
+
+impl Statement for ClientApprovalProof {
+    const PURPOSE: &'static str = "client-approval-proof";
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ClientAdmission {
+    pub client: SigningIdentity,
+    pub approved_by: SigningIdentity,
+    pub proof: Signed,
+}
+
+/// Public only to verified account members. The Worker never needs this key directory.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DirectoryAgreementRegistration {
+    pub endpoint: SigningIdentity,
+    pub agreement_key: String,
+}
+
+impl DirectoryAgreementRegistration {
+    pub(super) fn validate(&self) -> Result<()> {
+        let key: [u8; 65] = decode(&self.agreement_key)?;
+        if key[0] != 4 {
+            return Err(Error::InvalidArtifact);
+        }
+        rustls::crypto::ring::kx_group::SECP256R1
+            .start()
+            .and_then(|exchange| exchange.complete(&key))
+            .map_err(|_| Error::InvalidArtifact)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DirectoryEpochProposal {
+    pub account: String,
+    pub actor: SigningIdentity,
+    pub expected_epoch: i64,
+    pub membership_sequence: i64,
+    pub membership_head: String,
+    pub recipients_digest: String,
+    pub snapshot_digest: String,
+}
+
+impl Statement for DirectoryEpochProposal {
+    const PURPOSE: &'static str = "directory-epoch-proposal";
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DirectoryEpochReceipt {
+    pub epoch: i64,
+    pub proposal: DirectoryEpochProposal,
+}
+
+impl Statement for DirectoryEpochReceipt {
+    const PURPOSE: &'static str = "directory-epoch-receipt";
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(
     deny_unknown_fields,
     tag = "kind",
@@ -381,6 +456,10 @@ pub enum MembershipOperation {
     RevokeCredential(String),
     RemoveIdentity(SigningIdentity),
     FreshApprove(Signed),
+    ApproveClient(Signed),
+    AdmitClient(ClientAdmission),
+    RegisterDirectoryKey(DirectoryAgreementRegistration),
+    ProveDirectoryKey(super::DirectoryKeyProof),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

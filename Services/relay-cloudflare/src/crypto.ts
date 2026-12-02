@@ -20,3 +20,14 @@ export function canonicalBase64(value: unknown, length: number): value is string
       value.length !== Math.ceil(length * 4 / 3)) return false;
   return base64Url(fromBase64Url(value)) === value;
 }
+
+export async function verifyEd25519(key: string, signature: string, message: Uint8Array<ArrayBuffer>): Promise<boolean> {
+  try {
+    return await crypto.subtle.verify(
+      "Ed25519", await crypto.subtle.importKey("raw", fromBase64Url(key), "Ed25519", false, ["verify"]),
+      fromBase64Url(signature), message,
+    );
+  } catch {
+    return false;
+  }
+}

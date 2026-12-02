@@ -147,11 +147,12 @@ async function prepare(message = "") {
     button.textContent = passkeyAction;
     button.disabled = false;
   } catch (error) {
-    if (error.message === "registration_rate_limited") {
+    if (error.message === "registration_rate_limited" || error.message === "login_rate_limited") {
       button.textContent = options ? passkeyAction : "Retry passkey request";
       status.textContent = options
         ? "Try again with your current passkey request."
-        : "Too many registration requests. Wait a minute and try again.";
+        : registering ? "Too many registration requests. Wait a minute and try again."
+          : "Too many sign-in requests. Wait a minute and try again.";
       button.disabled = false;
       return;
     }
@@ -219,6 +220,10 @@ prepare.addEventListener("click", async () => {
     verify.focus();
     status.textContent = "";
   } catch (error) {
+    if (error.message === "login_rate_limited") {
+      status.textContent = "Too many sign-in requests. Wait a minute and try again.";
+      return;
+    }
     status.textContent = error.message === "operator_already_bootstrapped"
       ? "An operator already exists. Clear the setup token and sign in."
       : "Could not prepare operator sign-in. Check the setup token and try again.";

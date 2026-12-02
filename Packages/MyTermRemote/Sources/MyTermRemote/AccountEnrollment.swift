@@ -52,6 +52,28 @@ public protocol AccountEnrollmentStatement: Codable, Sendable {
     static var signingPurpose: String { get }
 }
 
+struct InitializeEnrollmentRelayLocation: AccountEnrollmentStatement {
+    static let signingPurpose = "initialize-relay-location"
+    let account: String
+    let relayOrigin: String
+    let relayAccountId: String
+}
+
+public struct EnrollmentRelayLocation: AccountEnrollmentStatement, Equatable {
+    public static let signingPurpose = "relay-location"
+    public let account: String
+    public let sequence: Int64
+    public let previous: String
+    public let relayOrigin: String
+    public let relayAccountId: String
+
+    static func accepts(origin: String, accountID: String) -> Bool {
+        origin.utf8.count <= 261 &&
+            origin.wholeMatch(of: /https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}/) != nil &&
+            accountID.wholeMatch(of: /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/) != nil
+    }
+}
+
 public struct SignedAccountEnrollment: Codable, Sendable, Equatable {
     private static let maximumStatement = 16 * 1024
     private let statement: String
@@ -314,12 +336,59 @@ public struct ServerEnrollmentAdmission: Codable, Sendable, Equatable {
     public let confirmedBy: EnrollmentSigningIdentity?
 }
 
+public struct ClientApprovalProof: AccountEnrollmentStatement {
+    public static let signingPurpose = "client-approval-proof"
+    public let account: String
+    public let applicant: EnrollmentSigningIdentity
+    public let approver: EnrollmentSigningIdentity
+    public let transcriptDigest: String
+    public let expiresAt: Int64
+
+    public init(account: String, applicant: EnrollmentSigningIdentity, approver: EnrollmentSigningIdentity,
+                transcriptDigest: String, expiresAt: Int64) {
+        self.account = account
+        self.applicant = applicant
+        self.approver = approver
+        self.transcriptDigest = transcriptDigest
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct AccountClientAdmission: Codable, Sendable, Equatable {
+    public let client: EnrollmentSigningIdentity
+    public let approvedBy: EnrollmentSigningIdentity
+    public let proof: SignedAccountEnrollment
+}
+
+public struct DirectoryAgreementRegistration: Codable, Sendable, Equatable {
+    public let endpoint: EnrollmentSigningIdentity
+    public let agreementKey: String
+
+    public init(endpoint: EnrollmentSigningIdentity, key: P256.KeyAgreement.PublicKey) {
+        self.endpoint = endpoint
+        agreementKey = key.x963Representation.enrollmentBase64
+    }
+
+    public var agreementPublicKey: P256.KeyAgreement.PublicKey {
+        get throws {
+            guard let bytes = Data(enrollmentBase64: agreementKey, byteCount: 65), bytes.first == 4 else {
+                throw AccountEnrollmentError.invalidArtifact
+            }
+            return try P256.KeyAgreement.PublicKey(x963Representation: bytes)
+        }
+    }
+}
+
 public enum EnrollmentMembershipChange: Codable, Sendable, Equatable {
     case issue(ServerEnrollmentCredential)
     case admit(ServerEnrollmentAdmission)
     case revokeCredential(String)
     case removeIdentity(EnrollmentSigningIdentity)
     case freshApprove(SignedAccountEnrollment)
+    case approveClient(SignedAccountEnrollment)
+    case admitClient(AccountClientAdmission)
+    case registerDirectoryKey(DirectoryAgreementRegistration)
+    case proveDirectoryKey(DirectoryKeyProof)
 
     private enum CodingKeys: String, CodingKey { case kind, value }
     private enum Kind: String, Codable {
@@ -327,6 +396,10 @@ public enum EnrollmentMembershipChange: Codable, Sendable, Equatable {
         case revokeCredential = "revoke-credential"
         case removeIdentity = "remove-identity"
         case freshApprove = "fresh-approve"
+        case approveClient = "approve-client"
+        case admitClient = "admit-client"
+        case registerDirectoryKey = "register-directory-key"
+        case proveDirectoryKey = "prove-directory-key"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -337,6 +410,10 @@ public enum EnrollmentMembershipChange: Codable, Sendable, Equatable {
         case .revokeCredential: self = .revokeCredential(try container.decode(String.self, forKey: .value))
         case .removeIdentity: self = .removeIdentity(try container.decode(EnrollmentSigningIdentity.self, forKey: .value))
         case .freshApprove: self = .freshApprove(try container.decode(SignedAccountEnrollment.self, forKey: .value))
+        case .approveClient: self = .approveClient(try container.decode(SignedAccountEnrollment.self, forKey: .value))
+        case .admitClient: self = .admitClient(try container.decode(AccountClientAdmission.self, forKey: .value))
+        case .registerDirectoryKey: self = .registerDirectoryKey(try container.decode(DirectoryAgreementRegistration.self, forKey: .value))
+        case .proveDirectoryKey: self = .proveDirectoryKey(try container.decode(DirectoryKeyProof.self, forKey: .value))
         }
     }
 
@@ -357,6 +434,18 @@ public enum EnrollmentMembershipChange: Codable, Sendable, Equatable {
             try container.encode(value, forKey: .value)
         case .freshApprove(let value):
             try container.encode(Kind.freshApprove, forKey: .kind)
+            try container.encode(value, forKey: .value)
+        case .approveClient(let value):
+            try container.encode(Kind.approveClient, forKey: .kind)
+            try container.encode(value, forKey: .value)
+        case .admitClient(let value):
+            try container.encode(Kind.admitClient, forKey: .kind)
+            try container.encode(value, forKey: .value)
+        case .registerDirectoryKey(let value):
+            try container.encode(Kind.registerDirectoryKey, forKey: .kind)
+            try container.encode(value, forKey: .value)
+        case .proveDirectoryKey(let value):
+            try container.encode(Kind.proveDirectoryKey, forKey: .kind)
             try container.encode(value, forKey: .value)
         }
     }

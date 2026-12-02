@@ -4,6 +4,14 @@ import os
 import Testing
 @testable import MyTermRemote
 
+@Test func enrollmentRelayLocationRequiresAnOriginAndAccountSupportedByTheWorker() {
+    let account = "e5c488c8-090c-4e9d-aedd-65c1ad59fba9"
+    #expect(EnrollmentRelayLocation.accepts(origin: "https://relay.example.com", accountID: account))
+    #expect(!EnrollmentRelayLocation.accepts(origin: "https://relay.example.com:8443", accountID: account))
+    #expect(!EnrollmentRelayLocation.accepts(origin: "https://localhost", accountID: account))
+    #expect(!EnrollmentRelayLocation.accepts(origin: "https://relay.example.com", accountID: "e5c488c8-090c-1e9d-aedd-65c1ad59fba9"))
+}
+
 @Test func enrollmentRejectsAmbiguousSignedJSON() throws {
     let key = Curve25519.Signing.PrivateKey()
     let signer = EnrollmentSigningIdentity(key.publicKey)
@@ -28,6 +36,118 @@ import Testing
 
 #if os(macOS)
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] != nil))
+func enrollmentClientApprovalRequiresAnApprovedSignerAndAppliesRemoval() async throws {
+    let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
+    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let authority = LocalEnrollmentAuthorityClient(executable: URL(fileURLWithPath: binary), stateDirectory: temporary)
+    defer {
+        do { try FileManager.default.removeItem(at: temporary) }
+        catch { Issue.record("Could not remove temporary enrollment state: \(error)") }
+    }
+    let founder = Curve25519.Signing.PrivateKey()
+    let applicant = Curve25519.Signing.PrivateKey()
+    let founderID = EnrollmentSigningIdentity(founder.publicKey)
+    let applicantID = EnrollmentSigningIdentity(applicant.publicKey)
+    let binding = try await authority.bootstrap(firstClient: founder)
+    let membershipSecrets = EnrollmentTestSecretStore()
+    let membership = try EnrollmentMembershipStore(secrets: membershipSecrets, binding: binding, pinnedAnchor: binding.anchor)
+    let proof = try SignedAccountEnrollment(ClientApprovalProof(account: binding.anchor,
+        applicant: applicantID, approver: founderID, transcriptDigest: String(repeating: "a", count: 64),
+        expiresAt: Int64(Date().timeIntervalSince1970) + 60), signer: applicant)
+
+    let selfApproval = try SignedAccountEnrollment(ManageServerEnrollment(account: binding.anchor,
+        actor: applicantID, change: .approveClient(proof)), signer: applicant)
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        _ = try await authority.manage(selfApproval)
+    }
+    let approval = try SignedAccountEnrollment(ManageServerEnrollment(account: binding.anchor,
+        actor: founderID, change: .approveClient(proof)), signer: founder)
+    let receipt = try await authority.manage(approval)
+    #expect(try await authority.manage(approval) == receipt)
+    _ = try await membership.refresh(from: authority)
+    #expect(Set(try await membership.approvedClients().map { try $0.id }) == Set([try founderID.id, try applicantID.id]))
+    let agreementKey = P256.KeyAgreement.PrivateKey()
+    let registration = DirectoryAgreementRegistration(endpoint: applicantID, key: agreementKey.publicKey)
+    let substitutedRegistration = try SignedAccountEnrollment(ManageServerEnrollment(account: binding.anchor,
+        actor: founderID, change: .registerDirectoryKey(registration)), signer: founder)
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        _ = try await authority.manage(substitutedRegistration)
+    }
+    let ownRegistration = try SignedAccountEnrollment(ManageServerEnrollment(account: binding.anchor,
+        actor: applicantID, change: .registerDirectoryKey(registration)), signer: applicant)
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) { _ = try await authority.manage(ownRegistration) }
+    _ = try await authority.registerDirectoryKey(binding: binding, role: .client, identity: applicant, agreement: agreementKey)
+    _ = try await membership.refresh(from: authority)
+    #expect(try await membership.directoryAgreementKeys() == [registration])
+    #expect(try registration.agreementPublicKey.x963Representation == agreementKey.publicKey.x963Representation)
+    let founderAgreement = P256.KeyAgreement.PrivateKey()
+    let founderRegistration = DirectoryAgreementRegistration(endpoint: founderID, key: founderAgreement.publicKey)
+    let directory = Data("private directory data".utf8)
+    await #expect(throws: AccountEnrollmentError.invalidCheckpoint) {
+        _ = try await AccountDirectory.prepare(directory, expectedEpoch: 0, membership: membership,
+            signingKey: founder, agreementKey: founderAgreement)
+    }
+    _ = try await authority.registerDirectoryKey(binding: binding, role: .client, identity: founder, agreement: founderAgreement)
+    _ = try await membership.refresh(from: authority)
+    let preparedDirectory = try await AccountDirectory.prepare(directory, expectedEpoch: 0, membership: membership,
+        signingKey: founder, agreementKey: founderAgreement)
+    let directoryReceipt = try await authority.issueDirectoryEpoch(preparedDirectory.proposal)
+    #expect(try await authority.issueDirectoryEpoch(preparedDirectory.proposal) == directoryReceipt)
+    #expect(try await authority.directoryEpoch() == directoryReceipt)
+    #expect(try await AccountDirectory.open(preparedDirectory.snapshot, receipt: directoryReceipt, binding: binding,
+        pinnedAnchor: binding.anchor, minimumEpoch: 1, membership: membership, endpoint: applicantID, agreementKey: agreementKey) == directory)
+    let section = try await AccountDirectory.moveSection(preparedDirectory, receipt: directoryReceipt, binding: binding,
+        pinnedAnchor: binding.anchor, membership: membership)
+    let sectionJSON = try #require(JSONSerialization.jsonObject(with: section) as? [String: Any])
+    let records = try #require(sectionJSON["records"] as? [[String: Any]])
+    let encryptedPublication = try #require(records.first?["ciphertext"] as? String)
+    #expect(records.count == 1)
+    #expect(records.first?["epoch"] as? Int == 1)
+    #expect(Data(base64URL: encryptedPublication)?.range(of: directory) == nil)
+
+    let nextDirectory = Data("updated directory data".utf8)
+    let next = try await AccountDirectory.prepare(nextDirectory, expectedEpoch: 1, membership: membership,
+        signingKey: founder, agreementKey: founderAgreement)
+    let nextReceipt = try await authority.issueDirectoryEpoch(next.proposal)
+    #expect(try await AccountDirectory.open(next.snapshot, receipt: nextReceipt, binding: binding, pinnedAnchor: binding.anchor,
+        minimumEpoch: 1, membership: membership, endpoint: applicantID, agreementKey: agreementKey) == nextDirectory)
+    let restarted = try EnrollmentMembershipStore(secrets: membershipSecrets, binding: binding, pinnedAnchor: binding.anchor)
+    await #expect(throws: AccountEnrollmentError.invalidCheckpoint) {
+        _ = try await AccountDirectory.open(preparedDirectory.snapshot, receipt: directoryReceipt, binding: binding,
+            pinnedAnchor: binding.anchor, minimumEpoch: 1, membership: restarted, endpoint: applicantID, agreementKey: agreementKey)
+    }
+    await #expect(throws: AccountEnrollmentError.invalidCheckpoint) {
+        _ = try await AccountDirectory.moveSection(preparedDirectory, receipt: directoryReceipt, binding: binding,
+            pinnedAnchor: binding.anchor, membership: restarted)
+    }
+
+    let holder = EnrollmentSigningIdentity(Curve25519.Signing.PrivateKey().publicKey)
+    let issuance = try SignedAccountEnrollment(IssueEnrollmentCredential(account: binding.anchor,
+        creator: applicantID, holder: holder, mode: .singleUse), signer: applicant)
+    let issued = try await authority.issue(issuance)
+    #expect(try ServerEnrollmentCredential.verified(issued, binding: binding, pinnedAnchor: binding.anchor).creator == applicantID)
+
+    let removal = try SignedAccountEnrollment(ManageServerEnrollment(account: binding.anchor,
+        actor: founderID, change: .removeIdentity(applicantID)), signer: founder)
+    _ = try await authority.manage(removal)
+    _ = try await membership.refresh(from: authority)
+    #expect(try await membership.approvedClients() == [founderID])
+    #expect(try await membership.directoryAgreementKeys() == [founderRegistration])
+    await #expect(throws: AccountEnrollmentError.invalidCheckpoint) {
+        _ = try await AccountDirectory.open(preparedDirectory.snapshot, receipt: directoryReceipt, binding: binding,
+            pinnedAnchor: binding.anchor, minimumEpoch: 1, membership: membership, endpoint: applicantID, agreementKey: agreementKey)
+    }
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        _ = try await authority.issue(issuance)
+    }
+    let newOperation = try SignedAccountEnrollment(ManageServerEnrollment(account: binding.anchor,
+        actor: founderID, change: .approveClient(proof)), signer: founder)
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        _ = try await authority.manage(newOperation)
+    }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] != nil))
 func enrollmentSwiftAndRustAgreeAcrossPrivateLocalProvisioning() async throws {
     let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
     let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -47,6 +167,15 @@ func enrollmentSwiftAndRustAgreeAcrossPrivateLocalProvisioning() async throws {
     let authorityIdentity = try binding.verifiedAuthority(pinnedAnchor: binding.anchor)
     let reopened = LocalEnrollmentAuthorityClient(executable: URL(fileURLWithPath: binary), stateDirectory: authorityDirectory)
     #expect(try await reopened.bootstrap(firstClient: endpoint) == binding)
+    #expect(try await reopened.relayLocation(binding: binding, pinnedAnchor: binding.anchor) == nil)
+    let relay = try RelayEndpoint(#require(URL(string: "https://relay.example.com")))
+    let relayAccount = UUID()
+    let relayReceipt = try await reopened.initializeRelayLocation(relay: relay, relayAccountID: relayAccount,
+        signedBy: endpoint, binding: binding, pinnedAnchor: binding.anchor)
+    let savedLocation = try relayReceipt.verify(EnrollmentRelayLocation.self, signer: authorityIdentity)
+    #expect(savedLocation.relayOrigin == relay.canonicalOrigin)
+    #expect(savedLocation.relayAccountId == relayAccount.uuidString.lowercased())
+    #expect(try await localAuthority.relayLocation(binding: binding, pinnedAnchor: binding.anchor) == relayReceipt)
     // An interrupted first run can have the database but no published binding yet.
     try FileManager.default.removeItem(at: authorityDirectory.appendingPathComponent("account.json"))
     #expect(try await reopened.bootstrap(firstClient: endpoint) == binding)

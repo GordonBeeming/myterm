@@ -691,6 +691,15 @@ fn real_pty_checkpoint_preserves_the_shell_and_the_server_alone_replies() -> io:
     receive_output(&mut first, "alternate\u{1b}[6")?;
     drop(first);
 
+    let mut inventory = server.connect()?;
+    send(&mut inventory, 20, &[])?;
+    let mut expected = vec![0];
+    expected.extend_from_slice(&ids[..16]);
+    assert_eq!(receive(&mut inventory)?, (0x8a, expected));
+    send(&mut inventory, 20, &ids[..16])?;
+    assert_eq!(receive(&mut inventory)?, (0x8a, vec![0]));
+    drop(inventory);
+
     let mut old_client = server.connect()?;
     send(&mut old_client, 6, &ids)?;
     assert_eq!(
@@ -926,6 +935,53 @@ fn explicit_environment_clears_daemon_variables_and_preserves_terminal_defaults(
             "TERM=xterm-256color"
         ]
     );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fast_shell_preserves_pty_output_until_the_owner_reads() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let wrote = directory.0.join("wrote");
+    let options = serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", "printf 'last output\\n'; : > \"$1\"", "sh", wrote]
+    }))?;
+    let mut pty = Shell::for_test().start(session::LaunchOptions::parse(&options)?)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !wrote.try_exists()? {
+        assert!(std::time::Instant::now() < deadline, "shell did not write");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Give the shell time to exit before the owner consumes any PTY output.
+    let before_read = std::time::Instant::now() + Duration::from_millis(200);
+    while pty.child.try_wait()?.is_none() && std::time::Instant::now() < before_read {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut output = Vec::new();
+    let mut bytes = [0; 64];
+    loop {
+        match pty.master.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(count) => output.extend_from_slice(&bytes[..count]),
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < deadline, "PTY did not drain");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let status = loop {
+        if let Some(status) = pty.child.try_wait()? {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "shell did not exit");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    assert_eq!(output, b"last output\r\n");
     Ok(())
 }
 
@@ -2138,3 +2194,6 @@ fn write_direct_fixture_ready(
     std::fs::write(&temporary, format!("{frontend} {owner} {port}\n"))?;
     std::fs::rename(temporary, directory.join(name))
 }
+
+#[path = "relay_session_tests.rs"]
+mod relay_session_tests;

@@ -292,10 +292,14 @@ struct CompanionTerminalPane: View {
                     }
                 } onResize: { columns, rows in
                     Task { await scene.resize(columns: columns, rows: rows, route: currentRoute) }
+                } onNativeResize: { geometry in
+                    Task { await scene.resizeNative(geometry, route: currentRoute) }
                 } onResync: { error in
                     state.invalidateForCheckpoint()
                     scene.errorMessage = "The terminal view could not be restored: \(error.localizedDescription)"
                     Task { await scene.refreshTerminal(currentRoute) }
+                } onCheckpointImported: { revision in
+                    Task { await scene.nativeRelayCheckpointImported(currentRoute, revision: revision) }
                 }
                 .id(currentRoute.id)
                 .padding(.horizontal, 8)
@@ -476,6 +480,27 @@ struct TerminalControlBar: View {
     }
 }
 
+struct NativeTerminalResize: Equatable {
+    let columns: UInt16
+    let rows: UInt16
+    let cellWidth: UInt16
+    let cellHeight: UInt16
+
+    @MainActor init?(fitting view: TerminalView) {
+        guard view.bounds.width > 0, view.bounds.height > 0 else { return nil }
+        let fitted = view.fittedTerminalGeometry()
+        let metrics = view.imageRenderingGeometry
+        let width = min(1_024, max(1, Int((metrics.cellSize.width * metrics.displayScale).rounded())))
+        let height = min(1_024, max(1, Int((metrics.cellSize.height * metrics.displayScale).rounded())))
+        let columns = min(fitted.columns, 1_000, Int(UInt16.max) / width)
+        let rows = min(fitted.rows, 1_000, Int(UInt16.max) / height, 262_144 / columns)
+        self.columns = UInt16(columns)
+        self.rows = UInt16(rows)
+        cellWidth = UInt16(width)
+        cellHeight = UInt16(height)
+    }
+}
+
 struct RemoteTerminalView: UIViewRepresentable {
     private static let logger = Logger(subsystem: AppConfiguration.bundleIdentifier, category: "TerminalRendering")
     let state: TerminalSurfaceState
@@ -484,7 +509,9 @@ struct RemoteTerminalView: UIViewRepresentable {
     let onInput: (Data) -> Void
     let onPasteImage: (Data) -> Void
     let onResize: (Int, Int) -> Void
+    var onNativeResize: ((NativeTerminalResize) -> Void)?
     let onResync: (Error) -> Void
+    var onCheckpointImported: ((Int) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -495,6 +522,9 @@ struct RemoteTerminalView: UIViewRepresentable {
         }
         view.onToggleMaximise = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onToggleMaximise?()
+        }
+        view.onLayoutGeometryChanged = { [weak coordinator = context.coordinator] view in
+            coordinator?.requestNativeResize(from: view)
         }
         view.terminalDelegate = context.coordinator
         view.sendsTerminalResponses = false
@@ -527,6 +557,7 @@ struct RemoteTerminalView: UIViewRepresentable {
         coordinator.finishViewportCapture(from: view)
         coordinator.pendingResize?.cancel()
         coordinator.pendingResize = nil
+        (view as? ClipboardTerminalView)?.onLayoutGeometryChanged = nil
         view.onFollowOutputChanged = nil
         view.onViewportChanged = nil
         view.terminalDelegate = nil
@@ -545,18 +576,19 @@ struct RemoteTerminalView: UIViewRepresentable {
         if view.controlModifier != state.controlModifier {
             view.controlModifier = state.controlModifier
         }
-        let gainedControl = !view.acceptsUserInput && state.ownsControl
+        let acceptsControl = state.ownsControl && !state.isAwaitingCheckpoint
+        let gainedControl = !view.acceptsUserInput && acceptsControl
         let gainedFocus = requestsKeyboardFocus && !context.coordinator.requestedFocus
         context.coordinator.requestedFocus = requestsKeyboardFocus
-        let acceptsControl = state.ownsControl && !state.isAwaitingCheckpoint
-        view.automaticallyResizesTerminal = acceptsControl
-        if view.font.pointSize != state.fontSize {
+        view.automaticallyResizesTerminal = acceptsControl && !state.usesNativeRelay
+        let changedFont = view.font.pointSize != state.fontSize
+        if changedFont {
             view.font = .monospacedSystemFont(ofSize: state.fontSize, weight: .regular)
         }
         // A view-only pane cannot reach the application, so its pans scroll the
         // local scrollback instead of being reported as wheel movement.
         view.allowMouseReporting = acceptsControl
-        if context.coordinator.gridRevision != state.gridRevision {
+        if !state.usesNativeRelay, context.coordinator.gridRevision != state.gridRevision {
             context.coordinator.gridRevision = state.gridRevision
             context.coordinator.lastAppliedAuthoritativeSize = (
                 state.authoritativeColumns, state.authoritativeRows
@@ -578,6 +610,7 @@ struct RemoteTerminalView: UIViewRepresentable {
                 context.coordinator.outputIndex = 0
                 feedPendingOutput(into: view, coordinator: context.coordinator)
                 try view.invalidateAfterCheckpointImport()
+                onCheckpointImported?(state.checkpointRevision)
             } catch {
                 view.acceptsUserInput = false
                 view.automaticallyResizesTerminal = false
@@ -597,7 +630,16 @@ struct RemoteTerminalView: UIViewRepresentable {
         context.coordinator.followOutputRevision = state.followOutputRevision
         context.coordinator.synchronizeViewport(from: view)
         view.acceptsUserInput = acceptsControl
-        if gainedControl { view.resizeToFit() }
+        if state.usesNativeRelay {
+            if !acceptsControl {
+                context.coordinator.pendingResize?.cancel()
+                context.coordinator.lastRequestedNativeSize = nil
+            } else if gainedControl || gainedFocus || changedFont {
+                context.coordinator.requestNativeResize(from: view)
+            }
+        } else if gainedControl {
+            view.resizeToFit()
+        }
         if requestsKeyboardFocus && (gainedControl || gainedFocus) {
             let coordinator = context.coordinator
             Task { @MainActor in
@@ -623,16 +665,21 @@ struct RemoteTerminalView: UIViewRepresentable {
     }
 
     private func feedPendingOutput(into view: TerminalView, coordinator: Coordinator) {
-        guard coordinator.outputIndex <= state.outputChunks.count else {
+        guard coordinator.outputIndex <= state.renderUpdates.count else {
             coordinator.outputIndex = 0
             return
         }
-        if coordinator.outputIndex < state.outputChunks.count {
-            for bytes in state.outputChunks[coordinator.outputIndex...] {
-                let array = Array(bytes)
-                view.feed(byteArray: array[...])
+        if coordinator.outputIndex < state.renderUpdates.count {
+            for update in state.renderUpdates[coordinator.outputIndex...] {
+                switch update {
+                case .output(let bytes):
+                    let array = Array(bytes)
+                    view.feed(byteArray: array[...])
+                case .geometry(let columns, let rows):
+                    view.applyTerminalGeometry(columns: columns, rows: rows)
+                }
             }
-            coordinator.outputIndex = state.outputChunks.count
+            coordinator.outputIndex = state.renderUpdates.count
             if state.needsOutputCompaction,
                !coordinator.compactionPending {
                 do {
@@ -670,6 +717,7 @@ struct RemoteTerminalView: UIViewRepresentable {
         var outputIndex = 0
         var gridRevision = -1
         var lastAppliedAuthoritativeSize: (Int, Int)?
+        var lastRequestedNativeSize: NativeTerminalResize?
         /// Coalesces viewport changes so only a size the view settles on reaches the Mac.
         var pendingResize: Task<Void, Never>?
         var failedCheckpointRevision = -1
@@ -719,6 +767,22 @@ struct RemoteTerminalView: UIViewRepresentable {
                 }
                 let bracketed = view.getTerminal().bracketedPasteMode
                 if state.bracketedPasteMode != bracketed { state.bracketedPasteMode = bracketed }
+            }
+        }
+
+        @MainActor func requestNativeResize(from view: TerminalView) {
+            guard parent.state.usesNativeRelay, parent.state.ownsControl, !parent.state.isAwaitingCheckpoint,
+                  parent.requestsKeyboardFocus, !isDismantled else { return }
+            pendingResize?.cancel()
+            pendingResize = Task { @MainActor [weak self, weak view] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard let self, let view, !Task.isCancelled, !self.isDismantled,
+                      self.parent.state.usesNativeRelay, self.parent.state.ownsControl,
+                      !self.parent.state.isAwaitingCheckpoint, self.parent.requestsKeyboardFocus,
+                      let geometry = NativeTerminalResize(fitting: view),
+                      geometry != self.lastRequestedNativeSize else { return }
+                self.lastRequestedNativeSize = geometry
+                self.parent.onNativeResize?(geometry)
             }
         }
 
@@ -1039,8 +1103,10 @@ struct TerminalActionsView: View {
 final class ClipboardTerminalView: TerminalView {
     var onPasteImage: ((Data) -> Void)?
     var onToggleMaximise: (() -> Void)?
+    var onLayoutGeometryChanged: ((TerminalView) -> Void)?
     var canMaximise = false
     var clipboard: UIPasteboard = .general
+    private var lastLayoutGeometry: TerminalImageGeometry?
 
     /// `TerminalView` is a `UIScrollView`, and UIKit rewinds the active scroll view to the top when
     /// the status bar is tapped. A tap anywhere near the title then threw the scrollback back to
@@ -1054,6 +1120,15 @@ final class ClipboardTerminalView: TerminalView {
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         scrollsToTop = false
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let onLayoutGeometryChanged else { return }
+        let geometry = imageRenderingGeometry
+        guard geometry != lastLayoutGeometry else { return }
+        lastLayoutGeometry = geometry
+        onLayoutGeometryChanged(self)
     }
 
     override var keyCommands: [UIKeyCommand]? {

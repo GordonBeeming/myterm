@@ -1,13 +1,60 @@
+mod approval;
 mod authority;
 pub mod command;
+mod directory_possession;
+mod relay_access;
+mod relay_admission;
+pub mod relay_channel;
+mod relay_delivery;
+mod relay_lease_clock;
+mod relay_lease_witness;
+mod relay_location;
+mod relay_move;
+mod relay_peers;
+mod relay_recovery_consent;
+mod relay_recovery_follow;
+mod relay_recovery_inbox;
+mod relay_recovery_read;
+pub mod relay_socket;
+mod relay_write_lease;
+mod routing;
 mod statements;
 mod storage;
 
+pub use approval::{ApprovalApplicantStep, ApprovalAttempt, ApprovalBinding, ApprovalRole, ApprovalTls,
+    ApprovalTlsStep, ApproverRole, ConfirmedApproval, PendingApprovalApplicant, RegisteredApprovalApplicant, VerifiedApprovalApplicant};
 pub use authority::Authority;
+pub use directory_possession::{DirectoryKeyChallenge, DirectoryKeyProof};
+pub use relay_location::{InitializeRelayLocation, RelayLocation};
+pub use relay_move::{
+    AbortRelayMoveRequest, CommitMoveInput, ExportNativeMoveInput, ExportNativeMoveRequest,
+    MoveCommit, MoveDestinationPin, MoveExportGrant,
+    MoveFinalApproval, MovePrepared, MoveSourceAbort, MoveSourceAuthorization, MoveSourceFence,
+    NativeMoveSections, NativeRecoverySections, RelayMoveTicket,
+};
+pub use relay_move::{MoveActivation, MoveActivationRequest, MoveInstallation, MoveInstallationInput,
+    MoveInstallationRequest, MoveInstallationSection};
+pub use relay_peers::approved_client_pin;
+pub use relay_recovery_consent::{CommitRecoveryMoveInput, RecoveryClockAcceptance, RecoveryConsentInput, RecoveryFenceRequest,
+    RecoveryInstallationInput, RecoveryPreparationInput};
+pub use relay_recovery_inbox::{RecoveryContinuation, RecoveryInboxEntry, RecoveryInboxGeneration};
+pub use relay_write_lease::{
+    RelayWriteLease, RelayWriteLeaseAdoption, RelayWriteLeaseAdoptionIntent,
+    RelayWriteLeaseAdoptionRefreshRequest, RelayWriteLeaseAdoptionRequest,
+    RelayWriteLeaseOffer, RelayWriteLeaseRecoveryTicketRequest, RelayWriteLeaseRequest,
+    RelayWriteLeaseResume, RelayWriteLeaseResumeRequest,
+    RelayWriteLeaseStatus, RelayWriteLeaseStatusRequest,
+    RelayWriteLeaseStop, RelayWriteLeaseStopRequest, RelayWriteLeaseWait,
+};
+pub use routing::{
+    RelayRoutingAuthorization, RelayRoutingCheckpoint, RelayRoutingRemoval,
+    RelayRoutingRemovalPage, RelayRoutingRequest, RelayRoutingRole,
+};
 pub use statements::{
-    AccountGenesis, Admission, Credential, CredentialMode, CredentialStatus, EnrollmentRequest,
-    HolderProof, IssueCredential, ManagementRequest, MembershipEvent, MembershipOperation, Signed,
-    SigningIdentity,
+    AccountGenesis, Admission, ClientAdmission, ClientApprovalProof, Credential, CredentialMode,
+    CredentialStatus, DirectoryAgreementRegistration, DirectoryEpochProposal,
+    DirectoryEpochReceipt, EnrollmentRequest, HolderProof, IssueCredential, ManagementRequest,
+    MembershipEvent, MembershipOperation, Signed, SigningIdentity,
 };
 
 #[derive(Debug)]
@@ -23,6 +70,20 @@ pub enum Error {
     IdentityConflict,
     IdentityRemoved,
     AdmissionLimited,
+    StaleRelaySetting,
+    RelayRevisionExhausted,
+    RelayLocationRequired,
+    InvalidRelayLocation,
+    RelayLocationChanged,
+    RelayLeaseWitness,
+    RelaySecurityWitnessRequired,
+    RelayRecoveryClockAcceptanceRequired,
+    RelayRecoveryWaitIncomplete,
+    RelayDeliveryUnavailable,
+    RelayDeliveryRejected,
+    RelayAdmissionNotPending,
+    RelayAdmissionExpired,
+    InvalidRelayResponse,
     UnsafeStatePermissions,
     UnpublishableStateFile,
     Store(rusqlite::Error),
@@ -46,6 +107,20 @@ impl std::fmt::Display for Error {
             Self::IdentityConflict => "An existing identity is bound to a different enrollment",
             Self::IdentityRemoved => "This server identity was removed from the account",
             Self::AdmissionLimited => "Deployment admission limit reached for this hour",
+            Self::StaleRelaySetting => "Relay access has changed since the supplied revision",
+            Self::RelayRevisionExhausted => "Relay access revision limit reached",
+            Self::RelayLocationRequired => "Relay delivery requires a trusted relay location",
+            Self::InvalidRelayLocation => "Relay location could not be verified",
+            Self::RelayLocationChanged => "Relay delivery was superseded by a newer location or setting",
+            Self::RelayLeaseWitness => "Relay lease control does not match its durable witness",
+            Self::RelaySecurityWitnessRequired => "Unavailable-source recovery requires a membership and credential witness",
+            Self::RelayRecoveryClockAcceptanceRequired => "Relay recovery requires reviewed clock and restore evidence for the adopted source",
+            Self::RelayRecoveryWaitIncomplete => "The source write lease recovery wait has not elapsed",
+            Self::RelayDeliveryUnavailable => "Relay delivery is unavailable; the setting remains pending",
+            Self::RelayDeliveryRejected => "The relay rejected this setting; the setting remains pending",
+            Self::RelayAdmissionNotPending => "Begin native relay admission before submitting a grant",
+            Self::RelayAdmissionExpired => "The native relay admission challenge expired",
+            Self::InvalidRelayResponse => "The relay did not confirm the current setting",
             Self::UnsafeStatePermissions => {
                 "Enrollment requires private storage owned by this user, with ownership enforced and no additional access grants"
             }

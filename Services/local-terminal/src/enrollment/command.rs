@@ -2,11 +2,13 @@ use super::storage::{
     install_json, prepare_state_directory, publish_file, read_bounded, read_json, signing_key,
     stage_file, validate_state_directory,
 };
+use super::{relay_access, relay_delivery, relay_peers, relay_socket, relay_write_lease};
 use super::{
-    AccountGenesis, Authority, Credential, CredentialMode, CredentialStatus, EnrollmentRequest,
-    Error, HolderProof, IssueCredential, Result, Signed, SigningIdentity,
+    AccountGenesis, Authority, CommitMoveInput, ExportNativeMoveInput, Credential, CredentialMode, CredentialStatus,
+    EnrollmentRequest, Error, HolderProof, IssueCredential, MoveDestinationPin,
+    RelayRoutingCheckpoint, RelayRoutingRequest, Result, Signed, SigningIdentity,
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -46,10 +48,58 @@ enum AuthorityRequest {
     Redeem {
         presentation: EnrollmentPresentation,
     },
+    RelayRoutingRemovals {
+        after: RelayRoutingCheckpoint,
+    },
+    IssueDirectoryEpoch {
+        request: Signed,
+    },
+    BeginDirectoryKeyPossession { request: Signed },
+    DirectoryEpoch,
     Events {
         after: i64,
         scope: Option<MembershipEventScope>,
     },
+    InitializeRelayLocation {
+        request: Signed,
+    },
+    AuthorizeRelayRouting {
+        request: Signed,
+    },
+    RelayLocation,
+    BeginRelayWriteLeaseAdoption { request: Signed },
+    RefreshRelayWriteLeaseAdoption { request: Signed },
+    RecordRelayWriteLeaseAdoption { receipt: Signed },
+    IssueRelayWriteLease { request: Signed, offer: Signed },
+    RelayWriteLeaseStatus { request: Signed },
+    StopRelayWriteLease { request: Signed, ticket: Signed, destination: MoveDestinationPin },
+    ResumeRelayWriteLease { request: Signed },
+    VerifyRelayWriteLeaseRecoveryTicket { request: Signed, ticket: Signed },
+    VerifyRelayMoveTicket {
+        ticket: Signed,
+        destination: MoveDestinationPin,
+    },
+    AuthorizeRelayMoveSource {
+        ticket: Signed,
+        destination: MoveDestinationPin,
+        issuer: SigningIdentity,
+        grant: Signed,
+    },
+    AbortRelayMoveSource {
+        request: Signed,
+    },
+    CommitRelayMove {
+        input: CommitMoveInput,
+    },
+    ExportNativeMoveSections { input: ExportNativeMoveInput },
+    ExportNativeRecoverySections { request: Signed, ticket: Signed },
+    VerifyRecoveryConsent { input: super::RecoveryConsentInput },
+    VerifyRecoveryPreparation { input: super::RecoveryPreparationInput },
+    IssueRecoveryWriteFence { request: Signed, ticket: Signed },
+    CommitRecoveryMove { input: super::CommitRecoveryMoveInput },
+    IssueRecoveryMoveInstallation { input: super::RecoveryInstallationInput },
+    IssueMoveActivation { request: Signed, commit: Signed },
+    IssueRecoveryMoveActivation { request: Signed, commit: Signed },
 }
 
 #[derive(Deserialize)]
@@ -57,6 +107,12 @@ enum AuthorityRequest {
 struct MembershipEventScope {
     account: String,
     digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayRoutingNonce {
+    challenge: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -163,20 +219,109 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
             output(&binding)
         }
         "configure-authority" => output(&configure_authority(input()?, directory)?),
+        "issue-move-installation" => {
+            let request = bounded_input(32 * 1024 * 1024)?;
+            let (mut authority, _) = reopen_authority(directory)?;
+            output(&authority.issue_move_installation(request)?)
+        }
         "authority-request" => {
             let request = input()?;
-            prepare_state_directory(directory)?;
-            let binding: AccountBinding = read_json(&directory.join("account.json"), MAX_INPUT)?;
-            let signer = signing_key(&directory.join("authority-signing.key"), false)?;
-            let mut authority = Authority::reopen(
-                &directory.join("authority"),
-                &binding.genesis,
-                binding.anchor.clone(),
-                &signer,
-            )?;
+            let (mut authority, binding) = reopen_authority(directory)?;
             match request {
                 AuthorityRequest::Issue { request } => output(&authority.issue(&request)?),
                 AuthorityRequest::Manage { request } => output(&authority.manage(&request)?),
+                AuthorityRequest::InitializeRelayLocation { request } => {
+                    output(&authority.initialize_relay_location(&request)?)
+                }
+                AuthorityRequest::RelayLocation => output(&authority.relay_location()?),
+                AuthorityRequest::BeginRelayWriteLeaseAdoption { request } => {
+                    let origin = authority.relay_write_lease_adoption_origin(&request)?;
+                    let published_key = relay_write_lease::published_worker_key(&origin)?;
+                    output(&authority.begin_relay_write_lease_adoption(&request, &published_key)?)
+                }
+                AuthorityRequest::RefreshRelayWriteLeaseAdoption { request } => {
+                    output(&authority.refresh_relay_write_lease_adoption(&request)?)
+                }
+                AuthorityRequest::RecordRelayWriteLeaseAdoption { receipt } => {
+                    output(&authority.record_relay_write_lease_adoption(&receipt)?)
+                }
+                AuthorityRequest::IssueRelayWriteLease { request, offer } => {
+                    output(&authority.issue_relay_write_lease(&request, &offer)?)
+                }
+                AuthorityRequest::RelayWriteLeaseStatus { request } => {
+                    output(&authority.relay_write_lease_status(&request)?)
+                }
+                AuthorityRequest::StopRelayWriteLease {
+                    request,
+                    ticket,
+                    destination,
+                } => {
+                    let origin = authority.relay_write_lease_stop_destination(
+                        &request,
+                        &ticket,
+                        &destination,
+                    )?;
+                    let published_key = origin
+                        .as_deref()
+                        .map(relay_write_lease::published_worker_key)
+                        .transpose()?;
+                    output(&authority.stop_relay_write_lease(
+                        &request,
+                        &ticket,
+                        &destination,
+                        published_key.as_ref(),
+                    )?)
+                }
+                AuthorityRequest::ResumeRelayWriteLease { request } => {
+                    output(&authority.resume_relay_write_lease(&request)?)
+                }
+                AuthorityRequest::VerifyRelayWriteLeaseRecoveryTicket { request, ticket } => {
+                    output(&authority.verify_relay_write_lease_recovery_ticket(&request, &ticket)?)
+                }
+                AuthorityRequest::VerifyRelayMoveTicket {
+                    ticket,
+                    destination,
+                } => output(&authority.verify_relay_move_ticket(&ticket, &destination)?),
+                AuthorityRequest::AuthorizeRelayMoveSource {
+                    ticket,
+                    destination,
+                    issuer,
+                    grant,
+                } => output(&authority.authorize_relay_move_source(
+                    &ticket,
+                    &destination,
+                    &issuer,
+                    &grant,
+                )?),
+                AuthorityRequest::AbortRelayMoveSource { request } => {
+                    output(&authority.abort_relay_move_source(&request)?)
+                }
+                AuthorityRequest::CommitRelayMove { input } => {
+                    output(&authority.commit_relay_move(input)?)
+                }
+                AuthorityRequest::ExportNativeMoveSections { input } => output(&authority.export_native_move_sections(input)?),
+                AuthorityRequest::ExportNativeRecoverySections { request, ticket } => {
+                    output(&authority.export_native_recovery_sections(&request, &ticket)?)
+                }
+                AuthorityRequest::VerifyRecoveryConsent { input } => {
+                    output(&authority.verify_recovery_consent(input)?)
+                }
+                AuthorityRequest::VerifyRecoveryPreparation { input } => {
+                    output(&authority.verify_recovery_preparation(input)?)
+                }
+                AuthorityRequest::IssueRecoveryWriteFence { request, ticket } => {
+                    output(&authority.issue_recovery_write_fence(&request, &ticket)?)
+                }
+                AuthorityRequest::CommitRecoveryMove { input } => {
+                    output(&authority.commit_recovery_move(input)?)
+                }
+                AuthorityRequest::IssueRecoveryMoveInstallation { input } => {
+                    output(&authority.issue_recovery_move_installation(input)?)
+                }
+                AuthorityRequest::IssueMoveActivation { request, commit } => output(&authority.issue_move_activation(&request, &commit)?),
+                AuthorityRequest::IssueRecoveryMoveActivation { request, commit } => {
+                    output(&authority.issue_recovery_move_activation(&request, &commit)?)
+                }
                 AuthorityRequest::ExportDeployment {
                     request,
                     pinned_anchor,
@@ -195,6 +340,19 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
                     &presentation.request,
                     &presentation.possession,
                 )?),
+                AuthorityRequest::AuthorizeRelayRouting { request } => {
+                    output(&authority.authorize_relay_routing(&request)?)
+                }
+                AuthorityRequest::RelayRoutingRemovals { after } => {
+                    output(&authority.relay_routing_removals(after)?)
+                }
+                AuthorityRequest::IssueDirectoryEpoch { request } => {
+                    output(&authority.issue_directory_epoch(&request)?)
+                }
+                AuthorityRequest::DirectoryEpoch => output(&authority.directory_epoch()?),
+                AuthorityRequest::BeginDirectoryKeyPossession { request } => {
+                    output(&authority.begin_directory_key_possession(&request)?)
+                }
                 AuthorityRequest::Events { after, scope } => {
                     let events = match scope {
                         Some(scope) => authority.events_after_checkpoint(
@@ -209,6 +367,29 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
             }
         }
         "prepare-server" => output(&prepare_server(input()?, directory, None)?),
+        "relay-admission-begin" => {
+            output(&super::relay_admission::ProvisionedAdmission::load(directory)?.begin()?)
+        }
+        "relay-admission-submit" => output(
+            &super::relay_admission::ProvisionedAdmission::load(directory)?.submit(input()?)?,
+        ),
+        "relay-routing-request" => {
+            let input: RelayRoutingNonce = input()?;
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            let authority = provisioned_authority(directory, &enrollment.account)?;
+            let location =
+                super::relay_access::selected_location_receipt(directory, &enrollment, &authority)?
+                    .ok_or(Error::RelayLocationRequired)?;
+            let signer = signing_key(&directory.join("server-signing.key"), false)?;
+            output(&RelayRoutingRequest::sign_for_nonce(
+                &enrollment,
+                &signer,
+                &authority,
+                &location,
+                input.challenge,
+            )?)
+        }
         "key-access" => {
             validate_state_directory(directory)?;
             for name in [
@@ -248,8 +429,85 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
                 presentation,
             })
         }
+        "relay-access" => {
+            let operation = input()?;
+            let disabling = matches!(
+                operation,
+                relay_access::Operation::Set { enabled: false, .. }
+            );
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            let intent = relay_access::apply(directory, &enrollment, operation)?;
+            if disabling {
+                relay_socket::wait_for_shutdown(directory)?;
+            }
+            output(&intent)
+        }
+        "relay-membership" => {
+            let page = input()?;
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            output(&relay_peers::apply(directory, &enrollment, page)?)
+        }
+        "relay-location" => {
+            let receipt = input()?;
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            let authority = provisioned_authority(directory, &enrollment.account)?;
+            output(&relay_access::install_location(
+                directory,
+                &enrollment,
+                &authority,
+                receipt,
+            )?)
+        }
+        "relay-follow-recovery" => {
+            let request = input()?;
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            let authority = provisioned_authority(directory, &enrollment.account)?;
+            let signer = signing_key(&directory.join("server-signing.key"), false)?;
+            output(&super::relay_recovery_follow::follow(directory, &enrollment, &authority, &signer, request)?)
+        }
+        "relay-recovery-inbox" => {
+            let request = input()?;
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            let authority = provisioned_authority(directory, &enrollment.account)?;
+            let signer = signing_key(&directory.join("server-signing.key"), false)?;
+            output(&super::relay_recovery_read::read(directory, &enrollment, &authority, &signer, request)?)
+        }
+        "relay-deliver" => {
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            let authority = provisioned_authority(directory, &enrollment.account)?;
+            let signer = signing_key(&directory.join("server-signing.key"), false)?;
+            output(&relay_delivery::deliver(
+                directory,
+                &enrollment,
+                &authority,
+                &signer,
+            )?)
+        }
         _ => Err(Error::InvalidArtifact),
     }
+}
+
+pub(super) fn provisioned_authority(directory: &Path, account: &str) -> Result<VerifyingKey> {
+    provisioned_genesis(directory, account)?.authority.key()
+}
+
+pub(super) fn provisioned_genesis(directory: &Path, account: &str) -> Result<AccountGenesis> {
+    provisioned_genesis_receipt(directory, account)?.read()
+}
+
+pub(super) fn provisioned_genesis_receipt(directory: &Path, account: &str) -> Result<Signed> {
+    let binding: AccountBinding =
+        read_json(&directory.join("provisioned-account.json"), MAX_INPUT)?;
+    if binding.anchor != account || AccountGenesis::anchor(&binding.genesis)? != account {
+        return Err(Error::WrongAccount);
+    }
+    Ok(binding.genesis)
 }
 
 pub fn provision(
@@ -342,7 +600,7 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn saved_server(
+pub(super) fn saved_server(
     directory: &Path,
 ) -> Result<(Credential, EnrollmentRequest, EnrollmentPresentation)> {
     let binding: AccountBinding =
@@ -529,8 +787,20 @@ fn now() -> Result<i64> {
 }
 
 fn input<T: DeserializeOwned>() -> Result<T> {
-    let bytes = Zeroizing::new(read_bounded(io::stdin().lock(), MAX_INPUT)?);
+    bounded_input(MAX_INPUT)
+}
+
+fn bounded_input<T: DeserializeOwned>(limit: u64) -> Result<T> {
+    let bytes = Zeroizing::new(read_bounded(io::stdin().lock(), limit)?);
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidArtifact)
+}
+
+fn reopen_authority(directory: &Path) -> Result<(Authority, AccountBinding)> {
+    prepare_state_directory(directory)?;
+    let binding: AccountBinding = read_json(&directory.join("account.json"), MAX_INPUT)?;
+    let signer = signing_key(&directory.join("authority-signing.key"), false)?;
+    let authority = Authority::reopen(&directory.join("authority"), &binding.genesis, binding.anchor.clone(), &signer)?;
+    Ok((authority, binding))
 }
 
 fn output<T: Serialize>(value: &T) -> Result<()> {

@@ -169,16 +169,28 @@ pub(super) fn stage_file(path: &Path, prefix: &str) -> Result<tempfile::NamedTem
 }
 
 pub(super) fn publish_file(
+    temporary: tempfile::NamedTempFile,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    persist_file(temporary, path, bytes, false)
+}
+
+fn persist_file(
     mut temporary: tempfile::NamedTempFile,
     path: &Path,
     bytes: &[u8],
+    replace: bool,
 ) -> Result<()> {
     let directory = path.parent().ok_or(Error::UnsafeStatePermissions)?;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| Error::Io(error.error))?;
+    if replace {
+        temporary.persist(path)
+    } else {
+        temporary.persist_noclobber(path)
+    }
+    .map_err(|error| Error::Io(error.error))?;
     File::open(directory)?.sync_all()?;
     Ok(())
 }
@@ -190,6 +202,11 @@ pub(super) fn install_once(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(super) fn install_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::InvalidArtifact)?;
     install_once(path, &bytes)
+}
+
+pub(super) fn replace_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::InvalidArtifact)?;
+    persist_file(stage_file(path, ".tmp")?, path, &bytes, true)
 }
 
 pub(super) fn signing_key(path: &Path, create: bool) -> Result<SigningKey> {

@@ -46,6 +46,10 @@ export function nextWebSocketEvent(socket, event, timeout = 5000) {
 }
 
 export async function connect(relay, origin, accountId, anchor, endpoint, flowControl = false) {
+  return (await connectWithNonce(relay, origin, accountId, anchor, endpoint, flowControl)).socket;
+}
+
+export async function connectWithNonce(relay, origin, accountId, anchor, endpoint, flowControl = false) {
   const authorized = await action(relay, origin, accountId, anchor, endpoint, "connect");
   if (authorized.status !== 200) throw new Error("Socket ticket failed: " + authorized.status);
   const { ticket } = await authorized.json();
@@ -61,5 +65,5 @@ export async function connect(relay, origin, accountId, anchor, endpoint, flowCo
   const ready = nextWebSocketEvent(socket, "message");
   socket.send(JSON.stringify({ proof: endpoint.signature(origin, anchor, "liveness", challenge.nonce), nonce: challenge.nonce }));
   if (!JSON.parse((await ready).data).ready) throw new Error("Socket did not authenticate");
-  return socket;
+  return { socket, nonce: challenge.nonce };
 }

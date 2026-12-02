@@ -14,6 +14,8 @@ public enum RemoteError: Error, LocalizedError, Equatable, Sendable {
     case authenticationRequired
     case authenticationRevoked
     case disconnected
+    case connectionInUse
+    case sessionUnavailable
     case offline
     case timedOut
     case unsafeRedirect
@@ -38,6 +40,8 @@ public enum RemoteError: Error, LocalizedError, Equatable, Sendable {
         case .authenticationRequired: "Sign in to this relay again."
         case .authenticationRevoked: "This device's sign-in has been revoked. Sign in again."
         case .disconnected: "The host is not connected."
+        case .connectionInUse: "This MyTerm endpoint already has an open terminal connection."
+        case .sessionUnavailable: "That terminal session is unavailable on this MyTerm server."
         case .offline: "The relay could not be reached."
         case .timedOut: "The relay did not respond in time."
         case .unsafeRedirect: "The relay attempted to redirect credentials to another origin."

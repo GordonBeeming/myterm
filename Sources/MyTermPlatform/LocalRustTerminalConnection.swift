@@ -2,6 +2,7 @@
 import Darwin
 import Foundation
 import MyTermContinuity
+import MyTermRemote
 import os
 
 enum LocalRustTerminalError: LocalizedError {
@@ -312,11 +313,7 @@ final class LocalRustTerminalConnection: Sendable {
         let height: UInt16
     }
 
-    struct Controller: Sendable {
-        let owner: UUID?
-        let revision: UInt64
-        let ownerConnected: Bool
-    }
+    typealias Controller = NativeTerminalWire.Controller
 
     struct Checkpoint: Sendable {
         let sequence: UInt64
@@ -576,14 +573,8 @@ final class LocalRustTerminalConnection: Sendable {
     }
 
     private static func controller(_ data: Data) throws -> Controller {
-        guard data.count == 25, let connected = data.last, connected <= 1 else {
-            throw LocalRustTerminalError.invalidMessage
-        }
-        let owner = data.prefix(16).withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-        let revision = uint64(data.dropFirst(16).prefix(8))
-        let unowned = data.prefix(16).allSatisfy { $0 == 0 }
-        guard !unowned || connected == 0 else { throw LocalRustTerminalError.invalidMessage }
-        return Controller(owner: unowned ? nil : owner, revision: revision, ownerConnected: connected == 1)
+        do { return try NativeTerminalWire.controller(data) }
+        catch { throw LocalRustTerminalError.invalidMessage }
     }
 
     private func readCheckpoint() throws -> Checkpoint {
@@ -741,11 +732,10 @@ final class LocalRustTerminalConnection: Sendable {
 
     private func readFrame() throws -> (Reply, Data) {
         let header = try read(exactly: 5)
-        let length = Int(Self.uint32(header.dropFirst()))
-        guard length <= Self.maximumFrameLength, let reply = Reply(rawValue: header[header.startIndex]) else {
+        guard let decoded = try? NativeTerminalWire.frameHeader(header), let reply = Reply(rawValue: decoded.kind) else {
             throw LocalRustTerminalError.invalidMessage
         }
-        return (reply, try read(exactly: length))
+        return (reply, try read(exactly: decoded.length))
     }
 
     private func clearTimeout(_ option: Int32) throws {

@@ -16,6 +16,7 @@ on:
       - 'Sources/MyTermCore/**'
       - 'Sources/MyTermPlatform/**'
       - 'Vendor/SwiftTerm/**'
+      - 'Vendor/MyTermApproval/**'
       - 'script/deploy_companion_testflight.sh'
       - 'script/test_companion.sh'
       - 'script/select_companion_simulator.py'
@@ -60,7 +61,9 @@ jobs:
           go-version-file: Services/relay/go.mod
           cache-dependency-path: Services/relay/go.sum
       - name: Test native remote protocol and cryptography
-        run: swift test --package-path Packages/MyTermRemote --parallel
+        run: |
+          python3 -B Vendor/MyTermApproval/prepare.py --swift-host
+          swift test --package-path Packages/MyTermRemote --parallel
       - name: Test TestFlight configuration renderer
         run: bash script/test_companion_testflight_helper.sh
 
