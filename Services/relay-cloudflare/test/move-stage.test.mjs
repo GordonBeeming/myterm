@@ -15,6 +15,7 @@ import { VirtualAuthenticator } from "./virtual-authenticator.mjs";
 
 const sourceOrigin = "https://source.example";
 const destinationOrigin = "https://destination.example";
+const longDestinationOrigin = "https://" + ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(53), "example"].join(".");
 const token = (bytes) => randomBytes(bytes).toString("base64url");
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const message = (purpose, bytes) => Buffer.concat([Buffer.from("myterm-account-v1:" + purpose + "\0"), bytes]);
@@ -267,8 +268,10 @@ async function moveRecoveredAccount({ source, destination, owner, account, found
   assert.equal(forwarded.status, 201, await forwarded.clone().text());
 }
 
-async function preparedDestination(t, invalidDirectory = false, sourceBindings = {}, substitutedRelaySection, recoveryActor) {
+async function preparedDestination(t, invalidDirectory = false, sourceBindings = {}, substitutedRelaySection, recoveryActor,
+  configuredDestinationOrigin = destinationOrigin) {
   const swift = await cryptoKitSender(t);
+  const destinationOrigin = configuredDestinationOrigin;
   let destination;
   const source = await start(t, sourceOrigin, request => {
     assert.equal(request.url, destinationOrigin + "/v1/move-identity");
@@ -291,8 +294,8 @@ async function preparedDestination(t, invalidDirectory = false, sourceBindings =
     }
     return redirect ? Response.redirect("https://untrusted.example/v1/move-identity") : source.dispatchFetch(request.url);
   }, recoveryActor ? { RELAY_WRITE_LEASES_READY: "1" } : {});
-  const owner = await register(destination);
-  const outsider = await register(destination);
+  const owner = await register(destination, destinationOrigin);
+  const outsider = await register(destination, destinationOrigin);
   const sourceOwner = await register(source, sourceOrigin);
   const founder = new Endpoint();
   const ordering = new Endpoint();
@@ -340,13 +343,14 @@ async function preparedDestination(t, invalidDirectory = false, sourceBindings =
   }
   const destinationAccountId = owner.accountId;
   const base = "/v1/accounts/" + destinationAccountId;
-  const staged = (purpose, body, session = owner.session) => post(destination, base + "/move-stage/" + purpose, body, session);
+  const staged = (purpose, body, session = owner.session) =>
+    post(destination, base + "/move-stage/" + purpose, body, session, destinationOrigin);
   const expiresAt = Date.now() + (recoveryActor ? 120_000 : 45_000);
   const reservationBody = {
     expiresAt, genesis, requestNonce: token(32), sourceLocation: location,
     requiredFeatures: ["opaque-account-state-v1", "pending-operation-inbox-v1"],
   };
-  const reserve = (body = reservationBody) => post(destination, base + "/move-reservation", body, owner.session);
+  const reserve = (body = reservationBody) => post(destination, base + "/move-reservation", body, owner.session, destinationOrigin);
   const reservation = await reserve();
   assert.equal(reservation.status, 201);
   const ticket = await reservation.json();
@@ -516,6 +520,7 @@ async function preparedDestination(t, invalidDirectory = false, sourceBindings =
       const liveCommit = signed("relay-move-commit", commitFields, ordering);
       assert.equal((await staged("commit", { commit: liveCommit, sourceLocation: location })).status, 401);
       const commit = signed("relay-move-recovery-commit", commitFields, ordering);
+      if (destinationOrigin === longDestinationOrigin) assert.ok(commit.statement.length > 2048);
       const commitDigest = digest("relay-move-recovery-commit", commit);
       const recorded = await staged("commit", { commit, sourceLocation: location });
       assert.equal(recorded.status, 201, await recorded.clone().text());
@@ -659,7 +664,8 @@ async function preparedDestination(t, invalidDirectory = false, sourceBindings =
           relayOrigin: destinationOrigin, renewal: 1 }, ordering);
         assert.equal((await fromDestination("write-lease-install", { proof: lease })).status, 200);
         const purpose = "canonical-route-admit";
-        const challenged = await post(destination, base + "/endpoint-challenge", { endpointId: founder.id, purpose });
+        const challenged = await post(destination, base + "/endpoint-challenge", { endpointId: founder.id, purpose }, undefined,
+          destinationOrigin);
         assert.equal(challenged.status, 200);
         const { nonce } = await challenged.json();
         const grant = signed("relay-routing-authorization", { locationDigest, locationSequence: 1, membershipHead, membershipSequence,
@@ -835,8 +841,8 @@ test("a live-source move from a recovered account preserves the inbox generation
   await preparedDestination(t, false, { RELAY_WRITE_LEASES_READY: "1" }, undefined, "member-forwarded");
 });
 
-test("a returned source forwards recovery only after witnessed lease exhaustion", { timeout: 240_000 }, async t => {
-  await preparedDestination(t, false, { RELAY_WRITE_LEASES_READY: "1" }, undefined, "member-source-returned");
+test("a returned source forwards recovery to a long self-hosted origin only after witnessed lease exhaustion", { timeout: 240_000 }, async t => {
+  await preparedDestination(t, false, { RELAY_WRITE_LEASES_READY: "1" }, undefined, "member-source-returned", longDestinationOrigin);
 });
 
 for (const section of ["currentState", "pendingOperations", "inboxAcknowledgements"]) {

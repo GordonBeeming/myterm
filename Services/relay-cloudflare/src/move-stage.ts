@@ -8,7 +8,8 @@ import { recoveryInboxGeneration, verifyRecoveryEvidence } from "./move-recovery
 import { installationOptions, installationSnapshotDigest, installedStorage, installMoveStorage,
   matchesSealedMoveStorage } from "./move-installation";
 import {
-  fetchMoveSigningKey, moveChunkPrefix, moveCommitKey, moveFeatures, movePreparedKey, moveStageKey, readMoveReservation, readMoveTransferKey,
+  fetchMoveSigningKey, maxMoveCommitEncodedBytes, moveChunkPrefix, moveCommitKey, moveFeatures, movePreparedKey, moveStageKey,
+  readMoveReservation, readMoveTransferKey,
   readRecoveryCancellation, removeMoveReservation,
   signedStatement, signPreparedMove, statementMessage, uuid, validOrigin,
 } from "./move-reservation";
@@ -324,7 +325,7 @@ async function prepareRecoveryMove(storage: DurableObjectStorage, control: R2Buc
 async function commitRecoveryStage(storage: DurableObjectStorage, stage: RecoveryStage, body: Record<string, unknown>) {
   const prepared = signedStatement(storage.kv.get(movePreparedKey), "relay-move-recovery-prepared");
   if (!prepared) return error(409, "move_stage_incomplete");
-  const commit = signedStatement(body.commit, "relay-move-recovery-commit");
+  const commit = signedStatement(body.commit, "relay-move-recovery-commit", maxMoveCommitEncodedBytes);
   const predecessor = signedStatement(body.sourceLocation, "relay-location");
   const successor = commit && signedStatement(commit.fields.location, "relay-location");
   if (Object.keys(body).length !== 2 || !commit || !predecessor || !successor) return error(401, "move_commit_invalid");
@@ -396,7 +397,7 @@ async function commitStage(storage: DurableObjectStorage, stage: Stage, body: Re
   const prepared = signedStatement(storage.kv.get(movePreparedKey), "relay-move-prepared");
   if (!prepared) return error(409, "move_stage_incomplete");
   const predecessor = signedStatement(body.sourceLocation, "relay-location");
-  const commit = signedStatement(body.commit, "relay-move-commit");
+  const commit = signedStatement(body.commit, "relay-move-commit", maxMoveCommitEncodedBytes);
   const successor = commit && signedStatement(commit.fields.location, "relay-location");
   if (Object.keys(body).length !== 2 || !predecessor || !commit || !successor) return error(401, "move_commit_invalid");
   const { account, authorityKey, destinationAccountId, destinationOrigin, fenceDigest, inboxGeneration, manifestDigest,
@@ -436,7 +437,7 @@ export async function readRecoveryCommit(
   const stage = storage.kv.get<StagedMove>(moveStageKey);
   const committed = storage.kv.get<Committed>(moveCommitKey);
   if (stage?.mode !== "recovery" || committed?.digest !== commitDigest) return undefined;
-  const proof = signedStatement(committed.receipt, "relay-move-recovery-commit");
+  const proof = signedStatement(committed.receipt, "relay-move-recovery-commit", maxMoveCommitEncodedBytes);
   if (!proof || proof.fields.previous !== previous || await sha256(proof.message) !== commitDigest ||
       !await verifyEd25519(stage.authorityKey, proof.signature, proof.message)) return undefined;
   return committed.receipt;
@@ -461,7 +462,8 @@ async function validatedTransfer(storage: DurableObjectStorage, stage: Stage) {
 }
 
 async function validatedCommittedTransfer(storage: DurableObjectStorage, stage: StagedMove, committed: Committed) {
-  const commit = signedStatement(committed.receipt, stage.mode === "recovery" ? "relay-move-recovery-commit" : "relay-move-commit");
+  const purpose = stage.mode === "recovery" ? "relay-move-recovery-commit" : "relay-move-commit";
+  const commit = signedStatement(committed.receipt, purpose, maxMoveCommitEncodedBytes);
   if (!commit || await sha256(commit.message) !== committed.digest ||
       !await verifyEd25519(stage.authorityKey, commit.signature, commit.message)) return undefined;
   if (stage.mode === "recovery") {

@@ -245,6 +245,7 @@ public enum RelayWriteLeaseRecoveryWait: Equatable, Sendable, Decodable {
         }
     }
 }
+#endif
 
 struct RelayWriteLeaseStop: AccountEnrollmentStatement {
     static let signingPurpose = "relay-write-lease-stop"
@@ -285,6 +286,7 @@ struct RelayWriteLeaseStop: AccountEnrollmentStatement {
     }
 }
 
+#if os(macOS)
 /// Native inputs for preparing a recovery manifest.
 public struct NativeRecoveryMoveSections: Decodable, Sendable {
     public let membershipCheckpoint: EnrollmentMembershipCheckpoint

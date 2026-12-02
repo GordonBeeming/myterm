@@ -56,7 +56,7 @@ public struct CloudflareRelayTerminal: Sendable {
                 let events = try await socket.connect()
                 let result = try await RelayTerminalTLS.withConnection(
                     clientKey: localKey, pinnedServerKey: serverKey,
-                    carry: { wire in try await carry(wire, events: events, socket: socket) },
+                    carry: { wire in try await carry(wire, events: events, socket: socket, generation: nativeToken) },
                     use: use
                 )
                 await socket.disconnect()
@@ -81,7 +81,8 @@ public struct CloudflareRelayTerminal: Sendable {
 
     private func carry(_ wire: RelayTerminalTLS.Ciphertext,
                        events: AsyncThrowingStream<CloudflareRelayEvent, Error>,
-                       socket: CloudflareRelaySocket) async throws {
+                       socket: CloudflareRelaySocket, generation: UUID) async throws {
+        let carrier = NativeRelayCarrier(generation: generation)
         let (oneReady, announceReady) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
@@ -96,8 +97,8 @@ public struct CloudflareRelayTerminal: Sendable {
                         announceReady.finish()
                     case .frame(let frame):
                         guard ready else { throw RemoteError.invalidMessage }
-                        if frame.sender == serverEndpoint {
-                            try await wire.output.write(ByteBuffer(bytes: frame.ciphertext))
+                        if frame.sender == serverEndpoint, let ciphertext = carrier.serverCiphertext(frame.ciphertext) {
+                            try await wire.output.write(ByteBuffer(bytes: ciphertext))
                         }
                         try await socket.acknowledge(frame.receipt)
                     case .unavailable(let endpoint):
@@ -108,17 +109,39 @@ public struct CloudflareRelayTerminal: Sendable {
             group.addTask {
                 var iterator = oneReady.makeAsyncIterator()
                 guard await iterator.next() != nil else { throw RemoteError.disconnected }
+                var starts = true
                 for try await buffer in wire.input {
                     let bytes = Data(buffer.readableBytesView)
                     for start in stride(from: 0, to: bytes.count, by: RelayTerminalTLS.maximumRecord) {
                         let chunk = Data(bytes.dropFirst(start).prefix(RelayTerminalTLS.maximumRecord))
-                        try await socket.send(destination: serverEndpoint, ciphertext: chunk)
+                        try await socket.send(destination: serverEndpoint, ciphertext: carrier.frame(chunk, starts: starts))
+                        starts = false
                     }
                 }
             }
             defer { group.cancelAll() }
             _ = try await group.next()
         }
+    }
+}
+
+struct NativeRelayCarrier: Sendable {
+    private let generation: Data
+    private static let headerSize = 17
+
+    init(generation: UUID) {
+        self.generation = withUnsafeBytes(of: generation.uuid) { Data($0) }
+    }
+
+    func frame(_ ciphertext: Data, starts: Bool) -> Data {
+        Data([starts ? 1 : 0]) + generation + ciphertext
+    }
+
+    func serverCiphertext(_ frame: Data) -> Data? {
+        let size = frame.count - Self.headerSize
+        guard (1...RelayTerminalTLS.maximumRecord).contains(size), frame.first == 0,
+              frame.dropFirst().prefix(generation.count) == generation else { return nil }
+        return frame.dropFirst(Self.headerSize)
     }
 }
 

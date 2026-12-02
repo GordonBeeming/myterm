@@ -2,7 +2,7 @@ import { base64Url, canonicalBase64, sha256, utf8, verifyEd25519 } from "./crypt
 import { endpointId } from "./endpoint-proof";
 import { integer } from "./move-manifest";
 import { recoveryInboxGeneration, verifyRecoveryFence } from "./move-recovery-evidence";
-import { moveFeatures, signedStatement, transferSuite, uuid, validOrigin } from "./move-reservation";
+import { maxMoveCommitEncodedBytes, moveFeatures, signedStatement, transferSuite, uuid, validOrigin } from "./move-reservation";
 
 type Signed = { signature: string; statement: string };
 export type RecoveryForwardingBundle = {
@@ -23,7 +23,7 @@ export async function verifyRecoveryForwarding(body: Record<string, unknown>, sc
   if (Object.keys(body).length !== 8) return undefined;
   const ticket = signedStatement(body.ticket, "relay-move-ticket");
   const sourceLocation = signedStatement(body.sourceLocation, "relay-location");
-  const commit = signedStatement(body.commit, "relay-move-recovery-commit");
+  const commit = signedStatement(body.commit, "relay-move-recovery-commit", maxMoveCommitEncodedBytes);
   const successor = commit && signedStatement(commit.fields.location, "relay-location");
   const activation = signedStatement(body.activation, "relay-move-recovery-activation");
   const receipt = signedStatement(body.activationReceipt, "relay-move-recovery-activated");

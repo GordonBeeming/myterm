@@ -6,7 +6,8 @@ import { witnessedLeaseEnded, type WitnessedWriteLease } from "./account-write-l
 import { verifyRecoveryForwarding, type RecoveryForwardingBundle } from "./move-recovery-forwarding";
 import { retireRecoveredSource, retireSourceMoveWriteFence } from "./source-move-write-fence";
 import { integer } from "./move-manifest";
-import { moveFeatures, signedStatement, signSourceMove, statementMessage, transferSuite, uuid, validOrigin } from "./move-reservation";
+import { maxMoveCommitEncodedBytes, moveFeatures, signedStatement, signSourceMove, statementMessage, transferSuite, uuid,
+  validOrigin } from "./move-reservation";
 import { sourceFenceStatement, type SourceFence } from "./move-source";
 
 const forwardingKey = "source-move-forwarding-v1";
@@ -63,7 +64,7 @@ async function verifyForwardingBundle(
   const ticket = signedStatement(body.ticket, "relay-move-ticket");
   const sourceLocation = signedStatement(body.sourceLocation, "relay-location");
   const prepared = signedStatement(body.prepared, "relay-move-prepared");
-  const commit = signedStatement(body.commit, "relay-move-commit");
+  const commit = signedStatement(body.commit, "relay-move-commit", maxMoveCommitEncodedBytes);
   const successor = commit && signedStatement(commit.fields.location, "relay-location");
   const activation = signedStatement(body.activation, "relay-move-activation");
   const receipt = signedStatement(body.activationReceipt, "relay-move-activated");

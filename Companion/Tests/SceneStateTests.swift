@@ -209,7 +209,7 @@ final class SceneStateTests: XCTestCase {
         XCTAssertTrue(state.ownsControl)
         XCTAssertEqual(state.leaseID, leaseID)
         XCTAssertEqual(state.checkpoint, Data([1]))
-        XCTAssertEqual(state.outputChunks, [bytes])
+        XCTAssertEqual(state.renderUpdates, [.output(bytes)])
         XCTAssertTrue(state.append(output: OutputParameters(generation: generation, sequence: 2, bytes: Data([3]))))
         XCTAssertFalse(state.needsOutputCompaction)
         state.apply(checkpoint: try XCTUnwrap(checkpoint))
@@ -234,7 +234,7 @@ final class SceneStateTests: XCTestCase {
         scene.cacheTerminalSurface(route.id)
         XCTAssertNil(scene.terminalStates[route.id])
         XCTAssertEqual(state.checkpoint, Data([1]))
-        XCTAssertEqual(state.outputChunks, [Data([2])])
+        XCTAssertEqual(state.renderUpdates, [.output(Data([2]))])
         XCTAssertTrue(state.isAwaitingCheckpoint)
         XCTAssertFalse(state.ownsControl)
         XCTAssertNil(state.leaseID)
@@ -284,10 +284,24 @@ final class SceneStateTests: XCTestCase {
                                               bytes: Data("wrong".utf8)))
         state.append(output: OutputParameters(generation: generation, sequence: 12,
                                               bytes: Data("gap".utf8)))
-        XCTAssertTrue(state.outputChunks.isEmpty)
+        XCTAssertTrue(state.renderUpdates.isEmpty)
         state.append(output: OutputParameters(generation: generation, sequence: 11,
                                               bytes: Data("accepted".utf8)))
-        XCTAssertEqual(state.outputChunks, [Data("accepted".utf8)])
+        XCTAssertEqual(state.renderUpdates, [.output(Data("accepted".utf8))])
+    }
+
+    func testNativeGeometryIsRenderedInOrderWithOutputAndInvalidatesStaleCompaction() throws {
+        let state = TerminalSurfaceState(route: testTerminalRoute(connectionID: testConnection()))
+        state.usesNativeRelay = true
+        state.presentNativeCheckpoint(Data([1]), sequence: 0, generation: UUID())
+        state.finishNativeCheckpoint(ownClient: UUID())
+        try state.appendNativeOutput(Data([2]))
+        let beforeResize = state.sequence
+        try state.appendNativeGeometry(columns: 90, rows: 28)
+        XCTAssertFalse(state.compactRenderedOutput(checkpoint: Data([3]), sequence: beforeResize,
+                                                   revision: state.checkpointRevision))
+        try state.appendNativeOutput(Data([4]))
+        XCTAssertEqual(state.renderUpdates, [.output(Data([2])), .geometry(columns: 90, rows: 28), .output(Data([4]))])
     }
 
     func testControllerOwnershipUsesConnectionID() async throws {

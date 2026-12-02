@@ -4,6 +4,8 @@ import { error, json, parseObject, readBody } from "./http";
 
 const reservationLifetime = 10 * 60 * 1000;
 export const transferSuite = "HPKE-P256-HKDF-SHA256-AES-256-GCM";
+// A commit embeds a signed location, including an origin of up to 261 bytes.
+export const maxMoveCommitEncodedBytes = 3 * 1024;
 const reservationKey = "destination-move-reservation-v1";
 const privatePartitionMarker = "destination-move-private-partition";
 export const moveStageKey = "destination-move-stage-v1";

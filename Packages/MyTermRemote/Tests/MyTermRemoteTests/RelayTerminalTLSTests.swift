@@ -6,6 +6,18 @@ import Testing
 @testable import MyTermRemote
 
 @Test
+func nativeRelayCarrierMatchesRustGenerationFormatAndDropsStaleReplies() throws {
+    let generation = try #require(UUID(uuidString: "00010203-0405-0607-0809-0A0B0C0D0E0F"))
+    let carrier = NativeRelayCarrier(generation: generation)
+    let clientHello = Data([0x16, 0x03, 0x01])
+    #expect(carrier.frame(clientHello, starts: true) == Data([1] + Array(UInt8(0)...15) + Array(clientHello)))
+    #expect(carrier.serverCiphertext(carrier.frame(clientHello, starts: true)) == nil)
+    #expect(carrier.serverCiphertext(carrier.frame(clientHello, starts: false)) == clientHello)
+    let oldServer = NativeRelayCarrier(generation: UUID())
+    #expect(carrier.serverCiphertext(oldServer.frame(clientHello, starts: false)) == nil)
+}
+
+@Test
 func nativeRelayLeaseCannotReplaceAnActiveEndpointSocket() throws {
     let relay = try RelayEndpoint(#require(URL(string: "https://relay.example")))
     let account = try CloudflareRelayAccount(id: UUID(), anchor: String(repeating: "a", count: 64))

@@ -369,6 +369,30 @@ final class TerminalExperienceTests: XCTestCase {
             workspaceID: UUID(), groupID: UUID(), tabID: UUID(), sessionID: UUID(), title: "Terminal"))
     }
 
+    func testNativeResizeRequestsFittedGeometryWithoutChangingTheEmulatorGrid() async throws {
+        let view = makeView()
+        let state = viewportState()
+        state.usesNativeRelay = true
+        var requested: [NativeTerminalResize] = []
+        let coordinator = RemoteTerminalView(state: state, onInput: { _ in }, onPasteImage: { _ in },
+            onResize: { _, _ in XCTFail("Unexpected legacy resize") },
+            onNativeResize: { requested.append($0) }, onResync: { _ in }).makeCoordinator()
+
+        coordinator.requestNativeResize(from: view)
+        XCTAssertNil(coordinator.pendingResize)
+        state.finishNativeCheckpoint(ownClient: UUID())
+        state.ownsControl = true
+        coordinator.requestNativeResize(from: view)
+        view.frame.size.height += 40
+        coordinator.requestNativeResize(from: view)
+        await coordinator.pendingResize?.value
+
+        let expected = try XCTUnwrap(NativeTerminalResize(fitting: view))
+        XCTAssertEqual(requested, [expected])
+        XCTAssertEqual(view.getTerminal().getDims().cols, 100)
+        XCTAssertEqual(view.getTerminal().getDims().rows, 40)
+    }
+
     func testImmediateDismantleSavesFrozenIntentAndCancelsDeferredUpdates() async {
         let state = viewportState()
         let coordinator = viewportCoordinator(state)

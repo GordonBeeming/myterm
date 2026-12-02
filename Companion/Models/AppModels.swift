@@ -906,7 +906,7 @@ final class SceneModel {
         switch event {
         case .output(let bytes): try state.appendNativeOutput(bytes)
         case .geometry(let columns, let rows):
-            state.updateNativeGeometry(columns: Int(columns), rows: Int(rows))
+            try state.appendNativeGeometry(columns: Int(columns), rows: Int(rows))
         case .control(let controller, let rejected):
             state.applyNativeControl(controller, ownClient: owner.clientID)
             if rejected { errorMessage = RemoteError.controlDenied.localizedDescription }
@@ -1323,6 +1323,20 @@ final class SceneModel {
             try await connection.resize(columns: columns, rows: rows, route: route,
                                         leaseID: lease, generation: generation)
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func resizeNative(_ geometry: NativeTerminalResize, route: TerminalRoute) async {
+        guard route.connectionID == selectedConnectionID,
+              let selected = nativeTerminal, selected.route.id == route.id,
+              let owner = selected.owner, let state = terminalStates[route.id],
+              state.ownsControl, !state.isAwaitingCheckpoint else { return }
+        do {
+            try await owner.resize(columns: geometry.columns, rows: geometry.rows,
+                                   cellWidth: geometry.cellWidth, cellHeight: geometry.cellHeight)
+        } catch {
+            guard nativeTerminal?.attempt == selected.attempt, state.ownsControl else { return }
+            errorMessage = error.localizedDescription
+        }
     }
 
     /// Sends the collected diagnostics to the paired Mac, where they are easier to get at than
@@ -1837,6 +1851,11 @@ final class SceneModel {
 @MainActor
 @Observable
 final class TerminalSurfaceState {
+    enum RenderUpdate: Equatable {
+        case output(Data)
+        case geometry(columns: Int, rows: Int)
+    }
+
     var route: TerminalRoute
     var isFollowingOutput = true
     var followOutputRevision = 0
@@ -1858,7 +1877,7 @@ final class TerminalSurfaceState {
         self.sequence = sequence
         self.generation = generation
         nativeCheckpointSequence = sequence
-        outputChunks.removeAll()
+        renderUpdates.removeAll()
         bufferedOutputBytes = 0
         checkpointRevision += 1
         isAwaitingCheckpoint = true
@@ -1886,27 +1905,30 @@ final class TerminalSurfaceState {
     }
 
     func appendNativeOutput(_ bytes: Data) throws {
-        guard sequence < UInt64.max, bytes.count <= Self.maximumBufferedOutputBytes - bufferedOutputBytes else {
+        try appendNativeUpdate(.output(bytes), cost: bytes.count)
+    }
+
+    func appendNativeGeometry(columns: Int, rows: Int) throws {
+        guard (2...1_000).contains(columns), (1...1_000).contains(rows), columns * rows <= 262_144 else {
+            throw RemoteError.invalidMessage
+        }
+        try appendNativeUpdate(.geometry(columns: columns, rows: rows), cost: MemoryLayout<RenderUpdate>.stride)
+    }
+
+    private func appendNativeUpdate(_ update: RenderUpdate, cost: Int) throws {
+        guard sequence < UInt64.max, cost <= Self.maximumBufferedOutputBytes - bufferedOutputBytes else {
             throw RemoteError.messageTooLarge
         }
         sequence += 1
-        outputChunks.append(bytes)
-        bufferedOutputBytes += bytes.count
+        renderUpdates.append(update)
+        bufferedOutputBytes += cost
         outputRevision += 1
-    }
-
-    func updateNativeGeometry(columns: Int, rows: Int) {
-        if authoritativeColumns != columns || authoritativeRows != rows {
-            authoritativeColumns = columns
-            authoritativeRows = rows
-            gridRevision += 1
-        }
     }
 
     var checkpoint: Data?
     var checkpointRevision = 0
     static let maximumBufferedOutputBytes = 4 * 1_024 * 1_024
-    var outputChunks: [Data] = []
+    private(set) var renderUpdates: [RenderUpdate] = []
     private(set) var bufferedOutputBytes = 0
     var outputRevision = 0
     var generation: UUID?
@@ -1952,7 +1974,7 @@ final class TerminalSurfaceState {
     func compactRenderedOutput(checkpoint: Data, sequence: UInt64, revision: Int) -> Bool {
         guard !isAwaitingCheckpoint, self.sequence == sequence, checkpointRevision == revision else { return false }
         self.checkpoint = checkpoint
-        outputChunks.removeAll()
+        renderUpdates.removeAll()
         bufferedOutputBytes = 0
         checkpointRevision += 1
         return true
@@ -1978,7 +2000,7 @@ final class TerminalSurfaceState {
         generation = checkpoint.identity.generation
         sequence = checkpoint.identity.sequence
         isAwaitingCheckpoint = false
-        outputChunks.removeAll()
+        renderUpdates.removeAll()
         bufferedOutputBytes = 0
         checkpointRevision += 1
         // The buffer is current again, so a lease this device still holds becomes usable without
@@ -2000,7 +2022,7 @@ final class TerminalSurfaceState {
             return false
         }
         sequence = output.sequence
-        outputChunks.append(output.bytes)
+        renderUpdates.append(.output(output.bytes))
         bufferedOutputBytes += output.bytes.count
         outputRevision += 1
         return true
@@ -2012,7 +2034,7 @@ final class TerminalSurfaceState {
         isAwaitingCheckpoint = true
         checkpoint = nil
         generation = nil
-        outputChunks.removeAll()
+        renderUpdates.removeAll()
         bufferedOutputBytes = 0
         outputRevision += 1
         // Input is suspended while the buffer is stale, but the lease is not given up. Dropping it

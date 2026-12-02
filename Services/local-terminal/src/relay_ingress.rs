@@ -14,9 +14,11 @@ use tokio::task::JoinHandle;
 pub(crate) const MAX_RELAY_PEERS: usize = 4;
 const PEER_QUEUE: usize = 4;
 const MAX_CHUNK: usize = 16 * 1024;
+const CARRIER_HEADER: usize = 17;
 const PIN_REFRESH: Duration = Duration::from_millis(250);
 
 type Peer = [u8; 32];
+type Generation = [u8; 16];
 type PinSource = dyn Fn(&Peer) -> io::Result<Option<[u8; 32]>> + Send + Sync;
 
 pub(crate) struct RelayIngress {
@@ -79,6 +81,7 @@ struct Lane {
     pump: JoinHandle<io::Result<()>>,
     authorized: Arc<AtomicBool>,
     pin: [u8; 32],
+    generation: Generation,
 }
 
 impl Drop for Lane {
@@ -86,6 +89,37 @@ impl Drop for Lane {
         self.authorized.store(false, Ordering::Release);
         self.pump.abort();
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum CarrierRoute {
+    Start,
+    Continue,
+    Ignore,
+}
+
+fn carrier_route(lane: Option<&Lane>, generation: Generation, starts: bool) -> CarrierRoute {
+    let matches =
+        lane.is_some_and(|lane| !lane.pump.is_finished() && lane.generation == generation);
+    match (starts, matches) {
+        (true, false) => CarrierRoute::Start,
+        (false, true) => CarrierRoute::Continue,
+        _ => CarrierRoute::Ignore,
+    }
+}
+
+// The terminal carrier prefixes each TLS chunk with its connection generation.
+// Only the client's first chunk can open or replace a lane.
+fn carrier_header(frame: &[u8]) -> Option<(Generation, bool)> {
+    if !(CARRIER_HEADER + 1..=CARRIER_HEADER + MAX_CHUNK).contains(&frame.len()) {
+        return None;
+    }
+    let starts = match frame[0] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    Some((frame[1..CARRIER_HEADER].try_into().ok()?, starts))
 }
 
 async fn bridge(
@@ -120,25 +154,32 @@ async fn bridge(
                         peers.clear();
                         active = None;
                     }
-                    Some(relay_socket::Event::Frame(incoming)) => {
+                    Some(relay_socket::Event::Frame(mut incoming)) => {
                         let connection = active.as_ref().ok_or(io::ErrorKind::NotConnected)?;
                         let peer = incoming.sender;
-                        if peers.get(&peer).is_some_and(|lane| lane.pump.is_finished()) {
-                            peers.remove(&peer);
-                        }
-                        if !peers.contains_key(&peer) && peers.len() < MAX_RELAY_PEERS {
-                            let lookup = pins.clone();
-                            let pin = tokio::task::spawn_blocking(move || lookup(&peer))
-                                .await.map_err(io::Error::other)?;
-                            if let Ok(Some(pin)) = pin {
-                                match open_lane(&server, peer, pin, &offers, connection.clone(), outgoing.clone()) {
-                                    Ok(lane) => { peers.insert(peer, lane); }
-                                    Err(error) => eprintln!("Rejected native relay terminal lane: {error}"),
+                        if let Some((generation, starts)) = carrier_header(&incoming.ciphertext) {
+                            let route = carrier_route(peers.get(&peer), generation, starts);
+                            if route == CarrierRoute::Start {
+                                peers.remove(&peer);
+                                if peers.len() < MAX_RELAY_PEERS {
+                                    let lookup = pins.clone();
+                                    let pin = tokio::task::spawn_blocking(move || lookup(&peer))
+                                        .await.map_err(io::Error::other)?;
+                                    if let Ok(Some(pin)) = pin {
+                                        match open_lane(&server, peer, pin, generation, &offers,
+                                            connection.clone(), outgoing.clone()) {
+                                            Ok(lane) => { peers.insert(peer, lane); }
+                                            Err(error) => eprintln!("Rejected native relay terminal lane: {error}"),
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        if peers.get(&peer).is_some_and(|lane| lane.input.try_send(incoming.ciphertext).is_err()) {
-                            peers.remove(&peer);
+                            if let Some(lane) = peers.get(&peer).filter(|_| route != CarrierRoute::Ignore) {
+                                let ciphertext = incoming.ciphertext.split_off(CARRIER_HEADER);
+                                if lane.input.try_send(ciphertext).is_err() {
+                                    peers.remove(&peer);
+                                }
+                            }
                         }
                         // TLS handshake records also use this queue. A receipt releases only
                         // carrier storage; TLS opens the owner path after proof of possession.
@@ -155,6 +196,7 @@ fn open_lane(
     server: &ServerIdentity,
     peer: Peer,
     pin: [u8; 32],
+    generation: Generation,
     offers: &blocking::SyncSender<RelayCandidate>,
     connection: relay_socket::Connection,
     outgoing: Arc<Mutex<()>>,
@@ -176,19 +218,21 @@ fn open_lane(
         .map_err(|_| io::ErrorKind::WouldBlock)?;
     let (input, incoming) = mpsc::channel(PEER_QUEUE);
     let pump = tokio::spawn(forward_encrypted(
-        remote, peer, connection, outgoing, incoming,
+        remote, peer, generation, connection, outgoing, incoming,
     ));
     Ok(Lane {
         input,
         pump,
         authorized,
         pin,
+        generation,
     })
 }
 
 async fn forward_encrypted(
     mut remote: tokio::net::UnixStream,
     peer: Peer,
+    generation: Generation,
     connection: relay_socket::Connection,
     outgoing: Arc<Mutex<()>>,
     mut incoming: mpsc::Receiver<Vec<u8>>,
@@ -201,15 +245,16 @@ async fn forward_encrypted(
         Ok(())
     };
     let send = async {
-        let mut buffer = vec![0; MAX_CHUNK];
+        let mut buffer = vec![0; CARRIER_HEADER + MAX_CHUNK];
+        buffer[1..CARRIER_HEADER].copy_from_slice(&generation);
         loop {
-            let count = read.read(&mut buffer).await?;
+            let count = read.read(&mut buffer[CARRIER_HEADER..]).await?;
             if count == 0 {
                 return Ok(());
             }
             let _ordered = outgoing.lock().await;
             connection
-                .send(peer, buffer[..count].to_vec())
+                .send(peer, buffer[..CARRIER_HEADER + count].to_vec())
                 .await
                 .map_err(send_error)?;
         }
@@ -235,4 +280,48 @@ pub(crate) fn fixture() -> (RelayIngress, blocking::SyncSender<RelayCandidate>) 
     let (offers, candidates) = blocking::sync_channel(MAX_RELAY_PEERS);
     let (stop, _) = watch::channel(true);
     (RelayIngress { candidates, stop }, offers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fresh_carrier_generation_replaces_only_the_matching_peer_lane() {
+        // Mirrors the UUID byte order and start flag used by the Swift carrier.
+        let generation: Generation = std::array::from_fn(|index| index as u8);
+        let mut client_hello = Vec::from([1]);
+        client_hello.extend_from_slice(&generation);
+        client_hello.extend_from_slice(&[0x16, 0x03, 0x01]);
+        assert_eq!(carrier_header(&client_hello), Some((generation, true)));
+        assert_eq!(carrier_header(&client_hello[..CARRIER_HEADER]), None);
+        let authorized = Arc::new(AtomicBool::new(true));
+        let (input, _incoming) = mpsc::channel(PEER_QUEUE);
+        let old = Lane {
+            input,
+            pump: tokio::spawn(std::future::pending()),
+            authorized: authorized.clone(),
+            pin: [0; 32],
+            generation: [0; 16],
+        };
+        assert_eq!(
+            carrier_route(Some(&old), old.generation, true),
+            CarrierRoute::Ignore
+        );
+        assert_eq!(
+            carrier_route(Some(&old), old.generation, false),
+            CarrierRoute::Continue
+        );
+        assert_eq!(
+            carrier_route(Some(&old), generation, false),
+            CarrierRoute::Ignore
+        );
+        assert_eq!(
+            carrier_route(Some(&old), generation, true),
+            CarrierRoute::Start
+        );
+        assert_eq!(carrier_route(None, generation, false), CarrierRoute::Ignore);
+        drop(old);
+        assert!(!authorized.load(Ordering::Acquire));
+    }
 }
