@@ -14,7 +14,7 @@ report_agent() {
   if [ "$agent:$activity" = claude:observer ]; then
     observer=true
     case "${3:-}" in
-      start|resolved) activity=working;;
+      start|working|resolved) activity=working;;
       waiting) activity=awaiting_input;;
       interrupted) activity=ready;;
       finished) activity=finished;;
@@ -27,8 +27,20 @@ report_agent() {
   # Grok also loads Claude's settings; only its dedicated MyTerm hooks report it.
   if [ -n "${GROK_HOOK_EVENT:-}" ] && [ "$agent" != grok ]; then return 0; fi
   captured=''
-  if [ "$agent" = antigravity ] || [ "$agent" = codex ] || [ "$agent" = claude ] || [ "$activity" = working ] || [ "$activity" = finished ]; then
+  if [ "$agent" = antigravity ] || [ "$agent" = codex ] || [ "$agent" = claude ] || [ "$agent" = grok ] || [ "$activity" = working ] || [ "$activity" = finished ]; then
     captured=${MYTERM_AGENT_CAPTURE_TIME:-}
+    # The activity mod may resend a snapshot it took earlier. Its report is dated from then,
+    # on the same monotonic clock as every other hook, so a stale resend loses to newer reports.
+    if [ "$observer" = true ] && [ -z "$captured" ]; then
+      case "${MYTERM_OBSERVER_TAKEN_AT_MS:-}" in
+        ''|*[!0-9]*) ;;
+        *) captured=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,time -e '
+             my $age = time() - $ARGV[0] / 1000;
+             $age = 0 if $age < 0;
+             my $at = clock_gettime(CLOCK_MONOTONIC) - $age;
+             printf "%.9f", $at < 0 ? 0 : $at' "$MYTERM_OBSERVER_TAKEN_AT_MS");;
+      esac
+    fi
     if [ "$activity" != status ] && [ -z "$captured" ]; then
       captured=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.9f", clock_gettime(CLOCK_MONOTONIC)')
     fi
@@ -43,6 +55,7 @@ report_agent() {
   work_start=''
   tool_call=''
   native_claude=''
+  sequence=''
   if [ "$observer" = true ]; then
     case "${6:-}" in ''|*[!A-Za-z0-9._:-]*) return 1;; esac
     turn=$(printf '%s' "$6" | /usr/bin/shasum -a 256)
@@ -60,6 +73,12 @@ report_agent() {
             ;;
         esac
         ;;
+    esac
+    # Snapshots carry a per-turn sequence; event reports from an older mod have none.
+    case "${8:-}" in
+      '') ;;
+      0*|*[!0-9]*) return 1;;
+      *) [ "${#8}" -le 15 ] || return 1; sequence=$8;;
     esac
   elif [ "$agent" = claude ] || [ "$agent" = codex ]; then
     hook_event=$(printf '%s' "$input" | /usr/bin/plutil -extract hook_event_name raw -expect string -o - - 2>/dev/null) || hook_event=''
@@ -95,9 +114,14 @@ report_agent() {
     if [ "$(printf '%s' "$input" | /usr/bin/plutil -extract work_start raw -o - - 2>/dev/null)" = true ]; then work_start=1; fi
   fi
   # An idle Claude prompt is not a question. Keep filtering in the shipped script
-  # so changes don't alter the hook definitions users have already trusted.
-  if [ "$agent" = claude ] && [ "$activity" = awaiting_input ]; then
-    case "$input" in *'waiting for your input'*) return 0;; esac
+  # so changes don't alter the hook definitions users have already trusted. The
+  # notification type is the stable signal; message wording is localised and changes.
+  if [ "$agent" = claude ] && [ "$observer" != true ] && [ "$activity" = awaiting_input ]; then
+    if notification_type=$(printf '%s' "$input" | /usr/bin/plutil -extract notification_type raw -expect string -o - - 2>/dev/null); then
+      case "$notification_type" in permission_prompt|elicitation_dialog) ;; *) return 0;; esac
+    else
+      case "$input" in *'waiting for your input'*) return 0;; esac
+    fi
   fi
   if subagent=$(printf '%s' "$input" | /usr/bin/plutil -extract agent_id raw -expect string -o - - 2>/dev/null); then
     [ -z "$subagent" ] || return 0
@@ -210,8 +234,8 @@ EOF
   case "$tty" in ''|'??'|'?'|'-') tty=$owner_tty;; esac
   case "$tty" in *[0-9]*) tty="/dev/${tty#/dev/}";; *) tty=/dev/tty;; esac
   [ "$activity" != title ] || return 0
-  printf '\033]7337;agent=%s;event=%s;session=%s;cwd64=%s;launcher=%s;tool=%s;title64=%s;turn=%s;turn_start=%s;snapshot=%s;work_start=%s;call=%s;captured=%s;config=%s;config64=%s;claude_observer=%s\033\134' \
-    "$agent" "$activity" "$session" "$cwd" "$launcher" "$tool" "$title" "$turn" "$turn_start" "$snapshot" "$work_start" "$tool_call" "$captured" "$config" "$config_dir" "$native_claude" > "$tty"
+  printf '\033]7337;agent=%s;event=%s;session=%s;cwd64=%s;launcher=%s;tool=%s;title64=%s;turn=%s;turn_start=%s;snapshot=%s;work_start=%s;call=%s;captured=%s;config=%s;config64=%s;claude_observer=%s;seq=%s\033\134' \
+    "$agent" "$activity" "$session" "$cwd" "$launcher" "$tool" "$title" "$turn" "$turn_start" "$snapshot" "$work_start" "$tool_call" "$captured" "$config" "$config_dir" "$native_claude" "$sequence" > "$tty"
 }
 if [ "${1:-}:${2:-}" = claude:observer ]; then
   report_agent "$@" >/dev/null 2>&1

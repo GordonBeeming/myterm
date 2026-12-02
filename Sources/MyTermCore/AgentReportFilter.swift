@@ -15,27 +15,33 @@ public struct AgentReportFilter: Sendable {
     private var turnWaits: [AgentActivityReport] = []
     private var completedCalls: Set<String> = []
     private var canContinueAfterStop = false
+    private var claude = ClaudeReportState()
 
     public init() {}
 
     public var pendingReports: [AgentActivityReport] {
-        pending.values.map { $0.replacingTurnID($0.turnID ?? turn) } + turnWaits
+        if agent == "claude" { return claude.restoration.filter { $0.activity == .awaitingInput } }
+        return pending.values.map { $0.replacingTurnID($0.turnID ?? turn) } + turnWaits
     }
 
     public var restorationReports: [AgentActivityReport] {
-        activeTools.values.map { $0.replacingTurnID($0.turnID ?? turn) } + pendingReports
+        if agent == "claude" { return claude.restoration }
+        return activeTools.values.map { $0.replacingTurnID($0.turnID ?? turn) } + pendingReports
     }
 
     public mutating func process(_ incoming: AgentActivityReport) -> AgentActivityReport? {
-        if incoming.isNativeClaudeEvent {
-            guard incoming.sessionID != nil, incoming.turnID != nil else { return nil }
-            return processIdentifiedTurn(incoming)
+        if incoming.agent == "claude" {
+            if agent != "claude" {
+                self = Self()
+                agent = "claude"
+                session = incoming.sessionID
+            }
+            let shown = incoming.isNativeClaudeEvent ? claude.observe(incoming) : claude.classic(incoming)
+            session = claude.session
+            return shown
         }
         if incoming.agent == "codex" {
             return processIdentifiedTurn(incoming)
-        }
-        if incoming.agent == "claude", agent == "claude" {
-            return processClaudeClassicHook(incoming)
         }
         if agent == "codex" || agent == "claude" { self = Self() }
         var report = incoming
@@ -106,6 +112,12 @@ public struct AgentReportFilter: Sendable {
                !activeTools.values.contains(where: { $0.toolRequestID == request }) {
                 pending.removeValue(forKey: request)
             }
+            // A dialog that was declined, or answered some other way, never reports its tool
+            // finishing. Something starting afterwards means the agent is past it. Only a start
+            // counts: a tool that was already running finishing says nothing about the dialog.
+            if report.isWorkStart, !report.isStatusSnapshot {
+                pending = pending.filter { !Self.happened(after: $0.value, report) }
+            }
             guard pending.isEmpty else { return nil }
         case .ready:
             pending.removeAll()
@@ -134,31 +146,11 @@ public struct AgentReportFilter: Sendable {
         return report
     }
 
-    private mutating func processClaudeClassicHook(_ report: AgentActivityReport) -> AgentActivityReport? {
-        if let captured = report.capturedAt,
-           let current = [latestWorkStartAt, settledAt].compactMap({ $0 }).max(), captured < current { return nil }
-        guard session == report.sessionID || report.activity == .ready || report.beginsTurn else { return nil }
-        switch report.activity {
-        case .awaitingInput:
-            // An observer report replaces the duplicate classic notification.
-            // Other turns and notifications outside the observer still use the classic hook.
-            if !turnWaits.isEmpty { return nil }
-            if settled && !canContinueAfterStop && report.capturedAt == nil { return nil }
-            if !settled || canContinueAfterStop {
-                return processIdentifiedTurn(report.replacingTurnID(turn))
-            }
-            self = Self()
-        case .finished:
-            guard !settled else { return nil }
-            return processIdentifiedTurn(report.replacingTurnID(turn))
-        case .ready, .exited:
-            self = Self()
-        case .working:
-            // The standard hook can report a prompt even when the mod is blocked.
-            guard report.beginsTurn else { return nil }
-            self = Self()
-        }
-        return report
+    /// Whether `later` provably came after `earlier`. A hook that ran before a dialog opened but
+    /// was delivered after it must not count as progress, and a missing time proves nothing.
+    private static func happened(after earlier: AgentActivityReport, _ later: AgentActivityReport) -> Bool {
+        guard let before = earlier.capturedAt, let after = later.capturedAt else { return false }
+        return after > before
     }
 
     private mutating func processIdentifiedTurn(_ report: AgentActivityReport) -> AgentActivityReport? {
@@ -220,13 +212,13 @@ public struct AgentReportFilter: Sendable {
             guard turnWaits.isEmpty else { return nil }
         case .ready, .finished, .exited:
             if settled, report.turnID != nil, report.activity != .exited {
-                if report.isNativeClaudeEvent || report.activity == .ready { canContinueAfterStop = false }
+                if report.activity == .ready { canContinueAfterStop = false }
                 return nil
             }
             turnWaits.removeAll()
             settled = !startsSession
             settledAt = report.capturedAt
-            canContinueAfterStop = report.activity == .finished && !report.isNativeClaudeEvent
+            canContinueAfterStop = report.activity == .finished
         }
         return report
     }

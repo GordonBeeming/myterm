@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import os
 import MyTermCore
 @testable import MyTerm
 
@@ -44,6 +45,141 @@ final class MyTermBrowserRoutingTests: XCTestCase {
             executableURL: resources.appendingPathComponent("myterm-browser"), baseEnvironment: base,
             runtimeDirectory: root.appendingPathComponent("runtime"))
         XCTAssertFalse(try XCTUnwrap(legacy["ZDOTDIR"]).hasPrefix(resources.path))
+    }
+
+    func testPaneEnvironmentLoadsAStagedClaudeActivityModAndKeepsExistingPluginDirectories() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = root.appendingPathComponent("Signed.app/Contents/Resources")
+        for name in MyTermBrowserLauncher.claudeActivityModFiles {
+            let file = resources.appendingPathComponent("myterm-claude-activity/\(name)")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("contents of \(name)".utf8).write(to: file)
+        }
+        let runtime = root.appendingPathComponent("runtime")
+        let executable = resources.appendingPathComponent("myterm-browser")
+        let stale = "/elsewhere/myterm-claude-activity-" + String(repeating: "0123", count: 16)
+        let environment = try MyTermBrowserLauncher.preparedEnvironment(
+            executableURL: executable,
+            baseEnvironment: ["CLAUDE_CODE_PLUGIN_DIRS": "/users/own:" + stale, "PATH": "/usr/bin"],
+            runtimeDirectory: runtime)
+        let directories = try XCTUnwrap(environment["CLAUDE_CODE_PLUGIN_DIRS"]).split(separator: ":").map(String.init)
+        XCTAssertEqual(directories.first, "/users/own")
+        XCTAssertEqual(directories.count, 2)
+        let staged = try XCTUnwrap(directories.last)
+        XCTAssertTrue(staged.hasPrefix(runtime.path))
+        XCTAssertEqual(try String(contentsOfFile: staged + "/hooks/register.js", encoding: .utf8), "contents of hooks/register.js")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged + "/.claude-plugin/plugin.json"))
+
+        let fresh = try MyTermBrowserLauncher.preparedEnvironment(
+            executableURL: executable, baseEnvironment: ["PATH": "/usr/bin"], runtimeDirectory: runtime)
+        XCTAssertEqual(fresh["CLAUDE_CODE_PLUGIN_DIRS"], staged)
+
+        let bare = try MyTermBrowserLauncher.preparedEnvironment(
+            executableURL: root.appendingPathComponent("none/myterm-browser"), baseEnvironment: [:],
+            runtimeDirectory: runtime)
+        XCTAssertNil(bare["CLAUDE_CODE_PLUGIN_DIRS"])
+    }
+
+    private func makeModResources(in root: URL, omitting omitted: String? = nil) throws -> URL {
+        let resources = root.appendingPathComponent("Signed.app/Contents/Resources")
+        for name in MyTermBrowserLauncher.claudeActivityModFiles where name != omitted {
+            let file = resources.appendingPathComponent("myterm-claude-activity/\(name)")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("contents of \(name)".utf8).write(to: file)
+        }
+        return resources
+    }
+
+    func testStagingReturnsNothingWithoutAModButRefusesAPartialOne() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let empty = root.appendingPathComponent("empty")
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        XCTAssertNil(try MyTermBrowserLauncher.stageClaudeActivityMod(
+            resourceDirectory: empty, runtimeDirectory: root.appendingPathComponent("runtime")))
+        let partial = try makeModResources(in: root, omitting: "hooks/register.js")
+        XCTAssertThrowsError(try MyTermBrowserLauncher.stageClaudeActivityMod(
+            resourceDirectory: partial, runtimeDirectory: root.appendingPathComponent("runtime")))
+    }
+
+    func testStagingRefusesLinkedDestinationsAndTightensExistingModes() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = try makeModResources(in: root)
+        let runtime = root.appendingPathComponent("runtime")
+        let staged = try XCTUnwrap(MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime))
+
+        let register = staged.appendingPathComponent("hooks/register.js")
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: staged.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: register.path)
+        _ = try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime)
+        let directoryMode = try FileManager.default.attributesOfItem(atPath: staged.path)[.posixPermissions] as? Int
+        let fileMode = try FileManager.default.attributesOfItem(atPath: register.path)[.posixPermissions] as? Int
+        XCTAssertEqual(directoryMode, 0o700)
+        XCTAssertEqual(fileMode, 0o600)
+
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let victim = elsewhere.appendingPathComponent("victim")
+        try Data("original".utf8).write(to: victim)
+        try FileManager.default.removeItem(at: register)
+        try FileManager.default.createSymbolicLink(at: register, withDestinationURL: victim)
+        _ = try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime)
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "original", "a planted link is replaced, never written through")
+        XCTAssertNil(try? FileManager.default.destinationOfSymbolicLink(atPath: register.path))
+
+        let hooks = staged.appendingPathComponent("hooks")
+        try FileManager.default.removeItem(at: hooks)
+        try FileManager.default.createSymbolicLink(at: hooks, withDestinationURL: elsewhere)
+        XCTAssertThrowsError(try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), ["victim"])
+
+        try FileManager.default.removeItem(at: staged)
+        try FileManager.default.createSymbolicLink(at: staged, withDestinationURL: elsewhere)
+        XCTAssertThrowsError(try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime))
+    }
+
+    func testStagingRefusesALinkedRuntimeDirectoryAndMakesItPrivate() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = try makeModResources(in: root)
+        let shared = root.appendingPathComponent("shared")
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let linked = root.appendingPathComponent("linked-runtime")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: shared)
+        XCTAssertThrowsError(try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: linked))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shared.path), [], "nothing is staged through the link")
+
+        let runtime = root.appendingPathComponent("open-runtime")
+        try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o777])
+        XCTAssertNotNil(try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: runtime.path)[.posixPermissions] as? Int, 0o700)
+    }
+
+    func testConcurrentStagingByTwoMyTermsBothSucceed() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = try makeModResources(in: root)
+        for attempt in 0..<20 {
+            let runtime = root.appendingPathComponent("runtime-\(attempt)")
+            let results = OSAllocatedUnfairLock(initialState: [Result<URL?, Error>]())
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                let result = Result { try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime) }
+                results.withLock { $0.append(result) }
+            }
+            let staged = try results.withLock { try $0.map { try XCTUnwrap($0.get()) } }
+            XCTAssertEqual(Set(staged).count, 1, "every MyTerm loads the same staged copy")
+        }
+    }
+
+    func testOnlyStagedCopiesOfTheModAreDroppedFromPluginDirectories() {
+        let staged = "/elsewhere/myterm-claude-activity-" + String(repeating: "ab01", count: 16)
+        let own = "/users/myterm-claude-activity-notes"
+        let result = MyTermBrowserLauncher.claudePluginDirectories(
+            existing: [own, staged, "/users/own"].joined(separator: ":"), adding: URL(fileURLWithPath: "/new/dir"))
+        XCTAssertEqual(result, [own, "/users/own", "/new/dir"].joined(separator: ":"))
     }
 
     func testBrowserLauncherResolutionAndEnvironment() throws {

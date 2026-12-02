@@ -1,0 +1,67 @@
+{
+  "agent": "codex",
+  "events": [
+    {
+      "hookArgs": [
+        "codex",
+        "ready"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "SessionStart",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236d9-779d-7cd3-9a9d-315da8a36d26",
+        "source": "startup",
+        "transcript_path": "/transcript.jsonl"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "UserPromptSubmit",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "prompt": "Use the request_user_input tool to ask me to pick red or blue, then reply with just the choice.",
+        "session_id": "01a236d9-779d-7cd3-9a9d-315da8a36d26",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236d9-aa3b-7fa0-abf0-7d7bb0ba65e0"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PostToolUse",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236d9-779d-7cd3-9a9d-315da8a36d26",
+        "tool_input": {
+          "questions": [
+            {
+              "options": [
+                "Red",
+                "Blue"
+              ],
+              "title": "Which color do you choose?"
+            }
+          ]
+        },
+        "tool_name": "request_user_input_async",
+        "tool_response": "{\"accepted\":true}",
+        "tool_use_id": "call_566d991c6f2b4e168b18fe1a7faa3fff",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236d9-aa3b-7fa0-abf0-7d7bb0ba65e0"
+      }
+    }
+  ],
+  "scenario": "request_user_input is asynchronous in this version: PostToolUse request_user_input_async only",
+  "source": "codex-cli 0.170.0 live pty capture (approvals_reviewer=user)"
+}

@@ -1,0 +1,94 @@
+{
+  "agent": "codex",
+  "events": [
+    {
+      "hookArgs": [
+        "codex",
+        "ready"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "SessionStart",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236cd-d977-7842-afc7-2dd725442d0a",
+        "source": "startup",
+        "transcript_path": "/transcript.jsonl"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "UserPromptSubmit",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "prompt": "Run this exact shell command and nothing else: touch denied.txt && echo done-deny",
+        "session_id": "01a236cd-d977-7842-afc7-2dd725442d0a",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236cd-fa5a-76c2-944f-5884d955f02a"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PostToolUse",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236cd-d977-7842-afc7-2dd725442d0a",
+        "tool_input": {
+          "command": "touch denied.txt && echo done-deny"
+        },
+        "tool_name": "Bash",
+        "tool_response": "touch: denied.txt: Operation not permitted\n",
+        "tool_use_id": "exec-2bce264a-59d5-4a3b-9a5a-8f609da8a0fa",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236cd-fa5a-76c2-944f-5884d955f02a"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "awaitingInput"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PermissionRequest",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236cd-d977-7842-afc7-2dd725442d0a",
+        "tool_input": {
+          "command": "touch denied.txt && echo done-deny",
+          "description": "Do you want to allow this command to create denied.txt in the workspace?"
+        },
+        "tool_name": "Bash",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236cd-fa5a-76c2-944f-5884d955f02a"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "ready"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "Interrupt",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236cd-d977-7842-afc7-2dd725442d0a",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236cd-fa5a-76c2-944f-5884d955f02a"
+      }
+    }
+  ],
+  "scenario": "No, and tell Codex what to do differently: Interrupt hook, no PostToolUse",
+  "source": "codex-cli 0.170.0 live pty capture (approvals_reviewer=user)"
+}

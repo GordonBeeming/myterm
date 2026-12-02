@@ -1,0 +1,96 @@
+{
+  "agent": "codex",
+  "events": [
+    {
+      "hookArgs": [
+        "codex",
+        "ready"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "SessionStart",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236c7-7710-7050-8551-bbcf3dc41c6c",
+        "source": "startup",
+        "transcript_path": "/transcript.jsonl"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "UserPromptSubmit",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "prompt": "Run this exact shell command and nothing else: touch approved.txt && sleep 3 && echo done-approve",
+        "session_id": "01a236c7-7710-7050-8551-bbcf3dc41c6c",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236c7-8c80-7990-8a47-652c729a6396"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "awaitingInput"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PermissionRequest",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236c7-7710-7050-8551-bbcf3dc41c6c",
+        "tool_input": {
+          "command": "touch approved.txt && sleep 3 && echo done-approve",
+          "description": "Do you want to allow this command to create or update approved.txt?"
+        },
+        "tool_name": "Bash",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236c7-8c80-7990-8a47-652c729a6396"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "working"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "PostToolUse",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236c7-7710-7050-8551-bbcf3dc41c6c",
+        "tool_input": {
+          "command": "touch approved.txt && sleep 3 && echo done-approve"
+        },
+        "tool_name": "Bash",
+        "tool_response": "done-approve\n",
+        "tool_use_id": "exec-1d0f8095-ef7c-45e6-beb0-f6efe41db0bb",
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236c7-8c80-7990-8a47-652c729a6396"
+      }
+    },
+    {
+      "hookArgs": [
+        "codex",
+        "finished"
+      ],
+      "payload": {
+        "cwd": "/work/project",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done-approve",
+        "model": "gpt-6.2-sol",
+        "permission_mode": "default",
+        "session_id": "01a236c7-7710-7050-8551-bbcf3dc41c6c",
+        "stop_hook_active": false,
+        "transcript_path": "/transcript.jsonl",
+        "turn_id": "01a236c7-8c80-7990-8a47-652c729a6396"
+      }
+    }
+  ],
+  "scenario": "approved long command: PermissionRequest then PostToolUse of the same command",
+  "source": "codex-cli 0.170.0 live pty capture (approvals_reviewer=user)"
+}

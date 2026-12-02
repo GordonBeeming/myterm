@@ -26,6 +26,23 @@ final class AgentActivityMarkerTests: XCTestCase {
                        AgentActivityReport(agent: "claude", activity: .finished))
     }
 
+    func testClaudeObserverSnapshotsCarryAValidatedSequence() throws {
+        let base = "agent=claude;event=awaiting_input;session=s;turn=t;claude_observer=1"
+        XCTAssertEqual(AgentActivityMarker.report(fromPayload: base + ";seq=42")?.observerSequence, 42)
+        for invalid in ["", "0", "042", "-1", "+1", "1e3", "4.2", " ", "1234567890123456", "\u{0661}"] {
+            XCTAssertNil(AgentActivityMarker.report(fromPayload: base + ";seq=" + invalid)?.observerSequence, invalid)
+        }
+        XCTAssertNil(AgentActivityMarker.report(fromPayload: base)?.observerSequence, "an older mod's event report")
+        XCTAssertNil(AgentActivityMarker.report(fromPayload: "agent=claude;event=working;seq=3")?.observerSequence,
+                     "only the mod's reports are ordered by sequence")
+        XCTAssertNil(AgentActivityMarker.report(fromPayload: "agent=codex;event=working;claude_observer=1;seq=3")?.observerSequence)
+        let snapshot = try XCTUnwrap(AgentActivityMarker.report(fromPayload: base + ";seq=7"))
+        XCTAssertEqual(try JSONDecoder().decode(AgentActivityReport.self, from: JSONEncoder().encode(snapshot)), snapshot)
+        XCTAssertEqual(snapshot.replacingActivity(.working).observerSequence, 7)
+        XCTAssertEqual(snapshot.replacingTurnID("other").observerSequence, 7)
+        XCTAssertEqual(snapshot.replacingClaudeConfiguration(.standard).observerSequence, 7)
+    }
+
     func testReportsTheAgentAndWhatItIsDoing() {
         XCTAssertEqual(
             AgentActivityMarker.report(fromPayload: "agent=claude;event=finished"),
