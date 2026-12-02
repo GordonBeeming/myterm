@@ -125,6 +125,14 @@ def stop_child(child):
         child.wait(timeout=5)
 
 
+def selected_server_digest(signed, executable):
+    """The digest a release records for the server at this path: the bundle's own executable
+    when the payload runs from MyTerm Server.app, the standalone one otherwise."""
+    if "MyTerm Server.app/Contents/MacOS" in str(executable):
+        return signed["serverBundleSHA256"]
+    return signed["serverSHA256"]
+
+
 def executable_digest(path):
     digest = hashlib.sha256()
     with path.open("rb") as data:
@@ -439,7 +447,8 @@ def run_trial(trial, candidate):
         check(saved["instanceID"] == running["instanceID"] and running["running"] and running["sessionOwnerPID"]
               and running["frontendPID"] and running["sessionOwnerPID"] != running["frontendPID"],
               "The native frontend and session owner did not start together.")
-    check(executable_digest(url_path(previous["executable"])) == manifest(trial.baseline)["serverSHA256"],
+    check(executable_digest(url_path(previous["executable"]))
+          == selected_server_digest(manifest(trial.baseline), url_path(previous["executable"])),
           "The installed payload differs from the signed baseline manifest.")
     identity = trial.identity(previous, create=True)
     pinned_identity = trial.identity(pinned, create=True)
@@ -489,7 +498,8 @@ def run_trial(trial, candidate):
             expected = manifest(candidate)
             check(current["version"] == expected["version"] and current["build"] == expected["build"]
                   and current["frontendPID"] not in (previous["frontendPID"], restored["frontendPID"])
-                  and executable_digest(url_path(current["executable"])) == expected["serverSHA256"],
+                  and executable_digest(url_path(current["executable"]))
+                  == selected_server_digest(expected, url_path(current["executable"])),
                   "The selected upgrade did not run the signed destination payload.")
             wait(lambda stream: any(item["event"] == "resumed" and item["frontendPID"] == current["frontendPID"]
                                     for item in stream), "continuous replay on the upgraded frontend")

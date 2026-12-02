@@ -56,7 +56,11 @@ final class AppModel {
 
     /// Answers for the server that launches shells, or nil when this build has no such server.
     var serverPermissionProbe: (any ServerPermissionProbing)? {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
         (terminalEngine as? LocalRustWorkspaceTerminalEngine)?.permissionProbe
+        #else
+        nil
+        #endif
     }
     private let terminalContinuityDirectory: URL
     private let startsTerminalProcesses: Bool

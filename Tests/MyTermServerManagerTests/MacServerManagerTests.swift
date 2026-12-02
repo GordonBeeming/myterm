@@ -839,8 +839,10 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: installed.executable), Fixture.bundleServerBytes)
         XCTAssertEqual(try Data(contentsOf: payload.appendingPathComponent("Contents", isDirectory: true)
             .deletingLastPathComponent().appendingPathComponent("MyTerm Server.app/Contents/Info.plist")), Data("info".utf8))
-        // The standalone copy is not installed: nothing could launch it with a stable identity.
-        XCTAssertFalse(FileManager.default.fileExists(atPath: payload.appendingPathComponent("myterm-server").path))
+        // A manager from an older release that launchd still has loaded looks for this name when
+        // its owner restarts, so the standalone copy stays beside the bundle.
+        XCTAssertEqual(try Data(contentsOf: payload.appendingPathComponent("myterm-server")), Fixture.serverBytes)
+        XCTAssertEqual(try MacServerProvenance.installedServer(in: payload), installed.executable)
         XCTAssertEqual(try fixture.run("status", "--instance", "bundle").executable, installed.executable)
     }
 
@@ -899,6 +901,38 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertTrue(arguments[0].hasSuffix("/MyTerm Server.app/Contents/MacOS/myterm-server"))
         XCTAssertEqual(arguments[4], manifest.serverBundleSHA256)
         XCTAssertEqual(MacServerProvenance.manager(beside: installed.executable), installed.manager)
+    }
+
+    func testReceiptWrittenWithoutTheBundleKeepsResolvingTheStandaloneServer() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "migrate", "--startup", "manual")
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+        let withoutBundle = MacServerProvenance.Manifest(
+            schema: 1, version: "1.2.3", build: "1", channel: .stable,
+            serverSHA256: installed.payloadSHA256, managerSHA256: "0")
+
+        // The directory now holds both layouts. Which one runs follows the manifest selected.
+        XCTAssertEqual(try MacServerProvenance.installedServer(in: payload, manifest: withoutBundle),
+                       payload.appendingPathComponent("myterm-server"))
+        XCTAssertEqual(try MacServerProvenance.installedServer(in: payload, manifest: nil), installed.executable)
+    }
+
+    func testAdditiveBundleMigrationOfTheSameReleaseIsAcceptedAndNothingElseIs() throws {
+        let plain = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "7", channel: .stable,
+                                                serverSHA256: "a", managerSHA256: "b")
+        let bundled = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "7", channel: .stable,
+                                                  serverSHA256: "a", managerSHA256: "b", serverBundleSHA256: "c")
+        XCTAssertTrue(bundled.addsServerBundle(to: plain))
+        XCTAssertFalse(plain.addsServerBundle(to: bundled))
+        XCTAssertFalse(bundled.addsServerBundle(to: bundled))
+        let rebuilt = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "7", channel: .stable,
+                                                  serverSHA256: "z", managerSHA256: "b", serverBundleSHA256: "c")
+        XCTAssertFalse(rebuilt.addsServerBundle(to: plain))
+        // Same version and build, so only the additive rule lets an explicit update through.
+        XCTAssertNoThrow(try MacServerActivation.checkPolicy(
+            current: plain, candidate: bundled, automatic: false, automaticAllowed: true, pin: "1.2.3", explicitChannel: .stable))
+        XCTAssertThrowsError(try MacServerActivation.checkPolicy(
+            current: plain, candidate: rebuilt, automatic: false, automaticAllowed: true, pin: "1.2.3", explicitChannel: .stable))
     }
 
     private final class LiveInstance {

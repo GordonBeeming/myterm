@@ -892,7 +892,7 @@ impl Server {
         if request.request {
             permissions::begin_request(request.permission)?;
         }
-        let state = permissions::check(request.permission);
+        let state = permissions::check(request.permission, permissions::CHECK_DEADLINE);
         client.queue(
             PERMISSION_STATUS_REPLY,
             &permissions::reply(request.permission, state),

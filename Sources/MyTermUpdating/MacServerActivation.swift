@@ -101,7 +101,7 @@ struct MacServerActivation {
         }
         guard let old = AppVersion(current.version), let next = AppVersion(candidate.version),
               let oldBuild = UInt64(current.build), let nextBuild = UInt64(candidate.build),
-              candidate == current || next > old || next == old && nextBuild > oldBuild ||
+              candidate == current || candidate.addsServerBundle(to: current) || next > old || next == old && nextBuild > oldBuild ||
                 current.channel != candidate.channel && !automatic else {
             throw MacServerError("Choose a newer verified release. An older release can only be selected by explicitly changing channels.")
         }

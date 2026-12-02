@@ -6,6 +6,8 @@
 
 use std::io;
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 pub(crate) const ACCESSIBILITY: u8 = 1;
 pub(crate) const SCREEN_RECORDING: u8 = 2;
@@ -75,18 +77,90 @@ fn permission_for(name: &str) -> Option<u8> {
         .find(|permission| flag(*permission) == Some(name))
 }
 
-/// Read the current state without ever prompting.
-pub(crate) fn check(permission: u8) -> State {
-    platform::check(permission)
+/// Permissions with work in flight. One slot per permission bounds the threads and child
+/// processes a client can cause, however often it asks.
+struct Slots(Mutex<u8>);
+
+struct Slot<'a> {
+    slots: &'a Slots,
+    bit: u8,
+}
+
+impl Slots {
+    const fn new() -> Self {
+        Self(Mutex::new(0))
+    }
+
+    fn claim(&self, permission: u8) -> Option<Slot<'_>> {
+        let bit = 1 << permission;
+        let mut held = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *held & bit != 0 {
+            return None;
+        }
+        *held |= bit;
+        Some(Slot { slots: self, bit })
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut held = self
+            .slots
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *held &= !self.bit;
+    }
+}
+
+static CHECKS: Slots = Slots::new();
+static REQUESTS: Slots = Slots::new();
+
+/// How long the owner's event loop waits for macOS to answer a status check.
+pub(crate) const CHECK_DEADLINE: Duration = Duration::from_millis(750);
+
+/// Read the current state without ever prompting. The call runs on a worker so a stalled
+/// privacy daemon delays the owner's event loop by at most `deadline`. A check that is
+/// still running, or that misses the deadline, reports `Unknown`.
+pub(crate) fn check(permission: u8, deadline: Duration) -> State {
+    check_with(permission, deadline, platform::check)
+}
+
+fn check_with(
+    permission: u8,
+    deadline: Duration,
+    read: impl FnOnce(u8) -> State + Send + 'static,
+) -> State {
+    let Some(slot) = CHECKS.claim(permission) else {
+        return State::Unknown;
+    };
+    let (reply, answer) = mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("permission-check".into())
+        .spawn(move || {
+            let _slot = slot;
+            let _ = reply.send(read(permission));
+        });
+    match worker {
+        Ok(_) => answer.recv_timeout(deadline).unwrap_or(State::Unknown),
+        Err(error) => {
+            eprintln!("Could not start the permission check: {error}");
+            State::Unknown
+        }
+    }
 }
 
 /// Ask macOS to prompt for a permission from a child of this process.
 ///
 /// The Automation prompt blocks until the person answers, and the owner's event loop must keep
 /// serving terminals meanwhile. A child inherits the same responsible process, so macOS shows
-/// the same bundle identity a shell would get.
+/// the same bundle identity a shell would get. A request already waiting on the person is not
+/// repeated.
 pub(crate) fn begin_request(permission: u8) -> io::Result<()> {
     let name = flag(permission).ok_or_else(|| io::Error::other("Invalid permission request"))?;
+    let Some(slot) = REQUESTS.claim(permission) else {
+        return Ok(());
+    };
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--permission-request")
         .arg(name)
@@ -96,6 +170,7 @@ pub(crate) fn begin_request(permission: u8) -> io::Result<()> {
         .spawn()?;
     // Reap the child when the person answers; the owner never joins it.
     std::thread::spawn(move || {
+        let _slot = slot;
         if let Err(error) = child.wait() {
             eprintln!("Could not wait for the permission request: {error}");
         }
@@ -158,6 +233,9 @@ mod platform {
         ) -> i32;
     }
 
+    // authentication.rs declares the same functions with typed callback tables. Both are plain
+    // pointers at the C ABI, so the clash is only in Rust's view of the types.
+    #[allow(clashing_extern_declarations)]
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFBooleanTrue: CFTypeRef;
@@ -332,6 +410,42 @@ mod tests {
             assert_eq!(permission_for(flag(permission).unwrap()), Some(permission));
         }
         assert_eq!(permission_for("camera"), None);
+    }
+
+    #[test]
+    fn a_permission_holds_one_slot_until_its_work_ends() {
+        let slots = Slots::new();
+        let first = slots.claim(AUTOMATION).expect("first claim");
+        assert!(slots.claim(AUTOMATION).is_none());
+        assert!(slots.claim(ACCESSIBILITY).is_some());
+        drop(first);
+        assert!(slots.claim(AUTOMATION).is_some());
+    }
+
+    #[test]
+    fn a_stalled_check_returns_unknown_at_the_deadline_and_blocks_a_second_one() {
+        let (release, wait) = mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let state = check_with(SCREEN_RECORDING, Duration::from_millis(50), move |_| {
+            let _ = wait.recv();
+            State::Granted
+        });
+        assert_eq!(state, State::Unknown);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The stalled worker still holds the slot, so no further thread is started.
+        assert_eq!(
+            check_with(SCREEN_RECORDING, Duration::from_millis(50), |_| State::Granted),
+            State::Unknown
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn a_check_that_answers_in_time_reports_its_state() {
+        assert_eq!(
+            check_with(ACCESSIBILITY, Duration::from_secs(2), |_| State::Denied),
+            State::Denied
+        );
     }
 
     #[cfg(target_os = "macos")]
