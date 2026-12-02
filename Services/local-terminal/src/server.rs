@@ -258,22 +258,20 @@ impl Server {
         let mut restored = Vec::new();
         for spec in specs {
             let id = spec.session().ok();
+            // A shell that was already live, such as a pane opened since the last attempt, is not
+            // this attempt's to stop or to roll back.
+            let existed = id.is_some_and(|id| self.sessions.contains_key(&id));
             if let Err(error) = self.restore_one(spec) {
                 eprintln!("Could not restore a saved terminal session: {error}");
             }
-            restored.extend(id.filter(|id| self.sessions.contains_key(id)));
+            if !existed {
+                restored.extend(id.filter(|id| self.sessions.contains_key(id)));
+            }
         }
         // The generations just handed out must be on disk before any client can attach to the
-        // ranges they own, so the save is tried a few times before giving up.
-        let mut saved = self.persist_now();
-        for attempt in 0..3 {
-            if saved.is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50 << attempt));
-            saved = self.persist_now();
-        }
-        match saved {
+        // ranges they own. A failure is tried again on a later turn of the event loop, never by
+        // waiting here.
+        match self.persist_now() {
             Ok(()) => {
                 self.unavailable.clear();
                 self.restore_retry_at = None;
@@ -299,11 +297,12 @@ impl Server {
                 // Back to what the disk holds, so nothing half-restored is ever written, and
                 // clients are told the panes are coming back instead of that they are gone.
                 if let Some(restore) = &mut self.restore {
-                    restore.saved.clear();
                     restore.next_generation = generation;
-                    restore.dirty = false;
                     for spec in originals {
-                        if let Ok(id) = spec.session() {
+                        let Ok(id) = spec.session() else { continue };
+                        // Panes that are live right now keep their own saved state, including
+                        // anything changed since the file was read.
+                        if !self.sessions.contains_key(&id) {
                             self.unavailable.insert(id);
                             restore.saved.insert(id, spec);
                         }
@@ -1120,6 +1119,9 @@ impl Server {
 
     fn query_control(&self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
         let (mut attachment, _) = Attachment::parse(VIEW_ATTACH, payload)?;
+        if self.unavailable.contains(&attachment.session) {
+            return Err(io::Error::other(RESTORE_UNAVAILABLE));
+        }
         let session = self
             .sessions
             .get(&attachment.session)

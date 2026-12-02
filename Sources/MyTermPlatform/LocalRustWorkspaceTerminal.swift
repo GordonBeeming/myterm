@@ -239,9 +239,11 @@ final class LocalRustWorkspaceBackend {
             } catch LocalRustTerminalError.controlChanged where observed != nil {
                 try await stop(selection, observed: nil, beforeStopping: beforeStopping)
             }
-        } catch LocalRustTerminalError.missingServer {
-            // With no server running nothing is holding this session now, but a server that starts
-            // later restores what it saved. Without a recorded stop, a closed pane would return.
+        } catch LocalRustTerminalError.missingServer, LocalRustTerminalError.restorePending {
+            // With no server running nothing is holding this session now, and one that is still
+            // restoring its panes cannot say whether it has this one. Either way a server that
+            // restores later would bring the pane back, so the close is recorded durably before
+            // the selection is removed.
             try recordPendingStop(selection, paneID: paneID)
         } catch LocalRustTerminalError.missingSession {
             // The live daemon has no session with this identity.

@@ -72,8 +72,13 @@ extension AppModel {
 
         // A SessionStart is a run beginning, even for a conversation the pane already holds, such
         // as one rejoined before the app heard the last run end.
+        // Only a transition starts a run: a SessionStart, another conversation or agent, or no run
+        // yet. A report that fills in the folder or launcher of the same conversation does not.
+        let sameConversation = handle.map { handle in
+            terminal.agentSession?.agent == handle.agent && terminal.agentSession?.sessionID == handle.sessionID
+        } ?? false
         let startsARun = handle != nil && (report.activity == .ready || agentRunIDs[tabID] == nil
-            || terminal.agentSession != handle)
+            || !sameConversation)
         if startsARun { agentRunIDs[tabID] = UUID().uuidString }
         updateAgentSession(
             handle,

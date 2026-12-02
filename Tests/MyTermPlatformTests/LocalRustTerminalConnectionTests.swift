@@ -280,6 +280,50 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         XCTAssertEqual(settings?["revision"] as? Int, 9)
     }
 
+    private final class ConnectionQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var connections: [LocalRustTerminalConnection]
+        init(_ connections: [LocalRustTerminalConnection]) { self.connections = connections }
+        func next() throws -> LocalRustTerminalConnection {
+            try lock.withLock {
+                guard !connections.isEmpty else { throw LocalRustTerminalError.missingServer }
+                return connections.removeFirst()
+            }
+        }
+    }
+
+    func testClosingAPaneWhileItsServerIsRestoringRecordsTheCloseBeforeForgettingIt() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let (connection, peer) = try makeConnection()
+        let queue = ConnectionQueue([connection])
+        let backend = LocalRustWorkspaceBackend(namespace: namespace) { _ in try queue.next() }
+        let pane = UUID()
+        let selection = try backend.recordLaunch(paneID: pane, replacing: nil)
+        // The control query that precedes a stop is answered like every other request: the pane is
+        // coming back.
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore is unavailable. Try again shortly.".utf8)))
+        }
+
+        try await backend.stopExisting(paneID: pane)
+        try await server.value
+
+        XCTAssertNil(try backend.selection(paneID: pane))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: namespace.appendingPathComponent("pending-stops/\(pane.uuidString).json").path),
+            "the stop is kept until the owner confirms it")
+        let marker = namespace.resolvingSymlinksInPath().appendingPathComponent(
+            "restore-state/closed/" + withUnsafeBytes(of: selection.sessionID.uuid) {
+                $0.map { String(format: "%02x", $0) }.joined()
+            })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path),
+                      "the owner reads this before it restores anything")
+    }
+
     func testAServerWaitingToRestoreItsPanesIsNotReportedAsHavingLostThem() async throws {
         let (connection, peer) = try makeConnection()
         defer { connection.disconnect() }
@@ -290,7 +334,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         do {
             _ = try await connection.saveWorkspaceRestore(sessionID: UUID(), clientID: UUID(), command: "x", directory: nil)
             XCTFail("A server that has not restored the pane cannot take its settings")
-        } catch LocalRustTerminalError.frontendUnavailable {
+        } catch LocalRustTerminalError.restorePending {
             // Retryable, so no replacement shell is started for a pane that is coming back.
         }
         try await server.value

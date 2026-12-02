@@ -750,8 +750,9 @@ impl RestoreRun {
                 ));
             }
             // A separate statement, so it guards the whole saved command and not only its first part.
-            // `command pwd -P` and `$(...)` read the same in sh, bash, zsh and fish 3.4 or later.
-            command = format!("test \"$(command pwd -P)\" = '{folder}' || exit 1; {command}");
+            // An absolute `pwd`, so no shell resolves it through a PATH the startup files changed,
+            // and `$(...)` reads the same in sh, bash, zsh and fish 3.4 or later.
+            command = format!("test \"$(/bin/pwd -P)\" = '{folder}' || exit 1; {command}");
             change_directory = format!(
                 "cd -P '{folder}' 2>/dev/null || code=1\n\
                  if [ \"$code\" = 0 ] && [ \"$(pwd -P)\" != '{folder}' ]; then code=1; fi\n"
