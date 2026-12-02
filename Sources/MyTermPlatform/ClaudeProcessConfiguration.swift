@@ -17,6 +17,33 @@ enum ClaudeProcessConfiguration {
         arguments(of: processID)?.isClaude == true
     }
 
+    /// The same answer as `isClaudeProcess(_:)`, remembered per process so a pane that keeps running
+    /// Claude doesn't re-read its arguments (two `sysctl` calls and an environment parse) on every poll.
+    /// The key carries the start time and the kernel's name for the process, so a reused pid and an
+    /// `exec` into another program both miss. When the process can't be identified, ask every time.
+    static func isClaudeProcess(
+        _ processID: pid_t,
+        named name: String,
+        cache: ClaudeProcessVerdictCache = .shared
+    ) -> Bool {
+        guard let info = bsdInfo(of: processID) else { return isClaudeProcess(processID) }
+        let identity = ClaudeProcessIdentity(
+            pid: processID, startSeconds: info.pbi_start_tvsec,
+            startMicroseconds: info.pbi_start_tvusec, name: name)
+        return isClaudeProcess(identity: identity, cache: cache) { isClaudeProcess($0.pid) }
+    }
+
+    static func isClaudeProcess(
+        identity: ClaudeProcessIdentity,
+        cache: ClaudeProcessVerdictCache,
+        probe: (ClaudeProcessIdentity) -> Bool
+    ) -> Bool {
+        if let cached = cache.verdict(for: identity) { return cached }
+        let verdict = probe(identity)
+        cache.record(verdict, for: identity)
+        return verdict
+    }
+
     /// The configuration of the outermost `claude` below `shellProcessID` that is in the terminal's
     /// foreground process group. A Claude started from inside another one belongs to that
     /// conversation, not to the pane, which the hook also ignores; a background Claude may run under
@@ -177,5 +204,78 @@ enum ClaudeProcessConfiguration {
             index = end + 1
         }
         return ProcessArguments(executablePath: executablePath, environment: environment)
+    }
+}
+
+/// What makes one run of one program in one process slot distinct from every other.
+struct ClaudeProcessIdentity: Hashable, Sendable {
+    let pid: pid_t
+    let startSeconds: UInt64
+    let startMicroseconds: UInt64
+    let name: String
+}
+
+/// Remembers whether a process is Claude, for as long as it is the same process. Polling runs off
+/// the main thread, so every access is serialized.
+final class ClaudeProcessVerdictCache: @unchecked Sendable {
+    static let shared = ClaudeProcessVerdictCache()
+    static let defaultCapacity = 256
+
+    private struct Entry {
+        var identity: ClaudeProcessIdentity
+        var verdict: Bool
+        var lastUse: UInt64
+    }
+
+    private let capacity: Int
+    private let isAlive: @Sendable (pid_t) -> Bool
+    private let lock = NSLock()
+    private var entries: [pid_t: Entry] = [:]
+    private var clock: UInt64 = 0
+
+    init(
+        capacity: Int = ClaudeProcessVerdictCache.defaultCapacity,
+        isAlive: @escaping @Sendable (pid_t) -> Bool = ClaudeProcessVerdictCache.processExists
+    ) {
+        self.capacity = max(capacity, 1)
+        self.isAlive = isAlive
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
+    func verdict(for identity: ClaudeProcessIdentity) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[identity.pid], entry.identity == identity else { return nil }
+        clock &+= 1
+        entry.lastUse = clock
+        entries[identity.pid] = entry
+        return entry.verdict
+    }
+
+    /// One entry per pid, so a reused pid replaces the old process's entry. Past the capacity,
+    /// entries for processes that have gone go first, then the least recently used.
+    func record(_ verdict: Bool, for identity: ClaudeProcessIdentity) {
+        lock.lock()
+        defer { lock.unlock() }
+        clock &+= 1
+        entries[identity.pid] = Entry(identity: identity, verdict: verdict, lastUse: clock)
+        guard entries.count > capacity else { return }
+
+        for pid in entries.keys where pid != identity.pid && !isAlive(pid) {
+            entries[pid] = nil
+        }
+        while entries.count > capacity,
+              let oldest = entries.min(by: { $0.value.lastUse < $1.value.lastUse })?.key {
+            entries[oldest] = nil
+        }
+    }
+
+    @Sendable static func processExists(_ pid: pid_t) -> Bool {
+        kill(pid, 0) == 0 || errno == EPERM
     }
 }
