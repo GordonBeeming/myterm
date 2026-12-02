@@ -13,8 +13,10 @@ fn a_permission_check_answers_with_the_owner_grant_and_leaves_no_session() -> io
         PERMISSION_STATUS,
         &[permissions::CHECK, permissions::SCREEN_RECORDING],
     )?;
-    server.step(100)?;
-    server.step(100)?;
+    // The reply is queued on a later pass, once the worker has answered.
+    for _ in 0..20 {
+        server.step(20)?;
+    }
     let (kind, payload) = receive(&mut socket)?;
     assert_eq!(kind, PERMISSION_STATUS_REPLY);
     assert_eq!(payload.len(), 2);
@@ -46,4 +48,22 @@ fn permission_requests_are_not_accepted_from_remote_clients() {
         &[permissions::CHECK, permissions::ACCESSIBILITY],
         &client
     ));
+}
+
+#[test]
+fn a_second_permission_request_on_a_pending_connection_is_rejected() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let path = directory.0.join("s");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?;
+    let mut socket = UnixStream::connect(&path)?;
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let request = [permissions::CHECK, permissions::ACCESSIBILITY];
+    send(&mut socket, PERMISSION_STATUS, &request)?;
+    send(&mut socket, PERMISSION_STATUS, &request)?;
+    for _ in 0..20 {
+        server.step(20)?;
+    }
+    let first = receive(&mut socket)?.0;
+    assert!(first == PERMISSION_STATUS_REPLY || first == END);
+    Ok(())
 }

@@ -663,6 +663,7 @@ impl Server {
         {
             return Ok(false);
         }
+        Self::finish_permission_check(client);
         if client.closing.is_none() {
             if client.handshake_expired() {
                 return Ok(false);
@@ -979,17 +980,36 @@ impl Server {
 
     /// Report the privacy grant of the identity that launches shells. A request also asks macOS
     /// to prompt, then answers with the state before the person has responded.
+    ///
+    /// The check runs on a worker and the reply is queued by `finish_permission_check` on a
+    /// later pass, so terminals keep being serviced while macOS answers.
     fn permission_status(client: &mut Connection, payload: &[u8]) -> io::Result<()> {
         let request = permissions::Request::parse(payload)?;
+        if client.pending_permission.is_some() {
+            return Err(io::Error::other("A permission request is already pending"));
+        }
         if request.request {
             permissions::begin_request(request.permission)?;
         }
-        let state = permissions::check(request.permission, permissions::CHECK_DEADLINE);
-        client.queue(
-            PERMISSION_STATUS_REPLY,
-            &permissions::reply(request.permission, state),
-        );
+        client.pending_permission = Some(permissions::PendingCheck::start(
+            request.permission,
+            permissions::CHECK_DEADLINE,
+        ));
         Ok(())
+    }
+
+    fn finish_permission_check(client: &mut Connection) {
+        let Some(pending) = client.pending_permission.as_mut() else {
+            return;
+        };
+        if let Some(state) = pending.poll() {
+            let permission = pending.permission();
+            client.pending_permission = None;
+            client.queue(
+                PERMISSION_STATUS_REPLY,
+                &permissions::reply(permission, state),
+            );
+        }
     }
 
     fn list_sessions(&self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
@@ -1583,6 +1603,7 @@ struct Connection {
     replay_negotiated: bool,
     sequenced: bool,
     checkpoint_ack: Option<(u64, Instant)>,
+    pending_permission: Option<permissions::PendingCheck>,
     closing: Option<Instant>,
     tail_geometry: bool,
 }
@@ -1605,6 +1626,7 @@ impl Connection {
             replay_negotiated: false,
             sequenced: false,
             checkpoint_ack: None,
+            pending_permission: None,
             closing: None,
             tail_geometry: false,
         })

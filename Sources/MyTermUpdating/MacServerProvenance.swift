@@ -365,11 +365,32 @@ public enum MacServerProvenance {
     /// even after a later release adds the bundle to the same directory.
     static func installedServer(in directory: URL, manifest: Manifest? = nil) throws -> URL {
         let bundled = serverInBundle(payload: directory)
-        if manifest?.serverBundleSHA256 != nil || manifest == nil, try MacServerFiles.exists(bundled) { return bundled }
+        // A receipt that names the bundle requires it. Falling back to the standalone copy would
+        // run a server nobody selected, so a missing bundle fails verification instead.
+        if manifest?.serverBundleSHA256 != nil { return bundled }
+        if manifest == nil, try MacServerFiles.exists(bundled) { return bundled }
         let current = directory.appendingPathComponent(serverName)
         if try MacServerFiles.exists(current) { return current }
         let previous = directory.appendingPathComponent(LocalRustWorkspaceServerLocation.previousExecutableName)
         return try MacServerFiles.exists(previous) ? previous : current
+    }
+
+    /// The standalone executable a bundle payload keeps for managers from older releases.
+    static func standaloneServer(beside server: URL) throws -> URL? {
+        guard isBundledServer(server) else { return nil }
+        let payload = payloadDirectory(of: server)
+        for name in [serverName, LocalRustWorkspaceServerLocation.previousExecutableName] {
+            let candidate = payload.appendingPathComponent(name)
+            if try MacServerFiles.exists(candidate) { return candidate }
+        }
+        return nil
+    }
+
+    /// The bundled server beside a standalone one, when the payload has both.
+    static func bundledCounterpart(of standalone: URL) throws -> URL? {
+        guard !isBundledServer(standalone) else { return nil }
+        let bundled = serverInBundle(payload: payloadDirectory(of: standalone))
+        return try MacServerFiles.exists(bundled) ? bundled : nil
     }
 
     static func isServer(_ executable: URL, in directory: URL) -> Bool {

@@ -7,7 +7,7 @@
 use std::io;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const ACCESSIBILITY: u8 = 1;
 pub(crate) const SCREEN_RECORDING: u8 = 2;
@@ -116,36 +116,66 @@ impl Drop for Slot<'_> {
 static CHECKS: Slots = Slots::new();
 static REQUESTS: Slots = Slots::new();
 
-/// How long the owner's event loop waits for macOS to answer a status check.
+/// How long a status check may take before it reports `Unknown`.
 pub(crate) const CHECK_DEADLINE: Duration = Duration::from_millis(750);
 
-/// Read the current state without ever prompting. The call runs on a worker so a stalled
-/// privacy daemon delays the owner's event loop by at most `deadline`. A check that is
-/// still running, or that misses the deadline, reports `Unknown`.
-pub(crate) fn check(permission: u8, deadline: Duration) -> State {
-    check_with(permission, deadline, platform::check)
+/// A status check running off the owner's event loop. The loop starts it, keeps servicing
+/// terminals, and asks `poll` on each pass until the worker answers or the deadline passes.
+/// A check still running when asked again, or one that misses the deadline, reports `Unknown`.
+pub(crate) struct PendingCheck {
+    permission: u8,
+    deadline: Instant,
+    answer: Option<mpsc::Receiver<State>>,
 }
 
-fn check_with(
-    permission: u8,
-    deadline: Duration,
-    read: impl FnOnce(u8) -> State + Send + 'static,
-) -> State {
-    let Some(slot) = CHECKS.claim(permission) else {
-        return State::Unknown;
-    };
-    let (reply, answer) = mpsc::channel();
-    let worker = std::thread::Builder::new()
-        .name("permission-check".into())
-        .spawn(move || {
-            let _slot = slot;
-            let _ = reply.send(read(permission));
-        });
-    match worker {
-        Ok(_) => answer.recv_timeout(deadline).unwrap_or(State::Unknown),
-        Err(error) => {
-            eprintln!("Could not start the permission check: {error}");
-            State::Unknown
+impl PendingCheck {
+    /// Read the current state without ever prompting.
+    pub(crate) fn start(permission: u8, deadline: Duration) -> Self {
+        Self::start_with(permission, deadline, platform::check)
+    }
+
+    fn start_with(
+        permission: u8,
+        deadline: Duration,
+        read: impl FnOnce(u8) -> State + Send + 'static,
+    ) -> Self {
+        let mut pending = Self {
+            permission,
+            deadline: Instant::now() + deadline,
+            answer: None,
+        };
+        let Some(slot) = CHECKS.claim(permission) else {
+            return pending;
+        };
+        let (reply, answer) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("permission-check".into())
+            .spawn(move || {
+                let _slot = slot;
+                let _ = reply.send(read(permission));
+            });
+        match worker {
+            Ok(_) => pending.answer = Some(answer),
+            Err(error) => eprintln!("Could not start the permission check: {error}"),
+        }
+        pending
+    }
+
+    pub(crate) fn permission(&self) -> u8 {
+        self.permission
+    }
+
+    /// The answer once it is known, `None` while the worker may still reply in time.
+    pub(crate) fn poll(&mut self) -> Option<State> {
+        let Some(answer) = &self.answer else {
+            return Some(State::Unknown);
+        };
+        match answer.try_recv() {
+            Ok(state) => Some(state),
+            Err(mpsc::TryRecvError::Disconnected) => Some(State::Unknown),
+            Err(mpsc::TryRecvError::Empty) => {
+                (Instant::now() >= self.deadline).then_some(State::Unknown)
+            }
         }
     }
 }
@@ -423,29 +453,35 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_check_returns_unknown_at_the_deadline_and_blocks_a_second_one() {
+    fn a_stalled_check_never_blocks_the_caller_and_reports_unknown_at_the_deadline() {
         let (release, wait) = mpsc::channel::<()>();
-        let started = std::time::Instant::now();
-        let state = check_with(SCREEN_RECORDING, Duration::from_millis(50), move |_| {
+        let started = Instant::now();
+        let mut pending = PendingCheck::start_with(SCREEN_RECORDING, Duration::from_millis(80), move |_| {
             let _ = wait.recv();
             State::Granted
         });
-        assert_eq!(state, State::Unknown);
-        assert!(started.elapsed() < Duration::from_secs(2));
-        // The stalled worker still holds the slot, so no further thread is started.
-        assert_eq!(
-            check_with(SCREEN_RECORDING, Duration::from_millis(50), |_| State::Granted),
-            State::Unknown
-        );
+        assert!(started.elapsed() < Duration::from_millis(60), "starting must not wait");
+        assert_eq!(pending.poll(), None);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(pending.poll(), Some(State::Unknown));
+        // The stalled worker still holds the slot, so a second check starts no further thread.
+        let mut second = PendingCheck::start_with(SCREEN_RECORDING, Duration::from_secs(1), |_| State::Granted);
+        assert_eq!(second.poll(), Some(State::Unknown));
         drop(release);
     }
 
     #[test]
     fn a_check_that_answers_in_time_reports_its_state() {
-        assert_eq!(
-            check_with(ACCESSIBILITY, Duration::from_secs(2), |_| State::Denied),
-            State::Denied
-        );
+        let mut pending = PendingCheck::start_with(ACCESSIBILITY, Duration::from_secs(2), |_| State::Denied);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let state = loop {
+            if let Some(state) = pending.poll() {
+                break state;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(state, State::Denied);
     }
 
     #[cfg(target_os = "macos")]
