@@ -1,5 +1,5 @@
 use myterm_terminal_state::{Geometry, DEFAULT_SCROLLBACK};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fs::File;
@@ -10,19 +10,26 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     shell: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     columns: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<u16>,
-    #[serde(rename = "cellWidth")]
+    #[serde(rename = "cellWidth", skip_serializing_if = "Option::is_none")]
     cell_width: Option<u16>,
-    #[serde(rename = "cellHeight")]
+    #[serde(rename = "cellHeight", skip_serializing_if = "Option::is_none")]
     cell_height: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     scrollback: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     environment: Option<BTreeMap<String, String>>,
 }
 
@@ -66,6 +73,32 @@ impl LaunchOptions {
         }
         options.geometry()?;
         Ok(options)
+    }
+
+    /// Settings that start an equivalent shell later. The startup token belongs to the client
+    /// that launched the first shell and its readiness handshake, so a restored shell must not
+    /// claim it.
+    pub fn for_restore(&self) -> Self {
+        let mut options = self.clone();
+        if let Some(environment) = &mut options.environment {
+            environment.remove("MYTERM_STARTUP_TOKEN");
+            environment.remove("MYTERM_STARTUP_PARENT_PID");
+        }
+        options
+    }
+
+    /// Settings read back from disk are as untrusted as a client's launch request.
+    pub fn revalidated(&self) -> io::Result<Self> {
+        let payload = serde_json::to_vec(self).map_err(io::Error::other)?;
+        Self::parse(&payload)
+    }
+
+    pub fn working_directory(&self) -> Option<&std::path::Path> {
+        self.cwd.as_deref()
+    }
+
+    pub fn set_working_directory(&mut self, directory: PathBuf) {
+        self.cwd = Some(directory);
     }
 
     pub fn readiness_marker(&self) -> Option<Vec<u8>> {

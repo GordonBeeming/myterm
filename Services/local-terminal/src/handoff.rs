@@ -30,7 +30,10 @@ pub fn run_owner(
     let listener = Socket::bind(&owner_path)?;
     let probe_socket = Socket::bind(&probe_endpoint(&owner_path))?;
     let mut probes = Vec::<PreflightProbe>::new();
-    let mut server = Server::new(shell)?;
+    let mut server = Server::new(shell)?.with_restore_store(restore_endpoint(&owner_path));
+    // Shells lost with the previous owner come back before any frontend can ask for them.
+    server.restore_saved_sessions();
+    server.persist_restore_state(true);
     let mut lease: Option<Lease> = None;
     let mut idle_since = None;
     let mut listener_available = true;
@@ -50,6 +53,7 @@ pub fn run_owner(
         let lease_fd = lease.as_ref().map(|current| current.stream.as_raw_fd());
         let [lease_ready, listener_ready] =
             server.step_with_control(POLL_TIMEOUT, [lease_fd, listener_fd])?;
+        server.persist_restore_state(!stopping());
         if let Some(active) = &mut lease {
             match active.advance(lease_ready, &hello) {
                 Ok(LeaseEvent::Waiting) => {}
@@ -386,6 +390,15 @@ fn owner_not_listening(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
+}
+
+/// Sits beside the owner socket, inside the same private directory.
+fn restore_endpoint(owner_path: &Path) -> PathBuf {
+    let name = owner_path
+        .file_name()
+        .map(|name| name.to_string_lossy().replacen(".o.", ".r.", 1))
+        .unwrap_or_default();
+    owner_path.with_file_name(format!("{name}.json"))
 }
 
 fn endpoint(path: &Path) -> io::Result<(PathBuf, [u8; LEASE_HELLO_SIZE])> {

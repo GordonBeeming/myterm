@@ -2827,6 +2827,7 @@ final class AppModel {
             terminalSessions.removeValue(forKey: session.id)
             throw error
         }
+        syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
         // A pane that comes back without its resume command comes back to a prompt, and a pane at
         // its prompt has left its conversation. The name goes with it, whether or not there was a
         // handle to resume. Cleared only once the pane is running: a pane that failed to start has

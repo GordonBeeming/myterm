@@ -155,6 +155,99 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         try await server.value
     }
 
+    func testRestoreCommandReachesAServerThatSavesPanes() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let session = try XCTUnwrap(UUID(uuidString: "D04FCE90-76FD-4C6B-AEE7-F00000000001"))
+        let client = try XCTUnwrap(UUID(uuidString: "D04FCE90-76FD-4C6B-AEE7-F00000000002"))
+
+        let server = Task.detached { () -> (UInt8, Data) in
+            let request = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore saved".utf8)))
+            return request
+        }
+        let saved = try await connection.saveWorkspaceRestore(
+            sessionID: session, clientID: client, command: "claude --resume 'abc'",
+            directory: URL(fileURLWithPath: "/tmp/agent folder", isDirectory: true))
+
+        XCTAssertTrue(saved)
+        let (kind, payload) = try await server.value
+        XCTAssertEqual(kind, 21)
+        XCTAssertEqual(payload.prefix(32), Data([
+            0xD0, 0x4F, 0xCE, 0x90, 0x76, 0xFD, 0x4C, 0x6B, 0xAE, 0xE7, 0xF0, 0, 0, 0, 0, 1,
+            0xD0, 0x4F, 0xCE, 0x90, 0x76, 0xFD, 0x4C, 0x6B, 0xAE, 0xE7, 0xF0, 0, 0, 0, 0, 2,
+        ]))
+        let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: String]
+        XCTAssertEqual(settings, ["command": "claude --resume 'abc'", "directory": "/tmp/agent folder"])
+    }
+
+    func testClearingTheRestoreCommandSendsNoCommand() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+
+        let server = Task.detached { () -> Data in
+            let (_, payload) = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore saved".utf8)))
+            return payload
+        }
+        _ = try await connection.saveWorkspaceRestore(sessionID: UUID(), clientID: UUID(), command: nil, directory: nil)
+
+        let payload = try await server.value
+        let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: Any]
+        XCTAssertEqual(settings?.isEmpty, true)
+    }
+
+    func testAReplacementShellAsksTheServerToRunTheResumeNow() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+
+        let server = Task.detached { () -> Data in
+            let (_, payload) = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Terminal restore saved".utf8)))
+            return payload
+        }
+        _ = try await connection.saveWorkspaceRestore(
+            sessionID: UUID(), clientID: UUID(), command: "codex resume 'abc'", directory: nil, runNow: true)
+
+        let payload = try await server.value
+        let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: Any]
+        XCTAssertEqual(settings?["run"] as? Bool, true)
+        XCTAssertEqual(settings?["command"] as? String, "codex resume 'abc'")
+    }
+
+    func testAnOlderServerLeavesRestoringTheShellToTheApp() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+
+        let server = Task.detached {
+            let (kind, _) = try Self.readFrame(peer)
+            XCTAssertEqual(kind, 21)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Start or attach to a terminal session first".utf8)))
+        }
+        let saved = try await connection.saveWorkspaceRestore(
+            sessionID: UUID(), clientID: UUID(), command: "claude --resume 'abc'", directory: nil)
+
+        XCTAssertFalse(saved, "an older pairing must not be reported as a failure")
+        try await server.value
+    }
+
+    func testARealRestoreFailureIsNotMistakenForAnOlderServer() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("No live terminal session matches this identifier".utf8)))
+        }
+        do {
+            _ = try await connection.saveWorkspaceRestore(sessionID: UUID(), clientID: UUID(), command: "x", directory: nil)
+            XCTFail("A missing session cannot save a restore command")
+        } catch LocalRustTerminalError.missingSession {
+            // The pane is not on this server.
+        }
+        try await server.value
+    }
+
     func testHandoffKeepsTheScreenAndCompanionStreamWhileInputIsFenced() async throws {
         guard let path = ProcessInfo.processInfo.environment["MYTERM_HANDOFF_REPLAY_CHECKPOINT_FIXTURE"] else {
             throw XCTSkip("Run Services/terminal-state/check.sh to generate the handoff checkpoint")

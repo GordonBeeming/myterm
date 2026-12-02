@@ -143,6 +143,16 @@ final class LocalRustWorkspaceBackend {
         return selection
     }
 
+    /// The server keeps this for the pane's shell, so a restart can bring the work back without a
+    /// client. False means the server could not take it and the app must do the restart itself.
+    func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false) async throws -> Bool {
+        let connection = try await connect(selection, starting: false)
+        defer { connection.disconnect() }
+        return try await connection.saveWorkspaceRestore(
+            sessionID: selection.sessionID, clientID: selection.clientID, command: command, directory: directory,
+            runNow: runNow)
+    }
+
     func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil,
                       beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
         guard let selection = try selection(paneID: paneID) else { return }

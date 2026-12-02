@@ -4,6 +4,7 @@ mod direct;
 mod frontend;
 mod handoff;
 mod relay_ingress;
+mod restore;
 mod server;
 mod session;
 mod socket;
@@ -22,6 +23,9 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod restore_tests;
 
 fn main() -> ExitCode {
     match run() {
