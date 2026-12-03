@@ -103,7 +103,8 @@ struct MacServerSupervisor {
         } else {
             owner = nil
         }
-        return .init(frontend: frontend, owner: owner)
+        let ownerExecutable = try peers.owner.map { URL(fileURLWithPath: try processPath($0)) }
+        return .init(frontend: frontend, owner: owner, ownerExecutable: ownerExecutable)
     }
 
     private func preflight(_ generation: MacServerActivation.Generation, owner: MacServerActivation.Owner) throws {
@@ -187,8 +188,8 @@ struct MacServerSupervisor {
         }
         let arguments: [String]
         if let manifest = next.manifest, paths.bundledNamespace == nil {
-            let manager = next.executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
-            arguments = [manager.path, "--service-entry"] + entryArguments(executable: next.executable, manifest: manifest, role: role)
+            let manager = MacServerProvenance.manager(beside: next.executable)
+            arguments = try [manager.path, "--service-entry"] + entryArguments(executable: next.executable, manifest: manifest, role: role)
         } else {
             arguments = [next.executable.path, paths.publicSocket.path]
         }
@@ -218,9 +219,17 @@ struct MacServerSupervisor {
         }
     }
 
-    func entryArguments(executable: URL, manifest: MacServerProvenance.Manifest, role: Role) -> [String] {
-        [executable.path, paths.publicSocket.path, paths.state.path, String(paths.owner.uid),
-         manifest.serverSHA256, role.rawValue, paths.managed ? "keychain" : "file", manifest.managerSHA256]
+    /// The session owner outlives updates, so launchd can keep an older manager loaded and let it
+    /// restart the owner from this definition. That manager only accepts a server beside itself.
+    /// The owner entry therefore names the standalone copy, and a manager that knows the bundle
+    /// switches to it when it starts the owner.
+    func entryArguments(executable: URL, manifest: MacServerProvenance.Manifest, role: Role) throws -> [String] {
+        // Only an unattended owner is restarted by a manager that reads this file from disk. A login
+        // owner's loaded manager keeps the arguments it started with, so it names the candidate.
+        let program = role == .owner && paths.managed
+            ? try MacServerProvenance.standaloneServer(beside: executable) ?? executable : executable
+        return [program.path, paths.publicSocket.path, paths.state.path, String(paths.owner.uid),
+         manifest.serverDigest(for: program), role.rawValue, paths.managed ? "keychain" : "file", manifest.managerSHA256]
     }
 
     static func runEntry(_ arguments: [String]) throws {
@@ -263,6 +272,11 @@ struct MacServerSupervisor {
         try MacServerFiles.check(state, owner: uid, type: S_IFDIR, forbidden: 0o077)
         try checkCredentials(in: state, server: executable, fileKeysAllowed: fileKeysAllowed)
         try MacServerFiles.directory(socket.deletingLastPathComponent(), owner: uid, group: getegid())
+        // A foreground run is not started from a plist, so it has no environment of its own. Saved
+        // panes still have to outlive a restart. A plist that set the variable keeps its value.
+        guard setenv("MYTERM_RESTORE_DIRECTORY", state.appendingPathComponent("restore").path, 0) == 0 else {
+            throw MacServerFiles.system("choose where saved panes are kept")
+        }
         if role == .frontend {
             guard setenv("MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER", "1", 1) == 0 else {
                 throw MacServerFiles.system("require the supervised session owner")
@@ -336,20 +350,20 @@ struct MacServerSupervisor {
     private func target(_ role: Role) -> String { "\(domain(for: role))/\(role.label(in: paths))" }
 
     func start(executable: URL, manifest: MacServerProvenance.Manifest, startup: MacServerManager.Startup,
-               persist: Bool, enable: Bool) throws {
+               persist: Bool, enable: Bool, requireCandidateOwner: Bool = false) throws {
         if let pid = try peers().frontend {
             guard try MacServerFiles.samePath(processPath(pid), executable.path) else {
                 throw MacServerError("A different server generation is running. Use the staged updater to switch releases.")
             }
         }
-        let manager = executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+        let manager = MacServerProvenance.manager(beside: executable)
         for role in roles(startup) {
             let running = try peers()
             // A manual foreground server, and an older supervised live owner, already own the socket.
             if !persist, role == .foreground, running.frontend != nil { continue }
             if enable { try launch(["enable", target(role)]) }
             let plist = paths.plist(persist ? startup : .manual, label: role.label(in: paths))
-            let arguments = [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
+            let arguments = try [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
             let active = role == .owner ? running.owner : running.frontend
             var registered = try registeredJob(role)
             if let loaded = registered, active == nil, loaded.process == nil {
@@ -380,7 +394,12 @@ struct MacServerSupervisor {
         repeat {
             let serving = try peers()
             if let pid = serving.frontend, try MacServerFiles.samePath(processPath(pid), executable.path),
-               startup == .manual || serving.owner != nil { return }
+               startup == .manual || serving.owner != nil {
+                // A cold trial must end with the candidate's own owner. An owner restarted from the
+                // previous receipt would let the new frontend look ready while old code serves.
+                if !requireCandidateOwner || startup == .manual { return }
+                if let owner = serving.owner, try MacServerFiles.samePath(processPath(owner), executable.path) { return }
+            }
             Thread.sleep(forTimeInterval: 0.05)
         } while ProcessInfo.processInfo.systemUptime < deadline
         throw MacServerError("The server did not report ready. Check its launchd status, then repair the payload, permissions or startup setting.")
@@ -399,7 +418,7 @@ struct MacServerSupervisor {
             let manager = URL(fileURLWithPath: arguments[0])
             let server = URL(fileURLWithPath: arguments[2])
             try MacServerFiles.directory(paths.payloads, owner: 0, group: 0, mode: 0o755, create: false)
-            try MacServerFiles.directory(server.deletingLastPathComponent(), owner: 0, group: 0, mode: 0o755, create: false)
+            try MacServerFiles.directory(MacServerProvenance.payloadDirectory(of: server), owner: 0, group: 0, mode: 0o755, create: false)
             try MacServerFiles.payload(manager, owner: 0, mode: 0o755)
             try MacServerFiles.payload(server, owner: 0, mode: 0o755)
             try verifyManager(manager)
@@ -407,6 +426,22 @@ struct MacServerSupervisor {
             guard try ApplicationUpdate.digest(manager) == arguments[9],
                   try ApplicationUpdate.digest(server) == arguments[6] else {
                 throw MacServerError("The selected managed owner payload changed. Run repair --action payload.")
+            }
+            // This manager knows the bundle, so the owner and its shells run from it. The plist
+            // carries only the standalone digest, so the bundle's digest comes from the root-owned
+            // record the installer wrote beside it. A bundle without a matching record is refused.
+            if let bundled = try MacServerProvenance.bundledCounterpart(of: server) {
+                guard try MacServerFiles.exists(bundled) else {
+                    throw MacServerError("The selected managed owner's server bundle is missing. Run repair --action payload.")
+                }
+                let expected = try MacServerProvenance.serverBundleDigest(
+                    in: MacServerProvenance.payloadDirectory(of: bundled), owner: 0)
+                try MacServerFiles.payload(bundled, owner: 0, mode: 0o755)
+                try MacServerProvenance.verifyExecutable(bundled, identifier: MacServerProvenance.serverIdentifier)
+                guard try ApplicationUpdate.digest(bundled) == expected else {
+                    throw MacServerError("The selected managed owner bundle changed. Run repair --action payload.")
+                }
+                return bundled
             }
             return server
         }
@@ -432,15 +467,23 @@ struct MacServerSupervisor {
            let association = MacServerPermissionIdentity.launchdAssociation(managed: paths.managed) {
             definition["AssociatedBundleIdentifiers"] = association
         }
+        // Saved panes must outlive a restart, so they go in the instance's own state, not the
+        // runtime directory under /private/tmp.
+        let restoreDirectory = (paths.bundledNamespace ?? paths.state)
+            .appendingPathComponent(paths.bundledNamespace == nil ? "restore" : "restore-state", isDirectory: true)
         if role == .updates {
             definition["RunAtLoad"] = false
             definition["StartInterval"] = 60 * 60
         } else if paths.bundledNamespace != nil {
             definition["StandardErrorPath"] = paths.runtime.appendingPathComponent("service.stderr").path
-            definition["EnvironmentVariables"] = ["MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER": "1"]
+            definition["EnvironmentVariables"] = [
+                "MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER": "1",
+                "MYTERM_RESTORE_DIRECTORY": restoreDirectory.path,
+            ]
         } else {
             definition["KeepAlive"] = ["SuccessfulExit": false]
             definition["ThrottleInterval"] = 10
+            definition["EnvironmentVariables"] = ["MYTERM_RESTORE_DIRECTORY": restoreDirectory.path]
         }
         if paths.managed { definition["UserName"] = paths.owner.name }
         let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
@@ -451,16 +494,16 @@ struct MacServerSupervisor {
                             startup: MacServerManager.Startup, enabled: Bool) throws {
         guard startup != .manual else { return }
         let role = Role.owner
-        let manager = executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+        let manager = MacServerProvenance.manager(beside: executable)
         let plist = paths.plist(enabled ? startup : .manual, label: role.label(in: paths))
-        let arguments = [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
+        let arguments = try [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
         try writeRegistration(plist, arguments: arguments, role: role, persist: enabled)
     }
 
     func reconcileInactiveOwner(executable: URL, startup: MacServerManager.Startup, enabled: Bool) throws {
         guard startup != .manual else { return }
         let job = try registeredJob(.owner)
-        let selectedManager = executable.deletingLastPathComponent().appendingPathComponent(MacServerProvenance.managerName)
+        let selectedManager = MacServerProvenance.manager(beside: executable)
         if let job, job.process != nil || MacServerFiles.samePath(job.program.path, selectedManager.path) { return }
         let plist = paths.plist(enabled ? startup : .manual, label: Role.owner.label(in: paths))
         if job == nil, try !registered(.frontend) { return }
@@ -712,7 +755,7 @@ struct MacServerSupervisor {
         references += try runningPayloads()
         if let process = Bundle.main.executableURL { references.append(process) }
         let retained = Set(references.compactMap { executable -> String? in
-            let folder = executable.deletingLastPathComponent()
+            let folder = MacServerProvenance.payloadDirectory(of: executable)
             guard MacServerFiles.samePath(folder.deletingLastPathComponent().path, paths.payloads.path) else { return nil }
             return folder.lastPathComponent
         })
@@ -790,7 +833,7 @@ struct MacServerSupervisor {
     }
 
     private func isInstalledTool(_ url: URL, leaf: String) -> Bool {
-        let build = url.deletingLastPathComponent()
+        let build = MacServerProvenance.payloadDirectory(of: url)
         return url.lastPathComponent == leaf
             && build.lastPathComponent.wholeMatch(of: /[0-9a-f]{64}/) != nil
             && MacServerFiles.samePath(build.deletingLastPathComponent().path, paths.payloads.path)

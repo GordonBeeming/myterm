@@ -492,8 +492,8 @@ final class MacServerManagerTests: XCTestCase {
         let previousServer = previous.appendingPathComponent(MacServerProvenance.serverName)
         let candidateServer = candidate.appendingPathComponent(MacServerProvenance.serverName)
         jobs[frontendLabel] = [previous.appendingPathComponent(MacServerProvenance.managerName).path, "--service-entry"]
-            + supervisor.entryArguments(executable: previousServer, manifest: manifest, role: .frontend)
-        let ownerEntry = [manager.path, "--service-entry"] + supervisor.entryArguments(
+            + (try supervisor.entryArguments(executable: previousServer, manifest: manifest, role: .frontend))
+        let ownerEntry = try [manager.path, "--service-entry"] + supervisor.entryArguments(
             executable: historical.appendingPathComponent(MacServerProvenance.serverName), manifest: manifest, role: .owner)
         var foreign = ownerEntry
         foreign[3] = root.appendingPathComponent("foreign.sock").path
@@ -788,6 +788,261 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertTrue(live.selections.isEmpty)
     }
 
+    // The server runs from `MyTerm Server.app` so macOS keys its privacy grants on the bundle
+    // identifier and signing team. These cover the layout and launch definition, not the grant.
+    func testBundleLayoutHelpersResolveBothLayoutsToTheSamePayloadDirectory() {
+        let payload = URL(fileURLWithPath: "/tmp/instance/payloads/" + String(repeating: "a", count: 64))
+        let inBundle = MacServerProvenance.serverInBundle(payload: payload)
+        XCTAssertEqual(inBundle.path, payload.path + "/MyTerm Server.app/Contents/MacOS/myterm-server")
+        XCTAssertTrue(MacServerProvenance.isBundledServer(inBundle))
+        XCTAssertFalse(MacServerProvenance.isBundledServer(payload.appendingPathComponent("myterm-server")))
+        XCTAssertFalse(MacServerProvenance.isBundledServer(payload.appendingPathComponent("MyTermServerManager")))
+        XCTAssertFalse(MacServerProvenance.isBundledServer(
+            payload.appendingPathComponent("Other.app/Contents/MacOS/myterm-server")))
+        XCTAssertEqual(MacServerProvenance.payloadDirectory(of: inBundle).path, payload.path)
+        XCTAssertEqual(MacServerProvenance.payloadDirectory(of: payload.appendingPathComponent("myterm-server")).path, payload.path)
+        XCTAssertEqual(MacServerProvenance.manager(beside: inBundle).path, payload.path + "/MyTermServerManager")
+        XCTAssertEqual(MacServerProvenance.manager(beside: payload.appendingPathComponent("myterm-server")).path,
+                       payload.path + "/MyTermServerManager")
+        XCTAssertTrue(MacServerProvenance.isServer(inBundle, in: payload))
+        XCTAssertTrue(MacServerProvenance.isServer(payload.appendingPathComponent("myterm-server"), in: payload))
+        XCTAssertFalse(MacServerProvenance.isServer(inBundle, in: payload.deletingLastPathComponent()))
+    }
+
+    func testEachLayoutIsHeldToItsOwnServerDigest() {
+        let manifest = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "1", channel: .stable,
+                                                   serverSHA256: "plain", managerSHA256: "manager", serverBundleSHA256: "bundle")
+        let payload = URL(fileURLWithPath: "/tmp/payload")
+        XCTAssertEqual(manifest.serverDigest(for: payload.appendingPathComponent("myterm-server")), "plain")
+        XCTAssertEqual(manifest.serverDigest(for: MacServerProvenance.serverInBundle(payload: payload)), "bundle")
+        let legacy = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "1", channel: .stable,
+                                                 serverSHA256: "plain", managerSHA256: "manager")
+        // A release without the bundle can never satisfy a bundle path.
+        XCTAssertEqual(legacy.serverDigest(for: MacServerProvenance.serverInBundle(payload: payload)), "")
+    }
+
+    func testManifestWithoutTheBundleDigestStillDecodesAndEncodesCompatibly() throws {
+        let legacy = Data(#"{"schema":1,"version":"1.2.3","build":"1","channel":"stable","serverSHA256":"a","managerSHA256":"b"}"#.utf8)
+        let decoded = try JSONDecoder().decode(MacServerProvenance.Manifest.self, from: legacy)
+        XCTAssertNil(decoded.serverBundleSHA256)
+        let current = Data(#"{"schema":1,"version":"1.2.3","build":"1","channel":"stable","serverSHA256":"a","managerSHA256":"b","serverBundleSHA256":"c"}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(MacServerProvenance.Manifest.self, from: current).serverBundleSHA256, "c")
+    }
+
+    func testBundledReleaseInstallsAndRunsTheServerFromItsBundle() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "bundle", "--startup", "manual")
+        let payload = installed.manager.deletingLastPathComponent()
+
+        XCTAssertEqual(installed.executable, MacServerProvenance.serverInBundle(payload: payload))
+        XCTAssertTrue(MacServerProvenance.isBundledServer(installed.executable))
+        XCTAssertEqual(try Data(contentsOf: installed.executable), Fixture.bundleServerBytes)
+        XCTAssertEqual(try Data(contentsOf: payload.appendingPathComponent("Contents", isDirectory: true)
+            .deletingLastPathComponent().appendingPathComponent("MyTerm Server.app/Contents/Info.plist")), Data("info".utf8))
+        // A manager from an older release that launchd still has loaded looks for this name when
+        // its owner restarts, so the standalone copy stays beside the bundle.
+        XCTAssertEqual(try Data(contentsOf: payload.appendingPathComponent("myterm-server")), Fixture.serverBytes)
+        XCTAssertEqual(try MacServerProvenance.installedServer(in: payload), installed.executable)
+        XCTAssertEqual(try fixture.run("status", "--instance", "bundle").executable, installed.executable)
+    }
+
+    func testBundledPayloadIsPrivateAtEveryLevelAndRunsAfterTheSourceIsRemoved() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "private", "--startup", "manual")
+        try FileManager.default.removeItem(at: fixture.app)
+
+        let bundle = MacServerProvenance.payloadDirectory(of: installed.executable)
+            .appendingPathComponent("MyTerm Server.app")
+        var modes: [String: mode_t] = [:]
+        let entries = try XCTUnwrap(FileManager.default.enumerator(at: bundle, includingPropertiesForKeys: nil))
+        for case let url as URL in entries + [bundle] {
+            var info = stat()
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            modes[url.lastPathComponent] = info.st_mode & 0o777
+            XCTAssertEqual(info.st_uid, getuid(), url.path)
+        }
+        XCTAssertEqual(modes["myterm-server"], 0o700)
+        XCTAssertEqual(modes["MacOS"], 0o700)
+        XCTAssertEqual(modes["Info.plist"], 0o600)
+        XCTAssertEqual(modes["MyTerm Server.app"], 0o700)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: installed.executable.path))
+    }
+
+    func testRepairRestoresATamperedServerBundleOnlyFromTheMatchingRelease() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "tamper", "--startup", "manual")
+        try Data("tampered".utf8).write(to: installed.executable)
+
+        let repaired = try fixture.run("repair", "--instance", "tamper", "--action", "payload")
+
+        XCTAssertEqual(repaired.executable, installed.executable)
+        XCTAssertEqual(try Data(contentsOf: repaired.executable), Fixture.bundleServerBytes)
+        var info = stat()
+        XCTAssertEqual(stat(repaired.executable.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o700)
+    }
+
+    func testLaunchDefinitionPointsAtTheBundledExecutableAndItsDigest() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "launch", "--startup", "manual")
+        let manifest = MacServerProvenance.Manifest(
+            schema: 1, version: "1.2.3", build: "1", channel: .stable, serverSHA256: "0", managerSHA256: "0",
+            serverBundleSHA256: try ApplicationUpdate.digest(installed.executable))
+        let owner = try MacServerManager.Owner(name: nil)
+        let paths = MacServerManager.Paths(instance: "launch", owner: owner, managed: false,
+                                           root: installed.stateDirectory.deletingLastPathComponent(),
+                                           runtime: installed.stateDirectory.deletingLastPathComponent(),
+                                           label: "com.gordonbeeming.myterm.local-terminal.launch")
+        let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
+
+        let arguments = try supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: .frontend)
+
+        XCTAssertEqual(arguments[0], installed.executable.path)
+        XCTAssertTrue(arguments[0].hasSuffix("/MyTerm Server.app/Contents/MacOS/myterm-server"))
+        XCTAssertEqual(arguments[4], manifest.serverBundleSHA256)
+        XCTAssertEqual(MacServerProvenance.manager(beside: installed.executable), installed.manager)
+    }
+
+    func testReceiptWrittenWithoutTheBundleKeepsResolvingTheStandaloneServer() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "migrate", "--startup", "manual")
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+        let withoutBundle = MacServerProvenance.Manifest(
+            schema: 1, version: "1.2.3", build: "1", channel: .stable,
+            serverSHA256: installed.payloadSHA256, managerSHA256: "0")
+
+        // The directory now holds both layouts. Which one runs follows the manifest selected.
+        XCTAssertEqual(try MacServerProvenance.installedServer(in: payload, manifest: withoutBundle),
+                       payload.appendingPathComponent("myterm-server"))
+        XCTAssertEqual(try MacServerProvenance.installedServer(in: payload, manifest: nil), installed.executable)
+    }
+
+    func testAdditiveBundleMigrationOfTheSameReleaseIsAcceptedAndNothingElseIs() throws {
+        let plain = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "7", channel: .stable,
+                                                serverSHA256: "a", managerSHA256: "b")
+        let bundled = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "7", channel: .stable,
+                                                  serverSHA256: "a", managerSHA256: "b", serverBundleSHA256: "c")
+        XCTAssertTrue(bundled.addsServerBundle(to: plain))
+        XCTAssertFalse(plain.addsServerBundle(to: bundled))
+        XCTAssertFalse(bundled.addsServerBundle(to: bundled))
+        let rebuilt = MacServerProvenance.Manifest(schema: 1, version: "1.2.3", build: "7", channel: .stable,
+                                                  serverSHA256: "z", managerSHA256: "b", serverBundleSHA256: "c")
+        XCTAssertFalse(rebuilt.addsServerBundle(to: plain))
+        // Same version and build, so only the additive rule lets an explicit update through.
+        XCTAssertNoThrow(try MacServerActivation.checkPolicy(
+            current: plain, candidate: bundled, automatic: false, automaticAllowed: true, pin: "1.2.3", explicitChannel: .stable))
+        XCTAssertThrowsError(try MacServerActivation.checkPolicy(
+            current: plain, candidate: rebuilt, automatic: false, automaticAllowed: true, pin: "1.2.3", explicitChannel: .stable))
+    }
+
+    func testLoginOwnerAndFrontendEntriesBothNameTheBundle() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "owner", "--startup", "manual")
+        let manifest = MacServerProvenance.Manifest(
+            schema: 1, version: "1.2.3", build: "1", channel: .stable, serverSHA256: installed.payloadSHA256,
+            managerSHA256: "0", serverBundleSHA256: try ApplicationUpdate.digest(installed.executable))
+        let owner = try MacServerManager.Owner(name: nil)
+        let root = installed.stateDirectory.deletingLastPathComponent()
+        let paths = MacServerManager.Paths(instance: "owner", owner: owner, managed: false, root: root, runtime: root,
+                                           label: "com.gordonbeeming.myterm.local-terminal.owner")
+        let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
+
+        let ownerEntry = try supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: .owner)
+        let frontendEntry = try supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: .frontend)
+
+        // A login owner's loaded manager keeps the arguments it started with, so it names the bundle.
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+        XCTAssertEqual(ownerEntry[0], installed.executable.path)
+        XCTAssertEqual(ownerEntry[4], manifest.serverBundleSHA256)
+        XCTAssertEqual(frontendEntry[0], installed.executable.path)
+        XCTAssertEqual(frontendEntry[4], manifest.serverBundleSHA256)
+        XCTAssertEqual(try MacServerProvenance.bundledCounterpart(of: payload.appendingPathComponent("myterm-server")),
+                       installed.executable)
+        XCTAssertNil(try MacServerProvenance.bundledCounterpart(of: installed.executable))
+    }
+
+    func testBundlePayloadRecordsTheDigestAManagedOwnerMustMatch() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "record", "--startup", "manual")
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+
+        XCTAssertEqual(try MacServerProvenance.serverBundleDigest(in: payload, owner: getuid()),
+                       try ApplicationUpdate.digest(installed.executable))
+        let record = payload.appendingPathComponent(MacServerProvenance.serverBundleRecordName)
+        try Data(#"{"sha256":"nope"}"#.utf8).write(to: record)
+        XCTAssertThrowsError(try MacServerProvenance.serverBundleDigest(in: payload, owner: getuid()))
+        try FileManager.default.removeItem(at: record)
+        XCTAssertThrowsError(try MacServerProvenance.serverBundleDigest(in: payload, owner: getuid()))
+    }
+
+    func testAMissingBundleWithItsRecordIsStillTheSelectedServer() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "gone", "--startup", "manual")
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+        let standalone = payload.appendingPathComponent("myterm-server")
+        try FileManager.default.removeItem(at: payload.appendingPathComponent("MyTerm Server.app"))
+
+        // The record says this release selected the bundle, so the caller must fail rather than
+        // fall back to the standalone copy that is still there.
+        XCTAssertEqual(try MacServerProvenance.bundledCounterpart(of: standalone), installed.executable)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installed.executable.path))
+        try FileManager.default.removeItem(at: payload.appendingPathComponent(MacServerProvenance.serverBundleRecordName))
+        XCTAssertNil(try MacServerProvenance.bundledCounterpart(of: standalone))
+    }
+
+    func testOwnerEntryNamesTheBundleForLoginOwnersAndTheStandaloneOnlyForManagedOnes() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "login", "--startup", "manual")
+        let manifest = MacServerProvenance.Manifest(
+            schema: 1, version: "1.2.3", build: "1", channel: .stable, serverSHA256: installed.payloadSHA256,
+            managerSHA256: "0", serverBundleSHA256: try ApplicationUpdate.digest(installed.executable))
+        let owner = try MacServerManager.Owner(name: nil)
+        let root = installed.stateDirectory.deletingLastPathComponent()
+        func entry(managed: Bool) throws -> [String] {
+            let paths = MacServerManager.Paths(instance: "login", owner: owner, managed: managed, root: root, runtime: root,
+                                               label: "com.gordonbeeming.myterm.local-terminal.login")
+            let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
+            return try supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: .owner)
+        }
+
+        XCTAssertEqual(try entry(managed: false)[0], installed.executable.path)
+        XCTAssertTrue(try entry(managed: true)[0].hasSuffix("/myterm-server"))
+        XCTAssertFalse(try entry(managed: true)[0].contains("MyTerm Server.app"))
+    }
+
+    func testColdTrialOnlyAcceptsAFrontendWhoseOwnerRunsTheCandidate() throws {
+        let runtime = MacServerActivation.Runtime(
+            observe: { .init(frontend: nil, owner: nil) }, ownerHasExited: { _ in true }, preflight: { _, _ in },
+            select: { _, _, _ in }, coldStart: nil, retireColdJobs: { _, _ in })
+        let activation = MacServerActivation(file: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                                             uid: getuid(), runtime: runtime, verify: { _ in }, commit: { _ in })
+        let candidate = MacServerActivation.Generation(executable: URL(fileURLWithPath: "/payloads/new/myterm-server"), manifest: nil)
+        let owner = MacServerActivation.Owner(pid: 10, startSeconds: 1, startMicroseconds: 1)
+        func live(ownerRuns: String?) -> MacServerActivation.Live {
+            .init(frontend: candidate.executable, owner: owner, ownerExecutable: ownerRuns.map { URL(fileURLWithPath: $0) })
+        }
+
+        XCTAssertTrue(activation.ownerRuns(candidate, live(ownerRuns: "/payloads/new/myterm-server")))
+        // An owner restarted from the previous receipt must not let the new frontend commit.
+        XCTAssertFalse(activation.ownerRuns(candidate, live(ownerRuns: "/payloads/old/myterm-server")))
+        XCTAssertTrue(activation.ownerRuns(candidate, live(ownerRuns: nil)))
+    }
+
+    func testAReceiptThatNamesTheBundleNeverFallsBackToTheStandaloneCopy() throws {
+        let fixture = try Fixture(bundleServerBytes: Fixture.bundleServerBytes)
+        let installed = try fixture.run("install", "--instance", "loud", "--startup", "manual")
+        let payload = MacServerProvenance.payloadDirectory(of: installed.executable)
+        let manifest = MacServerProvenance.Manifest(
+            schema: 1, version: "1.2.3", build: "1", channel: .stable, serverSHA256: installed.payloadSHA256,
+            managerSHA256: "0", serverBundleSHA256: "c")
+        try FileManager.default.removeItem(at: payload.appendingPathComponent("MyTerm Server.app"))
+
+        let resolved = try MacServerProvenance.installedServer(in: payload, manifest: manifest)
+
+        XCTAssertEqual(resolved, MacServerProvenance.serverInBundle(payload: payload))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: resolved.path))
+    }
+
     private final class LiveInstance {
         var frontend: URL?
         var frontendDuringPreflight: [URL?] = []
@@ -835,7 +1090,11 @@ final class MacServerManagerTests: XCTestCase {
         let server: URL
         let cli: MacServerManager
 
-        init(serverBytes: Data = serverBytes, activationRuntime: MacServerActivation.Runtime? = nil,
+        static let bundleServerBytes = Data("bundle server fixture".utf8)
+        var bundledServer: URL { app.appendingPathComponent("Contents/Helpers/MyTerm Server.app/Contents/MacOS/myterm-server") }
+
+        init(serverBytes: Data = serverBytes, bundleServerBytes: Data? = nil,
+             activationRuntime: MacServerActivation.Runtime? = nil,
              launchctl: @escaping ([String]) throws -> Data = { _ in
             throw MacServerError("Could not find service")
         }) throws {
@@ -849,6 +1108,18 @@ final class MacServerManagerTests: XCTestCase {
             try Self.managerBytes.write(to: manager)
             let hash = try ApplicationUpdate.digest(server)
             let managerHash = try ApplicationUpdate.digest(manager)
+            var bundleHash: String?
+            if let bundleServerBytes {
+                let bundle = app.appendingPathComponent("Contents/Helpers/MyTerm Server.app/Contents")
+                try FileManager.default.createDirectory(at: bundle.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Resources"), withIntermediateDirectories: true)
+                let inner = bundle.appendingPathComponent("MacOS/myterm-server")
+                try bundleServerBytes.write(to: inner)
+                XCTAssertEqual(chmod(inner.path, 0o755), 0)
+                try Data("info".utf8).write(to: bundle.appendingPathComponent("Info.plist"))
+                try Data("icon".utf8).write(to: bundle.appendingPathComponent("Resources/MyTerm.icns"))
+                bundleHash = try ApplicationUpdate.digest(inner)
+            }
             self.root = root
             self.app = app
             self.server = server
@@ -859,7 +1130,8 @@ final class MacServerManagerTests: XCTestCase {
                                                        launchctl: launchctl),
                                         verifySource: { [release] _ in
                                             .init(schema: 1, version: release.version, build: "1", channel: .stable,
-                                                  serverSHA256: release.serverHash ?? hash, managerSHA256: managerHash)
+                                                  serverSHA256: release.serverHash ?? hash, managerSHA256: managerHash,
+                                                  serverBundleSHA256: bundleHash)
                                         }, verifyInstalled: { _, _ in })
         }
 

@@ -663,6 +663,154 @@ final class AgentLifecycleTests: XCTestCase {
         }
     }
 
+    func testTheServerKeepsTheResumeCommandOfTheConversationInTheFolderItRanIn() throws {
+        let fixture = try makeFixture(isActive: false)
+        let agentDirectory = fixture.directory.appending(path: "agent worktree", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: agentDirectory, withIntermediateDirectories: true)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .working,
+            sessionID: "abc", workingDirectory: agentDirectory)))
+
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+        XCTAssertEqual(fixture.session.restoreCommands.last?.directory, agentDirectory.standardizedFileURL)
+    }
+
+    func testEveryReportOfOneAgentRunNamesItTheSame() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        let run = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+
+        // Turns, setting changes and folder changes all report the same run again.
+        fixture.emit(.working, session: "abc")
+        fixture.emit(.finished, session: "abc")
+        fixture.model.updateGlobalSettings { $0.fontSize += 1 }
+        XCTAssertEqual(Set(fixture.session.rearmIDs.compactMap { $0 }), [run])
+    }
+
+    func testStartingTheSameConversationAgainIsANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        fixture.emit(.working, session: "abc")
+        fixture.emit(.finished, session: "abc")
+        let first = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+
+        // The person rejoins before the app heard the first run end: same handle, and a new
+        // SessionStart after that run's last turn. (An identical report straight after the first
+        // is a repeat, and the filter drops it before it can name a run.)
+        fixture.emit(.ready, session: "abc")
+
+        let second = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+    }
+
+    func testACompactionStartMidTurnDoesNotNameANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        fixture.emit(.working, session: "abc")
+        let run = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+
+        // The agent compacts its context in the middle of the turn and reports a SessionStart for
+        // the conversation it is already in.
+        fixture.emit(.ready, session: "abc")
+
+        XCTAssertEqual(Set(fixture.session.rearmIDs.compactMap { $0 }), [run])
+    }
+
+    func testAReportReplayedFromASavedScreenDoesNotNameANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+
+        // After a relaunch the saved screen replays the agent's last report.
+        fixture.session.emit(.restoredAgentActivity(AgentActivityReport(
+            agent: "claude", activity: .working, sessionID: "abc")))
+
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+        let last = try XCTUnwrap(fixture.session.rearmIDs.last)
+        XCTAssertNil(last, "no run id, so a finished run on the server is not re-armed")
+    }
+
+    func testFillingInTheFolderOfARunDoesNotStartANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        let folder = fixture.directory.appending(path: "agent", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        let run = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+
+        // The same conversation, now reporting where it runs.
+        fixture.session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .working,
+            sessionID: "abc", workingDirectory: folder)))
+
+        XCTAssertEqual(fixture.savedSession?.workingDirectory, folder.standardizedFileURL)
+        XCTAssertEqual(Set(fixture.session.rearmIDs.compactMap { $0 }), [run])
+    }
+
+    func testAnEndedRunLeavesNoRunToName() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        fixture.emit(.exited, session: "abc")
+        let last = try XCTUnwrap(fixture.session.rearmIDs.last)
+        XCTAssertNil(last)
+    }
+
+    func testTheServerForgetsTheResumeCommandWhenTheConversationEnds() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+
+        fixture.emit(.exited, session: "abc")
+
+        XCTAssertNil(fixture.session.restoreCommands.last?.command)
+    }
+
+    func testTheServerIsNeverToldToResumeWhenRecoveryIsOff() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.model.updateGlobalSettings { $0.restoresAgentSessions = false }
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+
+        XCTAssertNil(fixture.session.restoreCommands.compactMap(\.command).last)
+    }
+
+    func testTheServerIsNeverToldToResumeIntoAFolderThatIsGone() throws {
+        let fixture = try makeFixture(isActive: false)
+        let gone = fixture.directory.appending(path: "removed", directoryHint: .isDirectory)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .working,
+            sessionID: "abc", workingDirectory: gone)))
+
+        XCTAssertNil(fixture.session.restoreCommands.compactMap(\.command).last)
+    }
+
+    func testTurningRecoveryOffTellsTheServerToForgetTheCommand() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+
+        fixture.model.updateGlobalSettings { $0.restoresAgentSessions = false }
+
+        XCTAssertNil(fixture.session.restoreCommands.last?.command,
+                     "a setting that stops restores must also stop the server's copy")
+    }
+
+    func testAPaneWithNoConversationStillTellsTheServerWhereItIs() throws {
+        let fixture = try makeFixture(isActive: false)
+        let folder = fixture.directory.appending(path: "project", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        fixture.session.emit(.workingDirectoryChanged(folder))
+
+        XCTAssertNil(fixture.session.restoreCommands.last?.command)
+        XCTAssertEqual(fixture.session.restoreCommands.last?.directory, folder.standardizedFileURL)
+    }
+
     func testBothAgentsLeaveNothingToResumeAfterAnExplicitExitOrReturnToShell() throws {
         for agent in ["claude", "codex"] {
             for exitsWithHook in [true, false] {
@@ -940,4 +1088,11 @@ private final class CapturingSession: TerminalProcessSession {
     func focus() {}
     func terminate() { isRunning = false }
     func emit(_ event: TerminalSessionEvent) { onEvent?(event) }
+
+    private(set) var restoreCommands: [(command: String?, directory: URL?)] = []
+    private(set) var rearmIDs: [String?] = []
+    func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?) {
+        restoreCommands.append((command, directory))
+        rearmIDs.append(rearmID)
+    }
 }

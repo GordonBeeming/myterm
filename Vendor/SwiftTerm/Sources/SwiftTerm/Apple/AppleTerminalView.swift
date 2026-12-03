@@ -447,7 +447,14 @@ extension TerminalView {
             // active again and skip it, so a stream emitting BSUs faster than the
             // throttle would never get a frame on screen. The watchdog always
             // fires on the main queue, so its recovery always takes this path.
-            if Thread.isMainThread {
+            #if os(macOS)
+            let hidden = deferDisplayIfHidden()
+            #else
+            let hidden = false
+            #endif
+            if hidden {
+                // Only mark the repaint as owed; it is painted on becoming visible.
+            } else if Thread.isMainThread {
                 updateDisplay()
             } else {
                 queuePendingDisplay()
@@ -1766,19 +1773,27 @@ extension TerminalView {
     /// Update visible area
     func updateDisplay (notifyAccessibility: Bool)
     {
-        defer { pendingDisplay = false }
         if terminal.synchronizedOutputActive {
+            consumeDisplayRequest()
             SyncDebug.log("updateDisplay skipped: synchronized output active")
             return
         }
         // Past this point the view repaints, so the owed repaint is settled.
-        disarmDisplayStallWatchdog()
+        // The request is consumed before drawing, not after: output that arrives
+        // while this frame draws then makes its own request and gets its own
+        // frame, instead of coalescing into one that has already read the dirty
+        // range and leaving the last chunk unpainted. Watchdog and request are
+        // released together so a feed cannot land between the two.
+        settleDisplayRequest()
         SyncDebug.log("updateDisplay running")
 #if os(iOS) || os(visionOS)
         if usesIndependentViewport { updateScroller() }
 #endif
         updateCursorPosition()
-        guard let (rowStart, rowEnd) = terminal.getUpdateRange () else {
+        // Read and clear in one step, before the delegate runs or any drawing
+        // starts: rows a feed dirties from here on stay in the range for the
+        // frame that feed requests, instead of being erased by this one.
+        guard let (rowStart, rowEnd) = terminal.takeUpdateRange () else {
             if notifyUpdateChanges {
                 let buffer = terminal.displayBuffer
                 let y = buffer.yDisp+buffer.y
@@ -1805,8 +1820,6 @@ extension TerminalView {
         if notifyUpdateChanges {
             terminalDelegate?.rangeChanged (source: self, startY: rowStart, endY: rowEnd)
         }
-
-        terminal.clearUpdateRange ()
 
         #if os(macOS)
         // getUpdateRange reports screen rows, counted from the active screen's first
@@ -1909,8 +1922,10 @@ extension TerminalView {
             UIAccessibility.post(notification: .layoutChanged, argument: nil)
             #endif
             #if os(macOS)
-            NSAccessibility.post (element: self, notification: .valueChanged)
-            NSAccessibility.post (element: self, notification: .selectedTextChanged)
+            if shouldPostAccessibilityNotifications() {
+                NSAccessibility.post (element: self, notification: .valueChanged)
+                NSAccessibility.post (element: self, notification: .selectedTextChanged)
+            }
             #endif
         }
     }
@@ -1953,9 +1968,94 @@ extension TerminalView {
     {
         updateDisplay (notifyAccessibility: true)
         updateDebugDisplay()
-        pendingDisplay = false
     }
-    
+
+    // MARK: Display state
+    //
+    // One lock (displayStallLock) guards every piece of state that decides
+    // whether a repaint is owed or on its way: pendingDisplay, the stall
+    // watchdog, and on macOS the visibility flag and the repaint debt for a
+    // hidden view. Feed runs on any thread while frames, hiding and revealing
+    // run on main, and each transition below is one critical section, so no
+    // interleaving can observe or erase half of one. Nothing is scheduled,
+    // cancelled or drawn while the lock is held: transitions return what to do
+    // and the caller does it afterwards.
+
+    /// Whether a frame has been requested and not yet started.
+    var isDisplayRequestPending: Bool {
+        displayStallLock.lock()
+        defer { displayStallLock.unlock() }
+        return pendingDisplay
+    }
+
+    /// Opens the gate for the frame that is about to start.
+    func consumeDisplayRequest() {
+        displayStallLock.lock()
+        pendingDisplay = false
+        displayStallLock.unlock()
+    }
+
+    /// A frame is starting: the request is consumed and the watchdog released as
+    /// one step.
+    func settleDisplayRequest() {
+        displayStallLock.lock()
+        pendingDisplay = false
+        let item = takeDisplayStallWatchdogLocked()
+        displayStallLock.unlock()
+        item?.cancel()
+    }
+
+    /// Whether the stall watchdog is currently armed.
+    var isDisplayStallWatchdogArmed: Bool {
+        displayStallLock.lock()
+        defer { displayStallLock.unlock() }
+        return displayStallArmed
+    }
+
+    /// Lock held. True when nothing can be seen and so nothing may be painted.
+    func isDisplayHiddenLocked() -> Bool {
+        #if os(macOS)
+        return !displayVisible
+        #else
+        return false
+        #endif
+    }
+
+    /// Lock held. Records that a repaint is owed to a view that cannot paint.
+    func markRepaintOwedLocked() {
+        #if os(macOS)
+        displayOwedWhileHidden = true
+        #endif
+    }
+
+    /// Lock held. Creates the watchdog item unless one is already armed. The
+    /// caller starts it with `startDisplayStallWatchdog` after unlocking.
+    func makeDisplayStallWatchdogLocked() -> DispatchWorkItem? {
+        if displayStallArmed { return nil }
+        displayStallArmed = true
+        displayStallGeneration &+= 1
+        let generation = displayStallGeneration
+        let item = DispatchWorkItem { [weak self] in
+            self?.fireDisplayStallWatchdog(generation: generation)
+        }
+        displayStallWatchdog = item
+        return item
+    }
+
+    /// Lock held. Detaches the armed watchdog. The caller cancels the returned
+    /// item after unlocking.
+    func takeDisplayStallWatchdogLocked() -> DispatchWorkItem? {
+        let item = displayStallWatchdog
+        displayStallWatchdog = nil
+        displayStallArmed = false
+        return item
+    }
+
+    func startDisplayStallWatchdog(_ item: DispatchWorkItem?) {
+        guard let item else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.displayStallTimeout, execute: item)
+    }
+
     //
     // The code below is intended to not repaint too often, which can produce flicker, for example
     // when the user refreshes the display, and this repains the screen, as dispatch delivers data
@@ -1965,27 +2065,63 @@ extension TerminalView {
     // It is also cheap, so should be called when new data has been posted or received.
     func queuePendingDisplay ()
     {
-        // Whatever happens below, a repaint is now owed, and the watchdog is what
-        // guarantees one arrives even if the gate this request passes through
-        // never reopens.
-        armDisplayStallWatchdog()
-        if terminal.synchronizedOutputActive {
-            SyncDebug.log("queuePendingDisplay dropped: synchronized output active")
+        var cancel: DispatchWorkItem?
+        var arm: DispatchWorkItem?
+        var schedule = false
+        displayStallLock.lock()
+        if isDisplayHiddenLocked() {
+            // Nothing can be seen, so nothing is scheduled and no watchdog is
+            // armed; the repaint is paid back when the view becomes visible.
+            markRepaintOwedLocked()
+            cancel = takeDisplayStallWatchdogLocked()
+        } else {
+            // Whatever happens below, a repaint is now owed, and the watchdog is
+            // what guarantees one arrives even if the gate this request passes
+            // through never reopens.
+            arm = makeDisplayStallWatchdogLocked()
+            // throttle
+            if !terminal.synchronizedOutputActive && !pendingDisplay {
+                pendingDisplay = true
+                schedule = true
+            }
+        }
+        displayStallLock.unlock()
+        cancel?.cancel()
+        startDisplayStallWatchdog(arm)
+        guard schedule else {
+            SyncDebug.log("queuePendingDisplay not scheduled: hidden, synchronized output active, or a redraw is already pending")
             return
         }
-        // throttle
-        if !pendingDisplay {
-            let fps60 = 16670000
-            // let fps30 = 16670000*2
-            let fpsDelay = fps60
-            pendingDisplay = true
-            SyncDebug.log("queuePendingDisplay scheduled")
-            DispatchQueue.main.asyncAfter(
-                deadline: DispatchTime (uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds + UInt64 (fpsDelay)),
-                execute: updateDisplay)
-        } else {
-            SyncDebug.log("queuePendingDisplay coalesced: a redraw is already pending")
+        SyncDebug.log("queuePendingDisplay scheduled")
+        #if os(macOS)
+        scheduleDisplayFrame()
+        #else
+        DispatchQueue.main.asyncAfter(
+            deadline: DispatchTime (uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds + 16670000),
+            execute: updateDisplay)
+        #endif
+    }
+
+    /// Main thread. The body of a scheduled frame.
+    func runScheduledDisplay() {
+        var cancel: DispatchWorkItem?
+        displayStallLock.lock()
+        // Another path (a keystroke echo, a stall recovery) may already have
+        // painted and released the gate.
+        guard pendingDisplay else {
+            displayStallLock.unlock()
+            return
         }
+        if isDisplayHiddenLocked() {
+            pendingDisplay = false
+            markRepaintOwedLocked()
+            cancel = takeDisplayStallWatchdogLocked()
+            displayStallLock.unlock()
+            cancel?.cancel()
+            return
+        }
+        displayStallLock.unlock()
+        updateDisplay()
     }
 
     /// How long a repaint may stay owed before the view forces one.
@@ -2004,51 +2140,89 @@ extension TerminalView {
     /// not one per chunk.
     func armDisplayStallWatchdog() {
         displayStallLock.lock()
-        if displayStallArmed {
-            displayStallLock.unlock()
-            return
-        }
-        displayStallArmed = true
-        let item = DispatchWorkItem { [weak self] in
-            self?.fireDisplayStallWatchdog()
-        }
-        displayStallWatchdog = item
+        let item = makeDisplayStallWatchdogLocked()
         displayStallLock.unlock()
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.displayStallTimeout, execute: item)
+        startDisplayStallWatchdog(item)
     }
 
     /// A repaint happened, so nothing is owed.
     func disarmDisplayStallWatchdog() {
         displayStallLock.lock()
-        let item = displayStallWatchdog
-        displayStallWatchdog = nil
-        displayStallArmed = false
+        let item = takeDisplayStallWatchdogLocked()
         displayStallLock.unlock()
         item?.cancel()
     }
 
-    private func fireDisplayStallWatchdog() {
+    func fireDisplayStallWatchdog(generation: Int) {
         displayStallLock.lock()
+        // A watchdog that was disarmed or replaced after its timer fired must
+        // not clear the state of the one that replaced it.
+        guard generation == displayStallGeneration, displayStallArmed else {
+            displayStallLock.unlock()
+            return
+        }
         displayStallWatchdog = nil
         displayStallArmed = false
-        displayStallLock.unlock()
 
         let synchronized = terminal.synchronizedOutputActive
         guard pendingDisplay || synchronized else {
             // The repaint landed through some other path; nothing is owed.
+            displayStallLock.unlock()
             return
         }
-        SyncDebug.log("display stall watchdog fired: pendingDisplay=\(pendingDisplay) synchronizedOutputActive=\(synchronized); forcing a full redraw")
+        if isDisplayHiddenLocked() {
+            // Raced with the view being hidden after this was armed: leave the
+            // repaint owed rather than draw for nobody.
+            pendingDisplay = false
+            markRepaintOwedLocked()
+            displayStallLock.unlock()
+            return
+        }
+        pendingDisplay = false
+        displayStallLock.unlock()
+
+        SyncDebug.log("display stall watchdog fired: synchronizedOutputActive=\(synchronized); forcing a full redraw")
         if synchronized {
             terminal.endSynchronizedOutputAfterStall()
         }
-        pendingDisplay = false
         terminal.updateFullScreen()
         updateDisplay()
     }
 
 #if canImport(MetalKit)
+    /// Whether the Metal renderer may draw right now. It draws from MTKView's own
+    /// setNeedsDisplay (cursor blink, resize), which would otherwise bypass both
+    /// the synchronized-output window and the visibility gate. A skipped draw
+    /// while hidden leaves the repaint owed, and becoming visible requests it.
+    var metalDrawAllowed: Bool {
+        #if os(macOS)
+        if deferDisplayIfHidden() { return false }
+        #endif
+        if terminal.synchronizedOutputActive {
+            // A frame that was completed by the end of one synchronized update
+            // and requested before the next one opened must still be presented,
+            // or back-to-back updates would keep the screen frozen. The core
+            // mutates the live buffer, so this frame can already carry the first
+            // rows of the next update; that is one bounded, self-correcting
+            // frame, where dropping it is unbounded staleness.
+            guard metalCompletedFramePending else { return false }
+        }
+        return true
+    }
+
+    /// A frame was handed to Metal for presentation, so the completed frame
+    /// that justified drawing inside a synchronized window is delivered. Only
+    /// the draw path calls this: eligibility checks must not consume the flag,
+    /// or a draw that then fails to get a drawable or encoder would be retried
+    /// as if there were nothing left to present.
+    func metalFrameSubmitted() {
+        metalCompletedFramePending = false
+    }
+
     func requestMetalDisplay() {
+        if !terminal.synchronizedOutputActive {
+            metalCompletedFramePending = true
+        }
         guard let metalView = metalView else {
             return
         }
@@ -2306,25 +2480,44 @@ extension TerminalView {
     }
 
     private func displayImmediately() {
-        armDisplayStallWatchdog()
-        guard !Thread.isMainThread else {
+        var cancel: DispatchWorkItem?
+        var arm: DispatchWorkItem?
+        var drawNow = false
+        var scheduleOnMain = false
+        displayStallLock.lock()
+        if isDisplayHiddenLocked() {
+            markRepaintOwedLocked()
+            cancel = takeDisplayStallWatchdogLocked()
+        } else {
+            arm = makeDisplayStallWatchdogLocked()
+            if Thread.isMainThread {
+                drawNow = true
+            } else if !pendingDisplay {
+                // Coalesce with the throttled path: if a redraw is already
+                // scheduled (either here or via queuePendingDisplay), don't post
+                // another. This bypasses the 16.67ms frame-rate timer so echo
+                // feels responsive, while still collapsing a burst of feed chunks
+                // into a single main-thread redraw instead of flooding the main
+                // queue with one updateDisplay per chunk. updateDisplay() consumes
+                // the request, reopening the gate.
+                pendingDisplay = true
+                scheduleOnMain = true
+            }
+        }
+        displayStallLock.unlock()
+        cancel?.cancel()
+        startDisplayStallWatchdog(arm)
+        if drawNow {
             updateDisplay()
-            return
-        }
-        // Coalesce with the throttled path: if a redraw is already scheduled
-        // (either here or via queuePendingDisplay), don't post another. This
-        // bypasses the 16.67ms frame-rate timer so echo feels responsive, while
-        // still collapsing a burst of feed chunks into a single main-thread
-        // redraw instead of flooding the main queue with one updateDisplay per
-        // chunk. updateDisplay() clears pendingDisplay, reopening the gate.
-        guard !pendingDisplay else {
-            SyncDebug.log("displayImmediately coalesced: a redraw is already pending")
-            return
-        }
-        pendingDisplay = true
-        SyncDebug.log("displayImmediately scheduled")
-        DispatchQueue.main.async { [weak self] in
-            self?.updateDisplay()
+        } else if scheduleOnMain {
+            SyncDebug.log("displayImmediately scheduled")
+            DispatchQueue.main.async { [weak self] in
+                #if os(macOS)
+                self?.runScheduledDisplay()
+                #else
+                self?.updateDisplay()
+                #endif
+            }
         }
     }
 

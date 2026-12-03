@@ -3,6 +3,7 @@ import Foundation
 import Darwin
 import MyTermContinuity
 import Observation
+import os
 
 /// A workspace’s saved shell belongs to its local server. Launch and recovery use that same authority.
 @MainActor
@@ -11,10 +12,12 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     private let backend: LocalRustWorkspaceBackend
 
     public init(namespace: URL, executable: URL?, selectedSocketPath: String? = nil,
+                selectedRestoreDirectory: URL? = nil,
                 allowBundledFrontendRecovery: @escaping @Sendable () -> Bool = { true },
                 selectedBundledExecutable: (@Sendable () throws -> URL?)? = nil) {
         let route = selectedSocketPath.map(LocalRustWorkspaceBackend.HandoffRoute.selected) ?? .bundled
-        backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route) { route, starting in
+        backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route,
+                                            selectedRestoreDirectory: selectedRestoreDirectory) { route, starting in
             switch route {
             case .selected(let path):
                 return try await LocalRustTerminalEndpoint.connect(toSelectedSocket: path)
@@ -54,6 +57,9 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     public func checkServerForNewSessions() async throws {
         try await backend.checkServerForNewSessions()
     }
+
+    /// Reads and requests privacy grants from the running server, the identity shells inherit.
+    public var permissionProbe: any ServerPermissionProbing { backend.permissionProbe }
 }
 
 @MainActor
@@ -100,10 +106,14 @@ final class LocalRustWorkspaceBackend {
     private let namespace: URL
     private let newRoute: HandoffRoute?
 
-    init(namespace: URL, newRoute: HandoffRoute?,
+    /// Where an installed server keeps its saved panes. Its owner reads close markers from there.
+    private let selectedRestoreDirectory: URL?
+
+    init(namespace: URL, newRoute: HandoffRoute?, selectedRestoreDirectory: URL? = nil,
          connectToRoute: @escaping @Sendable (HandoffRoute?, Bool) async throws -> LocalRustTerminalConnection) {
         self.namespace = namespace
         self.newRoute = newRoute
+        self.selectedRestoreDirectory = selectedRestoreDirectory
         self.connectToRoute = connectToRoute
     }
 
@@ -112,13 +122,104 @@ final class LocalRustWorkspaceBackend {
     }
 
     func connect(_ selection: Selection, starting: Bool) async throws -> LocalRustTerminalConnection {
-        try await connectToRoute(selection.route, starting)
+        let connection = try await connectToRoute(selection.route, starting)
+        drainPendingStopsSoon()
+        return connection
+    }
+
+    /// Any working connection is a chance to finish a stop that had to wait for the server.
+    private func drainPendingStopsSoon() {
+        guard !drainingPendingStops,
+              ((try? FileManager.default.contentsOfDirectory(atPath: pendingStopDirectory.path)) ?? []).isEmpty == false
+        else { return }
+        Task { @MainActor [self] in await completePendingStops() }
+    }
+
+    private var drainingPendingStops = false
+
+    nonisolated var permissionProbe: any ServerPermissionProbing {
+        let connectToRoute = connectToRoute
+        let newRoute = newRoute
+        return LocalRustServerPermissionProbe { try await connectToRoute(newRoute, false) }
     }
 
     func checkServerForNewSessions() async throws {
         let connection = try await connectToRoute(newRoute, true)
         defer { connection.disconnect() }
-        if newRoute != nil { try await connection.negotiateWorkspaceReplay() }
+        if newRoute != nil {
+            do { try await connection.negotiateWorkspaceReplay() }
+            catch LocalRustTerminalError.incompatibleReplay { throw LocalRustTerminalError.incompatibleReplay }
+            catch {
+                // The server did start, and with it whatever panes it restores. That it cannot be
+                // spoken to yet is a reason to wait, not to replace what it brought back.
+                throw LocalRustTerminalError.restorePending
+            }
+        }
+        await completePendingStops()
+    }
+
+    /// A pane closed while its server was down is still saved there, and the server brings it back
+    /// when it starts. The stop is remembered and sent once the server is reachable again.
+    private var pendingStopDirectory: URL { namespace.appendingPathComponent("pending-stops", isDirectory: true) }
+
+    private static func markerName(_ id: UUID) -> String {
+        withUnsafeBytes(of: id.uuid) { $0.map { String(format: "%02x", $0) }.joined() }
+    }
+
+    /// The close markers of the server that owns the pane, which is not always the bundled one.
+    /// An installed server whose directory the app was not told has no place the app can leave a
+    /// marker, and relies on the recorded stop alone.
+    func closedMarkerDirectory(for route: HandoffRoute?) -> URL? {
+        switch route {
+        case .selected:
+            selectedRestoreDirectory?.appendingPathComponent("closed", isDirectory: true)
+        case .bundled, nil:
+            namespace.resolvingSymlinksInPath().appendingPathComponent("restore-state/closed", isDirectory: true)
+        }
+    }
+
+    private func recordPendingStop(_ selection: Selection, paneID: UUID) throws {
+        // The owner reads these before it restores anything, so a server that starts next does not
+        // bring the pane back even if no client connects before it does.
+        if let directory = closedMarkerDirectory(for: selection.route) {
+            try SessionHostSocket.prepareDirectory(directory.deletingLastPathComponent())
+            try SessionHostSocket.prepareDirectory(directory)
+            try Data().write(to: directory.appendingPathComponent(Self.markerName(selection.sessionID)),
+                             options: .atomic)
+        }
+        try SessionHostSocket.prepareDirectory(pendingStopDirectory)
+        try JSONEncoder().encode(selection)
+            .write(to: pendingStopDirectory.appendingPathComponent(paneID.uuidString + ".json"), options: .atomic)
+    }
+
+    func completePendingStops() async {
+        guard !drainingPendingStops else { return }
+        drainingPendingStops = true
+        defer { drainingPendingStops = false }
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: pendingStopDirectory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "json" {
+            do {
+                let selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: file))
+                let marker = closedMarkerDirectory(for: selection.route)?
+                    .appendingPathComponent(Self.markerName(selection.sessionID))
+                do {
+                    try await stop(selection, observed: nil, beforeStopping: nil)
+                    // The owner confirmed it, so the marker has nothing left to do.
+                    if let marker { try? FileManager.default.removeItem(at: marker) }
+                } catch LocalRustTerminalError.missingSession {
+                    // Only the owner removes a marker, once the close is saved. While it is still
+                    // there, "no such session" may only mean the owner has not read it yet, so the
+                    // stop stays recorded.
+                    if let marker, FileManager.default.fileExists(atPath: marker.path) { continue }
+                }
+                try FileManager.default.removeItem(at: file)
+            } catch {
+                // The server is still down or busy. The stop stays recorded for the next connection.
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                    .trace("A pending terminal stop could not be sent yet: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     func selection(paneID: UUID) throws -> Selection? {
@@ -143,6 +244,17 @@ final class LocalRustWorkspaceBackend {
         return selection
     }
 
+    /// The server keeps this for the pane's shell, so a restart can bring the work back without a
+    /// client. False means the server could not take it and the app must do the restart itself.
+    func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false,
+                     revision: UInt64 = 0, rearm: String? = nil) async throws -> LocalRustTerminalConnection.RestoreOutcome {
+        let connection = try await connect(selection, starting: false)
+        defer { connection.disconnect() }
+        return try await connection.saveWorkspaceRestore(
+            sessionID: selection.sessionID, clientID: selection.clientID, command: command, directory: directory,
+            runNow: runNow, revision: revision, rearm: rearm)
+    }
+
     func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil,
                       beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
         guard let selection = try selection(paneID: paneID) else { return }
@@ -152,8 +264,12 @@ final class LocalRustWorkspaceBackend {
             } catch LocalRustTerminalError.controlChanged where observed != nil {
                 try await stop(selection, observed: nil, beforeStopping: beforeStopping)
             }
-        } catch LocalRustTerminalError.missingServer {
-            // Neither the frontend nor an owner could still hold this session.
+        } catch LocalRustTerminalError.missingServer, LocalRustTerminalError.restorePending {
+            // With no server running nothing is holding this session now, and one that is still
+            // restoring its panes cannot say whether it has this one. Either way a server that
+            // restores later would bring the pane back, so the close is recorded durably before
+            // the selection is removed.
+            try recordPendingStop(selection, paneID: paneID)
         } catch LocalRustTerminalError.missingSession {
             // The live daemon has no session with this identity.
         }

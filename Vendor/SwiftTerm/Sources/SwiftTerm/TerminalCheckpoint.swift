@@ -815,6 +815,7 @@ extension Terminal {
         restoreParser()
         kittyGraphicsState = restoredKitty
         kittyPlacementContext = nil
+        refreshRangeLock.lock()
         refreshStart = 0
         refreshEnd = max(0, rows - 1)
         scrollInvariantRefreshStart = min(normalBuffer.linesTop, altBuffer.linesTop)
@@ -822,6 +823,7 @@ extension Terminal {
             normalBuffer.linesTop + normalBuffer.lines.count,
             altBuffer.linesTop + altBuffer.lines.count
         )
+        refreshRangeLock.unlock()
         userScrolling = state.userScrolling
         lineFeedMode = state.lineFeedMode
         smoothScroll = state.smoothScroll

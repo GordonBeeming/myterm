@@ -53,6 +53,15 @@ final class AppModel {
     let companionStorageNamespace: String
 
     private let terminalEngine: (any TerminalEngine)?
+
+    /// Answers for the server that launches shells, or nil when this build has no such server.
+    var serverPermissionProbe: (any ServerPermissionProbing)? {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        (terminalEngine as? LocalRustWorkspaceTerminalEngine)?.permissionProbe
+        #else
+        nil
+        #endif
+    }
     private let terminalContinuityDirectory: URL
     private let startsTerminalProcesses: Bool
     private let browserDataProfileResolver: BrowserDataProfileResolver
@@ -97,6 +106,9 @@ final class AppModel {
     /// a report about one of these is about a conversation the pane is no longer in.
     /// Runtime only, like `liveAgentTabs`: a relaunch starts with nothing left behind.
     var retiredAgentSessions: [TabID: Set<String>] = [:]
+    /// One per agent run the pane has seen start, so the terminal's server can tell a run it has
+    /// already finished from the person starting the same conversation again.
+    var agentRunIDs: [TabID: String] = [:]
     let agentNotifications: AgentNotificationSettings
     /// Whether MyTerm is the app the user is looking at. Injected so tests can be either.
     let isApplicationActive: @MainActor () -> Bool
@@ -2836,6 +2848,7 @@ final class AppModel {
             terminalSessions.removeValue(forKey: session.id)
             throw error
         }
+        syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
         // A pane that comes back without its resume command comes back to a prompt, and a pane at
         // its prompt has left its conversation. The name goes with it, whether or not there was a
         // handle to resume. Cleared only once the pane is running: a pane that failed to start has
@@ -3019,6 +3032,7 @@ final class AppModel {
                     workingDirectory: directory
                 )
             }
+            syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
             companionHost.workspaceDidChange()
         case .openURL(let url):
             guard let tab = tab(
@@ -3101,7 +3115,7 @@ final class AppModel {
             let identity = name.flatMap {
                 AgentIdentity(agentName: $0 == CodexLauncher.statusline.rawValue ? "codex" : $0)
             }
-            foregroundAgentTabs[tabID] = identity
+            setIfChanged(\.foregroundAgentTabs, forTab: tabID, to: identity)
             updateForegroundClaudeAccount(
                 identity == .claude ? terminalSessions[sessionID]?.foregroundClaudeConfiguration : nil,
                 forTab: tabID
@@ -3160,6 +3174,8 @@ final class AppModel {
                 return
             }
             report = accepted
+            // Read before the report is recorded, which would show it.
+            let turnMayBeActive = agentAttention[tabID] == .working || agentAttention[tabID] == .awaitingInput
             recordAgentActivity(
                 report,
                 workspaceID: workspaceID,
@@ -3172,7 +3188,9 @@ final class AppModel {
                 workspaceID: workspaceID,
                 tabGroupID: tabGroupID,
                 tabID: tabID,
-                sessionID: sessionID
+                sessionID: sessionID,
+                isRestoration: isRestoration,
+                turnMayBeActive: turnMayBeActive
             )
             recordAgentPresence(
                 report,
@@ -3279,7 +3297,7 @@ final class AppModel {
         }
         forgetAgentAttention(forTab: tab.id)
         forgetAgentPresence(forTab: tab.id)
-        retiredAgentSessions.removeValue(forKey: tab.id)
+        if retiredAgentSessions[tab.id] != nil { retiredAgentSessions.removeValue(forKey: tab.id) }
     }
 
     private func closeTab(
@@ -3474,6 +3492,8 @@ final class AppModel {
             for tab in workspace.allTabs {
                 if let sessionID = tab.terminalSession?.id {
                     terminalSessions[sessionID]?.apply(runtimeConfiguration: configuration)
+                    // Whether a conversation is resumed is a setting, and the server holds a copy.
+                    syncServerRestoreCommand(tab: tab, workspaceID: workspaceID)
                 }
                 if let browserID = tab.browserSession?.id {
                     browserControllers[browserID]?.allowsLocalFileJavaScript = settings.allowsLocalFileJavaScript
@@ -3544,7 +3564,8 @@ final class AppModel {
             appearance: terminalAppearance(for: settings),
             scrollbackLines: settings.scrollbackLines,
             optionAsMeta: settings.optionAsMeta,
-            emacsWordSelectionEnabled: settings.lineEditingMode == .emacs
+            emacsWordSelectionEnabled: settings.lineEditingMode == .emacs,
+            gpuRendering: settings.gpuRendering
         )
     }
 
@@ -3741,11 +3762,14 @@ final class AppModel {
 
     func perform(_ action: () throws -> Void) {
         let previousWorkspace = store.selectedWorkspace
+        let revisionBefore = store.viewRevision
         do {
             try action()
             rememberDepartingTerminal(in: previousWorkspace)
             recordTerminalSelection(departing: previousWorkspace)
-            stateVersion += 1
+            // Every view that reads the store re-evaluates on a bump, so only a change a view could
+            // show earns one. A repeated working directory or a captured snapshot does not.
+            if store.viewRevision != revisionBefore { stateVersion += 1 }
         } catch {
             present(error)
         }
@@ -3790,8 +3814,9 @@ final class AppModel {
 
     @discardableResult
     func performCompanionMutation<Value>(_ action: () throws -> Value) throws -> Value {
+        let revisionBefore = store.viewRevision
         let value = try action()
-        stateVersion += 1
+        if store.viewRevision != revisionBefore { stateVersion += 1 }
         return value
     }
 

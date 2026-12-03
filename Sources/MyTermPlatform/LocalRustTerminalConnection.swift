@@ -2,12 +2,13 @@
 import Darwin
 import Foundation
 import MyTermContinuity
+import MyTermCore
 import MyTermRemote
 import os
 
 enum LocalRustTerminalError: LocalizedError {
     case missingServer, launch(String), invalidMessage, disconnected, backpressure, server(String)
-    case frontendUnavailable, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
+    case frontendUnavailable, restorePending, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
     case incompatibleReplay, replayGap
     case directConfiguration(String), directPeer, directAdmission, directUnavailable, directLocalNetwork
     case directDisconnected, directTimeout
@@ -21,6 +22,7 @@ enum LocalRustTerminalError: LocalizedError {
         case .disconnected: "The local Rust server disconnected. Try reattaching to the saved shell."
         case .backpressure: "The local terminal input queue is full."
         case let .server(message), let .sessionEnded(message): message
+        case .restorePending: "MyTerm is still restoring its saved shells. Reattach in a moment."
         case .missingSession: "The saved shell is no longer running. Start a new shell when you’re ready."
         case .checkpointUnavailable: "The server could not restore this terminal’s state. Its shell was left running."
         case .controlChanged: "Terminal control changed. Refresh and try again."
@@ -216,6 +218,8 @@ struct LocalRustTerminalEndpoint: Sendable {
             "ProgramArguments": [executable.path, path],
             "RunAtLoad": true,
             "StandardErrorPath": serviceLog.path,
+            // Saved panes must outlive a restart, and the runtime directory is under /private/tmp.
+            "EnvironmentVariables": ["MYTERM_RESTORE_DIRECTORY": location.restoreDirectory.path],
         ]
         if let association = MacServerPermissionIdentity.launchdAssociation(managed: false) {
             definition["AssociatedBundleIdentifiers"] = association
@@ -289,11 +293,14 @@ final class LocalRustTerminalConnection: Sendable {
         case checkpointLaunch = 11, checkpointAttach = 12, checkpointApplied = 13
         case stopExisting = 14, readControl = 15
         case capabilities = 16, replayLaunch = 17, replayAttach = 18, resume = 19
+        case permissionStatus = 22
+        case setRestore = 21
     }
 
     private enum Reply: UInt8 {
         case ready = 0x81, output, ended, control, controlRejected, checkpointBegin, checkpointChunk, geometry
         case capabilities, sequencedOutput, sequencedGeometry, replayEnd
+        case permissionStatus = 0x90
     }
 
     struct WorkspaceLaunch: Encodable, Sendable {
@@ -402,6 +409,23 @@ final class LocalRustTerminalConnection: Sendable {
             if kind == .ended { throw Self.workspaceFailure(payload) }
             guard kind == .capabilities, payload == capability else {
                 throw LocalRustTerminalError.incompatibleReplay
+            }
+        }
+    }
+
+    /// Asks the session owner for the grant its shells get. One request per connection: the server
+    /// answers and the caller disconnects.
+    func permissionStatus(of permission: SystemPermission, requesting: Bool) async throws -> ServerPermissionAnswer {
+        guard let payload = ServerPermissionAnswer.requestPayload(for: permission, requesting: requesting) else {
+            throw LocalRustTerminalError.invalidMessage
+        }
+        return try await receive { connection in
+            try connection.send(.permissionStatus, bytes: payload)
+            let (kind, reply) = try connection.readFrame()
+            switch kind {
+            case .permissionStatus: return ServerPermissionAnswer.decode(replyPayload: reply, for: permission)
+            case .ended: return ServerPermissionAnswer.decode(replyPayload: Data(), for: permission, endedWith: reply)
+            default: throw LocalRustTerminalError.invalidMessage
             }
         }
     }
@@ -530,9 +554,54 @@ final class LocalRustTerminalConnection: Sendable {
         }
     }
 
+    /// Asks the server to keep a command that brings this pane's work back if the shell is lost.
+    /// Returns false for a server that does not save panes. Such a server answers any request it
+    /// does not know the way it answers one sent before an attachment, which is how an older
+    /// pairing is told apart from a real failure.
+    func saveWorkspaceRestore(sessionID: UUID, clientID: UUID, command: String?, directory: URL?,
+                              runNow: Bool = false, revision: UInt64 = 0,
+                              rearm: String? = nil) async throws -> RestoreOutcome {
+        let settings = try JSONEncoder().encode(
+            RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil,
+                            revision: revision, rearm: rearm))
+        return try await receive { connection in
+            try connection.send(.setRestore, bytes: Self.uuidBytes(sessionID) + Self.uuidBytes(clientID) + settings)
+            let (kind, payload) = try connection.readFrame()
+            guard kind == .ended else { throw LocalRustTerminalError.invalidMessage }
+            if payload == Data("Terminal restore saved".utf8) { return .saved }
+            if payload == Data("Terminal restore completed".utf8) { return .completed }
+            if payload == Data("Start or attach to a terminal session first".utf8)
+                || payload == Data("This server does not save terminal sessions".utf8) { return .unsupported }
+            throw Self.workspaceFailure(payload)
+        }
+    }
+
+    enum RestoreOutcome: Sendable, Equatable {
+        case saved
+        /// The server does not save panes, so the app restarts a lost shell itself.
+        case unsupported
+        /// The command already ran to a clean finish on the server, which the app may not have
+        /// heard, so there is no conversation left to resume.
+        case completed
+    }
+
+
+    private struct RestoreSettings: Encodable {
+        let command: String?
+        let directory: String?
+        let run: Bool?
+        let revision: UInt64
+        /// Names the agent run the command belongs to. A run that already finished is not
+        /// started again by a repeat of its own name, and a new name is a new decision.
+        let rearm: String?
+    }
+
     private static func workspaceFailure(_ data: Data) -> LocalRustTerminalError {
         let message = String(decoding: data, as: UTF8.self)
         if message == "No live terminal session matches this identifier" { return .missingSession }
+        // Saved panes are waiting for the server to restore them. They are not gone, so nothing
+        // may start a replacement for them.
+        if message == "Terminal restore is unavailable. Try again shortly." { return .restorePending }
         if message == "Terminal output continuity is unavailable" { return .replayGap }
         if message == "Local terminal output fell behind. Reattach to continue." { return .disconnected }
 

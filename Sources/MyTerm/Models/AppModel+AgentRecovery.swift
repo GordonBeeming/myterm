@@ -8,6 +8,12 @@ import MyTermPlatform
 /// MyTerm saves it beside the pane's working directory and scrollback, so the pane can re-enter that
 /// conversation on the next launch instead of returning to a bare prompt.
 extension AppModel {
+    /// Notes that a conversation ended, notifying only when it was not already noted.
+    func retireAgentSession(_ sessionID: String, forTab tabID: TabID) {
+        guard retiredAgentSessions[tabID]?.contains(sessionID) != true else { return }
+        retiredAgentSessions[tabID, default: []].insert(sessionID)
+    }
+
     /// The command that re-enters this pane's saved agent conversation, if it has one.
     func agentResumeCommand(
         for session: TerminalSession,
@@ -24,7 +30,9 @@ extension AppModel {
         workspaceID: WorkspaceID,
         tabGroupID: TabGroupID,
         tabID: TabID,
-        sessionID: TerminalSessionID
+        sessionID: TerminalSessionID,
+        isRestoration: Bool = false,
+        turnMayBeActive: Bool = false
     ) {
         guard let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?
             .terminalSession, terminal.id == sessionID else { return }
@@ -35,7 +43,7 @@ extension AppModel {
             // Shutting down hangs up every agent, and none of them chose to end its conversation.
             guard !isSystemPoweringOff, !isExitOfAnotherConversation(report, in: terminal) else { return }
             if let saved = terminal.agentSession {
-                retiredAgentSessions[tabID, default: []].insert(saved.sessionID)
+                retireAgentSession(saved.sessionID, forTab: tabID)
             }
             handle = nil
         case .ready, .working, .finished, .awaitingInput:
@@ -53,15 +61,34 @@ extension AppModel {
             // comes back out only with its first turn, not with the SessionStart that rejoined it,
             // so that a SessionEnd still in flight from its earlier life cannot end its new one.
             if report.activity != .ready {
-                retiredAgentSessions[tabID]?.remove(reported.sessionID)
+                if retiredAgentSessions[tabID]?.contains(reported.sessionID) == true {
+                    retiredAgentSessions[tabID]?.remove(reported.sessionID)
+                }
             }
             if let current = terminal.agentSession,
                current.agent != reported.agent || current.sessionID != reported.sessionID {
-                retiredAgentSessions[tabID, default: []].insert(current.sessionID)
+                retireAgentSession(current.sessionID, forTab: tabID)
             }
             handle = reported
         }
 
+        // A SessionStart is a run beginning, even for a conversation the pane already holds, such
+        // as one rejoined before the app heard the last run end.
+        // Only a transition starts a run: a SessionStart, another conversation or agent, or no run
+        // yet. A report that fills in the folder or launcher of the same conversation does not.
+        let sameConversation = handle.map { handle in
+            terminal.agentSession?.agent == handle.agent && terminal.agentSession?.sessionID == handle.sessionID
+        } ?? false
+        // A report replayed from a saved screen is not a run starting: after a relaunch it would
+        // name a run the server may already have seen finish, and bring it back.
+        //
+        // A SessionStart for the conversation the pane already holds, while a turn may be running,
+        // is the agent compacting its context, not a new run: the hook does not say which, so a
+        // turn in progress is taken as the sign. A real rejoin comes after the last turn ended.
+        let compacting = sameConversation && turnMayBeActive
+        let startsARun = handle != nil && !isRestoration && ((report.activity == .ready && !compacting)
+            || agentRunIDs[tabID] == nil || !sameConversation)
+        if startsARun { agentRunIDs[tabID] = UUID().uuidString }
         updateAgentSession(
             handle,
             workspaceID: workspaceID,
@@ -69,6 +96,10 @@ extension AppModel {
             tabID: tabID,
             current: terminal.agentSession
         )
+        if startsARun, handle == terminal.agentSession {
+            // The handle did not change, so nothing above published the new run.
+            syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+        }
     }
 
     /// Whether a report is about a conversation the pane has already left.
@@ -198,7 +229,7 @@ extension AppModel {
             terminal.agentSession != nil || terminal.agentTitle != nil else { return }
 
         if let saved = terminal.agentSession {
-            retiredAgentSessions[tabID, default: []].insert(saved.sessionID)
+            retireAgentSession(saved.sessionID, forTab: tabID)
         }
         updateAgentSession(
             nil,
@@ -217,6 +248,7 @@ extension AppModel {
         tabID: TabID,
         current: AgentSessionHandle?
     ) {
+        if handle == nil { agentRunIDs[tabID] = nil }
         // Hooks report several times a turn. Writing only real changes keeps that off the disk.
         guard handle != current else { return }
         perform {
@@ -227,5 +259,38 @@ extension AppModel {
                 agentSession: handle
             )
         }
+        syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+    }
+
+    /// Tells the terminal's server where to bring this pane back and what to run there if its shell
+    /// is lost, such as in a restart, so the pane returns without anyone opening the app. It follows
+    /// the same rule as a pane restored by the app: the setting must allow it, and the conversation
+    /// belongs to its own folder, so a folder that is gone leaves nothing to resume.
+    func syncServerRestoreCommand(workspaceID: WorkspaceID, tabGroupID: TabGroupID, tabID: TabID) {
+        guard let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID) else { return }
+        syncServerRestoreCommand(tab: tab, workspaceID: workspaceID)
+    }
+
+    func syncServerRestoreCommand(tab: Tab, workspaceID: WorkspaceID) {
+        guard let session = tab.terminalSession,
+              let process = terminalSessions[session.id] else { return }
+        var command: String?
+        var directory: URL?
+        if let settings = try? store.resolvedSettings(for: workspaceID),
+           let handle = session.agentSession,
+           let resume = agentResumeCommand(for: session, name: tab.customTitle, settings: settings) {
+            if let saved = handle.workingDirectory {
+                if let valid = validDirectory(saved) {
+                    (command, directory) = (resume, valid)
+                }
+            } else {
+                command = resume
+            }
+        }
+        // A pane with nothing to resume still comes back where it was.
+        if directory == nil {
+            directory = session.workingDirectory.flatMap(validDirectory)
+        }
+        process.setRestoreCommand(command, directory: directory, rearmID: command == nil ? nil : agentRunIDs[tab.id])
     }
 }

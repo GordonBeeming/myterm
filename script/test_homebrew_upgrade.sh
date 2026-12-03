@@ -360,7 +360,13 @@ if [[ "$LIVE_SERVER" == 1 ]]; then
   test "$NEW_BINARY" != "$OLD_BINARY"
   test "$NEW_PID" != "$FRONTEND_PID"
   verify_live_server "$NEW_BINARY" "$NEW_PID"
-  /usr/bin/cmp -s "$NEW_BINARY" "$APP/Contents/MacOS/myterm-server"
+  # A release with a server bundle runs from the copy inside it.
+  if [[ "$NEW_BINARY" == */"MyTerm Server.app"/Contents/MacOS/myterm-server ]]; then
+    SEALED_SERVER="$APP/Contents/Helpers/MyTerm Server.app/Contents/MacOS/myterm-server"
+  else
+    SEALED_SERVER="$APP/Contents/MacOS/myterm-server"
+  fi
+  /usr/bin/cmp -s "$NEW_BINARY" "$SEALED_SERVER"
   printf 'Homebrew activated %s → %s. Frontend %s → %s, owner %s retained.\n' \
     "$1" "$3" "$FRONTEND_PID" "$NEW_PID" "$OWNER_PID" | tee -a "$TRIAL/signed-live.log"
 fi

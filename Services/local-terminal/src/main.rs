@@ -3,7 +3,9 @@ mod checkpoint_stream;
 mod direct;
 mod frontend;
 mod handoff;
+mod permissions;
 mod relay_ingress;
+mod restore;
 mod server;
 mod session;
 mod socket;
@@ -22,6 +24,9 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod restore_tests;
 
 fn main() -> ExitCode {
     match run() {
@@ -67,6 +72,18 @@ fn run() -> io::Result<()> {
             "session-owner-v{} {pid}",
             handoff::OWNER_PROTOCOL
         );
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--permission-request")) {
+        let name = second
+            .filter(|_| args.next().is_none())
+            .and_then(|name| name.into_string().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: myterm-server --permission-request <permission>",
+                )
+            })?;
+        return permissions::run_request(&name);
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());

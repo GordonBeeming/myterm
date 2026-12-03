@@ -1,5 +1,5 @@
 use myterm_terminal_state::{Geometry, DEFAULT_SCROLLBACK};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fs::File;
@@ -10,19 +10,26 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     shell: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     columns: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<u16>,
-    #[serde(rename = "cellWidth")]
+    #[serde(rename = "cellWidth", skip_serializing_if = "Option::is_none")]
     cell_width: Option<u16>,
-    #[serde(rename = "cellHeight")]
+    #[serde(rename = "cellHeight", skip_serializing_if = "Option::is_none")]
     cell_height: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     scrollback: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     environment: Option<BTreeMap<String, String>>,
 }
 
@@ -66,6 +73,53 @@ impl LaunchOptions {
         }
         options.geometry()?;
         Ok(options)
+    }
+
+    /// Settings that start an equivalent shell later. The startup token belongs to the client
+    /// that launched the first shell and its readiness handshake, so a restored shell must not
+    /// claim it.
+    pub fn for_restore(&self) -> Self {
+        let mut options = self.clone();
+        if let Some(environment) = &mut options.environment {
+            let keeps_bash_env = managed_bash_env(environment);
+            environment.retain(|name, _| restorable_variable(name) || (keeps_bash_env && name == "BASH_ENV"));
+        }
+        options
+    }
+
+    /// Ask the shell's startup integration to announce its first prompt with this token.
+    pub fn with_startup_token(mut self, token: &str) -> Self {
+        let environment = self.environment.get_or_insert_with(BTreeMap::new);
+        environment.insert("MYTERM_STARTUP_TOKEN".into(), token.into());
+        // The owner replaces this with its own process ID when it starts the shell.
+        environment.insert("MYTERM_STARTUP_PARENT_PID".into(), "0".into());
+        self
+    }
+
+    /// Settings read back from disk are as untrusted as a client's launch request.
+    pub fn revalidated(&self) -> io::Result<Self> {
+        let payload = serde_json::to_vec(self).map_err(io::Error::other)?;
+        Self::parse(&payload)
+    }
+
+    pub fn shell_path(&self) -> Option<&std::path::Path> {
+        self.shell.as_deref()
+    }
+
+    pub fn arguments(&self) -> &[String] {
+        self.arguments.as_deref().unwrap_or(&[])
+    }
+
+    pub fn environment_value(&self, name: &str) -> Option<&str> {
+        self.environment.as_ref()?.get(name).map(String::as_str)
+    }
+
+    pub fn working_directory(&self) -> Option<&std::path::Path> {
+        self.cwd.as_deref()
+    }
+
+    pub fn set_working_directory(&mut self, directory: PathBuf) {
+        self.cwd = Some(directory);
     }
 
     pub fn readiness_marker(&self) -> Option<Vec<u8>> {
@@ -119,6 +173,93 @@ impl LaunchOptions {
             )),
         }
     }
+}
+
+/// A saved launch is read back long after the app that built it is gone, and sits on disk. Keep
+/// the variables a shell needs to look and behave the same, and leave out anything that could be
+/// a credential. The app's own environment is passed through wholesale at launch, so the safe
+/// default is to forget what is not known to be harmless.
+/// `BASH_ENV` points at MyTerm's own shim, which sources the person's real one and routes `open`.
+/// It is kept only when it really is that file: in the resource directory the same environment
+/// names, and carrying the shim's identity line. Any other value is not MyTerm's to restore.
+fn managed_bash_env(environment: &BTreeMap<String, String>) -> bool {
+    use std::io::{BufRead, BufReader};
+    let (Some(value), Some(resources)) = (environment.get("BASH_ENV"), environment.get("MYTERM_RESOURCE_DIR"))
+    else {
+        return false;
+    };
+    let (shim, resources) = (std::path::Path::new(value), std::path::Path::new(resources));
+    if !shim.is_absolute() || shim.file_name().and_then(|name| name.to_str()) != Some("myterm-bash-env") {
+        return false;
+    }
+    if shim.parent() != Some(resources) {
+        return false;
+    }
+    let Ok(file) = File::open(shim) else {
+        return false;
+    };
+    let mut first = String::new();
+    BufReader::new(file).read_line(&mut first).is_ok() && first.trim_end() == "# MyTerm BASH_ENV shim"
+}
+
+fn restorable_variable(name: &str) -> bool {
+    // Exact names only. A prefix would also admit whatever else the app's own environment holds.
+    const EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TMPDIR",
+        "ZDOTDIR",
+        "COLORTERM",
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "LC_ALL",
+        "LC_COLLATE",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "LC_ADDRESS",
+        "LC_IDENTIFICATION",
+        "LC_MEASUREMENT",
+        "LC_NAME",
+        "LC_PAPER",
+        "LC_TELEPHONE",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "BROWSER",
+        "MYTERM_WORKSPACE_ID",
+        "MYTERM_TAB_ID",
+        "MYTERM_PANE_ID",
+        "MYTERM_RESOURCE_DIR",
+        "MYTERM_ORIGINAL_ZDOTDIR",
+        "MYTERM_ORIGINAL_BASH_ENV",
+        "MYTERM_PERSISTENT_SCROLLBACK_LINES",
+        "MYTERM_PERSISTENT_IMAGE_GEOMETRY",
+        "MYTERM_OPEN_SHIM",
+        "MYTERM_APPLICATION_SUPPORT_DIRECTORY",
+    ];
+    #[cfg(test)]
+    const TESTING: &[&str] = &[
+        "ENV",
+        "MYTERM_TEST",
+        "MYTERM_TEST_CD",
+        "MYTERM_TEST_FLAG",
+        "MYTERM_TEST_AFTER_FLAG_CD",
+    ];
+    #[cfg(not(test))]
+    const TESTING: &[&str] = &[];
+    const SECRET_WORDS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
+    if SECRET_WORDS.iter().any(|word| name.contains(word)) {
+        return false;
+    }
+    EXACT.contains(&name) || TESTING.contains(&name)
 }
 
 pub struct Shell {
@@ -177,6 +318,10 @@ impl Shell {
             directory: None,
             login: false,
         }
+    }
+
+    pub fn executable(&self) -> &std::path::Path {
+        &self.executable
     }
 
     pub fn start(&self, mut options: LaunchOptions) -> io::Result<Session> {

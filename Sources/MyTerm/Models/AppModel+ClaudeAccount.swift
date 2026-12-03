@@ -14,7 +14,7 @@ extension AppModel {
 
     func updateForegroundClaudeAccount(_ configuration: ClaudeConfiguration?, forTab tabID: TabID) {
         guard liveAgentTabs[tabID] != AgentIdentity.claude.rawValue else { return }
-        claudeAccountTabs[tabID] = configuration.map(claudeAccount)
+        setIfChanged(\.claudeAccountTabs, forTab: tabID, to: configuration.map(claudeAccount))
     }
 
     func claudeAccount(forWorkspace workspaceID: WorkspaceID) -> ClaudeAccount? {
@@ -52,9 +52,7 @@ extension AppModel {
         }
         claudeAccountSessionIDs[tabID] = report.sessionID
         let account = claudeAccount(configuration)
-        if claudeAccountTabs[tabID] != account {
-            claudeAccountTabs[tabID] = account
-        }
+        setIfChanged(\.claudeAccountTabs, forTab: tabID, to: account)
     }
 
     /// The profile a hook reported for this conversation before, as the pane saved it.
@@ -72,7 +70,7 @@ extension AppModel {
     }
 
     func forgetClaudeAccount(forTab tabID: TabID) {
-        claudeAccountTabs.removeValue(forKey: tabID)
+        setIfChanged(\.claudeAccountTabs, forTab: tabID, to: nil)
         claudeAccountSessionIDs.removeValue(forKey: tabID)
     }
 

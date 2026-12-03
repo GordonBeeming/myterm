@@ -58,6 +58,17 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def payload_directory(executable):
+    """The generation directory of a server or manager. A bundled server sits three levels
+    deeper, in MyTerm Server.app/Contents/MacOS, so its immediate parent is not the directory."""
+    executable = Path(executable)
+    if executable.name in SERVER_NAMES and executable.parent.name == "MacOS" \
+            and executable.parent.parent.name == "Contents" \
+            and executable.parent.parent.parent.name == "MyTerm Server.app":
+        return executable.parent.parent.parent.parent
+    return executable.parent
+
+
 def url_path(value):
     parsed = urlparse(value)
     check(parsed.scheme == "file" and not parsed.netloc, "Unexpected path in manager status.")
@@ -125,6 +136,14 @@ def stop_child(child):
         child.wait(timeout=5)
 
 
+def selected_server_digest(signed, executable):
+    """The digest a release records for the server at this path: the bundle's own executable
+    when the payload runs from MyTerm Server.app, the standalone one otherwise."""
+    if "MyTerm Server.app/Contents/MacOS" in str(executable):
+        return signed["serverBundleSHA256"]
+    return signed["serverSHA256"]
+
+
 def executable_digest(path):
     digest = hashlib.sha256()
     with path.open("rb") as data:
@@ -149,6 +168,17 @@ class Trial:
         check(os.geteuid() != 0, "Run as a non-root macOS test user.")
         self.directory = directory
         self.baseline = baseline
+        # A baseline manager that predates the server bundle rejects a live frontend running from
+        # it, so status and uninstall after the upgrade use the manager that performed it. The
+        # record survives into a later cleanup run, which only receives the baseline app.
+        self.upgraded_record = directory / "upgraded-app.json"
+        # Verifying the recorded app needs its volume mounted, which a resumed cleanup cannot
+        # assume. Fault cleanup (resume the frontend, remove the ACL) must not wait on that, so
+        # verification happens when a manager is first needed.
+        self.recorded_manager = None
+        self.verified_manager = None
+        if self.upgraded_record.is_file():
+            self.recorded_manager = json.loads(self.upgraded_record.read_text())
         self.install_root = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve() / INSTALL_ROOT
         self.fault_path = directory / "fault.json"
 
@@ -170,8 +200,33 @@ class Trial:
               "Unexpected instance state location.")
         return status
 
+    def use_upgraded_manager(self, app):
+        """Record the verified manager that will clean up. Call before the first activation: an
+        interrupted run may leave a frontend a baseline manager rejects."""
+        record = {"app": str(app), "managerSHA256": executable_digest(Path(app_manager(app)))}
+        write_json(self.upgraded_record, record)
+        self.recorded_manager = record
+        self.verified_manager = app
+
+    def manager_app(self):
+        """The app whose manager runs status and uninstall: the baseline until an upgrade was
+        recorded, then that app after the same signature and digest checks as the baseline."""
+        if self.recorded_manager is None:
+            return self.baseline
+        if self.verified_manager is None:
+            app = Path(self.recorded_manager["app"])
+            try:
+                verify_app(app)
+                check(executable_digest(Path(app_manager(app))) == self.recorded_manager["managerSHA256"],
+                      "The recorded cleanup manager changed since the upgrade started.")
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(f"The upgraded app recorded for cleanup, {app}, cannot be verified ({error}). "
+                                   "Mount or restore it and run cleanup again; the frontend was already resumed.") from error
+            self.verified_manager = app
+        return self.verified_manager
+
     def status(self, instance):
-        return self.manager(app_manager(self.baseline), "status", instance)
+        return self.manager(app_manager(self.manager_app()), "status", instance)
 
     def load(self):
         directory = self.directory.stat()
@@ -241,7 +296,7 @@ class Trial:
                     expected = next(self.descriptor[role] for role in ("primary", "pinned")
                                     if self.descriptor[role]["instance"] == instance)
                     check(status["instanceID"] == expected["instanceID"], "Cleanup found a different installation identity.")
-                result = self.manager(app_manager(self.baseline), "uninstall", instance, "--confirm-stop", "--erase")
+                result = self.manager(app_manager(self.manager_app()), "uninstall", instance, "--confirm-stop", "--erase")
                 check(not result["installed"] and not (root / "state").exists(), "Disposable state was not removed.")
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
                 errors.append(f"{instance}: {error}")
@@ -256,7 +311,7 @@ class Trial:
         folder = self.install_root / self.primary / "payloads" / fault["generation"]
         executable = process_executable(pid).resolve()
         check(re.fullmatch(r"[0-9a-f]{64}", fault["generation"])
-              and executable.name in SERVER_NAMES and executable.parent == folder.resolve(),
+              and executable.name in SERVER_NAMES and payload_directory(executable) == folder.resolve(),
               "The recorded frontend PID now belongs to a different executable.")
         try:
             os.kill(pid, signal.SIGCONT)
@@ -342,7 +397,7 @@ class Trial:
         arguments = [app_manager(candidate), "update", "--instance", self.primary, "--source-app", candidate]
         with (self.directory / "fault-update.log").open("x+") as diagnostic:
             fault = {"pid": pid, "started": initial_start,
-                     "generation": url_path(before["executable"]).parent.name}
+                     "generation": payload_directory(url_path(before["executable"])).name}
             write_json(self.fault_path, fault)
             update = None
             injected = False
@@ -354,7 +409,7 @@ class Trial:
                     if journal.is_file():
                         record = json.loads(journal.read_text())
                         if record["phase"] == "switching":
-                            check(url_path(record["candidate"]["executable"]).parent == manager.parent
+                            check(payload_directory(url_path(record["candidate"]["executable"])) == manager.parent
                                   and record["owner"]["pid"] == before["sessionOwnerPID"],
                                   "The activation journal refers to a different owner or payload.")
                             check(executable_digest(manager) == signed["managerSHA256"],
@@ -439,7 +494,8 @@ def run_trial(trial, candidate):
         check(saved["instanceID"] == running["instanceID"] and running["running"] and running["sessionOwnerPID"]
               and running["frontendPID"] and running["sessionOwnerPID"] != running["frontendPID"],
               "The native frontend and session owner did not start together.")
-    check(executable_digest(url_path(previous["executable"])) == manifest(trial.baseline)["serverSHA256"],
+    check(executable_digest(url_path(previous["executable"]))
+          == selected_server_digest(manifest(trial.baseline), url_path(previous["executable"])),
           "The installed payload differs from the signed baseline manifest.")
     identity = trial.identity(previous, create=True)
     pinned_identity = trial.identity(pinned, create=True)
@@ -457,6 +513,7 @@ def run_trial(trial, candidate):
             check(attachment["frontendPID"] == previous["frontendPID"], "The probe attached to a different frontend.")
             original_processes = process_identity(attachment, foreground)
 
+            trial.use_upgraded_manager(candidate)
             pin_error = trial.manager(app_manager(candidate), "update", trial.pinned, "--source-app", candidate,
                                       failure="pinned version")
             check(not pinned["automaticActivation"] and pinned["pinnedVersion"] == pinned["version"],
@@ -489,7 +546,8 @@ def run_trial(trial, candidate):
             expected = manifest(candidate)
             check(current["version"] == expected["version"] and current["build"] == expected["build"]
                   and current["frontendPID"] not in (previous["frontendPID"], restored["frontendPID"])
-                  and executable_digest(url_path(current["executable"])) == expected["serverSHA256"],
+                  and executable_digest(url_path(current["executable"]))
+                  == selected_server_digest(expected, url_path(current["executable"])),
                   "The selected upgrade did not run the signed destination payload.")
             wait(lambda stream: any(item["event"] == "resumed" and item["frontendPID"] == current["frontendPID"]
                                     for item in stream), "continuous replay on the upgraded frontend")

@@ -1,6 +1,10 @@
 use crate::checkpoint_stream::{
     LiveTerminalState, SnapshotDelivery, REPLAY_GAP, REPLAY_GEOMETRY, REPLAY_OUTPUT,
 };
+use crate::permissions;
+use crate::restore::{
+    self, Effect, RestoreRun, RestoreStore, RestoreTiming, SavedSession, ShellState,
+};
 use crate::session::{check, LaunchOptions, Session, Shell, StoppingShell};
 use crate::socket::PeerEvents;
 #[cfg(test)]
@@ -49,6 +53,10 @@ const REPLAY_LAUNCH: u8 = 17;
 const REPLAY_ATTACH: u8 = 18;
 const RESUME: u8 = 19;
 const LIST_SESSIONS: u8 = 20;
+const PERMISSION_STATUS: u8 = 22;
+const SET_RESTORE: u8 = 21;
+/// Said instead of "no such session" while saved panes are waiting to be restored.
+pub(crate) const RESTORE_UNAVAILABLE: &str = "Terminal restore is unavailable. Try again shortly.";
 const REPLAY_CAPABILITY: &[u8] = b"terminal-replay-v1";
 pub(crate) fn valid_relay_request(kind: u8, payload: &[u8], client: &[u8; 16]) -> bool {
     match (kind, payload.len()) {
@@ -74,6 +82,7 @@ const CONTROL_REJECTED: u8 = 0x85;
 const GEOMETRY: u8 = 0x88;
 const CAPABILITIES_REPLY: u8 = 0x89;
 const SESSION_LIST: u8 = 0x8a;
+const PERMISSION_STATUS_REPLY: u8 = 0x90;
 const SESSION_PAGE_SIZE: usize = 128;
 const SEQUENCE_SIZE: usize = 8;
 const GEOMETRY_FRAME_SIZE: usize = HEADER_SIZE + 4;
@@ -92,7 +101,29 @@ pub struct Server {
     stopping_shells: Vec<StoppingShell>,
     descriptor_budget: usize,
     accept_retry_at: Option<Instant>,
+    restore: Option<RestoreState>,
+    restore_timing: RestoreTiming,
+    network_available: Box<dyn Fn() -> bool + Send>,
+    network_checked: Option<(Instant, bool)>,
+    /// Saved panes that could not be restored yet. Clients are told to wait, not that the shell
+    /// is gone, so none of them starts a replacement for a conversation that will return.
+    unavailable: std::collections::HashSet<Identifier>,
+    session_limit: usize,
+    restore_retry_at: Option<Instant>,
+    run_directory: Option<std::path::PathBuf>,
 }
+
+struct RestoreState {
+    store: RestoreStore,
+    saved: BTreeMap<Identifier, SavedSession>,
+    forgotten: Vec<Identifier>,
+    dirty: bool,
+    next_generation: u64,
+    last_age_refresh: Instant,
+    /// Where an earlier build kept its specs, which only survived the owner, not a restart.
+    legacy: Option<RestoreStore>,
+}
+
 
 struct EndedSession {
     reason: String,
@@ -131,12 +162,558 @@ impl Server {
             connections: BTreeMap::new(),
             stopping_shells: Vec::new(),
             accept_retry_at: None,
+            restore: None,
+            restore_timing: RestoreTiming::default(),
+            network_available: Box::new(restore::network_available),
+            network_checked: None,
+            unavailable: std::collections::HashSet::new(),
+            session_limit: MAX_SESSIONS,
+            restore_retry_at: None,
+            run_directory: None,
         })
     }
 
     #[cfg(test)]
+    pub fn fail_next_restore_loads(&self, count: u32) {
+        if let Some(restore) = &self.restore {
+            restore.store.fail_next_loads(count);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_session_limit(mut self, limit: usize) -> Self {
+        self.session_limit = limit;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_restore_timing(mut self, timing: RestoreTiming) -> Self {
+        self.restore_timing = timing;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_network_check(mut self, check: impl Fn() -> bool + Send + 'static) -> Self {
+        self.network_available = Box::new(check);
+        self
+    }
+
+    /// Keep launch specs on disk so the shells can be brought back after the owner is lost.
+    pub fn with_restore_store(mut self, path: std::path::PathBuf) -> Self {
+        self.restore = Some(RestoreState {
+            store: RestoreStore::new(path),
+            saved: BTreeMap::new(),
+            forgotten: Vec::new(),
+            dirty: false,
+            next_generation: 1,
+            last_age_refresh: Instant::now(),
+            legacy: None,
+        });
+        self
+    }
+
+    /// Specs saved beside the socket by an earlier build are moved to the durable store once.
+    pub fn with_legacy_restore_file(mut self, path: std::path::PathBuf) -> Self {
+        if let Some(restore) = &mut self.restore {
+            restore.legacy = Some(RestoreStore::new(path));
+        }
+        self
+    }
+
+    /// Where resume launchers are written. The path is typed at a prompt, so it must need no
+    /// quoting; a directory that does leaves the resume unrun, with a notice.
+    pub fn with_run_directory(mut self, directory: std::path::PathBuf) -> Self {
+        // The directory is this owner's alone, and other accounts must not be able to place a
+        // launcher in it.
+        match restore::private_directory(&directory) {
+            Ok(()) => {
+                restore::remove_stale_launchers(&directory);
+                self.run_directory = Some(directory);
+            }
+            Err(error) => eprintln!("Resume launchers are unavailable: {error}"),
+        }
+        self
+    }
+
+    /// Start a shell for every saved spec whose shell is gone. Runs once, before clients are
+    /// accepted, so a client that attaches afterwards finds the shell already running.
+    pub fn restore_saved_sessions(&mut self) {
+        let Some(restore) = &mut self.restore else {
+            return;
+        };
+        let mut migrated = false;
+        let (mut generation, mut specs) = match restore.store.load() {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("Could not read saved terminal sessions: {error}");
+                if self.unavailable.is_empty() {
+                    if let Err(error) = restore.store.quarantine() {
+                        eprintln!("Could not set aside unreadable terminal restore state: {error}");
+                    }
+                } else {
+                    // Panes are waiting on this file. Setting it aside would lose them, so the
+                    // read is tried again, and they stay unavailable meanwhile.
+                    self.restore_retry_at = Some(Instant::now() + self.restore_timing.restore_retry);
+                }
+                return;
+            }
+        };
+        restore.next_generation = generation;
+        if !restore.store.exists() {
+            if let Some(legacy) = &restore.legacy {
+                match legacy.load() {
+                    Ok((older_generation, older)) => {
+                        migrated = !older.is_empty();
+                        specs = older;
+                        // Ranges the earlier build handed out stay spent.
+                        generation = generation.max(older_generation);
+                        restore.next_generation = generation;
+                    }
+                    Err(error) => eprintln!("Could not read earlier saved terminal sessions: {error}"),
+                }
+            }
+        }
+        // Panes the app closed while this owner was not running must stay closed. The markers
+        // stay until the specs without them are saved, so a crash cannot undo the close.
+        let closed = restore.store.closed_ids();
+        specs.retain(|spec| spec.session().is_ok_and(|id| !closed.contains(&id)));
+        // A pane kept from an earlier failed attempt, closed since, must not be written back.
+        for id in &closed {
+            restore.saved.remove(id);
+            self.unavailable.remove(id);
+        }
+        // Whatever this attempt does not start or keep waiting is dropped, so a pane that expired
+        // while it waited cannot be written back from an earlier attempt's copy.
+        for spec in &specs {
+            if let Ok(id) = spec.session() {
+                if !self.sessions.contains_key(&id) {
+                    restore.saved.remove(&id);
+                }
+            }
+        }
+        // What was on disk, kept so a restore that cannot be saved leaves it exactly as it was.
+        let originals = specs.clone();
+        // Specs that are expired or cannot start are dropped by the rewrite that follows.
+        restore.dirty = true;
+        let mut restored = Vec::new();
+        let mut waiting_for_room = Vec::new();
+        for spec in specs {
+            let id = spec.session().ok();
+            // A pane that has to wait for room is neither dropped from the saved state nor
+            // reported missing, and the retry stays armed until it has had its turn.
+            if let Some(id) = id {
+                let startable = !spec.is_expired()
+                    && !self.sessions.contains_key(&id)
+                    && !self.used_identifiers.contains_key(&id);
+                if startable && self.sessions.len() + self.stopping_shells.len() >= self.session_limit {
+                    waiting_for_room.push(id);
+                    if let Some(restore) = &mut self.restore {
+                        restore.saved.insert(id, spec);
+                    }
+                    continue;
+                }
+            }
+            // A shell that was already live, such as a pane opened since the last attempt, is not
+            // this attempt's to stop or to roll back.
+            let existed = id.is_some_and(|id| self.sessions.contains_key(&id));
+            if let Err(error) = self.restore_one(spec) {
+                eprintln!("Could not restore a saved terminal session: {error}");
+            }
+            if !existed {
+                restored.extend(id.filter(|id| self.sessions.contains_key(id)));
+            }
+        }
+        // The generations just handed out must be on disk before any client can attach to the
+        // ranges they own. A failure is tried again on a later turn of the event loop, never by
+        // waiting here.
+        match self.persist_now() {
+            Ok(()) => {
+                self.unavailable = waiting_for_room.iter().copied().collect();
+                self.restore_retry_at = (!waiting_for_room.is_empty())
+                    .then(|| Instant::now() + self.restore_timing.restore_retry);
+                if let Some(restore) = &self.restore {
+                    restore.store.remove_closed(&closed);
+                    if migrated {
+                        if let Some(legacy) = &restore.legacy {
+                            if let Err(error) = std::fs::remove_file(legacy.path()) {
+                                eprintln!("Could not remove earlier saved terminal sessions: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("Could not save restored terminal sessions, so none are served yet: {error}");
+                for id in &restored {
+                    if let Some(session) = self.sessions.remove(id) {
+                        self.stopping_shells.push(session.pty.begin_stop());
+                    }
+                    self.used_identifiers.remove(id);
+                }
+                // Back to what the disk holds, so nothing half-restored is ever written, and
+                // clients are told the panes are coming back instead of that they are gone.
+                if let Some(restore) = &mut self.restore {
+                    restore.next_generation = generation;
+                    for spec in originals {
+                        let Ok(id) = spec.session() else { continue };
+                        // Panes that are live right now keep their own saved state, including
+                        // anything changed since the file was read.
+                        if !self.sessions.contains_key(&id) {
+                            self.unavailable.insert(id);
+                            restore.saved.insert(id, spec);
+                        }
+                    }
+                }
+                self.restore_retry_at = Some(Instant::now() + self.restore_timing.restore_retry);
+            }
+        }
+    }
+
+    /// The age limit is meant to find abandoned panes. A pane that is still running is not one, so
+    /// its saved age follows the session for as long as it lives, however long the owner has been up.
+    fn refresh_saved_ages(&mut self) {
+        let Some(restore) = &mut self.restore else {
+            return;
+        };
+        if restore.last_age_refresh.elapsed() < self.restore_timing.age_refresh {
+            return;
+        }
+        restore.last_age_refresh = Instant::now();
+        for id in self.sessions.keys() {
+            if let Some(spec) = restore.saved.get_mut(id) {
+                spec.touch();
+                restore.dirty = true;
+            }
+        }
+    }
+
+    fn retry_restore_if_due(&mut self) {
+        if self.restore_retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.restore_retry_at = None;
+            self.restore_saved_sessions();
+        }
+    }
+
+    fn restore_one(&mut self, mut spec: SavedSession) -> io::Result<()> {
+        let id = spec.session()?;
+        let client = spec.client()?;
+        if spec.is_expired()
+            || self.sessions.contains_key(&id)
+            || self.used_identifiers.contains_key(&id)
+        {
+            return Ok(());
+        }
+        if self.sessions.len() + self.stopping_shells.len() >= self.session_limit {
+            return Err(io::Error::other("Local terminal session limit reached"));
+        }
+        let Some(options) = spec.restart_options()? else {
+            // The folder is gone, so neither a bare shell nor a resumed conversation belongs
+            // there. Leaving the pane to its client keeps the choice with the person.
+            return Ok(());
+        };
+        // The shell's startup integration announces its first prompt with this token. That
+        // announcement is the only proof the shell is ready for input.
+        spec.sanitize();
+        let generation = match &mut self.restore {
+            Some(restore) => {
+                let generation = restore.next_generation;
+                restore.next_generation += 1;
+                generation
+            }
+            None => 1,
+        };
+        let options = options.with_startup_token(&startup_token());
+        let readiness = options.readiness_marker().map(ShellReadiness::new);
+        let state = options
+            .checkpoint_settings(spec.checkpoint())?
+            .map(|(geometry, scrollback)| {
+                LiveTerminalState::starting_after(
+                    geometry,
+                    scrollback,
+                    restore::sequence_for_generation(generation),
+                )
+            })
+            .transpose()?;
+        let pty = self.shell.start(options)?;
+        let missing = spec.missing_integration(self.shell.executable());
+        let restore_run = spec.command().map(|command| {
+            RestoreRun::new(command.to_owned(), spec.expected_directory(), hex_token(&id))
+                .with_rearm(spec.command_rearm())
+                .without_integration(missing)
+        });
+        self.sessions.insert(
+            id,
+            ManagedSession {
+                pty,
+                controller: Controller::new(Some(client)),
+                pending_input: VecDeque::new(),
+                reply_overflow_logged: false,
+                state,
+                readiness,
+                restore_ran: restore_run.is_some(),
+                restore_run,
+                restore_revision: 0,
+                injection: VecDeque::new(),
+                injection_partial: false,
+                user_input_seen: false,
+            },
+        );
+        self.used_identifiers.insert(id, None);
+        spec.touch();
+        if let Some(restore) = &mut self.restore {
+            restore.saved.insert(id, spec);
+        }
+        Ok(())
+    }
+
+    /// Write changes made since the last call. Shutdown is when shells die in bulk, and those
+    /// endings are not decisions to forget the sessions, so a stopping owner drops them.
+    pub fn persist_restore_state(&mut self, owner_running: bool) {
+        if !owner_running {
+            if let Some(restore) = &mut self.restore {
+                restore.forgotten.clear();
+            }
+        }
+        if let Err(error) = self.persist_now() {
+            eprintln!("Could not save terminal restore state: {error}");
+        }
+    }
+
+    /// Changes that a client is told about must be on disk first, so an acknowledgement is never
+    /// followed by a restart that undoes it.
+    fn persist_now(&mut self) -> io::Result<()> {
+        let Some(restore) = &mut self.restore else {
+            return Ok(());
+        };
+        for id in std::mem::take(&mut restore.forgotten) {
+            restore.dirty |= restore.saved.remove(&id).is_some();
+        }
+        if restore.dirty {
+            restore.store.save(restore.next_generation, &restore.saved)?;
+            restore.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// For endings that the owner only observes, such as a shell exiting. They are queued, so a
+    /// shutdown that kills every shell can drop them without forgetting any pane.
+    fn forget_saved_session(&mut self, id: Identifier) {
+        if let Some(restore) = &mut self.restore {
+            restore.forgotten.push(id);
+        }
+    }
+
+    /// For endings a client asked for. Nothing queued, nothing a shutdown can undo.
+    fn remove_saved_session(&mut self, id: Identifier) {
+        if let Some(restore) = &mut self.restore {
+            restore.dirty |= restore.saved.remove(&id).is_some();
+        }
+    }
+
+    fn network_satisfied(&mut self) -> bool {
+        let poll = self.restore_timing.network_poll;
+        if let Some((at, value)) = self.network_checked {
+            if at.elapsed() < poll {
+                return value;
+            }
+        }
+        let value = (self.network_available)();
+        self.network_checked = Some((Instant::now(), value));
+        value
+    }
+
+    fn advance_restore_runs(&mut self) {
+        let due: Vec<Identifier> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.restore_run.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let network = self.network_satisfied();
+        let timing = self.restore_timing.clone();
+        let scripts = self.run_directory.clone();
+        for id in due {
+            let Some(mut session) = self.sessions.remove(&id) else {
+                continue;
+            };
+            let mut notices = Vec::new();
+            let mut completed = None;
+            let mut drop_injection = false;
+            let foreground_idle = shell_is_foreground(&session);
+            let input_idle = session.pending_input.is_empty() && session.injection.is_empty();
+            if let Some(run) = &mut session.restore_run {
+                let shell = ShellState {
+                    prompt_ready: session
+                        .readiness
+                        .as_ref()
+                        .is_some_and(ShellReadiness::complete),
+                    foreground_idle,
+                    input_idle,
+                    pid: session.pty.child.id(),
+                    network,
+                    scripts: scripts.as_deref(),
+                };
+                for effect in run.advance(&shell, &timing) {
+                    match effect {
+                        Effect::Type(bytes) => {
+                            // Written at once, in the step that checked the pane, so nothing a
+                            // person types can slip in between the check and the line.
+                            let total = bytes.len();
+                            session.injection.extend(bytes);
+                            if let Err(error) = flush(&mut session.injection, &mut session.pty.master) {
+                                eprintln!("Could not type the saved command: {error}");
+                                drop_injection = true;
+                            } else {
+                                session.injection_partial =
+                                    !session.injection.is_empty() && session.injection.len() < total;
+                            }
+                        }
+                        Effect::Notice(text) => notices.push(text),
+                        Effect::Completed { command, rearm } => completed = Some((command, rearm)),
+                    }
+                }
+                if run.is_finished() {
+                    session.restore_run = None;
+                }
+            }
+            if drop_injection {
+                session.cancel_injection_buffer();
+            }
+            // A notice is output the pane draws, not input the shell reads, so it can never end
+            // up as text in whatever program is in front.
+            for text in notices {
+                let line = format!("\r\n\x1b[33mMyTerm: {text}\x1b[0m\r\n");
+                if let Err(error) = self.publish_output(id, &mut session, line.as_bytes()) {
+                    eprintln!("Could not show a terminal restore notice: {error}");
+                }
+            }
+            if let Some((command, rearm)) = completed {
+                // The agent finished on its own, so a later restart has nothing to resume. What
+                // finished is the run that was launched, not whatever is saved by now.
+                if let Some(restore) = &mut self.restore {
+                    if let Some(spec) = restore.saved.get_mut(&id) {
+                        spec.complete_run(&command, rearm.as_deref());
+                        restore.dirty = true;
+                    }
+                }
+            }
+            self.sessions.insert(id, session);
+        }
+    }
+
+    fn set_restore_request(&mut self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
+        let invalid = || io::Error::other("A session, client and restore settings are required");
+        let (identity, settings) = payload.split_first_chunk::<32>().ok_or_else(invalid)?;
+        let (attachment, _) = Attachment::parse(VIEW_ATTACH, identity)?;
+        let settings: RestoreSettings = serde_json::from_slice(settings)
+            .map_err(|_| io::Error::other("Invalid terminal restore settings"))?;
+        if settings
+            .command
+            .as_deref()
+            .is_some_and(|command| command.is_empty() || !restore::valid_command(command))
+            || settings
+                .directory
+                .as_ref()
+                .is_some_and(|directory| !directory.is_absolute())
+        {
+            return Err(io::Error::other("Invalid terminal restore settings"));
+        }
+        // A pane whose restore could not be saved yet is coming back, not gone, so the client
+        // keeps retrying instead of forgetting the command.
+        if self.unavailable.contains(&attachment.session) {
+            return Err(io::Error::other(RESTORE_UNAVAILABLE));
+        }
+        let session = self
+            .sessions
+            .get_mut(&attachment.session)
+            .filter(|session| !session.controller.is_legacy())
+            .ok_or_else(|| io::Error::other("No live terminal session matches this identifier"))?;
+        if !session.controller.permits(attachment.client) {
+            return Err(io::Error::other(
+                "Terminal control changed. Refresh and try again.",
+            ));
+        }
+        let restore = self
+            .restore
+            .as_mut()
+            .ok_or_else(|| io::Error::other("This server does not save terminal sessions"))?;
+        let spec = restore
+            .saved
+            .get_mut(&attachment.session)
+            .ok_or_else(|| io::Error::other("No live terminal session matches this identifier"))?;
+        // An older request that arrives late must not undo a newer one, such as a clear.
+        if settings.revision < session.restore_revision {
+            client.end("Terminal restore saved");
+            return Ok(());
+        }
+        // Everything this request changes is undone if it cannot be saved, so a request the client
+        // was told failed leaves nothing behind for the periodic writer to persist later.
+        let backup = spec.clone();
+        if spec.already_completed(settings.command.as_deref(), settings.rearm.as_deref()) {
+            // This command already ran to a clean finish, and the client may not have heard.
+            // The reply says it is on disk, so it is made so first.
+            self.persist_now()?;
+            if let Some(session) = self.sessions.get_mut(&attachment.session) {
+                session.restore_revision = settings.revision;
+            }
+            client.end("Terminal restore completed");
+            return Ok(());
+        }
+        let command_changed = spec.command() != settings.command.as_deref();
+        let command = settings.command.clone();
+        spec.set_restore(settings.command, settings.directory, settings.rearm);
+        restore.dirty = true;
+        // Staged: the run is armed only once the request is on disk. It carries the identity the
+        // saved command now has, which a request without one inherits from the earlier save.
+        let mut staged = None;
+        if let (true, Some(command)) = (settings.run, command) {
+            // A person already working in the pane has moved on from where this would type.
+            if !session.restore_ran && !session.user_input_seen {
+                let missing = spec.missing_integration(self.shell.executable());
+                staged = Some(
+                    RestoreRun::new(command, spec.expected_directory(), hex_token(&attachment.session))
+                        .with_rearm(spec.command_rearm())
+                        .without_integration(missing),
+                );
+            }
+        }
+        if let Err(error) = self.persist_now() {
+            if let Some(restore) = &mut self.restore {
+                restore.saved.insert(attachment.session, backup);
+                restore.dirty = true;
+            }
+            return Err(error);
+        }
+        if let Some(session) = self.sessions.get_mut(&attachment.session) {
+            session.restore_revision = settings.revision;
+            if command_changed {
+                session.cancel_injection_buffer();
+                if let Some(run) = &mut session.restore_run {
+                    // Nothing more is typed for the old command, but an agent it already started
+                    // keeps being tracked.
+                    run.cancel();
+                    if run.is_finished() {
+                        session.restore_run = None;
+                    }
+                }
+            }
+            if let Some(run) = staged {
+                session.restore_ran = true;
+                session.restore_run = Some(run);
+            }
+        }
+        client.end("Terminal restore saved");
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn step(&mut self, wait: libc::c_int) -> io::Result<()> {
-        self.step_with_control(wait, [None, None]).map(|_| ())
+        self.step_with_control(wait, [None, None])?;
+        self.persist_restore_state(true);
+        Ok(())
     }
 
     pub fn step_with_control(
@@ -163,7 +740,7 @@ impl Server {
             if self.output_capacity(*id, session) > 0 {
                 events |= libc::POLLIN;
             }
-            if !session.pending_input.is_empty() {
+            if !session.pending_input.is_empty() || !session.injection.is_empty() {
                 events |= libc::POLLOUT;
             }
             // Darwin can report a hangup repeatedly even when no events are requested.
@@ -220,6 +797,9 @@ impl Server {
                 }
             }
         }
+        self.advance_restore_runs();
+        self.retry_restore_if_due();
+        self.refresh_saved_ages();
         reap_shells(&mut self.stopping_shells);
 
         #[cfg(test)]
@@ -344,6 +924,7 @@ impl Server {
         {
             return Ok(false);
         }
+        Self::finish_permission_check(client);
         if client.closing.is_none() {
             if client.handshake_expired() {
                 return Ok(false);
@@ -417,6 +998,7 @@ impl Server {
             let result = match client.attachment {
                 Some(attachment) => self.handle_message(client, attachment, kind, payload),
                 None if kind == STOP_SESSION => self.stop_session_request(client, payload),
+                None if kind == SET_RESTORE => self.set_restore_request(client, payload),
                 None => self.open_attachment(client, kind, payload),
             };
             if let Err(error) = result {
@@ -456,6 +1038,9 @@ impl Server {
         if kind == LIST_SESSIONS {
             return self.list_sessions(client, payload);
         }
+        if kind == PERMISSION_STATUS {
+            return Self::permission_status(client, payload);
+        }
         if kind == CAPABILITIES {
             if payload != REPLAY_CAPABILITY {
                 return Err(io::Error::other("Incompatible terminal replay capability"));
@@ -485,6 +1070,9 @@ impl Server {
         let replay = matches!(kind, REPLAY_LAUNCH | REPLAY_ATTACH | RESUME);
         let (attachment, launch) = Attachment::parse(wire_kind, payload)?;
         let id = attachment.session;
+        if self.unavailable.contains(&id) {
+            return Err(io::Error::other(RESTORE_UNAVAILABLE));
+        }
         // Reserve a separate command socket even when the workspace fills its
         // attachment budget and the controller's input queue is stalled.
         if !self.can_admit(
@@ -504,7 +1092,7 @@ impl Server {
                     "This terminal session identifier has already ended",
                 ));
             }
-            if self.sessions.len() + self.stopping_shells.len() >= MAX_SESSIONS {
+            if self.sessions.len() + self.stopping_shells.len() >= self.session_limit {
                 return Err(io::Error::other("Local terminal session limit reached"));
             }
             if self.used_identifiers.len() >= MAX_USED_IDENTIFIERS {
@@ -521,6 +1109,9 @@ impl Server {
                 .map(|terminal| self.prepare_snapshot(terminal))
                 .transpose()?;
             let readiness = options.readiness_marker().map(ShellReadiness::new);
+            let saved = attachment
+                .client
+                .map(|client| SavedSession::new(id, client, attachment.checkpoint, &options));
             let pty = self.shell.start(options).map_err(|error| {
                 eprintln!("Could not start local terminal shell {id:x?}: {error}");
                 io::Error::other("Could not start terminal shell. Check the configured shell and working directory.")
@@ -534,9 +1125,19 @@ impl Server {
                     reply_overflow_logged: false,
                     state,
                     readiness,
+                    restore_run: None,
+                    restore_ran: false,
+                    restore_revision: 0,
+                    injection: VecDeque::new(),
+                    injection_partial: false,
+                    user_input_seen: false,
                 },
             );
             self.used_identifiers.insert(id, None);
+            if let (Some(restore), Some(saved)) = (&mut self.restore, saved) {
+                restore.saved.insert(id, saved);
+                restore.dirty = true;
+            }
             snapshot
         } else {
             None
@@ -633,6 +1234,9 @@ impl Server {
 
     fn query_control(&self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
         let (mut attachment, _) = Attachment::parse(VIEW_ATTACH, payload)?;
+        if self.unavailable.contains(&attachment.session) {
+            return Err(io::Error::other(RESTORE_UNAVAILABLE));
+        }
         let session = self
             .sessions
             .get(&attachment.session)
@@ -642,6 +1246,40 @@ impl Server {
         client.control(CONTROL, self.control_state(attachment, None));
         client.end("Local terminal control status sent");
         Ok(())
+    }
+
+    /// Report the privacy grant of the identity that launches shells. A request also asks macOS
+    /// to prompt, then answers with the state before the person has responded.
+    ///
+    /// The check runs on a worker and the reply is queued by `finish_permission_check` on a
+    /// later pass, so terminals keep being serviced while macOS answers.
+    fn permission_status(client: &mut Connection, payload: &[u8]) -> io::Result<()> {
+        let request = permissions::Request::parse(payload)?;
+        if client.pending_permission.is_some() {
+            return Err(io::Error::other("A permission request is already pending"));
+        }
+        if request.request {
+            permissions::begin_request(request.permission)?;
+        }
+        client.pending_permission = Some(permissions::PendingCheck::start(
+            request.permission,
+            permissions::CHECK_DEADLINE,
+        ));
+        Ok(())
+    }
+
+    fn finish_permission_check(client: &mut Connection) {
+        let Some(pending) = client.pending_permission.as_mut() else {
+            return;
+        };
+        if let Some(state) = pending.poll() {
+            let permission = pending.permission();
+            client.pending_permission = None;
+            client.queue(
+                PERMISSION_STATUS_REPLY,
+                &permissions::reply(permission, state),
+            );
+        }
     }
 
     fn list_sessions(&self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
@@ -691,6 +1329,9 @@ impl Server {
         let invalid = || io::Error::other("A session, client and expected controller are required");
         let (identity, expected) = payload.split_first_chunk::<32>().ok_or_else(invalid)?;
         let (attachment, _) = Attachment::parse(VIEW_ATTACH, identity)?;
+        if self.unavailable.contains(&attachment.session) {
+            return Err(io::Error::other(RESTORE_UNAVAILABLE));
+        }
         let session = self
             .sessions
             .get(&attachment.session)
@@ -711,6 +1352,19 @@ impl Server {
     }
 
     fn stop_session(&mut self, client: &mut Connection, id: Identifier) {
+        // The removal is made durable first. If it cannot be, the shell is left running and the
+        // stop can be asked for again, instead of a pane that is half stopped and would come back
+        // after an owner restart.
+        let backup = self.restore.as_ref().and_then(|restore| restore.saved.get(&id).cloned());
+        self.remove_saved_session(id);
+        if let Err(error) = self.persist_now() {
+            eprintln!("Could not save terminal restore state: {error}");
+            if let (Some(restore), Some(spec)) = (&mut self.restore, backup) {
+                restore.saved.insert(id, spec);
+            }
+            client.end("Could not save the stopped terminal session. Try again.");
+            return;
+        }
         let mut final_sequence = None;
         if let Some(session) = self.sessions.remove(&id) {
             final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
@@ -757,7 +1411,17 @@ impl Server {
                 );
             }
             (STOP, [], Some(_)) => self.stop_session(client, id),
-            (INPUT, _, _) => session.pending_input.extend(payload),
+            (INPUT, _, _) => {
+                // Any keystroke, arrow keys included, means a person is at the pane. The terminal's
+                // own replies to queries come from the server for checkpoint sessions, so none of
+                // this input needs excusing.
+                session.user_input_seen = true;
+                session.cancel_injection_buffer();
+                if let Some(run) = &mut session.restore_run {
+                    run.cancel_injection();
+                }
+                session.pending_input.extend(payload);
+            }
             (RESIZE, [a, b, c, d], _) if !attachment.checkpoint => {
                 session
                     .pty
@@ -802,6 +1466,15 @@ impl Server {
                     io::Error::other("A terminal controller identity and revision are required")
                 })?;
                 let accepted = session.controller.change(kind, requester, expected)?;
+                if accepted {
+                    // Whoever takes control did not ask for the saved command to be typed, and
+                    // starts their own sequence of requests.
+                    session.restore_revision = 0;
+                    session.cancel_injection_buffer();
+                    if let Some(run) = &mut session.restore_run {
+                        run.cancel_injection();
+                    }
+                }
                 let response = if accepted { CONTROL } else { CONTROL_REJECTED };
                 client.control(response, self.control_state(attachment, Some(client)));
             }
@@ -861,6 +1534,14 @@ impl Server {
             return Err(io::Error::other("Terminal PTY descriptor is unavailable"));
         }
         if status.is_none() && events & libc::POLLOUT != 0 && events & libc::POLLHUP == 0 {
+            // The injection only goes out ahead of nothing the person typed: their input cancels
+            // it, so the two never interleave.
+            if session.pending_input.is_empty() {
+                flush(&mut session.injection, &mut session.pty.master)?;
+                if session.injection.is_empty() {
+                    session.injection_partial = false;
+                }
+            }
             flush(&mut session.pending_input, &mut session.pty.master)?;
             if session.pending_input.is_empty() {
                 session.reply_overflow_logged = false;
@@ -881,6 +1562,58 @@ impl Server {
         Ok(true)
     }
 
+    /// Show `packet` in the pane: advance the terminal state and queue it for every attached client.
+    fn publish_output(
+        &mut self,
+        id: Identifier,
+        session: &mut ManagedSession,
+        packet: &[u8],
+    ) -> io::Result<()> {
+            if let Some(state) = &mut session.state {
+                let budget = (MAX_QUEUE + MAX_PENDING_REPLIES)
+                    .saturating_sub(session.pending_input.len());
+                let replies = state.advance(packet, budget)?;
+                session.pending_input.extend(replies.bytes);
+                if replies.overflow && !session.reply_overflow_logged {
+                    // Pausing reads here can deadlock a process writing queries
+                    // before it reads replies. Keep the display current and
+                    // report deliberate loss of replies past the hard bound.
+                    eprintln!("Local terminal session {id:x?} exceeded its reply budget; some query replies were dropped");
+                    session.reply_overflow_logged = true;
+                }
+            }
+            let sequenced = session
+                .state
+                .as_ref()
+                .and_then(LiveTerminalState::last_event);
+            for client in self.active_attachments(id) {
+                let (kind, packet) = if client.sequenced {
+                    (
+                        REPLAY_OUTPUT,
+                        sequenced.ok_or_else(|| io::Error::other(REPLAY_GAP))?,
+                    )
+                } else {
+                    (OUTPUT, packet)
+                };
+                let reserve = if client
+                    .attachment
+                    .is_some_and(|active| active.client.is_some())
+                {
+                    CONTROL_RESERVE
+                } else {
+                    0
+                };
+                if client.outgoing.len() + HEADER_SIZE + packet.len() <= MAX_QUEUE - reserve
+                {
+                    client.queue(kind, packet);
+                } else {
+                    client.end("Local terminal output fell behind. Reattach to continue.");
+                }
+            }
+
+        Ok(())
+    }
+
     fn read_output(&mut self, id: Identifier, session: &mut ManagedSession) -> io::Result<bool> {
         let mut bytes = [0; READ_SIZE];
         for _ in 0..4 {
@@ -894,48 +1627,7 @@ impl Server {
                     if let Some(readiness) = &mut session.readiness {
                         readiness.observe(&bytes[..count]);
                     }
-                    if let Some(state) = &mut session.state {
-                        let budget = (MAX_QUEUE + MAX_PENDING_REPLIES)
-                            .saturating_sub(session.pending_input.len());
-                        let replies = state.advance(&bytes[..count], budget)?;
-                        session.pending_input.extend(replies.bytes);
-                        if replies.overflow && !session.reply_overflow_logged {
-                            // Pausing reads here can deadlock a process writing queries
-                            // before it reads replies. Keep the display current and
-                            // report deliberate loss of replies past the hard bound.
-                            eprintln!("Local terminal session {id:x?} exceeded its reply budget; some query replies were dropped");
-                            session.reply_overflow_logged = true;
-                        }
-                    }
-                    let packet = &bytes[..count];
-                    let sequenced = session
-                        .state
-                        .as_ref()
-                        .and_then(LiveTerminalState::last_event);
-                    for client in self.active_attachments(id) {
-                        let (kind, packet) = if client.sequenced {
-                            (
-                                REPLAY_OUTPUT,
-                                sequenced.ok_or_else(|| io::Error::other(REPLAY_GAP))?,
-                            )
-                        } else {
-                            (OUTPUT, packet)
-                        };
-                        let reserve = if client
-                            .attachment
-                            .is_some_and(|active| active.client.is_some())
-                        {
-                            CONTROL_RESERVE
-                        } else {
-                            0
-                        };
-                        if client.outgoing.len() + HEADER_SIZE + packet.len() <= MAX_QUEUE - reserve
-                        {
-                            client.queue(kind, packet);
-                        } else {
-                            client.end("Local terminal output fell behind. Reattach to continue.");
-                        }
-                    }
+                    self.publish_output(id, session, &bytes[..count])?;
                 }
                 // Some Unix PTYs report EIO when the last slave descriptor closes.
                 Err(error)
@@ -981,6 +1673,7 @@ impl Server {
     }
 
     fn finish_session(&mut self, id: Identifier, message: &str, final_sequence: Option<u64>) {
+        self.forget_saved_session(id);
         if let Some(ended) = self.used_identifiers.get_mut(&id) {
             *ended = Some(EndedSession {
                 reason: message.to_owned(),
@@ -1033,6 +1726,34 @@ struct ManagedSession {
     reply_overflow_logged: bool,
     state: Option<LiveTerminalState>,
     readiness: Option<ShellReadiness>,
+    restore_run: Option<RestoreRun>,
+    /// A resume is typed at most once for each shell, whoever asked for it.
+    restore_ran: bool,
+    restore_revision: u64,
+    /// The line that starts a resume, kept apart from the person's own input so that a
+    /// cancellation can drop what was not yet written.
+    injection: VecDeque<u8>,
+    /// Part of the launcher line is already in the shell, so a cancellation must clear it.
+    injection_partial: bool,
+    /// A person has typed in this pane, so the shell may no longer be where a saved command
+    /// expects it.
+    user_input_seen: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreSettings {
+    command: Option<String>,
+    directory: Option<std::path::PathBuf>,
+    /// Run the command now instead of waiting for a restart.
+    #[serde(default)]
+    run: bool,
+    /// Orders requests from one client, so a late one cannot undo a newer one.
+    #[serde(default)]
+    revision: u64,
+    /// The command came from a decision the person just made, not from what the app remembers.
+    #[serde(default)]
+    rearm: Option<String>,
 }
 
 struct ShellReadiness {
@@ -1183,6 +1904,7 @@ struct Connection {
     replay_negotiated: bool,
     sequenced: bool,
     checkpoint_ack: Option<(u64, Instant)>,
+    pending_permission: Option<permissions::PendingCheck>,
     closing: Option<Instant>,
     tail_geometry: bool,
 }
@@ -1205,6 +1927,7 @@ impl Connection {
             replay_negotiated: false,
             sequenced: false,
             checkpoint_ack: None,
+            pending_permission: None,
             closing: None,
             tail_geometry: false,
         })
@@ -1337,3 +2060,52 @@ fn retryable(error: &io::Error) -> bool {
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "permission_tests.rs"]
+mod permission_tests;
+fn hex_token(id: &Identifier) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn startup_token() -> String {
+    let bytes: [u8; 16] = rand::random();
+    let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &text[..8],
+        &text[8..12],
+        &text[12..16],
+        &text[16..20],
+        &text[20..]
+    )
+}
+
+impl ManagedSession {
+    /// Drops what was not yet written of a typed launcher line. If some of it was written, the
+    /// shell holds a fragment, so its line is cleared before anything else is sent, or the next
+    /// thing typed would join it. Control-U clears the line in sh, bash, zsh and fish.
+    fn cancel_injection_buffer(&mut self) {
+        drop_injection(&mut self.pending_input, &mut self.injection, &mut self.injection_partial);
+    }
+}
+
+pub(crate) fn drop_injection(
+    pending_input: &mut VecDeque<u8>,
+    injection: &mut VecDeque<u8>,
+    partial: &mut bool,
+) {
+    if *partial && !injection.is_empty() {
+        pending_input.push_back(0x15);
+    }
+    injection.clear();
+    *partial = false;
+}
+
+/// Whether the shell, rather than a program it started, owns the terminal right now.
+fn shell_is_foreground(session: &ManagedSession) -> bool {
+    // SAFETY: the descriptor is the session's own open terminal.
+    let foreground = unsafe { libc::tcgetpgrp(session.pty.master.as_raw_fd()) };
+    // The shell leads its own session, so its process group is its process ID.
+    foreground > 0 && foreground as u32 == session.pty.child.id()
+}

@@ -269,6 +269,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var displayStallWatchdog: DispatchWorkItem?
     var displayStallArmed: Bool = false
     let displayStallLock = NSLock()
+    var displayStallGeneration: Int = 0
+    var metalCompletedFramePending: Bool = false
     /// Output received shortly after local input is likely echo or prompt redraw;
     /// render it without the 16.67ms frame-rate throttle so typing feels responsive.
     var lastUserInputUptimeNs: UInt64 = 0

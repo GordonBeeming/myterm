@@ -34,6 +34,8 @@ struct MacServerActivation {
     struct Live {
         let frontend: URL?
         let owner: Owner?
+        /// The executable the session owner runs. Nil when the runtime cannot tell.
+        var ownerExecutable: URL?
     }
 
     struct Runtime {
@@ -101,7 +103,7 @@ struct MacServerActivation {
         }
         guard let old = AppVersion(current.version), let next = AppVersion(candidate.version),
               let oldBuild = UInt64(current.build), let nextBuild = UInt64(candidate.build),
-              candidate == current || next > old || next == old && nextBuild > oldBuild ||
+              candidate == current || candidate.addsServerBundle(to: current) || next > old || next == old && nextBuild > oldBuild ||
                 current.channel != candidate.channel && !automatic else {
             throw MacServerError("Choose a newer verified release. An older release can only be selected by explicitly changing channels.")
         }
@@ -244,7 +246,7 @@ struct MacServerActivation {
     private func recoverCold(_ record: inout Record) throws -> Record {
         do {
             let live = try runtime.observe()
-            if live.owner != nil, record.candidate.matches(live.frontend) {
+            if live.owner != nil, record.candidate.matches(live.frontend), ownerRuns(record.candidate, live) {
                 try verify(record.candidate)
                 return try finish(&record)
             }
@@ -268,6 +270,12 @@ struct MacServerActivation {
         }
         try write(record)
         return record
+    }
+
+    /// A frontend of the candidate is only the candidate's if its owner runs the candidate too.
+    /// A previous owner started from the receipt would otherwise be accepted and committed.
+    func ownerRuns(_ generation: Generation, _ live: Live) -> Bool {
+        live.ownerExecutable.map { generation.matches($0) } ?? true
     }
 
     private func recordRecoveryFailure(_ error: Error, in record: inout Record) {

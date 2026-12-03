@@ -41,6 +41,10 @@ public struct LocalRustWorkspaceServerLocation: Sendable {
 
     public var activationDirectory: URL { namespace.appendingPathComponent("server-activation") }
 
+    /// Where the server keeps the launch settings of its panes. It sits with the profile, which
+    /// survives a restart, and the server creates it private to the account.
+    public var restoreDirectory: URL { namespace.appendingPathComponent("restore-state", isDirectory: true) }
+
     /// Startup and reconnect recovery share this lock with the bundled updater.
     public func reserveFrontendRegistration(waiting: TimeInterval = 0) throws -> Int32 {
         try SessionHostSocket.prepareDirectory(runtime)

@@ -218,6 +218,28 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     var displayStallWatchdog: DispatchWorkItem?
     var displayStallArmed: Bool = false
     let displayStallLock = NSLock()
+    /// Whether the view can currently be seen. Guarded by displayStallLock with
+    /// the rest of the display state. Starts true so a view that was never put
+    /// in a window (embedded offscreen, tests) paints as it always has.
+    var displayVisible: Bool = true
+    /// A repaint was requested while the view was hidden and has not been
+    /// painted yet. Settled by the first repaint after the view is visible.
+    var displayOwedWhileHidden: Bool = false
+    /// Tells a stale watchdog timer apart from the one that replaced it.
+    var displayStallGeneration: Int = 0
+    /// A frame completed outside a synchronized window is waiting for Metal to
+    /// present it. See metalDrawAllowed.
+    var metalCompletedFramePending: Bool = false
+    var displayVisibilityObservers: [NSObjectProtocol] = []
+    /// Replaces the display-link / timer that coalesces repaints. Tests use it
+    /// to drive frames by hand. It must eventually call the closure on the main
+    /// thread, once per call.
+    var displayFrameScheduler: ((_ frame: @escaping () -> Void) -> Void)?
+    /// Holds the macOS 14 CADisplayLink proxy; typed loosely because the class
+    /// is only available there and SwiftTerm's package targets older systems.
+    var displayLinkDriver: AnyObject?
+    /// Rate-limits accessibility notifications while VoiceOver is off.
+    var lastAccessibilityPostUptimeNs: UInt64 = 0
     /// Output received shortly after local input is likely echo or prompt redraw;
     /// render it without the 16.67ms frame-rate throttle so typing feels responsive.
     var lastUserInputUptimeNs: UInt64 = 0
@@ -567,6 +589,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     open override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         startWindowMouseMovedFallback()
+        observeWindowVisibility()
 #if canImport(MetalKit)
         guard useMetalRenderer, let currentWindow = window else { return }
         if currentWindow !== metalBoundWindow {
@@ -588,6 +611,8 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     var becomeMainObserver, resignMainObserver: NSObjectProtocol?
     
     deinit {
+        stopObservingWindowVisibility()
+        tearDownDisplayLink()
         stopWindowMouseMovedFallback()
         if let becomeMainObserver {
             NotificationCenter.default.removeObserver (becomeMainObserver)

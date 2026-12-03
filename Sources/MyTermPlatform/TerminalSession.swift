@@ -36,6 +36,21 @@ public protocol TerminalProcessSession: AnyObject {
     func contentSnapshot(maximumCharacters: Int) -> String
     func setContentChangeHandler(_ handler: (@MainActor () -> Void)?)
     func setPaneActive(_ isActive: Bool)
+    /// Tells the engine what to run in this pane's folder if its shell is lost and has to be
+    /// started again, such as after a restart. Nil clears it. Engines that cannot restart a lost
+    /// shell on their own ignore it.
+    ///
+    /// `rearmID` names the agent run the command belongs to. A run that already finished is not
+    /// started again by a repeat of its own ID, and a new ID is a new decision.
+    func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?)
+}
+
+public extension TerminalProcessSession {
+    func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?) {}
+
+    func setRestoreCommand(_ command: String?, directory: URL?) {
+        setRestoreCommand(command, directory: directory, rearmID: nil)
+    }
 }
 
 public struct TerminalRemoteOutput: Equatable, Sendable {
@@ -183,6 +198,7 @@ public struct TerminalRuntimeConfiguration: Equatable, Sendable {
     public let scrollbackLines: Int
     public let optionAsMeta: Bool
     public let emacsWordSelectionEnabled: Bool
+    public let gpuRendering: Bool
 
     public init(
         fontName: String? = nil,
@@ -190,7 +206,8 @@ public struct TerminalRuntimeConfiguration: Equatable, Sendable {
         appearance: TerminalAppearance = TerminalAppearance(),
         scrollbackLines: Int = 5_000,
         optionAsMeta: Bool = true,
-        emacsWordSelectionEnabled: Bool = true
+        emacsWordSelectionEnabled: Bool = true,
+        gpuRendering: Bool = false
     ) {
         self.fontName = fontName
         self.fontSize = max(fontSize, 1)
@@ -198,6 +215,7 @@ public struct TerminalRuntimeConfiguration: Equatable, Sendable {
         self.scrollbackLines = max(scrollbackLines, 0)
         self.optionAsMeta = optionAsMeta
         self.emacsWordSelectionEnabled = emacsWordSelectionEnabled
+        self.gpuRendering = gpuRendering
     }
 }
 
@@ -235,6 +253,23 @@ public struct TerminalSessionConfiguration: Equatable, Sendable {
         self.continuityIdentifier = continuityIdentifier
         self.continuityDirectory = continuityDirectory
         self.continuityHelperURL = continuityHelperURL
+    }
+
+    /// The same terminal, started again after its shell was lost: only the agent's own resume
+    /// command runs, so a startup command the user configured is not repeated.
+    public func restarting(running command: String?, in directory: URL?) -> TerminalSessionConfiguration {
+        TerminalSessionConfiguration(
+            shell: shell,
+            workingDirectory: directory ?? workingDirectory,
+            shellArguments: shellArguments,
+            initialCommand: command,
+            environment: environment,
+            runtimeConfiguration: runtimeConfiguration,
+            restoredOutput: restoredOutput,
+            continuityIdentifier: continuityIdentifier,
+            continuityDirectory: continuityDirectory,
+            continuityHelperURL: continuityHelperURL
+        )
     }
 
     public static func loginShellURL() -> URL {

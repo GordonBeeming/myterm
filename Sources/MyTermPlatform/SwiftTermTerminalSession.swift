@@ -35,6 +35,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     public var activeForegroundProcessName: String? {
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
+            // Always asked live: close confirmation, quit cleanup and agent recovery act on this, and
+            // a command started since the last poll must count. The poll is for status only.
             return rustForegroundProcess()?.name
         }
         #endif
@@ -55,7 +57,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         return Self.processGroupName(foregroundProcessGroup)
     }
 
-    private static func processGroupName(_ foregroundProcessGroup: pid_t) -> String {
+    private nonisolated static func processGroupName(_ foregroundProcessGroup: pid_t) -> String {
         var name = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         let length = name.withUnsafeMutableBytes { buffer in
             proc_name(foregroundProcessGroup, buffer.baseAddress, UInt32(buffer.count))
@@ -70,16 +72,21 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     #if DEBUG || MYTERM_RUST_WORKSPACES
     private func rustForegroundProcess() -> (name: String, pid: pid_t)? {
         guard isRunning, let shellPID = rustShellPID else { return nil }
+        return Self.rustForegroundProcess(shellPID: shellPID)
+    }
+
+    /// Pure syscalls, so the poll can run it off the main thread.
+    private nonisolated static func rustForegroundProcess(shellPID: pid_t) -> (name: String, pid: pid_t)? {
         var info = proc_bsdinfo()
         let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(shellPID, PROC_PIDTBSDINFO, 0, &info, expected) == expected,
               let foreground = pid_t(exactly: info.e_tpgid), foreground > 0,
               foreground != getpgid(shellPID) else { return nil }
-        return Self.rustForegroundProcess(group: foreground)
+        return rustForegroundProcess(group: foreground)
     }
 
     /// A shell wrapper can lead the foreground group while its agent child owns the input.
-    private static func rustForegroundProcess(group: pid_t) -> (name: String, pid: pid_t) {
+    private nonisolated static func rustForegroundProcess(group: pid_t) -> (name: String, pid: pid_t) {
         let leader = processGroupName(group)
         if isVersionedClaude(name: leader, pid: group) { return ("claude", group) }
         guard ["sh", "bash", "zsh", "fish"].contains(leader) else { return (leader, group) }
@@ -98,8 +105,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         return (leader, group)
     }
 
-    private static func isVersionedClaude(name: String, pid: pid_t) -> Bool {
-        name.first?.isNumber == true && name.contains(".") && ClaudeProcessConfiguration.isClaudeProcess(pid)
+    private nonisolated static func isVersionedClaude(name: String, pid: pid_t) -> Bool {
+        name.first?.isNumber == true && name.contains(".")
+            && ClaudeProcessConfiguration.isClaudeProcess(pid, named: name)
     }
     #endif
 
@@ -114,7 +122,23 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         return ClaudeProcessConfiguration.conversation(belowShell: attachedShellPID ?? terminal.process.shellPid)
     }
 
-    private let configuration: TerminalSessionConfiguration
+    // A lost shell is restarted with its own resume command instead of the saved startup command,
+    // so the configuration changes once that happens.
+    private var configuration: TerminalSessionConfiguration
+    private var restoreCommand: String?
+    private var restoreDirectory: URL?
+    /// One automatic fresh attach per loss, so a server that keeps failing cannot loop the pane.
+    private var automaticReattachAttempted = false
+    private var startedServerForLostShell = false
+    /// The resume for a shell this app just replaced. The server runs it, with its network wait and
+    /// retries, once the replacement is attached.
+    private var deferredRestoreRun: String?
+    /// The app-side fallback for a server that cannot run the resume. It waits for the shell to
+    /// announce its prompt, like any startup command, and is dropped if that integration fails.
+    private var fallbackResume = DeferredResume()
+    private var restoreRevision: UInt64 = 0
+    private var restoreRearmID: String?
+    private var restorePublishTask: Task<Void, Never>?
     private var runtimeConfiguration: TerminalRuntimeConfiguration
     private let terminal: MyTermLocalProcessTerminalView
     private var persistentConnection: PersistentTerminalConnection?
@@ -167,6 +191,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private var workingDirectoryPoller: ProcessWorkingDirectoryPoller?
     private var lastReportedWorkingDirectory: URL?
     private var foregroundProcessTimer: Timer?
+    private var foregroundProcessPoller: ForegroundProcessPoller<pid_t>?
     private var lastReportedForegroundProcessName: String?
     private var lastReportedForegroundProcessID: pid_t?
     private var didTerminate = false
@@ -302,10 +327,37 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startupToken = nil
         startupCommandOverdue = false
         var arguments = configuration.shellArguments
+        // Fish only reports its prompt through this script, and a shell that never had it cannot be
+        // given a command after a restart. It does nothing without a startup token.
+        if configuration.shell.lastPathComponent == "fish", let resources = environment["MYTERM_RESOURCE_DIR"],
+           FileManager.default.isReadableFile(atPath: "\(resources)/myterm-fish-startup.fish") {
+            let path = "\(resources)/myterm-fish-startup.fish".replacingOccurrences(of: "'", with: "'\\''")
+            arguments += ["--init-command", "source '\(path)'"]
+        }
+        // Bash only announces its prompt through MyTerm's hook in its login profile, and a pane that
+        // gets an agent later cannot be restored without it. This is the same guarded, idempotent
+        // line the app already adds when a startup command needs it, and it adds nothing when it
+        // is there. A profile that cannot be written is left alone, and a restore reports that the
+        // shell has no hook instead.
+        if configuration.shell.lastPathComponent == "bash", let resources = environment["MYTERM_RESOURCE_DIR"],
+           FileManager.default.isReadableFile(atPath: "\(resources)/myterm-bash-startup") {
+            let home = environment["HOME"] ?? ProcessInfo.processInfo.environment["HOME"]
+                ?? FileManager.default.homeDirectoryForCurrentUser.path
+            do { _ = try BashStartupIntegration.install(in: URL(fileURLWithPath: home, isDirectory: true)) }
+            catch {
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                    .trace("The bash startup hook could not be installed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
         var startupFailure: TerminalSessionFailure?
-        if runInitialCommand, configuration.initialCommand?.isEmpty == false {
-            startupToken = UUID().uuidString
-            environment["MYTERM_STARTUP_TOKEN"] = startupToken
+        // A resume the server will run needs the same proof the shell is at a prompt, but it is the
+        // server that waits for it, so the app keeps no startup token for it.
+        let commandPending = runInitialCommand && configuration.initialCommand?.isEmpty == false
+        if commandPending || deferredRestoreRun != nil {
+            let token = UUID().uuidString
+            // A resume the app may have to type itself waits for this token like any startup command.
+            startupToken = token
+            environment["MYTERM_STARTUP_TOKEN"] = token
             environment["MYTERM_STARTUP_PARENT_PID"] = String(getpid())
             do {
                 switch configuration.shell.lastPathComponent {
@@ -328,13 +380,14 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                           FileManager.default.isReadableFile(atPath: "\(resources)/myterm-fish-startup.fish") else {
                         throw TerminalSessionFailure(message: "The fish startup integration is unavailable. The saved command was not sent.")
                     }
-                    let path = "\(resources)/myterm-fish-startup.fish".replacingOccurrences(of: "'", with: "'\\''")
-                    arguments += ["--init-command", "source '\(path)'"]
                 default:
                     throw TerminalSessionFailure(message: "Automatic startup commands require zsh, bash or fish. Run the saved command manually in this custom shell.")
                 }
             } catch {
                 startupFailure = TerminalSessionFailure(message: error.localizedDescription)
+                // Without the integration no prompt is ever announced, so nothing is typed. The
+                // failure is shown, and the command stays the person's to run.
+                fallbackResume.block()
                 startupToken = nil
                 environment.removeValue(forKey: "MYTERM_STARTUP_TOKEN")
                 environment.removeValue(forKey: "MYTERM_STARTUP_PARENT_PID")
@@ -439,7 +492,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         switch startup {
         case .restore:
             if let selection = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) {
-                startRustAttachment(selection: selection, restoresLostShell: true)
+                startRustAttachment(selection: selection, restoresLostShell: true, rejoinsAgentWhenLost: true)
             } else if let identifier = configuration.continuityIdentifier,
                       let directory = configuration.continuityDirectory {
                 attachLegacyWorkspaceHost(identifier: identifier, directory: directory)
@@ -450,11 +503,138 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             guard let selection = try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) else {
                 throw LocalRustTerminalError.missingSession
             }
-            startRustAttachment(selection: selection,
+            startRustAttachment(selection: selection, restoresLostShell: true, rejoinsAgentWhenLost: true,
                 resuming: selection == rustSelection && rustAppliedSequence != nil && isRunning)
         case .replace:
-            try startNewProcess(runInitialCommand: false)
+            let runsRestoreCommand = prepareRestartAfterLostShell()
+            try startNewProcess(runInitialCommand: runsRestoreCommand)
         }
+    }
+
+    /// A shell that was lost, such as in a restart, comes back running only the agent conversation
+    /// that was in it. The user's own startup command is not repeated. A conversation belongs to its
+    /// folder, so a folder that is gone leaves a plain shell instead of a resume with nothing to find.
+    /// Returns whether a command is left to run.
+    private func prepareRestartAfterLostShell() -> Bool {
+        var isDirectory: ObjCBool = false
+        let directory = restoreDirectory.flatMap {
+            FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDirectory) && isDirectory.boolValue ? $0 : nil
+        }
+        let command = restoreDirectory == nil || directory != nil ? restoreCommand : nil
+        // The server runs it after attaching, so a resume that fails early is retried the way a
+        // restore after a restart is. Nothing is typed at launch.
+        deferredRestoreRun = command?.isEmpty == false ? command : nil
+        fallbackResume = DeferredResume(command: deferredRestoreRun)
+        configuration = configuration.restarting(running: nil, in: directory)
+        return false
+    }
+
+    public func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?) {
+        // The ID names the agent run and stays with it, so every report of that run says the same
+        // thing and the server can tell a repeat from a new decision.
+        let newID = command == nil ? nil : (rearmID ?? restoreRearmID)
+        // A resume the app is holding to type itself follows the saved command: if the setting went
+        // off or the conversation changed, the old one is not typed.
+        if fallbackResume.command != nil { fallbackResume.replace(command: command) }
+        // The same goes for the command a replacement shell will ask the server to run once it is
+        // attached: turning the setting off must not leave it behind.
+        if deferredRestoreRun != nil { deferredRestoreRun = command }
+        guard restoreCommand != command || restoreDirectory != directory || restoreRearmID != newID else { return }
+        restoreRearmID = newID
+        restoreCommand = command
+        restoreDirectory = directory
+        // A shell reports its folder on every cd. Only where it settles needs to reach the server.
+        restorePublishTask?.cancel()
+        restorePublishTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            self?.publishRestoreCommand(force: true)
+        }
+    }
+
+    private func nextRestoreRevision() -> UInt64 {
+        // Time-based, so a later run of the app is ahead of an earlier one the server still knows.
+        restoreRevision = max(restoreRevision + 1, UInt64(Date().timeIntervalSince1970 * 1_000))
+        return restoreRevision
+    }
+
+    /// The server keeps the command so it can bring the pane back on its own, and runs it, with
+    /// its waits and retries, when asked to. Each request carries a revision so an older one that
+    /// arrives late cannot undo a newer one, and a request whose reply was lost is repeated, not
+    /// replaced by typing the command here. Only a server that says it cannot do this leaves the
+    /// typing to the app, and only for the attachment the request was made for.
+    private func publishRestoreCommand(runningNow: String? = nil, force: Bool = false) {
+        guard let rustWorkspace, let selection = rustSelection else { return }
+        // A shell that attaches with nothing to say needs no request. A change, even to nothing,
+        // always goes out, because the server may still hold what it replaces.
+        guard force || runningNow != nil || restoreCommand != nil || restoreDirectory != nil else { return }
+        let (command, directory) = (restoreCommand, restoreDirectory)
+        let revision = nextRestoreRevision()
+        let rearm = restoreRearmID
+        let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+        Task { @MainActor in
+            var attempt = 0
+            while rustSelection == selection {
+                do {
+                    let outcome = try await rustWorkspace.backend.saveRestore(
+                        selection: selection, command: command ?? runningNow, directory: directory,
+                        runNow: runningNow != nil, revision: revision, rearm: rearm)
+                    logger.trace("Server restore command \(String(describing: outcome), privacy: .public)")
+                    guard rustSelection == selection else { return }
+                    switch outcome {
+                    case .saved:
+                        break
+                    case .unsupported:
+                        fallbackResume.serverCannotRun()
+                        typeFallbackResumeIfReady()
+                    case .completed:
+                        // The agent already finished on its own, which this pane was not told. It
+                        // is at a prompt with no conversation to rejoin, unless a newer run has
+                        // been installed since this request was sent.
+                        guard Self.completionStillApplies(
+                            requestCommand: command, requestRearm: rearm,
+                            currentCommand: restoreCommand, currentRearm: restoreRearmID) else { break }
+                        restoreCommand = nil
+                        restoreRearmID = nil
+                        onEvent?(.idleShellStarted)
+                    }
+                    return
+                } catch LocalRustTerminalError.missingSession {
+                    return
+                } catch {
+                    attempt += 1
+                    logger.trace("Could not save the server restore command: \(error.localizedDescription, privacy: .public)")
+                    guard attempt < 4 else {
+                        if runningNow != nil {
+                            onEvent?(.runtimeNotice("MyTerm could not confirm that the saved agent command started. Run it yourself if the agent is not back."))
+                        }
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(attempt))
+                }
+            }
+        }
+    }
+
+    /// A reply about an older request says nothing about a run that replaced it.
+    nonisolated static func completionStillApplies(requestCommand: String?, requestRearm: String?,
+                                       currentCommand: String?, currentRearm: String?) -> Bool {
+        requestCommand == currentCommand && requestRearm == currentRearm
+    }
+
+    private func typeFallbackResumeIfReady() {
+        if let command = fallbackResume.take() {
+            typeRestoreCommand(command)
+        } else if let command = fallbackResume.takePreempted() {
+            onEvent?(.runtimeNotice("MyTerm did not resume the agent because you had started typing. Run it when ready: \(command)"))
+        }
+    }
+
+    /// A server that cannot run the resume leaves it to the app, without retries.
+    private func typeRestoreCommand(_ command: String) {
+        guard isRunning else { return }
+        do { try sendProcessInput(Data((command + "\n").utf8)) }
+        catch { onEvent?(.initialCommandFailed(TerminalSessionFailure(message: error.localizedDescription))) }
     }
 
     private func attachLegacyWorkspaceHost(identifier: UUID, directory: URL) {
@@ -523,6 +703,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         terminal.acceptsUserInput = false
         terminal.onPersistentInput = { [weak self] bytes in
             guard let self, self.isRunning, self.rustMaySendInput else { return }
+            self.fallbackResume.userTyped()
             do { try self.sendProcessInput(bytes) }
             catch { self.onEvent?(.runtimeNotice(error.localizedDescription)) }
         }
@@ -655,13 +836,16 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private func startRustAttachment(selection: LocalRustWorkspaceBackend.Selection,
                                      launch: LocalRustTerminalConnection.WorkspaceLaunch? = nil,
                                      startupFailure: TerminalSessionFailure? = nil, runInitialCommand: Bool = false,
-                                     restoresLostShell: Bool = false, resuming: Bool = false) {
+                                     restoresLostShell: Bool = false, rejoinsAgentWhenLost: Bool = false,
+                                     resuming: Bool = false) {
         guard let rustWorkspace else { return }
         pendingStartDisposition = .attach
         rustRecovery?.action = nil
         terminal.setConnectionPending(true, reconnecting: resuming)
         persistentStartTask = Task { @MainActor [self] in
             var lostSavedShell = false
+            var attachFresh = false
+            var retryAfterServerStart = false
             defer {
                 persistentStartTask = nil
                 terminal.setConnectionPending(false)
@@ -676,11 +860,22 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     do {
                         if try rustWorkspace.backend.selection(paneID: rustWorkspace.paneID) != selection {
                             try startRustWorkspace(.reattach)
+                        } else if rejoinsAgentWhenLost {
+                            // A server that could not restore the shell leaves it to the app. The
+                            // connection can still read as running while it is being dropped.
+                            closeRustAttachment()
+                            try startNewProcess(runInitialCommand: prepareRestartAfterLostShell(),
+                                replacingLostRustSession: (selection.sessionID, selection.clientID))
                         } else {
                             try startNewProcess(runInitialCommand: true,
                                 replacingLostRustSession: (selection.sessionID, selection.clientID))
                         }
                     } catch { rustAttachmentFailed(error) }
+                } else if attachFresh {
+                    do { try startRustWorkspace(.reattach) } catch { rustAttachmentFailed(error) }
+                } else if retryAfterServerStart {
+                    startRustAttachment(selection: selection, restoresLostShell: restoresLostShell,
+                                        rejoinsAgentWhenLost: rejoinsAgentWhenLost)
                 }
             }
             do {
@@ -698,6 +893,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 rustShellPID = attached.state.shellPID
                 rustSelection = selection
                 isRunning = true
+                automaticReattachAttempted = false
+                startedServerForLostShell = false
+                let runNow = deferredRestoreRun
+                deferredRestoreRun = nil
+                publishRestoreCommand(runningNow: runNow)
                 applyRustController(attached.state.control)
                 onEvent?(.transportAttached)
                 if rustInputDeliveryUncertain {
@@ -717,7 +917,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 rustReadTask = Task { @MainActor in
                     await Self.readRustEvents(attached.connection, session: currentSession)
                 }
-                if attached.launched, startupToken == nil, (!runInitialCommand || configuration.initialCommand == nil) {
+                // A pane whose agent is about to be resumed is not idle, and reporting it so would make
+                // the app forget the conversation it is about to rejoin.
+                if attached.launched, startupToken == nil, runNow == nil,
+                   (!runInitialCommand || configuration.initialCommand == nil) {
                     onEvent?(.idleShellStarted)
                 }
             } catch {
@@ -728,6 +931,34 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     let message = rustInputDeliveryUncertain ? unavailable + " " + Self.uncertainRustInputMessage : unavailable
                     onEvent?(.transportInterrupted(message))
                     return
+                }
+                if resuming, case LocalRustTerminalError.replayGap = error, !automaticReattachAttempted {
+                    // The server restarted and may have brought this shell back as a new run, which
+                    // the old output cannot continue. Its current screen is one fresh attach away.
+                    automaticReattachAttempted = true
+                    closeRustAttachment()
+                    attachFresh = true
+                    return
+                }
+                if restoresLostShell, !startedServerForLostShell,
+                   case LocalRustTerminalError.missingServer = error {
+                    // Starting the server brings back the shells it saved. Replacing this one before
+                    // that would leave two shells, and two agents, in the same conversation.
+                    do {
+                        try await rustWorkspace.backend.checkServerForNewSessions()
+                        guard pendingStartDisposition == .attach else { return }
+                        startedServerForLostShell = true
+                        retryAfterServerStart = true
+                        return
+                    } catch LocalRustTerminalError.restorePending {
+                        // Started, but not reachable yet. A replacement now could duplicate a shell
+                        // the server just restored, so the pane waits and can be reattached.
+                        rustAttachmentFailed(LocalRustTerminalError.restorePending)
+                        return
+                    } catch {
+                        Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                            .trace("Could not start the server before replacing a lost shell: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
                 if restoresLostShell {
                     do {
@@ -824,6 +1055,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private static func canRetryRustAttachment(_ error: Error) -> Bool {
         switch error {
         case LocalRustTerminalError.disconnected, LocalRustTerminalError.frontendUnavailable,
+             LocalRustTerminalError.restorePending,
              SessionHostError.disconnected:
             return true
         default:
@@ -1136,6 +1368,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         startupReadinessTimer = nil
         startupToken = nil
         let sent = sendInitialCommand()
+        fallbackResume.shellReady()
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        typeFallbackResumeIfReady()
+        #endif
         if startupCommandOverdue {
             startupCommandOverdue = false
             if sent { onEvent?(.initialCommandSentAfterDelay) }
@@ -1162,7 +1398,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     guard let self, self.isRunning, self.startupToken != nil else { return }
                     self.startupReadinessTimer = nil
                     self.startupCommandOverdue = true
-                    let command = self.configuration.initialCommand ?? ""
+                    let command = self.configuration.initialCommand ?? self.fallbackResume.command ?? ""
                     self.onEvent?(.runtimeNotice(
                         "Shell startup is taking longer than usual. The saved command will run when the shell is ready. If the prompt appears and it does not run, run it manually: \(command)"
                     ))
@@ -1210,6 +1446,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private func startForegroundProcessPolling() {
         lastReportedForegroundProcessName = nil
         lastReportedForegroundProcessID = nil
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if rustWorkspace != nil {
+            startRustForegroundProcessPolling()
+            return
+        }
+        #endif
         pollForegroundProcess()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollForegroundProcess() }
@@ -1220,24 +1462,43 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     private func pollForegroundProcess() {
         guard isRunning else { return }
-        let name: String?
-        var processID: pid_t? = nil
-        #if DEBUG || MYTERM_RUST_WORKSPACES
-        if rustWorkspace != nil {
-            let process = rustForegroundProcess()
-            name = process?.name
-            processID = process?.pid
-        } else {
-            name = activeForegroundProcessName
-        }
-        #else
-        name = activeForegroundProcessName
-        #endif
+        reportForegroundProcess(name: activeForegroundProcessName, processID: nil)
+    }
+
+    private func reportForegroundProcess(name: String?, processID: pid_t?) {
         guard name != lastReportedForegroundProcessName || processID != lastReportedForegroundProcessID else { return }
         lastReportedForegroundProcessName = name
         lastReportedForegroundProcessID = processID
         onEvent?(.foregroundProcessChanged(name))
     }
+
+    #if DEBUG || MYTERM_RUST_WORKSPACES
+    /// The Rust-backed pane's lookup runs off the main thread; only the snapshot of the pane's state
+    /// and the change delivery come back here.
+    private func startRustForegroundProcessPolling() {
+        foregroundProcessPoller?.stop()
+        let poller = ForegroundProcessPoller<pid_t>(
+            snapshot: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning, self.rustWorkspace != nil else { return nil }
+                    return self.rustShellPID
+                }
+            },
+            lookup: { shellPID in
+                Self.rustForegroundProcess(shellPID: shellPID)
+                    .map { ForegroundProcessSample(name: $0.name, pid: $0.pid) } ?? .none
+            },
+            onChange: { [weak self] sample in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    self.reportForegroundProcess(name: sample.name, processID: sample.pid)
+                }
+            }
+        )
+        foregroundProcessPoller = poller
+        poller.start()
+    }
+    #endif
 
     public func resize(columns: Int, rows: Int) {
         guard columns > 0, rows > 0 else {
@@ -1674,6 +1935,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         workingDirectoryPoller = nil
         foregroundProcessTimer?.invalidate()
         foregroundProcessTimer = nil
+        foregroundProcessPoller?.stop()
+        foregroundProcessPoller = nil
     }
 
     func recordRemoteOutput(_ bytes: Data) {
@@ -1770,6 +2033,10 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     private var wordSelectionInput = TerminalWordSelectionInputState()
     private var wordSelectionResolutionGeneration = 0
     private var emacsWordSelectionEnabled = true
+    /// What the user asked for. Metal can only be switched on once the view has a window, and
+    /// is rebuilt on each window change, so the wish is kept and re-applied from there.
+    private var wantsGPURendering = false
+    private static let renderingLogger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-rendering")
     private var remoteControlBanner: RemoteControlBannerView?
     private var connectionPendingLabel: NSTextField?
     private var pendingLinkClickRowText: String?
@@ -1777,6 +2044,9 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        // Background workspaces restore terminals that no window shows yet; they
+        // must not paint until one does.
+        startDisplayHidden()
         installKeyEventMonitor()
         applyDefaultCaretColors()
         installAgentActivityHandler()
@@ -1899,6 +2169,7 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil { onPersistentImageGeometryChanged?() }
+        applyGPURendering()
         guard window != nil, shouldFocusWhenAttachedToWindow else { return }
         focusWhenPossible()
     }
@@ -1963,6 +2234,8 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         )
         optionAsMetaKey = runtimeConfiguration.optionAsMeta
         emacsWordSelectionEnabled = runtimeConfiguration.emacsWordSelectionEnabled
+        wantsGPURendering = runtimeConfiguration.gpuRendering
+        applyGPURendering()
         changeScrollback(runtimeConfiguration.scrollbackLines)
         getTerminal().setCursorStyle(runtimeConfiguration.appearance.cursor.swiftTermStyle)
         let foreground = runtimeConfiguration.appearance.foreground?.nsColor ?? .textColor
@@ -1977,6 +2250,21 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         caretTextColor = background
         updateCaretColor()
         needsDisplay = true
+    }
+
+    /// Switches the renderer to match the preference. Metal needs a window to bind to, so a
+    /// view that is not in one yet waits for `viewDidMoveToWindow`. A pane that cannot get
+    /// Metal stays on CoreGraphics: the preference is global, but the hardware is per pane.
+    private func applyGPURendering() {
+        guard window != nil else { return }
+        guard isUsingMetalRenderer != wantsGPURendering else { return }
+        do {
+            try setUseMetal(wantsGPURendering)
+        } catch {
+            Self.renderingLogger.trace(
+                "Staying on CoreGraphics: Metal could not start: \(String(describing: error), privacy: .public)"
+            )
+        }
     }
 
     func renderedText(maximumCharacters: Int) -> String {
@@ -2327,5 +2615,42 @@ extension SwiftTermTerminalSession: @preconcurrency LocalProcessTerminalViewDele
 
     public func processTerminated(source: TerminalView, exitCode: Int32?) {
         emitTermination(exitCode: exitCode)
+    }
+}
+
+/// A resume the app types itself, for a server that cannot run it. Both things must be true before
+/// it goes out: the server has said it will not, and the shell has announced its prompt. If the
+/// shell's integration failed, it never goes out.
+struct DeferredResume: Equatable {
+    private(set) var command: String?
+    private var serverDeclined = false
+    private var shellIsReady = false
+    private var blocked = false
+    private var preempted = false
+
+    init(command: String? = nil) { self.command = command }
+
+    /// The saved command changed while the fallback was waiting. Nothing is typed for the old one.
+    mutating func replace(command: String?) { self.command = command }
+
+    /// A person typed in the pane. The shell is theirs now, so the command never goes in with it.
+    mutating func userTyped() { if command != nil { preempted = true } }
+
+    mutating func serverCannotRun() { serverDeclined = true }
+    mutating func shellReady() { shellIsReady = true }
+    mutating func block() { blocked = true }
+
+    /// The command that was held back because a person got to the pane first, so it can be shown
+    /// to them instead of typed.
+    mutating func takePreempted() -> String? {
+        guard serverDeclined, preempted, !blocked, let command else { return nil }
+        self.command = nil
+        return command
+    }
+
+    mutating func take() -> String? {
+        guard serverDeclined, shellIsReady, !blocked, !preempted, let command else { return nil }
+        self.command = nil
+        return command
     }
 }

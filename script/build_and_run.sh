@@ -331,10 +331,10 @@ if [[ "$LOCAL_RUST_TERMINAL" == "1" ]]; then
   fi
 fi
 if [[ "$SHIP_RUST_WORKSPACES" == "1" ]]; then
-  PERMISSION_APP="$APP_CONTENTS/Helpers/MyTerm.app"
-  mkdir -p "$PERMISSION_APP/Contents/MacOS" "$PERMISSION_APP/Contents/Resources"
-  cp "$ROOT_DIR/Resources/MyTerm.icns" "$PERMISSION_APP/Contents/Resources/MyTerm.icns"
-  python3 - "$INFO_PLIST" "$PERMISSION_APP/Contents/Info.plist" <<'PY'
+  # Both helper bundles present as "MyTerm" and carry the usage strings macOS needs before it
+  # prompts on behalf of the programs a pane runs.
+  write_helper_info_plist() {
+    python3 - "$INFO_PLIST" "$1" "$2" "$3" <<'PY'
 import plistlib
 import sys
 
@@ -348,8 +348,8 @@ identity = {
     }
 }
 identity.update({
-    "CFBundleIdentifier": "com.gordonbeeming.myterm.server-permissions",
-    "CFBundleExecutable": "MyTermServerPermissionIdentity",
+    "CFBundleIdentifier": sys.argv[3],
+    "CFBundleExecutable": sys.argv[4],
     "CFBundlePackageType": "APPL",
     "CFBundleName": "MyTerm",
     "CFBundleDisplayName": "MyTerm",
@@ -358,6 +358,12 @@ identity.update({
 with open(sys.argv[2], "wb") as target:
     plistlib.dump(identity, target)
 PY
+  }
+  PERMISSION_APP="$APP_CONTENTS/Helpers/MyTerm.app"
+  mkdir -p "$PERMISSION_APP/Contents/MacOS" "$PERMISSION_APP/Contents/Resources"
+  cp "$ROOT_DIR/Resources/MyTerm.icns" "$PERMISSION_APP/Contents/Resources/MyTerm.icns"
+  write_helper_info_plist "$PERMISSION_APP/Contents/Info.plist" \
+    "com.gordonbeeming.myterm.server-permissions" MyTermServerPermissionIdentity
   xcrun clang -arch arm64 -mmacosx-version-min="$MIN_SYSTEM_VERSION" \
     "$ROOT_DIR/Packaging/MyTermServerPermissionIdentity.c" \
     -o "$PERMISSION_APP/Contents/MacOS/MyTermServerPermissionIdentity"
@@ -366,6 +372,20 @@ PY
     PERMISSION_SIGN_ARGS+=(--entitlements "$ENTITLEMENTS_PATH")
   fi
   codesign "${PERMISSION_SIGN_ARGS[@]}" "$PERMISSION_APP"
+  # The server runs from this bundle. macOS attributes the privacy requests of the server, its
+  # session owner and every shell to the bundle identifier and signing team, which stay the same
+  # across releases, so a grant made once survives each server update. The standalone
+  # Contents/MacOS/myterm-server stays for releases whose updaters predate the bundle.
+  SERVER_APP="$APP_CONTENTS/Helpers/MyTerm Server.app"
+  mkdir -p "$SERVER_APP/Contents/MacOS" "$SERVER_APP/Contents/Resources"
+  cp "$ROOT_DIR/Resources/MyTerm.icns" "$SERVER_APP/Contents/Resources/MyTerm.icns"
+  write_helper_info_plist "$SERVER_APP/Contents/Info.plist" "$BUNDLE_ID.local-terminal" myterm-server
+  cp "$RUST_TARGET_DIR/release/myterm-server" "$SERVER_APP/Contents/MacOS/myterm-server"
+  SERVER_BUNDLE_SIGN_ARGS=(--force --sign "$SIGNING_IDENTITY" --identifier "$BUNDLE_ID.local-terminal" --options runtime --timestamp)
+  if [[ -f "$ENTITLEMENTS_PATH" ]]; then
+    SERVER_BUNDLE_SIGN_ARGS+=(--entitlements "$ENTITLEMENTS_PATH")
+  fi
+  codesign "${SERVER_BUNDLE_SIGN_ARGS[@]}" "$SERVER_APP"
   cp "$(dirname "$BUILD_BINARY")/MyTermServerManager" "$APP_MACOS/MyTermServerManager"
   codesign --force --sign "$SIGNING_IDENTITY" --identifier "$BUNDLE_ID.server-manager" \
     --options runtime --timestamp "$APP_MACOS/MyTermServerManager"
@@ -373,8 +393,10 @@ PY
   SERVER_SHA256="${SERVER_SHA256%% *}"
   MANAGER_SHA256="$(/usr/bin/shasum -a 256 "$APP_MACOS/MyTermServerManager")"
   MANAGER_SHA256="${MANAGER_SHA256%% *}"
-  printf '{"schema":1,"version":"%s","build":"%s","channel":"%s","serverSHA256":"%s","managerSHA256":"%s"}\n' \
-    "$VERSION" "$BUILD_NUMBER" "$RELEASE_CHANNEL" "$SERVER_SHA256" "$MANAGER_SHA256" > "$APP_RESOURCES/MyTermServerManifest.json"
+  SERVER_BUNDLE_SHA256="$(/usr/bin/shasum -a 256 "$SERVER_APP/Contents/MacOS/myterm-server")"
+  SERVER_BUNDLE_SHA256="${SERVER_BUNDLE_SHA256%% *}"
+  printf '{"schema":1,"version":"%s","build":"%s","channel":"%s","serverSHA256":"%s","managerSHA256":"%s","serverBundleSHA256":"%s"}\n' \
+    "$VERSION" "$BUILD_NUMBER" "$RELEASE_CHANNEL" "$SERVER_SHA256" "$MANAGER_SHA256" "$SERVER_BUNDLE_SHA256" > "$APP_RESOURCES/MyTermServerManifest.json"
 fi
 codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE"
 

@@ -1621,4 +1621,110 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertTrue(persisted.contains("carried-output"))
     }
 
+    func testAWriteThatChangesNothingLeavesTheStoreAlone() async throws {
+        let url = temporaryURL()
+        let store = try WorkspaceStore(persistenceURL: url)
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let directory = URL(fileURLWithPath: "/tmp/project", isDirectory: true)
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: directory
+        )
+        try store.flush()
+        let revision = store.viewRevision
+
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: directory
+        )
+
+        XCTAssertEqual(store.viewRevision, revision)
+        XCTAssertFalse(store.hasUnsavedChanges, "a repeated value has nothing to write")
+    }
+
+    func testARealChangeIsReportedToViewsAndMarksTheStoreUnsaved() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL())
+        let revision = store.viewRevision
+
+        try store.renameWorkspace(store.selectedWorkspaceID, title: "Renamed")
+
+        XCTAssertEqual(store.viewRevision, revision + 1)
+        XCTAssertTrue(store.hasUnsavedChanges)
+    }
+
+    func testRecentOutputIsSavedWithoutAskingViewsToRedraw() async throws {
+        let url = temporaryURL()
+        let store = try WorkspaceStore(persistenceURL: url, deferredFlushInterval: 0.05)
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let revision = store.viewRevision
+
+        try store.updateTerminalRecentText(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, recentText: "output-nobody-draws"
+        )
+
+        XCTAssertEqual(store.viewRevision, revision, "no view reads recent output")
+        XCTAssertTrue(store.hasUnsavedChanges)
+        let deadline = ContinuousClock().now.advanced(by: .seconds(10))
+        while store.hasUnsavedChanges, ContinuousClock().now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.hasUnsavedChanges)
+        XCTAssertTrue(try persistedText(url).contains("output-nobody-draws"))
+    }
+
+    func testRepeatingTheSameRecentOutputChangesNothing() throws {
+        let store = try WorkspaceStore(persistenceURL: temporaryURL(), deferredFlushInterval: 600)
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        try store.updateTerminalRecentText(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, recentText: "same"
+        )
+        try store.flush()
+
+        try store.updateTerminalRecentText(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, recentText: "same"
+        )
+
+        XCTAssertFalse(store.hasUnsavedChanges)
+    }
+
+    func testARepeatedReportRetriesASaveThatFailed() async throws {
+        let directory = try temporaryDirectory()
+        let url = directory.appendingPathComponent("workspace-state.json")
+        let store = try WorkspaceStore(persistenceURL: url, deferredFlushInterval: 0.05)
+        try store.flush()
+        let workspaceID = store.selectedWorkspaceID
+        let groupID = store.selectedWorkspace.focusedTabGroupID
+        let tabID = try XCTUnwrap(store.selectedWorkspace.selectedTabID)
+        let location = URL(fileURLWithPath: "/tmp/retry", isDirectory: true)
+        let failed = expectation(description: "the first write fails")
+        failed.assertForOverFulfill = false
+        store.onPersistenceFailure = { _ in failed.fulfill() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: location
+        )
+        await fulfillment(of: [failed], timeout: 10)
+        XCTAssertTrue(store.hasUnsavedChanges)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+        try store.updateTerminalWorkingDirectory(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, workingDirectory: location
+        )
+
+        let deadline = ContinuousClock().now.advanced(by: .seconds(10))
+        while store.hasUnsavedChanges, ContinuousClock().now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.hasUnsavedChanges)
+        XCTAssertTrue(try persistedText(url).contains("retry"))
+    }
 }

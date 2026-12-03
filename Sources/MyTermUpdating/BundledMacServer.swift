@@ -87,9 +87,38 @@ public struct BundledMacServer: Sendable {
         let restarted = restart.flatMap { record in
             record.owner == live?.owner && record.previous.matches(live?.frontend) ? record.previous : nil
         }
-        guard let generation = try restarted ?? selected() else { return nil }
+        guard let generation = try restarted ?? selected() else { return seedBaseline(paths, updater: updater) }
         try updater.verify(generation)
         return generation.executable
+    }
+
+    /// With nothing selected, a cold start would run the app's bare executable and ask macOS for
+    /// permissions as a hashed path. Stage and select the app's own verified release first so the
+    /// first server ever started already runs from the signed server bundle.
+    ///
+    /// Only a start with no server running qualifies: a live legacy server is replaced through the
+    /// update flow, which keeps its session owner. A failure falls back to the bundled executable,
+    /// because a terminal that starts without the stable identity beats one that does not start.
+    private func seedBaseline(_ paths: MacServerManager.Paths, updater: MacServerActivation) -> URL? {
+        let app = Bundle.main.bundleURL
+        do {
+            guard try MacServerProvenance.readManifest(app).serverBundleSHA256 != nil else { return nil }
+            let live = try updater.runtime.observe()
+            guard live.frontend == nil, live.owner == nil else { return nil }
+            try SessionHostSocket.prepareDirectory(location.namespace)
+            try SessionHostSocket.prepareDirectory(paths.root)
+            let lock = try MacServerFiles.lock(paths.root.appendingPathComponent("payload.lock"), owner: paths.owner.uid)
+            defer { close(lock) }
+            let payload = try MacServerProvenance.stageVerifiedPayload(from: app, into: paths.payloads)
+            let next = MacServerActivation.Generation(executable: payload.executable, manifest: payload.manifest)
+            try updater.verify(next)
+            try MacServerSupervisor.requireSessionOwner(next.executable, managedOwner: nil)
+            try updater.commit(next)
+            return next.executable
+        } catch {
+            MacServerProvenance.logCleanup("select the bundled server release for a cold start", path: app, error: error)
+            return nil
+        }
     }
 
     /// Recover on desktop startup even when no release check is due.
@@ -241,7 +270,9 @@ public struct BundledMacServer: Sendable {
                 MacServerProvenance.logCleanup("inspect obsolete local server payloads", path: paths.payloads, error: error)
             }
         }
-        if initial == nil, repair == nil, current == candidate.manifest,
+        // A release with a server bundle still replaces a legacy frontend: only the bundle
+        // gives macOS a stable identity to attribute privacy grants to.
+        if initial == nil, repair == nil, current == candidate.manifest, candidate.manifest.serverBundleSHA256 == nil,
            let frontend = live.frontend, supervisor.isLegacyBundledTool(frontend),
            try ApplicationUpdate.digest(frontend) == candidate.manifest.serverSHA256 {
             try updater.verify(next)
@@ -291,7 +322,9 @@ public struct BundledMacServer: Sendable {
             guard selected.channel == current.channel,
                   let installedVersion = AppVersion(current.version), let selectedVersion = AppVersion(selected.version),
                   installedVersion > selectedVersion || installedVersion == selectedVersion
-                    && (UInt64(current.build) ?? 0) > (UInt64(selected.build) ?? 0) else { return nil }
+                    && (UInt64(current.build) ?? 0) > (UInt64(selected.build) ?? 0)
+                    // The same release gaining its server bundle still has to switch the frontend.
+                    || current.addsServerBundle(to: selected) else { return nil }
             return try update(from: app, current: selected, channel: current.channel, automatic: true)
         }
         // Record a verified baseline for future cask upgrades. An older untracked live
@@ -299,7 +332,7 @@ public struct BundledMacServer: Sendable {
         let updater = try activation(paths())
         let live = try updater.runtime.observe()
         if let frontend = live.frontend {
-            guard try ApplicationUpdate.digest(frontend) == current.serverSHA256 else { return nil }
+            guard try ApplicationUpdate.digest(frontend) == current.serverDigest(for: frontend) else { return nil }
         } else if live.owner != nil {
             return nil
         }

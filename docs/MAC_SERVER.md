@@ -69,6 +69,16 @@ Homebrew activates Stable server releases against a recorded bundled-server base
 
 For a bundled workspace profile in a signed rehearsal, use the destination manager with `update-bundled --namespace "$workspace_profile" --current-app "$old_app" --source-app "$new_app"`. The workspace profile is the directory ending in `myterm/rust-terminal/workspaces`. Both apps must pass the production signature and notarization checks.
 
+## After a restart
+
+A restart ends every shell, and the session owner with them. The owner keeps each pane's launch settings in a private file in the instance's own state directory (`MYTERM_RESTORE_DIRECTORY`), so the next owner starts those shells again in their folders before any client connects. The file holds only harmless environment variables, never credentials, and is written with a fresh private temporary file and an atomic rename. A desktop install starts its server when MyTerm opens, or at login for an installation set to start at login. Closing a pane while the server is down leaves a marker in the restore directory that the next owner reads before restoring anything, and a recorded stop that the app sends on its next connection. Specs an earlier build saved beside the socket are moved to the durable directory the first time the owner starts with it.
+
+When MyTerm has recorded an agent conversation for a pane, the owner runs its resume command once, and only when all of these hold: the shell's startup integration has announced its first prompt, the shell is in the pane's folder, and the Mac has a usable network. It never types into a shell that gave no prompt signal. It prints a notice in the pane instead. Any typing in the pane, taking control, or clearing the saved command cancels a command that is still waiting, and a command is never typed while a program other than the shell is in front. A shell known to lack the startup integration, such as fish started without it or bash without its profile hook, gets a notice at once instead of a wait. A command that finished cleanly is remembered with the agent run it belonged to, so an app that did not hear the agent exit cannot put it back, while the person starting that conversation again is a new run. If the restored panes cannot be saved, the owner retries a few times, then tells clients the panes are unavailable (not missing) and keeps trying, so the app never starts a replacement for a conversation that is coming back. After two minutes offline the owner prints a notice and keeps waiting, and it gives up after 24 hours.
+
+The command runs through a small launcher script, read by /bin/sh, in the owner's own private directory under `/private/tmp`, whose name never needs quoting. The launcher moves into the saved folder, the command refuses to run if the shell's startup files moved it, and the launcher reports its exit status in a file, so no shell-specific syntax is typed. A launcher that dies or never starts counts as a failed attempt. A resume that exits non-zero within 30 seconds is retried after 5, 15 and 45 seconds, then left at a prompt with a notice. One that ran longer, or exited cleanly, is never retried, and a clean exit clears the saved command. A pane whose folder no longer exists is left to the app. Panes closed on purpose are forgotten, and saved panes unused for 30 days are dropped.
+
+An older server does not save panes. The app notices that the shell is gone and starts the replacement itself, running only the agent's resume command.
+
 ## Managed unattended setup
 
 Choose an existing non-root account that can access the workspace files. Verify and mount the DMG read-only as above. For administrator setup, run the manager from that verified mount. Keep the DMG mounted until setup completes.
@@ -140,3 +150,7 @@ bash script/test_homebrew_upgrade.sh --live-server \
 ```
 
 The test alters a copy of the candidate’s sealed manifest and checks that the signed updater rejects it. It then verifies that Homebrew starts the new frontend and keeps the original session owner running. This test runs the server without desktop clients or terminal sessions. Open `signed-live.log` in the printed temporary directory for the versions and PIDs. The Homebrew logs and any failure details are in the same directory. Omit `--live-server` to verify package replacement and state retention from the published legacy DMG.
+
+## Privacy permissions
+
+The server runs from `MyTerm Server.app`, so macOS attributes Accessibility, Screen Recording and Automation requests from its shells to the stable bundle identifier `com.gordonbeeming.myterm.local-terminal`. A grant made once survives server updates. Settings → Permissions asks the running server for these three, and shows "Unknown — restart required" while an older server is still running. See [the decision record](adr/0001-server-runs-from-a-signed-app-bundle.md).

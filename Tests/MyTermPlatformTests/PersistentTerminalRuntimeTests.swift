@@ -329,6 +329,198 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testClosingAPaneWhileTheServerIsDownRemembersToStopItWhenTheServerReturns() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let pane = UUID()
+        let backend = LocalRustWorkspaceBackend(namespace: namespace) { _ in throw LocalRustTerminalError.missingServer }
+        let selection = try backend.recordLaunch(paneID: pane, replacing: nil)
+
+        try await backend.stopExisting(paneID: pane)
+
+        XCTAssertNil(try backend.selection(paneID: pane))
+        let tombstone = namespace.appendingPathComponent("pending-stops/\(pane.uuidString).json")
+        XCTAssertEqual(try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                from: Data(contentsOf: tombstone)), selection,
+                       "a server that restores its saved panes would bring the closed pane back")
+        // Still down: the stop stays recorded.
+        await backend.completePendingStops()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tombstone.path))
+        // The next owner reads this before restoring, so the pane stays closed even if no client
+        // reconnects first.
+        let marker = namespace.resolvingSymlinksInPath().appendingPathComponent(
+            "restore-state/closed/" + withUnsafeBytes(of: selection.sessionID.uuid) {
+                $0.map { String(format: "%02x", $0) }.joined()
+            })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testTheAppTypesAFallbackResumeOnlyAfterTheServerDeclinesAndThePromptAppears() {
+        var either = DeferredResume(command: "claude --resume 'abc'")
+        XCTAssertNil(either.take())
+        either.serverCannotRun()
+        XCTAssertNil(either.take(), "the prompt has not appeared")
+        either.shellReady()
+        XCTAssertEqual(either.take(), "claude --resume 'abc'")
+        XCTAssertNil(either.take(), "once")
+
+        var promptFirst = DeferredResume(command: "x")
+        promptFirst.shellReady()
+        XCTAssertNil(promptFirst.take(), "the server may still be running it")
+        promptFirst.serverCannotRun()
+        XCTAssertEqual(promptFirst.take(), "x")
+    }
+
+    func testALateCompletionForAnOlderRunDoesNotEraseANewerOne() {
+        XCTAssertTrue(SwiftTermTerminalSession.completionStillApplies(
+            requestCommand: "claude --resume 'a'", requestRearm: "run-1",
+            currentCommand: "claude --resume 'a'", currentRearm: "run-1"))
+        XCTAssertFalse(SwiftTermTerminalSession.completionStillApplies(
+            requestCommand: "claude --resume 'a'", requestRearm: "run-1",
+            currentCommand: "claude --resume 'a'", currentRearm: "run-2"), "the same conversation, a newer run")
+        XCTAssertFalse(SwiftTermTerminalSession.completionStillApplies(
+            requestCommand: "claude --resume 'a'", requestRearm: "run-1",
+            currentCommand: "claude --resume 'b'", currentRearm: "run-3"))
+    }
+
+    @MainActor
+    func testCloseMarkersGoToTheServerThatOwnsThePane() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let installed = namespace.appendingPathComponent("installed-restore", isDirectory: true)
+        let route = LocalRustWorkspaceBackend.HandoffRoute.selected("/tmp/installed.sock")
+        let backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route,
+                                                selectedRestoreDirectory: installed) { _, _ in
+            throw LocalRustTerminalError.missingServer
+        }
+        let pane = UUID()
+        let selection = try backend.recordLaunch(paneID: pane, replacing: nil)
+
+        try await backend.stopExisting(paneID: pane)
+
+        let name = withUnsafeBytes(of: selection.sessionID.uuid) { $0.map { String(format: "%02x", $0) }.joined() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installed.appendingPathComponent("closed/" + name).path),
+                      "the installed server's owner reads its own directory")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: namespace.appendingPathComponent("restore-state/closed/" + name).path),
+            "not the bundled profile's")
+    }
+
+    func testAFallbackResumeFollowsTheSavedCommandWhileItWaits() {
+        var resume = DeferredResume(command: "claude --resume 'old'")
+        resume.serverCannotRun()
+        resume.shellReady()
+        // The setting went off before it could be typed.
+        resume.replace(command: nil)
+        XCTAssertNil(resume.take())
+
+        var changed = DeferredResume(command: "claude --resume 'old'")
+        changed.replace(command: "claude --resume 'new'")
+        changed.serverCannotRun()
+        changed.shellReady()
+        XCTAssertEqual(changed.take(), "claude --resume 'new'")
+    }
+
+    func testAFallbackResumeIsNotTypedIntoWhatAPersonHasStartedTyping() {
+        var late = DeferredResume(command: "claude --resume 'abc'")
+        late.shellReady()
+        late.userTyped()
+        late.serverCannotRun()
+        XCTAssertNil(late.take(), "it would land in their input")
+        XCTAssertEqual(late.takePreempted(), "claude --resume 'abc'", "it is shown to them instead")
+        XCTAssertNil(late.takePreempted())
+
+        var nothingPending = DeferredResume()
+        nothingPending.userTyped()
+        nothingPending.serverCannotRun()
+        XCTAssertNil(nothingPending.takePreempted())
+    }
+
+    func testAFallbackResumeIsNeverTypedWhenTheShellIntegrationFailedOrNeverReports() {
+        var failed = DeferredResume(command: "x")
+        failed.block()
+        failed.serverCannotRun()
+        failed.shellReady()
+        XCTAssertNil(failed.take())
+
+        var silent = DeferredResume(command: "x")
+        silent.serverCannotRun()
+        XCTAssertNil(silent.take(), "no prompt ever announced, so nothing is typed")
+    }
+
+    private final class Outage: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ongoing = true
+        var isOngoing: Bool { lock.withLock { ongoing } }
+        func end() { lock.withLock { ongoing = false } }
+    }
+
+    @MainActor
+    func testAShellLostWhileReconnectingIsReplacedWithoutAClick() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let identifier = UUID()
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+        let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
+        try JSONEncoder().encode(selection).write(to: selectionFile)
+        let outage = Outage()
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            if outage.isOngoing { throw LocalRustTerminalError.frontendUnavailable }
+            if starting { throw LocalRustTerminalError.server("Test reached the new-shell launch") }
+            throw LocalRustTerminalError.missingServer
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, continuityIdentifier: identifier
+        )) as? SwiftTermTerminalSession)
+        let unavailable = expectation(description: "the outage leaves the pane to reattach")
+        let relaunched = expectation(description: "the lost shell is replaced without a click")
+        session.onEvent = { event in
+            guard case .failed(let failure) = event else { return }
+            if failure.localizedDescription == LocalRustTerminalError.frontendUnavailable.localizedDescription {
+                unavailable.fulfill()
+            } else if failure.localizedDescription == "Test reached the new-shell launch" {
+                relaunched.fulfill()
+            }
+        }
+        try session.start()
+        await fulfillment(of: [unavailable], timeout: 6)
+        XCTAssertEqual(session.rustRecovery?.action, .reattach)
+
+        // The server is back, and the shell it held is gone: the app starts the replacement itself.
+        outage.end()
+        session.performRustRecoveryAction()
+        await fulfillment(of: [relaunched], timeout: 6)
+
+        let replacement = try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                   from: Data(contentsOf: selectionFile))
+        XCTAssertNotEqual(replacement.sessionID, selection.sessionID)
+        XCTAssertEqual(replacement.clientID, selection.clientID)
+    }
+
+    func testARestartedShellRunsOnlyTheAgentResumeCommandInItsFolder() {
+        let original = TerminalSessionConfiguration(
+            workingDirectory: URL(fileURLWithPath: "/tmp/pane", isDirectory: true),
+            initialCommand: "npm run dev", environment: ["A": "1"], continuityIdentifier: UUID())
+        let agentFolder = URL(fileURLWithPath: "/tmp/agent", isDirectory: true)
+
+        let restarted = original.restarting(running: "claude --resume 'abc'", in: agentFolder)
+
+        XCTAssertEqual(restarted.initialCommand, "claude --resume 'abc'")
+        XCTAssertEqual(restarted.workingDirectory, agentFolder.standardizedFileURL)
+        XCTAssertEqual(restarted.environment, original.environment)
+        XCTAssertEqual(restarted.continuityIdentifier, original.continuityIdentifier)
+        XCTAssertNil(original.restarting(running: nil, in: nil).initialCommand,
+                     "a pane with no conversation must not repeat the user's own startup command")
+        XCTAssertEqual(original.restarting(running: nil, in: nil).workingDirectory, original.workingDirectory)
+    }
+
+    @MainActor
     func testRustStartupTriesTheSavedShellAndRetryDoesNotReplaceAMissingSelection() async throws {
         let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
