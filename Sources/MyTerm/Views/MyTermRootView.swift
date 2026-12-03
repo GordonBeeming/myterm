@@ -536,6 +536,10 @@ private struct WorkspaceSidebar: View {
             // The drag ending anywhere, including a cancel over the terminal, closes the preview.
             if item == nil { setDropPreview(nil) }
         }
+        .task(id: activeDragItem) {
+            guard activeDragItem != nil else { return }
+            await endDragOnceReleased()
+        }
         .safeAreaInset(edge: .bottom) {
             HStack(spacing: 10) {
                 Menu {
@@ -639,6 +643,21 @@ private struct WorkspaceSidebar: View {
                 .equatable()
                 .tag(workspace.id)
             }
+        }
+    }
+
+    /// A drop on a row ends the drag itself, but a drop anywhere else, or a cancel, tells no row,
+    /// and the source row would stay dimmed. Once the button has been up long enough for any drop to
+    /// have been delivered, the drag is over. A drop arrives within milliseconds of the release and
+    /// clears the drag, which cancels this task first.
+    private func endDragOnceReleased() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard NSEvent.pressedMouseButtons & 1 == 0 else { continue }
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, NSEvent.pressedMouseButtons & 1 == 0 else { continue }
+            activeDragItem = nil
+            return
         }
     }
 
@@ -757,14 +776,6 @@ private enum SidebarRowMetrics {
     static let selectionCornerRadius: CGFloat = 5
 
     static let filedWorkspaceIndent = disclosureWidth + disclosureSpacing + folderIconWidth + disclosureSpacing
-}
-
-/// A drag dropped outside the sidebar, or cancelled, tells no row that it ended, and would leave its
-/// source row dimmed. Once the pointer is over a row again with no button held, that drag is over.
-@MainActor
-private func endFinishedSidebarDrag(_ activeDragItem: Binding<SidebarDragItem?>) {
-    guard activeDragItem.wrappedValue != nil, NSEvent.pressedMouseButtons & 1 == 0 else { return }
-    activeDragItem.wrappedValue = nil
 }
 
 private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
@@ -889,10 +900,7 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
         // The drag wrapper covers the whole row and keeps its clicks from reaching the List's
         // selection, so the row selects on its own tap.
         .simultaneousGesture(TapGesture().onEnded(selectWorkspace))
-        .onHover { hovering in
-            isHovering = hovering
-            endFinishedSidebarDrag($activeDragItem)
-        }
+        .onHover { isHovering = $0 }
         .middleClickTarget(workspace.id)
         .contextMenu {
             Button("Workspace Settings…", systemImage: "gearshape") {
@@ -1114,10 +1122,7 @@ private struct WorkspaceFolderRow: View {
         // Keep the final interaction shape outside drag/drop's AppKit wrappers so the entire
         // folder row stays a target for hover and the context menu.
         .contentShape(.interaction, Rectangle())
-        .onHover { hovering in
-            isHovering = hovering
-            endFinishedSidebarDrag($activeDragItem)
-        }
+        .onHover { isHovering = $0 }
         .contextMenu {
             Button("Folder Settings…", systemImage: "gearshape") {
                 model.prepareSettings(for: .folder(folder.id))
