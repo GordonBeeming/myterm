@@ -519,6 +519,10 @@ private struct WorkspaceSidebar: View {
                     dropSession: session
                 )
                 .equatable()
+                // List selection reads the tag on the ForEach's direct child, which `.equatable()`
+                // makes the wrapper. A tag only inside the row is invisible to it and clicks select
+                // nothing.
+                .tag(workspace.id)
             }
         }
         .listStyle(.sidebar)
@@ -632,6 +636,7 @@ private struct WorkspaceSidebar: View {
                     dropSession: dropSession
                 )
                 .equatable()
+                .tag(workspace.id)
             }
         }
     }

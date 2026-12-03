@@ -350,6 +350,8 @@ final class LocalRustTerminalConnection: Sendable {
     private struct WriteBudget {
         var bytes = 0
         var requests = 0
+        /// Input writes queued or still being written to the socket.
+        var inputInFlight = 0
         var unacknowledgedInput = false
     }
 
@@ -742,7 +744,10 @@ final class LocalRustTerminalConnection: Sendable {
             guard budget.requests < 64, size <= Self.maximumQueuedInputBytes - budget.bytes else { return false }
             budget.requests += 1
             budget.bytes += size
-            if input { budget.unacknowledgedInput = true }
+            if input {
+                budget.inputInFlight += 1
+                budget.unacknowledgedInput = true
+            }
             return true
         }
         guard reserved else { return false }
@@ -751,6 +756,7 @@ final class LocalRustTerminalConnection: Sendable {
                 self.writeBudget.withLock { budget in
                     budget.requests -= 1
                     budget.bytes -= size
+                    if input { budget.inputInFlight -= 1 }
                 }
             }
             do { try write(self) }
@@ -791,6 +797,13 @@ final class LocalRustTerminalConnection: Sendable {
             try clearTimeout(SO_RCVTIMEO)
             return .ready(serverPID: serverPID, shellPID: shellPID)
         case .output where !expectingReady:
+            // The protocol has no input acknowledgement. Output that arrives once every input write
+            // has left this process shows the frontend kept serving the pane after taking that
+            // input, so a later disconnect has nothing of the user's left in doubt. Without this the
+            // flag stayed set from the first keystroke, and every reconnect warned about lost input.
+            writeBudget.withLock { budget in
+                if budget.inputInFlight == 0 { budget.unacknowledgedInput = false }
+            }
             return .output(payload)
         case .ended:
             throw LocalRustTerminalError.server(String(decoding: payload, as: UTF8.self))
