@@ -108,6 +108,7 @@ pub struct Server {
     /// Saved panes that could not be restored yet. Clients are told to wait, not that the shell
     /// is gone, so none of them starts a replacement for a conversation that will return.
     unavailable: std::collections::HashSet<Identifier>,
+    session_limit: usize,
     restore_retry_at: Option<Instant>,
     run_directory: Option<std::path::PathBuf>,
 }
@@ -166,9 +167,16 @@ impl Server {
             network_available: Box::new(restore::network_available),
             network_checked: None,
             unavailable: std::collections::HashSet::new(),
+            session_limit: MAX_SESSIONS,
             restore_retry_at: None,
             run_directory: None,
         })
+    }
+
+    #[cfg(test)]
+    pub fn with_session_limit(mut self, limit: usize) -> Self {
+        self.session_limit = limit;
+        self
     }
 
     #[cfg(test)]
@@ -266,8 +274,23 @@ impl Server {
         // Specs that are expired or cannot start are dropped by the rewrite that follows.
         restore.dirty = true;
         let mut restored = Vec::new();
+        let mut waiting_for_room = Vec::new();
         for spec in specs {
             let id = spec.session().ok();
+            // A pane that has to wait for room is neither dropped from the saved state nor
+            // reported missing, and the retry stays armed until it has had its turn.
+            if let Some(id) = id {
+                let startable = !spec.is_expired()
+                    && !self.sessions.contains_key(&id)
+                    && !self.used_identifiers.contains_key(&id);
+                if startable && self.sessions.len() + self.stopping_shells.len() >= self.session_limit {
+                    waiting_for_room.push(id);
+                    if let Some(restore) = &mut self.restore {
+                        restore.saved.insert(id, spec);
+                    }
+                    continue;
+                }
+            }
             // A shell that was already live, such as a pane opened since the last attempt, is not
             // this attempt's to stop or to roll back.
             let existed = id.is_some_and(|id| self.sessions.contains_key(&id));
@@ -283,8 +306,9 @@ impl Server {
         // waiting here.
         match self.persist_now() {
             Ok(()) => {
-                self.unavailable.clear();
-                self.restore_retry_at = None;
+                self.unavailable = waiting_for_room.iter().copied().collect();
+                self.restore_retry_at = (!waiting_for_room.is_empty())
+                    .then(|| Instant::now() + self.restore_timing.restore_retry);
                 if let Some(restore) = &self.restore {
                     restore.store.remove_closed(&closed);
                     if migrated {
@@ -357,7 +381,7 @@ impl Server {
         {
             return Ok(());
         }
-        if self.sessions.len() + self.stopping_shells.len() >= MAX_SESSIONS {
+        if self.sessions.len() + self.stopping_shells.len() >= self.session_limit {
             return Err(io::Error::other("Local terminal session limit reached"));
         }
         let Some(options) = spec.restart_options()? else {
@@ -603,30 +627,24 @@ impl Server {
             client.end("Terminal restore saved");
             return Ok(());
         }
+        // Everything this request changes is undone if it cannot be saved, so a request the client
+        // was told failed leaves nothing behind for the periodic writer to persist later.
+        let backup = spec.clone();
+        let previous_revision = session.restore_revision;
         session.restore_revision = settings.revision;
         if spec.already_completed(settings.command.as_deref(), settings.rearm.as_deref()) {
             // This command already ran to a clean finish, and the client may not have heard.
-            // Saying so lets it drop the conversation instead of putting the command back.
+            // The reply says it is on disk, so it is made so first.
+            self.persist_now()?;
             client.end("Terminal restore completed");
             return Ok(());
         }
-        if spec.command() != settings.command.as_deref() {
-            session.cancel_injection_buffer();
-            if let Some(run) = &mut session.restore_run {
-                // Nothing more is typed for the old command, but an agent it already started
-                // keeps being tracked.
-                run.cancel();
-                if run.is_finished() {
-                    session.restore_run = None;
-                }
-            }
-        }
+        let command_changed = spec.command() != settings.command.as_deref();
         let command = settings.command.clone();
-        let rearm = settings.rearm.clone();
         spec.set_restore(settings.command, settings.directory, settings.rearm);
         restore.dirty = true;
-        // Staged: the run is armed only once the request is on disk, so a failed save cannot
-        // leave something that types into the shell for a request the client was told failed.
+        // Staged: the run is armed only once the request is on disk. It carries the identity the
+        // saved command now has, which a request without one inherits from the earlier save.
         let mut staged = None;
         if let (true, Some(command)) = (settings.run, command) {
             // A person already working in the pane has moved on from where this would type.
@@ -634,15 +652,37 @@ impl Server {
                 let missing = spec.missing_integration(self.shell.executable());
                 staged = Some(
                     RestoreRun::new(command, spec.expected_directory(), hex_token(&attachment.session))
-                        .with_rearm(rearm)
+                        .with_rearm(spec.command_rearm())
                         .without_integration(missing),
                 );
             }
         }
-        self.persist_now()?;
-        if let (Some(run), Some(session)) = (staged, self.sessions.get_mut(&attachment.session)) {
-            session.restore_ran = true;
-            session.restore_run = Some(run);
+        if let Err(error) = self.persist_now() {
+            if let Some(restore) = &mut self.restore {
+                restore.saved.insert(attachment.session, backup);
+                restore.dirty = true;
+            }
+            if let Some(session) = self.sessions.get_mut(&attachment.session) {
+                session.restore_revision = previous_revision;
+            }
+            return Err(error);
+        }
+        if let Some(session) = self.sessions.get_mut(&attachment.session) {
+            if command_changed {
+                session.cancel_injection_buffer();
+                if let Some(run) = &mut session.restore_run {
+                    // Nothing more is typed for the old command, but an agent it already started
+                    // keeps being tracked.
+                    run.cancel();
+                    if run.is_finished() {
+                        session.restore_run = None;
+                    }
+                }
+            }
+            if let Some(run) = staged {
+                session.restore_ran = true;
+                session.restore_run = Some(run);
+            }
         }
         client.end("Terminal restore saved");
         Ok(())
@@ -1031,7 +1071,7 @@ impl Server {
                     "This terminal session identifier has already ended",
                 ));
             }
-            if self.sessions.len() + self.stopping_shells.len() >= MAX_SESSIONS {
+            if self.sessions.len() + self.stopping_shells.len() >= self.session_limit {
                 return Err(io::Error::other("Local terminal session limit reached"));
             }
             if self.used_identifiers.len() >= MAX_USED_IDENTIFIERS {

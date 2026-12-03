@@ -410,6 +410,21 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
             "not the bundled profile's")
     }
 
+    func testAFallbackResumeFollowsTheSavedCommandWhileItWaits() {
+        var resume = DeferredResume(command: "claude --resume 'old'")
+        resume.serverCannotRun()
+        resume.shellReady()
+        // The setting went off before it could be typed.
+        resume.replace(command: nil)
+        XCTAssertNil(resume.take())
+
+        var changed = DeferredResume(command: "claude --resume 'old'")
+        changed.replace(command: "claude --resume 'new'")
+        changed.serverCannotRun()
+        changed.shellReady()
+        XCTAssertEqual(changed.take(), "claude --resume 'new'")
+    }
+
     func testAFallbackResumeIsNeverTypedWhenTheShellIntegrationFailedOrNeverReports() {
         var failed = DeferredResume(command: "x")
         failed.block()

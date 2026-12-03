@@ -30,7 +30,8 @@ extension AppModel {
         workspaceID: WorkspaceID,
         tabGroupID: TabGroupID,
         tabID: TabID,
-        sessionID: TerminalSessionID
+        sessionID: TerminalSessionID,
+        isRestoration: Bool = false
     ) {
         guard let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?
             .terminalSession, terminal.id == sessionID else { return }
@@ -77,8 +78,10 @@ extension AppModel {
         let sameConversation = handle.map { handle in
             terminal.agentSession?.agent == handle.agent && terminal.agentSession?.sessionID == handle.sessionID
         } ?? false
-        let startsARun = handle != nil && (report.activity == .ready || agentRunIDs[tabID] == nil
-            || !sameConversation)
+        // A report replayed from a saved screen is not a run starting: after a relaunch it would
+        // name a run the server may already have seen finish, and bring it back.
+        let startsARun = handle != nil && !isRestoration && (report.activity == .ready
+            || agentRunIDs[tabID] == nil || !sameConversation)
         if startsARun { agentRunIDs[tabID] = UUID().uuidString }
         updateAgentSession(
             handle,

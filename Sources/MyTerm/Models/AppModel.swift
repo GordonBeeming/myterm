@@ -3186,7 +3186,8 @@ final class AppModel {
                 workspaceID: workspaceID,
                 tabGroupID: tabGroupID,
                 tabID: tabID,
-                sessionID: sessionID
+                sessionID: sessionID,
+                isRestoration: isRestoration
             )
             recordAgentPresence(
                 report,

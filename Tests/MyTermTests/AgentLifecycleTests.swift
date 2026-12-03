@@ -692,14 +692,31 @@ final class AgentLifecycleTests: XCTestCase {
         let fixture = try makeFixture(isActive: false)
         fixture.session.activeForegroundProcessName = "claude"
         fixture.emit(.ready, session: "abc")
+        fixture.emit(.working, session: "abc")
+        fixture.emit(.finished, session: "abc")
         let first = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
 
-        // The person rejoins before the app heard the first run end: same handle, new SessionStart.
+        // The person rejoins before the app heard the first run end: same handle, and a new
+        // SessionStart after that run's last turn. (An identical report straight after the first
+        // is a repeat, and the filter drops it before it can name a run.)
         fixture.emit(.ready, session: "abc")
 
         let second = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
         XCTAssertNotEqual(first, second)
         XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+    }
+
+    func testAReportReplayedFromASavedScreenDoesNotNameANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+
+        // After a relaunch the saved screen replays the agent's last report.
+        fixture.session.emit(.restoredAgentActivity(AgentActivityReport(
+            agent: "claude", activity: .working, sessionID: "abc")))
+
+        XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
+        let last = try XCTUnwrap(fixture.session.rearmIDs.last)
+        XCTAssertNil(last, "no run id, so a finished run on the server is not re-armed")
     }
 
     func testFillingInTheFolderOfARunDoesNotStartANewRun() throws {
