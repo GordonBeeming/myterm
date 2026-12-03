@@ -706,6 +706,20 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.session.restoreCommands.last?.command, "claude --resume 'abc'")
     }
 
+    func testACompactionStartMidTurnDoesNotNameANewRun() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.ready, session: "abc")
+        fixture.emit(.working, session: "abc")
+        let run = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+
+        // The agent compacts its context in the middle of the turn and reports a SessionStart for
+        // the conversation it is already in.
+        fixture.emit(.ready, session: "abc")
+
+        XCTAssertEqual(Set(fixture.session.rearmIDs.compactMap { $0 }), [run])
+    }
+
     func testAReportReplayedFromASavedScreenDoesNotNameANewRun() throws {
         let fixture = try makeFixture(isActive: false)
         fixture.session.activeForegroundProcessName = "claude"

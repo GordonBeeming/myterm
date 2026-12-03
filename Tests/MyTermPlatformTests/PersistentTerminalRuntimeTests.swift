@@ -425,6 +425,21 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertEqual(changed.take(), "claude --resume 'new'")
     }
 
+    func testAFallbackResumeIsNotTypedIntoWhatAPersonHasStartedTyping() {
+        var late = DeferredResume(command: "claude --resume 'abc'")
+        late.shellReady()
+        late.userTyped()
+        late.serverCannotRun()
+        XCTAssertNil(late.take(), "it would land in their input")
+        XCTAssertEqual(late.takePreempted(), "claude --resume 'abc'", "it is shown to them instead")
+        XCTAssertNil(late.takePreempted())
+
+        var nothingPending = DeferredResume()
+        nothingPending.userTyped()
+        nothingPending.serverCannotRun()
+        XCTAssertNil(nothingPending.takePreempted())
+    }
+
     func testAFallbackResumeIsNeverTypedWhenTheShellIntegrationFailedOrNeverReports() {
         var failed = DeferredResume(command: "x")
         failed.block()

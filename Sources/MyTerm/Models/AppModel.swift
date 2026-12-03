@@ -3174,6 +3174,8 @@ final class AppModel {
                 return
             }
             report = accepted
+            // Read before the report is recorded, which would show it.
+            let turnMayBeActive = agentAttention[tabID] == .working || agentAttention[tabID] == .awaitingInput
             recordAgentActivity(
                 report,
                 workspaceID: workspaceID,
@@ -3187,7 +3189,8 @@ final class AppModel {
                 tabGroupID: tabGroupID,
                 tabID: tabID,
                 sessionID: sessionID,
-                isRestoration: isRestoration
+                isRestoration: isRestoration,
+                turnMayBeActive: turnMayBeActive
             )
             recordAgentPresence(
                 report,

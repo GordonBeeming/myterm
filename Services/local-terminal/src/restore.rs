@@ -254,11 +254,23 @@ fn first_generation() -> u64 {
 
 pub(crate) struct RestoreStore {
     path: PathBuf,
+    /// Makes the next reads fail, so a read error can be tested at the moment it matters.
+    #[cfg(test)]
+    fail_loads: std::cell::Cell<u32>,
 }
 
 impl RestoreStore {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            #[cfg(test)]
+            fail_loads: std::cell::Cell::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_loads(&self, count: u32) {
+        self.fail_loads.set(count);
     }
 
     pub(crate) fn exists(&self) -> bool {
@@ -270,6 +282,11 @@ impl RestoreStore {
     }
 
     pub(crate) fn load(&self) -> io::Result<(u64, Vec<SavedSession>)> {
+        #[cfg(test)]
+        if self.fail_loads.get() > 0 {
+            self.fail_loads.set(self.fail_loads.get() - 1);
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected read failure"));
+        }
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
