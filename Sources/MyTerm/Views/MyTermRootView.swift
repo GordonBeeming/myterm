@@ -527,6 +527,7 @@ private struct WorkspaceSidebar: View {
         }
         .listStyle(.sidebar)
         .onMiddleClickTarget(perform: model.deleteWorkspace)
+        .onDoubleClickTarget(perform: toggleFolderExpansion)
         .scrollContentBackground(.hidden)
         .background(Theme.sidebarGround)
         .environment(\.defaultMinListRowHeight, SidebarRowMetrics.rowHeight)
@@ -641,6 +642,11 @@ private struct WorkspaceSidebar: View {
         }
     }
 
+    private func toggleFolderExpansion(_ folderID: WorkspaceFolderID) {
+        guard let folder = model.folders.first(where: { $0.id == folderID }) else { return }
+        model.setFolderExpanded(folderID, isExpanded: !folder.isExpanded)
+    }
+
     private func setDropPreview(_ preview: SidebarDropPreview?) {
         pendingPreviewClose = nil
         guard dropPreview != preview else { return }
@@ -753,6 +759,14 @@ private enum SidebarRowMetrics {
     static let filedWorkspaceIndent = disclosureWidth + disclosureSpacing + folderIconWidth + disclosureSpacing
 }
 
+/// A drag dropped outside the sidebar, or cancelled, tells no row that it ended, and would leave its
+/// source row dimmed. Once the pointer is over a row again with no button held, that drag is over.
+@MainActor
+private func endFinishedSidebarDrag(_ activeDragItem: Binding<SidebarDragItem?>) {
+    guard activeDragItem.wrappedValue != nil, NSEvent.pressedMouseButtons & 1 == 0 else { return }
+    activeDragItem.wrappedValue = nil
+}
+
 private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
     let model: AppModel
     let row: SidebarWorkspaceRowModel
@@ -845,14 +859,10 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
         .listRowBackground(Color.clear)
         .tag(workspace.id)
         .accessibilityLabel(accessibilityLabel)
-        .draggable(SidebarDragItem.workspace(workspace.id)) {
+        // Without a shape the drag and drop only reach drawn content, never the gaps between it.
+        .contentShape(Rectangle())
+        .draggable(beginDrag()) {
             Text(workspace.displayTitle)
-                .onAppear { activeDragItem = .workspace(workspace.id) }
-                .onDisappear {
-                    if activeDragItem == .workspace(workspace.id) {
-                        activeDragItem = nil
-                    }
-                }
         }
         .onDrop(of: [.mytermSidebarItem], delegate: dropDelegate)
         // The List draws selection. Keep hover separate from the workspace's own tint.
@@ -876,7 +886,13 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
         // Drag and drop wraps the row in AppKit interaction views. Keep the final hit shape outside
         // those wrappers so every visible part of the row still participates in List selection.
         .contentShape(.interaction, Rectangle())
-        .onHover { isHovering = $0 }
+        // The drag wrapper covers the whole row and keeps its clicks from reaching the List's
+        // selection, so the row selects on its own tap.
+        .simultaneousGesture(TapGesture().onEnded(selectWorkspace))
+        .onHover { hovering in
+            isHovering = hovering
+            endFinishedSidebarDrag($activeDragItem)
+        }
         .middleClickTarget(workspace.id)
         .contextMenu {
             Button("Workspace Settings…", systemImage: "gearshape") {
@@ -976,6 +992,20 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
         model.deleteWorkspace(workspace.id)
     }
 
+    /// The payload is built once per drag, as it starts. The preview can't mark the drag: SwiftUI
+    /// keeps a row's preview after its first drag, so its `onAppear` never runs again and every
+    /// later drag of the row would go unrecognised and be refused.
+    private func beginDrag() -> SidebarDragItem {
+        let item = SidebarDragItem.workspace(workspace.id)
+        activeDragItem = item
+        return item
+    }
+
+    private func selectWorkspace() {
+        guard model.store.selectedWorkspaceID != workspace.id else { return }
+        model.selectWorkspace(workspace.id)
+    }
+
     private var workspaceBackgroundColor: Color {
         guard let color = workspace.color else { return .clear }
         return color.swiftUIColor.opacity(isSelected ? 0.30 : 0.18)
@@ -1048,32 +1078,30 @@ private struct WorkspaceFolderRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel(folder.isExpanded ? "Collapse \(folder.title)" : "Expand \(folder.title)")
 
-            Image(systemName: "folder.fill")
-                .foregroundStyle(folder.color.swiftUIColor)
-                .frame(width: SidebarRowMetrics.folderIconWidth)
-            Text(folder.title)
-                .font(Theme.Font.ui(13, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-            Text("\(workspaceCount)")
-                .font(Theme.Font.ui(11, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(Theme.textTertiary)
-                .fixedSize()
-                .accessibilityLabel("Workspaces: \(workspaceCount)")
+            HStack(spacing: SidebarRowMetrics.disclosureSpacing) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(folder.color.swiftUIColor)
+                    .frame(width: SidebarRowMetrics.folderIconWidth)
+                Text(folder.title)
+                    .font(Theme.Font.ui(13, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Text("\(workspaceCount)")
+                    .font(Theme.Font.ui(11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize()
+                    .accessibilityLabel("Workspaces: \(workspaceCount)")
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            // Everything but the chevron, whose own clicks already toggle the folder.
+            .doubleClickTarget(folder.id)
         }
         .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
-        .onTapGesture(count: 2) {
-            toggleExpansion()
-        }
-        .draggable(SidebarDragItem.folder(folder.id)) {
+        // Without a shape the drag and drop only reach drawn content, never the gaps between it.
+        .contentShape(Rectangle())
+        .draggable(beginDrag()) {
             Label(folder.title, systemImage: "folder.fill")
-                .onAppear { activeDragItem = .folder(folder.id) }
-                .onDisappear {
-                    if activeDragItem == .folder(folder.id) {
-                        activeDragItem = nil
-                    }
-                }
         }
         .onDrop(of: [.mytermSidebarItem], delegate: dropDelegate)
         .background(
@@ -1084,9 +1112,12 @@ private struct WorkspaceFolderRow: View {
         .opacity(isDragSource ? 0.4 : 1)
         .captureSidebarRenderedHeight($renderedRowHeight)
         // Keep the final interaction shape outside drag/drop's AppKit wrappers so the entire
-        // folder row remains available to double-click and expand or collapse.
+        // folder row stays a target for hover and the context menu.
         .contentShape(.interaction, Rectangle())
-        .onHover { isHovering = $0 }
+        .onHover { hovering in
+            isHovering = hovering
+            endFinishedSidebarDrag($activeDragItem)
+        }
         .contextMenu {
             Button("Folder Settings…", systemImage: "gearshape") {
                 model.prepareSettings(for: .folder(folder.id))
@@ -1180,6 +1211,13 @@ private struct WorkspaceFolderRow: View {
         model.moveWorkspace(sourceID, to: folder.id)
         activeDragItem = nil
         return true
+    }
+
+    /// Built as the drag starts; see the workspace row for why the preview can't mark it.
+    private func beginDrag() -> SidebarDragItem {
+        let item = SidebarDragItem.folder(folder.id)
+        activeDragItem = item
+        return item
     }
 
     private func toggleExpansion() {

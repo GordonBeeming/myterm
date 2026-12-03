@@ -6,6 +6,31 @@ import XCTest
 
 @MainActor
 final class InteractionBehaviorTests: XCTestCase {
+    func testDoubleClickRequiresSecondClickInSameWindowAndBounds() {
+        let bounds = NSRect(x: 0, y: 0, width: 280, height: 400)
+        let inside = NSPoint(x: 120, y: 12)
+
+        XCTAssertTrue(DoubleClickInteraction.isDoubleClick(
+            clickCount: 2, eventWindowNumber: 7, viewWindowNumber: 7, locationInView: inside, viewBounds: bounds
+        ))
+        XCTAssertFalse(DoubleClickInteraction.isDoubleClick(
+            clickCount: 1, eventWindowNumber: 7, viewWindowNumber: 7, locationInView: inside, viewBounds: bounds
+        ))
+        XCTAssertFalse(DoubleClickInteraction.isDoubleClick(
+            clickCount: 3, eventWindowNumber: 7, viewWindowNumber: 7, locationInView: inside, viewBounds: bounds
+        ))
+        XCTAssertFalse(DoubleClickInteraction.isDoubleClick(
+            clickCount: 2, eventWindowNumber: 7, viewWindowNumber: 8, locationInView: inside, viewBounds: bounds
+        ))
+        XCTAssertFalse(DoubleClickInteraction.isDoubleClick(
+            clickCount: 2, eventWindowNumber: 7, viewWindowNumber: nil, locationInView: inside, viewBounds: bounds
+        ))
+        XCTAssertFalse(DoubleClickInteraction.isDoubleClick(
+            clickCount: 2, eventWindowNumber: 7, viewWindowNumber: 7,
+            locationInView: NSPoint(x: 300, y: 12), viewBounds: bounds
+        ))
+    }
+
     func testMiddleClickRequiresExactButtonWindowAndBoundsHit() {
         let bounds = NSRect(x: 0, y: 0, width: 136, height: 26)
 
