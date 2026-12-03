@@ -31,7 +31,8 @@ extension AppModel {
         tabGroupID: TabGroupID,
         tabID: TabID,
         sessionID: TerminalSessionID,
-        isRestoration: Bool = false
+        isRestoration: Bool = false,
+        turnMayBeActive: Bool = false
     ) {
         guard let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?
             .terminalSession, terminal.id == sessionID else { return }
@@ -80,7 +81,12 @@ extension AppModel {
         } ?? false
         // A report replayed from a saved screen is not a run starting: after a relaunch it would
         // name a run the server may already have seen finish, and bring it back.
-        let startsARun = handle != nil && !isRestoration && (report.activity == .ready
+        //
+        // A SessionStart for the conversation the pane already holds, while a turn may be running,
+        // is the agent compacting its context, not a new run: the hook does not say which, so a
+        // turn in progress is taken as the sign. A real rejoin comes after the last turn ended.
+        let compacting = sameConversation && turnMayBeActive
+        let startsARun = handle != nil && !isRestoration && ((report.activity == .ready && !compacting)
             || agentRunIDs[tabID] == nil || !sameConversation)
         if startsARun { agentRunIDs[tabID] = UUID().uuidString }
         updateAgentSession(

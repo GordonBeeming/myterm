@@ -174,6 +174,13 @@ impl Server {
     }
 
     #[cfg(test)]
+    pub fn fail_next_restore_loads(&self, count: u32) {
+        if let Some(restore) = &self.restore {
+            restore.store.fail_next_loads(count);
+        }
+    }
+
+    #[cfg(test)]
     pub fn with_session_limit(mut self, limit: usize) -> Self {
         self.session_limit = limit;
         self
@@ -239,8 +246,14 @@ impl Server {
             Ok(loaded) => loaded,
             Err(error) => {
                 eprintln!("Could not read saved terminal sessions: {error}");
-                if let Err(error) = restore.store.quarantine() {
-                    eprintln!("Could not set aside unreadable terminal restore state: {error}");
+                if self.unavailable.is_empty() {
+                    if let Err(error) = restore.store.quarantine() {
+                        eprintln!("Could not set aside unreadable terminal restore state: {error}");
+                    }
+                } else {
+                    // Panes are waiting on this file. Setting it aside would lose them, so the
+                    // read is tried again, and they stay unavailable meanwhile.
+                    self.restore_retry_at = Some(Instant::now() + self.restore_timing.restore_retry);
                 }
                 return;
             }
@@ -268,6 +281,15 @@ impl Server {
         for id in &closed {
             restore.saved.remove(id);
             self.unavailable.remove(id);
+        }
+        // Whatever this attempt does not start or keep waiting is dropped, so a pane that expired
+        // while it waited cannot be written back from an earlier attempt's copy.
+        for spec in &specs {
+            if let Ok(id) = spec.session() {
+                if !self.sessions.contains_key(&id) {
+                    restore.saved.remove(&id);
+                }
+            }
         }
         // What was on disk, kept so a restore that cannot be saved leaves it exactly as it was.
         let originals = specs.clone();
@@ -630,12 +652,13 @@ impl Server {
         // Everything this request changes is undone if it cannot be saved, so a request the client
         // was told failed leaves nothing behind for the periodic writer to persist later.
         let backup = spec.clone();
-        let previous_revision = session.restore_revision;
-        session.restore_revision = settings.revision;
         if spec.already_completed(settings.command.as_deref(), settings.rearm.as_deref()) {
             // This command already ran to a clean finish, and the client may not have heard.
             // The reply says it is on disk, so it is made so first.
             self.persist_now()?;
+            if let Some(session) = self.sessions.get_mut(&attachment.session) {
+                session.restore_revision = settings.revision;
+            }
             client.end("Terminal restore completed");
             return Ok(());
         }
@@ -662,12 +685,10 @@ impl Server {
                 restore.saved.insert(attachment.session, backup);
                 restore.dirty = true;
             }
-            if let Some(session) = self.sessions.get_mut(&attachment.session) {
-                session.restore_revision = previous_revision;
-            }
             return Err(error);
         }
         if let Some(session) = self.sessions.get_mut(&attachment.session) {
+            session.restore_revision = settings.revision;
             if command_changed {
                 session.cancel_injection_buffer();
                 if let Some(run) = &mut session.restore_run {

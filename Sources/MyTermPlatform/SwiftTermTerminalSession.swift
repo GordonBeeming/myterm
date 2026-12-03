@@ -536,6 +536,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // A resume the app is holding to type itself follows the saved command: if the setting went
         // off or the conversation changed, the old one is not typed.
         if fallbackResume.command != nil { fallbackResume.replace(command: command) }
+        // The same goes for the command a replacement shell will ask the server to run once it is
+        // attached: turning the setting off must not leave it behind.
+        if deferredRestoreRun != nil { deferredRestoreRun = command }
         guard restoreCommand != command || restoreDirectory != directory || restoreRearmID != newID else { return }
         restoreRearmID = newID
         restoreCommand = command
@@ -620,7 +623,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func typeFallbackResumeIfReady() {
-        if let command = fallbackResume.take() { typeRestoreCommand(command) }
+        if let command = fallbackResume.take() {
+            typeRestoreCommand(command)
+        } else if let command = fallbackResume.takePreempted() {
+            onEvent?(.runtimeNotice("MyTerm did not resume the agent because you had started typing. Run it when ready: \(command)"))
+        }
     }
 
     /// A server that cannot run the resume leaves it to the app, without retries.
@@ -696,6 +703,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         terminal.acceptsUserInput = false
         terminal.onPersistentInput = { [weak self] bytes in
             guard let self, self.isRunning, self.rustMaySendInput else { return }
+            self.fallbackResume.userTyped()
             do { try self.sendProcessInput(bytes) }
             catch { self.onEvent?(.runtimeNotice(error.localizedDescription)) }
         }
@@ -2618,18 +2626,30 @@ struct DeferredResume: Equatable {
     private var serverDeclined = false
     private var shellIsReady = false
     private var blocked = false
+    private var preempted = false
 
     init(command: String? = nil) { self.command = command }
 
     /// The saved command changed while the fallback was waiting. Nothing is typed for the old one.
     mutating func replace(command: String?) { self.command = command }
 
+    /// A person typed in the pane. The shell is theirs now, so the command never goes in with it.
+    mutating func userTyped() { if command != nil { preempted = true } }
+
     mutating func serverCannotRun() { serverDeclined = true }
     mutating func shellReady() { shellIsReady = true }
     mutating func block() { blocked = true }
 
+    /// The command that was held back because a person got to the pane first, so it can be shown
+    /// to them instead of typed.
+    mutating func takePreempted() -> String? {
+        guard serverDeclined, preempted, !blocked, let command else { return nil }
+        self.command = nil
+        return command
+    }
+
     mutating func take() -> String? {
-        guard serverDeclined, shellIsReady, !blocked, let command else { return nil }
+        guard serverDeclined, shellIsReady, !blocked, !preempted, let command else { return nil }
         self.command = nil
         return command
     }
