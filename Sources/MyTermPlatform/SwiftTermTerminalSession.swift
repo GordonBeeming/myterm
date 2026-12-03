@@ -533,6 +533,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // The ID names the agent run and stays with it, so every report of that run says the same
         // thing and the server can tell a repeat from a new decision.
         let newID = command == nil ? nil : (rearmID ?? restoreRearmID)
+        // A resume the app is holding to type itself follows the saved command: if the setting went
+        // off or the conversation changed, the old one is not typed.
+        if fallbackResume.command != nil { fallbackResume.replace(command: command) }
         guard restoreCommand != command || restoreDirectory != directory || restoreRearmID != newID else { return }
         restoreRearmID = newID
         restoreCommand = command
@@ -2617,6 +2620,9 @@ struct DeferredResume: Equatable {
     private var blocked = false
 
     init(command: String? = nil) { self.command = command }
+
+    /// The saved command changed while the fallback was waiting. Nothing is typed for the old one.
+    mutating func replace(command: String?) { self.command = command }
 
     mutating func serverCannotRun() { serverDeclined = true }
     mutating func shellReady() { shellIsReady = true }

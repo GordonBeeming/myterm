@@ -912,7 +912,7 @@ fn a_completed_command_is_not_accepted_again_and_the_client_is_told() -> io::Res
     let (owner, _terminal) = restart_with_command(&directory, &work, "echo x >> runs", online())?;
     wait_for("the command", || runs(&work, "runs") == 1);
     wait_for("the saved command to be cleared", || {
-        !stored(&directory.0.join("restore.json")).contains("\"command\":")
+        pane_spec(&directory.0.join("restore.json")).is_some_and(|spec| spec.get("command").is_none())
     });
     // The app did not hear the agent exit, and reports the same command again, newer or not.
     for revision in [0, 50] {
@@ -924,7 +924,7 @@ fn a_completed_command_is_not_accepted_again_and_the_client_is_told() -> io::Res
             b"Terminal restore completed"
         );
     }
-    assert!(!stored(&directory.0.join("restore.json")).contains("\"command\":"));
+    assert_pane_finished(&directory.0.join("restore.json"));
     // The person rejoining the same conversation is a new run, which the app says by naming it.
     assert_eq!(
         set_restore(&owner, r#"{"command":"echo x >> runs","revision":90,"rearm":"run-2"}"#)?,
@@ -962,7 +962,7 @@ fn one_rearm_decision_is_applied_once_however_often_it_is_reported() -> io::Resu
             "a run that already finished is not armed again"
         );
     }
-    assert!(!stored(&store).contains("\"command\":"));
+    assert_pane_finished(&store);
     // The next run of the agent is a different decision.
     assert_eq!(
         set_restore(&owner, r#"{"command":"echo x >> runs","rearm":"run-2","revision":4}"#)?,
@@ -1635,5 +1635,175 @@ fn a_stop_whose_save_failed_leaves_the_pane_running_and_can_be_repeated() -> io:
     send(&mut again, STOP, &[])?;
     assert_eq!(receive_end(&mut again)?, b"Terminal session stopped");
     assert!(!stored(&store).contains(&"47".repeat(16)));
+    Ok(())
+}
+
+/// The saved pane, parsed. A store that vanished, or one that lost the pane, is not a pane whose
+/// command is finished.
+fn pane_spec(store: &Path) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(&stored(store)).ok()?;
+    value["sessions"]
+        .as_array()?
+        .iter()
+        .find(|spec| spec["session"] == "47".repeat(16))
+        .cloned()
+}
+
+fn assert_pane_finished(store: &Path) {
+    let spec = pane_spec(store).expect("the pane must still be saved");
+    assert!(spec.get("completed_command").is_some(), "its completion is recorded: {spec}");
+    assert!(spec.get("command").is_none(), "and nothing is left pending: {spec}");
+}
+
+fn launch_ids(owner: &Owner, directory: &Path, session: u8, client: u8) -> io::Result<UnixStream> {
+    let shell = integrated_env(owner)?;
+    let mut socket = owner.connect()?;
+    let mut payload = [[session; 16], [client; 16]].concat();
+    payload.extend(
+        format!(
+            r#"{{"shell":"/bin/sh","arguments":["-i"],"cwd":"{}","environment":{{"MYTERM_TEST":"kept"{shell}}}}}"#,
+            directory.display()
+        )
+        .as_bytes(),
+    );
+    send(&mut socket, LAUNCH, &payload)?;
+    expect_ready(&mut socket)?;
+    Ok(socket)
+}
+
+#[test]
+fn a_pane_that_waits_for_room_keeps_its_place_and_its_retry() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    {
+        let owner = Owner::start(&directory.0, "first", &store, false)?;
+        let _a = launch_ids(&owner, &directory.0, 71, 72)?;
+        let _b = launch_ids(&owner, &directory.0, 81, 82)?;
+        wait_for("both panes", || {
+            stored(&store).contains(&"47".repeat(16)) && stored(&store).contains(&"51".repeat(16))
+        });
+    }
+    // Room for one shell only. The other is not dropped from the saved state, is not "missing",
+    // and is started once there is room.
+    let path = directory.0.join("second");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?
+        .with_restore_store(store.clone())
+        .with_run_directory(directory.0.clone())
+        .with_restore_timing(fast_timing())
+        .with_session_limit(1);
+    server.restore_saved_sessions();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !stopping.load(Ordering::Acquire) {
+            server.step_with_control(100, [None, None])?;
+            server.persist_restore_state(true);
+        }
+        io::Result::Ok(())
+    });
+    let connect = || -> io::Result<UnixStream> {
+        let socket = UnixStream::connect(&path)?;
+        socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+        Ok(socket)
+    };
+    let result = (|| -> io::Result<()> {
+        let mut statuses = Vec::new();
+        for (session, client) in [(71u8, 72u8), (81, 82)] {
+            let mut socket = connect()?;
+            send(&mut socket, VIEW_ATTACH, &[[session; 16], [client; 16]].concat())?;
+            statuses.push(receive(&mut socket)?);
+        }
+        let waiting = statuses.iter().filter(|(kind, payload)| {
+            *kind == END && payload == crate::server::RESTORE_UNAVAILABLE.as_bytes()
+        });
+        assert_eq!(waiting.count(), 1, "one pane is live and the other is waiting: {statuses:?}");
+        assert!(stored(&store).contains(&"47".repeat(16)) && stored(&store).contains(&"51".repeat(16)),
+                "neither is dropped from the saved state");
+        Ok(())
+    })();
+    stop.store(true, Ordering::Release);
+    worker.join().map_err(|_| io::Error::other("owner panicked"))??;
+    result
+}
+
+#[test]
+fn a_command_already_saved_under_one_identity_runs_under_that_identity() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let _terminal = launch(&owner, &work)?;
+    assert_eq!(
+        set_restore(&owner, r#"{"command":"echo x >> runs","rearm":"r1","revision":1}"#)?,
+        b"Terminal restore saved"
+    );
+    // A later request asks for it to run, without naming the run again.
+    assert_eq!(
+        set_restore(&owner, r#"{"command":"echo x >> runs","run":true,"revision":2}"#)?,
+        b"Terminal restore saved"
+    );
+    wait_for("the command", || runs(&work, "runs") == 1);
+    wait_for("the run to be recorded", || {
+        pane_spec(&store).is_some_and(|spec| spec.get("completed_command").is_some())
+    });
+    let spec = pane_spec(&store).expect("pane");
+    assert_eq!(spec["completed_rearm"], "r1", "the run finished under the identity it was saved with");
+    assert!(spec.get("command").is_none(), "so nothing stays pending to run again");
+    Ok(())
+}
+
+#[test]
+fn a_failed_clear_leaves_the_pending_command_and_is_not_saved_later() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let directory = TestDirectory::new()?;
+    let state = directory.0.join("state");
+    fs::DirBuilder::new().mode(0o700).create(&state)?;
+    let store = state.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let _terminal = launch(&owner, &directory.0)?;
+    assert_eq!(set_restore(&owner, r#"{"command":"echo keep","revision":1}"#)?, b"Terminal restore saved");
+    wait_for("the command", || stored(&store).contains("echo keep"));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500))?;
+    let reply = set_restore(&owner, r#"{"revision":2}"#)?;
+    assert_ne!(reply, b"Terminal restore saved".to_vec(), "the client was told it failed");
+    // The periodic writer gets its chances, now and once storage is back.
+    thread::sleep(Duration::from_millis(500));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    thread::sleep(Duration::from_millis(700));
+    assert!(stored(&store).contains("echo keep"), "the failed clear was never persisted");
+    Ok(())
+}
+
+#[test]
+fn a_completed_reply_is_only_given_once_the_completion_is_on_disk() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let state = directory.0.join("state");
+    fs::DirBuilder::new().mode(0o700).create(&state)?;
+    let store = state.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let _terminal = launch(&owner, &work)?;
+    let command = "echo s > started; sleep 1; echo x >> runs";
+    assert_eq!(
+        set_restore(&owner, &format!(r#"{{"command":"{command}","run":true,"rearm":"run-1","revision":1}}"#))?,
+        b"Terminal restore saved"
+    );
+    wait_for("the run to start", || work.join("started").exists());
+    // Storage goes away while the run is going, so its finish cannot be written.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500))?;
+    wait_for("the run to finish", || runs(&work, "runs") == 1);
+    thread::sleep(Duration::from_millis(500));
+    let repeat = format!(r#"{{"command":"{command}","rearm":"run-1","revision":2}}"#);
+    assert_ne!(
+        set_restore(&owner, &repeat)?,
+        b"Terminal restore completed".to_vec(),
+        "not told it is finished while a restart could still run it again"
+    );
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    wait_for("the completion to reach disk", || {
+        pane_spec(&store).is_some_and(|spec| spec.get("completed_command").is_some())
+    });
+    assert_eq!(set_restore(&owner, &repeat)?, b"Terminal restore completed");
     Ok(())
 }
