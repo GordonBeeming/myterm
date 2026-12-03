@@ -225,7 +225,7 @@ final class MacServerManagerTests: XCTestCase {
         }
         for _ in 0..<2 {
             XCTAssertThrowsError(try fixture.run("install", "--instance", "login", "--startup", "login")) {
-                XCTAssertTrue($0.localizedDescription.contains("session owner"))
+                XCTAssertTrue($0.localizedDescription.contains("session owner"), $0.localizedDescription)
             }
         }
         XCTAssertEqual(launchAttempts, 0)
