@@ -986,6 +986,32 @@ fn fast_shell_preserves_pty_output_until_the_owner_reads() -> io::Result<()> {
 }
 
 #[test]
+fn a_shell_gets_the_file_limit_the_server_started_with() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let reported = directory.0.join("limit");
+    let mut current = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    session::check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, current.as_mut_ptr()) })?;
+    let current = unsafe { current.assume_init() };
+    // Lower than this process's own limit, so only the child's setting can produce it.
+    let started_with = libc::rlimit { rlim_cur: current.rlim_cur.min(256) - 7, rlim_max: current.rlim_max };
+    let options = serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", "ulimit -n > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"", "sh", reported]
+    }))?;
+    let mut pty = Shell::for_test()
+        .with_file_limit(started_with)
+        .start(session::LaunchOptions::parse(&options)?)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !reported.try_exists()? {
+        assert!(std::time::Instant::now() < deadline, "shell did not report its limit");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read_to_string(&reported)?.trim(), started_with.rlim_cur.to_string());
+    let _ = pty.child.wait();
+    Ok(())
+}
+
+#[test]
 fn resize_burst_preserves_the_controller_when_output_queue_is_full() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut client = server.connect()?;
