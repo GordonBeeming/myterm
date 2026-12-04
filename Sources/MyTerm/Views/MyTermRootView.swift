@@ -458,6 +458,8 @@ private struct WorkspaceSidebar: View {
     @State private var activeDragItem: SidebarDragItem?
     @State private var dropPreview: SidebarDropPreview?
     @State private var pendingPreviewClose: UUID?
+    /// A row under the pointer would accept the drag, so a drop may still be on its way.
+    @State private var isOverDropTarget = false
     @State private var isUnfiledDropTargeted = false
 
     private var previewedWorkspaces: [Workspace] {
@@ -534,7 +536,10 @@ private struct WorkspaceSidebar: View {
         .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 480)
         .onChange(of: activeDragItem) { _, item in
             // The drag ending anywhere, including a cancel over the terminal, closes the preview.
-            if item == nil { setDropPreview(nil) }
+            if item == nil {
+                setDropPreview(nil)
+                isOverDropTarget = false
+            }
         }
         .task(id: activeDragItem) {
             guard activeDragItem != nil else { return }
@@ -647,15 +652,15 @@ private struct WorkspaceSidebar: View {
     }
 
     /// A drop on a row ends the drag itself, but a drop anywhere else, or a cancel, tells no row,
-    /// and the source row would stay dimmed. Once the button has been up long enough for any drop to
-    /// have been delivered, the drag is over. A drop arrives within milliseconds of the release and
-    /// clears the drag, which cancels this task first.
+    /// and the source row would stay dimmed. Once the button is up and no accepting row is under the
+    /// pointer, the drag is over. While a row would accept it the drop may still be on its way, and
+    /// clearing the drag first would make that row refuse it, however late it arrives.
     private func endDragOnceReleased() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(250))
-            guard NSEvent.pressedMouseButtons & 1 == 0 else { continue }
+            guard NSEvent.pressedMouseButtons & 1 == 0, !isOverDropTarget else { continue }
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, NSEvent.pressedMouseButtons & 1 == 0 else { continue }
+            guard !Task.isCancelled, NSEvent.pressedMouseButtons & 1 == 0, !isOverDropTarget else { continue }
             activeDragItem = nil
             return
         }
@@ -675,6 +680,7 @@ private struct WorkspaceSidebar: View {
     }
 
     private func applyDropFeedback(_ feedback: SidebarDropFeedback) {
+        isOverDropTarget = feedback != .none
         switch feedback {
         case .none, .highlight:
             setDropPreview(nil)
@@ -695,6 +701,7 @@ private struct WorkspaceSidebar: View {
         pendingPreviewClose = token
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             guard pendingPreviewClose == token else { return }
+            isOverDropTarget = false
             setDropPreview(nil)
         }
     }
@@ -712,6 +719,7 @@ private struct WorkspaceSidebar: View {
             preview = nil
         }
         pendingPreviewClose = nil
+        isOverDropTarget = false
         dropPreview = nil
         activeDragItem = nil
         // A device can delete the dragged item while the drag is still in the user's hand. The
