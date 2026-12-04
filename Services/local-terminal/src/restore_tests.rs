@@ -126,6 +126,7 @@ fn fast_timing() -> RestoreTiming {
         prompt_wait: Duration::from_secs(30),
         network_expiry: Duration::from_secs(60),
         launch_wait: Duration::from_secs(15),
+        launcher_poll: Duration::ZERO,
         early_failure_window: Duration::from_secs(20),
         restore_retry: Duration::from_millis(100),
         age_refresh: Duration::from_secs(3600),

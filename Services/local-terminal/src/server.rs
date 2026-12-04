@@ -523,10 +523,11 @@ impl Server {
     }
 
     fn advance_restore_runs(&mut self) {
+        let now = Instant::now();
         let due: Vec<Identifier> = self
             .sessions
             .iter()
-            .filter(|(_, session)| session.restore_run.is_some())
+            .filter(|(_, session)| session.restore_run.as_ref().is_some_and(|run| run.is_due(now)))
             .map(|(id, _)| *id)
             .collect();
         if due.is_empty() {
