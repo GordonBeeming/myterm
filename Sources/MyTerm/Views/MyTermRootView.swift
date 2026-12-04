@@ -652,15 +652,22 @@ private struct WorkspaceSidebar: View {
     }
 
     /// A drop on a row ends the drag itself, but a drop anywhere else, or a cancel, tells no row,
-    /// and the source row would stay dimmed. Once the button is up and no accepting row is under the
-    /// pointer, the drag is over. While a row would accept it the drop may still be on its way, and
-    /// clearing the drag first would make that row refuse it, however late it arrives.
+    /// and the source row would stay dimmed. Once the button is up the drag is over, but while a row
+    /// under the pointer would accept it the drop may still be on its way: clearing the drag first
+    /// would make that row refuse it. That wait is bounded, because Esc over an accepting row
+    /// cancels with no drop and no exit, and the row must not stay dimmed.
     private func endDragOnceReleased() async {
+        var releasedAt: ContinuousClock.Instant?
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(250))
-            guard NSEvent.pressedMouseButtons & 1 == 0, !isOverDropTarget else { continue }
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, NSEvent.pressedMouseButtons & 1 == 0, !isOverDropTarget else { continue }
+            guard NSEvent.pressedMouseButtons & 1 == 0 else {
+                releasedAt = nil
+                continue
+            }
+            let released = releasedAt ?? .now
+            releasedAt = released
+            let waited = ContinuousClock.now - released
+            guard waited >= .milliseconds(500), !isOverDropTarget || waited >= .seconds(3) else { continue }
             activeDragItem = nil
             return
         }
