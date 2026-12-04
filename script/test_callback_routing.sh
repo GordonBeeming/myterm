@@ -11,17 +11,19 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TASK_TEMP="$(mktemp -d "$HOME/.myterm-callback-test.XXXXXX")"
 REGISTER_TOOL="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 FIXTURE_PID=""
-MOUNT_PATH=""
+ARCHIVE_DEVICE=""
 detach_archive_fixture() {
   local attempt status
   for attempt in {1..10}; do
-    if hdiutil detach "$MOUNT_PATH"; then
-      MOUNT_PATH=""
+    # Detach by device node: a busy eject can still unmount the volume, after which
+    # the mount path no longer names the attached image.
+    if hdiutil detach "$ARCHIVE_DEVICE"; then
+      ARCHIVE_DEVICE=""
       return 0
     else
       status=$?
     fi
-    # Disk Arbitration can hold the disposable volume briefly after the move.
+    # Disk Arbitration, Launch Services or Spotlight can hold the disposable disk briefly after the move.
     if [[ "$status" != 16 || "$attempt" == 10 ]]; then
       return "$status"
     fi
@@ -36,8 +38,8 @@ cleanup() {
   fi
   "$REGISTER_TOOL" -u "$TASK_TEMP/Old.app" >/dev/null 2>&1 || true
   "$REGISTER_TOOL" -u "$TASK_TEMP/Current.app" >/dev/null 2>&1 || true
-  if [[ -n "$MOUNT_PATH" ]] && ! detach_archive_fixture; then
-    printf 'Could not detach the archive fixture at %s\n' "$MOUNT_PATH" >&2
+  if [[ -n "$ARCHIVE_DEVICE" ]] && ! detach_archive_fixture; then
+    printf 'Could not detach the archive fixture %s\n' "$ARCHIVE_DEVICE" >&2
     return 0
   fi
   rm -rf "$TASK_TEMP"
@@ -134,7 +136,16 @@ test ! -e "$TASK_TEMP/FirstInstall.app"
 # Archive from a different filesystem without touching any real external device.
 hdiutil create -size 16m -fs HFS+ -volname MyTermArchiveFixture "$TASK_TEMP/archive-volume.dmg"
 MOUNT_PATH="$TASK_TEMP/External"
-hdiutil attach "$TASK_TEMP/archive-volume.dmg" -nobrowse -noautoopen -mountpoint "$MOUNT_PATH"
+hdiutil attach "$TASK_TEMP/archive-volume.dmg" -nobrowse -noautoopen -mountpoint "$MOUNT_PATH" -plist > "$TASK_TEMP/archive-attach.plist"
+ARCHIVE_DEVICE="$(python3 -c '
+import plistlib,re,sys
+entities=plistlib.load(open(sys.argv[1],"rb"))["system-entities"]
+disks=[e["dev-entry"] for e in entities if re.fullmatch(r"/dev/disk[0-9]+",e.get("dev-entry",""))]
+if len(disks)!=1:
+    raise SystemExit("Expected one whole-disk device for the archive fixture, found %r" % disks)
+print(disks[0])
+' "$TASK_TEMP/archive-attach.plist")"
+echo "Attached archive fixture $ARCHIVE_DEVICE at $MOUNT_PATH"
 ditto "$TASK_TEMP/Current.app" "$MOUNT_PATH/External.app"
 bash "$ROOT_DIR/script/archive_test_app.sh" "$MOUNT_PATH/External.app" "$TASK_TEMP/CrossVolumeArchives"
 test ! -e "$MOUNT_PATH/External.app"
