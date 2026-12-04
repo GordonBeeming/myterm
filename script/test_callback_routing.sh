@@ -137,7 +137,9 @@ test ! -e "$TASK_TEMP/FirstInstall.app"
 hdiutil create -size 16m -fs HFS+ -volname MyTermArchiveFixture "$TASK_TEMP/archive-volume.dmg"
 MOUNT_PATH="$TASK_TEMP/External"
 hdiutil attach "$TASK_TEMP/archive-volume.dmg" -nobrowse -noautoopen -mountpoint "$MOUNT_PATH" -plist > "$TASK_TEMP/archive-attach.plist"
-ARCHIVE_DEVICE="$(python3 -c '
+# Clean up by mount path until the device node is known.
+ARCHIVE_DEVICE="$MOUNT_PATH"
+ARCHIVE_WHOLE_DISK="$(python3 -c '
 import plistlib,re,sys
 entities=plistlib.load(open(sys.argv[1],"rb"))["system-entities"]
 disks=[e["dev-entry"] for e in entities if re.fullmatch(r"/dev/disk[0-9]+",e.get("dev-entry",""))]
@@ -145,6 +147,7 @@ if len(disks)!=1:
     raise SystemExit("Expected one whole-disk device for the archive fixture, found %r" % disks)
 print(disks[0])
 ' "$TASK_TEMP/archive-attach.plist")"
+ARCHIVE_DEVICE="$ARCHIVE_WHOLE_DISK"
 echo "Attached archive fixture $ARCHIVE_DEVICE at $MOUNT_PATH"
 ditto "$TASK_TEMP/Current.app" "$MOUNT_PATH/External.app"
 bash "$ROOT_DIR/script/archive_test_app.sh" "$MOUNT_PATH/External.app" "$TASK_TEMP/CrossVolumeArchives"
