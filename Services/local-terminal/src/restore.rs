@@ -436,6 +436,9 @@ pub struct RestoreTiming {
     pub network_poll: Duration,
     /// How long a typed launcher may take to start before it is counted as having failed.
     pub launch_wait: Duration,
+    /// How often a running launcher's files are read. The server steps on every burst of output
+    /// from any pane, so reading them on each step costs file opens in proportion to output.
+    pub launcher_poll: Duration,
     /// How soon a restore that could not be saved is tried again.
     pub restore_retry: Duration,
     /// How often a live pane's saved age is brought up to date.
@@ -456,6 +459,7 @@ impl Default for RestoreTiming {
             network_expiry: Duration::from_secs(24 * 60 * 60),
             network_poll: Duration::from_secs(1),
             launch_wait: Duration::from_secs(15),
+            launcher_poll: Duration::from_secs(1),
             restore_retry: Duration::from_secs(2),
             age_refresh: Duration::from_secs(60 * 60),
         }
@@ -465,7 +469,13 @@ impl Default for RestoreTiming {
 enum Phase {
     AwaitingPrompt,
     Ready,
-    Running { started: Instant, files: ScriptFiles },
+    Running {
+        started: Instant,
+        /// The wall-clock start, to compare with the time the launcher wrote its status.
+        started_at: SystemTime,
+        files: ScriptFiles,
+        next_check: Instant,
+    },
     Backoff { until: Instant },
     Finished,
 }
@@ -515,6 +525,12 @@ impl ScriptFiles {
 
     fn read_status(&self) -> Option<i32> {
         fs::read_to_string(&self.status).ok()?.trim().parse().ok()
+    }
+
+    /// How long the launcher ran before it wrote its status.
+    fn ran_for(&self, started_at: SystemTime) -> Option<Duration> {
+        let written = fs::metadata(&self.status).ok()?.modified().ok()?;
+        written.duration_since(started_at).ok()
     }
 
     /// `None` until the launcher has started.
@@ -579,6 +595,17 @@ impl RestoreRun {
         matches!(self.phase, Phase::Finished)
     }
 
+    /// Whether `advance` could do anything now. A run that is waiting for a time to pass needs no
+    /// shell state, so the server skips the checks it would otherwise make for it.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        match &self.phase {
+            Phase::Running { next_check, .. } => now >= *next_check,
+            Phase::Backoff { until } => now >= *until,
+            // Due, so the server sees it finished and drops it.
+            Phase::AwaitingPrompt | Phase::Ready | Phase::Finished => true,
+        }
+    }
+
     /// The saved command changed or was cleared. Nothing more is typed for it. An agent already
     /// running is the person's, and ending the conversation elsewhere does not end it here, so the
     /// launcher stays and its result is still recorded, without a retry.
@@ -625,11 +652,19 @@ impl RestoreRun {
                 self.advance(shell, timing)
             }
             Phase::Ready => self.start_or_wait(shell, timing),
-            Phase::Running { started, files } => {
-                let started = *started;
+            Phase::Running { next_check, .. } if now < *next_check => Vec::new(),
+            Phase::Running { started, started_at, files, .. } => {
+                let (started, started_at) = (*started, *started_at);
+                // The status is read up to a poll interval after it is written. A failure is
+                // classified by when the launcher wrote it, so one just inside the early window
+                // is still retried.
+                let ran_for = |files: &ScriptFiles| {
+                    files.ran_for(started_at).unwrap_or_else(|| started.elapsed())
+                };
                 if let Some(status) = files.read_status() {
+                    let elapsed = ran_for(files);
                     files.remove();
-                    return self.finish_attempt(status, started.elapsed(), timing);
+                    return self.finish_attempt(status, elapsed, timing);
                 }
                 // A launcher that died, or never started, would otherwise be waited for forever.
                 let lost = match files.launcher_alive() {
@@ -639,8 +674,12 @@ impl RestoreRun {
                 if lost {
                     // It may have published its result between the read above and the check.
                     let status = files.read_status().unwrap_or(255);
+                    let elapsed = ran_for(files);
                     files.remove();
-                    return self.finish_attempt(status, started.elapsed(), timing);
+                    return self.finish_attempt(status, elapsed, timing);
+                }
+                if let Phase::Running { next_check, .. } = &mut self.phase {
+                    *next_check = now + timing.launcher_poll;
                 }
                 Vec::new()
             }
@@ -750,7 +789,9 @@ impl RestoreRun {
                 let line = format!("/bin/sh {}\n", files.script.display()).into_bytes();
                 self.phase = Phase::Running {
                     started: now,
+                    started_at: SystemTime::now(),
                     files,
+                    next_check: now + timing.launcher_poll,
                 };
                 vec![Effect::Type(line)]
             }
@@ -962,4 +1003,110 @@ pub(crate) fn network_available() -> bool {
 /// events, and generations only grow, so a cursor from the shell it replaces is always below it.
 pub(crate) fn sequence_for_generation(generation: u64) -> u64 {
     generation.saturating_mul(1 << 32)
+}
+
+#[cfg(test)]
+mod launcher_poll_tests {
+    use super::*;
+
+    fn running_run(directory: &Path, timing: &RestoreTiming) -> RestoreRun {
+        let mut run = RestoreRun::new("agent --resume".to_owned(), None, "token".to_owned());
+        let now = Instant::now();
+        run.phase = Phase::Running {
+            started: now,
+            started_at: SystemTime::now(),
+            files: ScriptFiles {
+                script: directory.join("run.sh"),
+                command: directory.join("run.command"),
+                status: directory.join("run.status"),
+                pid: directory.join("run.pid"),
+            },
+            next_check: now + timing.launcher_poll,
+        };
+        run
+    }
+
+    fn shell() -> ShellState<'static> {
+        ShellState {
+            prompt_ready: true,
+            foreground_idle: true,
+            input_idle: true,
+            pid: std::process::id(),
+            network: true,
+            scripts: None,
+        }
+    }
+
+    #[test]
+    fn a_running_launcher_is_not_read_again_until_its_poll_interval_passes() -> io::Result<()> {
+        let directory = std::env::temp_dir().join(format!("myterm-launcher-poll-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let timing = RestoreTiming {
+            launcher_poll: Duration::from_millis(300),
+            ..RestoreTiming::default()
+        };
+        let mut run = running_run(&directory, &timing);
+        let status = directory.join("run.status");
+        fs::write(&status, "0\n")?;
+
+        assert!(!run.is_due(Instant::now()));
+        assert!(run.advance(&shell(), &timing).is_empty());
+        assert!(status.exists(), "the status file was read before the poll interval passed");
+
+        std::thread::sleep(timing.launcher_poll);
+        assert!(run.is_due(Instant::now()));
+        let effects = run.advance(&shell(), &timing);
+        assert!(matches!(effects.as_slice(), [Effect::Completed { .. }]));
+        assert!(!status.exists());
+        assert!(run.is_finished());
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_launcher_that_has_not_finished_waits_a_full_interval_before_the_next_read() -> io::Result<()> {
+        let directory = std::env::temp_dir().join(format!("myterm-launcher-wait-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let timing = RestoreTiming {
+            launcher_poll: Duration::from_millis(200),
+            ..RestoreTiming::default()
+        };
+        let mut run = running_run(&directory, &timing);
+        // A live launcher: this test process stands in for it.
+        fs::write(directory.join("run.pid"), format!("{}\n", std::process::id()))?;
+
+        std::thread::sleep(timing.launcher_poll);
+        assert!(run.advance(&shell(), &timing).is_empty());
+        assert!(!run.is_due(Instant::now()), "a check that found nothing did not wait for the next interval");
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_is_classified_by_when_the_launcher_wrote_it_not_when_it_was_read() -> io::Result<()> {
+        let directory = std::env::temp_dir().join(format!("myterm-launcher-written-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let timing = RestoreTiming {
+            launcher_poll: Duration::ZERO,
+            ..RestoreTiming::default()
+        };
+        for (ran_for, retried) in [(Duration::from_secs(29), true), (Duration::from_secs(31), false)] {
+            let mut run = running_run(&directory, &timing);
+            // Read well after the early window, as a slow poll would.
+            let read_after = timing.early_failure_window + Duration::from_secs(5);
+            let started_at = SystemTime::now() - read_after;
+            if let Phase::Running { started, started_at: at, .. } = &mut run.phase {
+                *started = Instant::now() - read_after;
+                *at = started_at;
+            }
+            let status = directory.join("run.status");
+            fs::write(&status, "1\n")?;
+            fs::File::options().write(true).open(&status)?.set_modified(started_at + ran_for)?;
+
+            assert!(run.advance(&shell(), &timing).is_empty());
+            assert_eq!(!run.is_finished(), retried, "a failure after {ran_for:?}");
+        }
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
 }

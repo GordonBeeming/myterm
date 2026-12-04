@@ -471,6 +471,11 @@ struct MacServerSupervisor {
         // runtime directory under /private/tmp.
         let restoreDirectory = (paths.bundledNamespace ?? paths.state)
             .appendingPathComponent(paths.bundledNamespace == nil ? "restore" : "restore-state", isDirectory: true)
+        if role != .updates {
+            // Every shell a pane runs descends from this job. Without a type launchd treats it as
+            // a background daemon and caps it, and everything it starts, at Utility priority.
+            definition["ProcessType"] = "Interactive"
+        }
         if role == .updates {
             definition["RunAtLoad"] = false
             definition["StartInterval"] = 60 * 60

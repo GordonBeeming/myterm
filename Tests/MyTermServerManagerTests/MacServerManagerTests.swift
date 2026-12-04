@@ -720,6 +720,38 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(job.deletingLastPathComponent(), fixture.root.appendingPathComponent("LaunchAgents"))
     }
 
+    func testTerminalJobsRunAsInteractiveAndTheUpdatePollerDoesNot() throws {
+        let live = LiveInstance()
+        var runtime = live.runtime
+        runtime.coldStart = { live.frontend = $0.executable }
+        var updates: [String: Any]?
+        let fixture = try Fixture(activationRuntime: runtime) { arguments in
+            guard arguments.first == "bootstrap", let path = arguments.last else {
+                throw MacServerError("Could not find service")
+            }
+            updates = try PropertyListSerialization.propertyList(
+                from: Data(contentsOf: URL(fileURLWithPath: path)), format: nil) as? [String: Any]
+            return Data()
+        }
+        let installed = try fixture.run("install", "--instance", "interactive", "--startup", "login")
+        XCTAssertNotNil(updates?["StartInterval"])
+        XCTAssertNil(updates?["ProcessType"])
+
+        let root = installed.stateDirectory.deletingLastPathComponent()
+        let paths = MacServerManager.Paths(instance: installed.instance, owner: try MacServerManager.Owner(name: nil),
+            managed: false, root: root, runtime: root.appendingPathComponent("runtime"),
+            label: "com.gordonbeeming.myterm.fixture", personalLaunchAgents: fixture.root.appendingPathComponent("LaunchAgents"))
+        let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
+        let manifest = MacServerProvenance.Manifest(schema: 1, version: installed.version, build: installed.build,
+            channel: installed.channel, serverSHA256: installed.payloadSHA256,
+            managerSHA256: try ApplicationUpdate.digest(installed.manager))
+        try supervisor.prepareFutureOwner(executable: installed.executable, manifest: manifest, startup: .login, enabled: true)
+        let ownerJob = paths.plist(.login, label: MacServerSupervisor.Role.owner.label(in: paths))
+        let definition = try XCTUnwrap(PropertyListSerialization.propertyList(
+            from: Data(contentsOf: ownerJob), format: nil) as? [String: Any])
+        XCTAssertEqual(definition["ProcessType"] as? String, "Interactive")
+    }
+
     func testOwnerBootstrapRetriesAfterTheStaleJobWasRemoved() throws {
         let fixture = try Fixture()
         let installed = try fixture.run("install", "--instance", "owner-retry")

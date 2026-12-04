@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -262,10 +263,46 @@ fn restorable_variable(name: &str) -> bool {
     EXACT.contains(&name) || TESTING.contains(&name)
 }
 
+/// The open-file limit this process started with, kept once the server raises its own.
+static CHILD_FILE_LIMIT: OnceLock<libc::rlimit> = OnceLock::new();
+
+/// Raises this process's soft open-file limit to `target`, or as close as the hard limit
+/// allows. The descriptor budget follows the soft limit, so this sets how many sessions and
+/// connections the server can admit.
+pub fn raise_file_limit(target: libc::rlim_t) -> io::Result<()> {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) })?;
+    let limit = unsafe { limit.assume_init() };
+    let _ = CHILD_FILE_LIMIT.set(limit);
+    if limit.rlim_cur >= target {
+        return Ok(());
+    }
+    let raised = libc::rlimit {
+        rlim_cur: target.min(limit.rlim_max),
+        rlim_max: limit.rlim_max,
+    };
+    check(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) })
+}
+
+/// The limit a child process gets: the one this process started with, so the shells and
+/// tools a pane runs see the same limit as in any other terminal.
+pub fn child_file_limit() -> Option<libc::rlimit> {
+    CHILD_FILE_LIMIT.get().copied()
+}
+
+/// Gives a forked child its file limit. Async-signal-safe, for use between fork and exec.
+pub fn apply_child_file_limit(limit: Option<libc::rlimit>) -> io::Result<()> {
+    match limit {
+        Some(limit) => check(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }),
+        None => Ok(()),
+    }
+}
+
 pub struct Shell {
     executable: PathBuf,
     directory: Option<PathBuf>,
     login: bool,
+    file_limit: Option<libc::rlimit>,
 }
 
 impl Shell {
@@ -308,6 +345,7 @@ impl Shell {
             executable,
             directory: Some(directory),
             login: true,
+            file_limit: child_file_limit(),
         })
     }
 
@@ -317,7 +355,14 @@ impl Shell {
             executable: "/bin/sh".into(),
             directory: None,
             login: false,
+            file_limit: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_file_limit(mut self, limit: libc::rlimit) -> Self {
+        self.file_limit = Some(limit);
+        self
     }
 
     pub fn executable(&self) -> &std::path::Path {
@@ -397,8 +442,10 @@ impl Shell {
             .stderr(Stdio::from(slave));
         // The child needs its own session and controlling terminal for shell job control.
         // Between fork and exec this closure uses only async-signal-safe system operations.
+        let file_limit = self.file_limit;
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                apply_child_file_limit(file_limit)?;
                 check(libc::setsid())?;
                 check(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY.into(), 0))?;
                 #[cfg(target_os = "macos")]

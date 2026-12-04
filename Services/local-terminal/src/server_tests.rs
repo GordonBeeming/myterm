@@ -133,3 +133,12 @@ fn listener_exhaustion_backs_off_without_stopping_a_live_terminal() -> io::Resul
     assert_eq!(receive(&mut next)?, (READY, identity));
     Ok(())
 }
+
+#[test]
+fn the_file_limit_admits_a_full_server() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let mut server = Server::bind(&directory.0.join("s"), |_| Ok(()), Shell::for_test())?;
+    server.descriptor_budget = FILE_LIMIT as usize - FD_HEADROOM;
+    assert!(server.can_admit(MAX_SESSIONS, MAX_CONNECTIONS));
+    Ok(())
+}

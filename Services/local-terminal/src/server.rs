@@ -18,9 +18,13 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MAX_SESSIONS: usize = 64;
-pub(crate) const MAX_CONNECTIONS: usize = 128;
+const MAX_SESSIONS: usize = 128;
+pub(crate) const MAX_CONNECTIONS: usize = 256;
 const FD_HEADROOM: usize = 32;
+/// Enough open files for a full server: a PTY for each session, a socket and a kqueue for
+/// each connection, and the headroom the descriptor budget keeps back.
+pub(crate) const FILE_LIMIT: libc::rlim_t =
+    (MAX_SESSIONS + 2 * MAX_CONNECTIONS + FD_HEADROOM) as libc::rlim_t;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_USED_IDENTIFIERS: usize = 65_536;
 pub(crate) const MAX_FRAME: usize = 65_536;
@@ -523,10 +527,11 @@ impl Server {
     }
 
     fn advance_restore_runs(&mut self) {
+        let now = Instant::now();
         let due: Vec<Identifier> = self
             .sessions
             .iter()
-            .filter(|(_, session)| session.restore_run.is_some())
+            .filter(|(_, session)| session.restore_run.as_ref().is_some_and(|run| run.is_due(now)))
             .map(|(id, _)| *id)
             .collect();
         if due.is_empty() {

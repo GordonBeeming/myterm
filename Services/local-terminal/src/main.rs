@@ -154,6 +154,9 @@ fn run() -> io::Result<()> {
         }
         _ => return Err(usage()),
     };
+    if let Err(error) = session::raise_file_limit(server::FILE_LIMIT) {
+        eprintln!("Could not raise the open file limit: {error}. Fewer sessions can open.");
+    }
     let authentication = ClientAuthentication::new()?;
     install_shutdown_handler()?;
     let stopping = || STOPPING.load(Ordering::Relaxed);
@@ -226,8 +229,10 @@ fn start_owner(path: &Path) -> io::Result<()> {
         .stdout(Stdio::null());
     // launchd cleans up a stopped job's process group. The owner has its own
     // group and must survive even an abrupt replacement of that job.
+    let file_limit = session::child_file_limit();
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
+            session::apply_child_file_limit(file_limit)?;
             session::check(libc::setsid())?;
             Ok(())
         });

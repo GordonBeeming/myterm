@@ -217,6 +217,9 @@ struct LocalRustTerminalEndpoint: Sendable {
             "Label": serviceLabel,
             "ProgramArguments": [executable.path, path],
             "RunAtLoad": true,
+            // Every shell a pane runs descends from this job. Without a type launchd treats it as
+            // a background daemon and caps it, and everything it starts, at Utility priority.
+            "ProcessType": "Interactive",
             "StandardErrorPath": serviceLog.path,
             // Saved panes must outlive a restart, and the runtime directory is under /private/tmp.
             "EnvironmentVariables": ["MYTERM_RESTORE_DIRECTORY": location.restoreDirectory.path],
