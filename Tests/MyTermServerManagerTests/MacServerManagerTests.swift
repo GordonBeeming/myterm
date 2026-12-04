@@ -231,6 +231,26 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(launchAttempts, 0)
     }
 
+    // Throwaway probe, never merged: repeats the supervised-startup failure to catch the error
+    // that did not mention the session owner on one CI run.
+    func testProbeSupervisedStartupErrors() throws {
+        var unexpected: [String: Int] = [:]
+        for round in 0..<300 {
+            let fixture = try Fixture { _ in throw MacServerError("Could not bootstrap fixture") }
+            for attempt in 0..<2 {
+                do {
+                    _ = try fixture.run("install", "--instance", "login", "--startup", "login")
+                    unexpected["round \(round) attempt \(attempt): no error", default: 0] += 1
+                } catch {
+                    let message = error.localizedDescription
+                    if !message.contains("session owner") { unexpected["attempt \(attempt): \(message)", default: 0] += 1 }
+                }
+            }
+        }
+        print("PROBE-RESULT unexpected=\(unexpected)")
+        XCTAssertTrue(unexpected.isEmpty, "PROBE \(unexpected)")
+    }
+
     func testLaunchdFailureAfterCapabilityCheckIsRetried() throws {
         var launchAttempts = 0
         let capableServer = Data("#!/bin/sh\nprintf 'session-owner-v1\\n'\n".utf8)
