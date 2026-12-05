@@ -37,3 +37,4 @@ The Mac app also reloads a frontend whose plist changed, or whose loaded definit
 - A restart ends programs that aren't agents. Their panes come back as fresh shells in the same folder.
 - The relay can now request a restart. A Companion button for it is still to come.
 - A frontend left behind by a failed restart without a marker behaves as before, so a crash loop can't start a second owner.
+- An owner older than this decision can't take the request. The Mac app waits on its own view of the agents, then has the current release retire that owner with `retire-owner`, which checks the process's start time, arguments and lock before it signals anything. This applies only once per install.
