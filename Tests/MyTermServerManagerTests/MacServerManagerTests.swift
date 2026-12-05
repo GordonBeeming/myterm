@@ -887,6 +887,54 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(commands, ["bootout", "print", "bootstrap", "bootstrap", "bootstrap"])
     }
 
+    func testRetiringALegacyOwnerRunsTheSelectedReleasesCommandWithTheWaitedOnPidAndStartTime() async throws {
+        final class Calls: @unchecked Sendable {
+            let lock = NSLock()
+            var runs: [(URL, [String])] = []
+        }
+        let calls = Calls()
+        let selected = URL(fileURLWithPath: "/payloads/new/MyTerm Server.app/Contents/MacOS/myterm-server")
+        let socket = URL(fileURLWithPath: "/runtime/terminal.sock")
+        let running = LegacyOwner(pid: 4242, startSeconds: 1_700_000_123)
+        let owner = BundledLegacyOwner(observe: { running }, prepare: { selected }, publicSocket: socket,
+                                       run: { executable, arguments in calls.lock.withLock { calls.runs.append((executable, arguments)) } })
+
+        let found = try await owner.owner()
+        XCTAssertEqual(found, running)
+        try await owner.retire(running)
+
+        XCTAssertEqual(calls.runs.count, 1)
+        XCTAssertEqual(calls.runs.first?.0, selected, "the old payload running the owner has no such command")
+        XCTAssertEqual(calls.runs.first?.1,
+                       ["retire-owner", "/runtime/terminal.sock", "--pid", "4242", "--started", "1700000123"])
+    }
+
+    func testNothingRunsWhenTheSelectedReleaseCannotBePreparedForRetirement() async throws {
+        final class Ran: @unchecked Sendable { var count = 0 }
+        let ran = Ran()
+        let owner = BundledLegacyOwner(
+            observe: { LegacyOwner(pid: 1, startSeconds: 1) },
+            prepare: { throw MacServerError(BundledLegacyOwner.unsupportedRelease) },
+            publicSocket: URL(fileURLWithPath: "/runtime/terminal.sock"), run: { _, _ in ran.count += 1 })
+        do {
+            try await owner.retire(LegacyOwner(pid: 1, startSeconds: 1))
+            XCTFail("An unverified release must not be run")
+        } catch {
+            XCTAssertEqual(error.localizedDescription,
+                           "The installed server release can't restart this older server. Check for a server update, then try again.")
+        }
+        XCTAssertEqual(ran.count, 0)
+    }
+
+    func testOnlyAReleaseThatAnswersExactlyOwnerRetireV1IsRun() throws {
+        XCTAssertNoThrow(try BundledLegacyOwner.requireRetireCapability(in: "owner-retire-v1\n"))
+        for other in ["", "session-owner-v1\n", "owner-retire-v2\n", "owner-retire-v1\nsession-owner-v1\n"] {
+            XCTAssertThrowsError(try BundledLegacyOwner.requireRetireCapability(in: other), other) {
+                XCTAssertEqual($0.localizedDescription, BundledLegacyOwner.unsupportedRelease)
+            }
+        }
+    }
+
     func testPinnedAndOlderServerUpdatesNeverReachTheFrontend() throws {
         let live = LiveInstance()
         let fixture = try Fixture(activationRuntime: live.runtime)

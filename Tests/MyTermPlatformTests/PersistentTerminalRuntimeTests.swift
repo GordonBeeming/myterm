@@ -517,6 +517,46 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
                        "only a missing server is waited out; a missing shell is not")
     }
 
+    func testAReattachUnderTheGraceIsNotWorthANoticeAndASixSecondGapIs() {
+        var now = ContinuousClock.now
+        var gap = RustReconnectGap(now: { now })
+
+        gap.dropped()
+        now = now.advanced(by: .seconds(2))
+        XCTAssertFalse(gap.reattached(grace: .seconds(5)))
+
+        gap.dropped()
+        now = now.advanced(by: .seconds(6))
+        XCTAssertTrue(gap.reattached(grace: .seconds(5)))
+    }
+
+    func testARepeatedFailureDoesNotRestartTheGapAndAReattachClearsIt() {
+        var now = ContinuousClock.now
+        var gap = RustReconnectGap(now: { now })
+
+        XCTAssertTrue(gap.dropped(), "the first drop tells the pane's notice that an outage began")
+        now = now.advanced(by: .seconds(4))
+        XCTAssertFalse(gap.dropped(), "a retry inside the same outage does not tell it again")
+        now = now.advanced(by: .seconds(2))
+        XCTAssertTrue(gap.reattached(grace: .seconds(5)), "the outage began at the first drop")
+        XCTAssertFalse(gap.reattached(grace: .seconds(5)), "a pane that never dropped has no gap")
+        XCTAssertTrue(gap.dropped(), "the next outage is told again")
+        XCTAssertEqual(RustReconnectGap.defaultGrace, .seconds(5))
+    }
+
+    func testTheGapRuleAppliesToAHardFailureToo() {
+        var now = ContinuousClock.now
+        var gap = RustReconnectGap(now: { now })
+        XCTAssertTrue(gap.isNoticeable(grace: .seconds(5), whenNeverDropped: true), "no recorded drop means no gap to judge")
+        XCTAssertFalse(gap.isNoticeable(grace: .seconds(5), whenNeverDropped: false))
+        gap.dropped()
+        now = now.advanced(by: .seconds(2))
+        XCTAssertFalse(gap.isNoticeable(grace: .seconds(5), whenNeverDropped: true))
+        now = now.advanced(by: .seconds(4))
+        XCTAssertTrue(gap.isNoticeable(grace: .seconds(5), whenNeverDropped: false))
+        XCTAssertEqual(gap.elapsed(), .seconds(6))
+    }
+
     func testARestartedShellRunsOnlyTheAgentResumeCommandInItsFolder() {
         let original = TerminalSessionConfiguration(
             workingDirectory: URL(fileURLWithPath: "/tmp/pane", isDirectory: true),

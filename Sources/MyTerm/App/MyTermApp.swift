@@ -435,7 +435,7 @@ final class MyTermStartup {
                     try server.update(from: app, current: previous, channel: channel, automatic: false)
                 }.value
             }
-        }, serverRestarter: engine.serverRestarter)
+        }, serverRestarter: engine.serverRestarter, legacyOwner: server.legacyOwner)
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
                             terminalEngine: engine, updates: updates)
         #else
