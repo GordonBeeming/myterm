@@ -552,6 +552,25 @@ Keep previous images until the upgrade is verified. Do not delete persistent dir
 
 If a release has no incompatible database migration, restore the previous image tag and run `up -d`. If database compatibility changed, follow that release's rollback instructions and restore the matching backup while the relay is stopped. A backup restore can discard changes made after the backup, so plan the rollback before upgrading.
 
+### Update cloudflared with every relay deploy
+
+Every relay deploy ends with a cloudflared update. The service runs with `--no-autoupdate`, so it stays on the version it was installed with until someone upgrades it. The Tunnels page in the Cloudflare dashboard flags an outdated connector version.
+
+Do it after the relay upgrade is verified, once per server. Restarting cloudflared briefly drops the tunnel connections for every environment it serves, dev and prod together:
+
+```bash
+sudo apt-get update
+sudo apt-get install --only-upgrade cloudflared
+cloudflared --version
+sudo systemctl restart cloudflared
+sudo systemctl is-active cloudflared
+sudo journalctl -u cloudflared --since "-2min" --no-pager -o cat | grep "Registered tunnel connection"
+curl --fail http://127.0.0.1:8788/healthz
+curl --fail http://127.0.0.1:8787/healthz
+```
+
+The connector should show **Healthy** in the dashboard with the new version. The `Connection terminated` errors logged during the restart come from the old process shutting down. A host with only one environment checks only its own health port.
+
 ### Add or recover a passkey
 
 In a fresh two-instance setup, these examples operate dev. To add a passkey while preserving existing credentials:
