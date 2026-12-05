@@ -1,5 +1,6 @@
 import MyTermCore
 import MyTermRemote
+import MyTermUI
 import SwiftUI
 
 /// The selected Mac's authoritative projection, with no second client-side attention engine.
@@ -8,6 +9,7 @@ struct CompanionSessionNavigationView: View {
     let inbox: Bool
     var didOpen: () -> Void = {}
     @State private var query = ""
+    @AppStorage(SessionInboxSection.settingKey) private var groupsByStatus = false
 
     private var items: [SessionNavigationItem] {
         guard let projection = scene.projection else { return [] }
@@ -26,76 +28,98 @@ struct CompanionSessionNavigationView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            Section {
-                ForEach(items) { item in
-                    Button {
-                        Task { await open(item) }
-                    } label: {
-                        HStack {
-                            if inbox {
-                                // Unread, the way Messages shows it: the dot goes once the row is opened.
-                                Circle().fill(isUnread(item) ? Color.blue : Color.clear)
-                                    .frame(width: 10, height: 10)
-                                    .accessibilityHidden(true)
-                            }
-                            Image(systemName: item.tab.agentActivity == .awaitingInput ? "questionmark.circle" :
-                                    item.tab.kind == .browser ? "globe" : "terminal")
-                                .frame(width: 26)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(inbox ? item.workspaceTitle : item.tab.title).foregroundStyle(.primary)
-                                    .fontWeight(inbox && isUnread(item) ? .semibold : .regular)
-                                if inbox {
-                                    Text([item.tab.title, item.tab.workingDirectory?.lastPathComponent]
-                                        .compactMap { $0 }.joined(separator: " · "))
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                } else {
-                                    Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                            if inbox, let status = status(for: item.tab.agentActivity) {
-                                Text(status).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .accessibilityIdentifier("session-destination-\(item.id.rawValue)")
-                    .accessibilityValue(inbox && isUnread(item) ? "Unread" : "")
-                    .accessibilityActions {
-                        if inbox {
-                            Button("Dismiss") { dismiss(item) }
-                        }
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        if inbox {
-                            Button("Dismiss", systemImage: "xmark", role: .destructive) {
-                                dismiss(item)
-                            }
-                            .accessibilityIdentifier("session-dismiss-\(item.id.rawValue)")
-                        }
-                    }
-                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        if inbox && isUnread(item) {
-                            Button("Mark read", systemImage: "envelope.open") {
-                                Task { await markRead(item) }
-                            }
-                            .tint(.blue)
-                            .accessibilityIdentifier("session-mark-read-\(item.id.rawValue)")
-                        }
+            if inbox && groupsByStatus && !items.isEmpty {
+                ForEach(SessionInboxSection.group(items), id: \.section) { group in
+                    Section(group.section.title) {
+                        ForEach(group.items) { item in row(item) }
                     }
                 }
-                if items.isEmpty {
-                    ContentUnavailableView(inbox ? "Inbox empty" : "No matching tabs",
-                                           systemImage: inbox ? "tray" : "magnifyingglass")
-                }
-            } header: {
-                if inbox && !items.isEmpty {
-                    let count = items.filter(isUnread).count
-                    Text(count == 0 ? "Recent" : "\(count) unread")
+            } else {
+                Section {
+                    ForEach(items) { item in row(item) }
+                    if items.isEmpty {
+                        ContentUnavailableView(inbox ? "Inbox empty" : "No matching tabs",
+                                               systemImage: inbox ? "tray" : "magnifyingglass")
+                    }
+                } header: {
+                    if inbox && !items.isEmpty {
+                        let count = items.filter(isUnread).count
+                        Text(count == 0 ? "Recent" : "\(count) unread")
+                    }
                 }
             }
         }
         .searchable(text: $query, prompt: inbox ? "Search inbox" : "Search tabs")
         .accessibilityIdentifier(inbox ? "session-inbox" : "session-quick-jump")
+    }
+
+    private func row(_ item: SessionNavigationItem) -> some View {
+        Button {
+            Task { await open(item) }
+        } label: {
+            HStack {
+                if inbox {
+                    // Unread, the way Messages shows it: the dot goes once the row is opened.
+                    Circle().fill(isUnread(item) ? Color.blue : Color.clear)
+                        .frame(width: 10, height: 10)
+                        .accessibilityHidden(true)
+                }
+                Image(systemName: item.tab.agentActivity == .awaitingInput ? "questionmark.circle" :
+                        item.tab.kind == .browser ? "globe" : "terminal")
+                    .frame(width: 26)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(inbox ? item.workspaceTitle : item.tab.title).foregroundStyle(.primary)
+                        .fontWeight(inbox && isUnread(item) ? .semibold : .regular)
+                    if inbox {
+                        Text([item.tab.title, item.tab.workingDirectory?.lastPathComponent]
+                            .compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if inbox, item.tab.agentActivity == .working, let line = item.tab.agentStatusLine {
+                        MarqueeText(line)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(.quaternary, in: Capsule())
+                            .accessibilityIdentifier("session-status-line-\(item.id.rawValue)")
+                    }
+                }
+                Spacer()
+                if inbox && groupsByStatus, let date = item.tab.agentActivityDate {
+                    TimelineView(.everyMinute) { context in
+                        Text(SessionInboxSection.age(since: date, now: context.date))
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                } else if inbox, let status = status(for: item.tab.agentActivity) {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityIdentifier("session-destination-\(item.id.rawValue)")
+        .accessibilityValue(inbox && isUnread(item) ? "Unread" : "")
+        .accessibilityActions {
+            if inbox {
+                Button("Dismiss") { dismiss(item) }
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            if inbox {
+                Button("Dismiss", systemImage: "xmark", role: .destructive) {
+                    dismiss(item)
+                }
+                .accessibilityIdentifier("session-dismiss-\(item.id.rawValue)")
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            if inbox && isUnread(item) {
+                Button("Mark read", systemImage: "envelope.open") {
+                    Task { await markRead(item) }
+                }
+                .tint(.blue)
+                .accessibilityIdentifier("session-mark-read-\(item.id.rawValue)")
+            }
+        }
     }
 
     /// The dot carries finished and unanswered work, so only states it cannot show get text.

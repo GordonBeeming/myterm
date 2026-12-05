@@ -68,6 +68,12 @@ final class AppModel {
     /// What each tab's agent is doing. A tab with nothing to say is simply absent.
     /// Runtime only: an indicator that survived a relaunch would point at work the user has moved on from.
     var agentAttention: [TabID: AgentActivity] = [:]
+    /// The line a program last reported about its work through OSC 7501, for each tab.
+    /// Runtime only, for the same reason as `agentAttention`.
+    var agentStatusLines: [TabID: String] = [:]
+    /// What each tab's agent last reported, from hooks or OSC 7501, before reading quietens it.
+    /// OSC 7501 reports correct the tab only when they disagree with this.
+    var agentLastReportedActivity: [TabID: AgentActivity] = [:]
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
     /// Runtime only: it says what is running now, which is the one thing a saved handle cannot say.
     var liveAgentTabs: [TabID: String] = [:]
@@ -3125,6 +3131,7 @@ final class AppModel {
             }
             guard let accepted = nativeAgentReportFilters[tabID, default: AgentReportFilter()].process(report) else { return }
             report = accepted
+            agentLastReportedActivity[tabID] = report.activity
             recordAgentActivity(
                 report,
                 workspaceID: workspaceID,
@@ -3157,6 +3164,18 @@ final class AppModel {
                 recordAgentTitle(title, workspaceID: workspaceID, tabGroupID: tabGroupID,
                                  tabID: tabID, sessionID: sessionID)
             }
+        case .programStatus(let report):
+            if let agent = report.agentName,
+               let activity = report.correctedActivity(after: agentLastReportedActivity[tabID]) {
+                agentLastReportedActivity[tabID] = activity
+                // Attention only: the report has no conversation ID, so session recovery stays with the hooks.
+                recordAgentActivity(AgentActivityReport(agent: agent, activity: activity),
+                                    workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+            }
+            let line = report.statusLine(replacing: agentStatusLines[tabID])
+            guard line != agentStatusLines[tabID] else { return }
+            agentStatusLines[tabID] = line
+            companionHost.workspaceDidChange()
         case .titleChanged(let title):
             recordAgentTitle(
                 title,

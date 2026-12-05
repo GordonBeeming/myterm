@@ -281,6 +281,7 @@ struct CompanionSettingsView: View {
     let services: CompanionServices
     let scene: SceneModel
     @State private var confirmsNotificationReset = false
+    @AppStorage(SessionInboxSection.settingKey) private var groupsInboxByStatus = false
 
     var body: some View {
         Form {
@@ -291,6 +292,13 @@ struct CompanionSettingsView: View {
                     }
                 }
                 Text("Adaptive panes use the Mac layout when space allows.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Inbox") {
+                Toggle("Group by status", isOn: $groupsInboxByStatus)
+                    .accessibilityIdentifier("inbox-group-by-status")
+                Text("Shows working sessions above done sessions, with the time of each agent's last change.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

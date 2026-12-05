@@ -142,6 +142,9 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
     public let agentActivity: AgentActivity?
     /// Host event time, absent when connected to an older host.
     public let agentActivityDate: Date?
+    /// The line the agent last reported about its work. Absent from older hosts, and when the
+    /// agent reports no status.
+    public let agentStatusLine: String?
     /// Identifies the website data store backing this browser tab on the host, so a companion can
     /// key its own store the same way and inherit the workspace's browser-data boundary instead of
     /// inventing one. Absent from hosts that predate companion cookie sharing.
@@ -151,7 +154,7 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
                 terminalSessionID: TerminalSessionID?, browserURL: URL? = nil,
                 workingDirectory: URL? = nil, isRunning: Bool? = nil,
                 agentActivity: AgentActivity? = nil, agentActivityDate: Date? = nil,
-                browserProfileStoreID: UUID? = nil) {
+                agentStatusLine: String? = nil, browserProfileStoreID: UUID? = nil) {
         self.id = id
         self.title = title
         self.kind = kind
@@ -161,6 +164,7 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
         self.isRunning = isRunning
         self.agentActivity = agentActivity
         self.agentActivityDate = agentActivityDate
+        self.agentStatusLine = agentStatusLine
         self.browserProfileStoreID = browserProfileStoreID
     }
 }

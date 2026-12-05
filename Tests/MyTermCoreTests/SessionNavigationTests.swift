@@ -107,4 +107,34 @@ final class SessionNavigationTests: XCTestCase {
             workspaces: base.workspaces + [emptyWorkspace(emptyID, folder: otherFolder)] + unrelated)
         XCTAssertEqual(SessionNavigationItem.items(in: moved, query: "Wanted").first?.folderWorkspaceCount, 1)
     }
+
+    func testInboxSectionsSplitWorkingFromDoneAndKeepTheInboxOrder() {
+        let working = tab("Working", activity: .working, time: 30)
+        let question = tab("Question", activity: .awaitingInput, time: 20)
+        let finished = tab("Finished", activity: .finished, time: 10)
+        let idle = tab("Idle", activity: .ready, time: 40)
+        let shell = tab("Shell")
+        let items = SessionNavigationItem.items(in: projection([shell, idle, finished, question, working]))
+        let sections = SessionInboxSection.group(items)
+        XCTAssertEqual(sections.map(\.section), [.working, .done])
+        XCTAssertEqual(sections[0].items.map(\.id), [working.id])
+        XCTAssertEqual(sections[1].items.map(\.id),
+                       items.map(\.id).filter { $0 != working.id },
+                       "a question stays in Done, in the inbox's own order")
+    }
+
+    func testInboxSectionsLeaveOutAnEmptyWorkingGroup() {
+        let items = SessionNavigationItem.items(in: projection([tab("Finished", activity: .finished)]))
+        XCTAssertEqual(SessionInboxSection.group(items).map(\.section), [.done])
+        XCTAssertTrue(SessionInboxSection.group([]).isEmpty)
+    }
+
+    func testInboxAgeIsShortAndNeverNegative() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        XCTAssertEqual(SessionInboxSection.age(since: now.addingTimeInterval(5), now: now), "now")
+        XCTAssertEqual(SessionInboxSection.age(since: now.addingTimeInterval(-59), now: now), "now")
+        XCTAssertEqual(SessionInboxSection.age(since: now.addingTimeInterval(-240), now: now), "4m")
+        XCTAssertEqual(SessionInboxSection.age(since: now.addingTimeInterval(-7200), now: now), "2h")
+        XCTAssertEqual(SessionInboxSection.age(since: now.addingTimeInterval(-3 * 86400), now: now), "3d")
+    }
 }

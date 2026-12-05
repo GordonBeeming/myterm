@@ -1,10 +1,12 @@
 import MyTermCore
+import MyTermUI
 import SwiftUI
 
 struct SessionNavigationView: View {
     let model: AppModel
     let inbox: Bool
     @State private var query = ""
+    @AppStorage(SessionInboxSection.settingKey) private var groupsByStatus = false
     @State private var selection: TabID?
     @FocusState private var searchFocused: Bool
     @Environment(\.dismiss) private var dismiss
@@ -32,23 +34,16 @@ struct SessionNavigationView: View {
                 ContentUnavailableView(inbox ? "No terminal sessions" : "No matching tabs",
                                        systemImage: inbox ? "tray" : "magnifyingglass")
             } else {
-                List(items, selection: $selection) { item in
-                    Button { open(item) } label: {
-                        HStack {
-                            Image(systemName: item.tab.agentActivity == .awaitingInput ? "questionmark.circle" :
-                                    item.tab.kind == .browser ? "globe" : "terminal")
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.tab.title)
-                                Text(item.subtitleWithFolderCount).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    .accessibilityLabel(item.accessibleSubtitle)
+                List(selection: $selection) {
+                    if inbox && groupsByStatus {
+                        ForEach(SessionInboxSection.group(items), id: \.section) { group in
+                            Section(group.section.title) {
+                                ForEach(group.items) { item in row(item) }
                             }
-                            Spacer()
-                            if let activity = item.tab.agentActivity, activity.needsAttention {
-                                Text(activity == .awaitingInput ? "Needs reply" : "Finished")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).tag(item.id)
+                        }
+                    } else {
+                        ForEach(items) { item in row(item) }
+                    }
                 }
             }
             if inbox {
@@ -62,6 +57,37 @@ struct SessionNavigationView: View {
         .onAppear { searchFocused = true; selection = items.first?.id }
         .onChange(of: query) { _, _ in selection = items.first?.id }
         .onKeyPress(.return) { open(items.first { $0.id == selection } ?? items.first); return .handled }
+    }
+
+    private func row(_ item: SessionNavigationItem) -> some View {
+        Button { open(item) } label: {
+            HStack {
+                Image(systemName: item.tab.agentActivity == .awaitingInput ? "questionmark.circle" :
+                        item.tab.kind == .browser ? "globe" : "terminal")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.tab.title)
+                    Text(item.subtitleWithFolderCount).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .accessibilityLabel(item.accessibleSubtitle)
+                    if inbox, item.tab.agentActivity == .working, let line = item.tab.agentStatusLine {
+                        MarqueeText(line)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(.quaternary, in: Capsule())
+                    }
+                }
+                Spacer()
+                if let activity = item.tab.agentActivity, activity.needsAttention {
+                    Text(activity == .awaitingInput ? "Needs reply" : "Finished")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if inbox && groupsByStatus, let date = item.tab.agentActivityDate {
+                    TimelineView(.everyMinute) { context in
+                        Text(SessionInboxSection.age(since: date, now: context.date))
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).tag(item.id)
     }
 
     private func open(_ item: SessionNavigationItem?) {

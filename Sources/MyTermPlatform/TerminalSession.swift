@@ -250,6 +250,8 @@ public enum TerminalSessionEvent: Equatable, Sendable {
     case agentActivity(AgentActivityReport)
     /// An attachment snapshot restores state; it is not a newly occurring agent event.
     case restoredAgentActivity(AgentActivityReport)
+    /// A program in the pane reported its status through OSC 7501.
+    case programStatus(ProgramStatusReport)
     case workingDirectoryChanged(URL)
     case openURL(URL)
     case processTerminated(exitCode: Int32?)

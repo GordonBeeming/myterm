@@ -133,6 +133,8 @@ extension AppModel {
         pendingAgentToolRequests.removeValue(forKey: tabID)
         agentInbox.markRead(tabID: tabID)
         agentAttention.removeValue(forKey: tabID)
+        agentStatusLines.removeValue(forKey: tabID)
+        agentLastReportedActivity.removeValue(forKey: tabID)
     }
 
     /// Brings a tab forward, for a banner the user clicked.

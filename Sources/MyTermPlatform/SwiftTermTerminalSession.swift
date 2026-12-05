@@ -239,6 +239,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 self.onEvent?(.agentActivity(report))
             }
         }
+        terminal.onProgramStatus = { [weak self] report in
+            Task { @MainActor [weak self] in
+                self?.onEvent?(.programStatus(report))
+            }
+        }
         terminal.onShellReady = { [weak self] token in
             Task { @MainActor [weak self] in
                 self?.receiveShellReadiness(token)
@@ -1753,6 +1758,7 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     var onOpenWebURL: ((URL) -> Void)?
     var onContentChanged: (() -> Void)?
     var onAgentActivity: ((AgentActivityReport) -> Void)?
+    var onProgramStatus: ((ProgramStatusReport) -> Void)?
     fileprivate var onShellActivity: ((ShellActivity) -> Void)?
     var onShellReady: ((String) -> Void)?
     var onRawOutput: ((Data) -> Void)?
@@ -1825,6 +1831,16 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
                 return
             }
             self.onAgentActivity?(report)
+        }
+        getTerminal().registerOscHandler(code: ProgramStatusReport.oscCode) { [weak self] payload in
+            guard let self, let text = String(bytes: payload, encoding: .utf8) else { return }
+            if ProgramStatusReport.isProbe(text) {
+                // No answer means the program never reports, which is how the setting turns this off.
+                guard UserDefaults.standard.bool(forKey: ProgramStatusReport.settingKey) else { return }
+                self.getTerminal().sendResponse(text: ProgramStatusReport.probeReply)
+            } else if let report = ProgramStatusReport(payload: text) {
+                self.onProgramStatus?(report)
+            }
         }
     }
 

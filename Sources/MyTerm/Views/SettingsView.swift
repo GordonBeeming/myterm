@@ -21,6 +21,8 @@ struct SettingsView: View {
     @State private var antigravityHooks = AgentHooksController(target: .antigravity)
     @State private var grokHooks = AgentHooksController(target: .grok)
     @State private var installedBrowsers = ExternalBrowserCatalog.installedBrowsers()
+    @AppStorage(SessionInboxSection.settingKey) private var groupsInboxByStatus = false
+    @AppStorage(ProgramStatusReport.settingKey) private var readsProgramStatus = false
 
     @State private var section: SettingsSection = .general
     @State private var scopeWorkspaceID: WorkspaceID?
@@ -363,6 +365,18 @@ struct SettingsView: View {
                 ))
 
                 Text("MyTerm keeps the activity list when you hide the bell.")
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(Theme.textSecondary)
+
+                Toggle("Group the session inbox by status", isOn: $groupsInboxByStatus)
+
+                Text("Shows working sessions above done sessions, with the time of each agent's last change.")
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(Theme.textSecondary)
+
+                Toggle("Show what working agents are doing", isOn: $readsProgramStatus)
+
+                Text("Agents that support the terminal status protocol, such as Claude Code, report their state and a short line about their current work. The line scrolls in the session inbox, and the state catches permission prompts and interrupted turns that hooks miss. Applies to agents started after you change it.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
             }
