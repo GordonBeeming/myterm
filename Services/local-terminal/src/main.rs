@@ -7,6 +7,7 @@ mod permissions;
 mod relay_ingress;
 mod restart;
 mod restore;
+mod retire;
 mod server;
 mod session;
 mod socket;
@@ -58,6 +59,12 @@ fn run() -> io::Result<Exit> {
             handoff::OWNER_PROTOCOL
         ));
     }
+    // Apart from `--service-capabilities`, whose exact output every release checks.
+    if first.as_deref() == Some(std::ffi::OsStr::new("--owner-retire-capabilities"))
+        && second.is_none()
+    {
+        return finished(writeln!(io::stdout().lock(), "{}", retire::CAPABILITY));
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--activation-capabilities"))
         && second.is_none()
     {
@@ -80,6 +87,26 @@ fn run() -> io::Result<Exit> {
             "session-owner-v{} {pid}",
             handoff::OWNER_PROTOCOL
         ));
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("retire-owner")) {
+        let usage = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: myterm-server retire-owner <socket-path> --pid <pid> --started <unix-seconds>",
+            )
+        };
+        let number = |value: std::ffi::OsString| value.into_string().ok()?.parse::<u64>().ok();
+        let socket = second.ok_or_else(usage)?;
+        let (pid, started) = match (args.next(), args.next(), args.next(), args.next(), args.next()) {
+            (Some(pid_flag), Some(pid), Some(started_flag), Some(started), None)
+                if pid_flag == "--pid" && started_flag == "--started" =>
+            {
+                let pid = number(pid).and_then(|pid| u32::try_from(pid).ok());
+                (pid.ok_or_else(usage)?, number(started).ok_or_else(usage)?)
+            }
+            _ => return Err(usage()),
+        };
+        return finished(retire::run(Path::new(&socket), pid, started));
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--permission-request")) {
         let name = second
