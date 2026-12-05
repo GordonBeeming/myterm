@@ -48,6 +48,8 @@ The two profile-name variables must exactly match the embedded `Name` values. Th
 
 Pull requests that touch Companion or its integration dependencies run remote, relay, service, and iOS unit tests without access to the `beta` environment. Pushes to `main` run the TestFlight pipeline when they change Companion, a package it ships, or its build and deployment files. The upload starts after all validation jobs pass.
 
+Automatic uploads check that the tested commit is still at the tip of `main` before validation and again before signing. If `main` has moved, the workflow queues a new run from the current tip.
+
 The app and notification extension set `ITSAppUsesNonExemptEncryption: false` in `Companion/project.yml`. The declaration is included in each build so App Store Connect does not require the same encryption answer after every upload.
 
 This records the OS-provided-encryption classification for both targets. Pairing, terminal messages, and notification content use Apple's CryptoKit `HPKE.Sender` and `HPKE.Recipient` with `P256_SHA256_AES_GCM_256`; signing, hashing, and key derivation also use CryptoKit. HTTPS uses the system networking implementation. These algorithms are supplied by Apple's operating system, with no separately bundled cryptographic implementation. The relevant code is in [PairingCrypto.swift](../Packages/MyTermRemote/Sources/MyTermRemote/PairingCrypto.swift), [AuthenticatedChannel.swift](../Packages/MyTermRemote/Sources/MyTermRemote/AuthenticatedChannel.swift), and [PushNotificationCrypto.swift](../Packages/MyTermRemote/Sources/MyTermRemote/PushNotificationCrypto.swift).

@@ -73,8 +73,11 @@ jobs:
   source:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
     outputs:
-      sha: ${{ steps.source.outputs.sha || github.sha }}
+      sha: ${{ github.event_name == 'pull_request' && github.sha || steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
       build_number: ${{ steps.source.outputs.build_number }}
     steps:
@@ -93,6 +96,7 @@ jobs:
 
   remote-core:
     needs: source
+    if: needs.source.outputs.sha != ''
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
@@ -113,6 +117,7 @@ jobs:
 
   relay-browser:
     needs: source
+    if: needs.source.outputs.sha != ''
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
@@ -142,6 +147,7 @@ jobs:
 
   services:
     needs: source
+    if: needs.source.outputs.sha != ''
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -167,6 +173,7 @@ jobs:
 
   relay-cloudflare:
     needs: source
+    if: needs.source.outputs.sha != ''
     runs-on: ubuntu-24.04
     env:
       WRANGLER_SEND_METRICS: "false"
@@ -190,6 +197,7 @@ jobs:
 
   ios:
     needs: source
+    if: needs.source.outputs.sha != ''
     runs-on: xcode-27
     timeout-minutes: 60
     env:
@@ -230,24 +238,47 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 90
     environment: beta
+    permissions:
+      contents: read
+      actions: write
     steps:
+      - name: Install the matching Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Check the source is still current before signing
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          HISTORICAL_SOURCE: ${{ inputs.source_sha }}
+        run: |
+          if [[ -z "$HISTORICAL_SOURCE" ]]; then
+            main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+            if [[ "$SOURCE_SHA" != "$main_sha" ]]; then
+              gh workflow run companion.yml --repo "$GITHUB_REPOSITORY" --ref main
+              echo "A newer main commit supersedes this upload. Queued a build from main."
+              exit 0
+            fi
+          fi
+          echo 'upload=true' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.current.outputs.upload == 'true'
         with:
           ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
       - name: Check out the uploader for historical source builds
-        if: needs.source.outputs.sha != github.sha
+        if: steps.current.outputs.upload == 'true' && needs.source.outputs.sha != github.sha
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ github.sha }}
           path: .testflight-workflow
           persist-credentials: false
       - name: Verify actual SDK
+        if: steps.current.outputs.upload == 'true'
         run: bash script/verify_companion_toolchain.sh 27.2
-      - name: Install the matching Metal toolchain
-        run: xcodebuild -downloadComponent MetalToolchain
-      - name: Install XcodeGen
-        run: command -v xcodegen >/dev/null || brew install xcodegen
       - name: Archive, validate, and upload
+        if: steps.current.outputs.upload == 'true'
         env:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           CODE_SIGN_IDENTITY: ${{ vars.CODE_SIGN_IDENTITY }}
@@ -271,7 +302,7 @@ jobs:
             bash script/deploy_companion_testflight.sh
           fi
       - name: Preserve exported IPA
-        if: always()
+        if: always() && steps.current.outputs.upload == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MyTermCompanion-${{ needs.source.outputs.build_number }}-attempt-${{ github.run_attempt }}.ipa

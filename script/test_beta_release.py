@@ -246,7 +246,10 @@ class CompanionReleaseTests(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_RUN_NUMBER": "107",
                                          "GITHUB_EVENT_NAME": event, "REQUESTED_SOURCE_SHA": requested}), \
                     patch.object(companion_release, "git", return_value=SHA) as git, \
-                    patch.object(companion_release, "github", return_value={"commit": {"verification": {"verified": verified}}}), \
+                    patch.object(companion_release, "github", side_effect=lambda path: {
+                        "git/ref/heads/main": {"object": {"sha": SHA}},
+                        f"commits/{requested or SHA}": {"commit": {"verification": {"verified": verified}}},
+                    }[path]), \
                     patch.object(companion_release, "find_release", return_value=existing) as lookup, \
                     patch.object(companion_release, "reserved_beta_version", return_value=VERSION), \
                     patch.object(companion_release, "beta_version", return_value=VERSION), \
@@ -258,6 +261,15 @@ class CompanionReleaseTests(unittest.TestCase):
         values, _, lookup = self.prepare()
         self.assertEqual(values, dict(sha=SHA, version=VERSION, build_number="9999.1.7"))
         lookup.assert_not_called()
+
+    def test_superseded_source_dispatches_current_main_without_selecting_a_build(self):
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push", "REQUESTED_SOURCE_SHA": ""}), \
+                patch.object(companion_release, "git", return_value=SHA), \
+                patch.object(companion_release, "github", side_effect=[{"object": {"sha": "b" * 40}}, None]) as api, \
+                patch.object(companion_release, "beta_version") as version:
+            companion_release.prepare()
+        self.assertEqual(api.call_args.args, ("actions/workflows/companion.yml/dispatches", {"ref": "main"}))
+        version.assert_not_called()
 
     def test_manual_resubmission_keeps_the_published_source_and_version(self):
         historical = "b" * 40

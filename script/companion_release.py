@@ -24,6 +24,10 @@ def prepare():
         if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch" or not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise RuntimeError("Companion resubmission requires a manual dispatch with a full commit SHA")
         git("merge-base", "--is-ancestor", sha, head)
+    elif github("git/ref/heads/main")["object"]["sha"] != sha:
+        github("actions/workflows/companion.yml/dispatches", {"ref": "main"})
+        print("A newer main commit supersedes this TestFlight source. Queued a build from main.")
+        return
     if not github(f"commits/{sha}")["commit"]["verification"]["verified"]:
         raise RuntimeError("Companion source must have a verified signature")
 

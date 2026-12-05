@@ -139,7 +139,12 @@ raise 'macOS beta still calls Companion' if beta_jobs.values.any? { |job| job['u
 raise 'macOS publication depends on an unrelated job' unless beta_jobs.fetch('publish').fetch('needs').sort == %w[macos source]
 deploy = workflow('companion.yml').fetch('jobs').fetch('deploy-beta')
 raise 'TestFlight upload bypasses validation' unless deploy.fetch('needs').sort == %w[ios relay-browser relay-cloudflare remote-core services source]
-checks += 3
+deploy_steps = deploy.fetch('steps')
+guard = deploy_steps.index { |step| step['id'] == 'current' }
+archive = deploy_steps.index { |step| step['name'] == 'Archive, validate, and upload' }
+raise 'TestFlight signing bypasses the main ref guard' unless guard && archive && guard < archive &&
+  deploy_steps.fetch(archive).fetch('if').include?("steps.current.outputs.upload == 'true'")
+checks += 4
 %w[build.yml relay-release.yml].each do |name|
   raise "#{name} lost its release trigger" unless events(name).key?('release')
 end
