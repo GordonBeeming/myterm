@@ -901,7 +901,9 @@ final class MacServerManagerTests: XCTestCase {
 
         let found = try await owner.owner()
         XCTAssertEqual(found, running)
-        try await owner.retire(running)
+        let retirement = try await owner.prepareRetirement(of: running)
+        XCTAssertEqual(calls.runs.count, 0, "preparing verifies the release but stops nothing")
+        try await retirement.execute()
 
         XCTAssertEqual(calls.runs.count, 1)
         XCTAssertEqual(calls.runs.first?.0, selected, "the old payload running the owner has no such command")
@@ -917,7 +919,7 @@ final class MacServerManagerTests: XCTestCase {
             prepare: { throw MacServerError(BundledLegacyOwner.unsupportedRelease) },
             publicSocket: URL(fileURLWithPath: "/runtime/terminal.sock"), run: { _, _ in ran.count += 1 })
         do {
-            try await owner.retire(LegacyOwner(pid: 1, startSeconds: 1))
+            _ = try await owner.prepareRetirement(of: LegacyOwner(pid: 1, startSeconds: 1))
             XCTFail("An unverified release must not be run")
         } catch {
             XCTAssertEqual(error.localizedDescription,

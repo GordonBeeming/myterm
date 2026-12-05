@@ -19,9 +19,17 @@ public struct LegacyOwner: Equatable, Sendable {
 public protocol LegacyOwnerRestarting: Sendable {
     /// The live session owner, or nil when none is running.
     func owner() async throws -> LegacyOwner?
-    /// Stops `owner` and leaves the next start to bring a new one up. The owner names the process
-    /// that was waited on, so a different one is never retired in its place.
-    func retire(_ owner: LegacyOwner) async throws
+    /// Verifies the release that will retire `owner` and checks it can, without stopping anything.
+    /// Done before the final readiness check, so a slow verification cannot let the world change
+    /// between that check and the stop.
+    func prepareRetirement(of owner: LegacyOwner) async throws -> LegacyRetirement
+}
+
+/// A verified command that stops one named owner. Running it is the only step that does.
+public struct LegacyRetirement: Sendable {
+    public let execute: @Sendable () async throws -> Void
+
+    public init(execute: @escaping @Sendable () async throws -> Void) { self.execute = execute }
 }
 
 /// Retires the owner through the selected release's own `retire-owner` command: the old payload
@@ -40,12 +48,16 @@ struct BundledLegacyOwner: LegacyOwnerRestarting {
         try await Task.detached { try observe() }.value
     }
 
-    func retire(_ owner: LegacyOwner) async throws {
-        try await Task.detached {
-            let executable = try prepare()
-            try run(executable, ["retire-owner", publicSocket.path, "--pid", String(owner.pid),
-                                 "--started", String(owner.startSeconds)])
-        }.value
+    func prepareRetirement(of owner: LegacyOwner) async throws -> LegacyRetirement {
+        let executable = try await Task.detached { try prepare() }.value
+        let socket = publicSocket
+        let run = run
+        return LegacyRetirement {
+            try await Task.detached {
+                try run(executable, ["retire-owner", socket.path, "--pid", String(owner.pid),
+                                     "--started", String(owner.startSeconds)])
+            }.value
+        }
     }
 
     /// An older release has no such command, and running one it lacks would fail after the app had

@@ -82,7 +82,21 @@ final class AppModel {
     var browserFindRequest: BrowserFindRequest?
     /// What each tab's agent is doing. A tab with nothing to say is simply absent.
     /// Runtime only: an indicator that survived a relaunch would point at work the user has moved on from.
-    var agentAttention: [TabID: AgentActivity] = [:]
+    var agentAttention: [TabID: AgentActivity] = [:] {
+        didSet {
+            func blocks(_ activity: AgentActivity?) -> Bool { activity == .working || activity == .awaitingInput }
+            if agentAttention.contains(where: { blocks($0.value) && !blocks(oldValue[$0.key]) }) {
+                noteLegacyRestartBlocker()
+            }
+        }
+    }
+    /// When something last started to hold a restart up: an agent becoming busy, or a pane starting
+    /// to connect. Samples can miss a busy moment that falls between them, this cannot.
+    private(set) var legacyRestartBlockerChangedAt: ContinuousClock.Instant?
+
+    private func noteLegacyRestartBlocker() {
+        legacyRestartBlockerChangedAt = .now
+    }
     /// Tabs whose finished turn the workspace row has already shown. The tab keeps its own marker;
     /// only the row stops counting it.
     var rowAcknowledgedFinishedTabs: Set<TabID> = []
@@ -845,6 +859,7 @@ final class AppModel {
         if restart {
             // An owner that cannot restart itself is waited on with the app's own agent state.
             updates.agentBlockingCount = { [weak self] in self?.legacyRestartBlockingCount ?? 0 }
+            updates.blockerChangedAt = { [weak self] in self?.legacyRestartBlockerChangedAt }
             // The dialog asks first: a restart stops every shell.
             updates.beginLocalServerRestart()
             return
@@ -2840,6 +2855,7 @@ final class AppModel {
         do {
             // A helper must never outlive an app crash before its pane identity reaches disk.
             try store.flush()
+            noteLegacyRestartBlocker()
             #if DEBUG || MYTERM_RUST_WORKSPACES
             if startOnCurrentLocalServer {
                 guard let localProcess = process as? SwiftTermTerminalSession else {
@@ -3070,6 +3086,7 @@ final class AppModel {
                                   tabID: tabID, sessionID: sessionID)
             companionHost.workspaceDidChange()
         case .transportInterrupted(let message):
+            noteLegacyRestartBlocker()
             scheduleReconnectNotice(message, sessionID: sessionID)
         case .idleShellStarted:
             guard liveAgentTabs[tabID] == nil else { return }

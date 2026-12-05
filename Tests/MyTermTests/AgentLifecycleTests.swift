@@ -99,6 +99,25 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertNotEqual(fixture.model.terminalNotices[sessionID]?.kind, .reconnecting)
     }
 
+    func testAnAgentBecomingBusyIsRecordedEvenIfItFinishesBeforeTheNextSample() throws {
+        let fixture = try makeFixture(isActive: false)
+        let before = try XCTUnwrap(fixture.model.legacyRestartBlockerChangedAt, "starting the pane is recorded too")
+        fixture.emit(.working, session: "turn-1")
+        let recorded = try XCTUnwrap(fixture.model.legacyRestartBlockerChangedAt)
+        XCTAssertGreaterThan(recorded, before)
+        fixture.emit(.finished, session: "turn-1")
+        XCTAssertEqual(fixture.model.legacyRestartBlockerChangedAt, recorded, "finishing is not a new blocker")
+        XCTAssertEqual(fixture.model.legacyRestartBlockingCount, 0)
+    }
+
+    func testAPaneThatDropsItsConnectionIsRecordedAsABlocker() throws {
+        let fixture = try makeFixture(isActive: false)
+        let before = fixture.model.legacyRestartBlockerChangedAt
+        fixture.session.emit(.transportInterrupted("MyTerm server is unavailable."))
+        XCTAssertNotNil(fixture.model.legacyRestartBlockerChangedAt)
+        XCTAssertNotEqual(fixture.model.legacyRestartBlockerChangedAt, before)
+    }
+
     func testPanesStillConnectingCountAsBusyForTheLegacyWait() throws {
         let fixture = try makeFixture(isActive: false)
         XCTAssertEqual(fixture.model.legacyRestartBlockingCount, 0)

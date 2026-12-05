@@ -763,6 +763,15 @@ final class UpdateControllerTests: XCTestCase {
         await flow.value
     }
 
+    private final class Instants: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: ContinuousClock.Instant?
+        var value: ContinuousClock.Instant? {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
     private final class Script: @unchecked Sendable {
         private let lock = NSLock()
         private var stage = 0
@@ -985,18 +994,42 @@ final class UpdateControllerTests: XCTestCase {
         XCTAssertEqual(owner.retiredIdentities, [LegacyOwner(pid: 100, startSeconds: 1_000)])
     }
 
-    func testADiscoveryThatFailedWhenTheConfirmationOpenedIsRepeatedWhenTheAttemptStarts() async throws {
+    func testAnOwnerFoundAfterAnInconclusiveLookUpIsConfirmedAgainWithTheRightWording() async throws {
         let owner = FakeLegacyOwner(pid: 100, replacement: 200, lookupFailures: 1)
         var frontendRestarts = 0
         let updater = try restartController(restarter: olderServer(replacedBy: owner), activation: { request in
             if case .restart = request { frontendRestarts += 1 }
             return "frontend"
         }, legacyOwner: owner)
-        let flow = try await legacyAttempt(updater)
-        await flow.value
-        XCTAssertNil(updater.serverRestartLegacyOwner, "the failed look is not remembered as 'no owner'")
-        XCTAssertEqual(owner.retired, [100], "the attempt found the owner itself")
+        let first = try await legacyAttempt(updater)
+        XCTAssertNil(updater.serverRestartLegacyOwner, "the confirmation showed the usual wording")
+        await first.value
+
+        XCTAssertEqual(updater.serverRestartPhase, .confirming, "consent to other wording does not cover retiring an owner")
+        XCTAssertEqual(updater.serverRestartLegacyOwner?.pid, 100)
+        XCTAssertEqual(owner.retired, [], "nothing is stopped before the person agrees to the legacy wording")
+        XCTAssertFalse(updater.serverActivationInFlight)
+
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(owner.retired, [100])
         XCTAssertEqual(frontendRestarts, 0)
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testAFreshLookUpThatFindsNoOwnerStillFallsBackToTheFrontendRestartAfterALegacyConfirmation() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        var frontendRestarts = 0
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), activation: { request in
+            if case .restart = request { frontendRestarts += 1 }
+            return "frontend restarted"
+        }, legacyOwner: owner)
+        updater.beginLocalServerRestart()
+        try await waitUntil("the look") { !updater.serverRestartProbing }
+        XCTAssertEqual(updater.serverRestartLegacyOwner?.pid, 100)
+        owner.vanish()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(frontendRestarts, 1)
+        XCTAssertEqual(owner.retired, [])
     }
 
     func testADiscoveryThatKeepsFailingFailsTheAttemptInsteadOfFallingBack() async throws {
@@ -1029,6 +1062,59 @@ final class UpdateControllerTests: XCTestCase {
         samples.current = 0
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(owner.retired, [], "a busy sample restarts the quiet period")
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+    }
+
+    func testABlipBetweenPollsRestartsTheQuietPeriod() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner,
+                                            legacyQuiet: .milliseconds(150))
+        let lastBlocker = Instants()
+        updater.agentBlockingCount = { 0 }
+        updater.blockerChangedAt = { lastBlocker.value }
+        let flow = try await legacyAttempt(updater)
+
+        try await Task.sleep(for: .milliseconds(100))
+        lastBlocker.value = .now
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(owner.retired, [], "an agent that was busy between two samples still restarts the wait")
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+    }
+
+    func testABlockerThatAppearsWhileTheReleaseIsBeingPreparedReturnsToTheWait() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner,
+                                            legacyQuiet: .milliseconds(40))
+        let count = Script()
+        let appeared = Script()
+        updater.agentBlockingCount = { count.current }
+        owner.duringPrepare = {
+            if appeared.current == 0 {
+                appeared.current = 1
+                count.current = 1
+            }
+        }
+        let flow = try await legacyAttempt(updater)
+
+        try await waitUntil("the wait to resume") { updater.serverRestartPhase == .waiting(busy: 1) }
+        XCTAssertEqual(owner.retired, [], "the owner is not stopped on a readiness check that is out of date")
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(owner.retired, [])
+        count.current = 0
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+        XCTAssertEqual(owner.prepares, 1, "the prepared command is kept for the next attempt to stop")
+    }
+
+    func testRestartNowStillExecutesAfterPreparationWhateverAppearedMeanwhile() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner)
+        updater.agentBlockingCount = { 2 }
+        let flow = try await legacyAttempt(updater)
+        try await waitUntil("the wait") { updater.serverRestartPhase == .waiting(busy: 2) }
+        await updater.restartLocalServerNow()
         await flow.value
         XCTAssertEqual(owner.retired, [100])
     }
@@ -1624,7 +1710,11 @@ private final class FakeLegacyOwner: LegacyOwnerRestarting, @unchecked Sendable 
     let replacementPid: UInt32?
     private var retiredOwners: [LegacyOwner] = []
     private var lookupFailures: Int
+    private var lookupCount = 0
+    private var prepareCount = 0
     var retireError: (any Error)?
+    /// Runs while the release is being verified, as a slow verification lets the world change.
+    var duringPrepare: (@Sendable () -> Void)?
 
     init(pid: UInt32?, replacement: UInt32?, lookupFailures: Int = 0) {
         current = pid.map { LegacyOwner(pid: $0, startSeconds: 1_000) }
@@ -1635,7 +1725,8 @@ private final class FakeLegacyOwner: LegacyOwnerRestarting, @unchecked Sendable 
     var retired: [UInt32] { lock.withLock { retiredOwners.map(\.pid) } }
     var retiredIdentities: [LegacyOwner] { lock.withLock { retiredOwners } }
     var lookups: Int { lock.withLock { lookupCount } }
-    private var lookupCount = 0
+    var prepares: Int { lock.withLock { prepareCount } }
+    func vanish() { lock.withLock { current = nil } }
 
     func owner() async throws -> LegacyOwner? {
         struct Unreadable: LocalizedError { var errorDescription: String? { "The process table could not be read." } }
@@ -1649,11 +1740,15 @@ private final class FakeLegacyOwner: LegacyOwnerRestarting, @unchecked Sendable 
         }
     }
 
-    func retire(_ owner: LegacyOwner) async throws {
-        if let retireError { throw retireError }
-        lock.withLock {
-            retiredOwners.append(owner)
-            if let replacementPid { current = LegacyOwner(pid: replacementPid, startSeconds: 2_000) }
+    func prepareRetirement(of owner: LegacyOwner) async throws -> LegacyRetirement {
+        lock.withLock { prepareCount += 1 }
+        duringPrepare?()
+        return LegacyRetirement { [self] in
+            if let retireError { throw retireError }
+            lock.withLock {
+                retiredOwners.append(owner)
+                if let replacementPid { current = LegacyOwner(pid: replacementPid, startSeconds: 2_000) }
+            }
         }
     }
 }
