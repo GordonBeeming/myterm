@@ -5,9 +5,13 @@ require 'yaml'
 ROOT = File.expand_path('..', __dir__)
 MATCH_FLAGS = File::FNM_PATHNAME | File::FNM_DOTMATCH
 
+def workflow(name)
+  YAML.load_file(File.join(ROOT, '.github', 'workflows', name))
+end
+
 def events(name)
-  workflow = YAML.load_file(File.join(ROOT, '.github', 'workflows', name))
-  workflow.fetch('on') { workflow.fetch(true) }
+  definition = workflow(name)
+  definition.fetch('on') { definition.fetch(true) }
 end
 
 def matches?(pattern, path)
@@ -43,9 +47,9 @@ docs = ['README.md', 'AGENTS.md', 'docs/research/notes.md',
         'docs/planning/prototype.html', 'Services/relay/README.md',
         'Packages/MyTermRemote/design.rst', 'Companion/help.mdx', 'LICENSE']
 sources = {
-  'beta.yml' => ['push', 'Sources/MyTerm/App.swift'],
-  'build.yml' => ['pull_request', 'Sources/MyTerm/App.swift'],
-  'companion.yml' => ['pull_request', 'Companion/App.swift'],
+  'beta.yml' => ['push', 'Sources/MyTerm/App/MyTermApp.swift'],
+  'build.yml' => ['pull_request', 'Sources/MyTerm/App/MyTermApp.swift'],
+  'companion.yml' => ['pull_request', 'Companion/App/MyTermCompanionApp.swift'],
   'relay-release.yml' => ['push', 'Services/relay/internal/auth/auth.go']
 }
 
@@ -68,7 +72,7 @@ end
 
 beta = events('beta.yml')
 raise 'Manual beta rebuild is missing' unless beta.key?('workflow_dispatch')
-%w[beta.yml build.yml companion.yml].each do |name|
+%w[beta.yml build.yml].each do |name|
   raise "Publication workflow fix skips beta: #{name}" unless accepts?(beta.fetch('push'), [".github/workflows/#{name}"])
   checks += 1
 end
@@ -90,11 +94,57 @@ test_paths.each do |path|
   checks += 1
 end
 raise 'Combined test-only changes publish a beta' if accepts?(beta.fetch('push'), test_paths)
-raise 'Tests mixed with product source skip beta' unless accepts?(beta.fetch('push'), test_paths + ['Sources/MyTerm/App.swift'])
+raise 'Tests mixed with product source skip beta' unless accepts?(beta.fetch('push'), test_paths + ['Sources/MyTerm/App/MyTermApp.swift'])
 raise 'Relay source no longer publishes a beta' unless accepts?(beta.fetch('push'), ['Services/relay/internal/auth/auth.go'])
 checks += 2
 raise 'Release packaging no longer publishes a beta' unless accepts?(beta.fetch('push'), ['Packaging/Info.plist'])
 raise 'Runtime build scripts no longer publish a beta' unless accepts?(beta.fetch('push'), ['script/build_and_run.sh'])
+companion = events('companion.yml')
+raise 'Manual TestFlight upload is missing' unless companion.key?('workflow_dispatch')
+companion_only = ['Companion/App/MyTermCompanionApp.swift', '.github/workflows/companion.yml',
+                  'script/companion_release.py', 'script/deploy_companion_testflight.sh']
+companion_only.each do |path|
+  %w[push pull_request].each do |event|
+    raise "Companion #{event} skips #{path}" unless accepts?(companion.fetch(event), [path])
+    checks += 1
+  end
+  raise "Companion-only change publishes a macOS beta: #{path}" if accepts?(beta.fetch('push'), [path])
+  checks += 1
+end
+['Sources/MyTermCore/WorkspaceStore.swift', 'Sources/MyTermUI/Theme.swift',
+ 'Packages/MyTermRemote/Sources/MyTermRemote/PairingCrypto.swift', 'script/beta_release.py'].each do |path|
+  %w[push pull_request].each do |event|
+    raise "Companion #{event} skips its dependency: #{path}" unless accepts?(companion.fetch(event), [path])
+    checks += 1
+  end
+end
+['Sources/MyTerm/App/MyTermApp.swift', 'Packaging/Info.plist'].each do |path|
+  %w[push pull_request].each do |event|
+    raise "Companion #{event} runs for macOS-only change: #{path}" if accepts?(companion.fetch(event), [path])
+    checks += 1
+  end
+end
+['Companion/Tests/MachineNavigationTests.swift', 'Services/relay/internal/auth/auth.go',
+ 'Sources/MyTermPlatform/RemoteBrowserRenderer.swift'].each do |path|
+  raise "Companion uploads for a test-only or backend change: #{path}" if accepts?(companion.fetch('push'), [path])
+  raise "Companion PR skips validation for #{path}" unless accepts?(companion.fetch('pull_request'), [path])
+  checks += 2
+end
+mixed = companion_only + ['Sources/MyTerm/App/MyTermApp.swift']
+raise 'Mixed changes skip macOS beta' unless accepts?(beta.fetch('push'), mixed)
+raise 'Mixed changes skip Companion deployment' unless accepts?(companion.fetch('push'), mixed)
+checks += 2
+beta_jobs = workflow('beta.yml').fetch('jobs')
+raise 'macOS beta still calls Companion' if beta_jobs.values.any? { |job| job['uses'] == './.github/workflows/companion.yml' }
+raise 'macOS publication depends on an unrelated job' unless beta_jobs.fetch('publish').fetch('needs').sort == %w[macos source]
+deploy = workflow('companion.yml').fetch('jobs').fetch('deploy-beta')
+raise 'TestFlight upload bypasses validation' unless deploy.fetch('needs').sort == %w[ios relay-browser relay-cloudflare remote-core services source]
+deploy_steps = deploy.fetch('steps')
+guard = deploy_steps.index { |step| step['id'] == 'current' }
+archive = deploy_steps.index { |step| step['name'] == 'Archive, validate, and upload' }
+raise 'TestFlight signing bypasses the main ref guard' unless guard && archive && guard < archive &&
+  deploy_steps.fetch(archive).fetch('if').include?("steps.current.outputs.upload == 'true'")
+checks += 4
 %w[build.yml relay-release.yml].each do |name|
   raise "#{name} lost its release trigger" unless events(name).key?('release')
 end

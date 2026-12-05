@@ -27,7 +27,7 @@ render_configuration() {
     bash "$ROOT_DIR/script/deploy_companion_testflight.sh" --render-only
 }
 
-render_configuration "$TEST_ROOT/output" "42" "https://push.example.test"
+render_configuration "$TEST_ROOT/output" "9999.0.42" "https://push.example.test"
 
 ruby -ryaml - "$TEST_ROOT/output/Companion/project-ci.yml" <<'RUBY'
 spec = YAML.load_file(ARGV[0])
@@ -50,7 +50,7 @@ if render_configuration "$TEST_ROOT/invalid-build" "0" "" >"$TEST_ROOT/invalid-b
   echo "The renderer accepted an invalid build number." >&2
   exit 1
 fi
-grep -F "BUILD_NUMBER must be a positive integer." "$TEST_ROOT/invalid-build.log" >/dev/null
+grep -F "BUILD_NUMBER must be a valid CFBundleVersion." "$TEST_ROOT/invalid-build.log" >/dev/null
 
 if render_configuration "$TEST_ROOT/invalid-version" "42" "" "App" "Notification" "KEY1234567" "0.1-beta" >"$TEST_ROOT/invalid-version.log" 2>&1; then
   echo "The renderer accepted an invalid release version." >&2
@@ -67,18 +67,18 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     for member, suffix in [('Info.plist', ''), ('PlugIns/Service.appex/Info.plist', '.notifications')]:
         archive.writestr('Payload/MyTermCompanion.app/' + member, plistlib.dumps({
             'CFBundleIdentifier': 'com.gordonbeeming.myterm.companion' + suffix,
-            'CFBundleShortVersionString': '1.0.0', 'CFBundleVersion': '42',
+            'CFBundleShortVersionString': '1.0.0', 'CFBundleVersion': '9999.0.42',
         }))
 PYTHON
 (
   source "$ROOT_DIR/script/deploy_companion_testflight.sh"
   IPA_PATH="$TEST_ROOT/fixture.ipa"
-  RELEASE_VERSION=1.0.0 BUILD_NUMBER=42 verify_exported_versions
-  if RELEASE_VERSION=0.1.1 BUILD_NUMBER=42 verify_exported_versions >"$TEST_ROOT/incorrect-export.log" 2>&1; then
+  RELEASE_VERSION=1.0.0 BUILD_NUMBER=9999.0.42 verify_exported_versions
+  if RELEASE_VERSION=0.1.1 BUILD_NUMBER=9999.0.42 verify_exported_versions >"$TEST_ROOT/incorrect-export.log" 2>&1; then
     echo "The uploader accepted a mismatched release version." >&2
     exit 1
   fi
-  grep -F "Exported version or build does not match the Beta batch" "$TEST_ROOT/incorrect-export.log" >/dev/null
+  grep -F "Exported version or build does not match the selected TestFlight build" "$TEST_ROOT/incorrect-export.log" >/dev/null
 )
 
 invalid_origin_index=0
