@@ -854,6 +854,7 @@ final class AgentLifecycleTests: XCTestCase {
         fixture.session.emit(.programStatus(ProgramStatusReport(state: .working, app: "claude-code", message: "Running tests")))
         XCTAssertEqual(fixture.model.agentAttention(forTab: fixture.tabID), .working, "the prompt was answered")
         XCTAssertEqual(fixture.model.agentStatusLines[fixture.tabID], "Running tests")
+        XCTAssertNotNil(fixture.model.agentLastChangeDates[fixture.tabID], "a working row has an age")
 
         fixture.session.emit(.programStatus(ProgramStatusReport(state: .idle, app: "claude-code")))
         XCTAssertNil(fixture.model.agentAttention(forTab: fixture.tabID), "an interrupted turn is not working")

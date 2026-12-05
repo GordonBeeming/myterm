@@ -78,6 +78,7 @@ extension AppModel {
             return
         }
         agentAttention[tabID] = isInFrontOfUser ? shown.flatMap(\.afterReading) : shown
+        agentLastChangeDates[tabID] = Date()
         if let sessionID = store.workspaces
             .first(where: { $0.id == workspaceID })?
             .tab(groupID: tabGroupID, tabID: tabID)?
@@ -135,6 +136,7 @@ extension AppModel {
         agentAttention.removeValue(forKey: tabID)
         agentStatusLines.removeValue(forKey: tabID)
         agentLastReportedActivity.removeValue(forKey: tabID)
+        agentLastChangeDates.removeValue(forKey: tabID)
     }
 
     /// Brings a tab forward, for a banner the user clicked.
