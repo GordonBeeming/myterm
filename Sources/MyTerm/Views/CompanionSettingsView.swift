@@ -95,10 +95,14 @@ struct CompanionSettingsView: View {
                             .font(Theme.Font.ui(12))
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    Picker("Relay", selection: Binding(get: { selectedRelay }, set: { relayChoice = $0 })) {
-                        ForEach(relayChoices, id: \.self) { choice in
-                            Text(choice.title).tag(choice)
+                    LabeledContent("Relay") {
+                        Picker("Relay", selection: Binding(get: { selectedRelay }, set: { relayChoice = $0 })) {
+                            ForEach(relayChoices, id: \.self) { choice in
+                                Text(choice.title).tag(choice)
+                            }
                         }
+                        .labelsHidden()
+                        .fixedSize()
                     }
                     .pickerStyle(.menu)
                     .disabled(connectionInProgress)
@@ -217,10 +221,10 @@ struct CompanionSettingsView: View {
                                     .accessibilityLabel("Revoke \(peer.name)")
                                     .help("Remove this device’s access to this Mac")
                             }
-                            .padding(.vertical, 14)
-                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .padding(.horizontal, SettingsCard.rowInset)
                             if peer.deviceID != companion.pairedPeers.last?.deviceID {
-                                Rectangle().fill(Theme.hairline).frame(height: 1)
+                                SettingsRowDivider()
                             }
                         }
                     }
@@ -237,6 +241,7 @@ struct CompanionSettingsView: View {
                 if let diagnostics = companion.diagnosticsDirectory {
                     SettingsCard("Diagnostics") {
                         Toggle("Record this Mac's connection", isOn: $collectsConnectionLog)
+                        .toggleStyle(SettingsSwitchToggleStyle())
                             .onChange(of: collectsConnectionLog) { _, enabled in
                                 Task { await CompanionConnectionLog.shared.setEnabled(enabled) }
                             }
