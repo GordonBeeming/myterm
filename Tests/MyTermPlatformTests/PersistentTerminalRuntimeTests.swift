@@ -503,6 +503,20 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertEqual(replacement.clientID, selection.clientID)
     }
 
+    @MainActor
+    func testAResumingPaneWaitsOutAServerThatIsBrieflyMissing() {
+        XCTAssertTrue(SwiftTermTerminalSession.canRetryRustAttachment(LocalRustTerminalError.missingServer, resuming: true),
+                      "a server reloading its own launchd job leaves a gap with no service")
+        XCTAssertTrue(SwiftTermTerminalSession.canRetryRustAttachment(LocalRustTerminalError.frontendUnavailable, resuming: true))
+    }
+
+    @MainActor
+    func testAPaneThatNeverConnectedStillTreatsAMissingServerAsMissing() {
+        XCTAssertFalse(SwiftTermTerminalSession.canRetryRustAttachment(LocalRustTerminalError.missingServer, resuming: false))
+        XCTAssertFalse(SwiftTermTerminalSession.canRetryRustAttachment(LocalRustTerminalError.missingSession, resuming: true),
+                       "only a missing server is waited out; a missing shell is not")
+    }
+
     func testARestartedShellRunsOnlyTheAgentResumeCommandInItsFolder() {
         let original = TerminalSessionConfiguration(
             workingDirectory: URL(fileURLWithPath: "/tmp/pane", isDirectory: true),

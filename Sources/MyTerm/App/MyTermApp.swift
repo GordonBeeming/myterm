@@ -435,13 +435,18 @@ final class MyTermStartup {
                     try server.update(from: app, current: previous, channel: channel, automatic: false)
                 }.value
             }
-        })
+        }, serverRestarter: engine.serverRestarter)
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
                             terminalEngine: engine, updates: updates)
         #else
         let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace,
             executable: LocalRustWorkspaceTerminalEngine.bundledExecutable)
-        return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory, terminalEngine: engine)
+        // Development builds have no installed server to update, but the running one can restart
+        // itself, so only that action is wired. Updating stays production-only.
+        let config = MyTermChannel.active.persistenceURL(applicationSupportDirectory: supportDirectory).deletingLastPathComponent()
+        let updates = UpdateController(configurationDirectory: config, serverRestarter: engine.serverRestarter)
+        return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
+                            terminalEngine: engine, updates: updates)
         #endif
         #else
         #if DEBUG

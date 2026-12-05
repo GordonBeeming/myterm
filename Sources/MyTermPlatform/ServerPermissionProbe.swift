@@ -36,4 +36,31 @@ struct LocalRustServerPermissionProbe: ServerPermissionProbing {
         }
     }
 }
+
+/// Sends restart requests to the running server over its local socket.
+struct LocalRustServerRestarter: ServerRestarting {
+    let connect: @Sendable () async throws -> LocalRustTerminalConnection
+    var refreshRegistration: (@Sendable () throws -> Void)?
+
+    func prepare() async throws {
+        guard let refreshRegistration else { return }
+        // Launchctl and file work: keep it off the main actor.
+        try await Task.detached { try refreshRegistration() }.value
+    }
+
+    func send(_ action: ServerRestartAction, ownerPid: UInt32?) async throws -> ServerRestartAnswer {
+        let connection = try await connect()
+        defer { connection.disconnect() }
+        do {
+            return try await connection.restartServer(action: action, ownerPid: ownerPid)
+        } catch LocalRustTerminalError.server(let message) {
+            // The server answered, so it did not act on the request.
+            throw LocalRustTerminalError.server(message)
+        } catch LocalRustTerminalError.invalidMessage {
+            throw LocalRustTerminalError.invalidMessage
+        } catch {
+            throw ServerRestartAcknowledgementLost(underlying: error.localizedDescription)
+        }
+    }
+}
 #endif

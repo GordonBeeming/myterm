@@ -799,6 +799,87 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(bootstrapAttempts, 2)
     }
 
+    /// launchd keeps the definition it loaded, so a changed frontend definition must be reloaded or
+    /// a restart would keep starting the old one. The session owner is never reloaded this way.
+    func testChangedFrontendRegistrationIsReloadedAndTheOwnerIsNot() throws {
+        let fixture = try Fixture()
+        let installed = try fixture.run("install", "--instance", "reload")
+        let root = installed.stateDirectory.deletingLastPathComponent()
+        let paths = MacServerManager.Paths(instance: installed.instance, owner: try MacServerManager.Owner(name: nil),
+            managed: false, root: root, runtime: root.appendingPathComponent("runtime"),
+            label: "com.gordonbeeming.myterm.fixture",
+            personalLaunchAgents: fixture.root.appendingPathComponent("LaunchAgents"))
+        var commands: [String] = []
+        var bootstrapFailures = 0
+        let supervisor = MacServerSupervisor(paths, launchctl: { arguments in
+            commands.append(arguments[0])
+            if arguments[0] == "print" { throw MacServerError("Could not find service") }
+            if arguments[0] == "bootstrap", bootstrapFailures > 0 {
+                bootstrapFailures -= 1
+                throw MacServerError("Bootstrap failed: 5: Input/output error")
+            }
+            return Data()
+        }, launchdSleep: { _ in })
+        let manifest = MacServerProvenance.Manifest(schema: 1, version: installed.version, build: installed.build,
+            channel: installed.channel, serverSHA256: installed.payloadSHA256,
+            managerSHA256: try ApplicationUpdate.digest(installed.manager))
+        func apply(_ role: MacServerSupervisor.Role, manifest: MacServerProvenance.Manifest,
+                   registered: Bool = true, running: Bool = true) throws {
+            let plist = paths.plist(.login, label: role.label(in: paths))
+            let arguments = try [installed.manager.path, "--service-entry"]
+                + supervisor.entryArguments(executable: installed.executable, manifest: manifest, role: role)
+            commands.removeAll()
+            try supervisor.applyRegistration(plist, arguments: arguments, role: role, persist: true,
+                                             isRegistered: registered, isRunning: running)
+        }
+        let changed = MacServerProvenance.Manifest(schema: 1, version: installed.version, build: installed.build,
+            channel: installed.channel, serverSHA256: installed.payloadSHA256,
+            managerSHA256: String(repeating: "b", count: 64))
+
+        // Nothing was written yet, so the first registration is new content for a loaded job.
+        try apply(.frontend, manifest: manifest)
+        XCTAssertEqual(commands, ["bootout", "print", "bootstrap"])
+        try apply(.frontend, manifest: manifest)
+        XCTAssertEqual(commands, [], "an unchanged definition leaves a running frontend alone")
+        try apply(.frontend, manifest: changed)
+        XCTAssertEqual(commands, ["bootout", "print", "bootstrap"])
+        try apply(.frontend, manifest: changed, running: false)
+        XCTAssertEqual(commands, ["kickstart"], "an unchanged definition that is not running is only started")
+
+        try apply(.owner, manifest: manifest)
+        try apply(.owner, manifest: changed)
+        XCTAssertEqual(commands, [], "a healthy owner keeps its definition and its shells")
+        try apply(.owner, manifest: changed, registered: false, running: false)
+        XCTAssertEqual(commands, ["bootstrap"])
+
+        // A job still loaded as a daemon is stale even when the file already matches.
+        func applyLoaded(_ role: MacServerSupervisor.Role, spawnType: String?) throws {
+            let plist = paths.plist(.login, label: role.label(in: paths))
+            let arguments = try [installed.manager.path, "--service-entry"]
+                + supervisor.entryArguments(executable: installed.executable, manifest: changed, role: role)
+            commands.removeAll()
+            try supervisor.applyRegistration(plist, arguments: arguments, role: role, persist: true,
+                                             isRegistered: true, isRunning: true, loadedSpawnType: spawnType)
+        }
+        try applyLoaded(.frontend, spawnType: "daemon (3)")
+        XCTAssertEqual(commands, ["bootout", "print", "bootstrap"])
+        try applyLoaded(.frontend, spawnType: "interactive (4)")
+        XCTAssertEqual(commands, [])
+        try applyLoaded(.frontend, spawnType: nil)
+        XCTAssertEqual(commands, [])
+        try applyLoaded(.owner, spawnType: "daemon (3)")
+        XCTAssertEqual(commands, [], "the owner is never reloaded, even when stale")
+
+        // launchd can still be tearing the old job down when the new one is bootstrapped.
+        bootstrapFailures = 2
+        try applyLoaded(.frontend, spawnType: "daemon (3)")
+        XCTAssertEqual(commands, ["bootout", "print", "bootstrap", "bootstrap", "bootstrap"])
+        bootstrapFailures = 10
+        XCTAssertThrowsError(try applyLoaded(.frontend, spawnType: "daemon (3)"),
+                             "a reload that cannot load the job must say so")
+        bootstrapFailures = 0
+    }
+
     func testPinnedAndOlderServerUpdatesNeverReachTheFrontend() throws {
         let live = LiveInstance()
         let fixture = try Fixture(activationRuntime: live.runtime)

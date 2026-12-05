@@ -925,7 +925,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
             } catch {
                 guard pendingStartDisposition == .attach else { return }
-                if resuming && Self.canRetryRustAttachment(error) {
+                // A server still missing after the whole window may only be a delayed owner that has
+                // yet to restore this pane, so the pane offers to reattach rather than a new shell.
+                if resuming && Self.canRetryRustAttachment(error, resuming: true) {
                     rustRecovery?.action = .reattach
                     let unavailable = LocalRustTerminalError.frontendUnavailable.localizedDescription
                     let message = rustInputDeliveryUncertain ? unavailable + " " + Self.uncertainRustInputMessage : unavailable
@@ -1044,12 +1046,21 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             } catch {
                 opened?.disconnect()
                 guard replay, pendingStartDisposition == .attach, ContinuousClock.now < deadline,
-                      Self.canRetryRustAttachment(error) else { throw error }
+                      Self.canRetryRustAttachment(error, resuming: resuming) else { throw error }
                 try await Task.sleep(for: delay)
                 delay = min(.milliseconds(500), delay * 2)
             }
         }
         throw CancellationError()
+    }
+
+    /// A pane that was connected and is resuming may find its server briefly absent: a server that
+    /// reloads its own launchd job leaves a gap in which the service does not exist. That is the
+    /// restart, not a server that never was, so it is waited out like any other outage. A pane that
+    /// never connected still treats a missing server as one.
+    static func canRetryRustAttachment(_ error: Error, resuming: Bool) -> Bool {
+        if resuming, case LocalRustTerminalError.missingServer = error { return true }
+        return canRetryRustAttachment(error)
     }
 
     private static func canRetryRustAttachment(_ error: Error) -> Bool {

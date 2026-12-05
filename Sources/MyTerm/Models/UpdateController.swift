@@ -52,9 +52,49 @@ final class UpdateController {
 
     typealias ServerActivationRunner = @MainActor (ServerActivationRequest) async throws -> String?
     private let serverActivation: ServerActivationRunner?
+    private let serverRestarter: (any ServerRestarting)?
+    private let restartPollInterval: Duration
+    private let restartReconnectTimeout: Duration
     private(set) var serverActivationInFlight = false
     var canManageLocalServer: Bool {
         serverActivation != nil && !serverActivationInFlight && installation != .running && !isPreparingRestart
+    }
+
+    /// Where a full server restart stands. The server owns the wait for busy agents, so this only
+    /// mirrors what its status replies say.
+    enum ServerRestartPhase: Equatable {
+        case idle
+        /// The person has not yet agreed to stop every shell.
+        case confirming
+        case requesting
+        case waiting(busy: Int)
+        case restarting
+    }
+
+    private(set) var serverRestartPhase: ServerRestartPhase = .idle
+    /// Set when the person cancels, so the status poll stops without waiting for another reply.
+    private var serverRestartCancelled = false
+    /// Once the server has said it is restarting, or has stopped answering, a later `none` comes
+    /// from the new server, not from someone cancelling.
+    private var serverRestartBegan = false
+    /// The session owner that answered first, so a later answer from another one proves it restarted.
+    private var serverRestartOwner: UInt32?
+    /// Set once an answer, or a connection that dropped after a request, hides what the server did.
+    /// It lets servers that report no owner pid still tell a finished restart from a withdrawn one.
+    private var serverRestartLostConnection = false
+    /// The server could not be reached on the last poll. The phase stays where the last answer put
+    /// it, so Restart Now and Cancel remain available while the connection comes back.
+    private(set) var serverRestartReconnecting = false
+    /// An answer to Restart Now or Cancel that already decides the attempt, for the poll to report.
+    private var serverRestartConcluded: ServerRestartOutcome?
+    /// A Restart Now or Cancel is waiting for its answer. A second action is ignored meanwhile, so
+    /// Cancel cannot overtake a slower Restart Now.
+    private(set) var serverRestartActionInFlight = false
+    /// A development build has no installed server to fall back on, but can still ask the running
+    /// one to restart itself.
+    var canRestartLocalServer: Bool {
+        (serverRestarter != nil || serverActivation != nil) && !serverActivationInFlight
+            && installation != .running && !isPreparingRestart
     }
     private var serverStartupRecovery: Task<Void, Never>?
     private(set) var serverUpdateStatus: String?
@@ -143,7 +183,10 @@ final class UpdateController {
         installedVersion: (@MainActor () throws -> String)? = nil,
         bundleURL: URL = Bundle.main.bundleURL,
         configurationDirectory: URL? = nil,
-        serverActivation: ServerActivationRunner? = nil
+        serverActivation: ServerActivationRunner? = nil,
+        serverRestarter: (any ServerRestarting)? = nil,
+        restartPollInterval: Duration = .seconds(1),
+        restartReconnectTimeout: Duration = .seconds(60)
     ) {
         let injectedDefaults = defaults != nil
         let baseSuite = environment["MYTERM_USER_DEFAULTS_SUITE"] ?? channel.bundleIdentifier
@@ -162,6 +205,9 @@ final class UpdateController {
         self.selectedChannel = selected
         self.bundleURL = bundleURL
         self.serverActivation = serverActivation
+        self.serverRestarter = serverRestarter
+        self.restartPollInterval = restartPollInterval
+        self.restartReconnectTimeout = restartReconnectTimeout
         self.configurationDirectory = configurationDirectory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/myterm", isDirectory: true)
         #if MYTERM_RUST_RELEASE_REHEARSAL
@@ -452,7 +498,7 @@ final class UpdateController {
         case .restart, .download, .installed, .installedAtStartup, .confirmedChannel: await serverStartupRecovery?.value
         }
         guard let serverActivation else { return }
-        if case .restart = request, !canManageLocalServer { return }
+        if case .restart = request, !canRestartLocalServer { return }
         if case .download(let release, automatic: true) = request {
             guard automaticallyChecks, selectedChannel == installedChannel,
                   release.channel == installedChannel, installation != .running,
@@ -518,13 +564,232 @@ final class UpdateController {
         switch retryServerActivation {
         case .download(let release, _): await activateServer(.download(release, automatic: false))
         case .installedAtStartup(let app, _): await activateServer(.installedAtStartup(app, automatic: false))
-        case .recover, .restart, .installed, .confirmedChannel: await activateServer(retryServerActivation)
+        case .restart: beginLocalServerRestart()
+        case .recover, .installed, .confirmedChannel: await activateServer(retryServerActivation)
         }
     }
 
-    func restartLocalServerFrontend() async {
-        guard canManageLocalServer else { return }
-        await activateServer(.restart)
+    /// Asks for confirmation before anything is sent: a restart stops every shell, so the person
+    /// agrees first.
+    func beginLocalServerRestart() {
+        guard canRestartLocalServer else { return }
+        serverRestartPhase = .confirming
+    }
+
+    func dismissLocalServerRestartConfirmation() {
+        guard serverRestartPhase == .confirming else { return }
+        serverRestartPhase = .idle
+    }
+
+    /// Asks the server to restart once its agents are idle, then follows it until it is back.
+    func confirmLocalServerRestart() async {
+        guard serverRestartPhase == .confirming, canRestartLocalServer else { return }
+        serverRestartPhase = .requesting
+        await serverStartupRecovery?.value
+        guard !serverActivationInFlight else {
+            serverRestartPhase = .idle
+            return
+        }
+        serverActivationInFlight = true
+        serverRestartCancelled = false
+        serverRestartBegan = false
+        serverRestartOwner = nil
+        serverRestartLostConnection = false
+        serverRestartReconnecting = false
+        serverRestartConcluded = nil
+        serverRestartActionInFlight = false
+        retryServerActivation = nil
+        serverUpdateStatus = "Asking the local server to restart…"
+        var outcome = await driveServerRestart()
+        serverActivationInFlight = false
+        serverRestartPhase = .idle
+        serverRestartReconnecting = false
+        if case .useFrontendRestart = outcome {
+            // A server that predates restart requests can still have its frontend restarted by the
+            // installed manager, as before.
+            if serverActivation != nil {
+                await activateServer(.restart)
+                return
+            }
+            outcome = .failed("This development server predates restart requests. Rebuild and relaunch it first.")
+        }
+        switch outcome {
+        case .restarted:
+            serverUpdateStatus = "The local server restarted. Panes and agents resume as they reconnect."
+        case .cancelled:
+            serverUpdateStatus = "Restart cancelled. The local server is still running."
+        case .noLongerPending:
+            serverUpdateStatus = "The restart is no longer pending."
+        case .failed(let reason):
+            serverUpdateStatus = "Local server restart: \(reason)"
+            if serverRestarter != nil, serverActivation != nil { retryServerActivation = .restart }
+        case .useFrontendRestart:
+            break
+        }
+    }
+
+    /// Skips the wait for busy agents. Idempotent on the server, so a repeat click is harmless. It
+    /// names the owner that was waited on, so it cannot restart a server that already restarted.
+    func restartLocalServerNow() async {
+        guard case .waiting = serverRestartPhase, !serverRestartActionInFlight, let serverRestarter else { return }
+        serverRestartActionInFlight = true
+        defer { serverRestartActionInFlight = false }
+        do {
+            if case .status(let status) = try await serverRestarter.send(.now, ownerPid: serverRestartOwner) {
+                record(status)
+            }
+        } catch is ServerRestartAcknowledgementLost {
+            // A restart that begins at once closes the connection its answer travels on.
+            serverRestartLostConnection = true
+            serverRestartReconnecting = true
+        } catch {
+            serverUpdateStatus = "Local server restart: \(error.localizedDescription)"
+        }
+    }
+
+    /// Drops a restart that is still waiting for agents. One that has begun cannot be stopped, and
+    /// the server's reply says so.
+    func cancelLocalServerRestart() async {
+        switch serverRestartPhase {
+        case .confirming:
+            serverRestartPhase = .idle
+        case .waiting:
+            guard !serverRestartActionInFlight, let serverRestarter else { return }
+            serverRestartActionInFlight = true
+            defer { serverRestartActionInFlight = false }
+            do {
+                guard case .status(let status) = try await serverRestarter.send(.cancel, ownerPid: serverRestartOwner)
+                else { return }
+                if let outcome = conclude(status), case .restarted = outcome {
+                    serverRestartConcluded = outcome
+                } else if status.state == .none {
+                    serverRestartCancelled = true
+                    serverRestartPhase = .idle
+                } else {
+                    record(status)
+                }
+            } catch is ServerRestartAcknowledgementLost {
+                serverRestartLostConnection = true
+                serverRestartReconnecting = true
+            } catch {
+                serverUpdateStatus = "Local server restart: \(error.localizedDescription)"
+            }
+        case .idle, .requesting, .restarting:
+            break
+        }
+    }
+
+    /// Takes in a reply to Restart Now: it either decides the attempt or moves the phase.
+    private func record(_ status: ServerRestartStatus) {
+        serverRestartReconnecting = false
+        if let outcome = conclude(status) { serverRestartConcluded = outcome } else { apply(status) }
+    }
+
+    /// A phase only moves forward within one attempt: once the server has said it is restarting, a
+    /// late `waiting` reply must not bring back a Restart Now that no longer does anything. Only an
+    /// explicit `restarting` reply moves it there; a failed poll alone does not.
+    private func apply(_ status: ServerRestartStatus) {
+        switch status.state {
+        case .none: break
+        case .waiting:
+            guard !serverRestartBegan else { break }
+            serverRestartPhase = .waiting(busy: status.busy)
+        case .restarting:
+            serverRestartBegan = true
+            serverRestartPhase = .restarting
+        }
+    }
+
+    /// Decides whether a reply ends the attempt. The restart worked when a different session owner
+    /// answers; the same owner answering `none` means the restart was withdrawn or never took.
+    private func conclude(_ status: ServerRestartStatus) -> ServerRestartOutcome? {
+        if status.state != .restarting, let before = serverRestartOwner,
+           let now = status.ownerIdentity, now != before {
+            return .restarted
+        }
+        guard status.state == .none else { return nil }
+        if let error = status.error { return .failed(error) }
+        if serverRestartOwner != nil, status.ownerIdentity != nil { return .noLongerPending }
+        // Without owner identities, a restart that was seen beginning, or whose connection was lost,
+        // is taken to have finished.
+        return serverRestartBegan || serverRestartLostConnection ? .restarted : .noLongerPending
+    }
+
+    private enum ServerRestartOutcome {
+        case restarted, cancelled, noLongerPending
+        case useFrontendRestart
+        case failed(String)
+    }
+
+    private func driveServerRestart() async -> ServerRestartOutcome {
+        guard let serverRestarter else { return .useFrontendRestart }
+        // The server restarts itself from the definition its job manager holds, so that has to be
+        // current before it is asked to. Nothing is requested if it cannot be made so.
+        do { try await serverRestarter.prepare() }
+        catch { return .failed("Could not prepare the local server: \(error.localizedDescription)") }
+        // Every attempt starts from a known owner, so a lost answer later cannot be mistaken for a
+        // restart. A server that cannot give one is not asked to restart.
+        let baseline: ServerRestartStatus
+        do {
+            switch try await serverRestarter.send(.status) {
+            case .unsupported: return .useFrontendRestart
+            case .status(let status): baseline = status
+            }
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+        serverRestartOwner = baseline.ownerIdentity
+        if baseline.state == .restarting {
+            apply(baseline)
+        } else {
+            do {
+                switch try await serverRestarter.send(.whenIdle, ownerPid: serverRestartOwner) {
+                case .unsupported: return .useFrontendRestart
+                case .status(let status):
+                    if let outcome = conclude(status) { return outcome }
+                    apply(status)
+                }
+            } catch is ServerRestartAcknowledgementLost {
+                // A fast restart closes the connection its answer travels on.
+                serverRestartLostConnection = true
+                serverRestartReconnecting = true
+                serverRestartPhase = .waiting(busy: baseline.busy)
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }
+        var unreachableSince: ContinuousClock.Instant?
+        while true {
+            if serverRestartCancelled { return .cancelled }
+            if let concluded = serverRestartConcluded { return concluded }
+            do { try await Task.sleep(for: restartPollInterval) }
+            catch { return .failed("The restart was interrupted.") }
+            if serverRestartCancelled { return .cancelled }
+            if let concluded = serverRestartConcluded { return concluded }
+            do {
+                switch try await serverRestarter.send(.status) {
+                case .unsupported: return .failed("The server stopped answering restart requests.")
+                case .status(let status):
+                    unreachableSince = nil
+                    serverRestartReconnecting = false
+                    if serverRestartCancelled { return .cancelled }
+                    if let outcome = conclude(status) { return outcome }
+                    apply(status)
+                }
+            } catch {
+                // The server leaves while it restarts, so a lost connection is most likely the
+                // restart, but it may only be a stall. Keep the phase and keep asking: the owner's
+                // pid decides which it was once an answer arrives.
+                let now = ContinuousClock.now
+                let since = unreachableSince ?? now
+                unreachableSince = since
+                if since.duration(to: now) > restartReconnectTimeout {
+                    return .failed("The local server did not come back after restarting: \(error.localizedDescription)")
+                }
+                serverRestartLostConnection = true
+                serverRestartReconnecting = true
+            }
+        }
     }
 
     func updateLocalServer() async {
