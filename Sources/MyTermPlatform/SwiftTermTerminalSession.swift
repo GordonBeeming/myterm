@@ -850,11 +850,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private func showRustConnectionPending(resuming: Bool) {
         connectionLabelTask?.cancel()
         connectionLabelTask = nil
-        guard resuming, let elapsed = rustReconnectGap.elapsed(), elapsed < reconnectNoticeGrace else {
-            terminal.setConnectionPending(true, reconnecting: resuming)
+        // Whenever an outage is recorded, not only on a resume: a restart that brings the shell back
+        // as a new run reattaches fresh, and is the same quick restart.
+        let outage = rustReconnectGap.elapsed() != nil
+        guard let remaining = rustReconnectGap.labelDelay(grace: reconnectNoticeGrace) else {
+            terminal.setConnectionPending(true, reconnecting: resuming || outage)
             return
         }
-        let remaining = reconnectNoticeGrace - elapsed
         connectionLabelTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: remaining) }
             catch { return }
@@ -1968,8 +1970,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard !didTerminate else { return }
         didTerminate = true
         stopWorkingDirectoryPolling()
+        #if DEBUG || MYTERM_RUST_WORKSPACES
         connectionLabelTask?.cancel()
         connectionLabelTask = nil
+        #endif
         isRunning = false
         if let explanation {
             // A raw status would replace the host's account of who stopped the shell and why.
@@ -2740,6 +2744,13 @@ struct RustReconnectGap {
 
     /// How long the outage has lasted, or nil when no drop has been recorded.
     func elapsed() -> Duration? { droppedAt.map { $0.duration(to: now()) } }
+
+    /// How much longer the pane's own label should wait before appearing, or nil to show it at once.
+    /// It waits whenever an outage has been recorded and is still inside the grace.
+    func labelDelay(grace: Duration) -> Duration? {
+        guard let elapsed = elapsed(), elapsed < grace else { return nil }
+        return grace - elapsed
+    }
 
     /// Whether the outage so far is long enough to be worth telling the person about.
     /// - Parameter whenNeverDropped: The answer when no drop was recorded, as for a pane that was

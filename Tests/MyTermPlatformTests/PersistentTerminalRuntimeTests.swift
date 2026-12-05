@@ -544,6 +544,20 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertEqual(RustReconnectGap.defaultGrace, .seconds(5))
     }
 
+    func testAFreshReattachInsideTheGraceWaitsBeforeShowingItsLabel() {
+        var now = ContinuousClock.now
+        var gap = RustReconnectGap(now: { now })
+        XCTAssertNil(gap.labelDelay(grace: .seconds(5)), "a pane that never dropped shows its label at once")
+
+        // A restart that restores the shell as a new run reattaches fresh, with the outage still recorded.
+        gap.dropped()
+        now = now.advanced(by: .seconds(2))
+        XCTAssertEqual(gap.labelDelay(grace: .seconds(5)), .seconds(3))
+
+        now = now.advanced(by: .seconds(4))
+        XCTAssertNil(gap.labelDelay(grace: .seconds(5)), "past the grace the label is shown")
+    }
+
     func testTheGapRuleAppliesToAHardFailureToo() {
         var now = ContinuousClock.now
         var gap = RustReconnectGap(now: { now })
