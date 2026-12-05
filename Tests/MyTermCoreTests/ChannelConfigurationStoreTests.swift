@@ -107,6 +107,35 @@ final class ChannelConfigurationStoreTests: XCTestCase {
         XCTAssertGreaterThan(try WorkspaceStore.unrecognizedKeyCount(in: changed), 0)
     }
 
+    /// A setting an earlier build saved and this build removed must not block the update that removes it.
+    func testRetiredSettingFromEarlierBuildPassesUpdatePreflight() throws {
+        let (directory, _, config) = try fixture()
+        var overrides = TerminalPreferencesOverrides()
+        overrides.fontSize = 14
+        let folder = WorkspaceFolder(title: "Folder", settingsOverrides: overrides)
+        let workspace = Workspace(title: "Earlier build", folderID: folder.id, settingsOverrides: overrides)
+        let current = try JSONEncoder().encode(WorkspaceStoreSnapshot(folders: [folder], workspaces: [workspace],
+            selectedWorkspaceID: workspace.id))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: current) as? [String: Any])
+        var settings = try XCTUnwrap(object["globalSettings"] as? [String: Any])
+        settings["companionBrowserMode"] = "nativeProxy"
+        object["globalSettings"] = settings
+        for container in ["folders", "workspaces"] {
+            var items = try XCTUnwrap(object[container] as? [[String: Any]])
+            var itemOverrides = try XCTUnwrap(items[0]["settingsOverrides"] as? [String: Any])
+            itemOverrides["companionBrowserMode"] = "macRendered"
+            items[0]["settingsOverrides"] = itemOverrides
+            object[container] = items
+        }
+        let earlier = try JSONSerialization.data(withJSONObject: object)
+
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeyCount(in: earlier), 0)
+        let url = directory.appendingPathComponent("workspace-state.json")
+        try earlier.write(to: url)
+        XCTAssertNoThrow(try config.checkIncomingConfiguration(mode: "current"))
+        XCTAssertEqual(try WorkspaceStore(persistenceURL: url).loadReport.structuralRepairCount, 0)
+    }
+
     /// A failed workspace replacement after a preference write must restore the previous preferences.
     func testManualRestoreWriteFailureRollsBackPreferences() throws {
         let (directory, domain, config) = try fixture()

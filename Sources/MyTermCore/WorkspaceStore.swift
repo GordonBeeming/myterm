@@ -341,7 +341,10 @@ public final class WorkspaceStore {
             if let dictionary = object as? [String: Any] {
                 // Persisted workspace objects have fixed schemas. An unrecorded object must fail
                 // closed rather than silently accept fields that stable would discard on save.
-                let unknown = tracker.knownKeysByPath[path].map { known in dictionary.keys.filter { !known.contains($0) }.count } ?? dictionary.count
+                let retired = tracker.retiredKeysByPath[path, default: []]
+                let unknown = tracker.knownKeysByPath[path].map { known in
+                    dictionary.keys.filter { !known.contains($0) && !retired.contains($0) }.count
+                } ?? dictionary.count
                 return unknown + dictionary.reduce(0) { $0 + count($1.value, at: path + [$1.key]) }
             }
             if let array = object as? [Any] {
