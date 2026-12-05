@@ -11,6 +11,7 @@ import urllib.error
 from unittest.mock import MagicMock, patch
 
 import beta_release
+import companion_release
 
 SHA = "a" * 40
 VERSION = "1.3.0"
@@ -106,13 +107,11 @@ class BetaReleaseTests(unittest.TestCase):
                 beta_release.prepare()
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
-    def test_new_source_pins_one_version_and_increases_testflight_sequence(self):
-        """Both platforms need the same source and a build number above the retired uploader."""
+    def test_new_source_pins_macos_version_and_build_number(self):
         self.assertEqual(self.prepare(), dict(sha=SHA, version=VERSION, tag=TAG, publish="true",
-                                             build_number="1007", resume="false", artifact_run_id="5678", rebuild_companion="false"))
+                                             build_number="1007", resume="false", artifact_run_id="5678"))
 
-    def test_existing_snapshot_does_not_upload_another_testflight_build(self):
-        """Dispatching an already published snapshot must not create another Apple upload."""
+    def test_existing_snapshot_is_not_published_again(self):
         self.assertEqual(self.prepare(release())["publish"], "false")
 
     def test_recorded_builds_remain_recoverable_after_new_sequence_is_exhausted(self):
@@ -133,37 +132,7 @@ class BetaReleaseTests(unittest.TestCase):
                 beta_release.prepare()
             lookup.assert_not_called()
 
-    def test_explicit_companion_rebuild_pins_published_source_and_new_build_only(self):
-        """An Apple resubmission must preserve the immutable macOS release."""
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "output"
-            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_RUN_NUMBER": "8",
-                                         "GITHUB_RUN_ID": "5678", "GITHUB_EVENT_NAME": "workflow_dispatch",
-                                         "REBUILD_COMPANION": "true", "REQUESTED_SOURCE_SHA": SHA}), \
-                    patch.object(beta_release, "git", side_effect=["", f"v{VERSION}-beta"]) as git, \
-                    patch.object(beta_release, "github", return_value={"commit": {"verification": {"verified": True}}}), \
-                    patch.object(beta_release, "find_release", return_value=release()), \
-                    patch.object(beta_release, "verify_tag"):
-                beta_release.prepare()
-            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-            self.assertEqual(values["sha"], SHA)
-            self.assertEqual(values["build_number"], "1008")
-            self.assertEqual(values["rebuild_companion"], "true")
-            self.assertEqual(values["publish"], "false")
-            self.assertEqual(values["resume"], "false")
-            self.assertEqual(git.call_args_list[0].args, ("merge-base", "--is-ancestor", SHA, "HEAD"))
-
-    def test_source_override_requires_explicit_rebuild_dispatch(self):
-        """Push events must never silently become arbitrary-source resubmissions."""
-        with patch.dict(os.environ, {"REQUESTED_SOURCE_SHA": SHA, "REBUILD_COMPANION": "false"}):
-            with self.assertRaises(RuntimeError):
-                beta_release.prepare()
-        with patch.dict(os.environ, {"REBUILD_COMPANION": "true", "GITHUB_EVENT_NAME": "push"}):
-            with self.assertRaises(RuntimeError):
-                beta_release.prepare()
-
-    def test_draft_resumes_original_artifact_and_build_without_platform_jobs(self):
-        """Publication recovery must retain the already successful Apple build."""
+    def test_draft_resumes_original_artifact_without_building_again(self):
         values = self.prepare(release(draft=True, assets=[]))
         self.assertEqual(values["resume"], "true")
         self.assertEqual(values["publish"], "true")
@@ -268,6 +237,42 @@ class BetaReleaseTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.publish([release(draft=True, assets=[dict(ASSET, digest="sha256:bad")]),
                           release(draft=True, assets=[dict(ASSET, digest="sha256:bad")])])
+
+
+class CompanionReleaseTests(unittest.TestCase):
+    def prepare(self, *, requested="", event="push", existing=None, verified=True):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_RUN_NUMBER": "107",
+                                         "GITHUB_EVENT_NAME": event, "REQUESTED_SOURCE_SHA": requested}), \
+                    patch.object(companion_release, "git", return_value=SHA) as git, \
+                    patch.object(companion_release, "github", return_value={"commit": {"verification": {"verified": verified}}}), \
+                    patch.object(companion_release, "find_release", return_value=existing) as lookup, \
+                    patch.object(companion_release, "reserved_beta_version", return_value=VERSION), \
+                    patch.object(companion_release, "beta_version", return_value=VERSION), \
+                    patch.object(companion_release, "verify_tag"):
+                companion_release.prepare()
+            return dict(line.split("=", 1) for line in output.read_text().splitlines()), git, lookup
+
+    def test_standalone_upload_can_run_before_a_macos_beta_is_published(self):
+        values, _, lookup = self.prepare()
+        self.assertEqual(values, dict(sha=SHA, version=VERSION, build_number="9999.1.7"))
+        lookup.assert_not_called()
+
+    def test_manual_resubmission_keeps_the_published_source_and_version(self):
+        historical = "b" * 40
+        values, git, _ = self.prepare(requested=historical, event="workflow_dispatch",
+                                     existing=release(batch=dict(BATCH, sha=historical)))
+        self.assertEqual(values, dict(sha=historical, version=VERSION, build_number="9999.1.7"))
+        git.assert_any_call("merge-base", "--is-ancestor", historical, SHA)
+
+    def test_unverified_and_unpublished_sources_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "verified signature"):
+            self.prepare(verified=False)
+        with self.assertRaisesRegex(RuntimeError, "published beta release"):
+            self.prepare(requested=SHA, event="workflow_dispatch", existing=release(draft=True))
+        with self.assertRaisesRegex(RuntimeError, "manual dispatch"):
+            self.prepare(requested=SHA)
 
 
 if __name__ == "__main__":

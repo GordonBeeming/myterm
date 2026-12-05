@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze a main snapshot and publish its immutable beta after both platforms pass."""
+"""Freeze a main snapshot and publish its immutable macOS beta."""
 
 import json
 import hashlib
@@ -147,26 +147,8 @@ def verify_asset(release, name, digest):
 
 
 def prepare():
-    """Pin all jobs to one verified commit, skipping an already published snapshot."""
-    rebuild = os.environ.get("REBUILD_COMPANION") == "true"
-    requested = os.environ.get("REQUESTED_SOURCE_SHA", "")
-    if requested and not rebuild:
-        raise RuntimeError("An explicit source SHA requires companion resubmission")
-    if rebuild:
-        if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
-            raise RuntimeError("Companion resubmission must be explicitly dispatched")
-        sha = requested or git("rev-parse", "HEAD")
-        if not re.fullmatch(r"[0-9a-f]{40}", sha):
-            raise RuntimeError("Companion source must be a full commit SHA")
-        git("merge-base", "--is-ancestor", sha, "HEAD")
-        if not github(f"commits/{sha}")["commit"]["verification"]["verified"]:
-            raise RuntimeError("Companion source must have a verified signature")
-        version = reserved_beta_version(sha)
-        if version is None:
-            raise RuntimeError("Companion resubmission requires a completed beta release")
-        source = sha, version, f"v{version}-beta"
-    else:
-        source = reserve_source()
+    """Pin the macOS build, skipping an already published snapshot."""
+    source = reserve_source()
     if source is None:
         # Dispatch runs use main's matching workflow definitions too. This also
         # recovers from out-of-order push delivery replacing the newest pending event.
@@ -177,8 +159,6 @@ def prepare():
         return
     sha, version, tag = source
     existing = find_release(tag)
-    if rebuild and (existing is None or existing["draft"]):
-        raise RuntimeError("Companion resubmission requires a completed beta release")
     run_id = os.environ["GITHUB_RUN_ID"]
     if existing is not None:
         original = metadata(existing, sha, version, tag)
@@ -186,15 +166,13 @@ def prepare():
         if not existing["draft"]:
             verify_tag(tag, sha, required=True)
             verify_asset(existing, f"myterm-{version}-aarch64.dmg", original["sha256"])
-    if existing is None or rebuild:
-        # This workflow starts after the previous TestFlight workflow's build sequence.
+    if existing is None:
         build_number = str(1000 + int(os.environ["GITHUB_RUN_NUMBER"]))
         if int(build_number) > 9999:
-            raise RuntimeError("TestFlight build sequence requires a new versioning range before exceeding four digits")
+            raise RuntimeError("macOS beta build sequence requires a new versioning range before exceeding four digits")
     values = dict(sha=sha, version=version, tag=tag,
-                  publish=str(not rebuild and (existing is None or existing["draft"])).lower(), build_number=build_number,
-                  resume=str(not rebuild and existing is not None and existing["draft"]).lower(), artifact_run_id=run_id,
-                  rebuild_companion=str(rebuild).lower())
+                  publish=str(existing is None or existing["draft"]).lower(), build_number=build_number,
+                  resume=str(existing is not None and existing["draft"]).lower(), artifact_run_id=run_id)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for key, value in values.items():
             output.write(f"{key}={value}\n")
@@ -217,7 +195,7 @@ def publish():
     existing = find_release(tag)
     if existing is not None:
         if metadata(existing, sha, version, tag) != batch:
-            raise RuntimeError("Retry must use the original batch artifact and TestFlight build")
+            raise RuntimeError("Retry must use the original beta artifact and build number")
         if not existing["draft"]:
             verify_tag(tag, sha, required=True)
             verify_asset(existing, dmg.name, digest)
@@ -225,7 +203,6 @@ def publish():
     notes = Path(os.environ["RUNNER_TEMP"]) / "beta-notes.md"
     notes.write_text(
         f"Automatic beta from `main` at `{sha}`.\n\n"
-        f"Companion TestFlight build: **{build}** (Apple processing may still be pending).\n\n"
         "The macOS app and DMG are signed, notarized, and stapled. "
         "Download the DMG to use this beta channel; stable Homebrew installs stay on stable releases.\n",
         encoding="utf-8",

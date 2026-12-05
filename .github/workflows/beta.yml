@@ -24,16 +24,13 @@ on:
       - 'script/test_*'
       - 'script/*_test.sh'
       - 'script/archive_test_app.sh'
+      - 'Companion/**'
+      - '.github/workflows/companion.yml'
+      - 'script/companion_release.py'
+      - 'script/deploy_companion_testflight.sh'
+      - 'script/select_companion_simulator.py'
+      - 'script/verify_companion_toolchain.sh'
   workflow_dispatch:
-    inputs:
-      rebuild_companion:
-        description: Resubmit only the companion for a published beta
-        type: boolean
-        default: false
-      source_sha:
-        description: Published beta source SHA for companion resubmission (blank uses this main commit)
-        type: string
-        default: ''
 
 permissions:
   contents: read
@@ -49,7 +46,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     # Draft releases require a write token to be visible; detect interrupted
-    # publication before spending another macOS build and TestFlight upload.
+    # publication before spending another macOS build.
     permissions:
       contents: write
       actions: write
@@ -61,7 +58,6 @@ jobs:
       build_number: ${{ steps.source.outputs.build_number }}
       resume: ${{ steps.source.outputs.resume }}
       artifact_run_id: ${{ steps.source.outputs.artifact_run_id }}
-      rebuild_companion: ${{ steps.source.outputs.rebuild_companion }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -71,8 +67,6 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          REBUILD_COMPANION: ${{ inputs.rebuild_companion }}
-          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
         run: python3 script/beta_release.py prepare
 
   macos:
@@ -87,23 +81,11 @@ jobs:
     permissions:
       contents: write
 
-  companion:
-    needs: source
-    if: >-
-      (needs.source.outputs.publish == 'true' && needs.source.outputs.resume != 'true') ||
-      needs.source.outputs.rebuild_companion == 'true'
-    uses: ./.github/workflows/companion.yml
-    with:
-      source_sha: ${{ needs.source.outputs.sha }}
-      release_version: ${{ needs.source.outputs.version }}
-      build_number: ${{ needs.source.outputs.build_number }}
-    secrets: inherit
-
   publish:
-    needs: [source, macos, companion]
+    needs: [source, macos]
     if: >-
       always() && !cancelled() && needs.source.result == 'success' && needs.source.outputs.publish == 'true' &&
-      (needs.source.outputs.resume == 'true' || (needs.macos.result == 'success' && needs.companion.result == 'success'))
+      (needs.source.outputs.resume == 'true' || needs.macos.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: write

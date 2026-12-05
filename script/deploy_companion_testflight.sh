@@ -96,8 +96,8 @@ validate_public_configuration() {
     echo "APP_STORE_CONNECT_ISSUER_ID must be a UUID." >&2
     exit 2
   }
-  [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || {
-    echo "BUILD_NUMBER must be a positive integer." >&2
+  [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,3}(\.(0|[1-9][0-9]?)){0,2}$ ]] || {
+    echo "BUILD_NUMBER must be a valid CFBundleVersion." >&2
     exit 2
   }
   [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
@@ -245,7 +245,7 @@ with zipfile.ZipFile(archive_path) as archive:
         if identifier not in expected:
             continue
         if (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")) != (version, build):
-            sys.exit(f"Exported version or build does not match the Beta batch for {identifier}.")
+            sys.exit(f"Exported version or build does not match the selected TestFlight build for {identifier}.")
         verified.add(identifier)
 if verified != expected:
     sys.exit("The exported IPA is missing the Companion app or its notification extension.")

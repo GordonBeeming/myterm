@@ -14,9 +14,11 @@ on:
       - 'Services/relay-cloudflare/**'
       - 'Sources/MyTerm/Companion/**'
       - 'Sources/MyTermCore/**'
+      - 'Sources/MyTermUI/**'
       - 'Sources/MyTermPlatform/**'
       - 'Vendor/SwiftTerm/**'
       - 'Vendor/MyTermApproval/**'
+      - 'script/companion_release.py'
       - 'script/deploy_companion_testflight.sh'
       - 'script/test_companion.sh'
       - 'script/select_companion_simulator.py'
@@ -27,35 +29,75 @@ on:
       - '!**/*.md'
       - '!**/*.mdx'
       - '!**/*.rst'
-  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/companion.yml'
+      - 'Companion/**'
+      - 'Package.swift'
+      - 'Package.resolved'
+      - 'Packages/MyTermRemote/**'
+      - 'Sources/MyTermCore/**'
+      - 'Sources/MyTermUI/**'
+      - 'Vendor/SwiftTerm/**'
+      - 'Vendor/MyTermApproval/**'
+      - 'script/companion_release.py'
+      - 'script/deploy_companion_testflight.sh'
+      - 'script/test_companion.sh'
+      - 'script/select_companion_simulator.py'
+      - 'script/verify_companion_toolchain.sh'
+      - '!**/Tests/**'
+      - '!**/UITests/**'
+      - '!**/tests/**'
+      - '!**/*.md'
+      - '!**/*.mdx'
+      - '!**/*.rst'
+  workflow_dispatch:
     inputs:
       source_sha:
+        description: Published beta source SHA to resubmit (blank builds the selected main commit)
         type: string
-        required: true
-      release_version:
-        type: string
-        required: true
-      build_number:
-        type: string
-        required: true
+        default: ''
 
 permissions:
   contents: read
 
-# Main builds are serialized by the shared Beta workflow, including all called jobs.
 concurrency:
-  group: companion-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Keep TestFlight uploads serialized and retain explicit historical resubmissions.
+  group: companion-${{ github.ref }}
+  queue: max
 
 jobs:
+  source:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha || github.sha }}
+      version: ${{ steps.source.outputs.version }}
+      build_number: ${{ steps.source.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: github.event_name != 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the TestFlight source and version
+        if: github.event_name != 'pull_request'
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: python3 -B script/companion_release.py
+
   remote-core:
+    needs: source
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          ref: ${{ needs.source.outputs.sha }}
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: Services/relay/go.mod
@@ -68,13 +110,14 @@ jobs:
         run: bash script/test_companion_testflight_helper.sh
 
   relay-browser:
+    needs: source
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          ref: ${{ needs.source.outputs.sha }}
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: Services/relay/go.mod
@@ -96,6 +139,7 @@ jobs:
           if-no-files-found: warn
 
   services:
+    needs: source
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -107,7 +151,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          ref: ${{ needs.source.outputs.sha }}
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: Services/${{ matrix.service }}/go.mod
@@ -120,6 +164,7 @@ jobs:
         run: go build ./cmd/...
 
   relay-cloudflare:
+    needs: source
     runs-on: ubuntu-24.04
     env:
       WRANGLER_SEND_METRICS: "false"
@@ -129,7 +174,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          ref: ${{ needs.source.outputs.sha }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -142,6 +187,7 @@ jobs:
           npm test
 
   ios:
+    needs: source
     runs-on: xcode-27
     timeout-minutes: 60
     env:
@@ -153,7 +199,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          ref: ${{ needs.source.outputs.sha }}
       - name: Verify actual SDK
         run: |
           bash script/verify_companion_toolchain.sh 27.2
@@ -175,8 +221,8 @@ jobs:
 
   deploy-beta:
     name: Deploy to TestFlight
-    if: inputs.source_sha != '' && github.ref == 'refs/heads/main'
-    needs: [remote-core, relay-browser, services, relay-cloudflare, ios]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [source, remote-core, relay-browser, services, relay-cloudflare, ios]
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
@@ -185,9 +231,9 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          ref: ${{ needs.source.outputs.sha }}
       - name: Check out the uploader for historical source builds
-        if: inputs.source_sha != github.sha
+        if: needs.source.outputs.sha != github.sha
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ github.sha }}
@@ -213,9 +259,9 @@ jobs:
           PROVISIONING_PROFILE: ${{ secrets.PROVISIONING_PROFILE }}
           NOTIFICATION_PROVISIONING_PROFILE: ${{ secrets.NOTIFICATION_PROVISIONING_PROFILE }}
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-          RELEASE_VERSION: ${{ inputs.release_version }}
-          BUILD_NUMBER: ${{ inputs.build_number }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_VERSION: ${{ needs.source.outputs.version }}
+          BUILD_NUMBER: ${{ needs.source.outputs.build_number }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
           if [[ "$SOURCE_SHA" != "$GITHUB_SHA" ]]; then
             bash .testflight-workflow/script/deploy_companion_testflight.sh
@@ -226,7 +272,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: MyTermCompanion-${{ inputs.build_number }}.ipa
+          name: MyTermCompanion-${{ needs.source.outputs.build_number }}-attempt-${{ github.run_attempt }}.ipa
           path: ${{ runner.temp }}/myterm-testflight/export/*.ipa
           if-no-files-found: warn
           retention-days: 90

@@ -46,7 +46,7 @@ The two profile-name variables must exactly match the embedded `Name` values. Th
 
 ## Deployment behavior
 
-Relevant pull requests run the remote, relay, service, iPhone, and iPad test jobs without access to the `beta` environment. A relevant push to `main`, or a manual dispatch explicitly run from `main`, uploads only after all of those jobs pass.
+Pull requests that touch Companion or its integration dependencies run remote, relay, service, and iOS unit tests without access to the `beta` environment. Pushes to `main` run the TestFlight pipeline when they change Companion, a package it ships, or its build and deployment files. The upload starts after all validation jobs pass.
 
 The app and notification extension set `ITSAppUsesNonExemptEncryption: false` in `Companion/project.yml`. The declaration is included in each build so App Store Connect does not require the same encryption answer after every upload.
 
@@ -60,7 +60,7 @@ The deploy job:
 2. Imports the distribution certificate into a new runner-only keychain.
 3. Installs the app and notification service profiles after validating their names and bundle IDs.
 4. Generates an isolated Release project and archives both targets with manual signing.
-5. Uses the same release version and build number as the macOS Beta from that batch. For example, the Companion app and its notification extension both use `1.0.0` when the Mac release is `v1.0.0-beta`. The 1.0 series also advances the marketing version past the older Companion `0.33` releases.
+5. Uses the beta version already reserved for the source commit if one exists. Otherwise, the workflow calculates the next beta version from the latest Stable release and reserved tags. The Companion workflow run number supplies the TestFlight build number for both the app and its notification extension.
 6. Exports the IPA, checks both bundles report the expected version and build, runs `altool --validate-app`, and uploads it.
 7. Uploads the exported IPA as a 90-day GitHub artifact, including when App Store validation or upload fails after export.
 8. Removes the temporary key, certificate, profiles, and keychain on every exit path.
@@ -71,7 +71,7 @@ An upload success means Apple accepted the binary for processing. It does not me
 
 With automatic distribution enabled, a processed and compliance-ready build is delivered to the internal group. Without automatic distribution, select the group and add the build manually before it appears in TestFlight.
 
-To request a deployment, open **Actions → Beta → Run workflow** and select `main`. Use **rebuild_companion** to resubmit a Companion build for a published Beta. A dispatch from another branch runs no deploy job.
+To request an upload, open **Actions → Companion → Run workflow** and select `main`. Leave **source_sha** blank to build the selected main commit, or enter the full commit SHA of a published beta to resubmit that source with a new TestFlight build number. If Apple already received the build, use a new dispatch to resubmit it.
 
 ## Local verification
 
