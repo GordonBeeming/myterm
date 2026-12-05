@@ -241,7 +241,7 @@ struct CompanionSettingsView: View {
                 if let diagnostics = companion.diagnosticsDirectory {
                     SettingsCard("Diagnostics") {
                         Toggle("Record this Mac's connection", isOn: $collectsConnectionLog)
-                        .toggleStyle(SettingsSwitchToggleStyle())
+                            .toggleStyle(SettingsSwitchToggleStyle())
                             .onChange(of: collectsConnectionLog) { _, enabled in
                                 Task { await CompanionConnectionLog.shared.setEnabled(enabled) }
                             }
