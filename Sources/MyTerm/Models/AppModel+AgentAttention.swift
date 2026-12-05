@@ -131,6 +131,8 @@ extension AppModel {
         updateAgentInbox { $0.markRead(tabID: tabID) }
         setIfChanged(\.agentAttention, forTab: tabID, to: nil)
         if rowAcknowledgedFinishedTabs.contains(tabID) { rowAcknowledgedFinishedTabs.remove(tabID) }
+        setIfChanged(\.agentStatusLines, forTab: tabID, to: nil)
+        setIfChanged(\.agentLastReportedActivity, forTab: tabID, to: nil)
     }
 
     /// Brings a tab forward, for a banner the user clicked.
