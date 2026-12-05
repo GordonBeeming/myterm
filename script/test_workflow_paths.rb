@@ -112,7 +112,7 @@ companion_only.each do |path|
   checks += 1
 end
 ['Sources/MyTermCore/WorkspaceStore.swift', 'Sources/MyTermUI/Theme.swift',
- 'Packages/MyTermRemote/Sources/MyTermRemote/PairingCrypto.swift'].each do |path|
+ 'Packages/MyTermRemote/Sources/MyTermRemote/PairingCrypto.swift', 'script/beta_release.py'].each do |path|
   %w[push pull_request].each do |event|
     raise "Companion #{event} skips its dependency: #{path}" unless accepts?(companion.fetch(event), [path])
     checks += 1
