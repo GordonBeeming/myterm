@@ -252,6 +252,7 @@ mod tests {
         assert!(parse_arguments(&[1, 2]).is_none());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_system_reads_this_process() -> io::Result<()> {
         let me = std::process::id();

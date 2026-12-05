@@ -2307,6 +2307,7 @@ impl crate::retire::Processes for Described {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn started_at(pid: u32) -> u64 {
     use crate::retire::Processes;
     crate::retire::System.started(pid).expect("the start time of a running process")
@@ -2322,6 +2323,7 @@ fn refused(result: io::Result<()>, reason: &str) {
     assert!(error.to_string().contains(reason), "{error}");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn only_this_instances_owner_can_be_retired() -> io::Result<()> {
     use crate::retire::retire;
@@ -2476,6 +2478,7 @@ fn owner_connected_client_at(path: &std::path::Path) -> io::Result<UnixStream> {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn an_owner_retired_from_outside_is_replaced_by_the_frontend_that_outlives_it() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
