@@ -80,7 +80,7 @@ struct SessionNavigationView: View {
                     Text(activity == .awaitingInput ? "Needs reply" : "Finished")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if inbox && groupsByStatus, let date = item.tab.agentActivityDate {
+                if inbox && groupsByStatus, let date = item.tab.agentLastChangeDate ?? item.tab.agentActivityDate {
                     TimelineView(.everyMinute) { context in
                         Text(SessionInboxSection.age(since: date, now: context.date))
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()

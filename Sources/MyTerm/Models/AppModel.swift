@@ -106,6 +106,8 @@ final class AppModel {
     /// What each tab's agent last reported, from hooks or OSC 7501, before reading quietens it.
     /// OSC 7501 reports correct the tab only when they disagree with this.
     var agentLastReportedActivity: [TabID: AgentActivity] = [:]
+    /// When each tab's agent last changed state. Runtime only.
+    var agentLastChangeDates: [TabID: Date] = [:]
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
     /// Runtime only: it says what is running now, which is the one thing a saved handle cannot say.
     var liveAgentTabs: [TabID: String] = [:]

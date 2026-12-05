@@ -67,6 +67,7 @@ extension AppModel {
             return
         }
         setIfChanged(\.agentAttention, forTab: tabID, to: isInFrontOfUser ? shown.flatMap(\.afterReading) : shown)
+        agentLastChangeDates[tabID] = Date()
         if let sessionID = store.workspaces
             .first(where: { $0.id == workspaceID })?
             .tab(groupID: tabGroupID, tabID: tabID)?
@@ -133,6 +134,7 @@ extension AppModel {
         if rowAcknowledgedFinishedTabs.contains(tabID) { rowAcknowledgedFinishedTabs.remove(tabID) }
         setIfChanged(\.agentStatusLines, forTab: tabID, to: nil)
         setIfChanged(\.agentLastReportedActivity, forTab: tabID, to: nil)
+        setIfChanged(\.agentLastChangeDates, forTab: tabID, to: nil)
     }
 
     /// Brings a tab forward, for a banner the user clicked.

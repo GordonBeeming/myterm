@@ -35,7 +35,9 @@ public struct MarqueeText: View {
                         .fixedSize()
                         .offset(x: -offset(at: context.date))
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // A fixed width, not a flexible frame: a flexible frame grows to the
+                    // text's full width, and the text then draws past its capsule.
+                    .frame(width: availableWidth, alignment: .leading)
                     .clipped()
                 } else {
                     Text(text).lineLimit(1).truncationMode(.tail)
