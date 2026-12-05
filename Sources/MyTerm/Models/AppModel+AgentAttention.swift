@@ -139,6 +139,19 @@ extension AppModel {
         agentLastChangeDates.removeValue(forKey: tabID)
     }
 
+    /// The inbox button and its shortcut. With the sidebar setting on, the sidebar switches between
+    /// the workspace list and the inbox; otherwise the inbox opens as a sheet.
+    func showSessionInbox(
+        inSidebar: Bool = UserDefaults.standard.bool(forKey: SessionInboxSection.sidebarSettingKey)
+    ) {
+        guard inSidebar else {
+            isSessionInboxPresented = true
+            return
+        }
+        isSidebarInboxShown.toggle()
+        if isSidebarInboxShown { isSidebarVisible = true }
+    }
+
     /// Brings a tab forward, for a banner the user clicked.
     func revealTab(_ tabID: TabID, in workspaceID: WorkspaceID) {
         guard let workspace = store.workspaces.first(where: { $0.id == workspaceID }),

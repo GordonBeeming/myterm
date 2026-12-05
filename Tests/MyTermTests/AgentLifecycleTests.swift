@@ -873,6 +873,23 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.model.agentAttention(forTab: fixture.tabID), .finished)
     }
 
+    func testTheInboxButtonSwitchesTheSidebarOnlyWhenTheSettingIsOn() throws {
+        let model = try makeFixture(isActive: true).model
+        model.showSessionInbox(inSidebar: false)
+        XCTAssertTrue(model.isSessionInboxPresented, "without the setting the inbox is a sheet")
+        XCTAssertFalse(model.isSidebarInboxShown)
+
+        model.isSessionInboxPresented = false
+        model.isSidebarVisible = false
+        model.showSessionInbox(inSidebar: true)
+        XCTAssertTrue(model.isSidebarInboxShown)
+        XCTAssertTrue(model.isSidebarVisible, "a hidden sidebar opens to show the inbox")
+        XCTAssertFalse(model.isSessionInboxPresented)
+
+        model.showSessionInbox(inSidebar: true)
+        XCTAssertFalse(model.isSidebarInboxShown, "the button switches back to the workspaces")
+    }
+
     func testAResumedConversationIsNotNewlyFinished() throws {
         let fixture = try makeFixture(isActive: false)
         fixture.session.emit(.programStatus(ProgramStatusReport(state: .done, app: "claude-code")))

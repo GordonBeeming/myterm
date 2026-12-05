@@ -82,6 +82,8 @@ public enum SessionInboxSection: String, CaseIterable, Identifiable, Sendable {
     case done
 
     public static let settingKey = "groupsInboxByStatus"
+    /// The Mac setting that shows the inbox in place of the workspace list.
+    public static let sidebarSettingKey = "showsInboxInSidebar"
 
     public var id: Self { self }
 

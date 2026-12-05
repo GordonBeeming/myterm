@@ -145,6 +145,8 @@ final class AppModel {
     @ObservationIgnored private var terminalActivity = TerminalActivity()
     @ObservationIgnored private let terminalActivityURL: URL
     var isSessionInboxPresented = false
+    /// The sidebar shows the inbox in place of the workspace list.
+    var isSidebarInboxShown = false
     var isTerminalSnippetsPresented = false {
         didSet {
             if isTerminalSnippetsPresented && !oldValue {

@@ -23,6 +23,7 @@ struct SettingsView: View {
     @State private var installedBrowsers = ExternalBrowserCatalog.installedBrowsers()
     @AppStorage(SessionInboxSection.settingKey) private var groupsInboxByStatus = false
     @AppStorage(ProgramStatusReport.settingKey) private var readsProgramStatus = false
+    @AppStorage(SessionInboxSection.sidebarSettingKey) private var showsInboxInSidebar = false
 
     @State private var section: SettingsSection = .general
     @State private var scopeWorkspaceID: WorkspaceID?
@@ -371,6 +372,12 @@ struct SettingsView: View {
                 Toggle("Group the session inbox by status", isOn: $groupsInboxByStatus)
 
                 Text("Shows working sessions above done sessions, with the time of each agent's last change.")
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(Theme.textSecondary)
+
+                Toggle("Show the inbox in the sidebar", isOn: $showsInboxInSidebar)
+
+                Text("The inbox button switches the sidebar between your workspaces and the inbox, instead of opening a separate sheet.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
 

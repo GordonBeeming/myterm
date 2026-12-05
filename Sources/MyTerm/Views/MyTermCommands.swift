@@ -152,7 +152,7 @@ struct MyTermCommands: Commands {
         CommandMenu("Workspace") {
             Button("Jump to a Tab…") { startup.model?.isSessionJumpPresented = true }
                 .shortcut(MyTermCommandShortcuts.quickJump)
-            Button("Session Inbox…") { startup.model?.isSessionInboxPresented = true }
+            Button("Session Inbox…") { startup.model?.showSessionInbox() }
                 .shortcut(MyTermCommandShortcuts.sessionInbox)
             Divider()
             Button("New Workspace") { startup.model?.createWorkspace() }
