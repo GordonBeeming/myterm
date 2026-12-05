@@ -281,6 +281,7 @@ private struct AgentNotificationRow: View {
 
 private struct WorkspaceContentView: View {
     @Bindable var model: AppModel
+    @AppStorage(SessionInboxSection.sidebarSettingKey) private var showsInboxInSidebar = false
 
     private var columnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
@@ -319,7 +320,11 @@ private struct WorkspaceContentView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: columnVisibility) {
-            WorkspaceSidebar(model: model)
+            if showsInboxInSidebar && model.isSidebarInboxShown {
+                SidebarInboxView(model: model)
+            } else {
+                WorkspaceSidebar(model: model)
+            }
         } detail: {
             VStack(spacing: 0) {
                 if let recoveryNotice = model.recoveryNotice {
@@ -411,8 +416,9 @@ private struct WorkspaceContentView: View {
                 Button("Jump to a tab", systemImage: "magnifyingglass") {
                     model.isSessionJumpPresented = true
                 }
-                Button("Session inbox", systemImage: "tray") {
-                    model.isSessionInboxPresented = true
+                Button("Session inbox",
+                       systemImage: showsInboxInSidebar && model.isSidebarInboxShown ? "tray.fill" : "tray") {
+                    model.showSessionInbox()
                 }
                 Button(action: model.createTerminalTab) {
                     Label("New Terminal Tab", systemImage: "plus.rectangle.on.rectangle")
