@@ -192,7 +192,7 @@ struct SettingsView: View {
                         scopeFolderID = scopeFolder?.id
                         model.prepareSettings(for: .global)
                     }
-                    navigate(to: entry.section, card: entry.card)
+                    navigate(to: entry.section, card: entry.card, keepsResult: true)
                 case nil:
                     break
                 }
@@ -215,11 +215,10 @@ struct SettingsView: View {
         .accessibilityHidden(true)
     }
 
-    private func navigate(to target: SettingsSection, card: String? = nil) {
-        // A selected result belongs to one page, so it stays selected only while that page shows.
-        if let id = selectedResultID, SettingsSearch.index.first(where: { $0.id == id })?.section != target {
-            selectedResultID = nil
-        }
+    /// Opens a page. Only selecting a search result keeps that result selected; any other
+    /// navigation, even to the page already shown, selects the page itself.
+    private func navigate(to target: SettingsSection, card: String? = nil, keepsResult: Bool = false) {
+        if !keepsResult { selectedResultID = nil }
         history.visit(target)
         scrollRequest = ScrollRequest(card: card)
     }
