@@ -919,6 +919,33 @@ final class LocalRustServiceReloadTests: XCTestCase {
         XCTAssertTrue(recorder.registered, "the job must end up loaded")
     }
 
+    func testARunningJobIsLeftUntouchedWhenTheNewDefinitionCannotBeWritten() throws {
+        let recorder = Recorder(registered: true, running: true, spawnType: "daemon (3)")
+        let (endpoint, plist) = try makeEndpoint(recorder)
+        try Data("old definition".utf8).write(to: plist)
+        let directory = plist.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+
+        XCTAssertThrowsError(try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock"))
+
+        XCTAssertEqual(recorder.commands, ["print"], "the running job must not be booted out before the new definition is saved")
+        XCTAssertTrue(recorder.registered)
+    }
+
+    func testARestartPreparationLoadsAJobAFailedReloadLeftUnloaded() throws {
+        let recorder = Recorder(registered: false, running: false)
+        let (endpoint, plist) = try makeEndpoint(recorder)
+
+        let started = try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock",
+                                               refreshOnly: true, startingIfAbsent: true)
+
+        XCTAssertTrue(started)
+        XCTAssertEqual(recorder.commands, ["print", "bootstrap"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path))
+        XCTAssertTrue(recorder.registered)
+    }
+
     func testAReloadThatNeverLoadsThrowsInsteadOfLeavingTheJobUnloadedSilently() throws {
         let recorder = Recorder(registered: true, running: true, spawnType: "daemon (3)")
         let (endpoint, _) = try makeEndpoint(recorder)

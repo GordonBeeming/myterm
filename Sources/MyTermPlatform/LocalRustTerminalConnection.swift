@@ -220,16 +220,17 @@ struct LocalRustTerminalEndpoint: Sendable {
             directoryName: "rust-terminal-servers", executableName: Self.executableName)
     }
 
-    /// Makes an already loaded job current for this app: the helper it runs and the job definition
-    /// are brought up to date, reloading the frontend when either differs. Nothing is started that
-    /// was not loaded, and a current job is left alone. A server restarts itself from the
-    /// definition launchd holds, so this has to happen before it is asked to.
+    /// Makes the job current for this app before a restart: the helper it runs and the job
+    /// definition are brought up to date, reloading the frontend when either differs. A current job
+    /// is left alone. A job that is not loaded, such as one a failed reload left behind, is loaded:
+    /// the person asked for a restart, so starting the server is the point. A server restarts
+    /// itself from the definition launchd holds, so this has to happen before it is asked to.
     func refreshRegistration() throws {
         let verifier = try SessionHostServerAuthentication.localRustTerminalServer()
         try SessionHostSocket.prepareDirectory(socketDirectory)
         let path = socketDirectory.appendingPathComponent(LocalRustWorkspaceServerLocation.socketName).path
         let executable = try stagedExecutable(verifier: verifier)
-        guard try loadService(executable: executable, socketPath: path, refreshOnly: true) else { return }
+        guard try loadService(executable: executable, socketPath: path, refreshOnly: true, startingIfAbsent: true) else { return }
         // The frontend is coming back from the reload. The restart request needs it listening.
         let authenticate: (Int32) throws -> pid_t = { try verifier.authenticateAndIdentify($0) }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
@@ -243,10 +244,12 @@ struct LocalRustTerminalEndpoint: Sendable {
     }
 
     /// Starts the frontend job from `executable`, replacing a loaded definition that differs.
-    /// With `refreshOnly`, a job that is not loaded, or is already current, is left as it is.
-    /// - Returns: Whether the job was reloaded.
+    /// With `refreshOnly`, a job that is already current is left as it is, and so is one that is not
+    /// loaded unless `startingIfAbsent` says to load it.
+    /// - Returns: Whether the job was loaded or reloaded.
     @discardableResult
-    func loadService(executable: URL, socketPath path: String, refreshOnly: Bool = false) throws -> Bool {
+    func loadService(executable: URL, socketPath path: String, refreshOnly: Bool = false,
+                     startingIfAbsent: Bool = false) throws -> Bool {
         let domain = "gui/\(getuid())"
         let service = "\(domain)/\(serviceLabel)"
         let plist = socketDirectory.appendingPathComponent("service.plist")
@@ -267,27 +270,30 @@ struct LocalRustTerminalEndpoint: Sendable {
         let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
         let registered = try launchctl(["print", service])
         var reloaded = false
+        let previous: Data?
+        do { previous = try Data(contentsOf: plist) }
+        catch CocoaError.fileReadNoSuchFile { previous = nil }
         if registered.status == 0 {
-            let previous: Data?
-            do { previous = try Data(contentsOf: plist) }
-            catch CocoaError.fileReadNoSuchFile { previous = nil }
             if previous == data, !registered.hasStaleSpawnType {
                 if refreshOnly { return false }
                 try launchctl(["kickstart", service]).check()
                 return false
             }
+            // The new definition is written before the running job is touched, so a write that
+            // fails leaves it running.
             // A job loaded as a background daemon is stale even when the file already matches,
             // because an earlier start rewrote the file without reloading.
             // launchd keeps the definition it loaded, and a kickstart or restart starts the server
             // from that copy. A running job with a different definition is reloaded here, so the
             // frontend that comes back has the new settings. A session owner it started with
             // setsid is not part of the job and keeps running.
+            if previous != data { try data.write(to: plist, options: .atomic) }
             try launchctl(["bootout", service]).check()
             reloaded = true
-        } else if refreshOnly {
-            return false
+        } else {
+            if refreshOnly, !startingIfAbsent { return false }
+            if previous != data { try data.write(to: plist, options: .atomic) }
         }
-        try data.write(to: plist, options: .atomic)
         let loader = LaunchdJobLoader(run: { [runLaunchctl] arguments in
             let result = try runLaunchctl(arguments)
             return .init(status: result.status, output: result.output)

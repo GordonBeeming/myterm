@@ -59,6 +59,13 @@ final class LaunchdJobLoaderTests: XCTestCase {
         XCTAssertEqual(launchd.commands.filter { $0 == "bootstrap" }.count, 2)
     }
 
+    func testALaunchdThatWordsTheRaceAsOperationInProgressIsRetriedWhateverStatusWasKept() throws {
+        let launchd = Launchd()
+        launchd.bootstrapOutputs = [.init(status: 1, output: "Bootstrap failed: 37: Operation already in progress")]
+        try launchd.loader().bootstrap(domain: "gui/501", plist: "/p.plist", target: "gui/501/x", afterBootout: true)
+        XCTAssertEqual(launchd.commands.filter { $0 == "bootstrap" }.count, 2)
+    }
+
     func testAnyOtherFailureIsNotRetried() {
         let launchd = Launchd()
         launchd.bootstrapOutputs = [.init(status: 1, output: "Path had bad ownership/permissions")]

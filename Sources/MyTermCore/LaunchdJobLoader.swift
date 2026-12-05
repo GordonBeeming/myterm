@@ -64,5 +64,6 @@ public struct LaunchdJobLoader {
     private static func isTooEarly(_ result: Output) -> Bool {
         result.status == 5 || result.status == 37
             || result.output.contains("Input/output error") || result.output.contains("already bootstrapped")
+            || result.output.contains("Operation already in progress")
     }
 }

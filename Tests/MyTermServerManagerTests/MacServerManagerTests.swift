@@ -811,12 +811,13 @@ final class MacServerManagerTests: XCTestCase {
             personalLaunchAgents: fixture.root.appendingPathComponent("LaunchAgents"))
         var commands: [String] = []
         var bootstrapFailures = 0
+        var bootstrapFailureText = "Bootstrap failed: 5: Input/output error"
         let supervisor = MacServerSupervisor(paths, launchctl: { arguments in
             commands.append(arguments[0])
             if arguments[0] == "print" { throw MacServerError("Could not find service") }
             if arguments[0] == "bootstrap", bootstrapFailures > 0 {
                 bootstrapFailures -= 1
-                throw MacServerError("Bootstrap failed: 5: Input/output error")
+                throw MacServerError(bootstrapFailureText)
             }
             return Data()
         }, launchdSleep: { _ in })
@@ -878,6 +879,12 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertThrowsError(try applyLoaded(.frontend, spawnType: "daemon (3)"),
                              "a reload that cannot load the job must say so")
         bootstrapFailures = 0
+
+        // launchd words the same race differently, and the error only carries its text.
+        bootstrapFailureText = "Bootstrap failed: 37: Operation already in progress"
+        bootstrapFailures = 2
+        try applyLoaded(.frontend, spawnType: "daemon (3)")
+        XCTAssertEqual(commands, ["bootout", "print", "bootstrap", "bootstrap", "bootstrap"])
     }
 
     func testPinnedAndOlderServerUpdatesNeverReachTheFrontend() throws {

@@ -90,6 +90,12 @@ final class UpdateController {
     /// A Restart Now or Cancel is waiting for its answer. A second action is ignored meanwhile, so
     /// Cancel cannot overtake a slower Restart Now.
     private(set) var serverRestartActionInFlight = false
+    /// Why the last Restart Now or Cancel failed, shown beside the wait it did not change. Kept apart
+    /// from the status line, which the waiting view does not show.
+    private(set) var serverRestartActionError: String?
+    /// Identifies one restart attempt. Every reply is checked against it after its await, so an
+    /// answer that arrives after its attempt ended cannot act on the next one.
+    private var serverRestartAttempt = 0
     /// A development build has no installed server to fall back on, but can still ask the running
     /// one to restart itself.
     var canRestartLocalServer: Bool {
@@ -598,9 +604,14 @@ final class UpdateController {
         serverRestartReconnecting = false
         serverRestartConcluded = nil
         serverRestartActionInFlight = false
+        serverRestartActionError = nil
+        serverRestartAttempt += 1
         retryServerActivation = nil
         serverUpdateStatus = "Asking the local server to restart…"
         var outcome = await driveServerRestart()
+        serverRestartAttempt += 1
+        serverRestartActionError = nil
+        serverRestartActionInFlight = false
         serverActivationInFlight = false
         serverRestartPhase = .idle
         serverRestartReconnecting = false
@@ -632,18 +643,22 @@ final class UpdateController {
     /// names the owner that was waited on, so it cannot restart a server that already restarted.
     func restartLocalServerNow() async {
         guard case .waiting = serverRestartPhase, !serverRestartActionInFlight, let serverRestarter else { return }
+        let attempt = serverRestartAttempt
         serverRestartActionInFlight = true
-        defer { serverRestartActionInFlight = false }
+        serverRestartActionError = nil
+        defer { if attempt == serverRestartAttempt { serverRestartActionInFlight = false } }
         do {
-            if case .status(let status) = try await serverRestarter.send(.now, ownerPid: serverRestartOwner) {
-                record(status)
-            }
+            let answer = try await serverRestarter.send(.now, ownerPid: serverRestartOwner)
+            guard attempt == serverRestartAttempt else { return }
+            if case .status(let status) = answer { record(status) }
         } catch is ServerRestartAcknowledgementLost {
+            guard attempt == serverRestartAttempt else { return }
             // A restart that begins at once closes the connection its answer travels on.
             serverRestartLostConnection = true
             serverRestartReconnecting = true
         } catch {
-            serverUpdateStatus = "Local server restart: \(error.localizedDescription)"
+            guard attempt == serverRestartAttempt else { return }
+            serverRestartActionError = "Restart Now failed: \(error.localizedDescription) The restart is still waiting."
         }
     }
 
@@ -655,11 +670,13 @@ final class UpdateController {
             serverRestartPhase = .idle
         case .waiting:
             guard !serverRestartActionInFlight, let serverRestarter else { return }
+            let attempt = serverRestartAttempt
             serverRestartActionInFlight = true
-            defer { serverRestartActionInFlight = false }
+            serverRestartActionError = nil
+            defer { if attempt == serverRestartAttempt { serverRestartActionInFlight = false } }
             do {
-                guard case .status(let status) = try await serverRestarter.send(.cancel, ownerPid: serverRestartOwner)
-                else { return }
+                let answer = try await serverRestarter.send(.cancel, ownerPid: serverRestartOwner)
+                guard attempt == serverRestartAttempt, case .status(let status) = answer else { return }
                 if let outcome = conclude(status), case .restarted = outcome {
                     serverRestartConcluded = outcome
                 } else if status.state == .none {
@@ -669,10 +686,12 @@ final class UpdateController {
                     record(status)
                 }
             } catch is ServerRestartAcknowledgementLost {
+                guard attempt == serverRestartAttempt else { return }
                 serverRestartLostConnection = true
                 serverRestartReconnecting = true
             } catch {
-                serverUpdateStatus = "Local server restart: \(error.localizedDescription)"
+                guard attempt == serverRestartAttempt else { return }
+                serverRestartActionError = "Cancel failed: \(error.localizedDescription) The restart is still pending."
             }
         case .idle, .requesting, .restarting:
             break
@@ -738,7 +757,12 @@ final class UpdateController {
         } catch {
             return .failed(error.localizedDescription)
         }
-        serverRestartOwner = baseline.ownerIdentity
+        // Every server that understands restart requests reports its owner. Without one the request
+        // could not be scoped to the owner that was waited on, so none is sent.
+        guard let owner = baseline.ownerIdentity else {
+            return .failed("The local server did not say which session owner it is running, so a restart can’t be tied to it. Update the local server and try again.")
+        }
+        serverRestartOwner = owner
         if baseline.state == .restarting {
             apply(baseline)
         } else {
@@ -772,7 +796,9 @@ final class UpdateController {
                 case .status(let status):
                     unreachableSince = nil
                     serverRestartReconnecting = false
+                    // Restart Now or Cancel may have decided the attempt while this poll was in flight.
                     if serverRestartCancelled { return .cancelled }
+                    if let concluded = serverRestartConcluded { return concluded }
                     if let outcome = conclude(status) { return outcome }
                     apply(status)
                 }

@@ -146,6 +146,9 @@ struct UpdateDialog: View {
                 if updates.serverRestartReconnecting {
                     Text("Reconnecting to the local server…").font(.callout).foregroundStyle(.orange)
                 }
+                if let error = updates.serverRestartActionError {
+                    Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                }
                 Text("You can keep using myterm. Restart Now doesn’t wait: agents resume afterwards, but anything they’re doing right now is interrupted.")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {

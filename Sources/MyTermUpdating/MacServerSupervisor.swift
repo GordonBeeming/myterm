@@ -442,7 +442,13 @@ struct MacServerSupervisor {
                 let data = try launchctl(arguments)
                 return .init(status: 0, output: String(decoding: data, as: UTF8.self))
             } catch {
-                return .init(status: 1, output: error.localizedDescription)
+                // The error only carries launchctl's text, so the status it reported is read back
+                // from "Bootstrap failed: 37: …". The loader also knows the texts, but the status
+                // keeps this exact where launchd words them differently.
+                let text = error.localizedDescription
+                let status = text.range(of: #"failed: (\d+)"#, options: .regularExpression)
+                    .flatMap { Int32(text[$0].dropFirst("failed: ".count)) } ?? 1
+                return .init(status: status, output: text)
             }
         }, sleep: launchdSleep)
         do {
