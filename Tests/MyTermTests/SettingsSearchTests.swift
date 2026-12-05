@@ -57,6 +57,26 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertEqual(ids.count, Set(ids).count)
     }
 
+    func testCompanionResultsOpenThePageWithoutACard() {
+        // Every Companion card depends on the relay state, so no result may wait for one.
+        let companion = SettingsSearch.index.filter { $0.section == .companion }
+        XCTAssertFalse(companion.isEmpty)
+        XCTAssertTrue(companion.allSatisfy { $0.card == nil })
+    }
+
+    func testFindsDeploymentCredentials() {
+        let results = SettingsSearch.results(for: "deployment")
+        XCTAssertEqual(results.first?.section, .companion)
+        XCTAssertEqual(results.first?.entries.map(\.title), ["Deployment credentials"])
+    }
+
+    func testGPURenderingSwitchesToGlobalScope() {
+        let entry = SettingsSearch.results(for: "metal").flatMap(\.entries).first
+        XCTAssertEqual(entry?.title, "GPU rendering (experimental)")
+        XCTAssertEqual(entry?.isGlobalOnly, true)
+        XCTAssertEqual(SettingsSearch.index.filter(\.isGlobalOnly).map(\.title), ["GPU rendering (experimental)"])
+    }
+
     func testSidebarGroupsListEverySectionOnce() {
         XCTAssertEqual(SettingsSection.sidebarGroups.flatMap { $0 }, SettingsSection.allCases)
     }

@@ -24,6 +24,7 @@ struct SettingsView: View {
 
     @State private var history = SettingsHistory(.general)
     @State private var searchText = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var selectedResultID: SettingsSearchEntry.ID?
     @State private var scrollRequest: ScrollRequest?
     @State private var highlightedCard: String?
@@ -48,7 +49,6 @@ struct SettingsView: View {
         } detail: {
             detail
         }
-        .searchable(text: $searchText, placement: .sidebar, prompt: "Search Settings")
         .onChange(of: searchText) { _, _ in selectedResultID = nil }
         .toolbar {
             ToolbarItem(placement: .navigation) {
@@ -134,6 +134,12 @@ struct SettingsView: View {
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            SettingsSearchField(text: $searchText, isFocused: $isSearchFocused)
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+        }
     }
 
     private func sidebarRow(_ item: SettingsSection) -> some View {
@@ -181,6 +187,11 @@ struct SettingsView: View {
                 case .result(let id):
                     guard let entry = SettingsSearch.index.first(where: { $0.id == id }) else { return }
                     selectedResultID = id
+                    if entry.isGlobalOnly, scope != .global {
+                        scopeWorkspaceID = scopeWorkspace?.id
+                        scopeFolderID = scopeFolder?.id
+                        model.prepareSettings(for: .global)
+                    }
                     navigate(to: entry.section, card: entry.card)
                 case nil:
                     break
@@ -189,18 +200,26 @@ struct SettingsView: View {
         )
     }
 
-    /// Command-1 through Command-6 open the pages in sidebar order.
+    /// Command-1 through Command-6 open the pages in sidebar order, and Command-F moves to search.
     private var sectionShortcuts: some View {
-        ForEach(SettingsSection.allCases) { item in
-            Button("") { navigate(to: item) }
-                .keyboardShortcut(KeyEquivalent(Character(String(item.index + 1))), modifiers: .command)
-                .opacity(0)
-                .frame(width: 0, height: 0)
-                .accessibilityHidden(true)
+        Group {
+            ForEach(SettingsSection.allCases) { item in
+                Button("") { navigate(to: item) }
+                    .keyboardShortcut(KeyEquivalent(Character(String(item.index + 1))), modifiers: .command)
+            }
+            Button("") { isSearchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
         }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
     }
 
     private func navigate(to target: SettingsSection, card: String? = nil) {
+        // A selected result belongs to one page, so it stays selected only while that page shows.
+        if let id = selectedResultID, SettingsSearch.index.first(where: { $0.id == id })?.section != target {
+            selectedResultID = nil
+        }
         history.visit(target)
         scrollRequest = ScrollRequest(card: card)
     }
@@ -239,14 +258,16 @@ struct SettingsView: View {
             .environment(\.settingsHighlightedCard, highlightedCard)
             .task(id: scrollRequest?.token) {
                 guard let request = scrollRequest else { return }
-                // Let the new page lay out before asking it to scroll.
-                try? await Task.sleep(for: .milliseconds(60))
+                highlightedCard = nil
+                // Let the new page lay out before asking it to scroll. A newer request cancels this
+                // one, and only the newest may scroll.
+                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
                 withAnimation(.easeInOut(duration: 0.25)) {
                     proxy.scrollTo(request.card ?? Self.topAnchor, anchor: .top)
                 }
                 guard let card = request.card else { return }
                 withAnimation(.easeOut(duration: 0.2)) { highlightedCard = card }
-                try? await Task.sleep(for: .seconds(1.6))
+                do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
                 withAnimation(.easeOut(duration: 0.6)) { highlightedCard = nil }
             }
         }

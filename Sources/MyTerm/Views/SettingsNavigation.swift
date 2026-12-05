@@ -48,6 +48,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
     let card: String?
     let title: String
     var keywords: [String] = []
+    /// The setting shows only in Global settings, so a result for it switches the scope to Global.
+    var isGlobalOnly = false
 
     var id: String { "\(section.rawValue)/\(card ?? "")/\(title)" }
 
@@ -122,7 +124,7 @@ enum SettingsSearch {
         .init(section: .terminal, card: "New sessions", title: "Working directory",
               keywords: ["folder", "home", "cwd", "start"]),
         .init(section: .terminal, card: "Behavior", title: "GPU rendering (experimental)",
-              keywords: ["metal", "graphics", "performance"]),
+              keywords: ["metal", "graphics", "performance"], isGlobalOnly: true),
         .init(section: .terminal, card: "Behavior", title: "Scrollback lines", keywords: ["history", "buffer"]),
         .init(section: .terminal, card: "Behavior", title: "Cursor shape", keywords: ["block", "beam", "underline", "caret"]),
         .init(section: .terminal, card: "Behavior", title: "Blink cursor", keywords: ["caret"]),
@@ -155,8 +157,6 @@ enum SettingsSearch {
               keywords: ["notifications"]),
         .init(section: .agents, card: "When an agent needs you", title: "Show the agent bell in the toolbar",
               keywords: ["notifications", "inbox"]),
-        .init(section: .agents, card: "When an agent needs you", title: "Group the session inbox by status",
-              keywords: ["inbox", "working", "done", "sections"]),
         .init(section: .agents, card: "Indicators", title: "Working indicator", keywords: ["icon", "color", "cook", "status"]),
         .init(section: .agents, card: "Indicators", title: "Finished indicator", keywords: ["icon", "color", "done", "status"]),
         .init(section: .agents, card: "Indicators", title: "Question indicator", keywords: ["icon", "color", "waiting", "status"]),
@@ -170,8 +170,11 @@ enum SettingsSearch {
 
         .init(section: .companion, card: nil, title: "Relay", keywords: ["server", "setup link", "connect"]),
         .init(section: .companion, card: nil, title: "Pair a device", keywords: ["iphone", "ipad", "qr code", "phone"]),
-        .init(section: .companion, card: "Paired devices", title: "Paired devices", keywords: ["revoke", "phone"]),
-        .init(section: .companion, card: "Diagnostics", title: "Record this Mac's connection", keywords: ["log", "debug"]),
+        .init(section: .companion, card: nil, title: "Paired devices", keywords: ["revoke", "phone"]),
+        .init(section: .companion, card: nil, title: "Record this Mac's connection",
+              keywords: ["diagnostics", "log", "debug"]),
+        .init(section: .companion, card: nil, title: "Deployment credentials",
+              keywords: ["unattended", "server", "account anchor", "export", "revoke", "secret"]),
     ]
 }
 
@@ -271,5 +274,45 @@ struct SettingsLabeledContentStyle: LabeledContentStyle {
             Spacer(minLength: 8)
             configuration.content
         }
+    }
+}
+
+/// The search field at the top of the sidebar: one rounded fill, like the field in System Settings.
+/// `.searchable` is not used here because, in a sidebar, macOS draws its own container around the
+/// field's bezel, which shows two outlines.
+struct SettingsSearchField: View {
+    @Binding var text: String
+    var isFocused: FocusState<Bool>.Binding
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(Theme.textSecondary)
+                .accessibilityHidden(true)
+            TextField("Search Settings", text: $text, prompt: Text("Search Settings"))
+                .textFieldStyle(.plain)
+                .labelsHidden()
+                .focused(isFocused)
+                .onExitCommand { text = "" }
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.textSecondary)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .font(Theme.Font.ui(13))
+        .padding(.horizontal, 9)
+        .frame(height: 30)
+        .background(Theme.controlFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isFocused.wrappedValue ? Theme.accent.opacity(0.7) : .clear, lineWidth: 1.5)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .onTapGesture { isFocused.wrappedValue = true }
     }
 }
