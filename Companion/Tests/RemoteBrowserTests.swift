@@ -35,4 +35,18 @@ final class RemoteBrowserTests: XCTestCase {
             XCTAssertTrue(NativeRemoteBrowser.blocksAddress(try XCTUnwrap(URL(string: "http://\(host)"))))
         }
     }
+
+    func testSubmittingAnAddressWithoutAWebViewConnectsOnlyForAllowedHosts() throws {
+        let browser = NativeRemoteBrowser()
+        var destinations: [URL] = []
+        browser.address = "http://127.0.0.1:3000/"
+        browser.submit { destinations.append($0) }
+        XCTAssertTrue(destinations.isEmpty)
+        XCTAssertNotNil(browser.error)
+
+        browser.address = "example.com"
+        browser.submit { destinations.append($0) }
+        XCTAssertEqual(destinations, [try XCTUnwrap(URL(string: "https://example.com"))])
+        XCTAssertNil(browser.error)
+    }
 }

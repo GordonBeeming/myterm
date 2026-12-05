@@ -128,17 +128,26 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         return url
     }
 
-    func submit() {
+    func submit(connect: (URL) -> Void = { _ in }) {
         guard let url = Self.addressURL(address) else { error = "Enter an HTTP or HTTPS address."; return }
-        load(url)
+        guard checkHost(url) else { return }
+        if webView == nil {
+            error = nil
+            connect(url)
+        } else {
+            load(url)
+        }
+    }
+
+    func checkHost(_ url: URL) -> Bool {
+        guard Self.blocksAddress(url) else { return true }
+        error = "Companion can’t open localhost or IP addresses."
+        return false
     }
 
     private func load(_ url: URL) {
         guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return }
-        guard !Self.blocksAddress(url) else {
-            error = "Companion can’t open localhost or IP addresses."
-            return
-        }
+        guard checkHost(url) else { return }
         error = nil
         address = url.absoluteString
         webView?.load(URLRequest(url: url))
@@ -167,8 +176,7 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.cancel)
             return
         }
-        guard !Self.blocksAddress(url) else {
-            error = "Companion can’t open localhost or IP addresses."
+        guard checkHost(url) else {
             decisionHandler(.cancel)
             return
         }
@@ -231,6 +239,7 @@ struct RemoteBrowserView: View {
     @State private var generation = UUID()
     @State private var proxyOwner: UUID?
     @State private var retryID = UUID()
+    @State private var replacementURL: URL?
     @State private var storeIdentifier: UUID?
     @State private var cookiePushTask: Task<Void, Never>?
     /// What the Mac is already known to hold, so a push carries only what changed here.
@@ -272,7 +281,12 @@ struct RemoteBrowserView: View {
     var body: some View {
         @Bindable var native = native
         VStack(spacing: 0) {
-            browserToolbar(address: $native.address, submit: { native.submit() }) {
+            browserToolbar(address: $native.address, submit: {
+                native.submit { url in
+                    replacementURL = url
+                    retryID = UUID()
+                }
+            }) {
                 Button("Back", systemImage: "chevron.left") { native.webView?.goBack() }
                     .labelStyle(.iconOnly).disabled(!native.back)
                 Button("Forward", systemImage: "chevron.right") { native.webView?.goForward() }
@@ -498,9 +512,16 @@ struct RemoteBrowserView: View {
         if hadNativeSession { await pushCookies() }
         releaseStore()
         storeIdentifier = nil
-        if let owner = proxyOwner { await scene.closeBrowserProxy(route, owner: owner) }
+        let previousOwner = proxyOwner
         proxyOwner = nil
+        if let previousOwner { await scene.closeBrowserProxy(route, owner: previousOwner) }
         guard generation == token, !Task.isCancelled else { return }
+        let destination = replacementURL ?? route.url
+        if let destination, !native.checkHost(destination) {
+            // Acquiring the shared profile would displace a working tab in another window.
+            native.address = destination.absoluteString
+            return
+        }
         do {
             proxyOwner = token
             let endpoint = try await scene.openBrowserProxy(route, owner: token)
@@ -534,7 +555,7 @@ struct RemoteBrowserView: View {
                 }
             }
             native.onNavigationCommitted = { schedulePush() }
-            try await native.start(endpoint, url: route.url,
+            try await native.start(endpoint, url: destination,
                                    sourceFile: route.url, dataStore: store)
         } catch is CancellationError { return }
         catch {
