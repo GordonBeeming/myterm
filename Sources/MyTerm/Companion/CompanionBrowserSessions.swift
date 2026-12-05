@@ -71,44 +71,25 @@ final class CompanionBrowserSessions {
         let sourceURL: URL
         let allowsLocalFileJavaScript: Bool
     }
-    struct Rendered {
-        let rendererID: UUID?
-        let controller: RemoteBrowserRenderer
-        let sourceURL: URL
-        let allowsLocalFileJavaScript: Bool
-        let artifact: CompanionBrowserArtifactServer?
-    }
     var native: [CompanionBrowserRoute: Native] = [:]
-    var rendered: [CompanionBrowserRoute: Rendered] = [:]
-
-    func close(route: CompanionBrowserRoute) {
-        closeNative(route: route)
-        closeRendered(route: route)
-    }
-
     func closeNative(route: CompanionBrowserRoute) {
         if let entry = native.removeValue(forKey: route) {
             Task { await entry.tunnel.closeAll(); await entry.artifact?.close() }
         }
     }
 
-    func closeRendered(route: CompanionBrowserRoute) {
-        if let entry = rendered.removeValue(forKey: route) {
-            entry.controller.close()
-            Task { await entry.artifact?.close() }
-        }
-    }
-
     func closeAll() {
-        for route in Set(native.keys).union(rendered.keys) { close(route: route) }
+        for route in Array(native.keys) { closeNative(route: route) }
     }
 
     func prune(model: AppModel) {
-        for route in Set(native.keys).union(rendered.keys) {
+        for route in Array(native.keys) {
             let current = try? model.companionBrowserURL(route: route)
             let scriptPermission = try? model.store.resolvedSettings(for: WorkspaceID(rawValue: route.workspaceID)).allowsLocalFileJavaScript
-            if current == nil || native[route].map({ $0.sourceURL != current || $0.allowsLocalFileJavaScript != scriptPermission }) == true
-                || rendered[route].map({ $0.sourceURL != current || $0.allowsLocalFileJavaScript != scriptPermission }) == true { close(route: route) }
+            guard let entry = native[route] else { continue }
+            if entry.sourceURL != current || entry.allowsLocalFileJavaScript != scriptPermission {
+                closeNative(route: route)
+            }
         }
     }
 }

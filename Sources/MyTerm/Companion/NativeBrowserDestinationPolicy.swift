@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// Native pages execute on the companion. Only public destinations may receive their traffic;
-/// private networks and local files require the Mac-rendered browser or a scoped artifact grant.
+/// scoped artifact grants are the only exception for local files.
 struct NativeBrowserDestinationPolicy: Sendable {
     enum Rejection: Error { case invalidHost, resolutionFailed, prohibitedAddress }
     typealias Lookup = @Sendable (String) async throws -> [String]

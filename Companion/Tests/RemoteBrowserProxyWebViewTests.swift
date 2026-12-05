@@ -678,9 +678,10 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/"))
         try await browser.start(endpoint, url: url, dataStore: .nonPersistent())
-        XCTAssertEqual(browser.error, "Use Mac rendered mode for localhost or IP addresses.")
+        XCTAssertEqual(browser.error, "Companion can’t open localhost or IP addresses.")
+        XCTAssertEqual(browser.address, url.absoluteString)
         browser.webView(try XCTUnwrap(browser.webView), didFinish: nil)
-        XCTAssertEqual(browser.error, "Use Mac rendered mode for localhost or IP addresses.",
+        XCTAssertEqual(browser.error, "Companion can’t open localhost or IP addresses.",
                        "A late page completion must not erase a policy rejection")
         XCTAssertNil(browser.webView?.url)
         let destinations = await bridge.destinations()

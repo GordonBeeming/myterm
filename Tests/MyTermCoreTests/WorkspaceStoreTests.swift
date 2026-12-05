@@ -228,36 +228,19 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertTrue(try store.resolvedSettings(for: inheritedWorkspaceID).sharesBrowserSignInsWithCompanion)
     }
 
-    func testCompanionBrowserModeDefaultsToNativeProxyAndResolvesAtEveryScope() throws {
-        XCTAssertEqual(TerminalPreferences.default.companionBrowserMode, .nativeProxy)
+    func testLegacyCompanionBrowserModeIsIgnoredInPreferencesAndOverrides() throws {
+        let payload = Data(#"{"companionBrowserMode":"macRendered","fontSize":19}"#.utf8)
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
 
-        let rendered = TerminalPreferences(companionBrowserMode: .macRendered)
-        let restored = try JSONDecoder().decode(
-            TerminalPreferences.self,
-            from: JSONEncoder().encode(rendered)
-        )
-        XCTAssertEqual(restored.companionBrowserMode, .macRendered)
-
-        let legacy = try JSONDecoder().decode(
-            TerminalPreferences.self, from: Data(#"{"browserDataScope":"workspace"}"#.utf8))
-        XCTAssertEqual(legacy.companionBrowserMode, .nativeProxy)
-
-        let url = temporaryURL()
-        let store = try WorkspaceStore(persistenceURL: url)
-        let folderID = try store.createFolder(title: "Work")
-        let workspaceID = store.selectedWorkspaceID
-        try store.moveWorkspace(workspaceID, to: folderID)
-        let inheritedWorkspaceID = try store.createWorkspace(title: "Inherited", folderID: folderID)
-
-        try store.updateGlobalSettings { $0.companionBrowserMode = .macRendered }
-        XCTAssertEqual(try store.resolvedSettings(for: inheritedWorkspaceID).companionBrowserMode, .macRendered)
-
-        try store.updateFolderSettings(folderID) { $0.companionBrowserMode = .nativeProxy }
-        XCTAssertEqual(try store.resolvedSettings(for: inheritedWorkspaceID).companionBrowserMode, .nativeProxy)
-
-        try store.updateWorkspaceSettings(workspaceID) { $0.companionBrowserMode = .macRendered }
-        XCTAssertEqual(try store.resolvedSettings(for: workspaceID).companionBrowserMode, .macRendered)
-        XCTAssertEqual(try store.resolvedSettings(for: inheritedWorkspaceID).companionBrowserMode, .nativeProxy)
+        let preferences = try decoder.decode(TerminalPreferences.self, from: payload)
+        let overrides = try decoder.decode(TerminalPreferencesOverrides.self, from: payload)
+        XCTAssertEqual(preferences.fontSize, 19)
+        XCTAssertEqual(overrides.fontSize, 19)
+        for data in [try encoder.encode(preferences), try encoder.encode(overrides)] {
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertNil(fields["companionBrowserMode"])
+        }
     }
 
     func testTextFileCommandPersistsUnderTheLegacyKeyForGlobalAndScopedSettings() throws {

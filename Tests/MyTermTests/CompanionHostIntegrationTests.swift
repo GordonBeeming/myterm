@@ -114,7 +114,6 @@ private final class FixtureNetworkDiagnostics: @unchecked Sendable {
 
 @MainActor
 final class CompanionHostIntegrationTests: XCTestCase {
-    private let browserRendererID = UUID()
     private final class MemorySecrets: SecretStore, @unchecked Sendable {
         private let lock = NSLock()
         private var values: [String: Data] = [:]
@@ -503,7 +502,7 @@ final class CompanionHostIntegrationTests: XCTestCase {
             clientSigningKey: clientSigningKey
         )
         _ = try await requireWorkspaceProjection(browserPhone)
-        networkDiagnostics.setStage("exercise both browsers through encrypted relay")
+        networkDiagnostics.setStage("exercise native proxy and retired render command through encrypted relay")
         try await exerciseRemoteBrowsers(model: model, connection: browserPhone,
             hostID: identity.hostID, directory: launched.tempDirectory.appendingPathComponent("browser-origin"))
 
@@ -891,78 +890,24 @@ final class CompanionHostIntegrationTests: XCTestCase {
 
     private func exerciseRemoteBrowsers(model: AppModel, connection: PhoneConnection,
                                         hostID: UUID, directory: URL) async throws {
-        let origin = try await BrowserHTTPFixture.start(in: directory)
-        defer { origin.stop() }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let workspaceID = model.store.selectedWorkspaceID
         let groupID = model.store.selectedWorkspace.focusedTabGroupID
-        let pageURL = origin.origin.appendingPathComponent("index.html")
+        let artifactURL = directory.appendingPathComponent("index.html")
+        try model.store.updateWorkspaceSettings(workspaceID) { $0.allowsLocalFileJavaScript = true }
+        try Data(#"<!doctype html><title>RELAY FETCH OK</title><a id="next" href="/next.html">Next</a>"#.utf8)
+            .write(to: artifactURL)
+        try Data("<!doctype html><title>Browser next</title>".utf8).write(to: directory.appendingPathComponent("next.html"))
         let tabID = try model.store.addBrowserTab(to: workspaceID, tabGroupID: groupID,
-            url: pageURL, selectsCreatedTab: false)
+            url: artifactURL, selectsCreatedTab: false)
         let route = MessageMetadata(hostID: hostID, runtimeID: connection.runtimeID,
             workspaceID: workspaceID.rawValue, groupID: groupID.rawValue, tabID: tabID.rawValue)
 
-        var frame = try await browserCommand(.init(action: .open, width: 800, height: 600),
-                                              route: route, connection: connection)
-        for _ in 0..<40 where frame.title != "RELAY FETCH OK" {
-            try await Task.sleep(for: .milliseconds(150))
-            frame = try await browserCommand(.init(action: .snapshot, width: 800, height: 600),
-                                             route: route, connection: connection)
-        }
-        XCTAssertEqual(frame.title, "RELAY FETCH OK", frame.error ?? "Rendered page did not load")
-        XCTAssertNotNil(NSImage(data: frame.image), "A real rendered JPEG must cross the relay")
-        XCTAssertEqual(frame.width, 800)
-        XCTAssertEqual(frame.height, 600)
-        frame = try await browserCommand(.init(action: .tap, width: 800, height: 600, x: 0.1, y: 0.04),
-                                         route: route, connection: connection)
-        for _ in 0..<40 where frame.title != "Browser next" {
-            try await Task.sleep(for: .milliseconds(150))
-            frame = try await browserCommand(.init(action: .snapshot, width: 800, height: 600),
-                                             route: route, connection: connection)
-        }
-        XCTAssertEqual(frame.title, "Browser next", frame.error ?? "Remote tap did not navigate")
-        frame = try await browserCommand(.init(action: .back, width: 800, height: 600), route: route, connection: connection)
-        for _ in 0..<40 where frame.title != "RELAY FETCH OK" {
-            try await Task.sleep(for: .milliseconds(150))
-            frame = try await browserCommand(.init(action: .snapshot, width: 800, height: 600), route: route, connection: connection)
-        }
-        _ = try await browserCommand(.init(action: .tap, width: 800, height: 600, x: 0.1, y: 0.14), route: route, connection: connection)
-        frame = try await browserCommand(.init(action: .text, width: 800, height: 600, text: "REMOTE TYPED"), route: route, connection: connection)
-        XCTAssertEqual(frame.title, "REMOTE TYPED", "Text input must execute on the Mac page")
-        _ = try await browserCommand(.init(action: .close, rendererID: UUID(), width: 800, height: 600), route: route, connection: connection)
-        frame = try await browserCommand(.init(action: .snapshot, width: 800, height: 600), route: route, connection: connection)
-        XCTAssertEqual(frame.title, "REMOTE TYPED", "A stale renderer owner must not close its replacement")
-        frame = try await browserCommand(.init(action: .navigate, width: 800, height: 600,
-            url: origin.origin.appendingPathComponent("redirect").absoluteString), route: route, connection: connection)
-        for _ in 0..<40 where frame.title != "Browser next" {
-            try await Task.sleep(for: .milliseconds(150))
-            frame = try await browserCommand(.init(action: .snapshot, width: 800, height: 600), route: route, connection: connection)
-        }
-        XCTAssertEqual(frame.title, "Browser next")
-        _ = try await browserCommand(.init(action: .close, width: 800, height: 600), route: route, connection: connection)
+        let legacyResponse = try await requestRetiredBrowserRenderer(route: route, connection: connection)
+        XCTAssertFalse(legacyResponse.succeeded)
+        XCTAssertEqual(legacyResponse.errorCode, "unsupported_operation")
+        XCTAssertNil(legacyResponse.result)
 
-        for (path, title) in [("socket-test.html", "RELAY WEBSOCKET OK"), ("post-test.html", "RELAY POST through-relay")] {
-            frame = try await browserCommand(.init(action: .open, width: 800, height: 600,
-                url: origin.origin.appendingPathComponent(path).absoluteString), route: route, connection: connection)
-            for _ in 0..<40 where frame.title != title {
-                try await Task.sleep(for: .milliseconds(150))
-                frame = try await browserCommand(.init(action: .snapshot, width: 800, height: 600), route: route, connection: connection)
-            }
-            XCTAssertEqual(frame.title, title, frame.error ?? "Remote browser network operation did not finish")
-            _ = try await browserCommand(.init(action: .close, width: 800, height: 600), route: route, connection: connection)
-        }
-
-        // A file tab grants only its artifact directory; the companion never reads local disk.
-        let artifactURL = directory.appendingPathComponent("index.html")
-        try model.store.updateWorkspaceSettings(workspaceID) { $0.allowsLocalFileJavaScript = true }
-        try model.store.updateBrowserURL(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, url: artifactURL)
-        frame = try await browserCommand(.init(action: .open, width: 800, height: 600), route: route, connection: connection)
-        for _ in 0..<40 where frame.title != "RELAY FETCH OK" {
-            try await Task.sleep(for: .milliseconds(150))
-            frame = try await browserCommand(.init(action: .snapshot, width: 800, height: 600), route: route, connection: connection)
-        }
-        XCTAssertEqual(frame.title, "RELAY FETCH OK", frame.error ?? "Mac artifact did not load")
-        XCTAssertEqual(frame.url, artifactURL.absoluteString)
-        _ = try await browserCommand(.init(action: .close, width: 800, height: 600), route: route, connection: connection)
         let symlink = directory.appendingPathComponent("link.html")
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: artifactURL)
         for unavailableURL in [directory.appendingPathComponent("missing.html"), symlink, directory] {
@@ -1062,25 +1007,19 @@ final class CompanionHostIntegrationTests: XCTestCase {
         }
     }
 
-    private func browserCommand(_ request: RemoteBrowserRequest, route: MessageMetadata,
-                                connection: PhoneConnection) async throws -> RemoteBrowserFrame {
+    private func requestRetiredBrowserRenderer(route: MessageMetadata,
+                                               connection: PhoneConnection) async throws -> CommandResultParameters {
         let metadata = MessageMetadata(requestID: UUID(), hostID: route.hostID, runtimeID: route.runtimeID,
             workspaceID: route.workspaceID, groupID: route.groupID, tabID: route.tabID)
-        let owned = try RemoteBrowserRequest(action: request.action, rendererID: request.rendererID ?? browserRendererID,
-            width: request.width, height: request.height, url: request.url, x: request.x, y: request.y,
-            deltaX: request.deltaX, deltaY: request.deltaY, text: request.text, key: request.key)
+        let payload = Data(#"{"action":"open","width":800,"height":600}"#.utf8)
         try await connection.channel.send(.command(metadata, .init(operation: .browserInteract,
-            payload: JSONEncoder().encode(owned))), destinationConnectionID: RelayFrame.broadcastDestination,
+            payload: payload)), destinationConnectionID: RelayFrame.broadcastDestination,
             over: connection.socket)
         for _ in 0..<100 {
             let packet = try await requireApplication(connection.reader)
             let message = try await connection.channel.open(packet)
             if case .commandResult(let response, let result) = message, response.requestID == metadata.requestID {
-                guard result.succeeded, let data = result.result else {
-                    throw NSError(domain: "BrowserIntegration", code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: result.errorMessage ?? "Browser command failed"])
-                }
-                return try JSONDecoder().decode(RemoteBrowserFrame.self, from: data)
+                return result
             }
         }
         throw RemoteError.timedOut
