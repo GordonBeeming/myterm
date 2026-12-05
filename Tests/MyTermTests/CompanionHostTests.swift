@@ -941,37 +941,6 @@ final class CompanionHostTests: XCTestCase {
         }
     }
 
-    func testBrowserQueueKeepsTerminalResponsiveAndBoundsPendingActions() async throws {
-        let browser = CompanionConnectionWorkQueue(limits: .browser)
-        let application = CompanionConnectionWorkQueue()
-        let started = expectation(description: "browser snapshot suspended")
-        let terminalRan = expectation(description: "terminal input progressed on the same peer")
-        let browserFinished = expectation(description: "browser actions remained ordered")
-        var releaseSnapshot: CheckedContinuation<Void, Never>?
-        var order: [Int] = []
-        try browser.enqueue(cost: 1) {
-            order.append(0)
-            started.fulfill()
-            await withCheckedContinuation { releaseSnapshot = $0 }
-        }
-        await fulfillment(of: [started], timeout: 1)
-        for index in 1...8 {
-            try browser.enqueue(cost: 16 * 1024) {
-                order.append(index)
-                if index == 8 { browserFinished.fulfill() }
-            }
-        }
-        XCTAssertThrowsError(try browser.enqueue(cost: 1) {}) { error in
-            XCTAssertEqual((error as? CompanionConnectionWorkQueue.Overflow)?.reason, .itemCount)
-        }
-        try application.enqueue(cost: 1) { terminalRan.fulfill() }
-        await fulfillment(of: [terminalRan], timeout: 1)
-        XCTAssertEqual(order, [0], "A pending frame must not hold up terminal input")
-        releaseSnapshot?.resume()
-        await fulfillment(of: [browserFinished], timeout: 1)
-        XCTAssertEqual(order, Array(0...8))
-    }
-
     func testSlowPeerQueueDoesNotBlockAnotherPeerAndKeepsItsOwnOrder() async throws {
         let slow = CompanionConnectionWorkQueue()
         let fast = CompanionConnectionWorkQueue()

@@ -285,7 +285,7 @@ actor CompanionHostConnection {
     private func requireBrowserCapability(_ capability: String) throws {
         guard hostCapabilities.contains(capability) else {
             throw RemoteCommandFailure(code: "host_update_required",
-                message: "Update MyTerm on the connected Mac to use this browser mode.", result: nil)
+                message: "Update MyTerm on the connected Mac to browse through Companion.", result: nil)
         }
     }
 
@@ -296,7 +296,6 @@ actor CompanionHostConnection {
 
     func command(_ operation: CommandOperation, metadata source: MessageMetadata,
                  payload: Data) async throws -> Data? {
-        if operation == .browserInteract { try requireBrowserCapability(RemoteBrowserRequest.capability) }
         if operation == .terminalAbortImage, !supports(RemoteImageAbortPayload.capability) {
             throw RemoteCommandFailure(code: "host_update_required",
                 message: "Update MyTerm on the connected Mac to clear partial image uploads immediately.", result: nil)
@@ -316,9 +315,8 @@ actor CompanionHostConnection {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 commandContinuations[requestID] = continuation
-                let timeout = operation == .browserInteract ? RemoteBrowserTiming.commandTimeoutSeconds : 15
                 commandTimeouts[requestID] = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(timeout)) }
+                    do { try await Task.sleep(for: .seconds(15)) }
                     catch { return }
                     await self?.cancelCommand(requestID, error: RemoteError.timedOut)
                 }
@@ -404,7 +402,7 @@ actor CompanionHostConnection {
             agreementKey: identity.agreementKey.publicKey,
             notificationSigningKey: identity.notificationSigningKey.publicKey,
             capabilities: ["workspace-v1", "terminal-checkpoint-v1", "control-lease-v1",
-                           RemoteBrowserProxy.capability, RemoteBrowserRequest.capability,
+                           RemoteBrowserProxy.capability,
                            RemoteBrowserCookiePullRequest.capability]
         )
         let hostKey = try P256.KeyAgreement.PublicKey(x963Representation: host.pinnedPublicKey)

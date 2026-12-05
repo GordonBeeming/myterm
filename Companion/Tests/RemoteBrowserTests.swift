@@ -20,34 +20,33 @@ final class RemoteBrowserTests: XCTestCase {
         XCTAssertFalse(remote.absoluteString.contains("/Users/host"))
     }
 
-    func testModeSwitchPreservesNestedArtifactPathAndRejectsTraversal() throws {
+    func testCapturePreservesNestedArtifactPathAndRejectsTraversal() throws {
         let source = URL(fileURLWithPath: "/Users/host/artifacts/report.html")
         let nested = URL(fileURLWithPath: "/Users/host/artifacts/images/details.html")
         let native = NativeRemoteBrowser.remoteURL(nested, source: source, artifactHost: "test-session.myterm-artifact.invalid")
         XCTAssertEqual(native.path, "/images/details.html")
-        XCTAssertEqual(RemoteBrowserView.renderingURL(native, source: source, artifactHost: "test-session.myterm-artifact.invalid"), nested)
-        XCTAssertNil(RemoteBrowserView.renderingURL(URL(string: "http://test-session.myterm-artifact.invalid/../secret"), source: source, artifactHost: "test-session.myterm-artifact.invalid"))
-    }
-
-    func testRendererViewportAdaptsToRotationAndClampsBounds() {
-        XCTAssertEqual(RemoteBrowserView.renderViewport(CGSize(width: 393, height: 600)), CGSize(width: 393, height: 600))
-        XCTAssertEqual(RemoteBrowserView.renderViewport(CGSize(width: 800, height: 300)), CGSize(width: 800, height: 300))
-        XCTAssertEqual(RemoteBrowserView.renderViewport(CGSize(width: 2000, height: 50)), CGSize(width: 1600, height: 240))
+        XCTAssertEqual(RemoteBrowserView.captureSourceURL(native, source: source, artifactHost: "test-session.myterm-artifact.invalid"), nested)
+        XCTAssertNil(RemoteBrowserView.captureSourceURL(URL(string: "http://test-session.myterm-artifact.invalid/../secret"), source: source, artifactHost: "test-session.myterm-artifact.invalid"))
     }
 
     func testNativeRoutingKeepsDomainNamesAndDetectsLegacyLoopbackAddresses() throws {
-        XCTAssertFalse(NativeRemoteBrowser.requiresMacRendering(try XCTUnwrap(URL(string: "https://abc.cc"))))
+        XCTAssertFalse(NativeRemoteBrowser.blocksAddress(try XCTUnwrap(URL(string: "https://abc.cc"))))
         for host in ["127.1", "2130706433", "0x7f000001", "localhost."] {
-            XCTAssertTrue(NativeRemoteBrowser.requiresMacRendering(try XCTUnwrap(URL(string: "http://\(host)"))))
+            XCTAssertTrue(NativeRemoteBrowser.blocksAddress(try XCTUnwrap(URL(string: "http://\(host)"))))
         }
-        XCTAssertEqual(RemoteBrowserView.pollDelay(failures: 0), 0.8)
-        XCTAssertEqual(RemoteBrowserView.pollDelay(failures: 2), 3.2)
-        XCTAssertEqual(RemoteBrowserView.pollDelay(failures: 100), 8)
     }
 
-    func testRenderedCoordinatesUseImageAspectRatio() {
-        XCTAssertEqual(RemoteBrowserView.fittedSize(image: CGSize(width: 1024, height: 768),
-            bounds: CGSize(width: 400, height: 800)), CGSize(width: 400, height: 300))
-        XCTAssertEqual(RemoteBrowserView.fittedSize(image: .zero, bounds: CGSize(width: 400, height: 800)), .zero)
+    func testSubmittingAnAddressWithoutAWebViewConnectsOnlyForAllowedHosts() throws {
+        let browser = NativeRemoteBrowser()
+        var destinations: [URL] = []
+        browser.address = "http://127.0.0.1:3000/"
+        browser.submit { destinations.append($0) }
+        XCTAssertTrue(destinations.isEmpty)
+        XCTAssertNotNil(browser.error)
+
+        browser.address = "example.com"
+        browser.submit { destinations.append($0) }
+        XCTAssertEqual(destinations, [try XCTUnwrap(URL(string: "https://example.com"))])
+        XCTAssertNil(browser.error)
     }
 }

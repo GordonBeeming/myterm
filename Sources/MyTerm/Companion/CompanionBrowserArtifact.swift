@@ -101,20 +101,17 @@ actor CompanionBrowserArtifactServer {
     }
     private var startup: Startup?
     private let listenerFactory: @Sendable (NWParameters) async throws -> NWListener
-    private let token = UUID().uuidString + UUID().uuidString
-    private let allowsVirtualOrigin: Bool
     private var registeredOrigins: [String] = []
     private var deadlines: [UUID: Task<Void, Never>] = [:]
 
-    init(artifact: CompanionBrowserArtifact, allowsVirtualOrigin: Bool = true,
+    init(artifact: CompanionBrowserArtifact,
          listenerFactory: @escaping @Sendable (NWParameters) async throws -> NWListener = { try NWListener(using: $0) }) {
         self.artifact = artifact
-        self.allowsVirtualOrigin = allowsVirtualOrigin
         self.listenerFactory = listenerFactory
     }
 
     func registerVirtualOrigin(_ host: String) throws {
-        guard !closed, allowsVirtualOrigin else { throw CompanionBrowserArtifact.ArtifactError.forbidden }
+        guard !closed else { throw CompanionBrowserArtifact.ArtifactError.forbidden }
         let suffix = "." + CompanionBrowserArtifact.hostname
         let lower = host.lowercased()
         guard lower.hasSuffix(suffix), let identifier = UUID(uuidString: String(lower.dropLast(suffix.count))),
@@ -122,21 +119,6 @@ actor CompanionBrowserArtifactServer {
         guard !registeredOrigins.contains(lower) else { return }
         if registeredOrigins.count == 8 { registeredOrigins.removeFirst() }
         registeredOrigins.append(lower)
-    }
-
-    func authorizedURL(path: String) async throws -> URL {
-        let (_, port) = try await endpoint()
-        var components = URLComponents()
-        components.scheme = "http"; components.host = "127.0.0.1"; components.port = Int(port)
-        components.path = "/" + token + "/" + path
-        guard let url = components.url else { throw CompanionBrowserArtifact.ArtifactError.forbidden }
-        return url
-    }
-
-    func relativePath(url: URL) -> String? {
-        let prefix = "/" + token + "/"
-        guard url.host == "127.0.0.1", url.port == port.map(Int.init) else { return nil }
-        return url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : String(url.path.dropFirst())
     }
 
     func endpoint() async throws -> (String, UInt16) {
@@ -257,41 +239,18 @@ actor CompanionBrowserArtifactServer {
 
     private func authenticatedResponse(to request: Data) -> Data {
         func deny() -> Data { Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8) }
-        guard var text = String(data: request, encoding: .utf8), let port else { return deny() }
+        guard let text = String(data: request, encoding: .utf8) else { return deny() }
         let lines = text.components(separatedBy: "\r\n")
         let hosts = lines.dropFirst().filter { $0.lowercased().hasPrefix("host:") }
         guard hosts.count == 1 else { return deny() }
         let host = hosts[0].dropFirst(5).trimmingCharacters(in: .whitespaces).lowercased()
-        let localHost = "127.0.0.1:\(port)"
         let virtualHost = host.hasSuffix(":80") ? String(host.dropLast(3)) : host
-        let virtual = allowsVirtualOrigin && registeredOrigins.contains(virtualHost)
-        guard virtual || host == localHost else { return deny() }
+        guard registeredOrigins.contains(virtualHost) else { return deny() }
         for line in lines.dropFirst() where line.lowercased().hasPrefix("origin:") {
             let origin = line.dropFirst(7).trimmingCharacters(in: .whitespaces).lowercased()
-            guard origin == "http://" + host || (virtual && origin == "http://" + virtualHost) else { return deny() }
+            guard origin == "http://" + host || origin == "http://" + virtualHost else { return deny() }
         }
-        let fields = lines[0].split(separator: " ")
-        guard fields.count == 3 else { return deny() }
-        if !virtual {
-            let prefix = "/" + token + "/"
-            let target = String(fields[1])
-            if target.hasPrefix(prefix) {
-                let stripped = "/" + target.dropFirst(prefix.count)
-                text = String(fields[0]) + " " + stripped + " " + fields[2] + "\r\n" + lines.dropFirst().joined(separator: "\r\n")
-            } else {
-                let cookieName = "myterm_artifact_\(port)=" + token
-                let authenticated = lines.dropFirst().filter { $0.lowercased().hasPrefix("cookie:") }.contains { line in
-                    line.dropFirst(7).split(separator: ";").contains { $0.trimmingCharacters(in: .whitespaces) == cookieName }
-                }
-                guard authenticated else { return deny() }
-            }
-        }
-        let response = artifact.response(to: Data(text.utf8))
-        guard !virtual, let boundary = response.range(of: Data("\r\n\r\n".utf8)) else { return response }
-        var authenticated = Data(response[..<boundary.lowerBound])
-        authenticated.append(Data("\r\nSet-Cookie: myterm_artifact_\(port)=\(token); HttpOnly; SameSite=Strict; Path=/\r\n\r\n".utf8))
-        authenticated.append(response[boundary.upperBound...])
-        return authenticated
+        return artifact.response(to: request)
     }
 
     private func finish(_ id: UUID) {

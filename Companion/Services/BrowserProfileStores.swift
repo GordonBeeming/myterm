@@ -109,7 +109,7 @@ enum BrowserCookieReconciler {
 }
 
 /// Keeps one persistent website data store per Mac browser profile, so the native-proxy browser holds
-/// its cookies across mode switches, reconnects and tab changes instead of starting over each time.
+/// its cookies across reconnects and tab changes instead of starting over each time.
 ///
 /// Only one live web view may use a given store: `proxyConfigurations` is a property of the data
 /// store, not of the web view, so a second view pointing the same store at its own loopback proxy

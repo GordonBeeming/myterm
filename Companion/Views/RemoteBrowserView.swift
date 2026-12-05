@@ -44,7 +44,7 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         proxy.applyCredential(username: endpoint.username, password: endpoint.password)
         error = nil
         // A persistent store reopened by identifier, not a fresh ephemeral one: this is what keeps the
-        // cookies across a mode switch, a reconnect or leaving the tab.
+        // cookies across reconnects and when leaving the tab.
         dataStore.proxyConfigurations = [proxy]
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore
@@ -91,7 +91,11 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             Task { @MainActor in if self?.webView === view { self?.address = view.url?.absoluteString ?? "" } }
         }]
         webView = view
-        if let url { load(Self.remoteURL(url, source: sourceFile, artifactHost: artifactHost)) }
+        if let url {
+            let destination = Self.remoteURL(url, source: sourceFile, artifactHost: artifactHost)
+            address = destination.absoluteString
+            load(destination)
+        }
     }
 
     static func remoteURL(_ url: URL, source: URL? = nil, artifactHost: String) -> URL {
@@ -108,7 +112,7 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         return components.url ?? url
     }
 
-    static func requiresMacRendering(_ url: URL) -> Bool {
+    static func blocksAddress(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else { return false }
         if host == "localhost" || host.hasSuffix(".localhost") || host.contains(":") { return true }
         var address = in_addr()
@@ -124,17 +128,26 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         return url
     }
 
-    func submit() {
+    func submit(connect: (URL) -> Void = { _ in }) {
         guard let url = Self.addressURL(address) else { error = "Enter an HTTP or HTTPS address."; return }
-        load(url)
+        guard checkHost(url) else { return }
+        if webView == nil {
+            error = nil
+            connect(url)
+        } else {
+            load(url)
+        }
+    }
+
+    func checkHost(_ url: URL) -> Bool {
+        guard Self.blocksAddress(url) else { return true }
+        error = "Companion can’t open localhost or IP addresses."
+        return false
     }
 
     private func load(_ url: URL) {
         guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return }
-        guard !Self.requiresMacRendering(url) else {
-            error = "Use Mac rendered mode for localhost or IP addresses."
-            return
-        }
+        guard checkHost(url) else { return }
         error = nil
         address = url.absoluteString
         webView?.load(URLRequest(url: url))
@@ -163,8 +176,7 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.cancel)
             return
         }
-        guard !Self.requiresMacRendering(url) else {
-            error = "Use Mac rendered mode for localhost or IP addresses."
+        guard checkHost(url) else {
             decisionHandler(.cancel)
             return
         }
@@ -223,21 +235,11 @@ struct RemoteBrowserView: View {
     @State private var contextCapture: CompanionBrowserCapture?
     @State private var contextComposer: TerminalRoute?
     @State private var isCapturingContext = false
-    @State private var mode = "native"
-    @State private var rendered: RemoteBrowserFrame?
-    @State private var renderAddress = ""
     @FocusState private var isEditingAddress: Bool
-    @State private var renderError: String?
-    @State private var text = ""
-    @State private var busy = false
     @State private var generation = UUID()
     @State private var proxyOwner: UUID?
-    @State private var rendererOwner: UUID?
-    @State private var initialized = false
     @State private var retryID = UUID()
-    @State private var fallbackURL: URL?
-    @State private var actionRevision = 0
-    @State private var viewport = CGSize(width: 1024, height: 768)
+    @State private var replacementURL: URL?
     @State private var storeIdentifier: UUID?
     @State private var cookiePushTask: Task<Void, Never>?
     /// What the Mac is already known to hold, so a push carries only what changed here.
@@ -250,106 +252,70 @@ struct RemoteBrowserView: View {
         isCapturingContext = true
         defer { isCapturingContext = false }
         var notes: [String] = []
-        if mode == "rendered" {
-            guard let rendered else {
-                renderError = "Wait for a Mac-rendered frame before capturing context."
-                return
-            }
-            notes.append("Screenshot is the last displayed Mac-rendered frame. Selected text is unavailable in this mode.")
-            contextCapture = CompanionBrowserCapture(url: rendered.url, title: route.title,
-                selectedText: "", screenshot: rendered.image, notes: notes)
-        } else {
-            guard let webView = native.webView else {
-                native.error = "Wait for the browser to connect before capturing context."
-                return
-            }
-            let capturedURL = webView.url
-            var selected = ""
-            do {
-                selected = (try await webView.evaluateJavaScript("String(window.getSelection() || '').slice(0, 16000)")) as? String ?? ""
-            } catch { notes.append("Selected text could not be captured from this page.") }
-            var screenshot: Data?
-            do { screenshot = try await webView.takeSnapshot(configuration: nil).pngData() }
-            catch { notes.append("Screenshot unavailable: " + error.localizedDescription) }
-            guard native.webView === webView, webView.url == capturedURL else {
-                native.error = "The page changed while capturing. Capture it again."
-                return
-            }
-            guard let sourceURL = Self.captureSourceURL(capturedURL, source: route.url,
-                                                         artifactHost: native.artifactHost) else {
-                native.error = "The current page URL could not be captured safely. Reload the page and capture it again."
-                return
-            }
-            contextCapture = CompanionBrowserCapture(url: sourceURL.absoluteString,
-                title: webView.title ?? route.title, selectedText: selected,
-                screenshot: screenshot, notes: notes)
+        guard let webView = native.webView else {
+            native.error = "Wait for the browser to connect before capturing context."
+            return
         }
-    }
-
-    /// The mode the Mac's settings resolve to for this workspace, so it can be set globally, per
-    /// folder or per workspace. A Mac too old to send it leaves the native proxy in place.
-    private var configuredMode: String {
-        let preferences = scene.projection?.workspaces.first { $0.id.rawValue == route.workspaceID }?.preferences
-        return preferences?.companionBrowserMode == .macRendered ? "rendered" : "native"
-    }
-
-    /// Localhost and IP addresses cannot go through the native proxy, so they override the setting.
-    private func mode(for url: URL?) -> String {
-        if let url, NativeRemoteBrowser.requiresMacRendering(url) { return "rendered" }
-        return configuredMode
-    }
-
-    /// Where the tab is now rather than where it opened, which can differ after navigating.
-    private var currentPageURL: URL? {
-        if mode == "rendered", let address = rendered?.url, let url = URL(string: address) { return url }
-        return native.webView?.url ?? route.url
+        let capturedURL = webView.url
+        var selected = ""
+        do {
+            selected = (try await webView.evaluateJavaScript("String(window.getSelection() || '').slice(0, 16000)")) as? String ?? ""
+        } catch { notes.append("Selected text could not be captured from this page.") }
+        var screenshot: Data?
+        do { screenshot = try await webView.takeSnapshot(configuration: nil).pngData() }
+        catch { notes.append("Screenshot unavailable: " + error.localizedDescription) }
+        guard native.webView === webView, webView.url == capturedURL else {
+            native.error = "The page changed while capturing. Capture it again."
+            return
+        }
+        guard let sourceURL = Self.captureSourceURL(capturedURL, source: route.url,
+                                                     artifactHost: native.artifactHost) else {
+            native.error = "The current page URL could not be captured safely. Reload the page and capture it again."
+            return
+        }
+        contextCapture = CompanionBrowserCapture(url: sourceURL.absoluteString,
+            title: webView.title ?? route.title, selectedText: selected,
+            screenshot: screenshot, notes: notes)
     }
 
     var body: some View {
         @Bindable var native = native
         VStack(spacing: 0) {
-            if mode == "native" {
-                browserToolbar(address: $native.address, submit: { native.submit() }) {
-                    Button("Back", systemImage: "chevron.left") { native.webView?.goBack() }
-                        .labelStyle(.iconOnly).disabled(!native.back)
-                    Button("Forward", systemImage: "chevron.right") { native.webView?.goForward() }
-                        .labelStyle(.iconOnly).disabled(!native.forward)
-                } actions: {
-                    Button(native.loading ? "Stop" : "Reload", systemImage: native.loading ? "xmark" : "arrow.clockwise") {
-                        if native.loading { native.webView?.stopLoading() }
-                        // With no web view there is nothing to reload: this tab was stood down so
-                        // another could take the profile's session, and getting it back means
-                        // starting the mode over rather than reloading a view that is gone.
-                        else if native.webView == nil { retryID = UUID() }
-                        else { native.webView?.reload() }
-                    }
-                    .labelStyle(.iconOnly)
-                    tabControls
+            browserToolbar(address: $native.address, submit: {
+                native.submit { url in
+                    replacementURL = url
+                    retryID = UUID()
                 }
-                if native.loading { ProgressView().progressViewStyle(.linear) }
-                if let error = native.error {
-                    errorLabel(error)
-                    // Switches this tab only; the setting stays as the Mac has it.
-                    Button("Open with Mac rendered mode") {
-                        fallbackURL = NativeRemoteBrowser.addressURL(native.address)
-                        mode = "rendered"
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .padding(.bottom, 8)
+            }) {
+                Button("Back", systemImage: "chevron.left") { native.webView?.goBack() }
+                    .labelStyle(.iconOnly).disabled(!native.back)
+                Button("Forward", systemImage: "chevron.right") { native.webView?.goForward() }
+                    .labelStyle(.iconOnly).disabled(!native.forward)
+            } actions: {
+                Button(native.loading ? "Stop" : "Reload", systemImage: native.loading ? "xmark" : "arrow.clockwise") {
+                    if native.loading { native.webView?.stopLoading() }
+                    // With no web view there is nothing to reload: this tab was stood down so
+                    // another could take the profile's session, and getting it back means
+                    // reconnecting the proxy rather than reloading a view that is gone.
+                    else if native.webView == nil { retryID = UUID() }
+                    else { native.webView?.reload() }
                 }
-                if let webView = native.webView { NativeBrowserSurface(webView: webView) }
-                else if native.error != nil {
-                    ContentUnavailableView {
-                        Label("Browser unavailable", systemImage: "network.slash")
-                    } actions: {
-                        Button("Reload") { retryID = UUID() }
-                            .buttonStyle(.bordered)
-                    }
-                } else { ProgressView("Connecting browser").frame(maxWidth: .infinity, maxHeight: .infinity) }
-            } else {
-                renderedBrowser
+                .labelStyle(.iconOnly)
+                tabControls
             }
+            if native.loading { ProgressView().progressViewStyle(.linear) }
+            if let error = native.error {
+                errorLabel(error)
+            }
+            if let webView = native.webView { NativeBrowserSurface(webView: webView) }
+            else if native.error != nil {
+                ContentUnavailableView {
+                    Label("Browser unavailable", systemImage: "network.slash")
+                } actions: {
+                    Button("Reload") { retryID = UUID() }
+                        .buttonStyle(.bordered)
+                }
+            } else { ProgressView("Connecting browser").frame(maxWidth: .infinity, maxHeight: .infinity) }
         }.buttonStyle(.plain)
         .sheet(item: $contextCapture, onDismiss: {
             if let destination = contextComposer {
@@ -359,20 +325,9 @@ struct RemoteBrowserView: View {
         }) { capture in
             BrowserContextHandoffView(scene: scene, browser: route, capture: capture) { contextComposer = $0 }
         }
-        .onAppear {
-            guard !initialized else { return }
-            mode = mode(for: route.url)
-            initialized = true
-        }
-        .onChange(of: configuredMode) {
-            guard initialized else { return }
-            mode = mode(for: currentPageURL)
-        }
-        // The connection is part of the key for the same reason the terminal screen's is: a
-        // reconnect stops the old local proxy, and now that a retained list keeps this view alive
-        // nothing else would start the new one, leaving the web view bound to a dead proxy.
-        .task(id: "\(initialized)|\(mode)|\(retryID)|\(scene.connectionID?.uuidString ?? "none")") {
-            if initialized { await startMode() }
+        // A reconnect retires the old proxy, even if SwiftUI retained this view.
+        .task(id: "\(retryID)|\(scene.connectionID?.uuidString ?? "none")") {
+            await startProxy()
         }
         .onDisappear {
             generation = UUID()
@@ -382,9 +337,7 @@ struct RemoteBrowserView: View {
             let hadNativeSession = native.webView != nil
             let identifier = storeIdentifier
             let owner = proxyOwner
-            let renderOwner = rendererOwner
             proxyOwner = nil
-            rendererOwner = nil
             storeIdentifier = nil
             let storeHolder = storeOwner
             // The web view goes now rather than behind the cookie round trip. Cookies already set
@@ -398,8 +351,6 @@ struct RemoteBrowserView: View {
             }
             Task {
                 if let owner { await scene.closeBrowserProxy(route, owner: owner) }
-                do { try await closeRenderer(renderOwner) }
-                catch { await DiagnosticsLog.shared.record(category: "browser", "renderer cleanup failed", detail: error.localizedDescription) }
             }
         }
     }
@@ -515,7 +466,7 @@ struct RemoteBrowserView: View {
                 Task { await captureContext() }
             }
             .labelStyle(.iconOnly)
-            .disabled(isCapturingContext)
+            .disabled(isCapturingContext || native.webView?.url == nil)
             .accessibilityIdentifier("capture-browser-context")
             accessory()
         }
@@ -528,67 +479,16 @@ struct RemoteBrowserView: View {
             .padding(8)
     }
 
-    private var renderedBrowser: some View {
-        VStack(spacing: 0) {
-            browserToolbar(address: $renderAddress, submit: {
-                send(.navigate, url: NativeRemoteBrowser.addressURL(renderAddress)?.absoluteString ?? renderAddress)
-            }) {
-                Button("Back", systemImage: "chevron.left") { send(.back) }
-                    .labelStyle(.iconOnly).disabled(rendered?.canGoBack != true)
-                Button("Forward", systemImage: "chevron.right") { send(.forward) }
-                    .labelStyle(.iconOnly).disabled(rendered?.canGoForward != true)
-            } actions: {
-                Button("Reload", systemImage: "arrow.clockwise") { send(.reload) }
-                    .labelStyle(.iconOnly)
-                tabControls
-            }
-            if busy || rendered?.isLoading == true { ProgressView().progressViewStyle(.linear) }
-            if let error = renderError ?? rendered?.error {
-                errorLabel(error)
-                Button("Retry Mac browser") { retryID = UUID() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .padding(.bottom, 8)
-            }
-            GeometryReader { geometry in
-                if let frame = rendered, let image = UIImage(data: frame.image) {
-                    let fit = Self.fittedSize(image: CGSize(width: frame.width, height: frame.height), bounds: geometry.size)
-                    Image(uiImage: image).resizable().frame(width: fit.width, height: fit.height)
-                        .contentShape(Rectangle())
-                        .gesture(SpatialTapGesture().onEnded { value in
-                            send(.tap, x: Double(value.location.x / fit.width), y: Double(value.location.y / fit.height))
-                        })
-                        .simultaneousGesture(DragGesture(minimumDistance: 12).onEnded { value in
-                            send(.scroll, deltaX: Double(-value.translation.width * CGFloat(frame.width) / fit.width),
-                                 deltaY: Double(-value.translation.height * CGFloat(frame.height) / fit.height))
-                        })
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if renderError != nil {
-                    ContentUnavailableView("Browser unavailable", systemImage: "network.slash")
-                } else { ProgressView("Rendering on Mac").frame(maxWidth: .infinity, maxHeight: .infinity) }
-            }
-            .onGeometryChange(for: CGSize.self) { Self.renderViewport($0.size) } action: { viewport = $0 }
-            HStack {
-                TextField("Type into focused field on Mac", text: $text).autocorrectionDisabled()
-                    .onSubmit { sendText() }
-                Button("Send", systemImage: "paperplane") { sendText() }.disabled(text.isEmpty)
-                Button("Enter") { send(.key, key: .enter) }
-                Button("⌫") { send(.key, key: .backspace) }
-                Button("Tab") { send(.key, key: .tab) }
-            }.padding(8)
-        }
-    }
-
     /// Captures require a real source URL. The private artifact transport address is never context
     /// for an agent, including when a source mapping is missing or navigation reaches another host.
     static func captureSourceURL(_ url: URL?, source: URL?, artifactHost: String) -> URL? {
-        guard let resolved = renderingURL(url, source: source, artifactHost: artifactHost) else { return nil }
+        guard let resolved = sourceURL(url, source: source, artifactHost: artifactHost) else { return nil }
         let host = resolved.host?.lowercased() ?? ""
         guard host != "myterm-artifact.invalid", !host.hasSuffix(".myterm-artifact.invalid") else { return nil }
         return resolved
     }
 
-    static func renderingURL(_ url: URL?, source: URL?, artifactHost: String) -> URL? {
+    private static func sourceURL(_ url: URL?, source: URL?, artifactHost: String) -> URL? {
         guard let url, url.host == artifactHost else { return url }
         guard let source, source.isFileURL else { return nil }
         let root = source.deletingLastPathComponent().standardizedFileURL
@@ -601,33 +501,9 @@ struct RemoteBrowserView: View {
         return components?.url
     }
 
-    static func pollDelay(failures: Int) -> Double {
-        min(8, 0.8 * pow(2, Double(max(0, min(4, failures)))))
-    }
-
-    static func renderViewport(_ available: CGSize) -> CGSize {
-        CGSize(width: max(320, min(1600, available.width.rounded())),
-               height: max(240, min(1200, available.height.rounded())))
-    }
-
-    static func fittedSize(image: CGSize, bounds: CGSize) -> CGSize {
-        guard image.width > 0, image.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
-        let scale = min(bounds.width / image.width, bounds.height / image.height)
-        return CGSize(width: image.width * scale, height: image.height * scale)
-    }
-
-    private func startMode() async {
+    private func startProxy() async {
         let token = UUID()
         generation = token
-        let previousRendererOwner = rendererOwner
-        rendererOwner = nil
-        let renderedURL = rendered.flatMap { $0.url.isEmpty ? nil : URL(string: $0.url) }
-        let previousURL = fallbackURL?.absoluteString ?? (mode == "rendered"
-            ? Self.renderingURL(native.webView?.url ?? renderedURL, source: route.url, artifactHost: native.artifactHost)?.absoluteString
-            : renderedURL?.absoluteString)
-        fallbackURL = nil
-        // Hand this view's sign-ins back before the web view goes, so switching to Mac rendered keeps
-        // whatever was signed in here.
         cookiePushTask?.cancel()
         cookiePushTask = nil
         native.onNavigationCommitted = nil
@@ -636,141 +512,56 @@ struct RemoteBrowserView: View {
         if hadNativeSession { await pushCookies() }
         releaseStore()
         storeIdentifier = nil
-        busy = false
-        renderError = nil
-        if let owner = proxyOwner { await scene.closeBrowserProxy(route, owner: owner) }
+        let previousOwner = proxyOwner
         proxyOwner = nil
+        if let previousOwner { await scene.closeBrowserProxy(route, owner: previousOwner) }
         guard generation == token, !Task.isCancelled else { return }
+        let destination = replacementURL ?? route.url
+        if let destination, !native.checkHost(destination) {
+            // Acquiring the shared profile would displace a working tab in another window.
+            native.address = destination.absoluteString
+            return
+        }
         do {
-            if mode == "native" {
-                do { try await closeRenderer(previousRendererOwner) }
-                catch {
-                    await DiagnosticsLog.shared.record(category: "browser", "renderer cleanup failed", detail: error.localizedDescription)
-                }
-                guard generation == token, !Task.isCancelled else { return }
-                proxyOwner = token
-                let endpoint = try await scene.openBrowserProxy(route, owner: token)
-                guard generation == token, !Task.isCancelled else {
-                    await scene.closeBrowserProxy(route, owner: token)
-                    return
-                }
-                let profileStoreID = scene.browserProfileStoreID(route)
-                let identifier = BrowserProfileStores.identifier(
-                    hostID: route.hostID, profileStoreID: profileStoreID, workspaceID: route.workspaceID
-                )
-                storeIdentifier = identifier
-                let owner = storeOwner
-                // Awaits any previous holder's final push, so its sign-ins are on the Mac before the
-                // snapshot below lands on top of them.
-                let store = await scene.browserProfileStores.acquire(
-                    identifier: identifier, owner: owner, hostID: route.hostID
-                ) { @MainActor in await standDownFromStore() }
+            proxyOwner = token
+            let endpoint = try await scene.openBrowserProxy(route, owner: token)
+            guard generation == token, !Task.isCancelled else {
+                await scene.closeBrowserProxy(route, owner: token)
+                return
+            }
+            let profileStoreID = scene.browserProfileStoreID(route)
+            let identifier = BrowserProfileStores.identifier(
+                hostID: route.hostID, profileStoreID: profileStoreID, workspaceID: route.workspaceID
+            )
+            storeIdentifier = identifier
+            let owner = storeOwner
+            // Awaits any previous holder's final push, so its sign-ins are on the Mac before the
+            // snapshot below lands on top of them.
+            let store = await scene.browserProfileStores.acquire(
+                identifier: identifier, owner: owner, hostID: route.hostID
+            ) { @MainActor in await standDownFromStore() }
+            guard generation == token, !Task.isCancelled else {
+                scene.browserProfileStores.release(identifier: identifier, owner: owner)
+                await scene.closeBrowserProxy(route, owner: token)
+                return
+            }
+            if let profileStoreID {
+                await reconcileCookies(
+                    identifier: identifier, profileStoreID: profileStoreID, store: store)
                 guard generation == token, !Task.isCancelled else {
                     scene.browserProfileStores.release(identifier: identifier, owner: owner)
                     await scene.closeBrowserProxy(route, owner: token)
                     return
                 }
-                if let profileStoreID {
-                    await reconcileCookies(
-                        identifier: identifier, profileStoreID: profileStoreID, store: store)
-                    guard generation == token, !Task.isCancelled else {
-                        scene.browserProfileStores.release(identifier: identifier, owner: owner)
-                        await scene.closeBrowserProxy(route, owner: token)
-                        return
-                    }
-                }
-                native.onNavigationCommitted = { schedulePush() }
-                try await native.start(endpoint, url: previousURL.flatMap(URL.init(string:)) ?? route.url,
-                                       sourceFile: route.url, dataStore: store)
-            } else {
-                rendered = nil
-                rendererOwner = token
-                let frame = try await browserCommand(.open, url: previousURL, rendererID: token)
-                guard generation == token, !Task.isCancelled else { return }
-                rendered = frame
-                renderAddress = rendered?.url ?? ""
-                var failures = 0
-                while !Task.isCancelled, generation == token {
-                    try await Task.sleep(for: .seconds(Self.pollDelay(failures: failures)))
-                    guard !busy else { continue }
-                    let revision = actionRevision
-                    do {
-                        let action: RemoteBrowserAction = failures >= 3 ? .open : .snapshot
-                        let recoveryURL = rendered?.url
-                        let recoveryScheme = recoveryURL.flatMap(URL.init(string:))?.scheme?.lowercased() ?? ""
-                        let address = action == .open && ["http", "https", "file"].contains(recoveryScheme) ? recoveryURL : nil
-                        let frame = try await browserCommand(action, url: address, rendererID: token)
-                        guard generation == token else { return }
-                        if !busy, actionRevision == revision {
-                            rendered = frame
-                            if !isEditingAddress { renderAddress = frame.url }
-                        }
-                        renderError = nil
-                        failures = 0
-                    } catch is CancellationError { return }
-                    catch {
-                        guard generation == token else { return }
-                        failures = min(failures + 1, 4)
-                        renderError = error.localizedDescription
-                    }
-                }
             }
+            native.onNavigationCommitted = { schedulePush() }
+            try await native.start(endpoint, url: destination,
+                                   sourceFile: route.url, dataStore: store)
         } catch is CancellationError { return }
         catch {
             guard generation == token else { return }
-            if mode == "native" { native.error = error.localizedDescription }
-            else { renderError = error.localizedDescription }
+            native.error = error.localizedDescription
         }
-    }
-
-    private func sendText() {
-        guard !busy, !text.isEmpty else { return }
-        let value = text
-        send(.text, text: value)
-    }
-
-    private func send(_ action: RemoteBrowserAction, url: String? = nil, x: Double? = nil, y: Double? = nil,
-                      deltaX: Double? = nil, deltaY: Double? = nil, text: String? = nil, key: RemoteBrowserKey? = nil) {
-        guard !busy else { return }
-        busy = true
-        actionRevision += 1
-        let token = generation
-        Task {
-            defer { if generation == token { busy = false } }
-            do {
-                let frame = try await browserCommand(action, url: url, x: x, y: y,
-                    deltaX: deltaX, deltaY: deltaY, text: text, key: key, rendererID: token)
-                guard generation == token else { return }
-                rendered = frame
-                if action == .text, self.text == text { self.text = "" }
-                renderAddress = frame.url
-                renderError = nil
-            } catch RemoteError.timedOut {
-                if generation == token {
-                    renderError = "The response timed out. The Mac may have already applied this action; check the page before retrying."
-                }
-            } catch { if generation == token { renderError = error.localizedDescription } }
-        }
-    }
-
-    private func closeRenderer(_ owner: UUID?) async throws {
-        guard let owner else { return }
-        let request = try RemoteBrowserRequest(action: .close, rendererID: owner)
-        _ = try await scene.command(.browserInteract, metadata: MessageMetadata(
-            hostID: route.hostID, workspaceID: route.workspaceID, groupID: route.groupID, tabID: route.tabID),
-            payload: JSONEncoder().encode(request))
-    }
-
-    private func browserCommand(_ action: RemoteBrowserAction, url: String? = nil,
-        x: Double? = nil, y: Double? = nil, deltaX: Double? = nil, deltaY: Double? = nil,
-        text: String? = nil, key: RemoteBrowserKey? = nil, rendererID: UUID? = nil) async throws -> RemoteBrowserFrame {
-        let request = try RemoteBrowserRequest(action: action, rendererID: rendererID, width: Int(viewport.width), height: Int(viewport.height), url: url, x: x, y: y,
-            deltaX: deltaX.map { max(-2000, min(2000, $0)) },
-            deltaY: deltaY.map { max(-2000, min(2000, $0)) }, text: text, key: key)
-        let data = try await scene.command(.browserInteract, metadata: MessageMetadata(
-            hostID: route.hostID, workspaceID: route.workspaceID, groupID: route.groupID, tabID: route.tabID),
-            payload: JSONEncoder().encode(request))
-        return try JSONDecoder().decode(RemoteBrowserFrame.self, from: data ?? Data())
     }
 }
 

@@ -102,9 +102,8 @@ PNG, and an optional file reference is inserted with the text. The agent must re
 file; this is not an automatic image attachment. Capture files older than 24 hours are
 removed on the next capture or app launch.
 
-On the companion, the browser context action opens a review sheet. Native browsing captures
-its current page and selected text. Mac-rendered browsing uses the last displayed frame
-and reports that selection is unavailable. **Append context to Compose** appends text to
+On the companion, the browser context action captures the current page and selected
+text, then opens a review sheet. **Append context to Compose** appends text to
 the chosen terminal's existing draft without sending it. Screenshot paste is a separate
 action, requires an attached terminal with control, and uses the Mac clipboard and paste
 shortcut. The agent must support pasted images.

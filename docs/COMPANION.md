@@ -160,7 +160,7 @@ The terminal follows live output even in view-only mode. Scrolling up pauses fol
 
 Use **Compose** beside the control button to write a longer prompt or command in a native text editor. **Insert into terminal** pastes the text; **Insert + Enter** also sends Return. Sending requires control, but drafting does not. Drafts are persisted by pairing, workspace and terminal, including after insertion or dismissal. Interrupted insertions restore as unconfirmed and are never replayed automatically. Multiline insertion requires bracketed paste. Storage limits and uncertainty messages are described in [the session workflow guide](AGENT_WORKFLOWS.md).
 
-Browser tabs offer Native proxy and Mac rendered modes. Localhost tabs start in Mac rendered mode. Native mode accepts public destinations only; use Mac rendered mode for private-network websites. The modes synchronize cookies when Share sign-ins with companion is enabled; see the browser prototype notes for profile-sharing constraints. See [the browser prototype notes](REMOTE_BROWSER_PROTOTYPE.md) for controls, artifact access, and the native mode's WebRTC limitation. The plus button beside a folder creates a workspace that inherits that folder's settings.
+Companion browser tabs use Native proxy. Public hostnames and shared local artifacts can open on Companion. Open localhost, IP addresses and private-network websites on the Mac. Cookies synchronize when **Share sign-ins with companion** is enabled. See the [Companion browser notes](REMOTE_BROWSER_PROTOTYPE.md) for profile sharing, artifact access and the WebRTC limitation. The plus button beside a folder creates a workspace that inherits that folder's settings.
 
 ## Prepare a MyTerm server for deployment
 
