@@ -250,13 +250,638 @@ final class UpdateControllerTests: XCTestCase {
                 return "Local server ready."
             })
 
-        await updater.restartLocalServerFrontend()
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
         await updater.updateLocalServer()
 
         XCTAssertEqual(operations, ["restart", "v0.69"])
         XCTAssertEqual(updater.serverUpdateStatus, "Local server ready.")
         XCTAssertEqual(updater.installation, .ready)
         XCTAssertFalse(updater.canRestartAfterUpdate)
+    }
+
+    // MARK: Server-driven restart
+
+    private func restartController(
+        restarter: FakeRestarter?, activation: UpdateController.ServerActivationRunner? = nil,
+        reconnectTimeout: Duration = .seconds(5)
+    ) throws -> UpdateController {
+        UpdateController(currentVersion: "0.68", releaseChannel: .stable, upgradeRoute: .releasePage,
+            defaults: try defaults(), serverActivation: activation, serverRestarter: restarter,
+            restartPollInterval: .milliseconds(10), restartReconnectTimeout: reconnectTimeout)
+    }
+
+    private func waitUntil(_ description: String, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for \(description)")
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func testRestartNeedsConfirmationBeforeAnythingIsSent() async throws {
+        let restarter = FakeRestarter { _, _ in .status(.init(state: .none, busy: 0)) }
+        let updater = try restartController(restarter: restarter)
+        XCTAssertTrue(updater.canRestartLocalServer)
+        XCTAssertFalse(updater.canManageLocalServer, "a development build wires restart only")
+
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(restarter.sent, [], "a restart that was never confirmed must not reach the server")
+
+        updater.beginLocalServerRestart()
+        XCTAssertEqual(updater.serverRestartPhase, .confirming)
+        updater.dismissLocalServerRestartConfirmation()
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+        XCTAssertEqual(restarter.sent, [])
+    }
+
+    func testRestartWaitsForBusyAgentsThenFollowsTheServerThroughTheRestart() async throws {
+        let restarter = FakeRestarter { action, call in
+            switch call {
+            case 0: return .status(.init(state: .waiting, busy: 2))
+            case 1: return .status(.init(state: .waiting, busy: 1))
+            case 2: return .status(.init(state: .restarting, busy: 0))
+            default: return .status(.init(state: .none, busy: 0))
+            }
+        }
+        let updater = try restartController(restarter: restarter)
+        restarter.observe = { await MainActor.run { updater.serverRestartPhase } }
+
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(restarter.sent, [.status, .whenIdle, .status, .status, .status])
+        XCTAssertEqual(restarter.observed, [.requesting, .waiting(busy: 2), .waiting(busy: 1), .restarting])
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+        XCTAssertFalse(updater.serverActivationInFlight)
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testRestartNowSendsNowAndTheRestartCompletes() async throws {
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 3))
+            case .now: return .status(.init(state: .restarting, busy: 3))
+            default: return .status(.init(state: .none, busy: 0))
+            }
+        }
+        // The server only reports the end of a restart it was asked to start, so hold the polls
+        // until Restart Now has been sent.
+        restarter.gateStatus = true
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 3) }
+
+        await updater.restartLocalServerNow()
+        XCTAssertEqual(updater.serverRestartPhase, .restarting)
+        restarter.gateStatus = false
+        await flow.value
+
+        XCTAssertTrue(restarter.sent.contains(.now))
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testCancelDropsAWaitingRestartAndStopsFollowingIt() async throws {
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1))
+            case .cancel: return .status(.init(state: .none, busy: 1))
+            default: return .status(.init(state: .waiting, busy: 1))
+            }
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+
+        await updater.cancelLocalServerRestart()
+        await flow.value
+
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+        XCTAssertFalse(updater.serverActivationInFlight)
+        XCTAssertEqual(updater.serverUpdateStatus, "Restart cancelled. The local server is still running.")
+        XCTAssertTrue(restarter.sent.contains(.cancel))
+    }
+
+    func testCancelAfterTheRestartBeganDoesNotPretendItStoppedIt() async throws {
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1))
+            case .cancel: return .status(.init(state: .restarting, busy: 0))
+            case .status: return .status(.init(state: .none, busy: 0))
+            default: return .status(.init(state: .restarting, busy: 0))
+            }
+        }
+        // Hold the poll so the cancel races ahead of the restart, as it can when the last agent finishes.
+        restarter.gateStatus = true
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+
+        await updater.cancelLocalServerRestart()
+        XCTAssertEqual(updater.serverRestartPhase, .restarting)
+        restarter.gateStatus = false
+        await flow.value
+
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testAnOlderServerFallsBackToRestartingTheFrontend() async throws {
+        let restarter = FakeRestarter { _, _ in .unsupported }
+        restarter.baseline = .success(.unsupported)
+        var requests: [String] = []
+        let updater = try restartController(restarter: restarter) { request in
+            if case .restart = request { requests.append("restart") }
+            return "Local server frontend restarted."
+        }
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(restarter.sent, [.status])
+        XCTAssertEqual(requests, ["restart"])
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server frontend restarted.")
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+        XCTAssertFalse(updater.serverActivationInFlight)
+    }
+
+    func testAnOlderDevelopmentServerWithNoInstalledFallbackSaysSo() async throws {
+        let older = FakeRestarter { _, _ in .unsupported }
+        older.baseline = .success(.unsupported)
+        let updater = try restartController(restarter: older)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(updater.serverUpdateStatus,
+                       "Local server restart: This development server predates restart requests. Rebuild and relaunch it first.")
+        XCTAssertFalse(updater.canRetryServerUpdate, "retrying cannot change what the server understands")
+    }
+
+    func testAFailedRestartRequestIsReportedAndCanBeRetriedThroughTheConfirmation() async throws {
+        struct Refused: LocalizedError { var errorDescription: String? { "Restart request refused" } }
+        let restarter = FakeRestarter { _, _ in throw Refused() }
+        let updater = try restartController(restarter: restarter) { _ in "unused" }
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server restart: Restart request refused")
+        XCTAssertTrue(updater.canRetryServerUpdate)
+        await updater.retryServerUpdate()
+        XCTAssertEqual(updater.serverRestartPhase, .confirming, "a retry asks again before stopping every shell")
+    }
+
+    func testLosingTheServerWhileWaitingIsTheRestartItselfAndTheNewServerEndsIt() async throws {
+        struct Gone: Error {}
+        let restarter = FakeRestarter { _, call in
+            switch call {
+            case 0: return .status(.init(state: .waiting, busy: 0))
+            case 1, 2: throw Gone()
+            default: return .status(.init(state: .none, busy: 0))
+            }
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testAServerThatNeverComesBackIsAFailureNotASuccess() async throws {
+        struct Gone: LocalizedError { var errorDescription: String? { "disconnected" } }
+        let restarter = FakeRestarter { _, call in
+            if call == 0 { return .status(.init(state: .restarting, busy: 0)) }
+            throw Gone()
+        }
+        let updater = try restartController(restarter: restarter, reconnectTimeout: .milliseconds(60))
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(updater.serverUpdateStatus,
+                       "Local server restart: The local server did not come back after restarting: disconnected")
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+    }
+
+    func testAWaitingRestartThatSomeoneElseCancelledIsNotReportedAsRestarted() async throws {
+        let restarter = FakeRestarter { _, call in
+            call == 0 ? .status(.init(state: .waiting, busy: 1)) : .status(.init(state: .none, busy: 0))
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(updater.serverUpdateStatus, "The restart is no longer pending.")
+    }
+
+    func testRestartSucceedsOnlyWhenADifferentOwnerAnswers() async throws {
+        let restarter = FakeRestarter { _, call in
+            switch call {
+            case 0: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case 1: return .status(.init(state: .restarting, busy: 0, ownerPid: 100))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testTheSameOwnerAnsweringNoneWithAnErrorIsAFailureShowingThatError() async throws {
+        let restarter = FakeRestarter { _, call in
+            call == 0 ? .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+                : .status(.init(state: .none, busy: 0, ownerPid: 100, error: "Could not save your panes."))
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server restart: Could not save your panes.")
+    }
+
+    func testTheSameOwnerAnsweringNoneAfterARestartingReplyIsNotASuccess() async throws {
+        let restarter = FakeRestarter { _, call in
+            switch call {
+            case 0: return .status(.init(state: .waiting, busy: 0, ownerPid: 100))
+            case 1: return .status(.init(state: .restarting, busy: 0, ownerPid: 100))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 100))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(updater.serverUpdateStatus, "The restart is no longer pending.")
+    }
+
+    func testABaselineWithoutAUsableOwnerPidFailsWithoutAnUnscopedRestart() async throws {
+        for pid in [nil, 0] as [UInt32?] {
+            let restarter = FakeRestarter { _, _ in .status(.init(state: .none, busy: 0, ownerPid: 7)) }
+            restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: pid)))
+            let updater = try restartController(restarter: restarter)
+            updater.beginLocalServerRestart()
+            await updater.confirmLocalServerRestart()
+            XCTAssertEqual(restarter.sent, [.status], "no restart may be requested that is not tied to an owner")
+            XCTAssertTrue(updater.serverUpdateStatus?.hasPrefix("Local server restart: The local server did not say which session owner") == true)
+        }
+    }
+
+    func testALateWaitingReplyCannotBringBackRestartNow() async throws {
+        let restarter = FakeRestarter { action, call in
+            switch call {
+            case 0: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case 1: return .status(.init(state: .restarting, busy: 0, ownerPid: 100))
+            case 2: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        restarter.observe = { await MainActor.run { updater.serverRestartPhase } }
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(restarter.observed, [.requesting, .waiting(busy: 1), .restarting, .restarting])
+    }
+
+    func testATransientPollFailureKeepsWaitingAndOnlyANewOwnerOrExplicitRestartingMovesOn() async throws {
+        struct Stalled: Error {}
+        let restarter = FakeRestarter { _, call in
+            switch call {
+            case 0: return .status(.init(state: .waiting, busy: 2, ownerPid: 100))
+            case 1: throw Stalled()
+            case 2: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        restarter.observe = { await MainActor.run { updater.serverRestartPhase } }
+        restarter.observeReconnecting = { await MainActor.run { updater.serverRestartReconnecting } }
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(restarter.observed, [.requesting, .waiting(busy: 2), .waiting(busy: 2), .waiting(busy: 1)])
+        XCTAssertEqual(restarter.observedReconnecting, [false, false, true, false])
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testAFailedBaselineFailsTheAttemptWithoutAskingForARestart() async throws {
+        struct Unreachable: LocalizedError { var errorDescription: String? { "The MyTerm server is unavailable." } }
+        let restarter = FakeRestarter { _, _ in .status(.init(state: .none, busy: 0)) }
+        restarter.baseline = .failure(Unreachable())
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(restarter.sent, [.status], "a restart must not be requested without knowing which owner it is for")
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server restart: The MyTerm server is unavailable.")
+    }
+
+    func testRestartNowAndCancelNameTheOwnerThatWasWaitedOn() async throws {
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case .now: return .status(.init(state: .restarting, busy: 1, ownerPid: 100))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        restarter.gateStatus = true
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+        await updater.restartLocalServerNow()
+        restarter.gateStatus = false
+        await flow.value
+
+        let nowIndex = try XCTUnwrap(restarter.sent.firstIndex(of: .now))
+        XCTAssertEqual(restarter.sentOwners[nowIndex], 100)
+    }
+
+    func testRestartNowToAServerThatAlreadyRestartedReportsTheRestart() async throws {
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case .now: return .status(.init(state: .none, busy: 0, ownerPid: 200, error: "The local server already restarted."))
+            default: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+        await updater.restartLocalServerNow()
+        await flow.value
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testCancelToAServerThatAlreadyRestartedReportsTheRestartNotACancellation() async throws {
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .cancel: return .status(.init(state: .none, busy: 0, ownerPid: 200, error: "The local server already restarted."))
+            default: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+        await updater.cancelLocalServerRestart()
+        await flow.value
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+        let cancelIndex = try XCTUnwrap(restarter.sent.firstIndex(of: .cancel))
+        XCTAssertEqual(restarter.sentOwners[cancelIndex], 100)
+    }
+
+    func testALostAcknowledgementToTheFirstRequestFollowsTheServerInsteadOfFailing() async throws {
+        let restarter = FakeRestarter { _, call in
+            if call == 0 { throw ServerRestartAcknowledgementLost(underlying: "The local Rust server disconnected.") }
+            return .status(.init(state: .none, busy: 0, ownerPid: 200))
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testALostAcknowledgementToRestartNowMeansTheRestartMayHaveBegun() async throws {
+        let restarter = FakeRestarter { action, call in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case .now: throw ServerRestartAcknowledgementLost(underlying: "The local Rust server disconnected.")
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        restarter.gateStatus = true
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+        await updater.restartLocalServerNow()
+        XCTAssertEqual(updater.serverRestartPhase, .waiting(busy: 1), "only an answer, not a dropped connection, moves the phase")
+        XCTAssertTrue(updater.serverRestartReconnecting)
+        restarter.gateStatus = false
+        await flow.value
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testTheFirstRequestNamesTheBaselineOwnerAndAnAlreadyRestartedReplyIsARestart() async throws {
+        let restarter = FakeRestarter { _, _ in
+            .status(.init(state: .none, busy: 0, ownerPid: 200, error: "The local server already restarted."))
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+
+        let index = try XCTUnwrap(restarter.sent.firstIndex(of: .whenIdle))
+        XCTAssertEqual(restarter.sentOwners[index], 100, "a restart another client finished must not be scheduled again")
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testTheServersRegistrationIsMadeCurrentBeforeAnythingIsAsked() async throws {
+        let restarter = FakeRestarter { _, _ in .status(.init(state: .none, busy: 0, ownerPid: 200)) }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(Array(restarter.events.prefix(3)), ["prepare", "status", "whenIdle"])
+    }
+
+    func testAFailedPreparationReportsTheErrorAndSendsNothing() async throws {
+        struct Rejected: LocalizedError { var errorDescription: String? { "The server helper failed verification." } }
+        let restarter = FakeRestarter { _, _ in .status(.init(state: .none, busy: 0)) }
+        restarter.prepareResult = .failure(Rejected())
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(restarter.events, ["prepare"])
+        XCTAssertEqual(updater.serverUpdateStatus,
+                       "Local server restart: Could not prepare the local server: The server helper failed verification.")
+    }
+
+    func testASecondActionWaitsUntilTheFirstOneHasAnswered() async throws {
+        let slowNow = Gate()
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case .now:
+                await slowNow.wait()
+                return .status(.init(state: .restarting, busy: 1, ownerPid: 100))
+            case .cancel: return .status(.init(state: .none, busy: 1, ownerPid: 100))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        restarter.baseline = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+        restarter.gateStatus = true
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+
+        let now = Task { await updater.restartLocalServerNow() }
+        try await waitUntil("Restart Now in flight") { updater.serverRestartActionInFlight }
+        await updater.cancelLocalServerRestart()
+        await updater.restartLocalServerNow()
+        XCTAssertFalse(restarter.sent.contains(.cancel), "Cancel must not overtake a slower Restart Now")
+        XCTAssertEqual(restarter.sent.filter { $0 == .now }.count, 1)
+
+        await slowNow.open()
+        await now.value
+        XCTAssertFalse(updater.serverRestartActionInFlight)
+        restarter.gateStatus = false
+        await flow.value
+    }
+
+    private final class Script: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stage = 0
+        var current: Int {
+            get { lock.withLock { stage } }
+            set { lock.withLock { stage = newValue } }
+        }
+    }
+
+    func testACancelReplyFromAnEndedAttemptDoesNotCancelTheNextOne() async throws {
+        let script = Script()
+        let slowCancel = Gate()
+        let restarter = FakeRestarter { action, _ in
+            switch (action, script.current) {
+            case (.cancel, _):
+                await slowCancel.wait()
+                return .status(.init(state: .none, busy: 0, ownerPid: 100))
+            case (.whenIdle, 1): return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case (.status, 1): return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            case (_, 2): return .status(.init(state: .waiting, busy: 1, ownerPid: 200))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        script.current = 1
+        restarter.gateStatus = true
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let first = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the first wait") { updater.serverRestartPhase == .waiting(busy: 1) }
+        let cancel = Task { await updater.cancelLocalServerRestart() }
+        try await waitUntil("Cancel in flight") { updater.serverRestartActionInFlight }
+        restarter.gateStatus = false
+        await first.value
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+
+        script.current = 2
+        updater.beginLocalServerRestart()
+        let second = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the second wait") { updater.serverRestartPhase == .waiting(busy: 1) }
+        await slowCancel.open()
+        await cancel.value
+
+        XCTAssertEqual(updater.serverRestartPhase, .waiting(busy: 1), "a reply from the ended attempt must not cancel this one")
+        XCTAssertTrue(updater.serverActivationInFlight)
+        script.current = 3
+        await second.value
+        XCTAssertEqual(updater.serverUpdateStatus, "The restart is no longer pending.")
+    }
+
+    func testALateRestartingReplyAfterTheRestartSucceededDoesNotBringBackTheSpinner() async throws {
+        let slowNow = Gate()
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case .now:
+                await slowNow.wait()
+                return .status(.init(state: .restarting, busy: 1, ownerPid: 100))
+            default: return .status(.init(state: .none, busy: 0, ownerPid: 200))
+            }
+        }
+        restarter.gateStatus = true
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the wait") { updater.serverRestartPhase == .waiting(busy: 1) }
+        let now = Task { await updater.restartLocalServerNow() }
+        try await waitUntil("Restart Now in flight") { updater.serverRestartActionInFlight }
+        restarter.gateStatus = false
+        await flow.value
+
+        await slowNow.open()
+        await now.value
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+        XCTAssertFalse(updater.serverRestartActionInFlight)
+    }
+
+    func testAPollThatWasInFlightWhenRestartNowDecidedTheAttemptDoesNotOverrideIt() async throws {
+        let slowPoll = Gate()
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .whenIdle: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            case .now: return .status(.init(state: .none, busy: 0, ownerPid: 200, error: "The local server already restarted."))
+            default:
+                await slowPoll.wait()
+                return .status(.init(state: .none, busy: 0, ownerPid: 100))
+            }
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("a poll in flight") { restarter.sent.filter { $0 == .status }.count >= 2 }
+        await updater.restartLocalServerNow()
+        await slowPoll.open()
+        await flow.value
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testAFailedRestartNowOrCancelIsShownBesideTheWaitAndTheWaitContinues() async throws {
+        struct Refused: LocalizedError { var errorDescription: String? { "The server refused." } }
+        let restarter = FakeRestarter { action, _ in
+            switch action {
+            case .now, .cancel: throw Refused()
+            default: return .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+            }
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the wait") { updater.serverRestartPhase == .waiting(busy: 1) }
+
+        await updater.restartLocalServerNow()
+        XCTAssertEqual(updater.serverRestartActionError, "Restart Now failed: The server refused. The restart is still waiting.")
+        XCTAssertEqual(updater.serverRestartPhase, .waiting(busy: 1))
+        await updater.cancelLocalServerRestart()
+        XCTAssertEqual(updater.serverRestartActionError, "Cancel failed: The server refused. The restart is still pending.")
+        XCTAssertEqual(updater.serverRestartPhase, .waiting(busy: 1))
+
+        // Interrupting the poll ends the attempt, which keeps the test from leaving it running.
+        flow.cancel()
+        await flow.value
+    }
+
+    func testADoubleClickSendsOneRequest() async throws {
+        let restarter = FakeRestarter { _, call in
+            call == 0 ? .status(.init(state: .waiting, busy: 1)) : .status(.init(state: .none, busy: 0))
+        }
+        restarter.gateStatus = true
+        let updater = try restartController(restarter: restarter)
+        updater.beginLocalServerRestart()
+        let first = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the waiting state") { updater.serverRestartPhase == .waiting(busy: 1) }
+
+        await updater.confirmLocalServerRestart()
+        updater.beginLocalServerRestart()
+        XCTAssertEqual(updater.serverRestartPhase, .waiting(busy: 1), "a second request must not reopen the confirmation")
+        XCTAssertFalse(updater.canRestartLocalServer)
+        restarter.gateStatus = false
+        await first.value
+
+        XCTAssertEqual(restarter.sent.filter { $0 == .whenIdle }.count, 1)
     }
 
     func testStartupSynchronizationKeepsAnUnresolvedRecoveryRetry() async throws {
@@ -717,4 +1342,63 @@ private actor UpgradeOutputBuffer {
     private var data = Data()
     var text: String { String(decoding: data, as: UTF8.self) }
     func append(_ chunk: Data) { data.append(chunk) }
+}
+
+private final class FakeRestarter: ServerRestarting, @unchecked Sendable {
+    typealias Handler = @Sendable (ServerRestartAction, Int) async throws -> ServerRestartAnswer
+    private let lock = NSLock()
+    private var requests: [(ServerRestartAction, UInt32?)] = []
+    private let handler: Handler
+    private var gated = false
+    private var baselineServed = false
+    private var calls = 0
+    /// What the first `status` request, the baseline, answers. It is not counted as a handler call.
+    var baseline: Result<ServerRestartAnswer, any Error> = .success(.status(.init(state: .none, busy: 0, ownerPid: 100)))
+    /// Reads the controller's phase at each handler call, so a test can see what it showed then.
+    var observe: (@Sendable () async -> UpdateController.ServerRestartPhase)?
+    var observeReconnecting: (@Sendable () async -> Bool)?
+    private var phases: [UpdateController.ServerRestartPhase] = []
+    private var reconnecting: [Bool] = []
+    var observed: [UpdateController.ServerRestartPhase] { lock.withLock { phases } }
+    var observedReconnecting: [Bool] { lock.withLock { reconnecting } }
+
+    init(_ handler: @escaping Handler) { self.handler = handler }
+
+    var sent: [ServerRestartAction] { lock.withLock { requests.map(\.0) } }
+    var sentOwners: [UInt32?] { lock.withLock { requests.map(\.1) } }
+
+    /// Everything the controller did to the server, in order: `prepare` and each request.
+    var events: [String] { lock.withLock { log } }
+    private var log: [String] = []
+    var prepareResult: Result<Void, any Error> = .success(())
+
+    func prepare() async throws {
+        lock.withLock { log.append("prepare") }
+        try prepareResult.get()
+    }
+
+    /// While set, status polls wait, so a test can act between two polls.
+    var gateStatus: Bool {
+        get { lock.withLock { gated } }
+        set { lock.withLock { gated = newValue } }
+    }
+
+    func send(_ action: ServerRestartAction, ownerPid: UInt32?) async throws -> ServerRestartAnswer {
+        let isBaseline = lock.withLock { () -> Bool in
+            requests.append((action, ownerPid))
+            log.append(action.rawValue)
+            guard action == .status, !baselineServed else { return false }
+            baselineServed = true
+            return true
+        }
+        if isBaseline { return try baseline.get() }
+        while action == .status, gateStatus { try await Task.sleep(for: .milliseconds(2)) }
+        let call = lock.withLock { () -> Int in
+            calls += 1
+            return calls - 1
+        }
+        if let phase = await observe?() { lock.withLock { phases.append(phase) } }
+        if let flag = await observeReconnecting?() { lock.withLock { reconnecting.append(flag) } }
+        return try await handler(action, call)
+    }
 }

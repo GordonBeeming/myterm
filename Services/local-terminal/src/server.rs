@@ -5,7 +5,7 @@ use crate::permissions;
 use crate::restore::{
     self, Effect, RestoreRun, RestoreStore, RestoreTiming, SavedSession, ShellState,
 };
-use crate::session::{check, LaunchOptions, Session, Shell, StoppingShell};
+use crate::session::{check, LaunchOptions, Session, SessionTable, Shell, StoppingShell};
 use crate::socket::PeerEvents;
 #[cfg(test)]
 use crate::socket::Socket;
@@ -58,6 +58,7 @@ const REPLAY_ATTACH: u8 = 18;
 const RESUME: u8 = 19;
 const LIST_SESSIONS: u8 = 20;
 const PERMISSION_STATUS: u8 = 22;
+const RESTART_SERVER: u8 = 23;
 const SET_RESTORE: u8 = 21;
 /// Said instead of "no such session" while saved panes are waiting to be restored.
 pub(crate) const RESTORE_UNAVAILABLE: &str = "Terminal restore is unavailable. Try again shortly.";
@@ -66,6 +67,10 @@ pub(crate) fn valid_relay_request(kind: u8, payload: &[u8], client: &[u8; 16]) -
     match (kind, payload.len()) {
         (VIEW_ATTACH | CHECKPOINT_ATTACH | REPLAY_ATTACH | QUERY_CONTROL, 32) | (RESUME, 40) => {
             &payload[16..32] == client && client.iter().any(|byte| *byte != 0)
+        }
+        // The restart is the caller's own request, so it carries the id the relay vouched for.
+        (RESTART_SERVER, length) if length > 16 => {
+            &payload[..16] == client && client.iter().any(|byte| *byte != 0)
         }
         (CAPABILITIES, _) => payload == REPLAY_CAPABILITY,
         (LIST_SESSIONS, 0 | 16)
@@ -86,6 +91,7 @@ const CONTROL_REJECTED: u8 = 0x85;
 const GEOMETRY: u8 = 0x88;
 const CAPABILITIES_REPLY: u8 = 0x89;
 const SESSION_LIST: u8 = 0x8a;
+const RESTART_STATUS: u8 = 0x8d;
 const PERMISSION_STATUS_REPLY: u8 = 0x90;
 const SESSION_PAGE_SIZE: usize = 128;
 const SEQUENCE_SIZE: usize = 8;
@@ -115,7 +121,64 @@ pub struct Server {
     session_limit: usize,
     restore_retry_at: Option<Instant>,
     run_directory: Option<std::path::PathBuf>,
+    restart: RestartPhase,
+    restart_grace: Duration,
+    /// When the agents were first seen all idle while a restart waits, so a report that has not
+    /// been read yet cannot start it.
+    restart_idle_since: Option<Instant>,
+    /// Why the last restart was withdrawn, until the next request for one.
+    restart_error: Option<String>,
 }
+
+/// A restart waits only in memory: an owner that goes away has restarted in effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RestartPhase {
+    #[default]
+    None,
+    /// Agents are still working, or asking for input, and a restart would interrupt them.
+    Waiting,
+    /// Due. The owner loop stops the shells and exits.
+    Restarting,
+}
+
+impl RestartPhase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Waiting => "waiting",
+            Self::Restarting => "restarting",
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartRequest {
+    action: String,
+    /// The owner the client believes it is talking to. A request meant for an owner that has since
+    /// restarted must not restart its replacement.
+    #[serde(default, rename = "ownerPid")]
+    owner_pid: Option<u32>,
+}
+
+/// What a restart did to the shells, for the owner's log.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RestartReport {
+    pub busy_agents: usize,
+    pub stopped: usize,
+    pub forced: usize,
+    pub abandoned: usize,
+}
+
+/// How long shells get to leave after a hangup before a restart kills them. Longer than a
+/// normal stop, because agents save their conversation on the way out.
+const RESTART_SHELL_GRACE: Duration = Duration::from_secs(10);
+const RESTART_REQUEST_LIMIT: usize = 16 + 1024;
+/// Agents must stay idle this long before a waiting restart goes ahead. Requests are read before
+/// terminal output in a pass, and a turn that just began can still be in the pipe.
+const RESTART_IDLE_HOLD: Duration = Duration::from_secs(1);
+/// How long queued replies get to reach their clients before the shells are stopped.
+const RESTART_REPLY_FLUSH: Duration = Duration::from_secs(1);
 
 struct RestoreState {
     store: RestoreStore,
@@ -174,7 +237,17 @@ impl Server {
             session_limit: MAX_SESSIONS,
             restore_retry_at: None,
             run_directory: None,
+            restart: RestartPhase::None,
+            restart_grace: RESTART_SHELL_GRACE,
+            restart_idle_since: None,
+            restart_error: None,
         })
+    }
+
+    #[cfg(test)]
+    pub fn with_restart_grace(mut self, grace: Duration) -> Self {
+        self.restart_grace = grace;
+        self
     }
 
     #[cfg(test)]
@@ -454,6 +527,7 @@ impl Server {
                 reply_overflow_logged: false,
                 state,
                 readiness,
+                agent: AgentActivityScanner::default(),
                 restore_ran: restore_run.is_some(),
                 restore_run,
                 restore_revision: 0,
@@ -802,6 +876,7 @@ impl Server {
                 }
             }
         }
+        self.advance_restart();
         self.advance_restore_runs();
         self.retry_restore_if_due();
         self.refresh_saved_ages();
@@ -1046,6 +1121,9 @@ impl Server {
         if kind == PERMISSION_STATUS {
             return Self::permission_status(client, payload);
         }
+        if kind == RESTART_SERVER {
+            return self.restart_request(client, payload);
+        }
         if kind == CAPABILITIES {
             if payload != REPLAY_CAPABILITY {
                 return Err(io::Error::other("Incompatible terminal replay capability"));
@@ -1130,6 +1208,7 @@ impl Server {
                     reply_overflow_logged: false,
                     state,
                     readiness,
+                    agent: AgentActivityScanner::default(),
                     restore_run: None,
                     restore_ran: false,
                     restore_revision: 0,
@@ -1271,6 +1350,182 @@ impl Server {
             permissions::CHECK_DEADLINE,
         ));
         Ok(())
+    }
+
+    /// Ask for the whole server to restart, or look at a request already made. Every valid
+    /// action answers with the state after it, so a client can poll with `status`.
+    fn restart_request(&mut self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
+        const INVALID: &str = "Invalid restart request";
+        if payload.len() <= 16 || payload.len() > RESTART_REQUEST_LIMIT {
+            return Err(io::Error::other(INVALID));
+        }
+        let (requester, body) = payload.split_at(16);
+        let request: RestartRequest =
+            serde_json::from_slice(body).map_err(|_| io::Error::other(INVALID))?;
+        let action = request.action.as_str();
+        if !matches!(action, "whenIdle" | "now" | "cancel" | "status") {
+            return Err(io::Error::other("Unknown restart action"));
+        }
+        if request.owner_pid.is_some_and(|pid| pid != std::process::id()) {
+            let mut status = self.restart_status();
+            status["error"] = serde_json::Value::from("The local server already restarted.");
+            let bytes = serde_json::to_vec(&status).map_err(io::Error::other)?;
+            client.queue(RESTART_STATUS, &bytes);
+            return Ok(());
+        }
+        // A status poll runs every second, so only requests that change something are logged.
+        if action != "status" {
+            eprintln!(
+                "Restart request: {action} from client {}",
+                hex::encode(requester)
+            );
+        }
+        self.restart = match (action, self.restart) {
+            // Once the restart is due it runs to completion.
+            (_, RestartPhase::Restarting) => RestartPhase::Restarting,
+            ("now", _) => RestartPhase::Restarting,
+            ("whenIdle", _) => RestartPhase::Waiting,
+            ("cancel", _) => RestartPhase::None,
+            (_, phase) => phase,
+        };
+        if matches!(action, "whenIdle" | "now") {
+            self.restart_error = None;
+        }
+        if self.restart != RestartPhase::Waiting {
+            self.restart_idle_since = None;
+        }
+        // Only the intent is recorded. Whether the agents are idle is decided after the output
+        // that is already waiting has been read, in `advance_restart`.
+        let bytes = serde_json::to_vec(&self.restart_status()).map_err(io::Error::other)?;
+        client.queue(RESTART_STATUS, &bytes);
+        Ok(())
+    }
+
+    fn restart_status(&self) -> serde_json::Value {
+        let mut status = serde_json::json!({
+            "state": self.restart.name(),
+            "busy": self.busy_agents(),
+            "ownerPid": std::process::id(),
+        });
+        if let Some(error) = &self.restart_error {
+            status["error"] = serde_json::Value::from(error.as_str());
+        }
+        status
+    }
+
+    /// Agents that a restart would interrupt: working, or asking for input that only a person can
+    /// give. A shell that ended is no longer a session, and one that never reported is idle. An
+    /// agent that was killed never reports again, but the shell has its prompt back, which an
+    /// agent still running would not allow.
+    pub fn busy_agents(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|session| session.agent.is_busy() && agent_may_be_running(session))
+            .count()
+    }
+
+    /// A pane whose output is not being read has reports that no one has seen yet, so nothing can
+    /// be said about it.
+    fn has_unread_output(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|(id, session)| self.output_capacity(*id, session) == 0)
+    }
+
+    fn advance_restart(&mut self) {
+        if self.restart != RestartPhase::Waiting
+            || self.busy_agents() > 0
+            || self.has_unread_output()
+        {
+            self.restart_idle_since = None;
+            return;
+        }
+        let since = *self.restart_idle_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= RESTART_IDLE_HOLD {
+            self.restart = RestartPhase::Restarting;
+            self.restart_idle_since = None;
+        }
+    }
+
+    /// Whether the owner should now stop its shells and exit.
+    pub fn restart_due(&self) -> bool {
+        self.restart == RestartPhase::Restarting
+    }
+
+    /// Put what the next owner needs on disk before any shell stops. A failure leaves the shells
+    /// running and the restart withdrawn, because stopping them without it would lose the panes.
+    pub fn prepare_restart(&mut self) -> io::Result<()> {
+        let saved = self.persist_now();
+        if saved.is_err() {
+            self.abandon_restart("The restart was cancelled because the terminal sessions could not be saved.");
+        }
+        saved
+    }
+
+    /// Withdraw a due restart that could not go ahead, and say why until it is asked for again.
+    pub fn abandon_restart(&mut self, error: &str) {
+        self.restart = RestartPhase::None;
+        self.restart_idle_since = None;
+        self.restart_error = Some(error.to_owned());
+    }
+
+    /// Give queued replies a moment to reach their clients, which will not be served again.
+    fn flush_replies(&mut self) {
+        let deadline = Instant::now() + RESTART_REPLY_FLUSH;
+        loop {
+            self.connections.retain(|_, client| match client.flush() {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("Local terminal client disconnected: {error}");
+                    false
+                }
+            });
+            let pending = self.connections.values().any(Connection::has_pending_frames);
+            if !pending || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Hang up every shell and wait for it to leave, killing the ones that stay past the grace
+    /// period. The saved specs are untouched: these endings are the restart, not decisions to
+    /// forget a pane, and clients are not told the sessions ended.
+    pub fn stop_for_restart(&mut self) -> RestartReport {
+        let busy_agents = self.busy_agents();
+        self.flush_replies();
+        let grace = self.restart_grace;
+        let mut shells = std::mem::take(&mut self.stopping_shells);
+        let table = SessionTable::scan();
+        shells.extend(
+            self.sessions
+                .drain()
+                .map(|(_, session)| session.pty.begin_session_stop(grace, &table)),
+        );
+        let stopped = shells.len();
+        let mut forced = 0;
+        // A shell that survives its own kill is not worth holding the restart for.
+        let deadline = Instant::now() + grace + Duration::from_secs(5);
+        while !shells.is_empty() && Instant::now() < deadline {
+            // One look at the machine serves every shell, however many there are.
+            let table = SessionTable::scan();
+            shells.retain_mut(|shell| {
+                let gone = shell.advance(&table);
+                if gone {
+                    forced += shell.killed_count();
+                }
+                !gone
+            });
+            if !shells.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        RestartReport {
+            busy_agents,
+            stopped,
+            forced,
+            abandoned: shells.len(),
+        }
     }
 
     fn finish_permission_check(client: &mut Connection) {
@@ -1631,7 +1886,12 @@ impl Server {
                 Ok(count) => {
                     if let Some(readiness) = &mut session.readiness {
                         readiness.observe(&bytes[..count]);
+                        // The first prompt is the shell, whatever its startup files did before.
+                        if readiness.complete() {
+                            session.pty.settle_image();
+                        }
                     }
+                    session.agent.observe(&bytes[..count]);
                     self.publish_output(id, session, &bytes[..count])?;
                 }
                 // Some Unix PTYs report EIO when the last slave descriptor closes.
@@ -1731,6 +1991,7 @@ struct ManagedSession {
     reply_overflow_logged: bool,
     state: Option<LiveTerminalState>,
     readiness: Option<ShellReadiness>,
+    agent: AgentActivityScanner,
     restore_run: Option<RestoreRun>,
     /// A resume is typed at most once for each shell, whoever asked for it.
     restore_ran: bool,
@@ -1759,6 +2020,178 @@ struct RestoreSettings {
     /// The command came from a decision the person just made, not from what the app remembers.
     #[serde(default)]
     rearm: Option<String>,
+}
+
+/// What an agent last reported through its hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentState {
+    Ready,
+    Working,
+    Finished,
+    AwaitingInput,
+    Exited,
+}
+
+impl AgentState {
+    /// The names are the ones `AgentActivityMarker` accepts, so the same hook feeds both.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "ready" | "started" | "session_start" | "sessionstart" => Some(Self::Ready),
+            "working" | "busy" => Some(Self::Working),
+            "finished" | "idle" | "stop" => Some(Self::Finished),
+            "awaiting_input" | "awaitinginput" | "waiting" | "notification" => {
+                Some(Self::AwaitingInput)
+            }
+            "exited" | "session_end" | "sessionend" => Some(Self::Exited),
+            _ => None,
+        }
+    }
+
+    fn is_busy(self) -> bool {
+        matches!(self, Self::Working | Self::AwaitingInput)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScanPhase {
+    #[default]
+    Ground,
+    Escape,
+    Osc,
+    OscEscape,
+}
+
+/// Follows the agent reports in a pane's output, `ESC ] 7337 ; agent=…;event=… ST`, one byte at
+/// a time so a report split across reads is still seen. Everything else in the stream, other
+/// escape sequences included, is skipped without being kept.
+#[derive(Default)]
+struct AgentActivityScanner {
+    phase: ScanPhase,
+    payload: Vec<u8>,
+    /// The sequence is not an agent report, or is too long to be one, so its bytes are dropped.
+    skipping: bool,
+    state: Option<AgentState>,
+    /// The newest observer sequence applied. A report numbered no higher describes the turn
+    /// earlier than what is already known, whatever order the reports arrived in.
+    last_sequence: Option<u64>,
+}
+
+impl AgentActivityScanner {
+    const PREFIX: &'static [u8] = b"7337;";
+    /// The same cap the app puts on a report, so a stream of text cannot become one.
+    const MAX_PAYLOAD: usize = 8192;
+    const BELL: u8 = 0x07;
+    const CANCEL: u8 = 0x18;
+    const SUBSTITUTE: u8 = 0x1a;
+    const ESCAPE: u8 = 0x1b;
+
+    fn is_busy(&self) -> bool {
+        self.state.is_some_and(AgentState::is_busy)
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.phase = match (self.phase, byte) {
+                (ScanPhase::Ground | ScanPhase::Escape, Self::ESCAPE) => ScanPhase::Escape,
+                (ScanPhase::Escape, b']') => {
+                    self.begin();
+                    ScanPhase::Osc
+                }
+                (ScanPhase::Ground | ScanPhase::Escape, _) => ScanPhase::Ground,
+                (ScanPhase::Osc, Self::BELL) => {
+                    self.finish();
+                    ScanPhase::Ground
+                }
+                (ScanPhase::Osc, Self::ESCAPE) => ScanPhase::OscEscape,
+                (ScanPhase::Osc, Self::CANCEL | Self::SUBSTITUTE) => ScanPhase::Ground,
+                (ScanPhase::Osc, _) => {
+                    self.collect(byte);
+                    ScanPhase::Osc
+                }
+                (ScanPhase::OscEscape, b'\\') => {
+                    self.finish();
+                    ScanPhase::Ground
+                }
+                (ScanPhase::OscEscape, b']') => {
+                    self.begin();
+                    ScanPhase::Osc
+                }
+                (ScanPhase::OscEscape, Self::ESCAPE) => ScanPhase::OscEscape,
+                (ScanPhase::OscEscape, _) => ScanPhase::Ground,
+            };
+        }
+    }
+
+    fn begin(&mut self) {
+        self.payload.clear();
+        self.skipping = false;
+    }
+
+    fn collect(&mut self, byte: u8) {
+        if self.skipping {
+            return;
+        }
+        let kept = self.payload.len();
+        let off_prefix = kept < Self::PREFIX.len() && Self::PREFIX[kept] != byte;
+        if off_prefix || kept >= Self::PREFIX.len() + Self::MAX_PAYLOAD {
+            self.skipping = true;
+            self.payload.clear();
+            return;
+        }
+        self.payload.push(byte);
+    }
+
+    fn finish(&mut self) {
+        let report = (!self.skipping)
+            .then(|| self.payload.strip_prefix(Self::PREFIX))
+            .flatten()
+            .and_then(|fields| std::str::from_utf8(fields).ok())
+            .and_then(Self::state);
+        if let Some((state, sequence)) = report {
+            let stale = matches!((sequence, self.last_sequence), (Some(new), Some(last)) if new <= last);
+            if !stale {
+                if sequence.is_some() {
+                    self.last_sequence = sequence;
+                }
+                // A session that starts again mid-turn, as one does while compacting, reports
+                // `ready`. Only the turn ending or the agent leaving ends a busy state.
+                if !(state == AgentState::Ready && self.is_busy()) {
+                    self.state = Some(state);
+                }
+            }
+        }
+        self.payload.clear();
+    }
+
+    /// A report needs both an agent and an event it knows, as the app requires.
+    fn state(fields: &str) -> Option<(AgentState, Option<u64>)> {
+        let mut agent = false;
+        let mut state = None;
+        let mut sequence = None;
+        for field in fields.split(';') {
+            let Some((key, value)) = field.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+            if value.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "agent" => agent = true,
+                "event" => state = AgentState::named(&value.to_ascii_lowercase()),
+                // Plain decimal digits only, as the app reads it.
+                "seq" => {
+                    sequence = (value.len() <= 15
+                        && !value.starts_with('0')
+                        && value.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then(|| value.parse().ok())
+                    .flatten();
+                }
+                _ => {}
+            }
+        }
+        state.filter(|_| agent).map(|state| (state, sequence))
+    }
 }
 
 struct ShellReadiness {
@@ -2108,6 +2541,13 @@ pub(crate) fn drop_injection(
 }
 
 /// Whether the shell, rather than a program it started, owns the terminal right now.
+/// An agent that last reported working or waiting is still there when something other than the
+/// shell holds the terminal, or when the shell's process now runs another program, as it does when
+/// an agent is started with `exec`. A shell with its prompt back means the agent was killed.
+fn agent_may_be_running(session: &ManagedSession) -> bool {
+    !shell_is_foreground(session) || session.pty.image_changed()
+}
+
 fn shell_is_foreground(session: &ManagedSession) -> bool {
     // SAFETY: the descriptor is the session's own open terminal.
     let foreground = unsafe { libc::tcgetpgrp(session.pty.master.as_raw_fd()) };

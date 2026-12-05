@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MyTermContinuity
+import MyTermCore
 
 struct MacServerSupervisor {
     struct Peers {
@@ -12,13 +13,16 @@ struct MacServerSupervisor {
     let paths: MacServerManager.Paths
     let launchctl: ([String]) throws -> Data
     private let verifyManager: (URL) throws -> Void
+    private let launchdSleep: (TimeInterval) -> Void
 
     init(_ paths: MacServerManager.Paths, launchctl: @escaping ([String]) throws -> Data,
+         launchdSleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
          verifyManager: @escaping (URL) throws -> Void = {
              try MacServerProvenance.verifyExecutable($0, identifier: MacServerProvenance.managerIdentifier)
          }) {
         self.paths = paths
         self.launchctl = launchctl
+        self.launchdSleep = launchdSleep
         self.verifyManager = verifyManager
     }
 
@@ -381,14 +385,9 @@ struct MacServerSupervisor {
                     registered = nil
                 }
             }
-            // Point future starts at the selected payload without reloading a healthy
-            // owner. Its current process continues to own all PTYs.
-            try writeRegistration(plist, arguments: arguments, role: role, persist: persist)
-            if registered == nil {
-                try launch(["bootstrap", domain(for: role), plist.path])
-            } else if active == nil {
-                try launch(["kickstart", target(role)])
-            }
+            try applyRegistration(plist, arguments: arguments, role: role, persist: persist,
+                                  isRegistered: registered != nil, isRunning: active != nil,
+                                  loadedSpawnType: registered?.spawnType)
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         repeat {
@@ -403,6 +402,60 @@ struct MacServerSupervisor {
             Thread.sleep(forTimeInterval: 0.05)
         } while ProcessInfo.processInfo.systemUptime < deadline
         throw MacServerError("The server did not report ready. Check its launchd status, then repair the payload, permissions or startup setting.")
+    }
+
+    /// launchd prints `spawn type = interactive (4)` for a job loaded with `ProcessType=Interactive`
+    /// and `daemon (3)` for one loaded without it. A job that prints nothing, or a format this does
+    /// not know, is left alone rather than reloaded on a guess.
+    static func isStale(spawnType: String?) -> Bool {
+        guard let spawnType else { return false }
+        return !spawnType.hasPrefix("interactive")
+    }
+
+    /// Points future starts at the selected payload, and reloads the job when what launchd has
+    /// loaded would otherwise keep starting the old definition.
+    func applyRegistration(_ plist: URL, arguments: [String], role: Role, persist: Bool,
+                           isRegistered: Bool, isRunning: Bool, loadedSpawnType: String? = nil) throws {
+        // The owner is never reloaded here: its current process continues to own all PTYs.
+        let definitionChanged = try writeRegistration(plist, arguments: arguments, role: role, persist: persist)
+        if !isRegistered {
+            try bootstrap(plist, role: role, afterBootout: false)
+        } else if role == .frontend || role == .foreground,
+                  definitionChanged || Self.isStale(spawnType: loadedSpawnType) {
+            // launchd keeps the definition it loaded, so a kickstart would start the frontend
+            // from the old one. A job loaded as a background daemon is stale even when the file on
+            // disk already says Interactive, because an earlier start rewrote the file without
+            // reloading. Only the frontend is reloaded: the session owner is replaced by an
+            // explicit restart request instead.
+            try launch(["bootout", target(role)])
+            try bootstrap(plist, role: role, afterBootout: true)
+        } else if !isRunning {
+            try launch(["kickstart", target(role)])
+        }
+    }
+
+    /// Bootstraps a job, waiting out launchd's teardown of the one it replaces. Failing here would
+    /// leave the job unloaded, so only a bounded wait is tolerated before the error is raised.
+    private func bootstrap(_ plist: URL, role: Role, afterBootout: Bool) throws {
+        let loader = LaunchdJobLoader(run: { [launchctl] arguments in
+            do {
+                let data = try launchctl(arguments)
+                return .init(status: 0, output: String(decoding: data, as: UTF8.self))
+            } catch {
+                // The error only carries launchctl's text, so the status it reported is read back
+                // from "Bootstrap failed: 37: …". The loader also knows the texts, but the status
+                // keeps this exact where launchd words them differently.
+                let text = error.localizedDescription
+                let status = text.range(of: #"failed: (\d+)"#, options: .regularExpression)
+                    .flatMap { Int32(text[$0].dropFirst("failed: ".count)) } ?? 1
+                return .init(status: status, output: text)
+            }
+        }, sleep: launchdSleep)
+        do {
+            try loader.bootstrap(domain: domain(for: role), plist: plist.path, target: target(role), afterBootout: afterBootout)
+        } catch {
+            throw MacServerError("launchd could not bootstrap this server. Check macOS background items and service permissions. \(error.localizedDescription)")
+        }
     }
 
     func selectedManagedOwnerExecutable() throws -> URL {
@@ -448,7 +501,9 @@ struct MacServerSupervisor {
         throw MacServerError("The managed owner’s startup definition is missing. Run repair --action startup.")
     }
 
-    private func writeRegistration(_ plist: URL, arguments: [String], role: Role, persist: Bool) throws {
+    /// Returns whether the file's content differs from what was there before.
+    @discardableResult
+    private func writeRegistration(_ plist: URL, arguments: [String], role: Role, persist: Bool) throws -> Bool {
         if persist, !paths.managed {
             try MacServerFiles.directory(plist.deletingLastPathComponent(), owner: paths.owner.uid,
                                          group: paths.owner.gid, mode: 0o755)
@@ -492,7 +547,9 @@ struct MacServerSupervisor {
         }
         if paths.managed { definition["UserName"] = paths.owner.name }
         let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
+        let previous = try MacServerFiles.exists(plist) ? try Data(contentsOf: plist) : nil
         try MacServerFiles.write(data, to: plist, mode: 0o644)
+        return previous != data
     }
 
     func prepareFutureOwner(executable: URL, manifest: MacServerProvenance.Manifest,
@@ -862,6 +919,7 @@ struct MacServerSupervisor {
         let program: URL
         let process: pid_t?
         let arguments: [String]?
+        let spawnType: String?
     }
 
     private func registered(_ role: Role) throws -> Bool { try registeredJob(role) != nil }
@@ -887,7 +945,9 @@ struct MacServerSupervisor {
             } else {
                 arguments = nil
             }
-            return RegisteredJob(program: url, process: process, arguments: arguments)
+            let spawnPrefix = "spawn type = "
+            let spawnType = lines.first { $0.hasPrefix(spawnPrefix) }.map { String($0.dropFirst(spawnPrefix.count)) }
+            return RegisteredJob(program: url, process: process, arguments: arguments, spawnType: spawnType)
         } catch {
             let reason = error.localizedDescription
             if reason.contains("Could not find service") || reason.contains("Could not find domain") { return nil }

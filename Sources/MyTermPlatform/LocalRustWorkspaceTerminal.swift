@@ -2,6 +2,7 @@
 import Foundation
 import Darwin
 import MyTermContinuity
+import MyTermCore
 import Observation
 import os
 
@@ -16,8 +17,18 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
                 allowBundledFrontendRecovery: @escaping @Sendable () -> Bool = { true },
                 selectedBundledExecutable: (@Sendable () throws -> URL?)? = nil) {
         let route = selectedSocketPath.map(LocalRustWorkspaceBackend.HandoffRoute.selected) ?? .bundled
+        // An installed server keeps its own job definition current. This engine stages its helper
+        // and writes the job itself, so a restart has to refresh both first.
+        let refreshJob: @Sendable () throws -> Void = {
+            try LocalRustTerminalEndpoint(namespace: namespace, bundledExecutable: executable,
+                handoff: true, allowFrontendRecovery: allowBundledFrontendRecovery,
+                selectedExecutable: selectedBundledExecutable).refreshRegistration()
+        }
+        let refresh: (@Sendable () throws -> Void)? = selectedSocketPath == nil && selectedBundledExecutable == nil
+            ? refreshJob : nil
         backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: route,
-                                            selectedRestoreDirectory: selectedRestoreDirectory) { route, starting in
+                                            selectedRestoreDirectory: selectedRestoreDirectory,
+                                            refreshRegistration: refresh) { route, starting in
             switch route {
             case .selected(let path):
                 return try await LocalRustTerminalEndpoint.connect(toSelectedSocket: path)
@@ -60,6 +71,9 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
 
     /// Reads and requests privacy grants from the running server, the identity shells inherit.
     public var permissionProbe: any ServerPermissionProbing { backend.permissionProbe }
+
+    /// Asks the running server to restart itself and its shells.
+    public var serverRestarter: any ServerRestarting { backend.serverRestarter }
 }
 
 @MainActor
@@ -109,11 +123,15 @@ final class LocalRustWorkspaceBackend {
     /// Where an installed server keeps its saved panes. Its owner reads close markers from there.
     private let selectedRestoreDirectory: URL?
 
+    private let refreshRegistration: (@Sendable () throws -> Void)?
+
     init(namespace: URL, newRoute: HandoffRoute?, selectedRestoreDirectory: URL? = nil,
+         refreshRegistration: (@Sendable () throws -> Void)? = nil,
          connectToRoute: @escaping @Sendable (HandoffRoute?, Bool) async throws -> LocalRustTerminalConnection) {
         self.namespace = namespace
         self.newRoute = newRoute
         self.selectedRestoreDirectory = selectedRestoreDirectory
+        self.refreshRegistration = refreshRegistration
         self.connectToRoute = connectToRoute
     }
 
@@ -141,6 +159,13 @@ final class LocalRustWorkspaceBackend {
         let connectToRoute = connectToRoute
         let newRoute = newRoute
         return LocalRustServerPermissionProbe { try await connectToRoute(newRoute, false) }
+    }
+
+    nonisolated var serverRestarter: any ServerRestarting {
+        let connectToRoute = connectToRoute
+        let newRoute = newRoute
+        return LocalRustServerRestarter(connect: { try await connectToRoute(newRoute, false) },
+                                        refreshRegistration: refreshRegistration)
     }
 
     func checkServerForNewSessions() async throws {

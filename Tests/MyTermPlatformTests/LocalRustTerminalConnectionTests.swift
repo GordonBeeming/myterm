@@ -182,6 +182,110 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         XCTAssertEqual(settings?["directory"] as? String, "/tmp/agent folder")
     }
 
+    func testRestartRequestCarriesAZeroClientIDAndTheActionAndDecodesTheStatus() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached { () -> (UInt8, Data) in
+            let request = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x8d, payload: Data(#"{"state":"waiting","busy":2}"#.utf8)))
+            return request
+        }
+
+        let answer = try await connection.restartServer(action: .whenIdle)
+
+        XCTAssertEqual(answer, .status(ServerRestartStatus(state: .waiting, busy: 2)))
+        let (kind, payload) = try await server.value
+        XCTAssertEqual(kind, 23)
+        XCTAssertEqual(payload.prefix(16), Data(count: 16))
+        let body = try JSONSerialization.jsonObject(with: payload.dropFirst(16)) as? [String: String]
+        XCTAssertEqual(body, ["action": "whenIdle"])
+    }
+
+    func testRestartRequestNamesTheOwnerItIsFor() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached { () -> Data in
+            let (_, payload) = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x8d, payload: Data(#"{"state":"none","busy":0,"ownerPid":9}"#.utf8)))
+            return payload
+        }
+        _ = try await connection.restartServer(action: .now, ownerPid: 4242)
+        let body = try JSONSerialization.jsonObject(with: try await server.value.dropFirst(16)) as? [String: Any]
+        XCTAssertEqual(body?["action"] as? String, "now")
+        XCTAssertEqual(body?["ownerPid"] as? Int, 4242)
+    }
+
+    func testEveryRestartActionAndStateRoundTripsThroughTheWireNames() async throws {
+        for (action, name) in [(ServerRestartAction.whenIdle, "whenIdle"), (.now, "now"), (.cancel, "cancel"), (.status, "status")] {
+            let (connection, peer) = try makeConnection()
+            defer { connection.disconnect() }
+            let server = Task.detached { () -> Data in
+                let (_, payload) = try Self.readFrame(peer)
+                try peer.write(contentsOf: Self.frame(0x8d, payload: Data(#"{"state":"restarting","busy":0}"#.utf8)))
+                return payload
+            }
+            let answer = try await connection.restartServer(action: action)
+            XCTAssertEqual(answer, .status(ServerRestartStatus(state: .restarting, busy: 0)))
+            let payload = try await server.value
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: payload.dropFirst(16)) as? [String: String], ["action": name])
+        }
+    }
+
+    func testAnOlderServerMakesTheRestartRequestUnsupportedRatherThanAFailure() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached {
+            let (kind, _) = try Self.readFrame(peer)
+            XCTAssertEqual(kind, 23)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Start or attach to a terminal session first".utf8)))
+        }
+        let answer = try await connection.restartServer(action: .whenIdle)
+        XCTAssertEqual(answer, .unsupported)
+        try await server.value
+    }
+
+    func testAnyOtherEndOfTheRestartRequestIsReportedWithTheServersText() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x83, payload: Data("Restart request refused".utf8)))
+        }
+        do {
+            _ = try await connection.restartServer(action: .now)
+            XCTFail("A refused restart must not look like an older server")
+        } catch LocalRustTerminalError.server(let message) {
+            XCTAssertEqual(message, "Restart request refused")
+        }
+        try await server.value
+    }
+
+    func testRestartStatusCarriesTheOwnerAndAnyWithdrawalErrorAndStillParsesWithoutThem() async throws {
+        let full = try ServerRestartAnswer.decode(replyPayload:
+            Data(#"{"state":"none","busy":0,"ownerPid":4242,"error":"Could not save panes"}"#.utf8))
+        XCTAssertEqual(full, .status(ServerRestartStatus(state: .none, busy: 0, ownerPid: 4242, error: "Could not save panes")))
+        let older = try ServerRestartAnswer.decode(replyPayload: Data(#"{"state":"waiting","busy":1}"#.utf8))
+        XCTAssertEqual(older, .status(ServerRestartStatus(state: .waiting, busy: 1)))
+        guard case .status(let zero) = try ServerRestartAnswer.decode(replyPayload:
+            Data(#"{"state":"none","busy":0,"ownerPid":0}"#.utf8)) else { return XCTFail("expected a status") }
+        XCTAssertNil(zero.ownerIdentity, "zero is not a process")
+    }
+
+    func testAMalformedRestartStatusIsAnInvalidMessage() async throws {
+        let (connection, peer) = try makeConnection()
+        defer { connection.disconnect() }
+        let server = Task.detached {
+            _ = try Self.readFrame(peer)
+            try peer.write(contentsOf: Self.frame(0x8d, payload: Data(#"{"state":"sideways","busy":1}"#.utf8)))
+        }
+        do {
+            _ = try await connection.restartServer(action: .status)
+            XCTFail("An unknown state must not be guessed at")
+        } catch LocalRustTerminalError.invalidMessage {
+        }
+        try await server.value
+    }
+
     func testClearingTheRestoreCommandSendsNoCommand() async throws {
         let (connection, peer) = try makeConnection()
         defer { connection.disconnect() }
@@ -653,6 +757,214 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
         frame.append(payload)
         return frame
+    }
+}
+#endif
+
+#if DEBUG
+/// launchd keeps the definition it loaded, so a restart only picks up new job settings when the job
+/// is reloaded. These tests record what the endpoint asks launchd to do.
+final class LocalRustServiceReloadTests: XCTestCase {
+    private final class Recorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded: [[String]] = []
+        var running: Bool
+        var registered: Bool
+        /// The line launchd prints for the loaded job, or nil when it prints none.
+        var spawnType: String?
+        /// Answers for the next bootstraps, in order; once empty they succeed.
+        var bootstrapResults: [LocalRustTerminalEndpoint.LaunchResult] = []
+
+        init(registered: Bool, running: Bool, spawnType: String? = nil) {
+            self.registered = registered
+            self.running = running
+            self.spawnType = spawnType
+        }
+
+        var commands: [String] { lock.withLock { recorded.map { $0[0] } } }
+
+        func run(_ arguments: [String]) -> LocalRustTerminalEndpoint.LaunchResult {
+            lock.withLock { recorded.append(arguments) }
+            if arguments[0] == "bootout" { registered = false }
+            if arguments[0] == "bootstrap" {
+                let failure = lock.withLock { bootstrapResults.isEmpty ? nil : bootstrapResults.removeFirst() }
+                if let failure { return failure }
+                registered = true
+            }
+            if arguments[0] == "print" {
+                guard registered else {
+                    return .init(status: 113, output: "Could not find service")
+                }
+                var lines = ["service = {"]
+                if running { lines.append("\tpid = 4242") }
+                if let spawnType { lines.append("\tspawn type = \(spawnType)") }
+                lines.append("}")
+                return .init(status: 0, output: lines.joined(separator: "\n"))
+            }
+            return .init(status: 0, output: "")
+        }
+    }
+
+    private func makeEndpoint(_ recorder: Recorder) throws -> (LocalRustTerminalEndpoint, URL) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-reload-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let endpoint = LocalRustTerminalEndpoint(namespace: root, bundledExecutable: nil,
+                                                 launchctl: { recorder.run($0) }, launchdSleep: { _ in })
+        try FileManager.default.createDirectory(at: endpoint.socketDirectory, withIntermediateDirectories: true)
+        return (endpoint, endpoint.socketDirectory.appendingPathComponent("service.plist"))
+    }
+
+    private let executable = URL(fileURLWithPath: "/Applications/MyTerm.app/Contents/MacOS/myterm-server")
+
+    func testARunningJobWhoseDefinitionChangedIsReloaded() throws {
+        let recorder = Recorder(registered: true, running: true)
+        let (endpoint, plist) = try makeEndpoint(recorder)
+        try Data("stale definition".utf8).write(to: plist)
+
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+
+        XCTAssertEqual(recorder.commands, ["print", "bootout", "print", "bootstrap"])
+        let written = try Data(contentsOf: plist)
+        XCTAssertNotEqual(written, Data("stale definition".utf8))
+        let definition = try XCTUnwrap(PropertyListSerialization.propertyList(from: written, format: nil) as? [String: Any])
+        XCTAssertEqual(definition["ProcessType"] as? String, "Interactive")
+    }
+
+    func testARunningJobWithTheSameDefinitionIsOnlyKickstarted() throws {
+        let recorder = Recorder(registered: true, running: true)
+        let (endpoint, plist) = try makeEndpoint(recorder)
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+        // First load against an unregistered job writes the definition; the second sees it unchanged.
+        recorder.registered = true
+        let before = recorder.commands.count
+
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+
+        XCTAssertEqual(Array(recorder.commands.dropFirst(before)), ["print", "kickstart"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path))
+    }
+
+    /// Loads the job once so the file on disk matches, then asks again against a loaded job that
+    /// reports `spawnType`.
+    private func commandsForMatchingFile(spawnType: String?) throws -> [String] {
+        let recorder = Recorder(registered: false, running: true)
+        let (endpoint, _) = try makeEndpoint(recorder)
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+        recorder.registered = true
+        recorder.spawnType = spawnType
+        let before = recorder.commands.count
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+        return Array(recorder.commands.dropFirst(before))
+    }
+
+    func testAJobLoadedAsADaemonIsReloadedEvenWhenTheFileMatches() throws {
+        XCTAssertEqual(try commandsForMatchingFile(spawnType: "daemon (3)"), ["print", "bootout", "print", "bootstrap"])
+    }
+
+    func testAnInteractiveJobWithAMatchingFileIsOnlyKickstarted() throws {
+        XCTAssertEqual(try commandsForMatchingFile(spawnType: "interactive (4)"), ["print", "kickstart"])
+    }
+
+    func testAJobThatPrintsNoSpawnTypeKeepsTheOldBehaviour() throws {
+        XCTAssertEqual(try commandsForMatchingFile(spawnType: nil), ["print", "kickstart"])
+    }
+
+    /// A server restarts itself from the definition launchd holds, so the restart flow refreshes it
+    /// first. A new app build means a new helper path, and the plist has to name it.
+    func testRefreshAfterABinaryChangeWritesTheNewPlistAndReloadsTheLoadedJob() throws {
+        let recorder = Recorder(registered: true, running: true, spawnType: "interactive (4)")
+        let (endpoint, plist) = try makeEndpoint(recorder)
+        try Data("old definition".utf8).write(to: plist)
+        let newer = URL(fileURLWithPath: "/Applications/MyTerm.app/Contents/MacOS/newer-server")
+
+        let reloaded = try endpoint.loadService(executable: newer, socketPath: "/tmp/myterm-test.sock", refreshOnly: true)
+
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(recorder.commands, ["print", "bootout", "print", "bootstrap"])
+        let definition = try XCTUnwrap(PropertyListSerialization.propertyList(
+            from: Data(contentsOf: plist), format: nil) as? [String: Any])
+        XCTAssertEqual((definition["ProgramArguments"] as? [String])?.first, newer.path)
+    }
+
+    func testRefreshLeavesACurrentJobAndAnUnloadedJobAlone() throws {
+        let current = Recorder(registered: false, running: false)
+        let (endpoint, _) = try makeEndpoint(current)
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+        current.registered = true
+        current.running = true
+        current.spawnType = "interactive (4)"
+        let before = current.commands.count
+        XCTAssertFalse(try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock", refreshOnly: true))
+        XCTAssertEqual(Array(current.commands.dropFirst(before)), ["print"], "a current job is not even kickstarted")
+
+        let absent = Recorder(registered: false, running: false)
+        let (other, plist) = try makeEndpoint(absent)
+        XCTAssertFalse(try other.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock", refreshOnly: true))
+        XCTAssertEqual(absent.commands, ["print"], "a refresh must not start a server nobody started")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plist.path))
+    }
+
+    func testAReloadThatHitsLaunchdsTeardownRaceStillLoadsTheJob() throws {
+        let recorder = Recorder(registered: true, running: true, spawnType: "daemon (3)")
+        let (endpoint, _) = try makeEndpoint(recorder)
+        let eio = LocalRustTerminalEndpoint.LaunchResult(status: 5, output: "Bootstrap failed: 5: Input/output error")
+        recorder.bootstrapResults = [eio, eio]
+
+        let reloaded = try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(recorder.commands, ["print", "bootout", "print", "bootstrap", "bootstrap", "bootstrap"])
+        XCTAssertTrue(recorder.registered, "the job must end up loaded")
+    }
+
+    func testARunningJobIsLeftUntouchedWhenTheNewDefinitionCannotBeWritten() throws {
+        let recorder = Recorder(registered: true, running: true, spawnType: "daemon (3)")
+        let (endpoint, plist) = try makeEndpoint(recorder)
+        try Data("old definition".utf8).write(to: plist)
+        let directory = plist.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+
+        XCTAssertThrowsError(try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock"))
+
+        XCTAssertEqual(recorder.commands, ["print"], "the running job must not be booted out before the new definition is saved")
+        XCTAssertTrue(recorder.registered)
+    }
+
+    func testARestartPreparationLoadsAJobAFailedReloadLeftUnloaded() throws {
+        let recorder = Recorder(registered: false, running: false)
+        let (endpoint, plist) = try makeEndpoint(recorder)
+
+        let started = try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock",
+                                               refreshOnly: true, startingIfAbsent: true)
+
+        XCTAssertTrue(started)
+        XCTAssertEqual(recorder.commands, ["print", "bootstrap"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plist.path))
+        XCTAssertTrue(recorder.registered)
+    }
+
+    func testAReloadThatNeverLoadsThrowsInsteadOfLeavingTheJobUnloadedSilently() throws {
+        let recorder = Recorder(registered: true, running: true, spawnType: "daemon (3)")
+        let (endpoint, _) = try makeEndpoint(recorder)
+        let eio = LocalRustTerminalEndpoint.LaunchResult(status: 5, output: "Bootstrap failed: 5: Input/output error")
+        recorder.bootstrapResults = Array(repeating: eio, count: 10)
+
+        XCTAssertThrowsError(try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")) {
+            XCTAssertTrue($0.localizedDescription.contains("Input/output error"))
+        }
+        XCTAssertEqual(recorder.commands.filter { $0 == "bootstrap" }.count, 5)
+    }
+
+    func testAJobThatIsNotLoadedIsBootstrapped() throws {
+        let recorder = Recorder(registered: false, running: false)
+        let (endpoint, _) = try makeEndpoint(recorder)
+
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+
+        XCTAssertEqual(recorder.commands, ["print", "bootstrap"])
     }
 }
 #endif

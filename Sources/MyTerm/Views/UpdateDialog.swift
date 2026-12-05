@@ -7,6 +7,9 @@ struct UpdateDialog: View {
     let close: () -> Void
     @State private var release: AppRelease?
     @State private var advanced = false
+    /// Keeps the restart heading after the flow ends, so the result does not sit under "Check for
+    /// updates". A new update check ends it.
+    @State private var restartHeadingShown = false
 
     init(model: AppModel, release: AppRelease?, close: @escaping () -> Void) {
         self.model = model
@@ -17,12 +20,15 @@ struct UpdateDialog: View {
     private var updates: UpdateController { model.updates }
     private var installation: UpdateController.Installation { release.map { updates.installation(for: $0) } ?? .ready }
     private var isChecking: Bool { updates.status == .checking }
+    private var restartInProgress: Bool { updates.serverRestartPhase != .idle }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .firstTextBaseline) {
-                    if let release {
+                    if restartInProgress || restartHeadingShown {
+                        Text("Restart the local server").font(.title2)
+                    } else if let release {
                         Label("Update available — \(AppBuildDisplay.version(release.version.description, channel: release.channel))", systemImage: "arrow.down.circle")
                             .font(.title2)
                     } else if case .upToDate = updates.status {
@@ -32,7 +38,8 @@ struct UpdateDialog: View {
                         Text("Check for updates").font(.title2)
                     }
                     Spacer()
-                    if installation != .running, !updates.canRestartAfterUpdate, !updates.isPreparingRestart {
+                    if installation != .running, !updates.canRestartAfterUpdate, !updates.isPreparingRestart,
+                       !restartInProgress {
                         Button(isChecking ? "Checking…" : "Check Again") {
                             Task { await updates.check() }
                         }
@@ -40,21 +47,24 @@ struct UpdateDialog: View {
                         .fixedSize()
                     }
                 }
-                Text("You’re running \(AppBuildDisplay.installed(updates.currentVersion, channel: updates.installedChannel, build: Bundle.main.buildVersionString)).")
-                    .foregroundStyle(.secondary)
+                if !restartInProgress {
+                    Text("You’re running \(AppBuildDisplay.installed(updates.currentVersion, channel: updates.installedChannel, build: Bundle.main.buildVersionString)).")
+                        .foregroundStyle(.secondary)
+                }
                 if case .failed(let reason) = updates.status {
                     Text(reason).foregroundStyle(.red).textSelection(.enabled)
                 }
 
-                if release != nil { releaseDetails }
-                if let status = updates.serverUpdateStatus {
+                serverRestart
+                if release != nil, !restartInProgress { releaseDetails }
+                if let status = updates.serverUpdateStatus, updates.serverRestartPhase == .idle {
                     LabeledContent("Local server") { Text(status).textSelection(.enabled) }
                 }
                 if updates.canRetryServerUpdate {
                     Button("Retry Server Update") { Task { await updates.retryServerUpdate() } }
                 }
                 HStack {
-                    if let release {
+                    if let release, !restartInProgress {
                         Link("Release Notes", destination: release.releaseURL)
                         if installation != .installed {
                             Button("Skip This Version") {
@@ -65,10 +75,16 @@ struct UpdateDialog: View {
                         }
                     }
                     Spacer()
-                    Button(release == nil ? "Close" : "Later", action: close)
-                        .keyboardShortcut(.cancelAction)
-                        .disabled(installation == .running || model.waitsToRestartAfterUpdate || updates.isPreparingRestart)
-                    if installation == .installed {
+                    // The confirmation has its own Cancel, which is the escape route there.
+                    if updates.serverRestartPhase != .confirming {
+                        Button(release == nil ? "Close" : "Later", action: close)
+                            .keyboardShortcut(.cancelAction)
+                            .disabled(installation == .running || model.waitsToRestartAfterUpdate || updates.isPreparingRestart)
+                    }
+                    // The app's own Restart Now would sit beside the server's, and the two do different things.
+                    if restartInProgress {
+                        EmptyView()
+                    } else if installation == .installed {
                         Button("Restart Now") { model.restartAfterUpdate() }
                             .keyboardShortcut(.defaultAction)
                             .disabled(updates.isPreparingRestart)
@@ -85,12 +101,69 @@ struct UpdateDialog: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(minWidth: 568, minHeight: 300)
+        .onAppear { if restartInProgress { restartHeadingShown = true } }
+        .onChange(of: updates.serverRestartPhase) { _, phase in
+            if phase != .idle { restartHeadingShown = true }
+        }
         .onChange(of: updates.status) { _, status in
+            if status == .checking { restartHeadingShown = false }
             guard installation != .running, !updates.canRestartAfterUpdate, !updates.isPreparingRestart else { return }
             switch status {
             case .available(let latest): release = latest
             case .upToDate: release = nil
             case .idle, .checking, .failed: break
+            }
+        }
+    }
+
+    private func agentCount(_ count: Int) -> String { "\(count) \(count == 1 ? "agent" : "agents")" }
+
+    @ViewBuilder private var serverRestart: some View {
+        switch updates.serverRestartPhase {
+        case .idle:
+            EmptyView()
+        case .confirming:
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Restart the local server?", systemImage: "arrow.clockwise.circle").font(.headline)
+                Text("Restarting stops every shell. Your panes and agents resume afterwards. The server first waits for agents that are working or waiting for input to finish.")
+                HStack {
+                    Spacer()
+                    Button("Cancel") { updates.dismissLocalServerRestartConfirmation() }
+                        .keyboardShortcut(.cancelAction)
+                    Button("Restart Server") { Task { await updates.confirmLocalServerRestart() } }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+        case .requesting:
+            ProgressView("Asking the local server to restart…").controlSize(.small)
+        case .waiting(let busy):
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(busy > 0 ? "Waiting for \(agentCount(busy)) to finish…" : "Waiting for agents to finish…")
+                        .font(.headline)
+                }
+                if updates.serverRestartReconnecting {
+                    Text("Reconnecting to the local server…").font(.callout).foregroundStyle(.orange)
+                }
+                if let error = updates.serverRestartActionError {
+                    Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                }
+                Text("You can keep using myterm. Restart Now doesn’t wait: agents resume afterwards, but anything they’re doing right now is interrupted.")
+                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { Task { await updates.cancelLocalServerRestart() } }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(updates.serverRestartActionInFlight)
+                    Button("Restart Now") { Task { await updates.restartLocalServerNow() } }
+                        .disabled(updates.serverRestartActionInFlight)
+                }
+            }
+        case .restarting:
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Restarting the local server…").font(.headline)
             }
         }
     }

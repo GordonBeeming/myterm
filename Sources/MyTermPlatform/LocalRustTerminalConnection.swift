@@ -68,11 +68,17 @@ struct LocalRustTerminalEndpoint: Sendable {
     private let allowFrontendRecovery: (@Sendable () -> Bool)?
     private let selectedExecutable: (@Sendable () throws -> URL?)?
     private let location: LocalRustWorkspaceServerLocation
+    private let runLaunchctl: @Sendable ([String]) throws -> LaunchResult
+    private let launchdSleep: @Sendable (TimeInterval) -> Void
     private var serviceLog: URL { socketDirectory.appendingPathComponent("service.stderr") }
 
     init(namespace: URL, bundledExecutable: URL?, handoff: Bool = false,
          allowFrontendRecovery: @escaping @Sendable () -> Bool = { true },
-         selectedExecutable: (@Sendable () throws -> URL?)? = nil) {
+         selectedExecutable: (@Sendable () throws -> URL?)? = nil,
+         launchctl: @escaping @Sendable ([String]) throws -> LaunchResult = LocalRustTerminalEndpoint.systemLaunchctl,
+         launchdSleep: @escaping @Sendable (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
+        self.runLaunchctl = launchctl
+        self.launchdSleep = launchdSleep
         self.allowFrontendRecovery = handoff ? allowFrontendRecovery : nil
         self.selectedExecutable = handoff ? selectedExecutable : nil
         self.namespace = namespace
@@ -197,19 +203,53 @@ struct LocalRustTerminalEndpoint: Sendable {
     }
 
     private func startService(path: String, verifier: SessionHostServerAuthentication) throws {
-        let executable: URL
+        try loadService(executable: try stagedExecutable(verifier: verifier), socketPath: path)
+    }
+
+    private func stagedExecutable(verifier: SessionHostServerAuthentication) throws -> URL {
         if let selected = try selectedExecutable?() {
             try verifier.validateExecutable(selected)
-            executable = selected
-        } else {
-            guard let bundledExecutable else {
-                throw LocalRustTerminalError.launch("The terminal server is missing from this app bundle.")
-            }
-            try SessionHostSocket.prepareDirectory(namespace)
-            executable = try SessionHostInstallation.stableHelper(
-                for: bundledExecutable, namespace: namespace, verifier: verifier,
-                directoryName: "rust-terminal-servers", executableName: Self.executableName)
+            return selected
         }
+        guard let bundledExecutable else {
+            throw LocalRustTerminalError.launch("The terminal server is missing from this app bundle.")
+        }
+        try SessionHostSocket.prepareDirectory(namespace)
+        return try SessionHostInstallation.stableHelper(
+            for: bundledExecutable, namespace: namespace, verifier: verifier,
+            directoryName: "rust-terminal-servers", executableName: Self.executableName)
+    }
+
+    /// Makes the job current for this app before a restart: the helper it runs and the job
+    /// definition are brought up to date, reloading the frontend when either differs. A current job
+    /// is left alone. A job that is not loaded, such as one a failed reload left behind, is loaded:
+    /// the person asked for a restart, so starting the server is the point. A server restarts
+    /// itself from the definition launchd holds, so this has to happen before it is asked to.
+    func refreshRegistration() throws {
+        let verifier = try SessionHostServerAuthentication.localRustTerminalServer()
+        try SessionHostSocket.prepareDirectory(socketDirectory)
+        let path = socketDirectory.appendingPathComponent(LocalRustWorkspaceServerLocation.socketName).path
+        let executable = try stagedExecutable(verifier: verifier)
+        guard try loadService(executable: executable, socketPath: path, refreshOnly: true, startingIfAbsent: true) else { return }
+        // The frontend is coming back from the reload. The restart request needs it listening.
+        let authenticate: (Int32) throws -> pid_t = { try verifier.authenticateAndIdentify($0) }
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        repeat {
+            if let connection = try Self.existingConnection(path, authenticatedPID: authenticate) {
+                connection.disconnect()
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+    }
+
+    /// Starts the frontend job from `executable`, replacing a loaded definition that differs.
+    /// With `refreshOnly`, a job that is already current is left as it is, and so is one that is not
+    /// loaded unless `startingIfAbsent` says to load it.
+    /// - Returns: Whether the job was loaded or reloaded.
+    @discardableResult
+    func loadService(executable: URL, socketPath path: String, refreshOnly: Bool = false,
+                     startingIfAbsent: Bool = false) throws -> Bool {
         let domain = "gui/\(getuid())"
         let service = "\(domain)/\(serviceLabel)"
         let plist = socketDirectory.appendingPathComponent("service.plist")
@@ -229,21 +269,45 @@ struct LocalRustTerminalEndpoint: Sendable {
         }
         let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
         let registered = try launchctl(["print", service])
+        var reloaded = false
+        let previous: Data?
+        do { previous = try Data(contentsOf: plist) }
+        catch CocoaError.fileReadNoSuchFile { previous = nil }
         if registered.status == 0 {
-            let previous: Data?
-            do { previous = try Data(contentsOf: plist) }
-            catch CocoaError.fileReadNoSuchFile { previous = nil }
-            if registered.hasRunningProcess || previous == data {
+            if previous == data, !registered.hasStaleSpawnType {
+                if refreshOnly { return false }
                 try launchctl(["kickstart", service]).check()
-                return
+                return false
             }
+            // The new definition is written before the running job is touched, so a write that
+            // fails leaves it running.
+            // A job loaded as a background daemon is stale even when the file already matches,
+            // because an earlier start rewrote the file without reloading.
+            // launchd keeps the definition it loaded, and a kickstart or restart starts the server
+            // from that copy. A running job with a different definition is reloaded here, so the
+            // frontend that comes back has the new settings. A session owner it started with
+            // setsid is not part of the job and keeps running.
+            if previous != data { try data.write(to: plist, options: .atomic) }
             try launchctl(["bootout", service]).check()
+            reloaded = true
+        } else {
+            if refreshOnly, !startingIfAbsent { return false }
+            if previous != data { try data.write(to: plist, options: .atomic) }
         }
-        try data.write(to: plist, options: .atomic)
-        try launchctl(["bootstrap", domain, plist.path]).check()
+        let loader = LaunchdJobLoader(run: { [runLaunchctl] arguments in
+            let result = try runLaunchctl(arguments)
+            return .init(status: result.status, output: result.output)
+        }, sleep: launchdSleep)
+        do { try loader.bootstrap(domain: domain, plist: plist.path, target: service, afterBootout: reloaded) }
+        catch { throw LocalRustTerminalError.launch(error.localizedDescription) }
+        return true
     }
 
     private func launchctl(_ arguments: [String]) throws -> LaunchResult {
+        try runLaunchctl(arguments)
+    }
+
+    static func systemLaunchctl(_ arguments: [String]) throws -> LaunchResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = arguments
@@ -264,7 +328,7 @@ struct LocalRustTerminalEndpoint: Sendable {
         return LaunchResult(status: process.terminationStatus, output: String(decoding: data, as: UTF8.self))
     }
 
-    private struct LaunchResult {
+    struct LaunchResult: Sendable {
         let status: Int32
         let output: String
 
@@ -274,6 +338,15 @@ struct LocalRustTerminalEndpoint: Sendable {
                 guard line.hasPrefix(prefix), let pid = Int32(line.dropFirst(prefix.count)) else { return false }
                 return pid > 1
             }
+        }
+
+        /// True when launchd printed a spawn type that is not interactive. A job that prints none,
+        /// or a format this does not know, is not reloaded on a guess.
+        var hasStaleSpawnType: Bool {
+            let prefix = "spawn type = "
+            guard let line = output.split(separator: "\n").map({ $0.trimmingCharacters(in: .whitespaces) })
+                .first(where: { $0.hasPrefix(prefix) }) else { return false }
+            return !line.dropFirst(prefix.count).hasPrefix("interactive")
         }
 
         func check() throws {
@@ -298,12 +371,14 @@ final class LocalRustTerminalConnection: Sendable {
         case capabilities = 16, replayLaunch = 17, replayAttach = 18, resume = 19
         case permissionStatus = 22
         case setRestore = 21
+        case restartServer = 23
     }
 
     private enum Reply: UInt8 {
         case ready = 0x81, output, ended, control, controlRejected, checkpointBegin, checkpointChunk, geometry
         case capabilities, sequencedOutput, sequencedGeometry, replayEnd
         case permissionStatus = 0x90
+        case restartStatus = 0x8d
     }
 
     struct WorkspaceLaunch: Encodable, Sendable {
@@ -430,6 +505,25 @@ final class LocalRustTerminalConnection: Sendable {
             switch kind {
             case .permissionStatus: return ServerPermissionAnswer.decode(replyPayload: reply, for: permission)
             case .ended: return ServerPermissionAnswer.decode(replyPayload: Data(), for: permission, endedWith: reply)
+            default: throw LocalRustTerminalError.invalidMessage
+            }
+        }
+    }
+
+    /// Asks the session owner to restart itself and its shells. One request per connection: the
+    /// server answers with its state after applying the action and the caller disconnects.
+    func restartServer(action: ServerRestartAction, ownerPid: UInt32? = nil) async throws -> ServerRestartAnswer {
+        let payload = try ServerRestartAnswer.requestPayload(for: action, ownerPid: ownerPid)
+        return try await receive { connection in
+            try connection.send(.restartServer, bytes: payload)
+            let (kind, reply) = try connection.readFrame()
+            switch kind {
+            case .restartStatus:
+                do { return try ServerRestartAnswer.decode(replyPayload: reply) }
+                catch { throw LocalRustTerminalError.invalidMessage }
+            case .ended:
+                if let answer = ServerRestartAnswer.decode(endedWith: reply) { return answer }
+                throw Self.workspaceFailure(reply)
             default: throw LocalRustTerminalError.invalidMessage
             }
         }

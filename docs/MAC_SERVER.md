@@ -69,6 +69,14 @@ Homebrew activates Stable server releases against a recorded bundled-server base
 
 For a bundled workspace profile in a signed rehearsal, use the destination manager with `update-bundled --namespace "$workspace_profile" --current-app "$old_app" --source-app "$new_app"`. The workspace profile is the directory ending in `myterm/rust-terminal/workspaces`. Both apps must pass the production signature and notarization checks.
 
+## Restart the server
+
+"Restart Server" in MyTerm restarts the whole server, the session owner included, so a new owner picks up the current launch settings such as its priority. Updates still replace only the frontend.
+
+By default the server waits until no agent is working or waiting for input. While it waits, MyTerm shows how many agents it is waiting for, and you can choose Restart Now or Cancel. When the restart starts, the owner saves every pane, sends each shell a hangup, gives them 10 seconds to exit, and stops whatever is still running. The server then comes back through its service manager, and the panes and agent conversations return as described below. Other programs a pane was running, such as a dev server or an editor, aren't restarted. Their panes come back as fresh shells in the same folder.
+
+The server runs the restart itself, so a client on another device can request it. See [ADR 0002](adr/0002-restart-replaces-the-session-owner.md). A server that predates this restarts only its frontend.
+
 ## After a restart
 
 A restart ends every shell, and the session owner with them. The owner keeps each pane's launch settings in a private file in the instance's own state directory (`MYTERM_RESTORE_DIRECTORY`), so the next owner starts those shells again in their folders before any client connects. The file holds only harmless environment variables, never credentials, and is written with a fresh private temporary file and an atomic rename. A desktop install starts its server when MyTerm opens, or at login for an installation set to start at login. Closing a pane while the server is down leaves a marker in the restore directory that the next owner reads before restoring anything, and a recorded stop that the app sends on its next connection. Specs an earlier build saved beside the socket are moved to the durable directory the first time the owner starts with it.

@@ -5,6 +5,7 @@ mod frontend;
 mod handoff;
 mod permissions;
 mod relay_ingress;
+mod restart;
 mod restore;
 mod server;
 mod session;
@@ -12,6 +13,7 @@ mod socket;
 
 use authentication::ClientAuthentication;
 use direct::DirectListener;
+use restart::{Exit, FrontendRestart};
 #[cfg(test)]
 use server::Server;
 use session::Shell;
@@ -30,7 +32,9 @@ mod restore_tests;
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Exit::Finished) => ExitCode::SUCCESS,
+        Ok(Exit::RestartRequested) => ExitCode::from(restart::RESTART_EXIT_CODE),
+        Ok(Exit::Reloading) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("MyTerm local terminal: {error}");
             ExitCode::FAILURE
@@ -38,23 +42,27 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> io::Result<()> {
+fn finished(result: io::Result<()>) -> io::Result<Exit> {
+    result.map(|()| Exit::Finished)
+}
+
+fn run() -> io::Result<Exit> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let second = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--service-capabilities")) && second.is_none()
     {
-        return writeln!(
+        return finished(writeln!(
             io::stdout().lock(),
             "session-owner-v{}",
             handoff::OWNER_PROTOCOL
-        );
+        ));
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--activation-capabilities"))
         && second.is_none()
     {
         frontend::preflight()?;
-        return writeln!(io::stdout().lock(), "frontend-preflight-v1");
+        return finished(writeln!(io::stdout().lock(), "frontend-preflight-v1"));
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--activation-probe")) {
         let socket = second.filter(|_| args.next().is_none()).ok_or_else(|| {
@@ -67,11 +75,11 @@ fn run() -> io::Result<()> {
         let pid = handoff::probe_owner(Path::new(&socket), |stream| {
             authentication.authenticate_server(stream)
         })?;
-        return writeln!(
+        return finished(writeln!(
             io::stdout().lock(),
             "session-owner-v{} {pid}",
             handoff::OWNER_PROTOCOL
-        );
+        ));
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--permission-request")) {
         let name = second
@@ -83,7 +91,7 @@ fn run() -> io::Result<()> {
                     "Usage: myterm-server --permission-request <permission>",
                 )
             })?;
-        return permissions::run_request(&name);
+        return finished(permissions::run_request(&name));
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());
@@ -99,13 +107,15 @@ fn run() -> io::Result<()> {
             if let (Some(directory), Some(pin), Some(name), Some(relay_access), None) =
                 (directory, pin, name, relay_access, args.next())
             {
-                return myterm_server::enrollment::command::provision(
-                    &PathBuf::from(directory),
-                    pin,
-                    name,
-                    relay_access,
-                )
-                .map_err(io::Error::other);
+                return finished(
+                    myterm_server::enrollment::command::provision(
+                        &PathBuf::from(directory),
+                        pin,
+                        name,
+                        relay_access,
+                    )
+                    .map_err(io::Error::other),
+                );
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -113,8 +123,10 @@ fn run() -> io::Result<()> {
             ));
         }
         if let (Some(operation), Some(directory), None) = (operation, directory, args.next()) {
-            return myterm_server::enrollment::command::run(&operation, &PathBuf::from(directory))
-                .map_err(io::Error::other);
+            return finished(
+                myterm_server::enrollment::command::run(&operation, &PathBuf::from(directory))
+                    .map_err(io::Error::other),
+            );
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -164,10 +176,16 @@ fn run() -> io::Result<()> {
         let idle_grace = std::env::var_os("MYTERM_SESSION_OWNER_RETIRE_WHEN_IDLE")
             .is_some_and(|value| value == "1")
             .then_some(Duration::from_secs(30));
+        // An owner a frontend started inherits the frontend's job name but is not a job itself.
+        let service = idle_grace
+            .is_none()
+            .then(|| restart::Launchd::from_environment(reload_log(&path)))
+            .flatten();
         handoff::run_owner(
             &path,
             Shell::for_user()?,
             idle_grace,
+            service.as_ref().map(|service| service as &dyn restart::ServiceRestarter),
             |stream| {
                 authentication.authenticate_server(stream)?;
                 socket::peer_pid(stream)
@@ -175,8 +193,6 @@ fn run() -> io::Result<()> {
             stopping,
         )
     } else {
-        let externally_managed = std::env::var_os("MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER")
-            .is_some_and(|value| value == "1");
         let direct = direct_config.and_then(|(address, certificate, key, credential)| {
             match DirectListener::bind(address, &certificate, &key, &credential) {
                 Ok(listener) => Some(listener),
@@ -200,14 +216,20 @@ fn run() -> io::Result<()> {
         });
         handoff::run_frontend_with_relay(
             &path,
-            (!externally_managed).then_some(|| start_owner(&path)),
+            Some(|| start_owner(&path)),
             |stream| authentication.authenticate_server(stream),
             |stream| authentication.authenticate(stream),
             direct,
             relay,
+            FrontendRestart::from_environment(reload_log(&path)),
             stopping,
         )
     }
+}
+
+/// Where the helper that reloads the service writes when the service has no log of its own.
+fn reload_log(socket: &Path) -> PathBuf {
+    socket.with_file_name("restart-reload.log")
 }
 
 fn usage() -> io::Error {

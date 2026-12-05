@@ -5,7 +5,10 @@ use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+use std::os::unix::{
+    ffi::{OsStrExt, OsStringExt},
+    process::CommandExt,
+};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -462,22 +465,65 @@ impl Shell {
             });
         }
         let child = command.spawn()?;
-        Ok(Session { master, child })
+        Ok(Session {
+            master,
+            child,
+            image: None,
+            image_taken: false,
+        })
     }
 }
 
 pub struct Session {
     pub master: File,
     pub child: Child,
+    /// The program the shell runs once it is up. An agent started with `exec` replaces the shell
+    /// in its process, and keeps its group, so the process looks the same from outside but this
+    /// differs.
+    image: Option<PathBuf>,
+    image_taken: bool,
 }
 
 impl Session {
     pub fn begin_stop(self) -> StoppingShell {
-        let Session { master, child } = self;
+        self.begin_stop_with_grace(SHELL_STOP_GRACE)
+    }
+
+    /// Note which program the shell runs. Called when the shell announces its first prompt, not
+    /// at launch: some shells start as one program and settle into another, and a startup file
+    /// may `exec` something else before any output. A shell that never announces a prompt has no
+    /// baseline, and is judged by the terminal's foreground group alone.
+    pub fn settle_image(&mut self) {
+        if !self.image_taken {
+            self.image_taken = true;
+            self.image = executable_path(self.child.id() as libc::pid_t);
+        }
+    }
+
+    /// Whether the shell's process now runs another program than the one it started as.
+    pub fn image_changed(&self) -> bool {
+        match (&self.image, executable_path(self.child.id() as libc::pid_t)) {
+            (Some(started), Some(now)) => *started != now,
+            _ => false,
+        }
+    }
+
+    /// Like `begin_stop`, but waits `grace` for the shell to leave before it is killed.
+    pub fn begin_stop_with_grace(self, grace: Duration) -> StoppingShell {
+        let Session { master, child, .. } = self;
         // Closing the controlling PTY hangs up its foreground job, which can use
         // a different group from the shell. Signal only the shell's own group.
         drop(master);
-        StoppingShell::new(child)
+        StoppingShell::new(child, grace, None)
+    }
+
+    /// Like `begin_stop_with_grace`, but hangs up and then kills every process of the shell's
+    /// session. Background jobs have groups of their own, so signalling the shell's group leaves
+    /// them running past a restart.
+    pub fn begin_session_stop(self, grace: Duration, table: &SessionTable) -> StoppingShell {
+        let Session { master, child, .. } = self;
+        drop(master);
+        StoppingShell::new(child, grace, Some(table))
     }
 
     pub fn resize(&self, columns: u16, rows: u16) -> io::Result<()> {
@@ -502,17 +548,27 @@ impl Session {
     }
 }
 
+/// A shell that was hung up and has not left by now is killed.
+const SHELL_STOP_GRACE: Duration = Duration::from_millis(250);
+
 pub struct StoppingShell {
     child: Child,
     deadline: Instant,
     wait_error_logged: bool,
     kill_error_logged: bool,
     kill_sent: bool,
+    /// Every process in the shell's session is stopped, not only its group.
+    whole_session: bool,
+    child_gone: bool,
+    killed: usize,
+    /// Processes already signalled, so each is hung up once and counted once when killed.
+    hung_up: std::collections::HashSet<libc::pid_t>,
+    killed_pids: std::collections::HashSet<libc::pid_t>,
 }
 
 impl StoppingShell {
-    fn new(mut child: Child) -> Self {
-        let deadline = Instant::now() + Duration::from_millis(250);
+    fn new(mut child: Child, grace: Duration, session: Option<&SessionTable>) -> Self {
+        let deadline = Instant::now() + grace;
         let result = child.try_wait().and_then(|status| {
             if status.is_some() {
                 return Ok(());
@@ -522,12 +578,36 @@ impl StoppingShell {
         if let Err(error) = result {
             eprintln!("Could not hang up local terminal shell: {error}");
         }
-        Self {
+        let mut shell = Self {
             child,
             deadline,
             wait_error_logged: false,
             kill_error_logged: false,
             kill_sent: false,
+            whole_session: session.is_some(),
+            child_gone: false,
+            killed: 0,
+            hung_up: std::collections::HashSet::new(),
+            killed_pids: std::collections::HashSet::new(),
+        };
+        if let Some(table) = session {
+            shell.signal_session(table);
+        }
+        shell
+    }
+
+    /// How many processes had to be killed because they did not leave when hung up.
+    pub fn killed_count(&self) -> usize {
+        self.killed
+    }
+
+    /// Where a stop stands. A whole-session stop reads the process table it is given, so that
+    /// many shells cost one scan; any other stop waits for its shell alone.
+    pub fn advance(&mut self, table: &SessionTable) -> bool {
+        if self.whole_session {
+            self.session_reaped(table)
+        } else {
+            self.reaped()
         }
     }
 
@@ -554,7 +634,10 @@ impl StoppingShell {
                 .and_then(|group| signal_group(group, libc::SIGKILL))
                 .or_else(|_| self.child.kill());
             match result {
-                Ok(()) => self.kill_sent = true,
+                Ok(()) => {
+                    self.kill_sent = true;
+                    self.killed = 1;
+                }
                 Err(error) => {
                     if !self.kill_error_logged {
                         eprintln!(
@@ -569,6 +652,147 @@ impl StoppingShell {
         }
         false
     }
+}
+
+impl StoppingShell {
+    /// Done when the shell is reaped and nothing is left in its session. Until the grace period
+    /// ends, processes that appear are hung up; afterwards, every one still there is killed, on
+    /// each pass, since a job can start another as it dies.
+    fn session_reaped(&mut self, table: &SessionTable) -> bool {
+        if !self.child_gone {
+            match self.child.try_wait() {
+                Ok(Some(_)) => self.child_gone = true,
+                // The kernel no longer has a waitable child. Its PID can be reused.
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => self.child_gone = true,
+                Err(error) => {
+                    if !self.wait_error_logged {
+                        eprintln!(
+                            "Could not wait for local terminal shell {}: {error}",
+                            self.child.id()
+                        );
+                        self.wait_error_logged = true;
+                    }
+                    return false;
+                }
+                Ok(None) => {}
+            }
+        }
+        let session = self.child.id() as libc::pid_t;
+        if self.child_gone && table.members(session).is_empty() {
+            return true;
+        }
+        self.signal_session(table);
+        false
+    }
+
+    fn signal_session(&mut self, table: &SessionTable) {
+        let session = self.child.id() as libc::pid_t;
+        let escalate = Instant::now() >= self.deadline;
+        for &pid in table.members(session) {
+            if escalate {
+                if signal_member(pid, session, libc::SIGKILL) && self.killed_pids.insert(pid) {
+                    self.killed += 1;
+                }
+            } else if self.hung_up.insert(pid) {
+                signal_member(pid, session, libc::SIGHUP);
+            }
+        }
+        if escalate {
+            // The session id is the shell's pid, which stays unusable for a new process while
+            // anything still belongs to the session.
+            if let Err(error) = signal_group(session, libc::SIGKILL) {
+                if !self.kill_error_logged {
+                    eprintln!("Could not kill local terminal shell {session}: {error}");
+                    self.kill_error_logged = true;
+                }
+            }
+        }
+    }
+}
+
+/// Signal `pid` only while it still belongs to `session`, so a number that was reused by an
+/// unrelated process since the table was read is left alone.
+fn signal_member(pid: libc::pid_t, session: libc::pid_t, signal: libc::c_int) -> bool {
+    // SAFETY: getsid and kill take no pointers.
+    unsafe { libc::getsid(pid) == session && libc::kill(pid, signal) == 0 }
+}
+
+/// The processes of this machine grouped by session, read once for as many shells as need it.
+#[derive(Default)]
+pub struct SessionTable {
+    sessions: std::collections::HashMap<libc::pid_t, Vec<libc::pid_t>>,
+}
+
+impl SessionTable {
+    pub fn scan() -> Self {
+        let mut sessions: std::collections::HashMap<libc::pid_t, Vec<libc::pid_t>> =
+            std::collections::HashMap::new();
+        for pid in all_pids() {
+            // A process that left since the listing, or belongs to another account, has no
+            // session to report.
+            let session = unsafe { libc::getsid(pid) };
+            if session > 0 {
+                sessions.entry(session).or_default().push(pid);
+            }
+        }
+        Self { sessions }
+    }
+
+    fn members(&self, session: libc::pid_t) -> &[libc::pid_t] {
+        self.sessions.get(&session).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Every process id. A listing that fills the buffer may be cut short, so it is read again with
+/// room to spare until it fits.
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<libc::pid_t> {
+    // SAFETY: a null buffer only asks how many processes there are.
+    let wanted = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(mut capacity) = usize::try_from(wanted) else {
+        return Vec::new();
+    };
+    // Processes can start between the calls, so there is always room for more.
+    capacity += 64;
+    for _ in 0..8 {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let size = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>())
+            .unwrap_or(libc::c_int::MAX);
+        // SAFETY: the buffer is `size` bytes long.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if count < pids.len() {
+            pids.truncate(count);
+            pids.retain(|&pid| pid > 0);
+            return pids;
+        }
+        capacity *= 2;
+    }
+    eprintln!("The process list kept growing; some processes may be missing from it.");
+    Vec::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn all_pids() -> Vec<libc::pid_t> {
+    Vec::new()
+}
+
+/// The program a process runs, if the system will say.
+#[cfg(target_os = "macos")]
+fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
+    let mut buffer = vec![0u8; 4096];
+    // SAFETY: the buffer is as long as the size passed with it.
+    let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    buffer.truncate(length);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn executable_path(_pid: libc::pid_t) -> Option<PathBuf> {
+    None
 }
 
 fn shell_group(child: &Child) -> io::Result<libc::pid_t> {

@@ -142,3 +142,286 @@ fn the_file_limit_admits_a_full_server() -> io::Result<()> {
     assert!(server.can_admit(MAX_SESSIONS, MAX_CONNECTIONS));
     Ok(())
 }
+
+fn report(event: &str) -> Vec<u8> {
+    format!("\x1b]7337;agent=claude;event={event};session=abc\x1b\\").into_bytes()
+}
+
+#[test]
+fn the_scanner_reads_each_agent_event() {
+    for (event, state, busy) in [
+        ("working", AgentState::Working, true),
+        ("awaitingInput", AgentState::AwaitingInput, true),
+        ("awaiting_input", AgentState::AwaitingInput, true),
+        ("notification", AgentState::AwaitingInput, true),
+        ("finished", AgentState::Finished, false),
+        ("idle", AgentState::Finished, false),
+        ("ready", AgentState::Ready, false),
+        ("exited", AgentState::Exited, false),
+        ("session_end", AgentState::Exited, false),
+        ("WORKING", AgentState::Working, true),
+    ] {
+        let mut scanner = AgentActivityScanner::default();
+        scanner.observe(&report(event));
+        assert_eq!(scanner.state, Some(state), "{event}");
+        assert_eq!(scanner.is_busy(), busy, "{event}");
+    }
+}
+
+#[test]
+fn the_scanner_accepts_a_bell_terminator() {
+    let mut scanner = AgentActivityScanner::default();
+    scanner.observe(b"\x1b]7337;agent=codex;event=working\x07");
+    assert!(scanner.is_busy());
+}
+
+#[test]
+fn the_scanner_sees_a_report_split_at_any_byte() {
+    for terminator in [&b"\x1b\\"[..], &b"\x07"[..]] {
+        let mut whole = b"\x1b]7337;agent=claude;event=working;session=abc".to_vec();
+        whole.extend_from_slice(terminator);
+        for split in 0..=whole.len() {
+            let mut scanner = AgentActivityScanner::default();
+            scanner.observe(&whole[..split]);
+            scanner.observe(&whole[split..]);
+            assert_eq!(scanner.state, Some(AgentState::Working), "split at {split}");
+        }
+        let mut scanner = AgentActivityScanner::default();
+        for byte in &whole {
+            scanner.observe(std::slice::from_ref(byte));
+        }
+        assert_eq!(scanner.state, Some(AgentState::Working), "one byte at a time");
+    }
+}
+
+#[test]
+fn the_last_report_wins_and_other_output_is_ignored() {
+    let mut scanner = AgentActivityScanner::default();
+    let mut stream = b"prompt$ \x1b[31mred\x1b[0m \x1b]0;a title\x07".to_vec();
+    stream.extend(report("working"));
+    stream.extend_from_slice(b"more output\r\n\x1b]7338;token\x07");
+    scanner.observe(&stream);
+    assert_eq!(scanner.state, Some(AgentState::Working));
+    scanner.observe(&report("finished"));
+    assert_eq!(scanner.state, Some(AgentState::Finished));
+    assert!(!scanner.is_busy());
+}
+
+#[test]
+fn the_scanner_ignores_reports_it_cannot_trust() {
+    for bytes in [
+        &b"\x1b]7337;event=working\x07"[..],
+        b"\x1b]7337;agent=claude\x07",
+        b"\x1b]7337;agent=claude;event=dancing\x07",
+        b"\x1b]7337;agent=;event=working\x07",
+        b"\x1b]7337agent=claude;event=working\x07",
+        b"\x1b]73370;agent=claude;event=working\x07",
+        b"\x1b]7337;agent=claude;event=working",
+        b"\x1b]7337;agent=claude;event=working\x18\x07",
+        b"\x1b]7337;agent=claude;event=working\x1bX",
+        b"7337;agent=claude;event=working\x07",
+        b"\x1b]7337;agent=claude;event=working;\xff\x07",
+    ] {
+        let mut scanner = AgentActivityScanner::default();
+        scanner.observe(bytes);
+        assert_eq!(scanner.state, None, "{bytes:?}");
+    }
+}
+
+#[test]
+fn an_overlong_report_is_dropped_and_does_not_poison_the_next() {
+    let mut scanner = AgentActivityScanner::default();
+    let mut long = b"\x1b]7337;agent=claude;event=working;title64=".to_vec();
+    long.extend(vec![b'A'; AgentActivityScanner::MAX_PAYLOAD + 1]);
+    long.push(0x07);
+    scanner.observe(&long);
+    assert_eq!(scanner.state, None);
+    assert!(scanner.payload.is_empty(), "nothing is kept for a dropped report");
+    scanner.observe(&report("awaitingInput"));
+    assert_eq!(scanner.state, Some(AgentState::AwaitingInput));
+}
+
+#[test]
+fn a_new_sequence_inside_an_unfinished_one_starts_over() {
+    let mut scanner = AgentActivityScanner::default();
+    scanner.observe(b"\x1b]7337;agent=claude;event=fin");
+    scanner.observe(&report("working"));
+    assert_eq!(scanner.state, Some(AgentState::Working));
+}
+
+#[test]
+fn only_the_bound_client_may_ask_a_relay_to_restart_the_server() {
+    let client = [7; 16];
+    let request = |id: [u8; 16], body: &[u8]| [&id[..], body].concat();
+    let body = br#"{"action":"whenIdle"}"#;
+    assert!(valid_relay_request(RESTART_SERVER, &request(client, body), &client));
+    assert!(!valid_relay_request(RESTART_SERVER, &request([8; 16], body), &client));
+    assert!(!valid_relay_request(RESTART_SERVER, &request([0; 16], body), &[0; 16]));
+    assert!(!valid_relay_request(RESTART_SERVER, &client, &client), "no body");
+    assert!(!valid_relay_request(RESTART_SERVER, &[], &client));
+    assert!(!valid_relay_request(RESTART_SERVER, body, &client), "no id");
+}
+
+fn restart_server_request(
+    server: &mut Server,
+    socket: &mut UnixStream,
+    action: &str,
+) -> io::Result<serde_json::Value> {
+    send(
+        socket,
+        RESTART_SERVER,
+        &[&[0u8; 16][..], format!(r#"{{"action":"{action}"}}"#).as_bytes()].concat(),
+    )?;
+    server.step(100)?;
+    server.step(100)?;
+    let (kind, payload) = receive(socket)?;
+    assert_eq!(kind, RESTART_STATUS, "{}", String::from_utf8_lossy(&payload));
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+#[test]
+fn a_waiting_restart_is_committed_only_after_the_agents_have_stayed_idle() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let path = directory.0.join("s");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?;
+    let mut socket = UnixStream::connect(&path)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let status = restart_server_request(&mut server, &mut socket, "status")?;
+    assert_eq!(status["state"], "none");
+    assert_eq!(status["busy"], 0);
+    assert_eq!(status["ownerPid"], std::process::id());
+    assert!(status.get("error").is_none());
+
+    let mut socket = UnixStream::connect(&path)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let status = restart_server_request(&mut server, &mut socket, "whenIdle")?;
+    assert_eq!(status["state"], "waiting", "the request only records the intent");
+    assert!(!server.restart_due());
+    let asked = Instant::now();
+    while !server.restart_due() {
+        server.step(50)?;
+        assert!(asked.elapsed() < Duration::from_secs(5), "never became due");
+    }
+    assert!(asked.elapsed() >= Duration::from_millis(900), "{:?}", asked.elapsed());
+    Ok(())
+}
+
+#[test]
+fn a_due_restart_cannot_be_cancelled_and_repeats_change_nothing() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let path = directory.0.join("s");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?;
+    let mut socket = UnixStream::connect(&path)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let status = restart_server_request(&mut server, &mut socket, "now")?;
+    assert_eq!(status["state"], "restarting");
+    assert!(server.restart_due());
+    for action in ["cancel", "whenIdle", "status"] {
+        let mut socket = UnixStream::connect(&path)?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let status = restart_server_request(&mut server, &mut socket, action)?;
+        assert_eq!(status["state"], "restarting", "{action}");
+        assert!(server.restart_due());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_restart_that_cannot_save_is_withdrawn_before_any_shell_stops() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let directory = TestDirectory::new()?;
+    let state = directory.0.join("state");
+    std::fs::DirBuilder::new().mode(0o700).create(&state)?;
+    let mut server = Server::bind(&directory.0.join("s"), |_| Ok(()), Shell::for_test())?
+        .with_restore_store(state.join("restore.json"));
+    server.restore.as_mut().expect("a restore store").dirty = true;
+    server.restart = RestartPhase::Restarting;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500))?;
+    let saved = server.prepare_restart();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    assert!(saved.is_err());
+    assert!(!server.restart_due(), "the restart is withdrawn, not retried every pass");
+    let status = server.restart_status();
+    assert_eq!(status["state"], "none");
+    assert!(
+        status["error"].as_str().is_some_and(|error| error.ends_with('.')),
+        "the client is told why: {status}"
+    );
+    // Asking again clears the old reason.
+    let path = directory.0.join("s");
+    let mut socket = UnixStream::connect(&path)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let status = restart_server_request(&mut server, &mut socket, "whenIdle")?;
+    assert!(status.get("error").is_none(), "{status}");
+    Ok(())
+}
+
+#[test]
+fn a_request_for_another_owner_is_answered_without_acting() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let path = directory.0.join("s");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?;
+    let ask = |server: &mut Server, owner: u32, action: &str| -> io::Result<serde_json::Value> {
+        let mut socket = UnixStream::connect(&path)?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let body = format!(r#"{{"action":"{action}","ownerPid":{owner}}}"#);
+        send(&mut socket, RESTART_SERVER, &[&[0u8; 16][..], body.as_bytes()].concat())?;
+        server.step(100)?;
+        server.step(100)?;
+        let (kind, payload) = receive(&mut socket)?;
+        assert_eq!(kind, RESTART_STATUS, "{}", String::from_utf8_lossy(&payload));
+        Ok(serde_json::from_slice(&payload)?)
+    };
+    let other = std::process::id() + 1;
+    let status = ask(&mut server, other, "now")?;
+    assert_eq!(status["state"], "none");
+    assert_eq!(status["error"], "The local server already restarted.");
+    assert!(!server.restart_due());
+
+    let status = ask(&mut server, std::process::id(), "now")?;
+    assert_eq!(status["state"], "restarting");
+    assert!(status.get("error").is_none());
+    assert!(server.restart_due());
+    Ok(())
+}
+
+#[test]
+fn a_ready_report_never_ends_a_busy_state() {
+    for busy in ["working", "awaitingInput"] {
+        let mut scanner = AgentActivityScanner::default();
+        scanner.observe(&report(busy));
+        scanner.observe(&report("ready"));
+        assert!(scanner.is_busy(), "{busy} then ready");
+    }
+    let mut scanner = AgentActivityScanner::default();
+    scanner.observe(&report("ready"));
+    assert_eq!(scanner.state, Some(AgentState::Ready), "ready alone is idle");
+    scanner.observe(&report("working"));
+    scanner.observe(&report("finished"));
+    assert!(!scanner.is_busy());
+    scanner.observe(&report("ready"));
+    assert_eq!(scanner.state, Some(AgentState::Ready), "after a finished turn it is idle");
+    scanner.observe(&report("working"));
+    scanner.observe(&report("exited"));
+    assert!(!scanner.is_busy());
+}
+
+#[test]
+fn a_report_numbered_no_higher_than_the_last_is_ignored() {
+    let numbered = |event: &str, sequence: u64| {
+        format!("\x1b]7337;agent=claude;event={event};seq={sequence}\x07").into_bytes()
+    };
+    let mut scanner = AgentActivityScanner::default();
+    scanner.observe(&numbered("working", 5));
+    scanner.observe(&numbered("finished", 3));
+    assert!(scanner.is_busy(), "an older report arriving late");
+    scanner.observe(&numbered("finished", 5));
+    assert!(scanner.is_busy(), "the same report again");
+    scanner.observe(&numbered("finished", 6));
+    assert!(!scanner.is_busy());
+    // A report without a number is applied as it arrives, and a malformed number is not one.
+    scanner.observe(&report("working"));
+    assert!(scanner.is_busy());
+    scanner.observe(b"\x1b]7337;agent=claude;event=finished;seq=007\x07");
+    assert!(!scanner.is_busy());
+}

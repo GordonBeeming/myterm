@@ -835,13 +835,15 @@ final class AppModel {
     }
 
     func manageCurrentLocalServer(restart: Bool) {
-        guard updates.canManageLocalServer else { return }
+        guard restart ? updates.canRestartLocalServer : updates.canManageLocalServer else { return }
         if let updateWindow { updateWindow.makeKeyAndOrderFront(nil) }
         else { presentUpdateDialog() }
-        Task { @MainActor in
-            if restart { await updates.restartLocalServerFrontend() }
-            else { await updates.updateLocalServer() }
+        if restart {
+            // The dialog asks first: a restart stops every shell.
+            updates.beginLocalServerRestart()
+            return
         }
+        Task { @MainActor in await updates.updateLocalServer() }
     }
 
     func cancelAutomaticLegacyMove(forTab tabID: TabID) {

@@ -144,9 +144,10 @@ struct MyTermCommands: Commands {
         CommandMenu("Servers") {
             Menu("Local Server") {
                 Button("Check for Server Update…") { startup.model?.manageCurrentLocalServer(restart: false) }
+                    .disabled(startup.model?.updates.canManageLocalServer != true)
                 Button("Restart Server…") { startup.model?.manageCurrentLocalServer(restart: true) }
+                    .disabled(startup.model?.updates.canRestartLocalServer != true)
             }
-            .disabled(startup.model?.updates.canManageLocalServer != true)
         }
 
         CommandMenu("Workspace") {

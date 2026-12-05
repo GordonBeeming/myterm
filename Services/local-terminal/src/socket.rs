@@ -105,8 +105,14 @@ impl Reservation {
     }
 }
 
-impl Drop for Socket {
-    fn drop(&mut self) {
+impl Socket {
+    /// Remove the socket's name so that nothing can connect, and keep the lock so that no other
+    /// server takes the name before this one has finished.
+    pub fn withdraw(&self) {
+        self.remove_own_name();
+    }
+
+    fn remove_own_name(&self) {
         match fs::symlink_metadata(&self.path) {
             Ok(current)
                 if socket_identity(&current).is_ok_and(|identity| identity == self.identity) =>
@@ -122,6 +128,28 @@ impl Drop for Socket {
             }
         }
     }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.remove_own_name();
+    }
+}
+
+/// Whether a running server holds the lock of the socket at `path`.
+pub fn lock_is_held(path: &Path) -> bool {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let Ok(lock) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path)
+    else {
+        return false;
+    };
+    // SAFETY: the descriptor is the lock file this function just opened.
+    let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    result == -1 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
 
 fn clear_stale_socket(path: &Path, uid: u32, lock: &mut File) -> io::Result<()> {
