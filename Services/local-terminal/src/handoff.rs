@@ -541,6 +541,11 @@ fn restore_endpoint(owner_path: &Path) -> (PathBuf, Option<PathBuf>) {
     }
 }
 
+/// The owner's own endpoint for the public socket `path`, which names its lock and marker.
+pub(crate) fn owner_endpoint(path: &Path) -> io::Result<PathBuf> {
+    endpoint(path).map(|(owner, _)| owner)
+}
+
 fn endpoint(path: &Path) -> io::Result<(PathBuf, [u8; LEASE_HELLO_SIZE])> {
     if !path.is_absolute() {
         return Err(io::Error::new(

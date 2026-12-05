@@ -264,11 +264,32 @@ final class UpdateControllerTests: XCTestCase {
 
     private func restartController(
         restarter: FakeRestarter?, activation: UpdateController.ServerActivationRunner? = nil,
-        reconnectTimeout: Duration = .seconds(5)
+        reconnectTimeout: Duration = .seconds(5), legacyOwner: FakeLegacyOwner? = nil,
+        legacyTimeout: Duration = .seconds(5), legacyQuiet: Duration = .zero
     ) throws -> UpdateController {
         UpdateController(currentVersion: "0.68", releaseChannel: .stable, upgradeRoute: .releasePage,
             defaults: try defaults(), serverActivation: activation, serverRestarter: restarter,
+            legacyOwner: legacyOwner, legacyRestartTimeout: legacyTimeout, legacyQuietPeriod: legacyQuiet,
             restartPollInterval: .milliseconds(10), restartReconnectTimeout: reconnectTimeout)
+    }
+
+    /// An older server answers every restart request as unsupported, until its owner is replaced:
+    /// the new one answers the way a current server does.
+    private func olderServer(replacedBy owner: FakeLegacyOwner? = nil) -> FakeRestarter {
+        let restarter = FakeRestarter { _, _ in
+            if let owner, let pid = owner.replacementPid, !owner.retired.isEmpty {
+                return .status(.init(state: .none, busy: 0, ownerPid: pid))
+            }
+            return .unsupported
+        }
+        restarter.baseline = .success(.unsupported)
+        return restarter
+    }
+
+    private func legacyAttempt(_ updater: UpdateController) async throws -> Task<Void, Never> {
+        updater.beginLocalServerRestart()
+        try await waitUntil("the confirmation to finish looking") { !updater.serverRestartProbing }
+        return Task { await updater.confirmLocalServerRestart() }
     }
 
     private func waitUntil(_ description: String, _ condition: @MainActor () -> Bool) async throws {
@@ -742,6 +763,15 @@ final class UpdateControllerTests: XCTestCase {
         await flow.value
     }
 
+    private final class Instants: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: ContinuousClock.Instant?
+        var value: ContinuousClock.Instant? {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
     private final class Script: @unchecked Sendable {
         private let lock = NSLock()
         private var stage = 0
@@ -862,6 +892,277 @@ final class UpdateControllerTests: XCTestCase {
         // Interrupting the poll ends the attempt, which keeps the test from leaving it running.
         flow.cancel()
         await flow.value
+    }
+
+    // MARK: Legacy session owner
+
+    func testAnOlderOwnerWithAPidTakesTheLegacyPathAndSaysSoInTheConfirmation() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        var frontendRestarts = 0
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), activation: { request in
+            if case .restart = request { frontendRestarts += 1 }
+            return "frontend"
+        }, legacyOwner: owner)
+        updater.beginLocalServerRestart()
+        try await waitUntil("the confirmation to finish looking") { !updater.serverRestartProbing }
+        XCTAssertEqual(updater.serverRestartLegacyOwner?.pid, 100, "the confirmation uses the older-release wording")
+
+        await updater.confirmLocalServerRestart()
+
+        XCTAssertEqual(owner.retired, [100])
+        XCTAssertEqual(frontendRestarts, 0, "a frontend-only restart would leave the old owner and its priority")
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+        XCTAssertNil(updater.serverRestartLegacyOwner)
+    }
+
+    func testTheLegacyRestartWaitsForTheAppsOwnAgentCountBeforeRetiring() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner)
+        let blocking = Script()
+        blocking.current = 2
+        updater.agentBlockingCount = { blocking.current }
+        let flow = try await legacyAttempt(updater)
+
+        try await waitUntil("the waiting view") { updater.serverRestartPhase == .waiting(busy: 2) }
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(owner.retired, [], "an agent is still working")
+        blocking.current = 1
+        try await waitUntil("the count to update") { updater.serverRestartPhase == .waiting(busy: 1) }
+        blocking.current = 0
+        await flow.value
+
+        XCTAssertEqual(owner.retired, [100])
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testRestartNowRetiresTheLegacyOwnerWithoutWaitingForAgents() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let restarter = olderServer(replacedBy: owner)
+        let updater = try restartController(restarter: restarter, legacyOwner: owner)
+        updater.agentBlockingCount = { 3 }
+        let flow = try await legacyAttempt(updater)
+        try await waitUntil("the waiting view") { updater.serverRestartPhase == .waiting(busy: 3) }
+
+        await updater.restartLocalServerNow()
+        await flow.value
+
+        XCTAssertEqual(owner.retired, [100])
+        XCTAssertFalse(restarter.sent.contains(.now), "nothing is asked of a server that cannot be asked")
+    }
+
+    func testCancelDuringTheLegacyWaitRetiresNothing() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let restarter = olderServer(replacedBy: owner)
+        let updater = try restartController(restarter: restarter, legacyOwner: owner)
+        updater.agentBlockingCount = { 1 }
+        let flow = try await legacyAttempt(updater)
+        try await waitUntil("the waiting view") { updater.serverRestartPhase == .waiting(busy: 1) }
+
+        await updater.cancelLocalServerRestart()
+        await flow.value
+
+        XCTAssertEqual(owner.retired, [])
+        XCTAssertFalse(restarter.sent.contains(.cancel))
+        XCTAssertEqual(updater.serverUpdateStatus, "Restart cancelled. The local server is still running.")
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+    }
+
+    func testALegacyOwnerThatNeverChangesIsAFailureAfterTheBoundedWait() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: nil)
+        let updater = try restartController(restarter: olderServer(), legacyOwner: owner, legacyTimeout: .milliseconds(80))
+        let flow = try await legacyAttempt(updater)
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server restart: The local server did not restart within a minute.")
+    }
+
+    func testAFailedRetirementIsReportedAndNothingElseIsAssumed() async throws {
+        struct Refused: LocalizedError { var errorDescription: String? { "retire-owner exited with 1." } }
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        owner.retireError = Refused()
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner)
+        let flow = try await legacyAttempt(updater)
+        await flow.value
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server restart: Could not stop the old local server: retire-owner exited with 1.")
+    }
+
+    func testARetirementNamesTheOwnerThatWasWaitedOnByPidAndStartTime() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner)
+        let flow = try await legacyAttempt(updater)
+        await flow.value
+        XCTAssertEqual(owner.retiredIdentities, [LegacyOwner(pid: 100, startSeconds: 1_000)])
+    }
+
+    func testAnOwnerFoundAfterAnInconclusiveLookUpIsConfirmedAgainWithTheRightWording() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200, lookupFailures: 1)
+        var frontendRestarts = 0
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), activation: { request in
+            if case .restart = request { frontendRestarts += 1 }
+            return "frontend"
+        }, legacyOwner: owner)
+        let first = try await legacyAttempt(updater)
+        XCTAssertNil(updater.serverRestartLegacyOwner, "the confirmation showed the usual wording")
+        await first.value
+
+        XCTAssertEqual(updater.serverRestartPhase, .confirming, "consent to other wording does not cover retiring an owner")
+        XCTAssertEqual(updater.serverRestartLegacyOwner?.pid, 100)
+        XCTAssertEqual(owner.retired, [], "nothing is stopped before the person agrees to the legacy wording")
+        XCTAssertFalse(updater.serverActivationInFlight)
+
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(owner.retired, [100])
+        XCTAssertEqual(frontendRestarts, 0)
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testAFreshLookUpThatFindsNoOwnerStillFallsBackToTheFrontendRestartAfterALegacyConfirmation() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        var frontendRestarts = 0
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), activation: { request in
+            if case .restart = request { frontendRestarts += 1 }
+            return "frontend restarted"
+        }, legacyOwner: owner)
+        updater.beginLocalServerRestart()
+        try await waitUntil("the look") { !updater.serverRestartProbing }
+        XCTAssertEqual(updater.serverRestartLegacyOwner?.pid, 100)
+        owner.vanish()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(frontendRestarts, 1)
+        XCTAssertEqual(owner.retired, [])
+    }
+
+    func testADiscoveryThatKeepsFailingFailsTheAttemptInsteadOfFallingBack() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200, lookupFailures: 2)
+        var frontendRestarts = 0
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), activation: { request in
+            if case .restart = request { frontendRestarts += 1 }
+            return "frontend"
+        }, legacyOwner: owner)
+        let flow = try await legacyAttempt(updater)
+        await flow.value
+        XCTAssertEqual(frontendRestarts, 0, "only a look that succeeds and finds no owner may fall back")
+        XCTAssertEqual(updater.serverUpdateStatus,
+                       "Local server restart: Could not find the local server's session owner: The process table could not be read.")
+    }
+
+    func testAnIdleCountMustHoldForTheQuietPeriodBeforeTheOwnerIsRetired() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner,
+                                            legacyQuiet: .milliseconds(150))
+        let samples = Script()
+        samples.current = 0
+        updater.agentBlockingCount = { samples.current }
+        let flow = try await legacyAttempt(updater)
+
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(owner.retired, [], "a report that is only missing must not count as idle")
+        samples.current = 1
+        try await Task.sleep(for: .milliseconds(60))
+        samples.current = 0
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(owner.retired, [], "a busy sample restarts the quiet period")
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+    }
+
+    func testABlipBetweenPollsRestartsTheQuietPeriod() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner,
+                                            legacyQuiet: .milliseconds(150))
+        let lastBlocker = Instants()
+        updater.agentBlockingCount = { 0 }
+        updater.blockerChangedAt = { lastBlocker.value }
+        let flow = try await legacyAttempt(updater)
+
+        try await Task.sleep(for: .milliseconds(100))
+        lastBlocker.value = .now
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(owner.retired, [], "an agent that was busy between two samples still restarts the wait")
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+    }
+
+    func testABlockerThatAppearsWhileTheReleaseIsBeingPreparedReturnsToTheWait() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner,
+                                            legacyQuiet: .milliseconds(40))
+        let count = Script()
+        let appeared = Script()
+        updater.agentBlockingCount = { count.current }
+        owner.duringPrepare = {
+            if appeared.current == 0 {
+                appeared.current = 1
+                count.current = 1
+            }
+        }
+        let flow = try await legacyAttempt(updater)
+
+        try await waitUntil("the wait to resume") { updater.serverRestartPhase == .waiting(busy: 1) }
+        XCTAssertEqual(owner.retired, [], "the owner is not stopped on a readiness check that is out of date")
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(owner.retired, [])
+        count.current = 0
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+        XCTAssertEqual(owner.prepares, 1, "the prepared command is kept for the next attempt to stop")
+    }
+
+    func testRestartNowStillExecutesAfterPreparationWhateverAppearedMeanwhile() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner)
+        updater.agentBlockingCount = { 2 }
+        let flow = try await legacyAttempt(updater)
+        try await waitUntil("the wait") { updater.serverRestartPhase == .waiting(busy: 2) }
+        await updater.restartLocalServerNow()
+        await flow.value
+        XCTAssertEqual(owner.retired, [100])
+    }
+
+    func testANewOwnerIsNotSuccessUntilThePublicSocketAnswersAsIt() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let answering = Script()
+        let restarter = FakeRestarter { _, _ in
+            answering.current == 0 ? .unsupported : .status(.init(state: .none, busy: 0, ownerPid: 200))
+        }
+        restarter.baseline = .success(.unsupported)
+        let updater = try restartController(restarter: restarter, legacyOwner: owner)
+        let flow = try await legacyAttempt(updater)
+
+        try await waitUntil("the old owner to be retired") { !owner.retired.isEmpty }
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(updater.serverRestartPhase, .restarting, "a running owner behind a silent socket is not a restarted server")
+        answering.current = 1
+        await flow.value
+        XCTAssertEqual(updater.serverUpdateStatus, "The local server restarted. Panes and agents resume as they reconnect.")
+    }
+
+    func testAnOwnerThatBecomesUsableAfterTheDeadlineIsATimeout() async throws {
+        let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let restarter = FakeRestarter { _, _ in
+            guard !owner.retired.isEmpty else { return .unsupported }
+            try await Task.sleep(for: .milliseconds(150))
+            return .status(.init(state: .none, busy: 0, ownerPid: 200))
+        }
+        restarter.baseline = .success(.unsupported)
+        let updater = try restartController(restarter: restarter, legacyOwner: owner, legacyTimeout: .milliseconds(60))
+        let flow = try await legacyAttempt(updater)
+        await flow.value
+        XCTAssertEqual(updater.serverUpdateStatus, "Local server restart: The local server did not restart within a minute.")
+    }
+
+    func testAnOlderServerWithNoKnownOwnerFallsBackToTheFrontendRestart() async throws {
+        let owner = FakeLegacyOwner(pid: nil, replacement: nil)
+        var frontendRestarts = 0
+        let updater = try restartController(restarter: olderServer(), activation: { request in
+            if case .restart = request { frontendRestarts += 1 }
+            return "frontend restarted"
+        }, legacyOwner: owner)
+        let flow = try await legacyAttempt(updater)
+        await flow.value
+        XCTAssertEqual(frontendRestarts, 1)
+        XCTAssertEqual(owner.retired, [])
+        XCTAssertEqual(updater.serverUpdateStatus, "frontend restarted")
     }
 
     func testADoubleClickSendsOneRequest() async throws {
@@ -1400,5 +1701,54 @@ private final class FakeRestarter: ServerRestarting, @unchecked Sendable {
         if let phase = await observe?() { lock.withLock { phases.append(phase) } }
         if let flag = await observeReconnecting?() { lock.withLock { reconnecting.append(flag) } }
         return try await handler(action, call)
+    }
+}
+
+private final class FakeLegacyOwner: LegacyOwnerRestarting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: LegacyOwner?
+    let replacementPid: UInt32?
+    private var retiredOwners: [LegacyOwner] = []
+    private var lookupFailures: Int
+    private var lookupCount = 0
+    private var prepareCount = 0
+    var retireError: (any Error)?
+    /// Runs while the release is being verified, as a slow verification lets the world change.
+    var duringPrepare: (@Sendable () -> Void)?
+
+    init(pid: UInt32?, replacement: UInt32?, lookupFailures: Int = 0) {
+        current = pid.map { LegacyOwner(pid: $0, startSeconds: 1_000) }
+        replacementPid = replacement
+        self.lookupFailures = lookupFailures
+    }
+
+    var retired: [UInt32] { lock.withLock { retiredOwners.map(\.pid) } }
+    var retiredIdentities: [LegacyOwner] { lock.withLock { retiredOwners } }
+    var lookups: Int { lock.withLock { lookupCount } }
+    var prepares: Int { lock.withLock { prepareCount } }
+    func vanish() { lock.withLock { current = nil } }
+
+    func owner() async throws -> LegacyOwner? {
+        struct Unreadable: LocalizedError { var errorDescription: String? { "The process table could not be read." } }
+        return try lock.withLock {
+            lookupCount += 1
+            if lookupFailures > 0 {
+                lookupFailures -= 1
+                throw Unreadable()
+            }
+            return current
+        }
+    }
+
+    func prepareRetirement(of owner: LegacyOwner) async throws -> LegacyRetirement {
+        lock.withLock { prepareCount += 1 }
+        duringPrepare?()
+        return LegacyRetirement { [self] in
+            if let retireError { throw retireError }
+            lock.withLock {
+                retiredOwners.append(owner)
+                if let replacementPid { current = LegacyOwner(pid: replacementPid, startSeconds: 2_000) }
+            }
+        }
     }
 }

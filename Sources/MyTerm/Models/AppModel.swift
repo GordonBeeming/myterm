@@ -82,7 +82,21 @@ final class AppModel {
     var browserFindRequest: BrowserFindRequest?
     /// What each tab's agent is doing. A tab with nothing to say is simply absent.
     /// Runtime only: an indicator that survived a relaunch would point at work the user has moved on from.
-    var agentAttention: [TabID: AgentActivity] = [:]
+    var agentAttention: [TabID: AgentActivity] = [:] {
+        didSet {
+            func blocks(_ activity: AgentActivity?) -> Bool { activity == .working || activity == .awaitingInput }
+            if agentAttention.contains(where: { blocks($0.value) && !blocks(oldValue[$0.key]) }) {
+                noteLegacyRestartBlocker()
+            }
+        }
+    }
+    /// When something last started to hold a restart up: an agent becoming busy, or a pane starting
+    /// to connect. Samples can miss a busy moment that falls between them, this cannot.
+    private(set) var legacyRestartBlockerChangedAt: ContinuousClock.Instant?
+
+    private func noteLegacyRestartBlocker() {
+        legacyRestartBlockerChangedAt = .now
+    }
     /// Tabs whose finished turn the workspace row has already shown. The tab keeps its own marker;
     /// only the row stops counting it.
     var rowAcknowledgedFinishedTabs: Set<TabID> = []
@@ -174,6 +188,10 @@ final class AppModel {
     var errorDescription: String?
     /// A terminal's own problem, shown on its pane rather than over whichever workspace is open.
     private(set) var terminalNotices: [TerminalSessionID: TerminalPaneNotice] = [:]
+    /// How long a pane may be reconnecting before it says so. A restart brings panes back within
+    /// moments, and a notice that appears and vanishes reads as a fault.
+    var reconnectNoticeDelay: Duration = .seconds(5)
+    private var reconnectNoticeTasks: [TerminalSessionID: Task<Void, Never>] = [:]
     var isSystemPoweringOff = false
     @ObservationIgnored var powerOffResetTask: Task<Void, Never>?
     /// Panes whose shell was stopped rather than exiting. Their conversations wait for the next
@@ -839,6 +857,9 @@ final class AppModel {
         if let updateWindow { updateWindow.makeKeyAndOrderFront(nil) }
         else { presentUpdateDialog() }
         if restart {
+            // An owner that cannot restart itself is waited on with the app's own agent state.
+            updates.agentBlockingCount = { [weak self] in self?.legacyRestartBlockingCount ?? 0 }
+            updates.blockerChangedAt = { [weak self] in self?.legacyRestartBlockerChangedAt }
             // The dialog asks first: a restart stops every shell.
             updates.beginLocalServerRestart()
             return
@@ -2834,6 +2855,7 @@ final class AppModel {
         do {
             // A helper must never outlive an app crash before its pane identity reaches disk.
             try store.flush()
+            noteLegacyRestartBlocker()
             #if DEBUG || MYTERM_RUST_WORKSPACES
             if startOnCurrentLocalServer {
                 guard let localProcess = process as? SwiftTermTerminalSession else {
@@ -3047,6 +3069,7 @@ final class AppModel {
             }
             open(url, in: workspaceID, besideTabID: tabID, paneID: tab.paneID)
         case .failed(let error):
+            cancelReconnectNotice(sessionID: sessionID)
             presentTerminalNotice(error.localizedDescription, kind: .error, sessionID: sessionID)
             companionHost.sessionEnded(
                 sessionID: sessionID,
@@ -3056,13 +3079,15 @@ final class AppModel {
                 message: error.localizedDescription
             )
         case .transportAttached:
+            cancelReconnectNotice(sessionID: sessionID)
             if terminalNotices[sessionID]?.kind == .reconnecting { dismissTerminalNotice(sessionID: sessionID) }
             guard let remote = terminalSessions[sessionID] as? any TerminalRemoteSession else { return }
             companionHost.observe(session: remote, workspaceID: workspaceID, groupID: tabGroupID,
                                   tabID: tabID, sessionID: sessionID)
             companionHost.workspaceDidChange()
         case .transportInterrupted(let message):
-            presentTerminalNotice(message, kind: .reconnecting, sessionID: sessionID)
+            noteLegacyRestartBlocker()
+            scheduleReconnectNotice(message, sessionID: sessionID)
         case .idleShellStarted:
             guard liveAgentTabs[tabID] == nil else { return }
             forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
@@ -3084,6 +3109,7 @@ final class AppModel {
         case .initialCommandSentAfterDelay:
             dismissTerminalNotice(sessionID: sessionID)
         case .processTerminated(let exitCode):
+            cancelReconnectNotice(sessionID: sessionID)
             if let exitCode, exitCode != 0 {
                 presentTerminalNotice("Terminal exited with status \(exitCode).", kind: .error, sessionID: sessionID)
             }
@@ -3368,6 +3394,7 @@ final class AppModel {
             .notice("Stopping terminal \(sessionID.rawValue.uuidString.lowercased(), privacy: .public): \(reason.rawValue, privacy: .public)")
         terminalSnapshotTasks.removeValue(forKey: sessionID)?.cancel()
         terminalNotices.removeValue(forKey: sessionID)
+        cancelReconnectNotice(sessionID: sessionID)
         stoppedShellSessions.remove(sessionID)
         guard let process = terminalSessions.removeValue(forKey: sessionID) else {
             let directory = terminalContinuityDirectory
@@ -4203,6 +4230,24 @@ final class AppModel {
 
     func presentTerminalNotice(_ message: String, kind: TerminalPaneNotice.Kind, sessionID: TerminalSessionID) {
         terminalNotices[sessionID] = TerminalPaneNotice(message: message, kind: kind)
+    }
+
+    private func scheduleReconnectNotice(_ message: String, sessionID: TerminalSessionID) {
+        cancelReconnectNotice(sessionID: sessionID)
+        let delay = reconnectNoticeDelay
+        reconnectNoticeTasks[sessionID] = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) }
+            catch { return }
+            // The pane may have come back, ended or been removed while this waited.
+            guard let self, !Task.isCancelled else { return }
+            self.reconnectNoticeTasks.removeValue(forKey: sessionID)
+            guard let process = self.terminalSessions[sessionID], !process.isTransportAttached else { return }
+            self.presentTerminalNotice(message, kind: .reconnecting, sessionID: sessionID)
+        }
+    }
+
+    private func cancelReconnectNotice(sessionID: TerminalSessionID) {
+        reconnectNoticeTasks.removeValue(forKey: sessionID)?.cancel()
     }
 
     func dismissTerminalNotice(sessionID: TerminalSessionID) {

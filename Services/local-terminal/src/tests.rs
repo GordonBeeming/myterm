@@ -1824,6 +1824,41 @@ fn handoff_process_fixture() -> io::Result<()> {
     }
     install_shutdown_handler()?;
     let stopping = || STOPPING.load(Ordering::Relaxed);
+    if role == "reloading-frontend" {
+        // A frontend as the app runs it: it reloads itself when its owner is retired, and starts
+        // an owner when it finds none. A peer of zero accepts whichever owner it started.
+        let directory = path.parent().unwrap().to_path_buf();
+        let exit = handoff::run_frontend_with_relay(
+            &path,
+            Some(|| {
+                let child = HandoffProcess::command("owner", &path, app)?.spawn()?;
+                fs::write(directory.join("replacement-owner.pid"), child.id().to_string())
+            }),
+            |stream| {
+                if peer != 0 && socket::peer_pid(stream)? != peer {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+            |stream| {
+                if socket::peer_pid(stream)? != app {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+            None,
+            None,
+            crate::restart::FrontendRestart {
+                external_owner: false,
+                service: Some(Box::new(ReloadRecorder(directory.join("reloaded")))),
+            },
+            stopping,
+        )?;
+        if exit == crate::restart::Exit::RestartRequested {
+            std::process::exit(i32::from(crate::restart::RESTART_EXIT_CODE));
+        }
+        return Ok(());
+    }
     if role == "owner" || role == "idle-retiring-owner" {
         handoff::run_owner(
             &path,
@@ -2225,3 +2260,263 @@ fn write_direct_fixture_ready(
 
 #[path = "relay_session_tests.rs"]
 mod relay_session_tests;
+
+struct ReloadRecorder(PathBuf);
+
+impl crate::restart::ServiceRestarter for ReloadRecorder {
+    fn restart(&self) -> io::Result<()> {
+        fs::write(&self.0, b"reloaded")
+    }
+}
+
+/// Describes a process the way the server's own program would look, whatever it really is.
+struct Described {
+    program: &'static str,
+    public: PathBuf,
+    started: u64,
+    arguments: Option<Vec<std::ffi::OsString>>,
+}
+
+impl Described {
+    fn new(program: &'static str, public: &std::path::Path, started: u64) -> Self {
+        Self { program, public: public.to_owned(), started, arguments: None }
+    }
+}
+
+impl crate::retire::Processes for Described {
+    fn user(&self, _pid: u32) -> io::Result<u32> {
+        Ok(unsafe { libc::geteuid() })
+    }
+
+    fn started(&self, _pid: u32) -> io::Result<u64> {
+        Ok(self.started)
+    }
+
+    fn executable(&self, _pid: u32) -> io::Result<PathBuf> {
+        Ok(PathBuf::from("/Applications/MyTerm.app").join(self.program))
+    }
+
+    fn arguments(&self, _pid: u32) -> io::Result<Vec<std::ffi::OsString>> {
+        Ok(self.arguments.clone().unwrap_or_else(|| {
+            vec![
+                self.program.into(),
+                "session-owner".into(),
+                self.public.clone().into(),
+            ]
+        }))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn started_at(pid: u32) -> u64 {
+    use crate::retire::Processes;
+    crate::retire::System.started(pid).expect("the start time of a running process")
+}
+
+fn terminate(pid: u32) {
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+}
+
+fn refused(result: io::Result<()>, reason: &str) {
+    let error = result.expect_err("the retirement must be refused");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_this_instances_owner_can_be_retired() -> io::Result<()> {
+    use crate::retire::retire;
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner_path = handoff::owner_endpoint(&path)?;
+    let mut owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let frontend = HandoffProcess::start("frontend", &path, owner.id())?;
+    let _client = owner_connected_client(&frontend, &path)?;
+    let began = started_at(owner.id());
+    let described = |program| Described::new(program, &path, began);
+
+    // Another program of the account, judged by the system's own account of it.
+    let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+    refused(
+        retire(&path, other.id(), started_at(other.id()), &crate::retire::System),
+        "it is not the server program",
+    );
+    // Not a name an owner's program has had.
+    refused(retire(&path, owner.id(), began, &described("something-else")), "it is not the server program");
+    // The right process by a number that is no longer the one that was seen.
+    refused(
+        retire(&path, owner.id(), began + 1, &described("myterm-server")),
+        "not the process that was seen starting",
+    );
+    // Arguments are matched by position, not by presence.
+    let public: std::ffi::OsString = path.clone().into();
+    for arguments in [
+        vec!["myterm-server".into(), "session-owner".into(), namespace.0.join("another").into()],
+        vec!["myterm-server".into(), public.clone(), "session-owner".into()],
+        vec!["myterm-server".into(), "session-owner".into(), public.clone(), "--extra".into()],
+        vec!["session-owner".into(), public.clone()],
+        vec!["myterm-server".into(), path.clone().into()],
+    ] {
+        let mut wrong = described("myterm-server");
+        wrong.arguments = Some(arguments);
+        refused(retire(&path, owner.id(), began, &wrong), "it does not serve this socket");
+    }
+    // Looks right, but no owner holds this instance's lock.
+    let other_path = namespace.0.join("unused");
+    refused(
+        retire(&other_path, other.id(), 7, &Described::new("myterm-server", &other_path, 7)),
+        "owner lock is not held",
+    );
+    // Numbers that are never an owner's.
+    for pid in [0, 1, std::process::id()] {
+        refused(retire(&path, pid, began, &described("myterm-server")), "its number is not an owner's");
+    }
+    other.kill()?;
+    other.wait()?;
+
+    assert_eq!(
+        crate::restart::previous_owner(&owner_path),
+        crate::restart::PreviousOwner::NotRestarting,
+        "a refusal leaves no marker"
+    );
+    assert!(owner.child.try_wait()?.is_none(), "and stops nothing");
+    Ok(())
+}
+
+fn wait_for_owner_lock(path: &std::path::Path) -> io::Result<()> {
+    let owner_path = handoff::owner_endpoint(path)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !socket::lock_is_held(&owner_path) {
+        assert!(std::time::Instant::now() < deadline, "the owner never took its lock");
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_name_an_owner_has_had_is_accepted() -> io::Result<()> {
+    use crate::retire::retire;
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let _owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    wait_for_owner_lock(&path)?;
+    let mut gone = std::process::Command::new("/usr/bin/true").spawn()?;
+    gone.wait()?;
+    for program in ["myterm-server", "MyTerm Terminal Server", "myterm-local-terminal"] {
+        // The process described has left, so only the checks before the signal can refuse it.
+        retire(&path, gone.id(), 9, &Described::new(program, &path, 9))
+            .unwrap_or_else(|error| panic!("{program} was refused: {error}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retirement_of_an_owner_that_left_after_the_marker_succeeds_and_keeps_it() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner_path = handoff::owner_endpoint(&path)?;
+    let _owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    wait_for_owner_lock(&path)?;
+    let mut gone = std::process::Command::new("/usr/bin/true").spawn()?;
+    let pid = gone.id();
+    gone.wait()?;
+    let described = Described::new("myterm-server", &path, 5);
+    for _ in 0..2 {
+        crate::retire::retire(&path, pid, 5, &described)?;
+        assert!(
+            crate::restart::marker_is_from(&owner_path, pid),
+            "the marker of the retirement that stopped it must stand"
+        );
+    }
+    Ok(())
+}
+
+fn owner_connected_client(frontend: &HandoffProcess, path: &std::path::Path) -> io::Result<UnixStream> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match UnixStream::connect(path) {
+            Ok(client) => {
+                client.set_read_timeout(Some(Duration::from_secs(10)))?;
+                return Ok(client);
+            }
+            Err(error) if std::time::Instant::now() < deadline => {
+                let _ = (error, frontend.id());
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn restart_status(path: &std::path::Path) -> io::Result<serde_json::Value> {
+    let mut client = owner_connected_client_at(path)?;
+    send(
+        &mut client,
+        23,
+        &[&[0u8; 16][..], br#"{"action":"status"}"#].concat(),
+    )?;
+    let (kind, payload) = receive(&mut client)?;
+    assert_eq!(kind, 0x8d, "{}", String::from_utf8_lossy(&payload));
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+fn owner_connected_client_at(path: &std::path::Path) -> io::Result<UnixStream> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match UnixStream::connect(path) {
+            Ok(client) => {
+                client.set_read_timeout(Some(Duration::from_secs(10)))?;
+                return Ok(client);
+            }
+            Err(error) if std::time::Instant::now() < deadline => {
+                let _ = error;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_owner_retired_from_outside_is_replaced_by_the_frontend_that_outlives_it() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner_path = handoff::owner_endpoint(&path)?;
+    let mut owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut first = HandoffProcess::start("reloading-frontend", &path, owner.id())?;
+    // The owner is up and leased to the frontend once a client is answered through it.
+    assert_eq!(restart_status(&path)?["ownerPid"], owner.id());
+
+    // The owner knows nothing of restarts: it exits cleanly on SIGTERM and writes no marker.
+    let described = Described::new("myterm-server", &path, started_at(owner.id()));
+    crate::retire::retire(&path, owner.id(), described.started, &described)?;
+    assert!(owner.child.wait()?.success());
+
+    // The frontend that had its lease reloads itself, because the marker names that owner.
+    assert!(first.child.wait()?.success());
+    assert!(namespace.0.join("reloaded").exists());
+    assert_eq!(
+        crate::restart::previous_owner(&owner_path),
+        crate::restart::PreviousOwner::Gone
+    );
+
+    // The frontend that takes its place finds no owner and a marker of one that has left.
+    let mut second = HandoffProcess::start("reloading-frontend", &path, 0)?;
+    let status = restart_status(&path)?;
+    let replacement: u32 = fs::read_to_string(namespace.0.join("replacement-owner.pid"))?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)?;
+    assert_eq!(status["ownerPid"], replacement);
+    assert_ne!(replacement, owner.id());
+    assert_eq!(
+        crate::restart::previous_owner(&owner_path),
+        crate::restart::PreviousOwner::NotRestarting,
+        "the marker is spent once the replacement answers"
+    );
+    assert!(second.child.try_wait()?.is_none());
+    terminate(replacement);
+    Ok(())
+}

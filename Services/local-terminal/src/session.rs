@@ -781,7 +781,7 @@ fn all_pids() -> Vec<libc::pid_t> {
 
 /// The program a process runs, if the system will say.
 #[cfg(target_os = "macos")]
-fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
+pub(crate) fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
     let mut buffer = vec![0u8; 4096];
     // SAFETY: the buffer is as long as the size passed with it.
     let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
@@ -791,7 +791,7 @@ fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn executable_path(_pid: libc::pid_t) -> Option<PathBuf> {
+pub(crate) fn executable_path(_pid: libc::pid_t) -> Option<PathBuf> {
     None
 }
 

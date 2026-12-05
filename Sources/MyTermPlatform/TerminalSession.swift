@@ -14,6 +14,9 @@ public protocol TerminalEngine: AnyObject {
 public protocol TerminalProcessSession: AnyObject {
     var isRunning: Bool { get }
     var isStarting: Bool { get }
+    /// Whether the pane is connected to what runs its shell. False while a pane that was connected
+    /// is getting back to it.
+    var isTransportAttached: Bool { get }
     var survivesApplicationTermination: Bool { get }
     var activeForegroundProcessName: String? { get }
     /// The sign-in of the Claude Code running in this terminal, read from the process. Nil when no
@@ -128,6 +131,7 @@ public protocol TerminalRemoteSession: TerminalProcessSession {
 
 public extension TerminalProcessSession {
     var isStarting: Bool { false }
+    var isTransportAttached: Bool { true }
     var survivesApplicationTermination: Bool { false }
     var activeForegroundProcessName: String? { nil }
     var foregroundClaudeConfiguration: ClaudeConfiguration? { nil }

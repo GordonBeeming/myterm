@@ -304,6 +304,13 @@ struct MacServerSupervisor {
         }
     }
 
+    /// What the release says about retiring a session owner. This is a separate command from
+    /// `--service-capabilities`, whose exact output every shipped release is checked against.
+    static func ownerRetireCapabilities(of server: URL, managedOwner: uid_t?) throws -> String {
+        let output = try runAsOwner(server, ["--owner-retire-capabilities"], managedOwner: managedOwner)
+        return String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func requireSessionOwner(_ server: URL, managedOwner: uid_t?) throws {
         let output: Data
         do {

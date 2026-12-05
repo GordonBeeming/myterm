@@ -125,13 +125,18 @@ struct UpdateDialog: View {
         case .confirming:
             VStack(alignment: .leading, spacing: 10) {
                 Label("Restart the local server?", systemImage: "arrow.clockwise.circle").font(.headline)
-                Text("Restarting stops every shell. Your panes and agents resume afterwards. The server first waits for agents that are working or waiting for input to finish.")
+                if updates.serverRestartLegacyOwner != nil {
+                    Text("This local server is from an older release. Restarting stops every shell; MyTerm reopens your panes and resumes agents itself.")
+                } else {
+                    Text("Restarting stops every shell. Your panes and agents resume afterwards. The server first waits for agents that are working or waiting for input to finish.")
+                }
                 HStack {
                     Spacer()
                     Button("Cancel") { updates.dismissLocalServerRestartConfirmation() }
                         .keyboardShortcut(.cancelAction)
                     Button("Restart Server") { Task { await updates.confirmLocalServerRestart() } }
                         .keyboardShortcut(.defaultAction)
+                        .disabled(updates.serverRestartProbing)
                 }
             }
         case .requesting:

@@ -53,6 +53,9 @@ final class UpdateController {
     typealias ServerActivationRunner = @MainActor (ServerActivationRequest) async throws -> String?
     private let serverActivation: ServerActivationRunner?
     private let serverRestarter: (any ServerRestarting)?
+    private let legacyOwner: (any LegacyOwnerRestarting)?
+    private let legacyRestartTimeout: Duration
+    private let legacyQuietPeriod: Duration
     private let restartPollInterval: Duration
     private let restartReconnectTimeout: Duration
     private(set) var serverActivationInFlight = false
@@ -93,6 +96,20 @@ final class UpdateController {
     /// Why the last Restart Now or Cancel failed, shown beside the wait it did not change. Kept apart
     /// from the status line, which the waiting view does not show.
     private(set) var serverRestartActionError: String?
+    /// How many agents are working or waiting for input, from the app's own state. A server that
+    /// predates restart requests cannot report this, so its restart waits on the app's count.
+    var agentBlockingCount: @MainActor () -> Int = { 0 }
+    /// When something last started to hold the restart up: an agent becoming busy, or a pane starting
+    /// to connect. A blocker that came and went between two samples still counts.
+    var blockerChangedAt: @MainActor () -> ContinuousClock.Instant? = { nil }
+    /// The pid of a session owner that cannot restart itself, once the confirmation has looked.
+    private(set) var serverRestartLegacyOwner: LegacyOwner?
+    /// The confirmation is still finding out whether the owner can restart itself.
+    private(set) var serverRestartProbing = false
+    private var serverRestartProbeToken = 0
+    /// This attempt restarts an owner that cannot be asked to, so Restart Now and Cancel act here.
+    private var serverRestartLegacyActive = false
+    private var serverRestartNowRequested = false
     /// Identifies one restart attempt. Every reply is checked against it after its await, so an
     /// answer that arrives after its attempt ended cannot act on the next one.
     private var serverRestartAttempt = 0
@@ -191,6 +208,9 @@ final class UpdateController {
         configurationDirectory: URL? = nil,
         serverActivation: ServerActivationRunner? = nil,
         serverRestarter: (any ServerRestarting)? = nil,
+        legacyOwner: (any LegacyOwnerRestarting)? = nil,
+        legacyRestartTimeout: Duration = .seconds(60),
+        legacyQuietPeriod: Duration = .seconds(3),
         restartPollInterval: Duration = .seconds(1),
         restartReconnectTimeout: Duration = .seconds(60)
     ) {
@@ -212,6 +232,9 @@ final class UpdateController {
         self.bundleURL = bundleURL
         self.serverActivation = serverActivation
         self.serverRestarter = serverRestarter
+        self.legacyOwner = legacyOwner
+        self.legacyRestartTimeout = legacyRestartTimeout
+        self.legacyQuietPeriod = legacyQuietPeriod
         self.restartPollInterval = restartPollInterval
         self.restartReconnectTimeout = restartReconnectTimeout
         self.configurationDirectory = configurationDirectory ?? FileManager.default.homeDirectoryForCurrentUser
@@ -580,16 +603,44 @@ final class UpdateController {
     func beginLocalServerRestart() {
         guard canRestartLocalServer else { return }
         serverRestartPhase = .confirming
+        serverRestartLegacyOwner = nil
+        serverRestartProbeToken += 1
+        guard let serverRestarter, let legacyOwner else {
+            serverRestartProbing = false
+            return
+        }
+        // The confirmation words a legacy owner's restart differently, so find out before it can be
+        // agreed to.
+        serverRestartProbing = true
+        let token = serverRestartProbeToken
+        Task { @MainActor [weak self] in
+            var owner: LegacyOwner?
+            do {
+                if case .unsupported = try await serverRestarter.send(.status) {
+                    owner = try await legacyOwner.owner()
+                }
+            } catch {
+                // Only the wording depends on this. The attempt looks again, and asks again if it
+                // finds an owner this wording did not describe.
+                owner = nil
+            }
+            guard let self, token == self.serverRestartProbeToken, self.serverRestartPhase == .confirming else { return }
+            self.serverRestartLegacyOwner = owner
+            self.serverRestartProbing = false
+        }
     }
 
     func dismissLocalServerRestartConfirmation() {
         guard serverRestartPhase == .confirming else { return }
+        serverRestartProbeToken += 1
+        serverRestartProbing = false
+        serverRestartLegacyOwner = nil
         serverRestartPhase = .idle
     }
 
     /// Asks the server to restart once its agents are idle, then follows it until it is back.
     func confirmLocalServerRestart() async {
-        guard serverRestartPhase == .confirming, canRestartLocalServer else { return }
+        guard serverRestartPhase == .confirming, !serverRestartProbing, canRestartLocalServer else { return }
         serverRestartPhase = .requesting
         await serverStartupRecovery?.value
         guard !serverActivationInFlight else {
@@ -605,16 +656,28 @@ final class UpdateController {
         serverRestartConcluded = nil
         serverRestartActionInFlight = false
         serverRestartActionError = nil
+        serverRestartNowRequested = false
+        serverRestartLegacyActive = false
         serverRestartAttempt += 1
         retryServerActivation = nil
         serverUpdateStatus = "Asking the local server to restart…"
         var outcome = await driveServerRestart()
+        serverRestartLegacyActive = false
         serverRestartAttempt += 1
         serverRestartActionError = nil
         serverRestartActionInFlight = false
         serverActivationInFlight = false
-        serverRestartPhase = .idle
         serverRestartReconnecting = false
+        if case .needsLegacyConfirmation(let owner) = outcome {
+            // The person agreed to different wording. Ask again with the right one before anything
+            // is stopped.
+            serverRestartLegacyOwner = owner
+            serverRestartPhase = .confirming
+            serverUpdateStatus = nil
+            return
+        }
+        serverRestartLegacyOwner = nil
+        serverRestartPhase = .idle
         if case .useFrontendRestart = outcome {
             // A server that predates restart requests can still have its frontend restarted by the
             // installed manager, as before.
@@ -634,7 +697,7 @@ final class UpdateController {
         case .failed(let reason):
             serverUpdateStatus = "Local server restart: \(reason)"
             if serverRestarter != nil, serverActivation != nil { retryServerActivation = .restart }
-        case .useFrontendRestart:
+        case .useFrontendRestart, .needsLegacyConfirmation:
             break
         }
     }
@@ -642,6 +705,10 @@ final class UpdateController {
     /// Skips the wait for busy agents. Idempotent on the server, so a repeat click is harmless. It
     /// names the owner that was waited on, so it cannot restart a server that already restarted.
     func restartLocalServerNow() async {
+        if serverRestartLegacyActive {
+            if case .waiting = serverRestartPhase { serverRestartNowRequested = true }
+            return
+        }
         guard case .waiting = serverRestartPhase, !serverRestartActionInFlight, let serverRestarter else { return }
         let attempt = serverRestartAttempt
         serverRestartActionInFlight = true
@@ -669,6 +736,11 @@ final class UpdateController {
         case .confirming:
             serverRestartPhase = .idle
         case .waiting:
+            if serverRestartLegacyActive {
+                serverRestartCancelled = true
+                serverRestartPhase = .idle
+                return
+            }
             guard !serverRestartActionInFlight, let serverRestarter else { return }
             let attempt = serverRestartAttempt
             serverRestartActionInFlight = true
@@ -737,6 +809,8 @@ final class UpdateController {
     private enum ServerRestartOutcome {
         case restarted, cancelled, noLongerPending
         case useFrontendRestart
+        /// An older owner was found that the confirmation did not describe.
+        case needsLegacyConfirmation(LegacyOwner)
         case failed(String)
     }
 
@@ -751,7 +825,17 @@ final class UpdateController {
         let baseline: ServerRestartStatus
         do {
             switch try await serverRestarter.send(.status) {
-            case .unsupported: return .useFrontendRestart
+            case .unsupported:
+                guard let legacyOwner else { return .useFrontendRestart }
+                // Always looked up afresh: what the confirmation found may be stale or may have been
+                // inconclusive, and only a lookup that succeeds and finds nothing may fall back.
+                let found: LegacyOwner?
+                do { found = try await legacyOwner.owner() }
+                catch { return .failed("Could not find the local server's session owner: \(error.localizedDescription)") }
+                guard let found else { return .useFrontendRestart }
+                // Consent given to the usual wording does not cover this restart.
+                if serverRestartLegacyOwner == nil { return .needsLegacyConfirmation(found) }
+                return await driveLegacyRestart(owner: found, via: legacyOwner)
             case .status(let status): baseline = status
             }
         } catch {
@@ -815,6 +899,87 @@ final class UpdateController {
                 serverRestartLostConnection = true
                 serverRestartReconnecting = true
             }
+        }
+    }
+
+    /// Restarts an owner that cannot be asked to: wait on the app's own agent state, retire the owner
+    /// with the selected release's command, then wait for a new owner that answers. The panes and
+    /// agents come back through the app's own reconnect and resume, since this owner saved nothing.
+    private func driveLegacyRestart(owner: LegacyOwner, via legacyOwner: any LegacyOwnerRestarting) async -> ServerRestartOutcome {
+        serverRestartOwner = owner.pid
+        serverRestartLegacyActive = true
+        let clock = ContinuousClock()
+        // Reports can be missing as well as zero, and a busy moment can fall between two samples, so
+        // nothing counts as idle until the count has been zero, with no blocker appearing, for a stretch.
+        var zeroSince: ContinuousClock.Instant?
+        var retirement: LegacyRetirement?
+        while true {
+            if serverRestartCancelled { return .cancelled }
+            let blocking = agentBlockingCount()
+            if serverRestartNowRequested { break }
+            if blocking == 0 {
+                let zero = zeroSince ?? clock.now
+                zeroSince = zero
+                let start = max(zero, blockerChangedAt() ?? zero)
+                if start.duration(to: clock.now) >= legacyQuietPeriod {
+                    // Verification takes time, so readiness is checked again once it is done.
+                    if retirement == nil {
+                        do { retirement = try await legacyOwner.prepareRetirement(of: owner) }
+                        catch { return .failed("Could not stop the old local server: \(error.localizedDescription)") }
+                    }
+                    if serverRestartCancelled { return .cancelled }
+                    if serverRestartNowRequested { break }
+                    let changed = blockerChangedAt()
+                    if agentBlockingCount() == 0, changed.map({ $0 <= start }) ?? true { break }
+                    zeroSince = nil
+                    continue
+                }
+            } else {
+                zeroSince = nil
+            }
+            serverRestartPhase = .waiting(busy: blocking)
+            do { try await Task.sleep(for: restartPollInterval) }
+            catch { return .failed("The restart was interrupted.") }
+        }
+        if serverRestartCancelled { return .cancelled }
+        serverRestartPhase = .restarting
+        serverRestartBegan = true
+        do {
+            let ready: LegacyRetirement
+            if let retirement { ready = retirement }
+            else { ready = try await legacyOwner.prepareRetirement(of: owner) }
+            try await ready.execute()
+        } catch { return .failed("Could not stop the old local server: \(error.localizedDescription)") }
+        let deadline = clock.now.advanced(by: legacyRestartTimeout)
+        var lastError: String?
+        repeat {
+            do { try await Task.sleep(for: restartPollInterval) }
+            catch { return .failed("The restart was interrupted.") }
+            var usable = false
+            do {
+                if let current = try await legacyOwner.owner(), current.pid != owner.pid {
+                    usable = await newOwnerAnswers(current.pid, lastError: &lastError)
+                }
+            } catch {
+                // Between the old owner leaving and the new one starting there is nothing to ask.
+                lastError = error.localizedDescription
+            }
+            // A result that arrives after the deadline is a timeout, not a success.
+            if usable, clock.now < deadline { return .restarted }
+        } while clock.now < deadline
+        return .failed("The local server did not restart within a minute.\(lastError.map { " \($0)" } ?? "")")
+    }
+
+    /// A new owner that is running is not yet a server that is usable: the public socket has to
+    /// answer, and agree on which owner it fronts.
+    private func newOwnerAnswers(_ pid: UInt32, lastError: inout String?) async -> Bool {
+        guard let serverRestarter else { return true }
+        do {
+            guard case .status(let status) = try await serverRestarter.send(.status) else { return false }
+            return status.ownerIdentity == nil || status.ownerIdentity == pid
+        } catch {
+            lastError = error.localizedDescription
+            return false
         }
     }
 

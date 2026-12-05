@@ -24,6 +24,12 @@ public final class SwiftTermTerminalEngine: TerminalEngine {
 public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, TerminalRemoteSession {
     public private(set) var isRunning = false
     public var isStarting: Bool { persistentStartTask != nil }
+    public var isTransportAttached: Bool {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        if rustWorkspace != nil { return rustConnection != nil }
+        #endif
+        return true
+    }
     public var survivesApplicationTermination: Bool {
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil { return isRunning && rustShellPID != nil }
@@ -158,6 +164,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private var rustReadTask: Task<Void, Never>?
     private var rustCheckpointAttached = false
     private var rustInputDeliveryUncertain = false
+    /// A restart drops every connection and the pane is back within moments, with its input intact
+    /// in practice. The notice is for a gap long enough that the person may have noticed it.
+    var reconnectNoticeGrace: Duration = RustReconnectGap.defaultGrace
+    private var rustReconnectGap = RustReconnectGap()
     private static let uncertainRustInputMessage = "Some input may not have reached this terminal before it disconnected. Check the shell before sending it again."
     private struct RustGeometry: Equatable {
         let columns: Int
@@ -833,6 +843,35 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
     }
 
+    private var connectionLabelTask: Task<Void, Never>?
+
+    /// A pane that is only getting back to its shell after a restart says nothing for the first few
+    /// seconds, as the app's own notice does, so a quick restart leaves no label to flash and vanish.
+    private func showRustConnectionPending(resuming: Bool) {
+        connectionLabelTask?.cancel()
+        connectionLabelTask = nil
+        // Whenever an outage is recorded, not only on a resume: a restart that brings the shell back
+        // as a new run reattaches fresh, and is the same quick restart.
+        let outage = rustReconnectGap.elapsed() != nil
+        guard let remaining = rustReconnectGap.labelDelay(grace: reconnectNoticeGrace) else {
+            terminal.setConnectionPending(true, reconnecting: resuming || outage)
+            return
+        }
+        connectionLabelTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: remaining) }
+            catch { return }
+            // The pane may have come back, or ended, while this waited.
+            guard let self, !Task.isCancelled, self.persistentStartTask != nil, !self.didTerminate else { return }
+            self.terminal.setConnectionPending(true, reconnecting: true)
+        }
+    }
+
+    private func hideRustConnectionPending() {
+        connectionLabelTask?.cancel()
+        connectionLabelTask = nil
+        terminal.setConnectionPending(false)
+    }
+
     private func startRustAttachment(selection: LocalRustWorkspaceBackend.Selection,
                                      launch: LocalRustTerminalConnection.WorkspaceLaunch? = nil,
                                      startupFailure: TerminalSessionFailure? = nil, runInitialCommand: Bool = false,
@@ -841,14 +880,14 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard let rustWorkspace else { return }
         pendingStartDisposition = .attach
         rustRecovery?.action = nil
-        terminal.setConnectionPending(true, reconnecting: resuming)
+        showRustConnectionPending(resuming: resuming)
         persistentStartTask = Task { @MainActor [self] in
             var lostSavedShell = false
             var attachFresh = false
             var retryAfterServerStart = false
             defer {
                 persistentStartTask = nil
-                terminal.setConnectionPending(false)
+                hideRustConnectionPending()
                 updateRustInputAvailability()
                 if pendingStartDisposition == .stop {
                     let observed = rustController
@@ -900,9 +939,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 publishRestoreCommand(runningNow: runNow)
                 applyRustController(attached.state.control)
                 onEvent?(.transportAttached)
+                let gapWasNoticeable = rustReconnectGap.reattached(grace: reconnectNoticeGrace)
                 if rustInputDeliveryUncertain {
                     rustInputDeliveryUncertain = false
-                    onEvent?(.runtimeNotice(Self.uncertainRustInputMessage))
+                    if gapWasNoticeable { onEvent?(.runtimeNotice(Self.uncertainRustInputMessage)) }
                 }
                 if let token = deferredRustStartupToken {
                     deferredRustStartupToken = nil
@@ -930,15 +970,17 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 if resuming && Self.canRetryRustAttachment(error, resuming: true) {
                     rustRecovery?.action = .reattach
                     let unavailable = LocalRustTerminalError.frontendUnavailable.localizedDescription
-                    let message = rustInputDeliveryUncertain ? unavailable + " " + Self.uncertainRustInputMessage : unavailable
-                    onEvent?(.transportInterrupted(message))
+                    // The input warning is given when the pane comes back, if the gap was long enough.
+                    onEvent?(.transportInterrupted(unavailable))
                     return
                 }
                 if resuming, case LocalRustTerminalError.replayGap = error, !automaticReattachAttempted {
                     // The server restarted and may have brought this shell back as a new run, which
                     // the old output cannot continue. Its current screen is one fresh attach away.
                     automaticReattachAttempted = true
-                    closeRustAttachment()
+                    // The fresh attach is the same outage, so its start and any unacknowledged
+                    // input are kept for the notice that follows it.
+                    closeRustAttachment(keepingOutage: true)
                     attachFresh = true
                     return
                 }
@@ -1141,6 +1183,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // The screen and Companion bridge remain on the same run. A write that lost
         // its connection is never moved to the replacement stream.
         if rustConnection?.disconnectWithUnacknowledgedInput() == true { rustInputDeliveryUncertain = true }
+        // The pane's own notice waits out a quick restart, so it is told once, as the outage
+        // starts, and decides for itself whether the pane stays away long enough to show it.
+        if rustReconnectGap.dropped() {
+            onEvent?(.transportInterrupted(LocalRustTerminalError.frontendUnavailable.localizedDescription))
+        }
         rustConnection = nil
         rustReadTask = nil
         rustRequestedGeometry = nil
@@ -1239,7 +1286,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func rustAttachmentFailed(_ error: Error) {
+        // The same gap rule applies as on a reattach: a blip is not worth a warning, an outage is.
         let uncertainInput = rustInputDeliveryUncertain
+            && rustReconnectGap.isNoticeable(grace: reconnectNoticeGrace, whenNeverDropped: true)
         closeRustAttachment()
         switch error {
         case LocalRustTerminalError.missingServer, LocalRustTerminalError.missingSession:
@@ -1255,8 +1304,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         onEvent?(.failed(TerminalSessionFailure(message: message)))
     }
 
-    private func closeRustAttachment() {
+    private func closeRustAttachment(keepingOutage: Bool = false) {
         stopWorkingDirectoryPolling()
+        connectionLabelTask?.cancel()
+        connectionLabelTask = nil
         rustConnection?.disconnect()
         rustConnection = nil
         rustReadTask?.cancel()
@@ -1267,7 +1318,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         rustAppliedSequence = nil
         deferredRustStartupToken = nil
         rustCheckpointAttached = false
-        rustInputDeliveryUncertain = false
+        if !keepingOutage {
+            rustInputDeliveryUncertain = false
+            rustReconnectGap = RustReconnectGap()
+        }
         rustRequestedGeometry = nil
         isRunning = false
         updateRustInputAvailability()
@@ -1916,6 +1970,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         guard !didTerminate else { return }
         didTerminate = true
         stopWorkingDirectoryPolling()
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        connectionLabelTask?.cancel()
+        connectionLabelTask = nil
+        #endif
         isRunning = false
         if let explanation {
             // A raw status would replace the host's account of who stopped the shell and why.
@@ -2663,5 +2721,48 @@ struct DeferredResume: Equatable {
         guard serverDeclined, shellIsReady, !blocked, !preempted, let command else { return nil }
         self.command = nil
         return command
+    }
+}
+
+
+/// When an attachment dropped, so a reattach can tell a blip from an outage.
+struct RustReconnectGap {
+    static let defaultGrace: Duration = .seconds(5)
+    private var droppedAt: ContinuousClock.Instant?
+    private let now: () -> ContinuousClock.Instant
+
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) { self.now = now }
+
+    /// Only the first drop counts: a retry that fails again is still the same outage.
+    /// - Returns: Whether this is the first drop of the outage.
+    @discardableResult
+    mutating func dropped() -> Bool {
+        guard droppedAt == nil else { return false }
+        droppedAt = now()
+        return true
+    }
+
+    /// How long the outage has lasted, or nil when no drop has been recorded.
+    func elapsed() -> Duration? { droppedAt.map { $0.duration(to: now()) } }
+
+    /// How much longer the pane's own label should wait before appearing, or nil to show it at once.
+    /// It waits whenever an outage has been recorded and is still inside the grace.
+    func labelDelay(grace: Duration) -> Duration? {
+        guard let elapsed = elapsed(), elapsed < grace else { return nil }
+        return grace - elapsed
+    }
+
+    /// Whether the outage so far is long enough to be worth telling the person about.
+    /// - Parameter whenNeverDropped: The answer when no drop was recorded, as for a pane that was
+    ///   never connected.
+    func isNoticeable(grace: Duration, whenNeverDropped: Bool) -> Bool {
+        elapsed().map { $0 >= grace } ?? whenNeverDropped
+    }
+
+    /// Returns whether the pane was away long enough to be worth telling the person about.
+    mutating func reattached(grace: Duration) -> Bool {
+        defer { droppedAt = nil }
+        guard let droppedAt else { return false }
+        return droppedAt.duration(to: now()) >= grace
     }
 }

@@ -64,6 +64,39 @@ public struct BundledMacServer: Sendable {
         return recovered
     }
 
+    /// How the app restarts a session owner that cannot restart itself.
+    public var legacyOwner: any LegacyOwnerRestarting {
+        let socket = (try? paths().publicSocket) ?? location.runtime.appendingPathComponent("terminal.sock")
+        return BundledLegacyOwner(
+            observe: { try activeOwner() },
+            prepare: { try verifiedRetirementExecutable() },
+            publicSocket: socket,
+            run: { executable, arguments in try ApplicationUpdate.run(executable.path, arguments, timeout: 15) })
+    }
+
+    /// The live session owner, if one is running.
+    func activeOwner() throws -> LegacyOwner? {
+        let paths = try paths()
+        let live = try activation(paths, forRestart: true, restarting: true).runtime.observe()
+        guard let owner = live.owner, let pid = UInt32(exactly: owner.pid) else { return nil }
+        return LegacyOwner(pid: pid, startSeconds: owner.startSeconds)
+    }
+
+    /// The selected release goes through the same verification a normal start uses before anything
+    /// of it runs, and must say it can retire an owner.
+    func verifiedRetirementExecutable() throws -> URL {
+        guard let generation = try selected() else {
+            throw MacServerError("No verified server release is selected to retire the old session owner.")
+        }
+        let paths = try paths()
+        try activation(paths).verify(generation)
+        let capabilities: String
+        do { capabilities = try MacServerSupervisor.ownerRetireCapabilities(of: generation.executable, managedOwner: nil) }
+        catch { throw MacServerError(BundledLegacyOwner.unsupportedRelease) }
+        try BundledLegacyOwner.requireRetireCapability(in: capabilities)
+        return generation.executable
+    }
+
     private func selected() throws -> MacServerActivation.Generation? {
         guard try MacServerFiles.exists(selection) else { return nil }
         let info = try MacServerFiles.check(selection, owner: getuid(), type: S_IFREG, forbidden: 0o077)

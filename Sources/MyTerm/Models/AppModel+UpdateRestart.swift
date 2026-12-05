@@ -34,6 +34,13 @@ extension AppModel {
         }.count
     }
 
+    /// What holds up restarting an owner that cannot report agent state itself: the agents the app
+    /// knows are busy, and every pane still connecting or replaying, whose state is not yet known.
+    var legacyRestartBlockingCount: Int {
+        let connecting = terminalSessions.values.filter { $0.isStarting || ($0.isRunning && !$0.isTransportAttached) }.count
+        return updateRestartBlockingAgentCount + connecting
+    }
+
     var updateRestartRecoveryWarning: String? {
         if !store.globalSettings.restoresAgentSessions {
             return "Agent session restoration is off. Enable it in Settings before scheduling a restart."
