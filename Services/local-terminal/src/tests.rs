@@ -1829,6 +1829,7 @@ fn handoff_process_fixture() -> io::Result<()> {
             &path,
             Shell::for_test(),
             (role == "idle-retiring-owner").then_some(Duration::from_millis(400)),
+            None,
             |stream| {
                 let pid = socket::peer_pid(stream)?;
                 if pid == peer {
@@ -1838,6 +1839,7 @@ fn handoff_process_fixture() -> io::Result<()> {
             },
             stopping,
         )
+        .map(|_| ())
     } else {
         let direct = if role == "direct-frontend" {
             let directory = path.parent().unwrap();
@@ -1886,7 +1888,7 @@ fn handoff_process_fixture() -> io::Result<()> {
             );
             return Ok(());
         }
-        result
+        result.map(|_| ())
     }
 }
 

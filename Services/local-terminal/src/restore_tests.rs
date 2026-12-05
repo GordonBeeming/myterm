@@ -1,5 +1,5 @@
 use crate::restore::RestoreTiming;
-use crate::server::Server;
+use crate::server::{RestartReport, Server};
 use crate::session::Shell;
 use crate::tests::{receive, send, TestDirectory};
 use std::fs;
@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,6 +27,9 @@ struct Owner {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     forget_allowed: Arc<AtomicBool>,
+    /// Set when the server was asked to restart and has stopped its shells, as the owner loop does
+    /// before it exits.
+    restarted: Arc<Mutex<Option<RestartReport>>>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -78,11 +81,22 @@ impl Owner {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let forget_allowed = Arc::new(AtomicBool::new(true));
-        let (stopping, forgetting) = (Arc::clone(&stop), Arc::clone(&forget_allowed));
+        let restarted = Arc::new(Mutex::new(None));
+        let (stopping, forgetting, outcome) = (
+            Arc::clone(&stop),
+            Arc::clone(&forget_allowed),
+            Arc::clone(&restarted),
+        );
         let worker = thread::spawn(move || {
             while !stopping.load(Ordering::Acquire) {
                 server.step_with_control(100, [None, None])?;
                 server.persist_restore_state(forgetting.load(Ordering::Acquire));
+                if server.restart_due() {
+                    server.prepare_restart()?;
+                    let report = server.stop_for_restart();
+                    *outcome.lock().map_err(|_| io::Error::other("poisoned"))? = Some(report);
+                    return Ok(());
+                }
             }
             Ok(())
         });
@@ -90,6 +104,7 @@ impl Owner {
             path,
             stop,
             forget_allowed,
+            restarted,
             worker: Some(worker),
         })
     }
@@ -98,6 +113,21 @@ impl Owner {
         let client = UnixStream::connect(&self.path)?;
         client.set_read_timeout(Some(Duration::from_secs(30)))?;
         Ok(client)
+    }
+
+    fn wait_for_restart(&self) -> RestartReport {
+        wait_for("the owner to restart", || {
+            self.restarted.lock().is_ok_and(|report| report.is_some())
+        });
+        self.restarted
+            .lock()
+            .expect("the restart report is readable")
+            .take()
+            .expect("the restart report was present")
+    }
+
+    fn restart_has_not_happened(&self) -> bool {
+        self.restarted.lock().is_ok_and(|report| report.is_none())
     }
 
     fn shut_down(&mut self) -> io::Result<()> {
@@ -1943,5 +1973,332 @@ fn a_revision_that_could_not_be_saved_does_not_make_later_ones_stale() -> io::Re
         b"Terminal restore saved"
     );
     assert!(stored(&store).contains("echo three"), "it was applied, not ignored as stale");
+    Ok(())
+}
+
+const RESTART_SERVER: u8 = 23;
+const RESTART_STATUS: u8 = 0x8d;
+
+fn restart_reply(owner: &Owner, client: &[u8], body: &str) -> io::Result<(u8, Vec<u8>)> {
+    let mut socket = owner.connect()?;
+    send(&mut socket, RESTART_SERVER, &[client, body.as_bytes()].concat())?;
+    receive(&mut socket)
+}
+
+/// The state and busy count the owner reports after `action`.
+fn restart_action(owner: &Owner, action: &str) -> io::Result<(String, u64)> {
+    let (kind, payload) = restart_reply(owner, &[0; 16], &format!(r#"{{"action":"{action}"}}"#))?;
+    assert_eq!(kind, RESTART_STATUS, "{}", String::from_utf8_lossy(&payload));
+    let status: serde_json::Value = serde_json::from_slice(&payload)?;
+    Ok((
+        status["state"].as_str().expect("a state").to_owned(),
+        status["busy"].as_u64().expect("a busy count"),
+    ))
+}
+
+/// Runs a foreground job that stands in for an agent: it announces itself, then prints an agent
+/// report for each line it is given. The shell is not in the foreground while it runs, which is
+/// what tells the owner an agent is really there.
+fn start_agent(terminal: &mut UnixStream) -> io::Result<()> {
+    start_agent_with(terminal, "sh -c")
+}
+
+/// `launcher` runs the job, `exec /bin/zsh -c` among them, which makes the shell's own process
+/// the agent.
+fn start_agent_with(terminal: &mut UnixStream, launcher: &str) -> io::Result<()> {
+    let job = "echo agent-$((1+1))-up; while read next; do printf \"\\033]7337;agent=claude;event=$next;session=abc\\007\"; echo reported-$((1+1))-$next; done";
+    send(terminal, 3, format!("{launcher} '{job}'\n").as_bytes())?;
+    read_until(terminal, "agent-2-up\r\n")?;
+    Ok(())
+}
+
+/// Has the agent report `event`, and returns once the owner has read it. Not for a report that
+/// makes the owner restart, which stops the shell before it can answer.
+fn report_agent(terminal: &mut UnixStream, event: &str) -> io::Result<()> {
+    send_agent_report(terminal, event)?;
+    read_until(terminal, &format!("reported-2-{event}\r\n"))?;
+    Ok(())
+}
+
+fn send_agent_report(terminal: &mut UnixStream, event: &str) -> io::Result<()> {
+    send(terminal, 3, format!("{event}\n").as_bytes())
+}
+
+fn busy_agents(owner: &Owner) -> u64 {
+    restart_action(owner, "status").map_or(0, |(_, busy)| busy)
+}
+
+#[test]
+fn a_status_request_counts_working_and_waiting_agents_and_changes_nothing() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
+    let mut terminal = launch(&owner, &directory.0)?;
+    start_agent(&mut terminal)?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
+    report_agent(&mut terminal, "working")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 1));
+    report_agent(&mut terminal, "awaitingInput")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 1));
+    report_agent(&mut terminal, "ready")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
+    report_agent(&mut terminal, "working")?;
+    report_agent(&mut terminal, "exited")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
+    assert!(owner.restart_has_not_happened());
+    Ok(())
+}
+
+#[test]
+fn an_agent_started_with_exec_is_busy_although_it_holds_the_shells_group() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    // /bin/sh runs as bash here, so zsh is a different program, so the shell's process visibly changes.
+    start_agent_with(&mut terminal, "exec /bin/zsh -c")?;
+    report_agent(&mut terminal, "working")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 1));
+    report_agent(&mut terminal, "finished")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
+    Ok(())
+}
+
+#[test]
+fn a_shell_that_never_announces_a_prompt_is_judged_by_the_foreground_rule_alone() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    // Without the startup integration there is no first prompt, so no baseline program to compare.
+    let mut terminal = launch_with(&owner, &directory.0, "/bin/sh", "")?;
+    start_agent_with(&mut terminal, "exec /bin/zsh -c")?;
+    report_agent(&mut terminal, "working")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
+    Ok(())
+}
+
+#[test]
+fn a_pane_whose_output_is_not_being_read_keeps_the_restart_waiting() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    // More output than the owner will queue for a client that is not reading, so the rest, which
+    // could hold a report that the agent started working, stays unread in the terminal.
+    send(&mut terminal, 3, b"yes | head -c 3000000\n")?;
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(restart_action(&owner, "whenIdle")?, ("waiting".into(), 0));
+    thread::sleep(Duration::from_millis(2000));
+    assert_eq!(restart_action(&owner, "status")?.0, "waiting");
+    assert!(owner.restart_has_not_happened());
+
+    terminal.set_read_timeout(Some(Duration::from_millis(400)))?;
+    while receive(&mut terminal).is_ok() {}
+    assert_eq!(owner.wait_for_restart().stopped, 1);
+    Ok(())
+}
+
+#[test]
+fn a_status_carries_the_owner_pid() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let (kind, payload) = restart_reply(&owner, &[0; 16], r#"{"action":"status"}"#)?;
+    assert_eq!(kind, RESTART_STATUS);
+    let status: serde_json::Value = serde_json::from_slice(&payload)?;
+    assert_eq!(status["ownerPid"], std::process::id());
+    assert!(status.get("error").is_none());
+    Ok(())
+}
+
+#[test]
+fn an_agent_that_was_killed_does_not_keep_the_restart_waiting() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    start_agent(&mut terminal)?;
+    report_agent(&mut terminal, "working")?;
+    assert_eq!(restart_action(&owner, "whenIdle")?, ("waiting".into(), 1));
+    // Interrupting the job leaves the last report as `working`, with the prompt back.
+    send(&mut terminal, 3, &[3])?;
+    wait_for("the shell to have its prompt back", || busy_agents(&owner) == 0);
+    let report = owner.wait_for_restart();
+    assert_eq!(report.stopped, 1);
+    Ok(())
+}
+
+#[test]
+fn a_restart_waits_for_a_working_agent_and_runs_when_it_finishes() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    start_agent(&mut terminal)?;
+    report_agent(&mut terminal, "working")?;
+
+    assert_eq!(restart_action(&owner, "whenIdle")?, ("waiting".into(), 1));
+    // A repeat leaves the pending restart alone.
+    assert_eq!(restart_action(&owner, "whenIdle")?, ("waiting".into(), 1));
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(restart_action(&owner, "status")?, ("waiting".into(), 1));
+    assert!(owner.restart_has_not_happened());
+
+    send_agent_report(&mut terminal, "finished")?;
+    let report = owner.wait_for_restart();
+    assert_eq!(report.stopped, 1);
+    assert_eq!(report.busy_agents, 0);
+    Ok(())
+}
+
+#[test]
+fn an_idle_restart_is_only_committed_after_the_agents_stay_idle() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let _terminal = launch(&owner, &directory.0)?;
+    let asked = Instant::now();
+    assert_eq!(restart_action(&owner, "whenIdle")?, ("waiting".into(), 0));
+    assert!(owner.restart_has_not_happened());
+    assert_eq!(owner.wait_for_restart().stopped, 1);
+    assert!(asked.elapsed() >= Duration::from_millis(900), "{:?}", asked.elapsed());
+    Ok(())
+}
+
+#[test]
+fn restart_now_does_not_wait_for_a_busy_agent() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    start_agent(&mut terminal)?;
+    report_agent(&mut terminal, "working")?;
+    assert_eq!(restart_action(&owner, "whenIdle")?, ("waiting".into(), 1));
+    assert_eq!(restart_action(&owner, "now")?, ("restarting".into(), 1));
+    let report = owner.wait_for_restart();
+    assert_eq!((report.busy_agents, report.stopped), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn cancel_clears_a_waiting_restart() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    start_agent(&mut terminal)?;
+    report_agent(&mut terminal, "working")?;
+    assert_eq!(restart_action(&owner, "whenIdle")?, ("waiting".into(), 1));
+    assert_eq!(restart_action(&owner, "cancel")?, ("none".into(), 1));
+    report_agent(&mut terminal, "finished")?;
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
+    assert!(owner.restart_has_not_happened());
+    // Nothing was pending, so cancelling again is harmless.
+    assert_eq!(restart_action(&owner, "cancel")?, ("none".into(), 0));
+    Ok(())
+}
+
+#[test]
+fn a_restart_ends_background_jobs_that_have_groups_of_their_own() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    // An interactive shell gives a background job its own process group, and the hangup to the
+    // shell's group does not reach it.
+    send(&mut terminal, 3, b"set +H\n")?;
+    send(&mut terminal, 3, b"sleep 200 & echo job-$((1+1))-$!-end$((1+1))\n")?;
+    let output = read_until(&mut terminal, "-end2\r\n")?;
+    let pid: libc::pid_t = output
+        .split("job-2-")
+        .nth(1)
+        .and_then(|rest| rest.split("-end2").next())
+        .and_then(|digits| digits.trim().parse().ok())
+        .expect("the background job's pid");
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the job is running");
+    assert_eq!(restart_action(&owner, "now")?.0, "restarting");
+    let report = owner.wait_for_restart();
+    assert_eq!(report.abandoned, 0);
+    let gone = unsafe { libc::kill(pid, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    assert!(gone, "the background job survived the restart");
+    Ok(())
+}
+
+#[test]
+fn a_restart_keeps_the_saved_panes_and_the_next_owner_restores_the_same_ids() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let work = directory.0.join("agent-folder");
+    fs::create_dir(&work)?;
+    {
+        let owner = Owner::start(&directory.0, "first", &store, false)?;
+        let _first = launch(&owner, &work)?;
+        let _second = launch_ids(&owner, &work, 81, 82)?;
+        assert_eq!(
+            set_restore(&owner, r#"{"command":"printf 'resumed-%s\\n' \"${PWD##*/}\""}"#)?,
+            b"Terminal restore saved"
+        );
+        wait_for("both panes to be saved", || {
+            stored(&store).contains(&"47".repeat(16)) && stored(&store).contains(&"51".repeat(16))
+        });
+        assert_eq!(restart_action(&owner, "now")?.0, "restarting");
+        let report = owner.wait_for_restart();
+        assert_eq!((report.stopped, report.forced, report.abandoned), (2, 0, 0));
+        // The shells are gone and nobody was told the panes ended, so both are still saved.
+        let saved = stored(&store);
+        assert!(saved.contains(&"47".repeat(16)) && saved.contains(&"51".repeat(16)), "{saved}");
+        assert!(saved.contains("resumed-"), "the agent resume command stays saved: {saved}");
+    }
+
+    let owner = Owner::start(&directory.0, "second", &store, true)?;
+    let mut terminal = attach(&owner)?;
+    expect_ready(&mut terminal)?;
+    read_until(&mut terminal, "resumed-agent-folder")?;
+    let mut other = owner.connect()?;
+    send(&mut other, VIEW_ATTACH, &[[81; 16], [82; 16]].concat())?;
+    expect_ready(&mut other)?;
+    Ok(())
+}
+
+#[test]
+fn a_shell_that_ignores_the_hangup_is_killed_after_the_grace_period() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let server = Server::bind(&directory.0.join("first"), |_| Ok(()), Shell::for_test())?
+        .with_restore_store(store.clone())
+        .with_run_directory(directory.0.clone())
+        .with_restore_timing(fast_timing())
+        .with_restart_grace(Duration::from_millis(300));
+    let owner = Owner::run(directory.0.join("first"), server, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    send(&mut terminal, 3, b"trap '' HUP; echo trapped; exec sleep 200\n")?;
+    read_until(&mut terminal, "trapped\r\n")?;
+    assert_eq!(restart_action(&owner, "now")?.0, "restarting");
+    let report = owner.wait_for_restart();
+    assert_eq!((report.stopped, report.forced, report.abandoned), (1, 1, 0));
+    Ok(())
+}
+
+#[test]
+fn bad_restart_requests_get_one_plain_sentence() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    for (client, body, sentence) in [
+        (&[0u8; 16][..], r#"{"action":"explode"}"#, "Unknown restart action"),
+        (&[0u8; 16][..], r#"{"action":"now","extra":1}"#, "Invalid restart request"),
+        (&[0u8; 16][..], "not json", "Invalid restart request"),
+        (&[0u8; 16][..], "", "Invalid restart request"),
+        (&[0u8; 4][..], r#"{"action":"now"}"#, "Invalid restart request"),
+    ] {
+        let (kind, payload) = restart_reply(&owner, client, body)?;
+        assert_eq!(kind, END);
+        assert_eq!(String::from_utf8_lossy(&payload), sentence, "{body}");
+    }
+    assert!(owner.restart_has_not_happened());
+    assert_eq!(busy_agents(&owner), 0);
     Ok(())
 }

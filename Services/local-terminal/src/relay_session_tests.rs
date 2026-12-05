@@ -447,8 +447,10 @@ impl Frontend {
                 |_| Ok(()),
                 None,
                 Some(ingress),
+                crate::restart::FrontendRestart::standalone(),
                 || stopping.load(Ordering::Acquire),
             )
+            .map(|_| ())
         });
         Self {
             stop,

@@ -1,5 +1,6 @@
 use crate::direct::{self, DirectListener, DirectStream, PendingDirect};
 use crate::relay_ingress::{RelayCandidate, RelayIngress, MAX_RELAY_PEERS};
+use crate::restart::Exit;
 use crate::server::{
     descriptor_budget, flush, send_rejection, valid_relay_request, HEADER_SIZE, MAX_CONNECTIONS,
     MAX_FRAME,
@@ -25,6 +26,8 @@ const DIRECT_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 // The updater waits five seconds for the previous frontend to leave.
 const RETIRE_DRAIN: Duration = Duration::from_secs(3);
 const RETIRE_QUIET: Duration = Duration::from_millis(200);
+/// How long, in all, the replies an owner left behind get to reach their clients.
+const OWNER_REPLY_DRAIN: Duration = Duration::from_secs(1);
 const FAILURE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
 pub fn preflight() -> io::Result<()> {
@@ -37,6 +40,7 @@ pub fn preflight() -> io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     public: Socket,
     lease: UnixStream,
@@ -44,8 +48,9 @@ pub fn run(
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
     mut direct: Option<DirectListener>,
     relay: Option<RelayIngress>,
+    owner_restarted: impl Fn() -> Option<Exit>,
     stopping: impl Fn() -> bool,
-) -> io::Result<()> {
+) -> io::Result<Exit> {
     let peers = PeerEvents::queue()?;
     let budget = descriptor_budget()?;
     let pending_limit = if direct.is_some() {
@@ -72,7 +77,7 @@ pub fn run(
             retire_at.get_or_insert(now + RETIRE_DRAIN);
         }
         if retire_at.is_some_and(|deadline| connections.is_empty() || now >= deadline) {
-            return Ok(());
+            return Ok(Exit::Finished);
         }
         let retiring = retire_at.is_some();
         if let Some(relay) = relay.as_ref().filter(|_| !retiring) {
@@ -138,6 +143,12 @@ pub fn run(
             return Err(error);
         }
         if readiness[0].revents & (FAILURE | libc::POLLIN) != 0 {
+            // An owner that answered and then left, as a restart does, has its answers already
+            // in the streams. They go to the clients before the connections are dropped.
+            drain_owner_replies(&mut connections, Instant::now() + OWNER_REPLY_DRAIN);
+            if let Some(exit) = owner_restarted() {
+                return Ok(exit);
+            }
             return Err(io::Error::other(
                 "Local terminal session owner disconnected",
             ));
@@ -304,6 +315,18 @@ pub fn run(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Pass on the replies the owner left behind, a step at a time to each connection in turn, so a
+/// client that does not read cannot take the time the others need.
+fn drain_owner_replies(connections: &mut BTreeMap<RawFd, Forwarder>, deadline: Instant) {
+    let mut pending: Vec<&mut Forwarder> = connections.values_mut().collect();
+    while !pending.is_empty() && Instant::now() < deadline {
+        pending.retain_mut(|proxy| !proxy.drain_step());
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -523,6 +546,34 @@ impl Forwarder {
             client_frame: FrameBoundary::default(),
             client_quiet_since: None,
         }
+    }
+
+    /// One non-blocking move of what the owner already wrote towards the client. True once there
+    /// is nothing more to move, or the client cannot take it.
+    fn drain_step(&mut self) -> bool {
+        if !self.client.is_authorized() {
+            return true;
+        }
+        if !self.owner_read_finished {
+            match read_into(&mut &self.owner, &mut self.to_client, |_| {}) {
+                Ok(ReadProgress::Pending) => {}
+                Ok(ReadProgress::Drained | ReadProgress::Closed) => self.owner_read_finished = true,
+                Err(error) => {
+                    eprintln!("Could not read the last replies of the owner: {error}");
+                    return true;
+                }
+            }
+        }
+        match flush_to_peer(&mut self.to_client, &mut self.client) {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(error) => {
+                eprintln!("Could not pass on the last replies of the owner: {error}");
+                return true;
+            }
+        }
+        // A TLS client can hold ciphertext it has not yet written, which is not delivered yet.
+        self.owner_read_finished && self.to_client.is_empty() && !self.client.wants_write()
     }
 
     fn has_buffered_input(&mut self) -> bool {
@@ -789,6 +840,49 @@ fn retryable(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A connection of the frontend with both of its far ends: the client's and the owner's.
+    fn proxy_with_ends() -> io::Result<(Forwarder, UnixStream, UnixStream)> {
+        let (client, client_end) = UnixStream::pair()?;
+        let (owner, owner_end) = UnixStream::pair()?;
+        for stream in [&client, &client_end, &owner, &owner_end] {
+            stream.set_nonblocking(true)?;
+        }
+        Ok((Forwarder::new(ClientStream::Local(client), owner), client_end, owner_end))
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_cannot_use_up_the_time_to_pass_on_the_last_replies() -> io::Result<()> {
+        let (mut stalled, stalled_client, mut stalled_owner) = proxy_with_ends()?;
+        let (healthy, mut healthy_client, mut healthy_owner) = proxy_with_ends()?;
+        // Fill the stalled client's socket until it takes no more, so its replies have nowhere to go.
+        let filler = [0u8; 4096];
+        loop {
+            match stalled.client.write(&filler) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        stalled_owner.write_all(b"stalled reply")?;
+        healthy_owner.write_all(b"healthy reply")?;
+        // The stalled connection comes first, so a drain that waits on it would starve the other.
+        let mut connections = BTreeMap::new();
+        connections.insert(1, stalled);
+        connections.insert(2, healthy);
+        let started = Instant::now();
+        drain_owner_replies(&mut connections, started + Duration::from_millis(400));
+
+        let mut received = [0u8; 13];
+        healthy_client.set_nonblocking(false)?;
+        healthy_client.set_read_timeout(Some(Duration::from_millis(100)))?;
+        std::io::Read::read_exact(&mut healthy_client, &mut received)?;
+        assert_eq!(&received, b"healthy reply");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The stalled client's end stays open and unread to the end, as a client that hung would.
+        drop(stalled_client);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the TLS certificate from script/test_rust_direct.sh"]
