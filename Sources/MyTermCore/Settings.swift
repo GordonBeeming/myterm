@@ -24,6 +24,14 @@ public enum TerminalLineEditingMode: String, Codable, CaseIterable, Equatable, H
     case vi
 }
 
+/// Settings keys an earlier build saved that this build reads past and drops on the next save.
+/// Keep every removed setting here: without it, an update that removes a setting cannot install,
+/// because the incoming app rejects a file holding a key it does not recognise.
+enum RetiredSettingsCodingKeys: String, CodingKey {
+    /// The companion browser always uses its own web view through the Mac now.
+    case companionBrowserMode
+}
+
 /// Where a web link opens when MyTerm is asked to show one.
 public enum WebLinkDestination: Codable, Equatable, Hashable, Sendable {
     case myterm
@@ -449,6 +457,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         decoder.recordKnownKeys(container.allKeys)
         let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
         decoder.recordKnownKeys(legacyContainer.allKeys)
+        decoder.recordRetiredKeys(try decoder.container(keyedBy: RetiredSettingsCodingKeys.self).allKeys)
         self.init(
             browserDataScope: (try? container.decode(BrowserDataScope.self, forKey: .browserDataScope)) ?? Self.legacy.browserDataScope,
             webLinkDestination: (try? container.decode(WebLinkDestination.self, forKey: .webLinkDestination)) ?? .myterm,
@@ -592,6 +601,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
         decoder.recordKnownKeys(container.allKeys)
         decoder.recordKnownKeys(legacyContainer.allKeys)
+        decoder.recordRetiredKeys(try decoder.container(keyedBy: RetiredSettingsCodingKeys.self).allKeys)
         browserDataScope = try? container.decodeIfPresent(BrowserDataScope.self, forKey: .browserDataScope)
         webLinkDestination = try? container.decodeIfPresent(WebLinkDestination.self, forKey: .webLinkDestination)
         webLinkRules = try? container.decodeIfPresent([WebLinkRule].self, forKey: .webLinkRules)

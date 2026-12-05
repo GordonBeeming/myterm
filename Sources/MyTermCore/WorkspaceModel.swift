@@ -1082,6 +1082,9 @@ internal final class RecoveryDecodingTracker: @unchecked Sendable {
     /// build; only this map lets the repair comparison tell that from a known key whose value the
     /// decoder discarded.
     private(set) var knownKeysByPath: [[String]: Set<String>] = [:]
+    /// Keys an earlier build wrote that this build drops on purpose. They are not from a newer
+    /// build, so a rollback check accepts them, and dropping them is not a repair.
+    private(set) var retiredKeysByPath: [[String]: Set<String>] = [:]
 
     func recordDroppedElement() {
         droppedElementCount += 1
@@ -1090,6 +1093,11 @@ internal final class RecoveryDecodingTracker: @unchecked Sendable {
     func recordKnownKeys<Key: CodingKey>(_ keys: [Key], at codingPath: [CodingKey]) {
         let path = codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }
         knownKeysByPath[path, default: []].formUnion(keys.map(\.stringValue))
+    }
+
+    func recordRetiredKeys<Key: CodingKey>(_ keys: [Key], at codingPath: [CodingKey]) {
+        let path = codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }
+        retiredKeysByPath[path, default: []].formUnion(keys.map(\.stringValue))
     }
 
     func recordIdentifierRepair() {
@@ -1106,6 +1114,12 @@ internal extension Decoder {
     /// knows reach the recovery tracker when one is loading.
     func recordKnownKeys<Key: CodingKey>(_ keys: [Key]) {
         (userInfo[.recoveryDecodingTracker] as? RecoveryDecodingTracker)?.recordKnownKeys(keys, at: codingPath)
+    }
+
+    /// A decoder that reads past a key an earlier build wrote calls this, so the key is neither
+    /// rejected as a newer build's field nor counted as a repair when it is dropped.
+    func recordRetiredKeys<Key: CodingKey>(_ keys: [Key]) {
+        (userInfo[.recoveryDecodingTracker] as? RecoveryDecodingTracker)?.recordRetiredKeys(keys, at: codingPath)
     }
 }
 
