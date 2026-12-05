@@ -22,49 +22,223 @@ struct SettingsView: View {
     @State private var grokHooks = AgentHooksController(target: .grok)
     @State private var installedBrowsers = ExternalBrowserCatalog.installedBrowsers()
 
-    @State private var section: SettingsSection = .general
+    @State private var history = SettingsHistory(.general)
+    @State private var searchText = ""
+    @FocusState private var isSearchFocused: Bool
+    @State private var selectedResultID: SettingsSearchEntry.ID?
+    @State private var scrollRequest: ScrollRequest?
+    @State private var highlightedCard: String?
     @State private var scopeWorkspaceID: WorkspaceID?
     @State private var scopeFolderID: WorkspaceFolderID?
     @State private var showingProductionRelayRequirement = false
 
+    private var section: SettingsSection { history.current }
+
+    /// Asks the detail column to scroll to a card, or to the top when `card` is nil. The token
+    /// makes a second request for the same card scroll again.
+    private struct ScrollRequest: Equatable {
+        let card: String?
+        let token = UUID()
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Settings")
-                    .font(Theme.Font.ui(13, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 12)
-                ForEach(SettingsSection.allCases) { item in
-                    Button { section = item } label: {
-                        Label(item.rawValue, systemImage: item.symbol)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .frame(height: 32)
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 300)
+                .toolbar(removing: .sidebarToggle)
+        } detail: {
+            detail
+        }
+        .onChange(of: searchText) { _, _ in selectedResultID = nil }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                ControlGroup {
+                    Button { navigateInHistory { $0.goBack() } } label: {
+                        Label("Back", systemImage: "chevron.left")
                     }
-                    .buttonStyle(SettingsSelectableButtonStyle(isSelected: section == item, cornerRadius: 8))
-                    .keyboardShortcut(KeyEquivalent(Character(String(item.index + 1))), modifiers: .command)
-                    .accessibilityLabel("\(item.rawValue) settings")
-                    .accessibilityAddTraits(section == item ? .isSelected : [])
+                    .disabled(!history.canGoBack)
+                    .keyboardShortcut("[", modifiers: .command)
+                    .help("Back")
+
+                    Button { navigateInHistory { $0.goForward() } } label: {
+                        Label("Forward", systemImage: "chevron.right")
+                    }
+                    .disabled(!history.canGoForward)
+                    .keyboardShortcut("]", modifiers: .command)
+                    .help("Forward")
                 }
-                Spacer()
+                .controlGroupStyle(.navigation)
             }
-            .padding(12)
-            .frame(width: 216)
-            .background(Theme.sidebarGround)
-            .focusable()
-            // Focus is only here so the arrow keys move between sections; the selected row already
-            // shows where you are, so the ring the column would draw is noise.
-            .focusEffectDisabled()
-            .onMoveCommand { direction in
-                let offset = direction == .up ? -1 : direction == .down ? 1 : 0
-                let items = SettingsSection.allCases
-                section = items[min(max(section.index + offset, 0), items.count - 1)]
+        }
+        .background { sectionShortcuts }
+        .font(Theme.Font.ui(13, weight: .medium))
+        .foregroundStyle(Theme.textPrimary)
+        .tint(Theme.accent)
+        .toggleStyle(.switch)
+        .labeledContentStyle(SettingsLabeledContentStyle())
+        .pickerStyle(.menu)
+        .frame(minWidth: 820, idealWidth: 920, maxWidth: .infinity,
+               minHeight: 560, idealHeight: 720, maxHeight: .infinity)
+        .onAppear { repairScope() }
+        .onChange(of: model.folders.map(\.id)) { _, _ in repairScope() }
+        .onChange(of: model.workspaces.map(\.id)) { _, _ in repairScope() }
+    }
+
+    // MARK: Sidebar
+
+    private var searchResults: [SettingsSearch.SectionResult] {
+        SettingsSearch.results(for: searchText)
+    }
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private var sidebar: some View {
+        List(selection: sidebarSelection) {
+            if isSearching {
+                let results = searchResults
+                if results.isEmpty {
+                    Text("No Results")
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 24)
+                        .selectionDisabled()
+                }
+                ForEach(results) { result in
+                    Section {
+                        sidebarRow(result.section)
+                        ForEach(result.entries) { entry in
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(entry.title).lineLimit(1)
+                                if let card = entry.card, card != entry.title {
+                                    Text(card)
+                                        .font(Theme.Font.ui(11))
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.leading, 30)
+                            .tag(SettingsSidebarItem.result(entry.id))
+                            .accessibilityLabel("\(entry.title), in \(result.section.rawValue) settings")
+                        }
+                    }
+                }
+            } else {
+                Section { appSummary }
+                ForEach(SettingsSection.sidebarGroups, id: \.self) { group in
+                    Section {
+                        ForEach(group) { sidebarRow($0) }
+                    }
+                }
             }
-            Rectangle().fill(Theme.hairline).frame(width: 1)
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            SettingsSearchField(text: $searchText, isFocused: $isSearchFocused)
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+        }
+    }
+
+    private func sidebarRow(_ item: SettingsSection) -> some View {
+        Label {
+            Text(item.rawValue)
+        } icon: {
+            SettingsSectionIcon(section: item)
+        }
+        .padding(.vertical, 2)
+        .tag(SettingsSidebarItem.section(item))
+        .accessibilityLabel("\(item.rawValue) settings")
+    }
+
+    /// The app's own row at the top of the sidebar, where System Settings shows the account.
+    private var appSummary: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 36, height: 36)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(MyTermChannel.active.displayName)
+                    .font(Theme.Font.ui(13, weight: .semibold))
+                Text(model.updates.currentVersion)
+                    .font(Theme.Font.ui(11))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .padding(.vertical, 4)
+        .selectionDisabled()
+        .accessibilityElement(children: .combine)
+    }
+
+    private var sidebarSelection: Binding<SettingsSidebarItem?> {
+        Binding(
+            get: {
+                if isSearching { return selectedResultID.map { .result($0) } ?? .section(section) }
+                return .section(section)
+            },
+            set: { item in
+                switch item {
+                case .section(let target):
+                    selectedResultID = nil
+                    navigate(to: target)
+                case .result(let id):
+                    guard let entry = SettingsSearch.index.first(where: { $0.id == id }) else { return }
+                    selectedResultID = id
+                    if entry.isGlobalOnly, scope != .global {
+                        scopeWorkspaceID = scopeWorkspace?.id
+                        scopeFolderID = scopeFolder?.id
+                        model.prepareSettings(for: .global)
+                    }
+                    navigate(to: entry.section, card: entry.card, keepsResult: true)
+                case nil:
+                    break
+                }
+            }
+        )
+    }
+
+    /// Command-1 through Command-6 open the pages in sidebar order, and Command-F moves to search.
+    private var sectionShortcuts: some View {
+        Group {
+            ForEach(SettingsSection.allCases) { item in
+                Button("") { navigate(to: item) }
+                    .keyboardShortcut(KeyEquivalent(Character(String(item.index + 1))), modifiers: .command)
+            }
+            Button("") { isSearchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+    }
+
+    /// Opens a page. Only selecting a search result keeps that result selected; any other
+    /// navigation, even to the page already shown, selects the page itself.
+    private func navigate(to target: SettingsSection, card: String? = nil, keepsResult: Bool = false) {
+        if !keepsResult { selectedResultID = nil }
+        history.visit(target)
+        scrollRequest = ScrollRequest(card: card)
+    }
+
+    private func navigateInHistory(_ move: (inout SettingsHistory) -> Void) {
+        move(&history)
+        selectedResultID = nil
+        scrollRequest = ScrollRequest(card: nil)
+    }
+
+    // MARK: Detail
+
+    private static let topAnchor = "settings-top"
+
+    private var detail: some View {
+        ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 28) {
                     settingsHeader
+                        .id(Self.topAnchor)
                     switch section {
                     case .general: generalSettings
                     case .terminal: terminalSettings
@@ -74,21 +248,30 @@ struct SettingsView: View {
                     case .permissions: PermissionsSettingsView(serverProbe: model.serverPermissionProbe)
                     }
                 }
-                .padding(28)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 28)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+                .frame(maxWidth: 760, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .background(Theme.windowGround)
+            .environment(\.settingsHighlightedCard, highlightedCard)
+            .task(id: scrollRequest?.token) {
+                guard let request = scrollRequest else { return }
+                highlightedCard = nil
+                // Let the new page lay out before asking it to scroll. A newer request cancels this
+                // one, and only the newest may scroll.
+                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(request.card ?? Self.topAnchor, anchor: .top)
+                }
+                guard let card = request.card else { return }
+                withAnimation(.easeOut(duration: 0.2)) { highlightedCard = card }
+                do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
+                withAnimation(.easeOut(duration: 0.6)) { highlightedCard = nil }
+            }
         }
-        .font(Theme.Font.ui(13, weight: .medium))
-        .foregroundStyle(Theme.textPrimary)
-        .tint(Theme.accent)
-        .toggleStyle(.switch)
-        .pickerStyle(.menu)
-        .frame(minWidth: 800, idealWidth: 880, maxWidth: .infinity,
-               minHeight: 560, idealHeight: 720, maxHeight: .infinity)
-        .onAppear { repairScope() }
-        .onChange(of: model.folders.map(\.id)) { _, _ in repairScope() }
-        .onChange(of: model.workspaces.map(\.id)) { _, _ in repairScope() }
+        .background(Theme.windowGround)
+        .navigationTitle(section.rawValue)
     }
 
     private var scope: TerminalSettingsScope {
@@ -120,7 +303,6 @@ struct SettingsView: View {
 
     private var settingsHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(section.rawValue).font(Theme.Font.ui(20, weight: .semibold))
             if section != .permissions {
                 Text(section.isScoped ? settingsHeaderDescription : "Applies to the whole app.")
                     .font(Theme.Font.ui(12))
@@ -222,6 +404,7 @@ struct SettingsView: View {
                         if isAllowed { model.prepareNewTabLinkToken() }
                     }
                 ))
+                .toggleStyle(SettingsSwitchToggleStyle())
 
                 Text("Let scripts and websites request a terminal tab or command. MyTerm asks before opening each link.")
                     .font(Theme.Font.ui(12))
@@ -251,24 +434,28 @@ struct SettingsView: View {
             }
 
             SettingsCard("Updates") {
-                Picker("Release channel", selection: Binding(
-                    get: { model.updates.selectedChannel },
-                    set: { channel in
-                        if channel == .stable, model.needsProductionRelayBeforeStable {
-                            showingProductionRelayRequirement = true
-                        } else {
-                            model.changeUpdateChannel(channel)
+                LabeledContent("Release channel") {
+                    Picker("Release channel", selection: Binding(
+                        get: { model.updates.selectedChannel },
+                        set: { channel in
+                            if channel == .stable, model.needsProductionRelayBeforeStable {
+                                showingProductionRelayRequirement = true
+                            } else {
+                                model.changeUpdateChannel(channel)
+                            }
+                        }
+                    )) {
+                        ForEach(UpdateCheck.Channel.allCases, id: \.self) { channel in
+                            Text(channel.title).tag(channel)
                         }
                     }
-                )) {
-                    ForEach(UpdateCheck.Channel.allCases, id: \.self) { channel in
-                        Text(channel.title).tag(channel)
-                    }
+                    .labelsHidden()
+                    .fixedSize()
                 }
                 .disabled(model.updates.installation == .running || model.updates.isPreparingRestart
                           || model.updates.serverActivationInFlight)
                 .alert("Move to the Production relay first", isPresented: $showingProductionRelayRequirement) {
-                    Button("Companion Settings") { section = .companion }
+                    Button("Companion Settings") { navigate(to: .companion) }
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text(AppModel.productionRelayBeforeStableMessage)
@@ -278,6 +465,7 @@ struct SettingsView: View {
                     get: { model.updates.automaticallyChecks },
                     set: { model.updates.automaticallyChecks = $0 }
                 ))
+                .toggleStyle(SettingsSwitchToggleStyle())
 
                 LabeledContent("Installed") {
                     Text(MyTermChannel.active == .development
@@ -342,14 +530,19 @@ struct SettingsView: View {
                         }
                     }
                 ))
+                .toggleStyle(SettingsSwitchToggleStyle())
 
-                Picker("Name the notification after", selection: Binding(
-                    get: { model.agentNotifications.naming },
-                    set: { model.agentNotifications.naming = $0 }
-                )) {
-                    ForEach(AgentNotificationNaming.allCases, id: \.self) { naming in
-                        Text(naming.label).tag(naming)
+                LabeledContent("Name the notification after") {
+                    Picker("Name the notification after", selection: Binding(
+                        get: { model.agentNotifications.naming },
+                        set: { model.agentNotifications.naming = $0 }
+                    )) {
+                        ForEach(AgentNotificationNaming.allCases, id: \.self) { naming in
+                            Text(naming.label).tag(naming)
+                        }
                     }
+                    .labelsHidden()
+                    .fixedSize()
                 }
                 .disabled(!model.agentNotifications.isEnabled)
 
@@ -361,6 +554,7 @@ struct SettingsView: View {
                     get: { model.store.globalSettings.showsAgentNotificationBell },
                     set: { isShown in model.updateGlobalSettings { $0.showsAgentNotificationBell = isShown } }
                 ))
+                .toggleStyle(SettingsSwitchToggleStyle())
 
                 Text("MyTerm keeps the activity list when you hide the bell.")
                     .font(Theme.Font.ui(12))
@@ -465,13 +659,17 @@ struct SettingsView: View {
                     setting: \.showsDefaultClaudeAccount
                 )
                 .disabled(!model.store.globalSettings.showsClaudeAccount)
-                Picker("Name the account by", selection: Binding(
-                    get: { model.store.globalSettings.claudeAccountLabel },
-                    set: { label in model.updateGlobalSettings { $0.claudeAccountLabel = label } }
-                )) {
-                    ForEach(ClaudeAccountLabel.allCases, id: \.self) { label in
-                        Text(Self.title(for: label)).tag(label)
+                LabeledContent("Name the account by") {
+                    Picker("Name the account by", selection: Binding(
+                        get: { model.store.globalSettings.claudeAccountLabel },
+                        set: { label in model.updateGlobalSettings { $0.claudeAccountLabel = label } }
+                    )) {
+                        ForEach(ClaudeAccountLabel.allCases, id: \.self) { label in
+                            Text(Self.title(for: label)).tag(label)
+                        }
                     }
+                    .labelsHidden()
+                    .fixedSize()
                 }
                 .disabled(!model.store.globalSettings.showsClaudeAccount)
                 Text("Profile name uses the CLAUDE_CONFIG_DIR folder, which tells apart two sign-ins in the same organization. Both label styles show the standard sign-in as “default”.")
@@ -1426,25 +1624,6 @@ private extension TerminalLineEditingMode {
     }
 }
 
-private enum SettingsSection: String, CaseIterable, Identifiable {
-    case general = "General", terminal = "Terminal", browser = "Browser"
-    case agents = "Agents", companion = "Companion", permissions = "Permissions"
-
-    var id: Self { self }
-    var index: Int { Self.allCases.firstIndex(of: self) ?? 0 }
-    var isScoped: Bool { self == .terminal || self == .browser }
-    var symbol: String {
-        switch self {
-        case .general: "gearshape"
-        case .terminal: "terminal"
-        case .browser: "globe"
-        case .agents: "sparkles"
-        case .companion: "iphone.and.arrow.forward"
-        case .permissions: "lock.shield"
-        }
-    }
-}
-
 // Flatten conditional content so each visible row gets the same inset and separator.
 @MainActor
 @resultBuilder
@@ -1497,10 +1676,15 @@ private extension SettingsView {
 }
 
 struct SettingsCard: View {
+    /// The leading and trailing padding of each row, shared by the title and the separators.
+    static let rowInset: CGFloat = 14
+
     let title: String
     let dimmed: Bool
     let rows: [AnyView]
     let insetRows: Bool
+
+    @Environment(\.settingsHighlightedCard) private var highlightedCard
 
     init(_ title: String, dimmed: Bool = false, insetRows: Bool = true, @SettingsRowsBuilder content: () -> [AnyView]) {
         self.title = title
@@ -1509,24 +1693,31 @@ struct SettingsCard: View {
         rows = content()
     }
 
+    private var isHighlighted: Bool { highlightedCard == title }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(Theme.Font.ui(12, weight: .semibold))
-                .foregroundStyle(Theme.textSecondary)
-                .padding(.horizontal, 4)
+                .font(Theme.Font.ui(13, weight: .semibold))
+                .foregroundStyle(Theme.textStrong)
+                .padding(.horizontal, Self.rowInset)
             VStack(spacing: 0) {
                 ForEach(rows.indices, id: \.self) { index in
-                    if index > 0 { Rectangle().fill(Theme.hairline).frame(height: 1) }
+                    if index > 0 { SettingsRowDivider() }
                     rows[index]
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, insetRows ? 14 : 0)
-                        .padding(.horizontal, insetRows ? 16 : 0)
+                        .padding(.vertical, insetRows ? 11 : 0)
+                        .padding(.horizontal, insetRows ? Self.rowInset : 0)
                 }
             }
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.hairline, lineWidth: 1))
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(isHighlighted ? Theme.accent : Theme.hairline, lineWidth: isHighlighted ? 2 : 1)
+            }
+            .shadow(color: isHighlighted ? Theme.accent.opacity(0.25) : .clear, radius: 8)
         }
         .opacity(dimmed ? 0.5 : 1)
+        .id(title)
     }
 }

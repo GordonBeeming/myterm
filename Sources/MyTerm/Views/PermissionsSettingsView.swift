@@ -25,10 +25,10 @@ struct PermissionsSettingsView: View {
                 SettingsCard(group.title, insetRows: false) {
                     ForEach(group.permissions) { permission in
                         PermissionRow(permission: permission, permissions: permissions)
-                            .padding(.vertical, 14)
-                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .padding(.horizontal, SettingsCard.rowInset)
                         if permission != group.permissions.last {
-                            Rectangle().fill(Theme.hairline).frame(height: 1)
+                            SettingsRowDivider()
                         }
                     }
                 }
