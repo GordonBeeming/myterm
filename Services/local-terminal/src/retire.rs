@@ -44,7 +44,8 @@ pub fn retire(public: &Path, pid: u32, started: u64, processes: &dyn Processes) 
         let gone = unsafe { libc::kill(signal_pid, 0) } == -1
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
-            return Err(already_stopped());
+            stopped_after_marker();
+            return Ok(());
         }
         if !marker_was_there {
             restart::remove_marker(&owner);
@@ -55,8 +56,10 @@ pub fn retire(public: &Path, pid: u32, started: u64, processes: &dyn Processes) 
     if unsafe { libc::kill(signal_pid, libc::SIGTERM) } == -1 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ESRCH) {
-            // It left on its own, perhaps on an earlier retirement, which the marker is for.
-            return Err(already_stopped());
+            // It left on its own, perhaps on an earlier retirement. The marker is written, so
+            // the frontend restarts the server all the same.
+            stopped_after_marker();
+            return Ok(());
         }
         if !marker_was_there {
             restart::remove_marker(&owner);
@@ -70,8 +73,9 @@ pub fn retire(public: &Path, pid: u32, started: u64, processes: &dyn Processes) 
     Ok(())
 }
 
-fn already_stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "The session owner already stopped.")
+/// Once the marker is written, an owner that has gone is the retirement the caller asked for.
+fn stopped_after_marker() {
+    eprintln!("The session owner already stopped; the server is restarting.");
 }
 
 fn refusal(pid: u32, reason: &str) -> io::Error {

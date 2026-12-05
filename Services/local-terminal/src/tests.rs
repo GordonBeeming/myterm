@@ -2402,16 +2402,15 @@ fn every_name_an_owner_has_had_is_accepted() -> io::Result<()> {
     let mut gone = std::process::Command::new("/usr/bin/true").spawn()?;
     gone.wait()?;
     for program in ["myterm-server", "MyTerm Terminal Server", "myterm-local-terminal"] {
-        // The process described has left, so everything up to the signal is what is shown to pass.
-        let error = retire(&path, gone.id(), 9, &Described::new(program, &path, 9))
-            .expect_err("nothing is left to stop");
-        assert_eq!(error.to_string(), "The session owner already stopped.", "{program}");
+        // The process described has left, so only the checks before the signal can refuse it.
+        retire(&path, gone.id(), 9, &Described::new(program, &path, 9))
+            .unwrap_or_else(|error| panic!("{program} was refused: {error}"));
     }
     Ok(())
 }
 
 #[test]
-fn a_retirement_of_an_owner_that_already_left_keeps_the_marker() -> io::Result<()> {
+fn a_retirement_of_an_owner_that_left_after_the_marker_succeeds_and_keeps_it() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
     let owner_path = handoff::owner_endpoint(&path)?;
@@ -2422,8 +2421,7 @@ fn a_retirement_of_an_owner_that_already_left_keeps_the_marker() -> io::Result<(
     gone.wait()?;
     let described = Described::new("myterm-server", &path, 5);
     for _ in 0..2 {
-        let error = crate::retire::retire(&path, pid, 5, &described).expect_err("it is gone");
-        assert_eq!(error.to_string(), "The session owner already stopped.");
+        crate::retire::retire(&path, pid, 5, &described)?;
         assert!(
             crate::restart::marker_is_from(&owner_path, pid),
             "the marker of the retirement that stopped it must stand"
