@@ -246,16 +246,34 @@ impl Launchd {
                 format!("{} is not the job this process runs as", self.label),
             ));
         }
-        // The job is unloaded before it is loaded again, so a definition that cannot be read
-        // would leave nothing running.
+        // The job is unloaded before it is loaded again, so a definition that cannot be read, or
+        // that launchd would refuse, would leave nothing running.
         fs::File::open(&job.definition).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("the job's definition {} is unreadable: {error}", job.definition.display()),
             )
         })?;
+        lint_definition(Path::new("/usr/bin/plutil"), &job.definition)?;
         Ok(job)
     }
+}
+
+/// Ask `plutil` whether the definition is a well-formed property list.
+fn lint_definition(plutil: &Path, definition: &Path) -> io::Result<()> {
+    let output = Command::new(plutil)
+        .arg("-lint")
+        .arg(definition)
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stdout);
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("plutil rejected {}: {}", definition.display(), said.trim()),
+    ))
 }
 
 fn parse_loaded_job(output: &str) -> Option<LoadedJob> {
@@ -294,18 +312,20 @@ note "bootout $1"
 /bin/launchctl bootout "$1" >&3 2>&3
 status=$?
 note "bootout finished with status $status"
+# About half a minute in all, because whatever held the job up may take a while to let go. The last
+# delay is zero: it is the final attempt.
 attempt=0
-while [ "$attempt" -lt 3 ]; do
+for delay in 1 2 3 5 8 11 0; do
   attempt=$((attempt + 1))
   note "bootstrap attempt $attempt"
   if /bin/launchctl bootstrap "$2" "$3" >&3 2>&3; then
     note "bootstrap succeeded"
     exit 0
   fi
-  note "bootstrap failed"
-  /bin/sleep "$attempt"
+  note "bootstrap attempt $attempt failed"
+  if [ "$delay" -gt 0 ]; then /bin/sleep "$delay"; fi
 done
-note "the job was not loaded again"
+note "GAVE UP after $attempt attempts: the job is not loaded. Load it with: launchctl bootstrap $2 $3"
 exit 1
 "#;
 
@@ -544,20 +564,22 @@ mod tests {
         directory: &TestDirectory,
         log: &Path,
         remove_log_at_bootout: bool,
-    ) -> io::Result<Vec<String>> {
+        bootstraps_fail_until_line: usize,
+    ) -> io::Result<(bool, Vec<String>)> {
         let record = directory.0.join("calls");
         let standin = directory.0.join("launchctl");
         fs::write(
             &standin,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\n{}[ \"$1\" = bootstrap ] && [ \"$(wc -l < '{}')\" -lt 4 ] && exit 1\nexit 0\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\n{}[ \"$1\" = bootstrap ] && [ \"$(wc -l < '{}')\" -lt {} ] && exit 1\nexit 0\n",
                 record.display(),
                 if remove_log_at_bootout {
                     format!("[ \"$1\" = bootout ] && rm -f '{}'\n", log.display())
                 } else {
                     String::new()
                 },
-                record.display()
+                record.display(),
+                bootstraps_fail_until_line
             ),
         )?;
         fs::set_permissions(&standin, fs::Permissions::from_mode(0o700))?;
@@ -568,16 +590,52 @@ mod tests {
             .args(["-c", &script, "reload", "gui/501/job", "gui/501", "/x/job.plist"])
             .arg(log)
             .status()?;
-        assert!(status.success());
-        Ok(fs::read_to_string(&record)?.lines().map(str::to_owned).collect())
+        Ok((
+            status.success(),
+            fs::read_to_string(&record)?.lines().map(str::to_owned).collect(),
+        ))
     }
 
     #[test]
     fn a_log_that_cannot_be_written_does_not_keep_the_job_from_being_reloaded() -> io::Result<()> {
         let directory = TestDirectory::new()?;
-        let calls = run_reload_script(&directory, &directory.0.join("missing").join("reload.log"), false)?;
+        let calls = run_reload_script(&directory, &directory.0.join("missing").join("reload.log"), false, 4)?.1;
         assert_eq!(calls.len(), 4, "{calls:?}");
         assert_eq!(calls[0], "bootout gui/501/job");
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_cannot_be_loaded_is_tried_for_half_a_minute_and_the_failure_is_logged() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let log = directory.0.join("reload.log");
+        let (succeeded, calls) = run_reload_script(&directory, &log, false, 1_000_000)?;
+        assert!(!succeeded);
+        assert_eq!(calls.iter().filter(|call| call.starts_with("bootstrap")).count(), 7);
+        let written = fs::read_to_string(&log)?;
+        assert!(written.contains("bootstrap attempt 7 failed"), "{written}");
+        assert!(
+            written.contains("GAVE UP after 7 attempts: the job is not loaded. Load it with: launchctl bootstrap gui/501 /x/job.plist"),
+            "{written}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_definition_plutil_rejects_is_not_reloaded() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let plutil = Path::new("/usr/bin/plutil");
+        let good = directory.0.join("good.plist");
+        fs::write(
+            &good,
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>x</string></dict></plist>"#,
+        )?;
+        lint_definition(plutil, &good)?;
+        let bad = directory.0.join("bad.plist");
+        fs::write(&bad, "<plist><dict><key>Label</key>")?;
+        let error = lint_definition(plutil, &bad).expect_err("a truncated property list");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("plutil rejected"), "{error}");
         Ok(())
     }
 
@@ -585,7 +643,8 @@ mod tests {
     fn a_log_that_is_removed_while_the_script_runs_does_not_skip_a_command() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let log = directory.0.join("reload.log");
-        let calls = run_reload_script(&directory, &log, true)?;
+        let (succeeded, calls) = run_reload_script(&directory, &log, true, 4)?;
+        assert!(succeeded);
         assert_eq!(calls.len(), 4, "{calls:?}");
         assert!(!log.exists(), "the stand-in removed the log after it was opened");
         Ok(())
@@ -595,7 +654,8 @@ mod tests {
     fn the_reload_script_unloads_then_loads_with_retries_and_logs() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let log = directory.0.join("reload.log");
-        let calls = run_reload_script(&directory, &log, false)?;
+        let (succeeded, calls) = run_reload_script(&directory, &log, false, 4)?;
+        assert!(succeeded);
         assert_eq!(
             calls,
             [

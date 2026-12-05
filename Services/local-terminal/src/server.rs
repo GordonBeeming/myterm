@@ -2071,6 +2071,9 @@ struct AgentActivityScanner {
     /// The sequence is not an agent report, or is too long to be one, so its bytes are dropped.
     skipping: bool,
     state: Option<AgentState>,
+    /// The newest observer sequence applied. A report numbered no higher describes the turn
+    /// earlier than what is already known, whatever order the reports arrived in.
+    last_sequence: Option<u64>,
 }
 
 impl AgentActivityScanner {
@@ -2144,16 +2147,27 @@ impl AgentActivityScanner {
             .flatten()
             .and_then(|fields| std::str::from_utf8(fields).ok())
             .and_then(Self::state);
-        if report.is_some() {
-            self.state = report;
+        if let Some((state, sequence)) = report {
+            let stale = matches!((sequence, self.last_sequence), (Some(new), Some(last)) if new <= last);
+            if !stale {
+                if sequence.is_some() {
+                    self.last_sequence = sequence;
+                }
+                // A session that starts again mid-turn, as one does while compacting, reports
+                // `ready`. Only the turn ending or the agent leaving ends a busy state.
+                if !(state == AgentState::Ready && self.is_busy()) {
+                    self.state = Some(state);
+                }
+            }
         }
         self.payload.clear();
     }
 
     /// A report needs both an agent and an event it knows, as the app requires.
-    fn state(fields: &str) -> Option<AgentState> {
+    fn state(fields: &str) -> Option<(AgentState, Option<u64>)> {
         let mut agent = false;
         let mut state = None;
+        let mut sequence = None;
         for field in fields.split(';') {
             let Some((key, value)) = field.split_once('=') else {
                 continue;
@@ -2165,10 +2179,18 @@ impl AgentActivityScanner {
             match key.as_str() {
                 "agent" => agent = true,
                 "event" => state = AgentState::named(&value.to_ascii_lowercase()),
+                // Plain decimal digits only, as the app reads it.
+                "seq" => {
+                    sequence = (value.len() <= 15
+                        && !value.starts_with('0')
+                        && value.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then(|| value.parse().ok())
+                    .flatten();
+                }
                 _ => {}
             }
         }
-        state.filter(|_| agent)
+        state.filter(|_| agent).map(|state| (state, sequence))
     }
 }
 

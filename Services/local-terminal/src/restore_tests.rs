@@ -2041,7 +2041,10 @@ fn a_status_request_counts_working_and_waiting_agents_and_changes_nothing() -> i
     assert_eq!(restart_action(&owner, "status")?, ("none".into(), 1));
     report_agent(&mut terminal, "awaitingInput")?;
     assert_eq!(restart_action(&owner, "status")?, ("none".into(), 1));
+    // A session that starts again mid-turn, as one does while compacting, reports ready.
     report_agent(&mut terminal, "ready")?;
+    assert_eq!(restart_action(&owner, "status")?, ("none".into(), 1));
+    report_agent(&mut terminal, "finished")?;
     assert_eq!(restart_action(&owner, "status")?, ("none".into(), 0));
     report_agent(&mut terminal, "working")?;
     report_agent(&mut terminal, "exited")?;

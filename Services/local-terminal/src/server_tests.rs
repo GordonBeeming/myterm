@@ -384,3 +384,44 @@ fn a_request_for_another_owner_is_answered_without_acting() -> io::Result<()> {
     assert!(server.restart_due());
     Ok(())
 }
+
+#[test]
+fn a_ready_report_never_ends_a_busy_state() {
+    for busy in ["working", "awaitingInput"] {
+        let mut scanner = AgentActivityScanner::default();
+        scanner.observe(&report(busy));
+        scanner.observe(&report("ready"));
+        assert!(scanner.is_busy(), "{busy} then ready");
+    }
+    let mut scanner = AgentActivityScanner::default();
+    scanner.observe(&report("ready"));
+    assert_eq!(scanner.state, Some(AgentState::Ready), "ready alone is idle");
+    scanner.observe(&report("working"));
+    scanner.observe(&report("finished"));
+    assert!(!scanner.is_busy());
+    scanner.observe(&report("ready"));
+    assert_eq!(scanner.state, Some(AgentState::Ready), "after a finished turn it is idle");
+    scanner.observe(&report("working"));
+    scanner.observe(&report("exited"));
+    assert!(!scanner.is_busy());
+}
+
+#[test]
+fn a_report_numbered_no_higher_than_the_last_is_ignored() {
+    let numbered = |event: &str, sequence: u64| {
+        format!("\x1b]7337;agent=claude;event={event};seq={sequence}\x07").into_bytes()
+    };
+    let mut scanner = AgentActivityScanner::default();
+    scanner.observe(&numbered("working", 5));
+    scanner.observe(&numbered("finished", 3));
+    assert!(scanner.is_busy(), "an older report arriving late");
+    scanner.observe(&numbered("finished", 5));
+    assert!(scanner.is_busy(), "the same report again");
+    scanner.observe(&numbered("finished", 6));
+    assert!(!scanner.is_busy());
+    // A report without a number is applied as it arrives, and a malformed number is not one.
+    scanner.observe(&report("working"));
+    assert!(scanner.is_busy());
+    scanner.observe(b"\x1b]7337;agent=claude;event=finished;seq=007\x07");
+    assert!(!scanner.is_busy());
+}
