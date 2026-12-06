@@ -1272,15 +1272,14 @@ impl Server {
                 .map(|terminal| self.prepare_snapshot(terminal))
                 .transpose()?
         };
-        if let Some((&fd, _)) = self
-            .connections
-            .iter()
-            .find(|(_, active)| active.closing.is_none() && active.attachment == Some(attachment))
-        {
-            // An authenticated reconnect replaces only its own socket. Ownership
-            // and previously accepted input belong to the session, not the socket.
-            self.connections.remove(&fd);
-        }
+        let synchronizing = replay_frames.is_some() || snapshot.is_some();
+        // A candidate that cannot finish synchronizing must not take down the
+        // existing channel. A newer candidate can replace an unfinished one.
+        self.connections.retain(|_, active| {
+            active.closing.is_some()
+                || active.attachment != Some(attachment)
+                || (synchronizing && active.checkpoint_ack.is_none())
+        });
         client.attachment = Some(attachment);
         client.sequenced = replay;
         let mut identity = [0; 9];
@@ -1647,10 +1646,22 @@ impl Server {
                 && client.replay.is_empty()
                 && payload == sequence.to_be_bytes()
             {
+                // Switch sockets before accepting input from the replacement.
+                // Input the owner already accepted stays queued on the session.
+                self.connections.retain(|_, active| {
+                    active.closing.is_some() || active.attachment != Some(attachment)
+                });
                 client.checkpoint_ack = None;
                 return Ok(());
             }
-            if !matches!(kind, DETACH | STOP) {
+            // Leave attached stops with the live channel while its replacement synchronizes.
+            let standalone_stop = kind == STOP
+                && !self.connections.values().any(|active| {
+                    active.closing.is_none()
+                        && active.attachment == Some(attachment)
+                        && active.checkpoint_ack.is_none()
+                });
+            if kind != DETACH && !standalone_stop {
                 return Err(io::Error::other(
                     "Apply the terminal checkpoint before sending requests",
                 ));
@@ -1911,12 +1922,14 @@ impl Server {
     fn output_capacity(&self, id: Identifier, session: &ManagedSession) -> usize {
         self.connections
             .values()
-            .find(|client| {
+            .filter(|client| {
                 client.closing.is_none()
                     && client.attachment.is_some_and(|attachment| {
                         attachment.session == id && session.controller.permits(attachment.client)
                     })
             })
+            // An unfinished replacement cannot pace a live controller's PTY.
+            .min_by_key(|client| client.checkpoint_ack.is_some())
             .map_or(READ_SIZE, |client| {
                 let ceiling = if session.controller.is_legacy() {
                     MAX_QUEUE

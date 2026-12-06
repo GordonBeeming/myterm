@@ -159,3 +159,17 @@ restart. Development and production use separate host namespaces.
 The terminal helper does not host the companion relay connection or push notifications.
 The Mac must remain awake and the MyTerm UI app must remain running for companion access
 and event notifications, even though terminal processes can outlive that UI.
+
+### Restore an Antigravity conversation
+
+When you start `agy` through the MyTerm terminal’s `PATH`, MyTerm records whether the
+conversation uses the local route or the default Remote Agents project. Recovery uses the
+saved conversation ID in its original working directory. Older saves and launches that
+bypass the shim use the legacy local resume command. Calling the CLI by absolute path or
+reordering `PATH` in a shell startup file can bypass the shim.
+
+Remote sessions started with `--project` or `--new-project` require manual recovery from the
+shell. MyTerm keeps the conversation ID. Resume in the existing project with
+`agy --remote-agent --project <name-or-id> --conversation <id>`. Reapply other launch options
+such as `--settings` or `--model` when you need them.
+MyTerm keeps project names, launch arguments and sign-in details out of the recovery record.

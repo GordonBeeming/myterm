@@ -88,6 +88,7 @@ jobs:
         run: |
           bash script/zsh_shim_test.sh
           bash script/codex_shim_test.sh
+          bash script/antigravity_shim_test.sh
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -144,7 +145,7 @@ jobs:
         run: |
           resources="dist/myterm.app/Contents/Resources"
           missing=0
-          for shim in myterm-browser open myterm-bash-env myterm-agent-hook myterm-agent-normalize.js myterm-antigravity-status myterm-bash-startup myterm-fish-startup.fish codex codex-statusline myterm-codex \
+          for shim in myterm-browser open myterm-bash-env myterm-agent-hook myterm-agent-normalize.js myterm-antigravity-status myterm-bash-startup myterm-fish-startup.fish agy codex codex-statusline myterm-codex \
                       myterm-claude myterm-claude-activity/.claude-plugin/plugin.json \
                       myterm-claude-activity/hooks/hooks.json myterm-claude-activity/hooks/register.js \
                       zsh/_myterm_common zsh/_myterm_startup zsh/.zshenv zsh/.zprofile zsh/.zshrc zsh/.zlogin zsh/.zlogout; do

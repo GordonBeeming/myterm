@@ -2758,8 +2758,9 @@ final class AppModel {
         }
 
         let settings = try store.resolvedSettings(for: workspaceID)
+        let requiresManualRecovery = session.agentSession?.requiresManualRecovery == true
         let restoresConversation = initialCommand == nil && settings.restoresAgentSessions
-            && session.agentSession.map(AgentSessionResume.canResume) == true
+            && (session.agentSession.map(AgentSessionResume.canResume) == true || requiresManualRecovery)
         let agentDirectory = restoresConversation ? session.agentSession?.workingDirectory : nil
         let validAgentDirectory = agentDirectory.flatMap(validDirectory)
         let workingDirectory: URL
@@ -2783,7 +2784,7 @@ final class AppModel {
                 workingDirectory: workingDirectory
             )
         }
-        if !keepsSavedDirectory {
+        if !keepsSavedDirectory, !requiresManualRecovery {
             // The conversation and its name go with the directory, whether or not the pane then
             // starts. Left beside the fallback path, a later attempt would see a directory that
             // exists and rejoin a conversation from one that does not.
@@ -2877,7 +2878,8 @@ final class AppModel {
         // its prompt has left its conversation. The name goes with it, whether or not there was a
         // handle to resume. Cleared only once the pane is running: a pane that failed to start has
         // no prompt either, and keeps its conversation for the next attempt.
-        if process.isRunning, keepsSavedDirectory, initialCommand == nil, resumeCommand == nil,
+        if process.isRunning, keepsSavedDirectory, !requiresManualRecovery,
+           initialCommand == nil, resumeCommand == nil,
            session.agentSession != nil || session.agentTitle != nil {
             do {
                 try store.updateTerminalAgentSession(
@@ -3089,7 +3091,9 @@ final class AppModel {
             noteLegacyRestartBlocker()
             scheduleReconnectNotice(message, sessionID: sessionID)
         case .idleShellStarted:
-            guard liveAgentTabs[tabID] == nil else { return }
+            guard liveAgentTabs[tabID] == nil,
+                  tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?
+                    .terminalSession?.agentSession?.requiresManualRecovery != true else { return }
             forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
         case .shellPromptReady(let inputRevision):
             #if DEBUG || MYTERM_RUST_WORKSPACES

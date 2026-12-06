@@ -181,3 +181,23 @@ export async function retireRecoveredSource(
   const settled = await readMarker(control, accountId);
   if (settled?.marker.state === "retired" && sameFence(settled.marker, next)) return settled.marker.forwardingExpiresAt;
 }
+
+export async function sourceMoveLifecycleEvidence(control: R2Bucket, accountId: string) {
+  const saved = await readMarker(control, accountId);
+  if (saved?.marker.state !== "retired" || !saved.marker.finishDigest) return null;
+  return {
+    anchor: saved.marker.account, generation: saved.marker.finishDigest,
+    forwardingIdentity: saved.marker.forwardingDigest ?? saved.marker.finishDigest,
+    forwardingExpiresAt: saved.marker.forwardingExpiresAt ?? null,
+  };
+}
+
+export async function sourceMoveFencesClosure(control: R2Bucket, accountId: string) {
+  const saved = await readMarker(control, accountId);
+  return !!saved && saved.marker.state !== "aborted";
+}
+
+export async function expiredSourceForwarding(control: R2Bucket, accountId: string, now: number) {
+  const evidence = await sourceMoveLifecycleEvidence(control, accountId);
+  return evidence && evidence.forwardingExpiresAt !== null && now >= evidence.forwardingExpiresAt ? evidence : null;
+}

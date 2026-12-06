@@ -189,6 +189,27 @@ swift test --package-path Packages/MyTermRemote --filter AccountEnrollmentTests
 swift test --filter CompanionHostTests.testWorkerLinkPreparationRejectsAnOlderAuthoritySnapshot
 ```
 
+### Prepare a single-use enrollment
+
+For a single MyTerm server, generate the holder key on the instance that will enroll. Use a UUID for the enrollment attempt and keep it with the deployment configuration so retries use the same key.
+
+```sh
+attemptId=$(uuidgen)
+myterm-server enrollment single-use-holder "$instanceState" "$attemptId" > "$holderFile"
+```
+
+A trusted account endpoint should get the holder public key and UUID from the intended instance over an authenticated management connection, such as SSH with the instance's host key verified. Native Mac integrations can decode the holder as an `EnrollmentSigningIdentity` and call `LocalEnrollmentAuthorityClient.issueSingleUseEnrollmentFile` with the account binding, independently pinned anchor, approver key and attempt UUID. Save the result's `file` for the instance and record `credential.id` for account administration. The file contains the signed certificate, binding and attempt ID. The private holder key stays in the instance state directory so the same attempt can be recovered.
+
+If the issuer response is lost, retry with the same holder, approver, UUID and lifetime while the certificate is valid. To find an issued credential after a lost response, refresh `EnrollmentMembershipStore` from the authority and find the credential by its holder public key. A trusted endpoint can revoke it through `LocalEnrollmentAuthorityClient.manage` with a signed `ManageServerEnrollment` request using `.revokeCredential(credential.id)`. The authority rejects a revoked credential's first redemption and preserves an admission it already recorded.
+
+```sh
+myterm-server enrollment provision-single-use "$instanceState" "$accountAnchor" "Build server" < "$singleUseCredentialFile"
+```
+
+The provisioning operator chooses the server name and whether to enable relay access. Relay access defaults to off and requires `--enable-relay` at preparation. The command prepares a signed enrollment presentation locally. The designated account authority must be online to redeem it and commit admission.
+
+The certificate is valid for at most 30 minutes. If it expires before the instance is prepared, use a new UUID to create a new holder key and request a replacement certificate. If the instance was already prepared, recover its presentation with `provisioning-status` or by repeating preparation with the original file, directory, name and relay option. The authority returns the original receipt if it recorded the admission before expiry. A first redemption after expiry requires fresh trusted approval. Keep the entire state directory out of images. Automatic submission, discovery and directory-key delivery across live endpoints need separate validation.
+
 ## Notifications
 
 The shared [push gateway](../Services/push-gateway/README.md) sends APNs notifications for the distributed companion app. It is separate from user-operated relays. Its Apple signing key must never be distributed to relay operators or included in a container image.

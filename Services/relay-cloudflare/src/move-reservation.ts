@@ -1,3 +1,4 @@
+import { deleteRouterBackupValue, putRouterBackupValue } from "./backup-router-source";
 import { base64Url, canonicalBase64, fromBase64Url, sha256, utf8 } from "./crypto";
 import { endpointId } from "./endpoint-proof";
 import { error, json, parseObject, readBody } from "./http";
@@ -233,25 +234,33 @@ export function readRecoveryCancellation(storage: DurableObjectStorage) {
 export function removeMoveReservation(storage: DurableObjectStorage, cancellation?: RecoveryCancellation): void {
   storage.transactionSync(() => {
     if (storage.kv.get(moveCommitKey) !== undefined) throw new Error("destination_move_committed");
-    storage.kv.delete(reservationKey);
-    storage.kv.delete(moveStageKey);
-    storage.kv.delete(movePreparedKey);
-    for (const [key] of storage.kv.list({ prefix: moveChunkPrefix })) storage.kv.delete(key);
-    if (cancellation) storage.kv.put(recoveryCancellationKey, cancellation);
+    deleteRouterBackupValue(storage, reservationKey);
+    deleteRouterBackupValue(storage, moveStageKey);
+    deleteRouterBackupValue(storage, movePreparedKey);
+    for (const [key] of storage.kv.list({ prefix: moveChunkPrefix })) deleteRouterBackupValue(storage, key);
+    if (cancellation) putRouterBackupValue(storage, recoveryCancellationKey, cancellation);
   });
 }
 
-function clearExpiredMoveReservation(storage: DurableObjectStorage, now: number): void {
+export function moveReservationCleanupAt(storage: DurableObjectStorage): number | undefined {
   const pending = storage.kv.get<Reservation>(reservationKey);
-  if (pending && now >= pending.expiresAt && storage.kv.get(movePreparedKey) === undefined &&
-      storage.kv.get(moveCommitKey) === undefined) removeMoveReservation(storage);
+  if (!pending || storage.kv.get(movePreparedKey) !== undefined || storage.kv.get(moveCommitKey) !== undefined) return undefined;
+  if (!Number.isSafeInteger(pending.expiresAt) || pending.expiresAt <= 0) throw new Error("invalid_move_reservation_expiry");
+  return pending.expiresAt;
+}
+
+function clearExpiredMoveReservation(storage: DurableObjectStorage, now: number): void {
+  const expiry = moveReservationCleanupAt(storage);
+  if (expiry !== undefined && now >= expiry) removeMoveReservation(storage);
 }
 
 export async function purgeMoveReservationPartition(storage: DurableObjectStorage, now: number): Promise<boolean> {
   if (storage.kv.get(privatePartitionMarker) !== true) return false;
-  clearExpiredMoveReservation(storage, now);
-  const pending = storage.kv.get<Reservation>(reservationKey);
-  if (pending && now < pending.expiresAt) await storage.setAlarm(pending.expiresAt);
+  const expiry = moveReservationCleanupAt(storage);
+  if (expiry !== undefined) {
+    if (now >= expiry) removeMoveReservation(storage);
+    else await storage.setAlarm(expiry);
+  }
   return true;
 }
 
@@ -278,11 +287,18 @@ export async function issueMoveReservation(
   const ticket = await signMove(identity.privateKey, "relay-move-ticket", JSON.stringify(fields));
   if (!moveExpiryIsValid(request.expiresAt, Date.now())) return error(400, "invalid_move_reservation");
   // Schedule deletion first, so a failed alarm write cannot leave an untracked private key.
-  storage.kv.put(privatePartitionMarker, true);
+  putRouterBackupValue(storage, privatePartitionMarker, true);
   await storage.setAlarm(request.expiresAt);
   if (!moveExpiryIsValid(request.expiresAt, Date.now())) return error(400, "invalid_move_reservation");
-  storage.kv.put<Reservation>(reservationKey, { requestId: request.requestId, expiresAt: request.expiresAt, ticket, transferPrivateKey });
+  putRouterBackupValue<Reservation>(storage, reservationKey, { requestId: request.requestId, expiresAt: request.expiresAt, ticket, transferPrivateKey });
   return json(ticket, 201);
 }
 
 export type { MoveRequest };
+
+export function emptyPrivateMovePartition(storage: DurableObjectStorage) {
+  return storage.kv.get(privatePartitionMarker) === true &&
+    [reservationKey, moveStageKey, movePreparedKey, moveCommitKey, recoveryCancellationKey]
+      .every(key => storage.kv.get(key) === undefined) &&
+    Array.from(storage.kv.list({ prefix: moveChunkPrefix, limit: 1 })).length === 0;
+}

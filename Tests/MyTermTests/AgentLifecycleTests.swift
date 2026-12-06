@@ -768,6 +768,55 @@ final class AgentLifecycleTests: XCTestCase {
         }
     }
 
+    func testAntigravityRecoveryKeepsTheOriginalRouteAcrossRelaunch() throws {
+        for (route, expected) in [
+            ("remote-agent", "agy --remote-agent --conversation 'agy-conversation'"),
+            ("local", "agy --conversation 'agy-conversation'"),
+            (nil, "agy --conversation 'agy-conversation'"),
+        ] {
+            let fixture = try makeFixture(isActive: false)
+            let directory = fixture.directory.appending(path: "agent worktree", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let cwd = Data(directory.path.utf8).base64EncodedString()
+            let routeField = route.map { ";agy_route=\($0)" } ?? ""
+            let report = try XCTUnwrap(AgentActivityMarker.report(fromPayload:
+                "agent=antigravity;event=ready;session=agy-conversation;cwd64=\(cwd)\(routeField)"))
+            fixture.session.activeForegroundProcessName = "agy"
+            fixture.session.emit(.agentActivity(report))
+            fixture.emit(.finished, agent: "antigravity", session: "agy-conversation")
+
+            XCTAssertEqual(fixture.session.restoreCommands.last?.command, expected)
+            XCTAssertEqual(fixture.session.restoreCommands.last?.directory, directory.standardizedFileURL)
+            fixture.model.persistWorkspaceStore()
+
+            let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+            XCTAssertEqual(relaunched.engine.configurations.first?.initialCommand, expected)
+            XCTAssertEqual(relaunched.engine.configurations.first?.workingDirectory, directory.standardizedFileURL)
+        }
+    }
+
+    func testUnsupportedAntigravityRouteLeavesTheShellAndKeepsTheConversation() throws {
+        let fixture = try makeFixture(isActive: false)
+        let directory = fixture.directory.appending(path: "original project", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let cwd = Data(directory.path.utf8).base64EncodedString()
+        let report = try XCTUnwrap(AgentActivityMarker.report(fromPayload:
+            "agent=antigravity;event=ready;session=original-id;cwd64=\(cwd);agy_route=unknown"))
+        fixture.session.emit(.agentActivity(report))
+        fixture.emit(.finished, agent: "antigravity", session: "original-id")
+        XCTAssertNil(fixture.session.restoreCommands.last?.command)
+        XCTAssertEqual(fixture.savedSession?.sessionID, "original-id")
+        fixture.model.persistWorkspaceStore()
+
+        let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+        XCTAssertNil(relaunched.engine.configurations.first?.initialCommand)
+        XCTAssertEqual(relaunched.engine.configurations.first?.workingDirectory, directory.standardizedFileURL)
+        XCTAssertEqual(relaunched.savedSession?.sessionID, "original-id")
+        relaunched.session.emit(.idleShellStarted)
+        relaunched.model.persistTerminalSnapshots()
+        XCTAssertEqual(relaunched.savedSession?.sessionID, "original-id")
+    }
+
     func testTheServerKeepsTheResumeCommandOfTheConversationInTheFolderItRanIn() throws {
         let fixture = try makeFixture(isActive: false)
         let agentDirectory = fixture.directory.appending(path: "agent worktree", directoryHint: .isDirectory)

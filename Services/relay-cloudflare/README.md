@@ -96,9 +96,27 @@ During an authorized deployment check, verify that Cloudflare accepts the genera
 
 Check the deployed Worker's **Settings → Trigger Events → View events** for scheduled outcomes. Use the real-time log stream to inspect the sanitized `relay_auth_cleanup` event, which reports the deleted-row counts and flags full batches. Persistent invocation logs are disabled in the manifest. In the isolated acceptance database, verify that scheduled runs drain expired rows and leave active credentials usable. [Cloudflare Cron Trigger history](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events) [Cloudflare real-time logs](https://developers.cloudflare.com/workers/observability/logs/real-time-logs/)
 
+## Application telemetry
+
+Enable the Worker’s OTLP log exporter by adding `--otlp-logs-endpoint "$grafana_otlp_logs_endpoint"` when preparing the deployment manifest. Use the full HTTPS logs URL for the Grafana Cloud OTLP gateway. For a gateway base URL ending in `/otlp`, append `/v1/logs`. Keep that deployment’s write-only OTLP credential in the protected secrets configuration as `RELAY_OTLP_AUTHORIZATION`, with the HTTP header value in the form `Basic <encoded credential>`. Give QA and production separate credentials even when their gateway URLs match.
+
+The Worker takes `deployment.environment.name` from deployment configuration. Hosted beta uses `staging`, hosted live uses `production`, and the invitation-only self-hosted QA relay uses `--otlp-environment test`. A self-hosted operator who enables export must choose `test`, `development`, `staging` or `production`. Self-hosted relays have no destination by default.
+
+The exporter sends `relay.cleanup` for each scheduled cleanup invocation. A separate Cloudflare rate limit samples `relay.capabilities` at an approximate threshold of 10 observations per minute per location. Records contain the relay revision, elapsed time and a bounded outcome or status. Cloudflare observability stays disabled. Each export has a two-second timeout and one delivery attempt. Cleanup continues to report its own outcome if export fails.
+
+Use the environment stream label in Grafana after checking the stack’s OTLP label mapping. For example, this selector finds the QA cleanup records on the default mapping.
+
+```logql
+{service_name="myterm-relay", deployment_environment_name="test"} |= "relay.cleanup"
+```
+
+Run `npm run build && node --test test/telemetry.test.mjs test/deployment.test.mjs` for local Workerd verification against a synthetic collector. Hosted ingestion, access isolation, alert queries and email delivery still need provider acceptance.
+
 ## Native passkey sign-in
 
 Open `/auth/register` or `/auth/login` in an authentication session. Query parameters are `redirect_uri`, `state`, `code_challenge` and `code_challenge_method=S256`, using the MyTerm callback allowlist. Registration accepts a one-use invitation in the `bootstrap_token` fragment, or `invitation` as its alias. The callback includes an authorization `code` and the original `state`. After validating both, exchange with `POST /v1/passkeys/session` using `{code, codeVerifier, redirectUri}`. The response contains `{accountId, session, expiresAt}`. The code expires after 90 seconds and is redeemed atomically. `expiresAt` is milliseconds since the Unix epoch.
+
+If storage defers an invitation registration, retry the same passkey response. A verified attempt that already reserved its invitation can finish for up to 24 hours after verification. It keeps the original account identity even if the invitation expires while the relay is unavailable.
 
 Passkey sign-in authorizes account access. Endpoint approval is separate. For the direct handoff, the candidate shares its signed `RelayAdmissionRequest` with the Mac. The Mac checks the candidate request against its relay and account, asks the person to approve, then submits the signed `admit` action. The Mac shares the signed `RelayAdmissionApproval` directly back to the candidate using a trusted channel such as in-person QR or AirDrop. The candidate pins the account anchor and server signing key from that response. Both handoff messages expire after five minutes and carry no private keys or relay session tokens.
 
@@ -159,6 +177,83 @@ The [account write lease design](account-write-leases.md) defines the expiry and
 
 ## Release work still open
 
-Cloudflare recovery must preserve the current invitation-consumption prefix `registration-invitations/consumed/v1/` outside database restores. Registration writes the conditional marker before acknowledging success. If the marker is written and D1 registration subsequently fails, an operator must issue a new invitation. Lifecycle deadlines currently deny relay access. Durable deletion and revocation suppression, active-data cleanup and lifecycle restore reconciliation require [relay recovery and Grafana operations](https://github.com/GordonBeeming/myterm/issues/153).
+Keep the current `SECURITY_CONTROL` bucket when recovering the relay. It holds invitation consumption, account deletion, endpoint revocation and move retirement records. The relay checks these records when accepting credentials and routing requests so older stored state cannot revive access already suppressed in R2.
+
+The recovery sections below describe account deletion, lifecycle closure, encrypted backups and the isolated importer. Provider copy retention, hosted restore drills and actual Worker-driven alerts are release acceptance gates.
 
 Native layout and inventory reconciliation is tracked in [Apple cross-server session inventory and agent activity](https://github.com/GordonBeeming/myterm/issues/218) and [replicated layout convergence and deferred termination](https://github.com/GordonBeeming/myterm/issues/156). Unavailable-source recovery still requires an authority-backed write fence on the old relay and verified recovery evidence. Production trust, move and hosted acceptance are tracked in [account trust and channel security](https://github.com/GordonBeeming/myterm/issues/178), [cross-relay moves and credential continuity](https://github.com/GordonBeeming/myterm/issues/179), and [Cloudflare relay pre-cutover validation](https://github.com/GordonBeeming/myterm/issues/154).
+
+## Hourly recovery exports
+
+Run the local recovery acceptance cases from this directory.
+
+```sh
+npm run check
+npm run build
+node --test test/backup-*.test.mjs test/account-lifecycle.test.mjs
+node --test --test-name-pattern='hourly trigger|production backup alarms|owner-scoped D1 backup lease|scheduled lifecycle|personal account deletion' test/relay.test.mjs
+```
+
+The hourly Worker trigger starts a persisted job. The job reads D1 from its primary and captures the account and private move Durable Objects through internal bindings. It checks the data sources again after capture. If an account registration is still waiting for its lifecycle record, the job retries the backup and leaves the last published archive available. The current lifecycle journal stays in the separate security-control bucket. Its verified contact and opt-out clocks are applied during restore. Transient socket state and challenge secrets are excluded.
+
+An operator can enable `--backup-d1-quiescence` for an active deployment after measuring the recovery window. The first attempt is optimistic. On fallback the job captures router pages while D1 writes continue, then acquires an owner-scoped D1 mutation lease for up to 30 seconds. It captures D1 and checks that its frozen router roster matches the captured routers. The job releases the lease as soon as the D1 checkpoint is verified. It then rechecks each router stamp before verifying ciphertext and publishing. The job advances at most four checkpoint steps per alarm and schedules the next alarm one second later. State-changing requests receive a retryable 503 while the lease holds. Authenticated WebSocket forwarding and lifecycle proof delivery continue. D1 enforces lease expiry using its own clock. The job allows three attempts per hour and sends a failure event if they are exhausted. Read recent successful archive publications to calculate the actual recovery point.
+
+### Enable backups and lifecycle enforcement
+
+1. Start on the development deployment with private security-control, export, and key buckets. Keep all three different and use deployment-specific names and credentials. The control and key buckets are outside every backup and restore target.
+2. Prepare the deployment in `--lifecycle-mode bootstrap`. Call `RelayRestoreOperator.initializeFreshControl()` through the authenticated operator service binding on a fresh control bucket. The minute job builds the lifecycle baseline using the current D1 account registration time and account-router state. The 90-day clock starts with the last verified endpoint contact, or the original registration time for an account that never had contact. Bootstrap preserves that absolute date and does not invent a rollout grace period. It writes `relay-lifecycle-baseline/v1` only after a full bounded sweep. Check its exact origin and verify any pre-upgrade move reservations are drained or represented in the current move registry before continuing.
+3. Change to `--lifecycle-mode enforce --backup-retention-days 30` after establishing the baseline. Add `RELAY_BACKUP_WRAPPING_KEY` to the deployment's protected secrets. It is 32 independently generated random bytes encoded as unpadded base64url. For a rotation, keep the previous value in `RELAY_BACKUP_PREVIOUS_WRAPPING_KEY` until the last key record wrapped with it expires. Complete one rotation before beginning another.
+4. Set a day-29 R2 lifecycle rule for the export and key buckets as an independent backstop. The app uses the same explicit usability cutoff for discovery, decryption, and cleanup. A 30-day setting uses a 29-day cutoff. Shorter settings reserve one hour for early cleanup. Run the provider-copy retention checks before promoting the deployment.
+
+The archive authenticates ciphertext chunks and its revisioned manifest. An independent control-bucket compare-and-swap publishes a fully verified attempt, ordered with account deletion. Abandoned attempts lose their usable keys and their prefixes are swept in bounded pages. Terminal streams, raw IPs, short-lived challenges, and reusable service secrets are outside the archive.
+
+Each alarm processes one bounded page per step and at most four steps. A D1 page contains up to 32 account references and makes at most two R2 suppression reads per account. This leaves headroom below the documented 1,000 internal subrequests per Workers Free invocation, including the D1, R2 and router calls around each page. Cloudflare documents a default 30-second Durable Object CPU limit and a 15-minute alarm wall-time limit. The job discards the attempt if it cannot verify the D1 checkpoint before the lease expires. Check the deployment's limits and measure actual alarm cadence and CPU before activating fallback. [Workers limits](https://developers.cloudflare.com/workers/platform/limits/#subrequests) [Durable Object limits](https://developers.cloudflare.com/durable-objects/platform/limits/)
+
+The production-cadence Workerd workload runs the hourly Worker trigger and real Durable Object alarms with sixteen registered accounts and recurring D1 mutations. It verifies that the archive publishes from the first bounded fallback and that writes resume. A separate test forwards ciphertext over authenticated client/server sockets while D1 returns `relay_backup_write_deferred`. Measure freeze length, rows, requests, ciphertext volume, RPO, RTO, and provider resource headroom under authorized Cloudflare load before enabling the option on a shared relay.
+
+### Verify an archive before isolated restore
+
+Use a Cloudflare token with read access to the deployment's three recovery buckets and the required wrapping key. Inject both through the operator's protected secret workflow. The command prints machine-readable status and aggregate record counts. It resolves the current publication registry and suppression records, verifies and decrypts the archive in memory, and leaves every bucket and database untouched.
+
+```sh
+npm run verify-backup -- \
+  --account-id "$relay_account_id" --origin "$relay_origin" \
+  --control-bucket "${relay_worker_name}-security-control" \
+  --export-bucket "${relay_worker_name}-backup-exports" \
+  --key-bucket "${relay_worker_name}-backup-keys" \
+  --hour "$relay_export_hour_utc" --schema 15 --protocol 1
+```
+
+Read the current Worker’s `ACCOUNT_DB` binding ID from the Cloudflare dashboard or the deployed Worker settings. Choose a fresh D1 database and Worker name for the restore. Prepare that target with the same logical deployment identity, `--source-database-id` from the source binding, `--database-id` from the fresh database, `--restore-target-name`, and a new `--restore-generation`. The command rejects identical source and target IDs. The isolated manifest uses a fresh Durable Object namespace and has no public routes or cron triggers. Connect an authenticated operator driver with a private service binding to the `RelayRestoreOperator` entrypoint. The control, export, and key bucket names remain bound to the original deployment.
+
+If the driver returns `relay_restore_fresh_target_required`, deletion evidence changed before the import completed. Leave the source paused and retire the partial target and its driver from the recovery workflow. Start with a fresh D1 database, Worker and Durable Object namespace, and a new restore generation. Replace the original bucket's pause marker with the new generation and bind the operator driver to the fresh target before restarting at `stage`. Keep the partial target's database and namespaces out of the new import.
+
+Use `--restore-driver-name` during manifest preparation to generate the driver manifest alongside the relay manifest. Give that separate driver an operator-only Cloudflare Access hostname during authorized recovery setup. It calls the isolated restore Worker over a service binding and also checks `RELAY_RESTORE_DRIVER_TOKEN`. Inject that token and the Cloudflare Access service credentials into `npm run restore-backup` through the protected secret workflow.
+
+```sh
+npm run restore-backup -- \
+  --origin "$relay_restore_driver_origin" --generation "$relay_restore_generation" \
+  --hour "$relay_export_hour_utc" --phase stage --steps 500
+```
+
+Use the same exact generation and hour for `apply`, `reconcile` and `accept`. The initializer takes only `--origin` and `--phase initialize`. Run `accept` only after approving route promotion. For a separately authorized fresh bootstrap deployment, supply `--phase initialize` to its driver.
+
+Place the exact paused generation in the original security-control bucket after authorizing the restoration window. The paused marker keeps the original relay closed as well as the isolated restore target. Drive `step(generation, hour, action)` through `stage`, `apply`, and `reconcile` until they return `staged`, `done`, and `verified`. If reconciliation returns `draining`, retry after existing lifecycle publications have reached their short provider deadline. Before `accept`, verify the target identity, expected move evidence, and absence of replay from suppressed or expired state. The `accept` phase stamps the verified D1 target and uses a conditional write on the security-control marker. The separate `script/accept-d1-restore.sql` command belongs to the legacy D1-only provider restore drill. Do not use it to open an isolated export restore. Route promotion is a separate operator step.
+
+Deploy the relay version with restore evidence fencing on both the source and target before pausing. The authenticated driver completes any reserved deletion while paused. If it reports `relay_restore_deletion_recovery_pending`, keep the relay paused, restore access to the shared control bucket, and retry the same phase so it can finish that reservation. For `relay_restore_live_evidence_pending`, retry after in-flight writes settle. If a write remains ambiguous, keep the target isolated. When it is safe and authorized to end the recovery window, restore the last known trusted gate for the original source and retry the exact signed operation there before starting a new isolated restore. A timed-out write remains reserved until its exact outcome is confirmed. If the acceptance response was lost, retry `accept` on the same isolated target with its original generation and archive hour.
+
+The isolated import preserves passkey bytes, unexpired credentials, durable encrypted state, and original absolute expiries. It stages ciphertext references, checks the current suppression and lifecycle data, and rebuilds the Durable Object projections. It refuses to open if an independent witness is newer than all available archived ciphertext. Resolve the missing evidence using a newer usable archive or current independently verified endpoint state. A source already retired stays fenced after an older restore, and forwarding needs the exact retained bundle and original expiry. If a legacy retirement has no independently verified expiry, its old route and forwarding stay inaccessible until exact independent evidence is recovered.
+
+After `accept` returns `accepted`, deploy the companion `<restore-target-name>.promoted.json` manifest to the same Worker. It retains the accepted database, both Durable Object namespaces, and the original buckets. It restores the maintenance schedules and removes the import-only binding. Transfer the approved canonical route to the accepted Worker after the promotion deploy, verify application access and scheduled maintenance, then retire the old Worker and private driver.
+
+### Request personal account deletion
+
+An owning personal account session first posts JSON to `/v1/accounts/<account-id>/deletion/options`. It receives a WebAuthn challenge. The deletion confirmation uses both proofs. The approved client or enrolled server signs the same challenge with the existing `myterm-relay-endpoint-v1` envelope, purpose `account-delete`, and the SHA-256 digest of the UTF-8 JSON object `{ "accountId": "...", "challenge": "..." }` in that property order. The client posts `challenge`, the fresh WebAuthn `credential`, `endpointId`, and the base64url `endpointSignature` to `/deletion/finish` under the account path. The relay closes existing account sockets before returning the committed deletion receipt. The native deletion screen and client ceremony still need wiring to this relay surface.
+
+### Provider gates, rollback, and alerts
+
+Before activating lifecycle cleanup or backup retention on a shared relay, exercise deletion and retry while sockets are active, inspect the active D1/DO purge and the retained control records, restore old snapshots after deletion, revocation, move expiry and grace cancellation, and audit key/backup bucket lifecycle, Cloudflare D1 Time Travel, and Durable Object recovery history. Measure provider timestamps and the time until expired key records and abandoned objects are inaccessible. A lifecycle rule alone does not establish a hard provider residual-copy bound.
+
+Use a separate Grafana destination and authorization per environment. With `--telemetry-account-audit`, provision a stable independent `RELAY_TELEMETRY_REFERENCE_KEY` for that deployment. Search `relay.security` by `account_ref` or `endpoint_ref` as structured metadata. These references are keyed, deployment-scoped pseudonyms. Keep the preceding reference key available to authorized operators through the retained log window if you rotate it. Alert on external capabilities probe failures, sustained server/platform errors, missing cleanup or telemetry, and two hours without a successful `relay.backup` event. Keep authentication throttling separate from ordinary rejected proofs. Exercise firing and resolved email delivery in development and record the measured log volume and retention. Cloudflare and Grafana provider checks require separately authorized environments and credentials.
+
+Run schema/config verification and a real restore from a recent verified archive before promoting these migrations. Older application binaries cannot enforce the new independent lifecycle authority. Use the isolated restore or a forward fix if a code-only rollback would put an older binary in charge of account access or retention.

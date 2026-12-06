@@ -54,9 +54,10 @@ extension AppModel {
                 agent: report.agent, sessionID: report.sessionID,
                 workingDirectory: report.workingDirectory ?? continued?.workingDirectory,
                 codexLauncher: report.codexLauncher ?? continued?.codexLauncher,
-                claudeConfiguration: report.claudeConfiguration ?? continued?.claudeConfiguration
+                claudeConfiguration: report.claudeConfiguration ?? continued?.claudeConfiguration,
+                antigravityRoute: report.antigravityRoute ?? continued?.antigravityRoute
             ),
-                  AgentSessionResume.canResume(reported) else { return }
+                  AgentSessionResume.canResume(reported) || reported.requiresManualRecovery else { return }
             // Moving to another conversation puts the current one in the left set. A rejoined one
             // comes back out only with its first turn, not with the SessionStart that rejoined it,
             // so that a SessionEnd still in flight from its earlier life cannot end its new one.
@@ -211,6 +212,8 @@ extension AppModel {
         guard !isSystemPoweringOff, !stoppedShellSessions.contains(sessionID),
               let process = terminalSessions[sessionID],
               process.activeForegroundProcessName == nil else { return }
+        guard tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?
+            .terminalSession?.agentSession?.requiresManualRecovery != true else { return }
         // exec can replace the shell without creating a separate foreground group. A live hook
         // identity is stronger evidence than the absence of a separate process name.
         guard !process.isRunning || liveAgentTabs[tabID] == nil else { return }
@@ -276,14 +279,14 @@ extension AppModel {
               let process = terminalSessions[session.id] else { return }
         var command: String?
         var directory: URL?
-        if let settings = try? store.resolvedSettings(for: workspaceID),
-           let handle = session.agentSession,
-           let resume = agentResumeCommand(for: session, name: tab.customTitle, settings: settings) {
-            if let saved = handle.workingDirectory {
+        if let settings = try? store.resolvedSettings(for: workspaceID), settings.restoresAgentSessions,
+           let handle = session.agentSession {
+            let resume = agentResumeCommand(for: session, name: tab.customTitle, settings: settings)
+            if let saved = handle.workingDirectory, resume != nil || handle.requiresManualRecovery {
                 if let valid = validDirectory(saved) {
                     (command, directory) = (resume, valid)
                 }
-            } else {
+            } else if handle.workingDirectory == nil {
                 command = resume
             }
         }

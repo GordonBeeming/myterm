@@ -1,3 +1,4 @@
+import { putRouterBackupValue } from "./backup-router-source";
 import { base64Url, canonicalBase64, sha256, utf8, verifyEd25519 } from "./crypto";
 import { endpointId } from "./endpoint-proof";
 import { error, json } from "./http";
@@ -53,7 +54,7 @@ export async function activatedReceipt(
   const purpose = proof.recoveryMove ? "relay-move-recovery-activated" : "relay-move-activated";
   const activationReceipt = await signSourceMove(control, destinationOrigin, signingKey, purpose, text);
   const receipt = { activation, activationReceipt };
-  storage.kv.put(activationKey, { commitDigest, receipt });
+  putRouterBackupValue(storage, activationKey, { commitDigest, receipt });
   return receipt;
 }
 
@@ -140,14 +141,14 @@ export async function writeForwarding(
   const digest = await sha256(utf8(JSON.stringify(bundle)));
   const pending = storage.kv.get<string>(retirementKey);
   if (pending && pending !== digest) return error(409, "move_forwarding_committed");
-  storage.kv.put(retirementKey, digest);
+  putRouterBackupValue(storage, retirementKey, digest);
   closeRouting();
   const expiresAt = await retireSourceMoveWriteFence(control, accountId, fence, {
     expiresAt: candidate, priorExpiry: prior?.expiresAt, digest, requireFence,
   });
   if (expiresAt === undefined || (prior && prior.expiresAt !== expiresAt)) return error(409, "source_move_write_fence_conflict");
   if (expiresAt <= Date.now()) return error(410, "move_forwarding_expired");
-  if (!prior) storage.kv.put<StoredForwarding>(forwardingKey, { expiresAt, bundle });
+  if (!prior) putRouterBackupValue<StoredForwarding>(storage, forwardingKey, { expiresAt, bundle });
   return json({ expiresAt, ...bundle }, prior ? 200 : 201);
 }
 
@@ -170,12 +171,12 @@ export async function writeRecoveryForwarding(
   const pending = storage.kv.get<string>(retirementKey);
   if (pending && pending !== verified.commitDigest) return error(409, "move_forwarding_committed");
   // Once the ordered recovery is verified, stop local routing even if publishing the R2 witness fails.
-  storage.kv.put(retirementKey, verified.commitDigest);
+  putRouterBackupValue(storage, retirementKey, verified.commitDigest);
   closeRouting();
   const expiresAt = await retireRecoveredSource(control, lease.account_id, verified, prior?.expiresAt ?? candidate);
   if (expiresAt === undefined || (prior && prior.expiresAt !== expiresAt)) return error(409, "source_move_write_fence_conflict");
   if (expiresAt <= Date.now()) return error(410, "move_forwarding_expired");
-  if (!prior) storage.kv.put<StoredForwarding>(forwardingKey, { expiresAt, bundle: verified.bundle });
+  if (!prior) putRouterBackupValue<StoredForwarding>(storage, forwardingKey, { expiresAt, bundle: verified.bundle });
   return json({ expiresAt, ...verified.bundle }, prior ? 200 : 201);
 }
 
@@ -194,6 +195,18 @@ export function scheduleForwardingCleanup(storage: DurableObjectStorage, now: nu
   if (!record?.bundle) return null;
   if (now < record.expiresAt) return record.expiresAt;
   // Retain the original expiry as a tombstone so retries cannot reopen the source.
-  storage.kv.put<StoredForwarding>(forwardingKey, { expiresAt: record.expiresAt });
+  putRouterBackupValue<StoredForwarding>(storage, forwardingKey, { expiresAt: record.expiresAt });
   return null;
+}
+
+// Current independent retirement still fences a predecessor if its older archive
+// did not contain a forwarding bundle. An exact replay may still retrieve the pinned expiry.
+export function reconcileSourceForwarding(storage: DurableObjectStorage, identity: string, expiresAt: number | null) {
+  const existing = storage.kv.get<StoredForwarding>(forwardingKey);
+  const pending = storage.kv.get<string>(retirementKey);
+  // A legacy retirement without an independent expiry still fences its source.
+  // Retain any local proof for an exact authorized replay, but don't serve it.
+  if (expiresAt !== null && ((existing && existing.expiresAt !== expiresAt) || (pending && pending !== identity))) return false;
+  if (!pending) putRouterBackupValue(storage, retirementKey, identity);
+  return true;
 }

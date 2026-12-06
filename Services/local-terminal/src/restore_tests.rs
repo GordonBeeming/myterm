@@ -334,6 +334,53 @@ fn a_lost_shell_comes_back_in_its_folder_and_runs_its_command_once() -> io::Resu
 }
 
 #[test]
+fn owner_restart_passes_the_antigravity_route_and_exact_id_to_the_launcher() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let work = directory.0.join("agent-worktree");
+    let bin = directory.0.join("bin");
+    fs::create_dir(&work)?;
+    fs::create_dir(&bin)?;
+    let launcher = bin.join("agy");
+    fs::write(
+        &launcher,
+        "#!/bin/sh\nprintf 'verified:%s:%s:%s:%s:%s\\n' \"${MYTERM_AGY_ROUTE:-none}\" \"${PWD##*/}\" \"$1\" \"$2\" \"$3\"\n",
+    )?;
+    fs::set_permissions(launcher, fs::Permissions::from_mode(0o755))?;
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Resources");
+    let path = format!("{}:{}:/usr/bin:/bin", resources.display(), bin.display());
+
+    {
+        let owner = Owner::start(&directory.0, "first", &store, false)?;
+        let integrated = integrated_env(&owner)?;
+        let environment = format!(r#"{integrated},"PATH":"{path}","MYTERM_PANE_ID":"pane""#);
+        let _terminal = launch_with(&owner, &directory.0, "/bin/sh", &environment)?;
+        let settings = serde_json::json!({
+            "command": "agy --remote-agent --conversation 'original-id'",
+            "directory": work,
+        });
+        assert_eq!(
+            set_restore(&owner, &settings.to_string())?,
+            b"Terminal restore saved"
+        );
+        wait_for("the exact Antigravity command to reach disk", || {
+            stored(&store).contains("original-id")
+        });
+    }
+
+    let owner = Owner::start(&directory.0, "restored", &store, true)?;
+    let mut terminal = attach(&owner)?;
+    expect_ready(&mut terminal)?;
+    read_until(
+        &mut terminal,
+        "verified:remote-agent:agent-worktree:--remote-agent:--conversation:original-id",
+    )?;
+    Ok(())
+}
+
+#[test]
 fn a_session_that_ended_on_purpose_is_not_brought_back() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");

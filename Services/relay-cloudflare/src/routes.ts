@@ -1,4 +1,5 @@
 import { maxInboxRequestBytes, maxStateRequestBytes } from "./account-storage";
+import { accountDeletion } from "./account-suppression";
 import { loginSession } from "./accounts";
 import { approvalRequestLimit } from "./approval-rendezvous";
 import { maxRoutingRemovalRequestBytes } from "./canonical-routing";
@@ -30,6 +31,13 @@ export async function accountRoute(
     return env.ACCOUNT_ROUTER.getByName(accountId).fetch(request);
   }
   if (request.method !== "POST") return error(405, "method_not_allowed");
+
+  if (route === "/deletion/options" || route === "/deletion/finish") {
+    if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
+    const router = env.ACCOUNT_ROUTER.getByName(accountId);
+    if (route === "/deletion/options") return router.accountDeletionOptions(accountId);
+    return router.deleteWithPasskey(accountId, await readJsonBody(request));
+  }
 
   if (route === "/move-stage/routing") {
     if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
@@ -75,6 +83,7 @@ export async function accountRoute(
     if (!await personalAccountExists(env, accountId)) return error(404, "account_not_found");
     const { suspended } = await readJson(request);
     if (typeof suspended !== "boolean") return error(400, "invalid_suspension");
+    if (await accountDeletion(env.SECURITY_CONTROL, accountId)) return error(401, "account_deleted");
     return env.ACCOUNT_ROUTER.getByName(accountId).suspend(suspended);
   }
 

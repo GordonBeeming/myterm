@@ -8,7 +8,7 @@
   "preview_urls": false,
   "upload_source_maps": true,
   "observability": { "enabled": false },
-  "triggers": { "crons": ["* * * * *"] },
+  "triggers": { "crons": ["* * * * *", "0 * * * *"] },
   "vars": {
     "RELAY_CHANNEL": "local",
     "RELAY_ORIGIN": "http://localhost:8787",
@@ -22,20 +22,25 @@
     { "name": "PUBLIC_REGISTRATION_SOURCE_RATE", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } },
     { "name": "PUBLIC_REGISTRATION_EDGE_RATE", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } },
     { "name": "LOGIN_SOURCE_RATE", "namespace_id": "1003", "simple": { "limit": 40, "period": 60 } },
-    { "name": "LOGIN_EDGE_RATE", "namespace_id": "1004", "simple": { "limit": 1600, "period": 60 } }
+    { "name": "LOGIN_EDGE_RATE", "namespace_id": "1004", "simple": { "limit": 1600, "period": 60 } },
+    { "name": "RELAY_CAPABILITIES_TELEMETRY_RATE", "namespace_id": "1005", "simple": { "limit": 10, "period": 60 } }
   ],
   "d1_databases": [
     { "binding": "ACCOUNT_DB", "database_name": "myterm-relay-local", "database_id": "00000000-0000-4000-8000-000000000001" }
   ],
   "r2_buckets": [
-    { "binding": "SECURITY_CONTROL", "bucket_name": "myterm-relay-local-security-control" }
+    { "binding": "SECURITY_CONTROL", "bucket_name": "myterm-relay-local-security-control" },
+    { "binding": "BACKUP_EXPORTS", "bucket_name": "myterm-relay-local-backup-exports" },
+    { "binding": "BACKUP_KEYS", "bucket_name": "myterm-relay-local-backup-keys" }
   ],
   "durable_objects": {
     "bindings": [
-      { "name": "ACCOUNT_ROUTER", "class_name": "AccountRouter" }
+      { "name": "ACCOUNT_ROUTER", "class_name": "AccountRouter" },
+      { "name": "BACKUP_JOB", "class_name": "RelayBackupJob" }
     ]
   },
   "migrations": [
-    { "tag": "account-router-v1", "new_sqlite_classes": ["AccountRouter"] }
+    { "tag": "account-router-v1", "new_sqlite_classes": ["AccountRouter"] },
+    { "tag": "relay-backup-job-v1", "new_sqlite_classes": ["RelayBackupJob"] }
   ]
 }
