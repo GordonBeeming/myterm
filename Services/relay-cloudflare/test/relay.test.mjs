@@ -1354,7 +1354,7 @@ test("canonical routing removal pages fence only learned identities and recover 
   let removalFault = false;
   const relay = inboxFixture(async request => {
     const key = await request.text();
-    if (removalFault && key.startsWith("relay-suppression/routing-removal/")) {
+    if (removalFault && key.startsWith("relay-suppression/routing-removal/") && key.endsWith("/" + removed.id)) {
       return new Response(null, { status: new URL(request.url).pathname === "/put" ? 208 : 503 });
     }
     return new Response(null, { status: 204 });
