@@ -100,7 +100,7 @@ test("preflight reports the version and rejects crossed beta origins and passkey
   assert.equal(supported.status, 200);
   const capabilities = await supported.json();
   assert.equal(capabilities.protocol, 1);
-  assert.equal(capabilities.schema, 15);
+  assert.equal(capabilities.schema, 16);
   const crossed = await relay.dispatchFetch("https://myterm-relay.gordonbeeming.dev/v1/capabilities");
   assert.equal(crossed.status, 421);
   const unsafe = await fixture({ RELAY_RP_ID: "gordonbeeming.dev" }).dispatchFetch(origin + "/v1/capabilities");
@@ -622,8 +622,15 @@ test("authenticated operator bootstrap issues a single-use invitation without gr
   const deferred = invites.findIndex(response => response.status === 503);
   assert.equal((await invites[deferred].json()).error, "relay_backup_write_deferred");
   assert.equal(await db.prepare("SELECT 1 FROM accounts WHERE role = 'personal'").first(), null);
+  const continuation = await db.prepare("SELECT expires_at FROM passkey_challenges WHERE challenge = ?")
+    .bind(proofs[deferred].challenge).first("expires_at");
+  assert.ok(continuation - Date.now() > 23 * 60 * 60 * 1000);
   await db.prepare("DELETE FROM relay_backup_write_lease").run();
+  await db.prepare("UPDATE registration_invitations SET expires_at = ?").bind(Date.now() - 1_000).run();
   assert.equal((await request("/v1/passkeys/register/finish", proofs[1 - deferred])).status, 403);
+  assert.equal((await request("/v1/passkeys/register/finish", {
+    ...proofs[deferred], credential: new VirtualAuthenticator().register(requests[deferred], selfOrigin),
+  })).status, 401);
   assert.equal((await request("/v1/passkeys/register/finish", proofs[deferred])).status, 201);
   assert.equal((await request("/v1/passkeys/register/finish", proofs[deferred])).status, 401);
   assert.equal((await request("/v1/passkeys/register/options", { invitation: token })).status, 403);

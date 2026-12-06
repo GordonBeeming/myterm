@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { backupConfigured, relayProtocol, relaySchema } from "./backup-job";
+import { backupConfigured, relayArchiveSchema, relayProtocol } from "./backup-job";
 import { routerBackupTables } from "./backup-router-source";
 import { initializeBackupPublication } from "./backup-publication";
 import { configuration, lifecycleMode } from "./config";
@@ -29,7 +29,7 @@ export class RelayRestoreOperator extends WorkerEntrypoint<Env> {
       keys: env.BACKUP_KEYS, wrappingKey: backup.wrappingKey, previousWrappingKey: backup.previousWrappingKey };
     switch (action) {
       case "stage":
-        return stageNextRestoreChunk(resources, generation, hour, { deployment: config.origin, schema: relaySchema,
+        return stageNextRestoreChunk(resources, generation, hour, { deployment: config.origin, schema: relayArchiveSchema,
           protocol: relayProtocol }, Date.now);
       case "apply":
         return applyNextRestoreChunk(resources, generation, hour, Date.now, async chunk => {

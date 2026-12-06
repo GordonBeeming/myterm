@@ -19,6 +19,7 @@ import { uuid } from "./move-reservation";
 import { exchangePasskeyCode, nativeAuthorization } from "./passkey-authorization";
 
 const challengeLifetime = 5 * 60 * 1000;
+const registrationContinuationLifetime = 24 * 60 * 60 * 1000;
 const sessionLifetime = 12 * 60 * 60 * 1000;
 const supportedAlgorithms = [-8, -7, -257];
 
@@ -29,6 +30,7 @@ type Challenge = {
   code_challenge: string | null;
   redirect_uri: string | null;
 };
+type RegistrationChallenge = Challenge & { registration_attempt: string | null };
 type Identity = { id: string; role: Role };
 type Passkey = Identity & {
   credential_id: string;
@@ -108,17 +110,19 @@ async function invitationAvailable(env: Env, hash: string): Promise<boolean> {
 }
 
 async function reserveRegistrationInvitation(env: Env, hash: string, attempt: string): Promise<string | null> {
-  const invitation = await env.ACCOUNT_DB.prepare(
-    "SELECT expires_at FROM registration_invitations WHERE token_hash = ?",
-  ).bind(hash).first<{ expires_at: number }>();
-  if (!invitation || invitation.expires_at <= Date.now()) return null;
-
   const key = consumedInvitationKey(hash);
-  const accountId = crypto.randomUUID();
-  const saved = await env.SECURITY_CONTROL.put(key, accountId, {
-    onlyIf: { etagDoesNotMatch: "*" },
-    customMetadata: { accountId, attempt, consumedAt: String(Date.now()) },
-  }) ?? await env.SECURITY_CONTROL.head(key);
+  let saved = await env.SECURITY_CONTROL.head(key);
+  if (!saved) {
+    const invitation = await env.ACCOUNT_DB.prepare(
+      "SELECT expires_at FROM registration_invitations WHERE token_hash = ?",
+    ).bind(hash).first<{ expires_at: number }>();
+    if (!invitation || invitation.expires_at <= Date.now()) return null;
+    const accountId = crypto.randomUUID();
+    saved = await env.SECURITY_CONTROL.put(key, accountId, {
+      onlyIf: { etagDoesNotMatch: "*" },
+      customMetadata: { accountId, attempt, consumedAt: String(Date.now()) },
+    }) ?? await env.SECURITY_CONTROL.head(key);
+  }
   // Only the exact verified proof may recover a reserved invitation. Legacy
   // markers have no proof binding and remain permanently consumed.
   const reservedId = saved?.customMetadata?.accountId;
@@ -204,10 +208,14 @@ async function registrationFinish(
   if (!restore) return error(503, "relay_restore_unavailable");
   const purpose = bootstrap ? "bootstrap" : "register";
   const claimed = await env.ACCOUNT_DB.prepare(
-    "SELECT user_handle, invitation_hash, code_challenge, redirect_uri FROM passkey_challenges " +
+    "SELECT user_handle, invitation_hash, code_challenge, redirect_uri, registration_attempt FROM passkey_challenges " +
     "WHERE challenge = ? AND purpose = ? AND expires_at > ?",
-  ).bind(challenge, purpose, Date.now()).first<Challenge>();
+  ).bind(challenge, purpose, Date.now()).first<RegistrationChallenge>();
   if (!claimed?.user_handle) return error(401, "invalid_passkey_challenge");
+  const proofDigest = claimed.invitation_hash ? await sha256(utf8(JSON.stringify([challenge, credentialResponse]))) : null;
+  if (claimed.registration_attempt !== null && claimed.registration_attempt !== proofDigest) {
+    return error(401, "invalid_passkey_challenge");
+  }
 
   let credential: WebAuthnCredential;
   try {
@@ -223,7 +231,22 @@ async function registrationFinish(
 
   const current = await readyRestoreGate(store);
   if (!current || current.generation !== restore.generation) return error(503, "relay_restore_unavailable");
-  const proofDigest = claimed.invitation_hash ? await sha256(utf8(JSON.stringify([challenge, credentialResponse]))) : null;
+  if (proofDigest && claimed.registration_attempt === null) {
+    // Keep only the exact verified invitation attempt available through a longer
+    // outage. Retries never renew this deadline and cannot verify a different key.
+    const now = Date.now();
+    const retained = await env.ACCOUNT_DB.prepare(`UPDATE passkey_challenges
+      SET registration_attempt = ?, expires_at = ?
+      WHERE challenge = ? AND purpose = 'register' AND invitation_hash IS NOT NULL
+      AND registration_attempt IS NULL AND expires_at > ?
+      RETURNING registration_attempt`).bind(proofDigest, now + registrationContinuationLifetime, challenge, now)
+      .first<{ registration_attempt: string }>();
+    if (!retained) {
+      const existing = await env.ACCOUNT_DB.prepare("SELECT registration_attempt FROM passkey_challenges WHERE challenge = ? AND expires_at > ?")
+        .bind(challenge, now).first<string>("registration_attempt");
+      if (existing !== proofDigest) return error(401, "invalid_passkey_challenge");
+    }
+  }
   const accountId = claimed.invitation_hash && proofDigest
     ? await reserveRegistrationInvitation(env, claimed.invitation_hash, proofDigest) : crypto.randomUUID();
   if (!accountId) return error(403, "invitation_unavailable");
@@ -233,8 +256,9 @@ async function registrationFinish(
   try {
     await env.ACCOUNT_DB.batch([
       env.ACCOUNT_DB.prepare("INSERT INTO accounts(id, role, user_handle, created_at) " +
-        "SELECT ?, ?, user_handle, ? FROM passkey_challenges WHERE challenge = ? AND purpose = ?")
-        .bind(accountId, bootstrap ? "operator" : "personal", now, challenge, purpose),
+        "SELECT ?, ?, user_handle, ? FROM passkey_challenges WHERE challenge = ? AND purpose = ? " +
+        "AND registration_attempt IS ? AND expires_at > ?")
+        .bind(accountId, bootstrap ? "operator" : "personal", now, challenge, purpose, proofDigest, now),
       env.ACCOUNT_DB.prepare("INSERT INTO passkeys(id, account_id, public_key, counter) VALUES (?, ?, ?, ?)")
         .bind(credential.id, accountId, credential.publicKey, credential.counter),
       authorization.statement,

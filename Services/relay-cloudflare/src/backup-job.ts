@@ -11,7 +11,9 @@ import { lifecycleBaselineComplete, markLifecycleBaselineComplete } from "./life
 import { readyRestoreGate } from "./restore-interlock";
 import { reportBackup } from "./telemetry";
 
-export const relaySchema = 15;
+export const relaySchema = 16;
+// Authentication challenges are transient and excluded from recovery archives.
+export const relayArchiveSchema = 15;
 export const relayProtocol = 1;
 const jobKey = "relay-backup-scheduled-hour";
 const completedHour = "relay-backup-last-finished-hour";
@@ -143,7 +145,7 @@ export class RelayBackupJob extends DurableObject<Env> {
           !await lifecycleBaselineComplete(this.env.SECURITY_CONTROL, this.env.RELAY_ORIGIN) || !await readyRestoreGate({ db: this.env.ACCOUNT_DB, control: this.env.SECURITY_CONTROL })) {
         throw new Error("relay_backup_unavailable");
       }
-      const policy: BackupPolicy = { hour, deployment: config.origin, revision: config.revision, schema: relaySchema,
+      const policy: BackupPolicy = { hour, deployment: config.origin, revision: config.revision, schema: relayArchiveSchema,
         protocol: relayProtocol, retentionDays: backup.days };
       const sources = {
         db: this.env.ACCOUNT_DB, control: this.env.SECURITY_CONTROL, exports: this.env.BACKUP_EXPORTS, keys: this.env.BACKUP_KEYS,
