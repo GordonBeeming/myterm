@@ -78,12 +78,13 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
     public let observerSequence: Int?
 
     public init(agent: String, activity: AgentActivity, sessionID: String? = nil, workingDirectory: URL? = nil, codexLauncher: CodexLauncher? = nil, toolRequestID: String? = nil, sessionTitle: String? = nil, turnID: String? = nil, beginsTurn: Bool = false, isStatusSnapshot: Bool = false, isWorkStart: Bool = false, toolCallID: String? = nil, capturedAt: Double? = nil, claudeConfiguration: ClaudeConfiguration? = nil, isNativeClaudeEvent: Bool = false, observerSequence: Int? = nil, antigravityRoute: AntigravityRoute? = nil) {
-        self.agent = agent
+        let name = agent == "agy" ? "antigravity" : agent
+        self.agent = name
         self.activity = activity
         self.sessionID = AgentSessionHandle.validatedSessionID(sessionID)
         self.workingDirectory = workingDirectory
         self.codexLauncher = codexLauncher
-        self.antigravityRoute = (agent == "antigravity" || agent == "agy") ? antigravityRoute : nil
+        self.antigravityRoute = name == "antigravity" ? antigravityRoute : nil
         self.sessionTitle = AgentSessionTitle.sanitized(sessionTitle)
         // Turn IDs are opaque comparison values, not command arguments. Native hooks
         // fingerprint them before transport; recovery's identifier rules do not apply.

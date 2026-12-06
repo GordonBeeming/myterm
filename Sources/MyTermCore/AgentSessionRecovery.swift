@@ -44,14 +44,15 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
         claudeConfiguration: ClaudeConfiguration? = nil,
         antigravityRoute: AntigravityRoute? = nil
     ) {
-        let name = agent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let reportedName = agent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let name = reportedName == "agy" ? "antigravity" : reportedName
         guard !name.isEmpty, let sessionID = Self.validatedSessionID(sessionID) else { return nil }
         guard workingDirectory == nil || workingDirectory?.isFileURL == true else { return nil }
         self.agent = name
         self.sessionID = sessionID
         self.workingDirectory = workingDirectory?.standardizedFileURL
         self.codexLauncher = name == "codex" ? (codexLauncher ?? .standard) : nil
-        self.antigravityRoute = (name == "antigravity" || name == "agy") ? antigravityRoute : nil
+        self.antigravityRoute = name == "antigravity" ? antigravityRoute : nil
         self.claudeConfiguration = name == "claude" ? claudeConfiguration.flatMap(Self.validated) : nil
     }
 
@@ -130,7 +131,7 @@ public enum AgentSessionResume {
             claudeProfilePrefix(handle.claudeConfiguration) + claudeResume(handle.sessionID, name: name)
         case "codex":
             "\((handle.codexLauncher ?? .standard).rawValue) resume \(shellQuoted(handle.sessionID))"
-        case "antigravity", "agy":
+        case "antigravity":
             handle.requiresManualRecovery ? nil :
                 "agy\(handle.antigravityRoute == .remoteAgent ? " --remote-agent" : "") --conversation \(shellQuoted(handle.sessionID))"
         case "grok":

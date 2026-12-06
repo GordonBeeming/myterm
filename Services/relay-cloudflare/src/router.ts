@@ -1,13 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { approvalRendezvous, initializeApprovalRendezvous } from "./approval-rendezvous";
 import { acknowledgeOperation, enqueueOperation, listOperations, readState, writeState } from "./account-storage";
-import {
-  accountDeletion, endpointRevocation, recordEndpointRevocation, recordRoutingRemoval, SuppressionWriteRejected,
-} from "./account-suppression";
+import { accountDeletion, endpointRevocation, recordEndpointRevocation, recordRoutingRemoval } from "./account-suppression";
 import { adoptWriteLeases, installWriteLease, offerWriteLease, writeLeaseGate,
   type WriteLeaseAdoptionPin, type WriteLeaseGate, type WriteLeaseScope } from "./account-write-leases";
 import { sourceMovePasskeyOptions, sourceMovePasskeyProof } from "./accounts";
-import { verifyCanonicalRoute, verifyRoutingRemovalPage, type VerifiedRoutingAuthorization } from "./canonical-routing";
+import { verifyCanonicalRoute, verifyRoutingRemovalPage, type RoutingRemovalPage, type VerifiedRoutingAuthorization } from "./canonical-routing";
 import { moveForwardingLifetime, writeLeaseControlsAvailable } from "./config";
 import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
 import { endpointId, validSigningKey, verifyProof } from "./endpoint-proof";
@@ -51,6 +49,8 @@ const maxQueuedControlsPerSocket = maxOutstandingFrames + 8;
 const maxQueuedSuspensions = 4;
 const maxStorageRequests = 8;
 const storageRequestTimeout = 5_000;
+const routingRemovalRetryDelay = 30_000;
+const pendingRoutingRemovalPage = "pending-routing-removal-page-v1";
 const sourceMoveStepUp = "source-move-step-up-v1";
 const writeLeaseAdoptionKey = "account-write-lease-adoption-v1";
 
@@ -396,6 +396,9 @@ export class AccountRouter extends DurableObject<Env> {
         }
         return json(await sourceFenceResponse(this.env.SECURITY_CONTROL, accountId, existing));
       }
+      if (this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage)) {
+        return error(409, "canonical_routing_projection_pending");
+      }
       if (lease && await sourceMoveBlocksWrites(this.env.SECURITY_CONTROL, accountId, anchor, lease.location_digest)) {
         return error(409, "move_source_fenced");
       }
@@ -559,7 +562,8 @@ export class AccountRouter extends DurableObject<Env> {
     return this.serializeRequest(async () => {
       const scope = this.activationScope();
       if (!scope || scope.destinationAccountId !== accountId || !this.usable(this.state(), Date.now()) ||
-          hasMovedSource(this.ctx.storage) || !await movedLocationReady(this.env.ACCOUNT_DB, scope)) {
+          hasMovedSource(this.ctx.storage) || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId) ||
+          !await movedLocationReady(this.env.ACCOUNT_DB, scope)) {
         return error(409, "move_destination_unavailable");
       }
       return this.projectRoutingRemovals(parseObject(payload), scope.account, scope.destinationOrigin, accountId);
@@ -1024,15 +1028,49 @@ export class AccountRouter extends DurableObject<Env> {
       return json({ error: "canonical_routing_checkpoint_mismatch", checkpoint }, 409);
     }
 
+    const pending = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+    if (pending && JSON.stringify(pending) !== JSON.stringify(page)) {
+      return json({ error: "canonical_routing_projection_pending", checkpoint }, 409);
+    }
+    if (await sourceFence(this.env.ACCOUNT_DB, accountId)) return error(409, "move_source_fenced");
+    if (page.removals.length > 0 && !pending) {
+      await this.scheduleRoutingRemovalRetry();
+      // An exact verified page must remain resumable even if its submitter removes itself.
+      this.ctx.storage.kv.put(pendingRoutingRemovalPage, page);
+    }
+    await this.applyRoutingRemovalPage(accountId, page);
+    return json({ checkpoint: page.through });
+  }
+
+  private async applyRoutingRemovalPage(accountId: string, page: RoutingRemovalPage): Promise<void> {
     for (const { endpointId } of page.removals) {
       await this.suppressEndpoint(accountId, endpointId, true);
     }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET sequence = excluded.sequence, digest = excluded.digest`,
-        locationDigest, locationSequence, page.through.sequence, page.through.digest);
+        page.locationDigest, page.locationSequence, page.through.sequence, page.through.digest);
+      this.ctx.storage.kv.delete(pendingRoutingRemovalPage);
     });
-    return json({ checkpoint: page.through });
+  }
+
+  private async resumeRoutingRemovalPage(accountId: string, page: RoutingRemovalPage): Promise<void> {
+    const state = this.state();
+    const projection = this.routingProjection();
+    const location = this.expectedRoutingLocation();
+    if (state.anchor !== page.account || !this.usable(state, Date.now()) ||
+        (location && (location.digest !== page.locationDigest || location.sequence !== page.locationSequence)) ||
+        (projection ? (projection.location_digest !== page.locationDigest || projection.location_sequence !== page.locationSequence ||
+          projection.sequence !== page.after.sequence || projection.digest !== page.after.digest) :
+          (page.after.sequence !== 0 || page.after.digest !== page.account)) ||
+        !await this.activatedLocationAvailable() || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId) ||
+        await sourceFence(this.env.ACCOUNT_DB, accountId)) return;
+    await this.applyRoutingRemovalPage(accountId, page);
+  }
+
+  private scheduleRoutingRemovalRetry(): Promise<void> {
+    const now = Date.now();
+    return this.schedule(now, null, now + routingRemovalRetryDelay);
   }
 
   private admitCanonicalRoute(route: VerifiedRoutingAuthorization, key: string, attempt: AdmissionAttempt, lease: WriteLeaseGate): Response {
@@ -1093,26 +1131,23 @@ export class AccountRouter extends DurableObject<Env> {
       // Hibernated sockets can outlive this request. Store the fence before R2 can change.
       await this.ctx.storage.sync();
       await record(this.env.SECURITY_CONTROL, accountId, id, Date.now());
-      if (wasPending && !canonical) await this.revokedEndpoint(accountId, id);
-      else this.applyEndpointRevocation(id, canonical);
-    } catch (cause) {
-      if (!wasPending && cause instanceof SuppressionWriteRejected) {
-        this.sql.exec("DELETE FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id);
+      if (wasPending && !canonical) {
+        const suppressed = await endpointRevocation(this.env.SECURITY_CONTROL, accountId, id);
+        if (!suppressed) throw new Error("relay_suppression_evidence_unavailable");
+        this.applyEndpointRevocation(id, suppressed === "routing-remove");
       } else {
-        this.closeSockets(this.ctx.getWebSockets(id), "endpoint access denied");
+        this.applyEndpointRevocation(id, canonical);
       }
+    } catch (cause) {
+      this.closeSockets(this.ctx.getWebSockets(id), "endpoint access denied");
       throw cause;
     }
   }
 
   private async revokedEndpoint(accountId: string, id: string): Promise<boolean> {
     const record = await endpointRevocation(this.env.SECURITY_CONTROL, accountId, id);
-    if (!record) {
-      if (this.endpointSuppressionPending(id)) {
-        this.sql.exec("DELETE FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id);
-      }
-      return false;
-    }
+    // A negative HEAD cannot rule out a later commit from an outstanding PUT.
+    if (!record) return this.endpointSuppressionPending(id);
     this.applyEndpointRevocation(id, record === "routing-remove");
     return true;
   }
@@ -1458,21 +1493,24 @@ export class AccountRouter extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.serialize(async () => {
+      const pending = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
       if (!await readyRestoreGate(this.leaseStore())) {
         this.sql.exec("DELETE FROM connect_tickets");
         this.closeSockets(this.ctx.getWebSockets(), "relay restore paused");
+        if (pending) await this.scheduleRoutingRemovalRetry();
         return;
       }
       const accountId = this.ctx.id.name;
       const sockets = this.ctx.getWebSockets();
-      if (accountId && uuid.test(accountId) && sockets.length > 0) {
+      if (accountId && uuid.test(accountId) && (pending || sockets.length > 0)) {
         const unavailable = await accountDeletion(this.env.SECURITY_CONTROL, accountId).catch(() => {
           console.error(JSON.stringify({ event: "relay_suppression_unavailable" }));
-          return true;
+          return undefined;
         });
-        if (unavailable) {
+        if (unavailable !== null) {
           this.suspensionGeneration++;
           this.closeSockets(sockets, "relay access denied");
+          if (pending && unavailable === undefined) await this.scheduleRoutingRemovalRetry();
           return;
         }
       }
@@ -1483,13 +1521,22 @@ export class AccountRouter extends DurableObject<Env> {
         return;
       }
       if (await purgeMoveReservationPartition(this.ctx.storage, now)) return;
+      if (pending && accountId && uuid.test(accountId)) {
+        await this.scheduleRoutingRemovalRetry();
+        try {
+          await this.resumeRoutingRemovalPage(accountId, pending);
+        } catch {
+          console.error(JSON.stringify({ event: "relay_routing_removal_retry_failed" }));
+        }
+      }
       const state = this.state();
       const deadline = Math.min(state.grace_deadline ?? Number.POSITIVE_INFINITY, (state.last_contact ?? now) + inactivity);
       if (now >= deadline) {
         this.closeSockets(this.ctx.getWebSockets(), "relay access expired");
         return;
       }
-      let next = deadline;
+      const pendingRetry = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+      let next = pendingRetry ? Math.min(deadline, Date.now() + routingRemovalRetryDelay) : deadline;
       for (const socket of sockets) {
         if (socket.readyState !== WebSocket.OPEN) continue;
         const frame: Socket = socket.deserializeAttachment();

@@ -107,6 +107,29 @@ test("an empty Grafana HTTP 204 succeeds and an HTTP 503 emits a failure diagnos
   assert.equal(failures.length, 1);
 });
 
+test("OTLP rejection counts and oversized responses emit only a fixed diagnostic", async t => {
+  const collectorDetails = "collector details must stay private";
+  let collectorResponse = () => Response.json({ partialSuccess: { rejectedLogRecords: "0", errorMessage: collectorDetails } });
+  const failures = [];
+  const { relay } = await fixture(t, {
+    receive: () => collectorResponse(),
+    handleStructuredLogs(log) {
+      if (log.message.includes("relay_telemetry_export_failed")) failures.push(log.message);
+    },
+  });
+  const worker = await relay.getWorker();
+  const run = async () => assert.equal((await worker.scheduled({ cron: "* * * * *" })).outcome, "ok");
+  await run();
+  for (const rejectedLogRecords of [1, "1"]) {
+    collectorResponse = () => Response.json({ partialSuccess: { rejectedLogRecords, errorMessage: collectorDetails } });
+    await run();
+  }
+  collectorResponse = () => Response.json({ extra: collectorDetails.repeat(512) });
+  await run();
+  for (let retry = 0; failures.length < 3 && retry < 50; retry++) await delay(20);
+  assert.deepEqual(failures, Array(3).fill(JSON.stringify({ event: "relay_telemetry_export_failed" })));
+});
+
 test("a cleanup failure keeps its scheduled outcome and exports a fixed production error", async t => {
   const origin = "https://myterm-relay.gordonbeeming.dev";
   const { relay, requests } = await fixture(t, {

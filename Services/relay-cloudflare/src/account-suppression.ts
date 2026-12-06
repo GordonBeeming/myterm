@@ -2,8 +2,6 @@ const deletionKey = (accountId: string) => "relay-suppression/deletion/v1/" + ac
 const revocationKey = (accountId: string, endpointId: string) => "relay-suppression/revocation/v1/" + accountId + "/" + endpointId;
 const removalKey = (accountId: string, endpointId: string) => "relay-suppression/routing-removal/v1/" + accountId + "/" + endpointId;
 
-export class SuppressionWriteRejected extends Error {}
-
 function markerTimestamp(record: R2Object, action: string): number {
   const metadata = record.customMetadata;
   const timestamp = Number(metadata?.timestamp);
@@ -27,7 +25,7 @@ async function suppress(control: R2Bucket, key: string, action: string, timestam
   } catch (cause) {
     // A lost write reply does not establish whether R2 committed the record.
     record = await control.head(key);
-    if (!record) throw new SuppressionWriteRejected("relay_suppression_write_rejected", { cause });
+    if (!record) throw cause;
   }
   record ??= await control.head(key);
   if (!record) throw new Error("relay_suppression_write_unavailable");

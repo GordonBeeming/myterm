@@ -41,10 +41,17 @@ final class AgentActivityMarkerTests: XCTestCase {
             let payload = "agent=\(agent);event=ready;session=original-id;agy_route="
             let remote = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload + "remote-agent"))
             let unknown = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload + "unknown"))
+            XCTAssertEqual(remote.agent, "antigravity")
             XCTAssertEqual(remote.sessionID, "original-id")
             XCTAssertEqual(remote.antigravityRoute, .remoteAgent)
+            XCTAssertEqual(unknown.agent, remote.agent)
             XCTAssertEqual(unknown.sessionID, "original-id")
             XCTAssertEqual(unknown.antigravityRoute, .unknown)
+            let saved = Data(#"{"agent":"\#(agent)","sessionID":"original-id","antigravityRoute":"remote-agent"}"#.utf8)
+            let handle = try JSONDecoder().decode(AgentSessionHandle.self, from: saved)
+            XCTAssertEqual(handle.agent, remote.agent)
+            XCTAssertEqual(handle.sessionID, remote.sessionID)
+            XCTAssertEqual(handle.antigravityRoute, remote.antigravityRoute)
         }
     }
 

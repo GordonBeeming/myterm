@@ -74,6 +74,12 @@ function inboxFixture(gate, overrides) {
           restoreLegacyEndpoint(endpointId) {
             this.testStorage.sql.exec("UPDATE endpoints SET relay_enabled = 1 WHERE id = ?", endpointId);
           }
+          async runRoutingRecoveryAlarm() {
+            if (await this.testStorage.getAlarm() === null) throw new Error("Missing routing recovery alarm");
+            await this.testStorage.deleteAlarm();
+            await super.alarm();
+            return this.testStorage.sql.exec("SELECT sequence, digest FROM canonical_routing_checkpoint").one();
+          }
         }
       ` },
       { type: "ESModule", path: "dist/index.js" },
@@ -686,16 +692,19 @@ test("revocation fails without a ledger write and survives an older router", asy
   const { accountId, session } = await registerUser(relay);
   const founder = new Endpoint();
   const client = new Endpoint();
+  const unconfirmed = new Endpoint();
   const server = new Endpoint();
   const anchor = newAnchor();
   const signed = (purpose, fields, token) => action(relay, origin, accountId, anchor, founder, purpose, fields, token);
-  const challenge = () => post(relay, "/v1/accounts/" + accountId + "/endpoint-challenge", {
-    endpointId: client.id, purpose: "connect",
+  const challenge = (endpoint = client) => post(relay, "/v1/accounts/" + accountId + "/endpoint-challenge", {
+    endpointId: endpoint.id, purpose: "connect",
   });
   assert.equal((await signed("genesis", { anchor, signingKey: founder.publicKey }, session)).status, 201);
-  assert.equal((await signed("admit", {
-    targetEndpointId: client.id, signingKey: client.publicKey, kind: "client", relayEnabled: true,
-  })).status, 201);
+  for (const endpoint of [client, unconfirmed]) {
+    assert.equal((await signed("admit", {
+      targetEndpointId: endpoint.id, signingKey: endpoint.publicKey, kind: "client", relayEnabled: true,
+    })).status, 201);
+  }
   assert.equal((await signed("admit", {
     targetEndpointId: server.id, signingKey: server.publicKey, kind: "server", relayEnabled: true,
   })).status, 201);
@@ -703,19 +712,14 @@ test("revocation fails without a ledger write and survives an older router", asy
     targetEndpointId: server.id, operationId: randomBytes(16).toString("base64url"),
     expiresAt: Date.now() + 60_000, ciphertext: "AQ",
   })).status, 201);
-  let clientSocket = await connect(relay, origin, accountId, anchor, client);
+  const clientSocket = await connect(relay, origin, accountId, anchor, client);
   const serverSocket = await connect(relay, origin, accountId, anchor, server);
-  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 503);
-  assert.equal((await challenge()).status, 200);
-  assert.equal(clientSocket.readyState, WebSocket.OPEN);
-
-  failedConfirmation = true;
-  const noCommitClosed = nextWebSocketEvent(clientSocket, "close");
-  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 503);
+  const unconfirmedSocket = await connect(relay, origin, accountId, anchor, unconfirmed);
+  const noCommitClosed = nextWebSocketEvent(unconfirmedSocket, "close");
+  assert.equal((await signed("revoke", { targetEndpointId: unconfirmed.id })).status, 503);
   assert.equal((await noCommitClosed).code, 4403);
-  assert.equal((await challenge()).status, 503);
-  failedConfirmation = false;
-  clientSocket = await connect(relay, origin, accountId, anchor, client);
+  assert.equal((await challenge(unconfirmed)).status, 401);
+  assert.equal(clientSocket.readyState, WebSocket.OPEN);
 
   const reserved = await action(relay, origin, accountId, anchor, client, "connect");
   assert.equal(reserved.status, 200);
@@ -740,6 +744,8 @@ test("revocation fails without a ledger write and survives an older router", asy
   assert.equal((await challenge()).status, 401);
   storageFault = 204;
   assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 200);
+  assert.equal((await signed("revoke", { targetEndpointId: unconfirmed.id })).status, 200);
+  assert.equal((await challenge(unconfirmed)).status, 401);
   const router = (await relay.getDurableObjectNamespace("ACCOUNT_ROUTER")).getByName(accountId);
   await router.restoreLegacyEndpoint(client.id);
   const inbox = await action(relay, origin, accountId, anchor, server, "inbox-list");
@@ -1415,6 +1421,9 @@ test("canonical routing removal pages fence only learned identities and recover 
   assert.equal(survivingSocket.readyState, WebSocket.OPEN);
   assert.deepEqual((await (await project(undefined)).json()).checkpoint, second);
   assert.equal((await signed(removed, "connect")).status, 503);
+  const differentPage = await project(page(second, { sequence: third.sequence, digest: "91".repeat(32) }, removal));
+  assert.equal(differentPage.status, 409);
+  assert.deepEqual(await differentPage.json(), { error: "canonical_routing_projection_pending", checkpoint: second });
 
   removalFault = false;
   assert.equal((await signed(removed, "connect")).status, 401);
@@ -1426,6 +1435,69 @@ test("canonical routing removal pages fence only learned identities and recover 
   assert.equal((await signed(removed, "relay-setting", { revision: 1, enabled: true })).status, 401);
   assert.equal((await admit(removed)).status, 409);
   survivingSocket.close();
+});
+
+test("an authenticated routing removal page can finish after revoking its only submitting endpoint", async () => {
+  let failSubmitterRemoval = false;
+  let failConfirmation = false;
+  const relay = inboxFixture(async request => {
+    const key = await request.text();
+    if (failSubmitterRemoval && key.startsWith("relay-suppression/routing-removal/") && key.endsWith("/" + founder.id)) {
+      const operation = new URL(request.url).pathname;
+      if (operation === "/put") {
+        failConfirmation = true;
+        return new Response(null, { status: 208 });
+      }
+      if (operation === "/head" && failConfirmation) return new Response(null, { status: 503 });
+    }
+    return new Response(null, { status: 204 });
+  });
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const founder = new Endpoint();
+  const authority = new Endpoint();
+  const removed = new Endpoint();
+  const { receipt: genesis, digest: anchor } = signedAccountStatement(founder, "genesis", {
+    authority: authority.publicKey, firstClient: founder.publicKey, nonce: randomBytes(32).toString("base64url"),
+  });
+  const { receipt: location, digest: locationDigest } = signedAccountStatement(authority, "relay-location", {
+    account: anchor, previous: anchor, relayAccountId: accountId, relayOrigin: origin, sequence: 0,
+  });
+  const signed = (purpose, fields = {}, token) => action(relay, origin, accountId, anchor, founder, purpose, fields, token);
+  assert.equal((await signed("genesis", { anchor, signingKey: founder.publicKey }, session)).status, 201);
+  const founderSocket = await connect(relay, origin, accountId, anchor, founder);
+  const initial = await signed("canonical-route-removals", { genesis, location });
+  assert.equal(initial.status, 200);
+  const { checkpoint: after } = await initial.json();
+  const through = { digest: "90".repeat(32), sequence: 2 };
+  const page = signedAccountStatement(authority, "relay-routing-removal-page", {
+    account: anchor, after, locationDigest, locationSequence: 0,
+    removals: [{ endpointId: founder.id, sequence: 1 }, { endpointId: removed.id, sequence: 2 }], through,
+  }).receipt;
+  const body = { endpointId: founder.id, genesis, location, page };
+  const base = "/v1/accounts/" + accountId;
+  const reservation = await post(relay, base + "/endpoint-challenge", {
+    endpointId: founder.id, purpose: "canonical-route-removals",
+  });
+  assert.equal(reservation.status, 200);
+  const { nonce } = await reservation.json();
+  const closed = nextWebSocketEvent(founderSocket, "close");
+  failSubmitterRemoval = true;
+  const submitted = await post(relay, base + "/actions/canonical-route-removals", body, {
+    "MyTerm-Nonce": nonce,
+    "MyTerm-Signature": founder.signature(origin, anchor, "canonical-route-removals", nonce, JSON.stringify(body)),
+  });
+  assert.equal(submitted.status, 503);
+  assert.equal((await closed).code, 4403);
+
+  failSubmitterRemoval = false;
+  assert.equal((await signed("canonical-route-removals", { genesis, location, page })).status, 401);
+  assert.equal((await signed("connect")).status, 401);
+  const router = (await relay.getDurableObjectNamespace("ACCOUNT_ROUTER")).getByName(accountId);
+  assert.deepEqual(await router.runRoutingRecoveryAlarm(), through);
+  assert.equal((await signed("connect")).status, 401);
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  assert.ok(await control.head("relay-suppression/routing-removal/v1/" + accountId + "/" + removed.id));
 });
 
 test("approved clients retrieve only their account's latest opaque state with its writer offline", async () => {
@@ -1861,6 +1933,20 @@ test("native passkey sign-in returns a code bound to its S256 verifier and exact
   const expiredHash = createHash("sha256").update(expiredCode).digest("hex");
   const codeHash = createHash("sha256").update(code).digest("hex");
   const db = await relay.getD1Database("ACCOUNT_DB");
+  const candidate = () => db.prepare(
+    "SELECT account_id FROM passkey_authorization_codes WHERE code_hash = ?",
+  ).bind(codeHash).first();
+  const { account_id: accountId } = await candidate();
+  const countSessions = () => db.prepare("SELECT COUNT(*) AS count FROM login_sessions WHERE account_id = ?")
+    .bind(accountId).first("count");
+  const previousSessions = await countSessions();
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const deletionKey = "relay-suppression/deletion/v1/" + accountId;
+  await control.put(deletionKey, "unreadable deletion evidence");
+  assert.equal((await exchange(payload)).status, 503);
+  assert.deepEqual(await candidate(), { account_id: accountId });
+  assert.equal(await countSessions(), previousSessions);
+  await control.delete(deletionKey);
   await db.prepare(
     "INSERT INTO passkey_authorization_codes(code_hash, account_id, code_challenge, redirect_uri, expires_at) " +
     "SELECT ?, account_id, code_challenge, redirect_uri, ? FROM passkey_authorization_codes WHERE code_hash = ?",

@@ -1,4 +1,5 @@
 import { otlpEnvironment, otlpLogsEndpoint, type Configuration } from "./config";
+import { parseObject, readBody } from "./http";
 
 type TelemetryBindings = {
   RELAY_OTLP_LOGS_ENDPOINT?: string;
@@ -37,6 +38,21 @@ const text = (key: string, stringValue: string) => ({ key, value: { stringValue 
 const integer = (key: string, value: number) => ({ key, value: { intValue: String(value) } });
 type Attribute = ReturnType<typeof text> | ReturnType<typeof integer>;
 
+async function collectorAccepted(response: Response): Promise<boolean> {
+  if (!response.ok) {
+    await response.body?.cancel();
+    return false;
+  }
+  const body = await readBody(response, maxPayloadBytes);
+  if (body.length === 0) return true;
+  const { partialSuccess } = parseObject(body);
+  if (!partialSuccess || typeof partialSuccess !== "object" || !("rejectedLogRecords" in partialSuccess)) return true;
+  const { rejectedLogRecords } = partialSuccess;
+  const rejected = typeof rejectedLogRecords === "number" ? rejectedLogRecords > 0 :
+    typeof rejectedLogRecords === "string" && /^\d+$/.test(rejectedLogRecords) && /[1-9]/.test(rejectedLogRecords);
+  return !rejected;
+}
+
 async function sendLog(
   { endpoint, authorization, environment, revision }: Destination,
   name: "relay.cleanup" | "relay.capabilities", severityNumber: 9 | 13 | 17,
@@ -71,8 +87,7 @@ async function sendLog(
       signal: AbortSignal.timeout(exportTimeoutMs),
       body,
     });
-    await response.body?.cancel();
-    if (response.ok) return;
+    if (await collectorAccepted(response)) return;
   } catch {
     // Log only the outcome. Transport and collector errors can contain credentials or URLs.
   }
