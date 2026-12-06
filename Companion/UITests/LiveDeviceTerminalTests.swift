@@ -87,18 +87,19 @@ final class LiveDeviceTerminalTests: XCTestCase {
         let placeholder = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == %@", "Attaching terminal")).firstMatch
         let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch
-        let restoring = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@", "Restoring terminal…")).firstMatch
-        // A surface exists as soon as the attach is sent, so readiness also needs the checkpoint
-        // in and the screen titled for the session that was tapped. The row's label holds the
-        // tab title, which the terminal screen uses as its navigation title.
-        func showsAttached(_ rowLabel: String) -> XCTNSPredicateExpectation {
-            XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                guard surface.exists, !placeholder.exists, !restoring.exists else { return false }
-                return app.navigationBars.allElementsBoundByIndex.contains { bar in
-                    !bar.identifier.isEmpty && !["Inbox", "Macs"].contains(bar.identifier)
-                        && rowLabel.contains(bar.identifier)
-                }
+        // The status label is named after its tab, so it shows which session the pane holds. Only
+        // these texts mean the checkpoint is in and nothing failed. Restoring, a restore failure or
+        // a dropped connection all read differently.
+        let readyStatuses: Set<String> = ["You have control", "Requesting control…", "View only",
+                                          "View only — another device has control"]
+        func status(of rowID: String) -> XCUIElement {
+            let tabID = String(rowID.dropFirst("session-destination-".count))
+            return app.descendants(matching: .any)["terminal-status-\(tabID)"].firstMatch
+        }
+        func showsAttached(_ rowID: String) -> XCTNSPredicateExpectation {
+            let label = status(of: rowID)
+            return XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                surface.exists && !placeholder.exists && label.exists && readyStatuses.contains(label.label)
             }, object: nil)
         }
 
@@ -106,13 +107,10 @@ final class LiveDeviceTerminalTests: XCTestCase {
         var opened: [String] = []
         let rowIDs = (0..<min(rows.count, 12)).map { rows.element(boundBy: $0).identifier }
         for rowID in rowIDs where opened.count < 2 {
-            let row = app.buttons[rowID].firstMatch
-            let rowLabel = row.label
-            row.tap()
-            // Let the old terminal leave first, so its surface cannot satisfy the check.
-            Thread.sleep(forTimeInterval: 2)
-            guard surface.waitForExistence(timeout: 10) || placeholder.exists else { continue }
-            let result = XCTWaiter.wait(for: [showsAttached(rowLabel)], timeout: 20)
+            app.buttons[rowID].firstMatch.tap()
+            // A browser row opens no terminal, so its status label never appears.
+            guard status(of: rowID).waitForExistence(timeout: 10) || placeholder.exists else { continue }
+            let result = XCTWaiter.wait(for: [showsAttached(rowID)], timeout: 20)
             let shot = XCTAttachment(screenshot: app.screenshot())
             shot.name = "inbox-switch-\(opened.count + 1)"
             shot.lifetime = .keepAlways
@@ -125,11 +123,8 @@ final class LiveDeviceTerminalTests: XCTestCase {
 
         // Switch back to the first session while the second is open.
         if let first = opened.first {
-            let row = app.buttons[first].firstMatch
-            let rowLabel = row.label
-            row.tap()
-            Thread.sleep(forTimeInterval: 2)
-            XCTAssertEqual(XCTWaiter.wait(for: [showsAttached(rowLabel)], timeout: 20), .completed,
+            app.buttons[first].firstMatch.tap()
+            XCTAssertEqual(XCTWaiter.wait(for: [showsAttached(first)], timeout: 20), .completed,
                            "Returning to the first session must attach it again")
             let shot = XCTAttachment(screenshot: app.screenshot())
             shot.name = "inbox-switch-back"

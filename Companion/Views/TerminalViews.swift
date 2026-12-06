@@ -385,6 +385,7 @@ struct TerminalControlBar: View {
                 Label(status, systemImage: "exclamationmark.circle")
                     .font(.footnote)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(statusIdentifier)
                 HStack(spacing: 10) {
                     Spacer()
                     auxiliaryActions.labelStyle(.iconOnly).tint(.primary)
@@ -399,6 +400,7 @@ struct TerminalControlBar: View {
                     Label(status, systemImage: state.ownsControl ? "keyboard.fill" : "eye")
                         .font(.footnote)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier(statusIdentifier)
                     Spacer()
                     auxiliaryActions.labelStyle(.iconOnly).tint(.primary)
                     if state.isAwaitingCheckpoint || state.isControlRequestPending {
@@ -484,6 +486,9 @@ struct TerminalControlBar: View {
     /// The connection is consulted ahead of `isAwaitingCheckpoint`, because that flag stays set when
     /// a restore never lands. Reporting it as progress is what made a dropped connection look like a
     /// terminal that was still busy restoring.
+    /// Names the tab, so a test can tell which session the pane shows and read its state.
+    private var statusIdentifier: String { "terminal-status-\(state.route.tabID)" }
+
     private var status: String {
         if scene.connectionPhase.isDown { return "Disconnected from the Mac" }
         if let failure = state.restoreFailure { return failure }
