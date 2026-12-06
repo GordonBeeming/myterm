@@ -3,6 +3,8 @@ import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 
 const maxR2Object = 2 * 1024 * 1024 + 28;
+const r2ListPageSize = 128;
+const maxR2ListPages = 128;
 
 function reject() {
   throw new Error("relay_backup_verification_failed");
@@ -28,10 +30,10 @@ async function boundedBody(response, size) {
   }
 }
 
-function readOnlyBucket(accountId, bucket, token) {
+export function readOnlyBucket(accountId, bucket, token, fetchObject = fetch) {
   const base = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/r2/buckets/" + bucket + "/objects";
-  const request = (url) => fetch(url, {
-    headers: { Authorization: "Bearer " + token },
+  const request = (url) => fetchObject(url, {
+    headers: { Authorization: "Bearer " + token, "Accept-Encoding": "gzip" },
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
@@ -39,21 +41,45 @@ function readOnlyBucket(accountId, bucket, token) {
     async head(key) {
       const url = new URL(base);
       url.searchParams.set("prefix", key);
-      url.searchParams.set("limit", "1");
-      const response = await request(url);
-      if (!response.ok) reject();
-      const result = await response.json();
-      if (result.success !== true || !Array.isArray(result.result) || result.result.length > 1) reject();
-      const entry = result.result[0];
-      if (!entry || entry.key !== key) return null;
-      if (!Number.isSafeInteger(entry.size) || entry.size < 0 || typeof entry.etag !== "string") reject();
-      return { size: entry.size, etag: entry.etag, customMetadata: entry.custom_metadata };
+      url.searchParams.set("per_page", String(r2ListPageSize));
+      const seenCursors = new Set();
+      // A chunk number can share its prefix with other keys, and R2 can return those first.
+      for (let page = 0; page < maxR2ListPages; page++) {
+        const response = await request(url);
+        if (!response.ok) reject();
+        const result = await response.json();
+        const entries = result?.result;
+        if (result?.success !== true || !Array.isArray(entries) || entries.length > r2ListPageSize ||
+            entries.some(entry => typeof entry?.key !== "string" || !entry.key.startsWith(key))) reject();
+        const exact = entries.filter(entry => entry.key === key);
+        if (exact.length > 1) reject();
+        const entry = exact[0];
+        if (entry) {
+          if (!Number.isSafeInteger(entry.size) || entry.size < 0 || typeof entry.etag !== "string") reject();
+          return { size: entry.size, etag: entry.etag, customMetadata: entry.custom_metadata };
+        }
+        const pageInfo = result.result_info;
+        if (pageInfo !== undefined && (!pageInfo || typeof pageInfo !== "object" || Array.isArray(pageInfo))) reject();
+        const truncated = pageInfo?.is_truncated;
+        const cursor = pageInfo?.cursor;
+        // R2 can omit pagination metadata on a short terminal page.
+        if (truncated === false || (truncated === undefined && entries.length < r2ListPageSize &&
+            (cursor === undefined || cursor === ""))) return null;
+        if (truncated !== true || typeof cursor !== "string" ||
+            !/^[!-~]{1,2048}$/.test(cursor) || seenCursors.has(cursor)) reject();
+        seenCursors.add(cursor);
+        url.searchParams.set("cursor", cursor);
+      }
+      reject();
     },
     async get(key) {
       const metadata = await this.head(key);
       if (!metadata) return null;
       const response = await request(base + "/" + key.split("/").map(encodeURIComponent).join("/"));
-      if (!response.ok || response.headers.get("ETag") !== '"' + metadata.etag + '"') reject();
+      const etag = response.headers.get("ETag");
+      // Cloudflare's REST edge appends a suffix for gzip. Fetch decodes the body before the size check.
+      const gzip = response.headers.get("Content-Encoding") === "gzip" && etag === `"${metadata.etag}-gzip"`;
+      if (!response.ok || (etag !== `"${metadata.etag}"` && !gzip)) reject();
       const body = await boundedBody(response, metadata.size);
       return { ...metadata, arrayBuffer: () => body, json: () => JSON.parse(new TextDecoder().decode(body)) };
     },
@@ -100,13 +126,15 @@ async function main() {
   console.log(JSON.stringify({ result: "verified", ...result }));
 }
 
-try {
-  await main();
-} catch (cause) {
-  // Provider failures and parser errors can include sensitive record names or addresses.
-  const supportedCodes = new Set(["relay_restore_newer_state_missing", "relay_restore_state_evidence_unavailable",
-    "relay_restore_newer_inbox_missing", "relay_restore_newer_lease_missing", "relay_restore_acknowledgement_evidence_missing"]);
-  console.error(JSON.stringify({ result: "failed", error: supportedCodes.has(cause?.code)
-    ? cause.code : "relay_backup_verification_failed" }));
-  process.exitCode = 1;
+if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
+  try {
+    await main();
+  } catch (cause) {
+    // Provider failures and parser errors can include sensitive record names or addresses.
+    const supportedCodes = new Set(["relay_restore_newer_state_missing", "relay_restore_state_evidence_unavailable",
+      "relay_restore_newer_inbox_missing", "relay_restore_newer_lease_missing", "relay_restore_acknowledgement_evidence_missing"]);
+    console.error(JSON.stringify({ result: "failed", error: supportedCodes.has(cause?.code)
+      ? cause.code : "relay_backup_verification_failed" }));
+    process.exitCode = 1;
+  }
 }
