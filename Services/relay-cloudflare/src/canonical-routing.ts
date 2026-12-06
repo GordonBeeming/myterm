@@ -27,6 +27,14 @@ export type VerifiedRoutingAuthorization = {
   role: "client" | "server";
 };
 type RoutingRemoval = { endpointId: string; sequence: number };
+export type RoutingRemovalPage = {
+  account: string;
+  after: RoutingCheckpoint;
+  locationDigest: string;
+  locationSequence: number;
+  removals: RoutingRemoval[];
+  through: RoutingCheckpoint;
+};
 export const maxRoutingRemovalRequestBytes = 16 * 1024;
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -138,7 +146,7 @@ export async function verifyRoutingRemovalPage(body: Record<string, unknown>, sc
     removals.push({ endpointId: fields.endpointId, sequence: fields.sequence });
     previous = fields.sequence;
   }
-  const page = { account, after, locationDigest, locationSequence, removals, through };
+  const page: RoutingRemovalPage = { account, after, locationDigest, locationSequence, removals, through };
   if (envelope.text !== JSON.stringify(page) ||
       !await verifyEd25519(authority, envelope.signature, envelope.message)) return undefined;
 

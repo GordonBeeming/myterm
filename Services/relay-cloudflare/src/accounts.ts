@@ -1,3 +1,6 @@
+import { completePendingLifecycleRegistration } from "./lifecycle-registration";
+import { readyRestoreGate } from "./restore-interlock";
+import { lifecycleMode } from "./config";
 import { isIP } from "node:net";
 import {
   generateAuthenticationOptions,
@@ -9,11 +12,14 @@ import {
   type WebAuthnCredential,
 } from "@simplewebauthn/server";
 import type { Configuration } from "./config";
+import { accountDeletion } from "./account-suppression";
 import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
 import { bearer, error, json, readJson } from "./http";
+import { uuid } from "./move-reservation";
 import { exchangePasskeyCode, nativeAuthorization } from "./passkey-authorization";
 
 const challengeLifetime = 5 * 60 * 1000;
+const registrationContinuationLifetime = 24 * 60 * 60 * 1000;
 const sessionLifetime = 12 * 60 * 60 * 1000;
 const supportedAlgorithms = [-8, -7, -257];
 
@@ -24,6 +30,7 @@ type Challenge = {
   code_challenge: string | null;
   redirect_uri: string | null;
 };
+type RegistrationChallenge = Challenge & { registration_attempt: string | null };
 type Identity = { id: string; role: Role };
 type Passkey = Identity & {
   credential_id: string;
@@ -39,22 +46,23 @@ export async function pruneExpiredAuthentication(db: D1Database, cutoff: number)
   const removed = await db.batch(tables.map(table => db.prepare(
     `DELETE FROM ${table} WHERE rowid IN (
       SELECT rowid FROM ${table} WHERE expires_at <= ? ORDER BY expires_at LIMIT ?
-    )`,
+    ) RETURNING 1 AS removed`,
   ).bind(cutoff, batchSize)));
   console.log(JSON.stringify({
     event: "relay_auth_cleanup",
-    removed: Object.fromEntries(tables.map((table, index) => [table, removed[index]?.meta.changes ?? 0])),
-    batchLimitReached: removed.some(result => result.meta.changes === batchSize),
+    removed: Object.fromEntries(tables.map((table, index) => [table, removed[index]?.results.length ?? 0])),
+    batchLimitReached: removed.some(result => result.results.length === batchSize),
   }));
 }
 
 export async function loginSession(env: Env, request: Request): Promise<Identity | null> {
   const secret = bearer(request);
   if (!canonicalBase64(secret, 32)) return null;
-  return env.ACCOUNT_DB.prepare(
+  const account = await env.ACCOUNT_DB.prepare(
     "SELECT accounts.id, accounts.role FROM login_sessions JOIN accounts ON accounts.id = login_sessions.account_id " +
     "WHERE token_hash = ? AND expires_at > ?",
   ).bind(await sha256(utf8(secret)), Date.now()).first<Identity>();
+  return account?.role === "personal" && await accountDeletion(env.SECURITY_CONTROL, account.id) ? null : account;
 }
 
 function validCredential(value: unknown): value is Record<string, unknown> & { id: string; response: Record<string, unknown> } {
@@ -99,6 +107,27 @@ async function invitationAvailable(env: Env, hash: string): Promise<boolean> {
   ).bind(hash).first<{ expires_at: number }>();
   return !!entry && entry.expires_at > Date.now() &&
     await env.SECURITY_CONTROL.head(consumedInvitationKey(hash)) === null;
+}
+
+async function reserveRegistrationInvitation(env: Env, hash: string, attempt: string): Promise<string | null> {
+  const key = consumedInvitationKey(hash);
+  let saved = await env.SECURITY_CONTROL.head(key);
+  if (!saved) {
+    const invitation = await env.ACCOUNT_DB.prepare(
+      "SELECT expires_at FROM registration_invitations WHERE token_hash = ?",
+    ).bind(hash).first<{ expires_at: number }>();
+    if (!invitation || invitation.expires_at <= Date.now()) return null;
+    const accountId = crypto.randomUUID();
+    saved = await env.SECURITY_CONTROL.put(key, accountId, {
+      onlyIf: { etagDoesNotMatch: "*" },
+      customMetadata: { accountId, attempt, consumedAt: String(Date.now()) },
+    }) ?? await env.SECURITY_CONTROL.head(key);
+  }
+  // Only the exact verified proof may recover a reserved invitation. Legacy
+  // markers have no proof binding and remain permanently consumed.
+  const reservedId = saved?.customMetadata?.accountId;
+  return saved?.customMetadata?.attempt === attempt && reservedId && uuid.test(reservedId)
+    ? reservedId : null;
 }
 
 async function registerOptions(
@@ -173,8 +202,20 @@ async function registrationFinish(
   const credentialResponse = registrationCredential(body.credential);
   const challenge = body.challenge;
   if (!credentialResponse || !canonicalBase64(challenge, 32)) return error(400, "invalid_passkey_response");
-  const claimed = await consumeChallenge(env, challenge, bootstrap ? "bootstrap" : "register");
+  const lifecycle = !bootstrap && lifecycleMode(env);
+  const store = { db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL };
+  const restore = await readyRestoreGate(store);
+  if (!restore) return error(503, "relay_restore_unavailable");
+  const purpose = bootstrap ? "bootstrap" : "register";
+  const claimed = await env.ACCOUNT_DB.prepare(
+    "SELECT user_handle, invitation_hash, code_challenge, redirect_uri, registration_attempt FROM passkey_challenges " +
+    "WHERE challenge = ? AND purpose = ? AND expires_at > ?",
+  ).bind(challenge, purpose, Date.now()).first<RegistrationChallenge>();
   if (!claimed?.user_handle) return error(401, "invalid_passkey_challenge");
+  const proofDigest = claimed.invitation_hash ? await sha256(utf8(JSON.stringify([challenge, credentialResponse]))) : null;
+  if (claimed.registration_attempt !== null && claimed.registration_attempt !== proofDigest) {
+    return error(401, "invalid_passkey_challenge");
+  }
 
   let credential: WebAuthnCredential;
   try {
@@ -188,31 +229,49 @@ async function registrationFinish(
     return error(401, "passkey_verification_failed");
   }
 
-  const accountId = crypto.randomUUID();
-  if (claimed.invitation_hash) {
-    if (!await invitationAvailable(env, claimed.invitation_hash)) return error(403, "invitation_unavailable");
-    // The recovery control bucket stays current even if the account database is restored.
-    const consumed = await env.SECURITY_CONTROL.put(consumedInvitationKey(claimed.invitation_hash), accountId, {
-      onlyIf: { etagDoesNotMatch: "*" },
-      customMetadata: { accountId, consumedAt: String(Date.now()) },
-    });
-    if (!consumed) return error(403, "invitation_unavailable");
+  const current = await readyRestoreGate(store);
+  if (!current || current.generation !== restore.generation) return error(503, "relay_restore_unavailable");
+  if (proofDigest && claimed.registration_attempt === null) {
+    // Keep only the exact verified invitation attempt available through a longer
+    // outage. Retries never renew this deadline and cannot verify a different key.
+    const now = Date.now();
+    const retained = await env.ACCOUNT_DB.prepare(`UPDATE passkey_challenges
+      SET registration_attempt = ?, expires_at = ?
+      WHERE challenge = ? AND purpose = 'register' AND invitation_hash IS NOT NULL
+      AND registration_attempt IS NULL AND expires_at > ?
+      RETURNING registration_attempt`).bind(proofDigest, now + registrationContinuationLifetime, challenge, now)
+      .first<{ registration_attempt: string }>();
+    if (!retained) {
+      const existing = await env.ACCOUNT_DB.prepare("SELECT registration_attempt FROM passkey_challenges WHERE challenge = ? AND expires_at > ?")
+        .bind(challenge, now).first<string>("registration_attempt");
+      if (existing !== proofDigest) return error(401, "invalid_passkey_challenge");
+    }
   }
+  const accountId = claimed.invitation_hash && proofDigest
+    ? await reserveRegistrationInvitation(env, claimed.invitation_hash, proofDigest) : crypto.randomUUID();
+  if (!accountId) return error(403, "invitation_unavailable");
 
   const now = Date.now();
   const authorization = await authorizationRecord(env, claimed, accountId, now);
   try {
     await env.ACCOUNT_DB.batch([
-      env.ACCOUNT_DB.prepare("INSERT INTO accounts(id, role, user_handle, created_at) VALUES (?, ?, ?, ?)")
-        .bind(accountId, bootstrap ? "operator" : "personal", claimed.user_handle, now),
+      env.ACCOUNT_DB.prepare("INSERT INTO accounts(id, role, user_handle, created_at) " +
+        "SELECT ?, ?, user_handle, ? FROM passkey_challenges WHERE challenge = ? AND purpose = ? " +
+        "AND registration_attempt IS ? AND expires_at > ?")
+        .bind(accountId, bootstrap ? "operator" : "personal", now, challenge, purpose, proofDigest, now),
       env.ACCOUNT_DB.prepare("INSERT INTO passkeys(id, account_id, public_key, counter) VALUES (?, ?, ?, ?)")
         .bind(credential.id, accountId, credential.publicKey, credential.counter),
       authorization.statement,
+      ...(lifecycle ? [env.ACCOUNT_DB.prepare("INSERT INTO relay_pending_lifecycle_registration VALUES (?, ?, ?)")
+        .bind(accountId, now, restore.generation)] : []),
+      // A deferred account batch retains the challenge so its proof can resume.
+      env.ACCOUNT_DB.prepare("DELETE FROM passkey_challenges WHERE challenge = ? AND purpose = ?").bind(challenge, purpose),
     ]);
   } catch (cause) {
     if (String(cause).includes("UNIQUE constraint failed")) return error(409, "registration_conflict");
     throw cause;
   }
+  if (lifecycle) await completePendingLifecycleRegistration(env.ACCOUNT_DB, env.SECURITY_CONTROL, accountId);
   return json({ ...authorization.body, role: bootstrap ? "operator" : "personal" }, 201);
 }
 
@@ -237,6 +296,9 @@ async function loginFinish(env: Env, config: Configuration, body: Record<string,
   const verified = await authenticatedPasskey(env, config, credentialResponse, challenge);
   if (!verified) return error(401, "passkey_verification_failed");
   const { passkey, newCounter } = verified;
+  if (passkey.role === "personal" && lifecycleMode(env)) {
+    await completePendingLifecycleRegistration(env.ACCOUNT_DB, env.SECURITY_CONTROL, passkey.id);
+  }
   const authorization = await authorizationRecord(env, claimed, passkey.id, Date.now(), {
     id: passkey.credential_id, counter: passkey.counter,
   });
@@ -259,16 +321,18 @@ async function authenticatedPasskey(
   ).bind(credentialResponse.id).first<Passkey>();
   if (!passkey || passkey.user_handle !== credentialResponse.response.userHandle ||
       (accountId !== undefined && (passkey.id !== accountId || passkey.role !== "personal"))) return undefined;
+  let result;
   try {
-    const result = await verifyAuthenticationResponse({
+    result = await verifyAuthenticationResponse({
       response: credentialResponse, expectedChallenge: challenge, expectedOrigin: config.origin,
       expectedRPID: config.rpId, requireUserVerification: true,
       credential: { id: passkey.credential_id, publicKey: new Uint8Array(passkey.public_key), counter: passkey.counter },
     });
-    if (result.verified) return { passkey, newCounter: result.authenticationInfo.newCounter };
   } catch {
     return undefined;
   }
+  if (!result.verified || (passkey.role === "personal" && await accountDeletion(env.SECURITY_CONTROL, passkey.id))) return undefined;
+  return { passkey, newCounter: result.authenticationInfo.newCounter };
 }
 
 export function sourceMovePasskeyOptions(env: Env, challenge: string, timeout: number) {

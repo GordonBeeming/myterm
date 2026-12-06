@@ -1,36 +1,49 @@
 import { DurableObject } from "cloudflare:workers";
+import { deleteRouterBackupValue, putRouterBackupValue, restoreRouterSourcePage, routerBackupSourcePage, routerBackupStamp,
+  type RouterBackupTable } from "./backup-router-source";
+import { backupMutationDeferred } from "./backup-quiescence";
+import { backupPublicationGeneration, writeAccountDeletionForBackup } from "./backup-publication";
+import { registerMoveBackupPartition } from "./backup-source";
+import { claimLifecycleClosure, initializeLifecycle, lifecycleDeadline, purgeDeletedLifecycle, readLifecycle, reconcileLifecycleSettings,
+  requireLifecycleForRestore, updateLifecycle, type AccountLifecycle, type LifecycleHead, type LifecycleTransition } from "./account-lifecycle";
 import { approvalRendezvous, initializeApprovalRendezvous } from "./approval-rendezvous";
 import { acknowledgeOperation, enqueueOperation, listOperations, readState, writeState } from "./account-storage";
+import { accountDeletion, endpointRevocation, recordEndpointRevocation, recordRoutingRemoval } from "./account-suppression";
 import { adoptWriteLeases, installWriteLease, offerWriteLease, writeLeaseGate,
   type WriteLeaseAdoptionPin, type WriteLeaseGate, type WriteLeaseScope } from "./account-write-leases";
 import { sourceMovePasskeyOptions, sourceMovePasskeyProof } from "./accounts";
-import { verifyCanonicalRoute, verifyRoutingRemovalPage, type VerifiedRoutingAuthorization } from "./canonical-routing";
-import { moveForwardingLifetime, writeLeaseControlsAvailable } from "./config";
+import { verifyCanonicalRoute, verifyRoutingRemovalPage, type RoutingRemovalPage, type VerifiedRoutingAuthorization } from "./canonical-routing";
+import { configuration, lifecycleMode, moveForwardingLifetime, writeLeaseControlsAvailable } from "./config";
 import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
+import { finishActiveDeletion, purgeExpiredSourceRecords } from "./deleted-account-cleanup";
 import { endpointId, validSigningKey, verifyProof } from "./endpoint-proof";
 import { bearer, error, json, parseObject, RelayRequestError } from "./http";
 import { activatedMoveKey, movedLocationReady, unsealMovedLocation, type ActivationScope, type VerifiedActivation } from "./move-activation";
 import { vacantMoveStorage } from "./move-installation";
 import {
-  hasMoveReservation, issueMoveReservation, privateMovePartition, purgeMoveReservationPartition, sourceMoveSigningKey, type MoveRequest,
+  emptyPrivateMovePartition, hasMoveReservation, issueMoveReservation, moveReservationCleanupAt, privateMovePartition,
+  purgeMoveReservationPartition, sourceMoveSigningKey, uuid, type MoveRequest,
 } from "./move-reservation";
 import {
   abortSourceFence, commitSourceFence, sourceFence, sourceFenceResponse, sourceMoveAborted, sourceMoveMatches,
   verifyDestinationPin, verifySourceAbort, verifySourceMove, type SourceFence, type SourceMoveBinding, type SourceMoveState,
 } from "./move-source";
 import {
-  activatedReceipt, hasMovedSource, isForwardingPurpose, readActivationReceipt, readForwarding, scheduleForwardingCleanup, writeForwarding,
+  activatedReceipt, hasMovedSource, isForwardingPurpose, readActivationReceipt, readForwarding, reconcileSourceForwarding, scheduleForwardingCleanup, writeForwarding,
   writeRecoveryForwarding,
 } from "./move-forwarding";
 import { sourceMoveStorage } from "./move-source-storage";
 import { sourceMoveManifest } from "./move-source-manifest";
 import { verifyRecoveryInboxFrame } from "./recovery-inbox";
-import { readyRestoreGate, restoreGenerationIsReady } from "./restore-interlock";
+import { pausedRestoreGate, readyRestoreGate, restoreGenerationIsReady, withLiveRestoreEvidence } from "./restore-interlock";
+import { completePendingLifecycleRegistration } from "./lifecycle-registration";
+import { lifecycleBaselineComplete } from "./lifecycle-baseline";
+import { reportOperationalSignal, reportSecurityAudit } from "./telemetry-signals";
 import { verifiedCurrentState } from "./state-write-witness";
 import { readRecoveryCommit, readVerifiedMoveActivation, stageMove, type StagePurpose } from "./move-stage";
 import {
   abortSourceMoveWriteFence, persistSourceMoveWriteFence, sourceMoveBlocksWrites,
-  sourceMoveWriteFenceMatches, sourceMoveWriteRequestAborted, sourceMoveRetired,
+  sourceMoveWriteFenceMatches, sourceMoveWriteRequestAborted, expiredSourceForwarding, sourceMoveLifecycleEvidence, sourceMoveRetired,
 } from "./source-move-write-fence";
 
 const challengeLifetime = 60_000;
@@ -48,6 +61,10 @@ const maxQueuedControlsPerSocket = maxOutstandingFrames + 8;
 const maxQueuedSuspensions = 4;
 const maxStorageRequests = 8;
 const storageRequestTimeout = 5_000;
+const routingRemovalRetryDelay = 30_000;
+const restoreAlarmRetryDelay = 30_000;
+const accountDeletionChallenge = "personal-account-deletion-challenge-v1";
+const pendingRoutingRemovalPage = "pending-routing-removal-page-v1";
 const sourceMoveStepUp = "source-move-step-up-v1";
 const writeLeaseAdoptionKey = "account-write-lease-adoption-v1";
 
@@ -160,6 +177,9 @@ export class AccountRouter extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS canonical_routing_tombstones (
         endpoint_id TEXT PRIMARY KEY
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS pending_endpoint_suppressions (
+        endpoint_id TEXT PRIMARY KEY
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS canonical_admission_receipts (
         nonce TEXT PRIMARY KEY,
         payload_digest TEXT NOT NULL,
@@ -169,6 +189,352 @@ export class AccountRouter extends DurableObject<Env> {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS canonical_admission_receipt_expiry ON canonical_admission_receipts(expires_at);
     `);
+  }
+
+  async backupSourceStamp(): Promise<string> {
+    return routerBackupStamp(this.ctx.storage);
+  }
+
+  async backupSourcePage(table: RouterBackupTable, after: string | number | null) {
+    const name = this.ctx.id.name;
+    if (table === "account_state" && name && uuid.test(name)) {
+      if (lifecycleMode(this.env) !== "enforce") throw new RelayRequestError(503, "relay_lifecycle_unavailable");
+      const lifecycle = await requireLifecycleForRestore(this.env.SECURITY_CONTROL, name);
+      if (lifecycle.state.anchor !== this.state().anchor) {
+        throw new RelayRequestError(503, "relay_lifecycle_backup_mismatch");
+      }
+    }
+    return JSON.stringify(routerBackupSourcePage(this.ctx.storage, table, after));
+  }
+
+  async mountRestorePage(generation: string, table: RouterBackupTable, encoded: string): Promise<void> {
+    const restoreEnv = this.env as Env & { RELAY_RESTORE_GENERATION?: string };
+    if (restoreEnv.RELAY_RESTORE_GENERATION !== generation ||
+        !await pausedRestoreGate(this.env.SECURITY_CONTROL, generation) || encoded.length > 2 * 1024 * 1024) {
+      throw new RelayRequestError(503, "relay_restore_unavailable");
+    }
+    const rows: unknown = JSON.parse(encoded);
+    if (!Array.isArray(rows) || rows.length > 32) throw new RelayRequestError(400, "relay_restore_row_invalid");
+    restoreRouterSourcePage(this.ctx.storage, generation, table, rows);
+  }
+
+  async purgeAfterAccountDeletion(accountId: string): Promise<void> {
+    if (!uuid.test(accountId) || (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId)) &&
+        !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId))))) {
+      throw new RelayRequestError(400, "relay_account_cleanup_invalid");
+    }
+    await this.serialize(async () => {
+      if (await accountDeletion(this.env.SECURITY_CONTROL, accountId) === null) {
+        throw new RelayRequestError(409, "relay_account_deletion_unavailable");
+      }
+      this.suspensionGeneration++;
+      this.closeSockets(this.ctx.getWebSockets(), "account deleted");
+      if (!await this.drainStorage()) {
+        throw new RelayRequestError(503, "account_storage_busy");
+      }
+      await this.ctx.storage.deleteAll();
+    });
+  }
+
+  accountDeletionOptions(accountId: string): Promise<Response> {
+    return this.serializeRequest(async () => {
+      if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId)) ||
+          await accountDeletion(this.env.SECURITY_CONTROL, accountId) !== null) {
+        return error(403, "account_session_required");
+      }
+      await backupPublicationGeneration(this.env.SECURITY_CONTROL);
+      const challenge = randomToken();
+      this.ctx.storage.kv.put(accountDeletionChallenge, { challenge, expiresAt: Date.now() + challengeLifetime });
+      return json({ publicKey: await sourceMovePasskeyOptions(this.env, challenge, challengeLifetime) });
+    });
+  }
+
+  deleteWithPasskey(accountId: string, encoded: Uint8Array<ArrayBuffer>): Promise<Response> {
+    return this.serializeRequest(async () => {
+      if (!this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId))) return error(403, "account_session_required");
+      const retired = await sourceMoveLifecycleEvidence(this.env.SECURITY_CONTROL, accountId);
+      if (retired ? retired.forwardingExpiresAt === null || Date.now() < retired.forwardingExpiresAt :
+          !!await sourceFence(this.env.ACCOUNT_DB, accountId)) return error(409, "account_move_in_progress");
+      const body = parseObject(encoded);
+      const pending = this.ctx.storage.kv.get<{ challenge: string; expiresAt: number }>(accountDeletionChallenge);
+      if (!pending || Date.now() >= pending.expiresAt || body.challenge !== pending.challenge) {
+        return error(401, "account_deletion_proof_required");
+      }
+      const anchor = this.state().anchor;
+      const actor = endpointId(body.endpointId) ? this.endpoint(body.endpointId) : undefined;
+      if (!anchor || !actor || (actor.kind === "client" && !actor.relay_enabled) ||
+          !canonicalBase64(body.endpointSignature, 64) || await this.revokedEndpoint(accountId, actor.id) ||
+          !await verifyProof(this.env.RELAY_ORIGIN, anchor, actor.id, "account-delete", pending.challenge,
+            utf8(JSON.stringify({ accountId, challenge: pending.challenge })), actor.signing_key, body.endpointSignature)) {
+        return error(401, "trusted_account_deletion_confirmation_required");
+      }
+      this.ctx.storage.kv.delete(accountDeletionChallenge);
+      const proof = await sourceMovePasskeyProof(this.env, accountId, pending.challenge, body.credential);
+      const now = Date.now();
+      if (!proof || now >= pending.expiresAt) return error(401, "account_deletion_proof_required");
+      const [, verified] = await this.env.ACCOUNT_DB.batch([
+        this.env.ACCOUNT_DB.prepare("INSERT INTO relay_backup_deletion_step_up VALUES (?)").bind(accountId),
+        this.env.ACCOUNT_DB.prepare(`UPDATE passkeys SET counter = ?
+          WHERE id = ? AND account_id = ? AND counter = ? AND unixepoch('subsec') * 1000 < ? RETURNING id`)
+          .bind(proof.newCounter, proof.passkey.credential_id, accountId, proof.passkey.counter, pending.expiresAt),
+        this.env.ACCOUNT_DB.prepare("DELETE FROM relay_backup_deletion_step_up WHERE account_id = ?").bind(accountId),
+      ]);
+      if (!verified?.results.length || Date.now() >= pending.expiresAt) return error(401, "account_deletion_proof_required");
+      const deletedAt = await writeAccountDeletionForBackup(this.env.SECURITY_CONTROL, accountId, now);
+      this.ctx.waitUntil(reportSecurityAudit(this.env, configuration(this.env), now, "account_delete", accountId));
+      this.queueDirectDeletionCleanup(accountId, deletedAt);
+      this.suspensionGeneration++;
+      this.closeSockets(this.ctx.getWebSockets(), "account deleted");
+      return json({ deletedAt });
+    });
+  }
+
+  private queueDirectDeletionCleanup(accountId: string, deletedAt: number) {
+    const scope = { db: this.env.ACCOUNT_DB, control: this.env.SECURITY_CONTROL };
+    this.ctx.waitUntil(finishActiveDeletion(scope, accountId, deletedAt, async id => {
+      await this.purgeAfterAccountDeletion(id);
+      await this.env.ACCOUNT_ROUTER.getByName(privateMovePartition(id)).purgeAfterAccountDeletion(id);
+      await purgeDeletedLifecycle(scope.control, id);
+    }).catch(() => reportOperationalSignal(this.env, configuration(this.env), Date.now(), "storage_unavailable")));
+  }
+
+  private async lifecycleHead(accountId: string, recoverRegistration = false): Promise<LifecycleHead | null> {
+    const mode = lifecycleMode(this.env);
+    if (!mode) return null;
+    const control = this.env.SECURITY_CONTROL;
+    if (recoverRegistration) {
+      const registered = await completePendingLifecycleRegistration(this.env.ACCOUNT_DB, control, accountId);
+      if (registered) return registered;
+    }
+    const head = await readLifecycle(control, accountId);
+    if (head) return head;
+    if (!recoverRegistration) {
+      const registered = await completePendingLifecycleRegistration(this.env.ACCOUNT_DB, control, accountId);
+      if (registered) return registered;
+    }
+    const restore = await readyRestoreGate(this.leaseStore());
+    if (mode !== "bootstrap" || restore?.generation !== null) {
+      throw new RelayRequestError(503, "relay_lifecycle_unavailable");
+    }
+    const row = await this.env.ACCOUNT_DB.prepare("SELECT created_at FROM accounts WHERE id = ? AND role = 'personal'")
+      .bind(accountId).first<{ created_at: number }>();
+    if (!row) {
+      throw new RelayRequestError(503, "relay_lifecycle_baseline_unavailable");
+    }
+    const current = this.state();
+    const mounted = this.activationScope();
+    const retired = await sourceMoveLifecycleEvidence(control, accountId);
+    if ((hasMovedSource(this.ctx.storage) && !retired) || (retired && retired.anchor !== current.anchor)) {
+      throw new RelayRequestError(503, "relay_lifecycle_baseline_unavailable");
+    }
+    const settings = this.sql.exec<Endpoint>("SELECT * FROM endpoints WHERE kind = 'server' ORDER BY id").toArray()
+      .map(endpoint => ({ endpointId: endpoint.id, enabled: !!endpoint.relay_enabled, revision: endpoint.revision }));
+    return initializeLifecycle(control, accountId, {
+      registeredAt: row.created_at, anchor: current.anchor, lastContact: current.last_contact,
+      graceDeadline: current.grace_deadline, suspended: !!current.suspended, settings, closureAt: null,
+      move: retired ? { role: "source", generation: retired.generation, forwardingExpiresAt: retired.forwardingExpiresAt } :
+        mounted ? { role: "destination", generation: mounted.commitDigest, forwardingExpiresAt: null } : null,
+    });
+  }
+
+  private applyLifecycleProjection(current: AccountLifecycle) {
+    const mounted = this.state();
+    if (mounted.anchor !== current.anchor) return;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(`UPDATE account_state SET suspended = ?, last_contact = ?, grace_deadline = ? WHERE singleton = 1
+        AND (suspended IS NOT ? OR last_contact IS NOT ? OR grace_deadline IS NOT ?)`,
+      Number(current.suspended), current.lastContact, current.graceDeadline,
+      Number(current.suspended), current.lastContact, current.graceDeadline);
+      for (const setting of current.settings) {
+        if (setting.admissionKey) {
+          // A committed admission can outlive the request and the router snapshot that preceded it.
+          this.sql.exec(`INSERT INTO endpoints (id, signing_key, kind, relay_enabled, revision)
+            SELECT ?, ?, 'server', ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM pending_endpoint_suppressions WHERE endpoint_id = ?)
+            AND NOT EXISTS (SELECT 1 FROM canonical_routing_tombstones WHERE endpoint_id = ?)
+            ON CONFLICT(id) DO UPDATE SET relay_enabled = excluded.relay_enabled, revision = excluded.revision
+            WHERE endpoints.kind = 'server' AND endpoints.signing_key = excluded.signing_key
+            AND endpoints.revision <= excluded.revision
+            AND (endpoints.relay_enabled <> excluded.relay_enabled OR endpoints.revision <> excluded.revision)`,
+          setting.endpointId, setting.admissionKey, Number(setting.enabled), setting.revision,
+          setting.endpointId, setting.endpointId);
+          continue;
+        }
+        this.sql.exec(`UPDATE endpoints SET relay_enabled = ?, revision = ? WHERE id = ? AND kind = 'server'
+          AND revision <= ? AND (relay_enabled <> ? OR revision <> ?)
+          AND NOT EXISTS (SELECT 1 FROM pending_endpoint_suppressions WHERE endpoint_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM canonical_routing_tombstones WHERE endpoint_id = ?)`,
+        Number(setting.enabled), setting.revision, setting.endpointId, setting.revision,
+        Number(setting.enabled), setting.revision, setting.endpointId, setting.endpointId);
+      }
+    });
+  }
+
+  private async transitionLifecycle(accountId: string, action: LifecycleTransition, now: number, validUntil?: number) {
+    if (!lifecycleMode(this.env)) return null;
+    if (!await readyRestoreGate(this.leaseStore())) throw new RelayRequestError(503, "relay_restore_unavailable");
+    const head = await this.lifecycleHead(accountId);
+    if (!head) return null;
+    const result = await updateLifecycle(this.env.SECURITY_CONTROL, accountId, head, action, now, Math.min(validUntil ?? Infinity, now + 5_000));
+    if (result.status !== "applied" && result.status !== "unchanged") {
+      throw new RelayRequestError(409, "relay_lifecycle_transition_denied");
+    }
+    this.applyLifecycleProjection(result.head.state);
+    return result.head.state;
+  }
+
+  private async liveLifecycle(accountId: string, allowDormant = false): Promise<boolean> {
+    const head = await this.lifecycleHead(accountId);
+    if (!head) return true;
+    const deadline = lifecycleDeadline(head.state);
+    if (head.state.closureAt !== null || (deadline !== null && Date.now() >= deadline)) return false;
+    if (head.state.anchor !== this.state().anchor && !(allowDormant && this.state().anchor === null)) return false;
+    this.applyLifecycleProjection(head.state);
+    return true;
+  }
+
+  async restoredLeasePinMatches(accountId: string, generation: string, expected: WriteLeaseAdoptionPin): Promise<boolean> {
+    const env = this.env as Env & { RELAY_RESTORE_GENERATION?: string };
+    if (!uuid.test(accountId) || env.RELAY_RESTORE_GENERATION !== generation ||
+        !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId)) ||
+        !await pausedRestoreGate(this.env.SECURITY_CONTROL, generation)) return false;
+    const pin = this.ctx.storage.kv.get<WriteLeaseAdoptionPin>(writeLeaseAdoptionKey);
+    return !!pin && pin.challenge === expected.challenge && pin.locationDigest === expected.locationDigest &&
+      pin.locationSequence === expected.locationSequence;
+  }
+
+  async reconcileRestoredLifecycle(accountId: string, generation: string): Promise<void> {
+    const env = this.env as Env & { RELAY_RESTORE_GENERATION?: string };
+    if (!uuid.test(accountId) || env.RELAY_RESTORE_GENERATION !== generation ||
+        !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId)) ||
+        !await pausedRestoreGate(this.env.SECURITY_CONTROL, generation)) {
+      throw new RelayRequestError(503, "relay_restore_unavailable");
+    }
+    if (await this.purgeExpiredSource(accountId, Date.now())) return;
+    const control = this.env.SECURITY_CONTROL;
+    const seen = await readLifecycle(control, accountId);
+    if (seen) {
+      const shouldCloseAt = lifecycleDeadline(seen.state);
+      if (shouldCloseAt !== null && Date.now() >= shouldCloseAt &&
+          !await sourceMoveRetired(control, accountId) && !await sourceFence(this.env.ACCOUNT_DB, accountId)) {
+        const claimed = await claimLifecycleClosure(control, accountId, seen, Date.now());
+        if ((claimed.status === "applied" || claimed.status === "unchanged") && claimed.head.state.closureAt !== null) {
+          await writeAccountDeletionForBackup(control, accountId, claimed.head.state.closureAt);
+          return;
+        }
+      }
+    }
+    let head = await requireLifecycleForRestore(control, accountId);
+    const retired = await sourceMoveLifecycleEvidence(control, accountId);
+    if (retired && head.state.move?.role !== "source") {
+      const result = await updateLifecycle(control, accountId, head, {
+        kind: "source-move", move: { role: "source", generation: retired.generation, forwardingExpiresAt: retired.forwardingExpiresAt },
+      }, Date.now());
+      if (result.status !== "applied" && result.status !== "unchanged") {
+        throw new RelayRequestError(503, "relay_lifecycle_restore_mismatch");
+      }
+      head = result.head;
+    }
+    const { state } = head;
+    const deadline = lifecycleDeadline(state);
+    if (state.anchor !== this.state().anchor || (deadline !== null && Date.now() >= deadline) ||
+        (state.move?.role === "destination" && this.activationScope()?.commitDigest !== state.move.generation) ||
+        (retired !== null) !== (state.move?.role === "source") ||
+        (retired && (retired.anchor !== state.anchor || retired.generation !== state.move?.generation ||
+          retired.forwardingExpiresAt !== state.move.forwardingExpiresAt ||
+          !reconcileSourceForwarding(this.ctx.storage, retired.forwardingIdentity, retired.forwardingExpiresAt)))) {
+      throw new RelayRequestError(503, "relay_lifecycle_restore_mismatch");
+    }
+    const archived = this.sql.exec<Endpoint>("SELECT * FROM endpoints WHERE kind = 'server' ORDER BY id").toArray();
+    const { settings, suppressed } = await reconcileLifecycleSettings(this.env.SECURITY_CONTROL, accountId, head, archived);
+    this.applyLifecycleProjection({ ...state, settings });
+    for (const id of suppressed) this.applyEndpointRevocation(id, true);
+    const next = deadline ?? retired?.forwardingExpiresAt;
+    if (next) await this.ctx.storage.setAlarm(Math.min(next, Date.now() + 60_000));
+    if (await this.env.ACCOUNT_DB.prepare("SELECT 1 FROM backup_move_partitions WHERE account_id = ?").bind(accountId).first()) {
+      await this.movePartition(accountId).reconcileRestoredPrivateMove(accountId, generation);
+    }
+  }
+
+  async reconcileRestoredPrivateMove(accountId: string, generation: string): Promise<void> {
+    const env = this.env as Env & { RELAY_RESTORE_GENERATION?: string };
+    if (!uuid.test(accountId) || env.RELAY_RESTORE_GENERATION !== generation ||
+        !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId)))) {
+      throw new RelayRequestError(503, "relay_restore_unavailable");
+    }
+    await this.serialize(async () => {
+      if (!await pausedRestoreGate(this.env.SECURITY_CONTROL, generation)) {
+        throw new RelayRequestError(503, "relay_restore_unavailable");
+      }
+      await this.purgePrivateMovePartition(accountId, Date.now());
+    });
+  }
+
+  private async purgePrivateMovePartition(accountId: string, now: number): Promise<void> {
+    if (await purgeMoveReservationPartition(this.ctx.storage, now) && emptyPrivateMovePartition(this.ctx.storage)) {
+      await this.env.ACCOUNT_DB.prepare("DELETE FROM backup_move_partitions WHERE account_id = ?").bind(accountId).run();
+    }
+  }
+
+  async maintainAccountLifecycle(accountId: string): Promise<void> {
+    if (!uuid.test(accountId) || !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(accountId))) {
+      throw new RelayRequestError(400, "relay_lifecycle_account_invalid");
+    }
+    await this.serialize(async () => {
+      if (!await readyRestoreGate(this.leaseStore())) throw new RelayRequestError(503, "relay_restore_unavailable");
+      const now = Date.now();
+      if (lifecycleMode(this.env) === "enforce" && await this.purgeExpiredSource(accountId, now)) return;
+      await this.closeAccountIfDue(accountId, now);
+    });
+  }
+
+  private async purgeExpiredSource(accountId: string, now: number) {
+    return purgeExpiredSourceRecords({ db: this.env.ACCOUNT_DB, control: this.env.SECURITY_CONTROL }, accountId, now, async () => {
+      this.suspensionGeneration++;
+      this.closeSockets(this.ctx.getWebSockets(), "source forwarding expired");
+      await this.env.ACCOUNT_ROUTER.getByName(privateMovePartition(accountId)).purgeExpiredSourcePartition(accountId);
+      await this.ctx.storage.deleteAll();
+    });
+  }
+
+  async purgeExpiredSourcePartition(accountId: string): Promise<void> {
+    if (!uuid.test(accountId) || !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId))) ||
+        !await expiredSourceForwarding(this.env.SECURITY_CONTROL, accountId, Date.now())) {
+      throw new RelayRequestError(503, "relay_source_retirement_unavailable");
+    }
+    await this.serialize(() => this.ctx.storage.deleteAll());
+  }
+
+  private async closeAccountIfDue(accountId: string, now: number): Promise<boolean> {
+    const mode = lifecycleMode(this.env);
+    if (!mode) return false;
+    if (await accountDeletion(this.env.SECURITY_CONTROL, accountId) !== null) return true;
+    // A registration can commit its lifecycle head before deleting the D1 recovery receipt.
+    const head = await this.lifecycleHead(accountId, true);
+    if (!head) return false;
+    this.applyLifecycleProjection(head.state);
+    const deadline = lifecycleDeadline(head.state);
+    if (mode !== "enforce" || deadline === null) return false;
+    if (!await lifecycleBaselineComplete(this.env.SECURITY_CONTROL, this.env.RELAY_ORIGIN)) {
+      throw new RelayRequestError(503, "relay_lifecycle_baseline_unavailable");
+    }
+    if (now < deadline) {
+      await this.schedule(now, deadline);
+      return false;
+    }
+    this.suspensionGeneration++;
+    this.closeSockets(this.ctx.getWebSockets(), "relay access expired");
+    if (hasMovedSource(this.ctx.storage) || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId) ||
+        await sourceFence(this.env.ACCOUNT_DB, accountId)) return true;
+    const claimed = await claimLifecycleClosure(this.env.SECURITY_CONTROL, accountId, head, now);
+    if ((claimed.status === "applied" || claimed.status === "unchanged") && claimed.head.state.closureAt !== null) {
+      const deletedAt = await writeAccountDeletionForBackup(this.env.SECURITY_CONTROL, accountId, claimed.head.state.closureAt);
+      this.queueDirectDeletionCleanup(accountId, deletedAt);
+      this.ctx.waitUntil(reportSecurityAudit(this.env, configuration(this.env), now, "automatic_close", accountId));
+    } else {
+      await this.ctx.storage.setAlarm(Date.now() + 10_000);
+    }
+    return true;
   }
 
   // Keep membership, proofs and delivery ordered even when their admission limits differ.
@@ -194,7 +560,7 @@ export class AccountRouter extends DurableObject<Env> {
     const guard = () => {
       if (Date.now() >= deadline) throw new RelayRequestError(503, "account_storage_timeout");
       const current = this.endpoint(endpoint.id);
-      if (!current?.relay_enabled || current.revision !== endpoint.revision ||
+      if (!current?.relay_enabled || current.revision !== endpoint.revision || this.endpointSuppressionPending(endpoint.id) ||
           generation !== this.suspensionGeneration || !this.usable(this.state(), Date.now())) {
         throw new RelayRequestError(401, "endpoint_unauthorized");
       }
@@ -213,6 +579,10 @@ export class AccountRouter extends DurableObject<Env> {
         return typeof response === "function" ? response() : response;
       } catch (cause) {
         if (cause instanceof RelayRequestError) return error(cause.status, cause.code);
+        if (backupMutationDeferred(cause)) {
+          this.ctx.waitUntil(reportOperationalSignal(this.env, configuration(this.env), Date.now(), "backup_write_deferred"));
+          return error(503, "relay_backup_write_deferred");
+        }
         if (cause instanceof Error && cause.message.includes("relay_write_lease_required")) {
           return error(409, "relay_write_lease_required");
         }
@@ -287,6 +657,10 @@ export class AccountRouter extends DurableObject<Env> {
     ).one().valid) throw new RelayRequestError(409, "relay_write_lease_required");
   }
 
+  private lifecycleProofDeadline(proofExpiresAt: number, lease: WriteLeaseGate): number {
+    return lease === false ? proofExpiresAt : Math.min(proofExpiresAt, lease?.expires_at ?? 0);
+  }
+
   private state(): State {
     return this.sql.exec<State>(
       "SELECT anchor, suspended, last_contact, grace_deadline FROM account_state WHERE singleton = 1",
@@ -305,6 +679,10 @@ export class AccountRouter extends DurableObject<Env> {
 
   private routingTombstoned(id: string): boolean {
     return this.sql.exec("SELECT 1 FROM canonical_routing_tombstones WHERE endpoint_id = ?", id).toArray().length > 0;
+  }
+
+  private endpointSuppressionPending(id: string): boolean {
+    return this.sql.exec("SELECT 1 FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id).toArray().length > 0;
   }
 
   private routingProjection(): RoutingProjection | undefined {
@@ -386,6 +764,9 @@ export class AccountRouter extends DurableObject<Env> {
         }
         return json(await sourceFenceResponse(this.env.SECURITY_CONTROL, accountId, existing));
       }
+      if (this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage)) {
+        return error(409, "canonical_routing_projection_pending");
+      }
       if (lease && await sourceMoveBlocksWrites(this.env.SECURITY_CONTROL, accountId, anchor, lease.location_digest)) {
         return error(409, "move_source_fenced");
       }
@@ -459,6 +840,8 @@ export class AccountRouter extends DurableObject<Env> {
       await abortSourceFence(this.env.ACCOUNT_DB, accountId, binding);
       const pending = this.ctx.storage.kv.get<SourceMoveState>(sourceMoveStepUp);
       if (pending && sourceMoveMatches(binding, pending)) this.ctx.storage.kv.delete(sourceMoveStepUp);
+      const removal = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+      if (removal && this.routingRemovalPageCanResume(removal, this.state())) await this.scheduleRoutingRemovalRetry();
       return json({ requestId: binding.requestId, aborted: true });
     });
   }
@@ -485,7 +868,10 @@ export class AccountRouter extends DurableObject<Env> {
         !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(request.destinationAccountId)))) {
       return Promise.resolve(error(400, "invalid_move_reservation"));
     }
-    return this.serializeRequest(() => issueMoveReservation(this.ctx.storage, this.env.SECURITY_CONTROL, request));
+    return this.serializeRequest(async () => {
+      await registerMoveBackupPartition(this.env.ACCOUNT_DB, request.destinationAccountId);
+      return issueMoveReservation(this.ctx.storage, this.env.SECURITY_CONTROL, request);
+    });
   }
 
   hasPrivateMove(accountId: string): boolean {
@@ -549,7 +935,8 @@ export class AccountRouter extends DurableObject<Env> {
     return this.serializeRequest(async () => {
       const scope = this.activationScope();
       if (!scope || scope.destinationAccountId !== accountId || !this.usable(this.state(), Date.now()) ||
-          hasMovedSource(this.ctx.storage) || !await movedLocationReady(this.env.ACCOUNT_DB, scope)) {
+          hasMovedSource(this.ctx.storage) || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId) ||
+          !await movedLocationReady(this.env.ACCOUNT_DB, scope)) {
         return error(409, "move_destination_unavailable");
       }
       return this.projectRoutingRemovals(parseObject(payload), scope.account, scope.destinationOrigin, accountId);
@@ -582,6 +969,9 @@ export class AccountRouter extends DurableObject<Env> {
     } else {
       const founder = await sha256(fromBase64Url(founderKey));
       const scope: ActivationScope = { ...proof };
+      await this.transitionLifecycle(accountId, {
+        kind: "activate", anchor: account, move: { role: "destination", generation: commitDigest, forwardingExpiresAt: null },
+      }, now, expiresAt);
       await this.ctx.storage.setAlarm(now + inactivity);
       this.ctx.storage.transactionSync(() => {
         if (this.state().anchor !== null || this.sql.exec("SELECT 1 FROM endpoints LIMIT 1").toArray().length > 0) {
@@ -594,7 +984,7 @@ export class AccountRouter extends DurableObject<Env> {
         for (const id of tombstones) this.sql.exec("INSERT INTO canonical_routing_tombstones VALUES (?)", id);
         this.sql.exec("UPDATE account_state SET anchor = ?, last_contact = ? WHERE singleton = 1", account, now);
         // No client is reachable until D1 has unsealed the exact installed rows.
-        this.ctx.storage.kv.put(activatedMoveKey, scope);
+        putRouterBackupValue(this.ctx.storage, activatedMoveKey, scope);
       });
     }
     if (!await unsealMovedLocation(this.env.ACCOUNT_DB, proof)) return error(409, "move_installation_unavailable");
@@ -652,6 +1042,8 @@ export class AccountRouter extends DurableObject<Env> {
   challenge(actor: string, purpose: EndpointPurpose, initialAccount: boolean, restoreGeneration: string | null): Promise<Response> {
     return this.serializeRequest(async () => {
       if (!await restoreGenerationIsReady(this.leaseStore(), restoreGeneration)) return error(503, "relay_restore_unavailable");
+      const accountName = this.ctx.id.name;
+      if (accountName && !await this.liveLifecycle(accountName, purpose === "genesis")) return error(401, "endpoint_unauthorized");
       const now = Date.now();
       const state = this.state();
       if (!this.endpointPurposeUsable(state, purpose, now) || this.routingTombstoned(actor) || !await this.activatedLocationAvailable() ||
@@ -664,6 +1056,11 @@ export class AccountRouter extends DurableObject<Env> {
       } else if (purpose === "canonical-route-check" || purpose === "canonical-route-admit") {
         if (!state.anchor) return error(401, "endpoint_unauthorized");
       } else if (!state.anchor || !existing || !this.endpointPurposeAllowed(existing, purpose)) {
+        return error(401, "endpoint_unauthorized");
+      }
+      const accountId = this.ctx.id.name;
+      if (!accountId || ((initialAccount || existing) &&
+          (await accountDeletion(this.env.SECURITY_CONTROL, accountId) || await this.revokedEndpoint(accountId, actor)))) {
         return error(401, "endpoint_unauthorized");
       }
       const expiresAt = now + challengeLifetime;
@@ -684,6 +1081,7 @@ export class AccountRouter extends DurableObject<Env> {
       const body = parseObject(payload);
       const actor = body.endpointId;
       if (!endpointId(actor)) return error(400, "invalid_endpoint_id");
+      if (!await this.liveLifecycle(accountId, purpose === "genesis")) return error(401, "endpoint_unauthorized");
       const state = this.state();
       if (!this.endpointPurposeUsable(state, purpose, Date.now()) || this.routingTombstoned(actor) || !await this.activatedLocationAvailable() ||
           ((purpose === "admit" || purpose === "revoke") && this.activationScope())) return error(401, "endpoint_unauthorized");
@@ -712,6 +1110,8 @@ export class AccountRouter extends DurableObject<Env> {
           !await verifyProof(origin, anchor, actor, purpose, nonce, payload, key, signature)) {
         return error(401, "endpoint_proof_invalid");
       }
+      if (await accountDeletion(this.env.SECURITY_CONTROL, accountId) ||
+          await this.revokedEndpoint(accountId, actor)) return error(401, "endpoint_unauthorized");
       if (!isForwardingPurpose(purpose) && await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) {
         return error(401, "endpoint_unauthorized");
       }
@@ -731,7 +1131,7 @@ export class AccountRouter extends DurableObject<Env> {
         const lease = await this.leaseMutationGate(leaseScope);
         const payloadDigest = await sha256(payload);
         if (!canonicalRoute || expiresAt <= Date.now() || !this.usable(state, Date.now())) return error(401, "endpoint_proof_invalid");
-        return this.admitCanonicalRoute(canonicalRoute, key, { nonce, expiresAt, payloadDigest, signature, alreadyUsed }, lease);
+        return this.admitCanonicalRoute(accountId, canonicalRoute, key, { nonce, expiresAt, payloadDigest, signature, alreadyUsed }, lease);
       }
 
       const now = Date.now();
@@ -758,7 +1158,8 @@ export class AccountRouter extends DurableObject<Env> {
         }
         if (!await vacantMoveStorage(this.env.ACCOUNT_DB, accountId)) return error(409, "move_destination_unavailable");
         if (await this.leaseGate(leaseScope) !== false) return error(409, "relay_write_lease_required");
-        await this.ctx.storage.setAlarm(now + inactivity);
+        const lifecycle = await this.transitionLifecycle(accountId, { kind: "activate", anchor }, now, expiresAt);
+        await this.ctx.storage.setAlarm(lifecycle ? lifecycleDeadline(lifecycle) ?? now + inactivity : now + inactivity);
         this.ctx.storage.transactionSync(() => {
           this.sql.exec("INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, 'client', 1)", actor, key);
           this.sql.exec("INSERT INTO account_approver(singleton, endpoint_id) VALUES (1, ?)", actor);
@@ -798,12 +1199,12 @@ export class AccountRouter extends DurableObject<Env> {
           });
         }
         case "admit":
-          return this.admit(body, await this.leaseMutationGate(leaseScope));
+          return this.admit(accountId, body, await this.leaseMutationGate(leaseScope), expiresAt);
         case "revoke":
-          return this.revoke(actor, body);
+          return this.revoke(accountId, actor, body, restoreGeneration);
         case "canonical-route-removals": {
           const { endpointId: _, ...submission } = body;
-          return this.projectRoutingRemovals(submission, anchor, origin, accountId);
+          return this.projectRoutingRemovals(submission, anchor, origin, accountId, restoreGeneration);
         }
         case "connect":
           return this.createTicket(endpoint.id, now, restoreGeneration);
@@ -832,7 +1233,7 @@ export class AccountRouter extends DurableObject<Env> {
               if (existing) return existing.challenge === pin.challenge && existing.locationDigest === pin.locationDigest &&
                 existing.locationSequence === pin.locationSequence;
               if (alreadyPublished) return false;
-              this.ctx.storage.kv.put(writeLeaseAdoptionKey, pin);
+              putRouterBackupValue(this.ctx.storage, writeLeaseAdoptionKey, pin);
               return true;
             });
           }
@@ -841,8 +1242,14 @@ export class AccountRouter extends DurableObject<Env> {
           if (Object.keys(body).length !== 1) return error(400, "invalid_write_lease_offer_request");
           return offerWriteLease(this.leaseStore(), bound);
         }
-        case "move-forwarding-read":
+        case "move-forwarding-read": {
+          if (lifecycleMode(this.env) === "enforce") {
+            const retirement = await sourceMoveLifecycleEvidence(this.env.SECURITY_CONTROL, accountId);
+            if (!retirement || retirement.forwardingExpiresAt === null) return error(503, "relay_forwarding_evidence_unavailable");
+            if (Date.now() >= retirement.forwardingExpiresAt) return error(410, "move_forwarding_expired");
+          }
           return readForwarding(this.ctx.storage, body);
+        }
         case "move-forwarding-write": {
           const lease = await this.leaseGate(leaseScope);
           const lifetime = moveForwardingLifetime(this.env.RELAY_MOVE_FORWARDING_SECONDS);
@@ -864,6 +1271,13 @@ export class AccountRouter extends DurableObject<Env> {
               this.activationScope()?.inboxGeneration, !!lease, closeRouting);
           }
           if (response.ok) {
+            if (lifecycleMode(this.env)) {
+              const evidence = await sourceMoveLifecycleEvidence(this.env.SECURITY_CONTROL, accountId);
+              if (!evidence) return error(503, "relay_lifecycle_move_unavailable");
+              await this.transitionLifecycle(accountId, {
+                kind: "source-move", move: { role: "source", generation: evidence.generation, forwardingExpiresAt: evidence.forwardingExpiresAt },
+              }, Date.now());
+            }
             const expiresAt = scheduleForwardingCleanup(this.ctx.storage, Date.now());
             if (expiresAt !== null) await this.ctx.storage.setAlarm(expiresAt);
           }
@@ -888,7 +1302,7 @@ export class AccountRouter extends DurableObject<Env> {
           if (lease === null) return error(409, "relay_write_lease_required");
           return this.queueStorage(endpoint, restoreGeneration, (guard) => enqueueOperation({ ...inbox, lease }, body, Date.now(), (id) => {
             const target = this.endpoint(id);
-            return target?.kind === "server" && !!target.relay_enabled;
+            return target?.kind === "server" && !!target.relay_enabled && !this.endpointSuppressionPending(id);
           }, (id) => {
             const issuer = this.endpoint(id);
             return issuer?.kind === "client" && !issuer.relay_enabled;
@@ -898,7 +1312,8 @@ export class AccountRouter extends DurableObject<Env> {
           if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
           if (await this.leaseMutationGate(leaseScope) === null) return error(409, "relay_write_lease_required");
           return this.queueStorage(endpoint, restoreGeneration, (guard) =>
-            listOperations(inbox, body, Date.now(), (id) => !!this.endpoint(id)?.relay_enabled, guard));
+            listOperations(inbox, body, Date.now(),
+              (id) => !!this.endpoint(id)?.relay_enabled && !this.endpointSuppressionPending(id), guard));
         case "inbox-ack": {
           if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
           const lease = await this.leaseMutationGate(leaseScope);
@@ -957,7 +1372,7 @@ export class AccountRouter extends DurableObject<Env> {
     return lease;
   }
 
-  private async admit(body: Record<string, unknown>, lease: WriteLeaseGate): Promise<Response> {
+  private async admit(accountId: string, body: Record<string, unknown>, lease: WriteLeaseGate, expiresAt: number): Promise<Response> {
     const id = body.targetEndpointId;
     const key = body.signingKey;
     const kind = body.kind;
@@ -966,13 +1381,18 @@ export class AccountRouter extends DurableObject<Env> {
         (kind !== "client" && kind !== "server") || typeof enabled !== "boolean" || (kind === "client" && !enabled)) {
       return error(400, "invalid_admission");
     }
-    if (this.routingTombstoned(id)) return error(409, "endpoint_revoked");
+    if (this.routingTombstoned(id) || await this.revokedEndpoint(accountId, id)) return error(409, "endpoint_revoked");
     const existing = this.endpoint(id);
     if (existing) {
       if (existing.kind === "client" && !existing.relay_enabled) return error(409, "endpoint_revoked");
       if (existing.kind !== kind || existing.signing_key !== key) return error(409, "endpoint_already_admitted");
       return json({ endpointId: id });
     }
+    this.assertWriteLease(lease);
+    if (kind === "server" && await this.publishServerAdmission(accountId, id, key, enabled, lease, expiresAt)) {
+      return json({ endpointId: id }, 201);
+    }
+    if (Date.now() >= expiresAt) return error(401, "endpoint_proof_invalid");
     this.ctx.storage.transactionSync(() => {
       this.assertWriteLease(lease);
       this.sql.exec(
@@ -982,7 +1402,21 @@ export class AccountRouter extends DurableObject<Env> {
     return json({ endpointId: id }, 201);
   }
 
-  private async projectRoutingRemovals(body: Record<string, unknown>, anchor: string, origin: string, accountId: string) {
+  private async publishServerAdmission(accountId: string, id: string, key: string, enabled: boolean,
+    lease: WriteLeaseGate, expiresAt: number): Promise<boolean> {
+    const lifecycle = await this.transitionLifecycle(accountId, {
+      kind: "admit-server", setting: { endpointId: id, enabled, revision: 0, admissionKey: key },
+    }, Date.now(), this.lifecycleProofDeadline(expiresAt, lease));
+    if (!lifecycle) return false;
+    const endpoint = this.endpoint(id);
+    if (endpoint?.kind !== "server" || endpoint.signing_key !== key) {
+      throw new RelayRequestError(503, "relay_lifecycle_unavailable");
+    }
+    return true;
+  }
+
+  private async projectRoutingRemovals(body: Record<string, unknown>, anchor: string, origin: string, accountId: string,
+    generation?: string | null) {
     const founderKey = this.founderKey();
     const verified = founderKey && await verifyRoutingRemovalPage(body, {
       anchor, founderKey, origin, accountId, location: this.expectedRoutingLocation(),
@@ -1006,23 +1440,49 @@ export class AccountRouter extends DurableObject<Env> {
       return json({ error: "canonical_routing_checkpoint_mismatch", checkpoint }, 409);
     }
 
-    const removed = new Set(page.removals.map(({ endpointId }) => endpointId));
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(`INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)
-        ON CONFLICT(singleton) DO UPDATE SET sequence = excluded.sequence, digest = excluded.digest`,
-        locationDigest, locationSequence, page.through.sequence, page.through.digest);
-      for (const id of removed) {
-        this.sql.exec("INSERT OR IGNORE INTO canonical_routing_tombstones VALUES (?)", id);
-        this.sql.exec("UPDATE endpoints SET relay_enabled = 0 WHERE id = ?", id);
-        this.sql.exec("DELETE FROM endpoint_challenges WHERE endpoint_id = ?", id);
-        this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", id);
-      }
-    });
-    for (const id of removed) this.closeSockets(this.ctx.getWebSockets(id), "endpoint access revoked");
+    const pending = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+    if (pending && JSON.stringify(pending) !== JSON.stringify(page)) {
+      return json({ error: "canonical_routing_projection_pending", checkpoint }, 409);
+    }
+    if (await sourceFence(this.env.ACCOUNT_DB, accountId)) return error(409, "move_source_fenced");
+    if (page.removals.length > 0 && !pending) {
+      await this.scheduleRoutingRemovalRetry();
+      // An exact verified page must remain resumable even if its submitter removes itself.
+      putRouterBackupValue(this.ctx.storage, pendingRoutingRemovalPage, page);
+    }
+    await this.applyRoutingRemovalPage(accountId, page, generation);
     return json({ checkpoint: page.through });
   }
 
-  private admitCanonicalRoute(route: VerifiedRoutingAuthorization, key: string, attempt: AdmissionAttempt, lease: WriteLeaseGate): Response {
+  private async applyRoutingRemovalPage(accountId: string, page: RoutingRemovalPage, generation?: string | null): Promise<void> {
+    for (const { endpointId } of page.removals) {
+      await this.suppressEndpoint(accountId, endpointId, true, generation);
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(`INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET sequence = excluded.sequence, digest = excluded.digest`,
+        page.locationDigest, page.locationSequence, page.through.sequence, page.through.digest);
+      deleteRouterBackupValue(this.ctx.storage, pendingRoutingRemovalPage);
+    });
+  }
+
+  private routingRemovalPageCanResume(page: RoutingRemovalPage, state: State): boolean {
+    if (state.anchor !== page.account || !this.usable(state, Date.now())) return false;
+    const location = this.expectedRoutingLocation();
+    if (location && (location.digest !== page.locationDigest || location.sequence !== page.locationSequence)) return false;
+    const projection = this.routingProjection();
+    return projection ? projection.location_digest === page.locationDigest && projection.location_sequence === page.locationSequence &&
+      projection.sequence === page.after.sequence && projection.digest === page.after.digest :
+      page.after.sequence === 0 && page.after.digest === page.account;
+  }
+
+  private scheduleRoutingRemovalRetry(): Promise<void> {
+    const now = Date.now();
+    return this.schedule(now, null, now + routingRemovalRetryDelay);
+  }
+
+  private async admitCanonicalRoute(accountId: string, route: VerifiedRoutingAuthorization, key: string,
+    attempt: AdmissionAttempt, lease: WriteLeaseGate): Promise<Response> {
     const projection = this.routingProjection();
     if (!projection || projection.location_digest !== route.locationDigest ||
         projection.location_sequence !== route.locationSequence) return error(409, "canonical_routing_checkpoint_mismatch");
@@ -1046,9 +1506,14 @@ export class AccountRouter extends DurableObject<Env> {
     if (existing && !matchesEndpoint) return error(409, "endpoint_already_admitted");
     const status = existing ? 200 : 201;
     const now = Date.now();
+    const needsWriteLease = !existing || route.role === "client";
+    if (needsWriteLease) this.assertWriteLease(lease);
+    const published = !existing && route.role === "server" &&
+      await this.publishServerAdmission(accountId, route.endpointId, key, false, lease, attempt.expiresAt);
+    if (!published && Date.now() >= attempt.expiresAt) return error(401, "endpoint_proof_invalid");
     this.ctx.storage.transactionSync(() => {
-      this.assertWriteLease(lease);
-      if (!existing) this.sql.exec("INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, ?, ?)",
+      if (!published && needsWriteLease) this.assertWriteLease(lease);
+      if (!existing && !published) this.sql.exec("INSERT INTO endpoints(id, signing_key, kind, relay_enabled) VALUES (?, ?, ?, ?)",
         route.endpointId, key, route.role, Number(route.role === "client"));
       if (existing && route.role === "client" && this.activationScope()) {
         this.sql.exec("UPDATE endpoints SET relay_enabled = 1 WHERE id = ?", route.endpointId);
@@ -1063,18 +1528,60 @@ export class AccountRouter extends DurableObject<Env> {
     return json({ endpointId: route.endpointId }, status);
   }
 
-  private revoke(approver: string, body: Record<string, unknown>): Response {
+  private async revoke(accountId: string, approver: string, body: Record<string, unknown>, generation: string | null): Promise<Response> {
     const id = body.targetEndpointId;
     if (!endpointId(id) || id === approver || this.endpoint(id)?.kind !== "client") {
       return error(400, "invalid_revocation");
     }
+    await this.suppressEndpoint(accountId, id, false, generation);
+    return json({ endpointId: id });
+  }
+
+  private async suppressEndpoint(accountId: string, id: string, canonical: boolean, generation?: string | null): Promise<void> {
+    const wasPending = this.endpointSuppressionPending(id);
+    const record = canonical ? recordRoutingRemoval : recordEndpointRevocation;
+    this.sql.exec("INSERT OR IGNORE INTO pending_endpoint_suppressions VALUES (?)", id);
+    try {
+      // Hibernated sockets can outlive this request. Store the fence before R2 can change.
+      await this.ctx.storage.sync();
+      const startedAt = Date.now();
+      const evidenceId = `${canonical ? "routing-removal" : "endpoint-revocation"}:${accountId}:${id}`;
+      await withLiveRestoreEvidence(this.leaseStore(), generation, evidenceId,
+        () => record(this.env.SECURITY_CONTROL, accountId, id, startedAt));
+      if (!wasPending) this.ctx.waitUntil(reportSecurityAudit(this.env, configuration(this.env), startedAt, "endpoint_revocation", accountId, id));
+      if (this.endpoint(id)?.kind === "server") {
+        await this.transitionLifecycle(accountId, { kind: "remove-server", endpointId: id }, Date.now());
+      }
+      if (wasPending && !canonical) {
+        const suppressed = await endpointRevocation(this.env.SECURITY_CONTROL, accountId, id);
+        if (!suppressed) throw new Error("relay_suppression_evidence_unavailable");
+        this.applyEndpointRevocation(id, suppressed === "routing-remove");
+      } else {
+        this.applyEndpointRevocation(id, canonical);
+      }
+    } catch (cause) {
+      this.closeSockets(this.ctx.getWebSockets(id), "endpoint access denied");
+      throw cause;
+    }
+  }
+
+  private async revokedEndpoint(accountId: string, id: string): Promise<boolean> {
+    const record = await endpointRevocation(this.env.SECURITY_CONTROL, accountId, id);
+    // A negative HEAD cannot rule out a later commit from an outstanding PUT.
+    if (!record) return this.endpointSuppressionPending(id);
+    this.applyEndpointRevocation(id, record === "routing-remove");
+    return true;
+  }
+
+  private applyEndpointRevocation(id: string, canonical = false): void {
     this.ctx.storage.transactionSync(() => {
+      if (canonical) this.sql.exec("INSERT OR IGNORE INTO canonical_routing_tombstones VALUES (?)", id);
       this.sql.exec("UPDATE endpoints SET relay_enabled = 0 WHERE id = ?", id);
       this.sql.exec("DELETE FROM endpoint_challenges WHERE endpoint_id = ?", id);
       this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", id);
+      this.sql.exec("DELETE FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id);
     });
     this.closeSockets(this.ctx.getWebSockets(id), "endpoint access revoked");
-    return json({ endpointId: id });
   }
 
   private async createTicket(id: string, now: number, restoreGeneration: string | null): Promise<Response> {
@@ -1103,25 +1610,46 @@ export class AccountRouter extends DurableObject<Env> {
         revision < 1 || typeof enabled !== "boolean") return error(400, "invalid_setting");
     if (revision <= endpoint.revision) return json({ revision: endpoint.revision, enabled: !!endpoint.relay_enabled });
 
-    const remaining = this.sql.exec<{ count: number }>(
-      "SELECT count(*) AS count FROM endpoints WHERE kind = 'server' AND relay_enabled = 1 AND id <> ?", endpoint.id,
-    ).one().count;
-    const startsGrace = !enabled && !!endpoint.relay_enabled && remaining === 0;
-    const graceDeadline = startsGrace ? now + optOutGrace : state.grace_deadline;
-    await this.schedule(now, graceDeadline);
-    const applied = this.ctx.storage.transactionSync(() => {
-      const committedAt = Date.now();
-      if (committedAt >= proofExpiresAt || !this.usable(this.state(), committedAt)) return false;
-      if (enabled) this.assertWriteLease(lease);
-      this.sql.exec("UPDATE endpoints SET relay_enabled = ?, revision = ? WHERE id = ?", Number(enabled), revision, endpoint.id);
-      this.sql.exec(
-        "UPDATE account_state SET last_contact = max(last_contact, ?), grace_deadline = ? WHERE singleton = 1",
-        now, graceDeadline,
-      );
+    const accountId = this.ctx.id.name;
+    if (enabled) this.assertWriteLease(lease);
+    let recorded: AccountLifecycle | null = null;
+    try {
+      recorded = accountId ? await this.transitionLifecycle(accountId, {
+        kind: "setting", setting: { endpointId: endpoint.id, enabled, revision },
+      }, now, enabled ? this.lifecycleProofDeadline(proofExpiresAt, lease) : proofExpiresAt) : null;
+    } catch (cause) {
+      if (!enabled) this.closeSockets(this.ctx.getWebSockets(endpoint.id), "relay setting unavailable");
+      throw cause;
+    }
+    let graceDeadline = recorded ? recorded.graceDeadline : state.grace_deadline;
+    if (recorded) {
+      // The provider timestamp already proved the write committed before both deadlines.
       if (!enabled) this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", endpoint.id);
-      return true;
-    });
-    if (!applied) return error(401, "endpoint_unauthorized");
+      try {
+        await this.schedule(now, graceDeadline);
+      } catch (cause) {
+        if (!enabled) this.closeSockets(this.ctx.getWebSockets(endpoint.id), "relay access disabled");
+        throw cause;
+      }
+    } else {
+      if (!enabled && endpoint.relay_enabled && this.sql.exec(
+        "SELECT 1 FROM endpoints WHERE kind = 'server' AND relay_enabled = 1 AND id <> ? LIMIT 1", endpoint.id,
+      ).toArray().length === 0) graceDeadline = now + optOutGrace;
+      await this.schedule(now, graceDeadline);
+      const applied = this.ctx.storage.transactionSync(() => {
+        const committedAt = Date.now();
+        if (committedAt >= proofExpiresAt || !this.usable(this.state(), committedAt)) return false;
+        if (enabled) this.assertWriteLease(lease);
+        this.sql.exec("UPDATE endpoints SET relay_enabled = ?, revision = ? WHERE id = ?", Number(enabled), revision, endpoint.id);
+        this.sql.exec(
+          "UPDATE account_state SET last_contact = max(last_contact, ?), grace_deadline = ? WHERE singleton = 1",
+          now, graceDeadline,
+        );
+        if (!enabled) this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", endpoint.id);
+        return true;
+      });
+      if (!applied) return error(401, "endpoint_unauthorized");
+    }
     if (!enabled) {
       try {
         if (receiptSocket?.readyState === WebSocket.OPEN) {
@@ -1138,9 +1666,20 @@ export class AccountRouter extends DurableObject<Env> {
     if (this.pendingSuspensions >= maxQueuedSuspensions) return Promise.resolve(error(503, "account_busy"));
     this.pendingSuspensions++;
     return this.serialize(async () => {
+      const accountId = this.ctx.id.name;
+      if (suspended && lifecycleMode(this.env)) {
+        this.suspensionGeneration++;
+        this.closeSockets(this.ctx.getWebSockets(), "relay access suspended");
+      }
+      if (accountId) await this.transitionLifecycle(accountId, { kind: "suspend", suspended }, Date.now());
       if (suspended) {
         await this.ctx.storage.delete("endpoint-challenge-key");
         this.challengeKey = undefined;
+      } else {
+        const pending = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+        if (pending && this.routingRemovalPageCanResume(pending, { ...this.state(), suspended: 0 })) {
+          await this.scheduleRoutingRemovalRetry();
+        }
       }
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("UPDATE account_state SET suspended = ? WHERE singleton = 1", Number(suspended));
@@ -1163,6 +1702,8 @@ export class AccountRouter extends DurableObject<Env> {
       if (!canonicalBase64(ticket, 32)) return error(401, "connect_ticket_invalid");
       const restore = await readyRestoreGate(this.leaseStore());
       if (!restore) return error(503, "relay_restore_unavailable");
+      const accountName = this.ctx.id.name;
+      if (accountName && !await this.liveLifecycle(accountName)) return error(401, "endpoint_unauthorized");
       const hash = await this.connectTicketHash(ticket, restore.generation);
       const now = Date.now();
       const state = this.state();
@@ -1177,7 +1718,9 @@ export class AccountRouter extends DurableObject<Env> {
         return error(401, "connect_ticket_invalid");
       }
       const accountId = new URL(request.url).pathname.split("/")[3];
-      if (accountId && await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) return error(401, "endpoint_unauthorized");
+      if (!accountId || await accountDeletion(this.env.SECURITY_CONTROL, accountId) ||
+          await this.revokedEndpoint(accountId, reservation.endpoint_id) ||
+          await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId)) return error(401, "endpoint_unauthorized");
       const existing = this.ctx.getWebSockets(reservation.endpoint_id);
       if (this.ctx.getWebSockets().length >= maxSockets || existing.length >= 2) {
         return error(503, "simultaneous_connection_limit");
@@ -1230,7 +1773,8 @@ export class AccountRouter extends DurableObject<Env> {
         const endpoint = this.endpoint(socket.endpointId);
         const now = Date.now();
         const state = this.state();
-        if (hasMovedSource(this.ctx.storage) || !endpoint?.relay_enabled || !state.anchor || !this.usable(state, now) ||
+        if (hasMovedSource(this.ctx.storage) || !endpoint?.relay_enabled || this.endpointSuppressionPending(socket.endpointId) ||
+            !state.anchor || !this.usable(state, now) ||
             now - (socket.authenticatedAt ?? socket.openedAt) >= leaseDuration) {
           webSocket.close(4403, "relay access denied");
           return;
@@ -1300,6 +1844,12 @@ export class AccountRouter extends DurableObject<Env> {
     }
     if (socket.readyState !== WebSocket.OPEN) return;
 
+    const accountId = this.ctx.id.name;
+    if (!accountId || await accountDeletion(this.env.SECURITY_CONTROL, accountId) ||
+        await this.revokedEndpoint(accountId, endpoint.id)) {
+      this.closeSockets([socket], "relay access denied");
+      return;
+    }
     const first = frame.authenticatedAt === null;
     const state = this.state();
     const verifiedAt = Date.now();
@@ -1315,7 +1865,12 @@ export class AccountRouter extends DurableObject<Env> {
       socket.close(4409, "relay connection replaced");
       return;
     }
-    frame.authenticatedAt = verifiedAt;
+    const lifecycle = await this.transitionLifecycle(accountId, {
+      kind: "contact", reconnect: first,
+      endpoint: { id: endpoint.id, kind: endpoint.kind, relayEnabled: !!endpoint.relay_enabled },
+    }, verifiedAt,
+      (frame.authenticatedAt ?? frame.openedAt) + leaseDuration);
+    frame.authenticatedAt = lifecycle?.lastContact ?? verifiedAt;
     frame.previousProof = { nonce: frame.probe, signature: body.proof };
     frame.probe = "";
     this.sql.exec(
@@ -1327,7 +1882,7 @@ export class AccountRouter extends DurableObject<Env> {
       this.closeSockets(peers, "relay connection replaced", 4409);
       socket.send(JSON.stringify({ ready: true }));
     }
-    await this.schedule(now, first ? null : state.grace_deadline, frame.nextProbe);
+    await this.schedule(now, lifecycle ? lifecycle.graceDeadline : first ? null : state.grace_deadline, frame.nextProbe);
   }
 
   private forwardFrame(socket: WebSocket, frame: Socket, sender: Endpoint, message: ArrayBuffer, now: number): void {
@@ -1338,7 +1893,7 @@ export class AccountRouter extends DurableObject<Env> {
     const input = new Uint8Array(message);
     const destination = bytesId(input.subarray(0, 32));
     const peer = this.endpoint(destination);
-    if (!peer?.relay_enabled || peer.kind === sender.kind) {
+    if (!peer?.relay_enabled || peer.kind === sender.kind || this.endpointSuppressionPending(destination)) {
       socket.send(JSON.stringify({ unavailable: destination }));
       return;
     }
@@ -1398,28 +1953,84 @@ export class AccountRouter extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.serialize(async () => {
+      const accountId = this.ctx.id.name;
+      const privatePrefix = privateMovePartition("");
+      const privateAccount = accountId?.startsWith(privatePrefix) ? accountId.slice(privatePrefix.length) : undefined;
+      const privateAccountId = privateAccount && uuid.test(privateAccount) ? privateAccount : undefined;
+      const page = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+      const pending = page && this.routingRemovalPageCanResume(page, this.state()) ? page : undefined;
       if (!await readyRestoreGate(this.leaseStore())) {
         this.sql.exec("DELETE FROM connect_tickets");
         this.closeSockets(this.ctx.getWebSockets(), "relay restore paused");
+        if (pending) await this.scheduleRoutingRemovalRetry();
+        if (privateAccountId) {
+          const expiry = moveReservationCleanupAt(this.ctx.storage);
+          const now = Date.now();
+          if (expiry !== undefined) await this.ctx.storage.setAlarm(expiry > now ? expiry : now + restoreAlarmRetryDelay);
+          else if (emptyPrivateMovePartition(this.ctx.storage)) await this.ctx.storage.setAlarm(now + restoreAlarmRetryDelay);
+        }
         return;
       }
       const now = Date.now();
+      if (privateAccountId) {
+        await this.purgePrivateMovePartition(privateAccountId, now);
+        return;
+      }
+      const sockets = this.ctx.getWebSockets();
+      if (accountId && uuid.test(accountId) && (pending || sockets.length > 0)) {
+        const unavailable = await accountDeletion(this.env.SECURITY_CONTROL, accountId).catch(() => {
+          console.error(JSON.stringify({ event: "relay_suppression_unavailable" }));
+          return undefined;
+        });
+        if (unavailable !== null) {
+          this.suspensionGeneration++;
+          this.closeSockets(sockets, "relay access denied");
+          if (pending && unavailable === undefined) await this.scheduleRoutingRemovalRetry();
+          return;
+        }
+      }
       if (hasMovedSource(this.ctx.storage)) {
+        if (accountId && uuid.test(accountId) && lifecycleMode(this.env) === "enforce" &&
+            await this.purgeExpiredSource(accountId, now)) return;
         const forwardingExpiry = scheduleForwardingCleanup(this.ctx.storage, now);
         if (forwardingExpiry !== null) await this.ctx.storage.setAlarm(forwardingExpiry);
         return;
       }
-      if (await purgeMoveReservationPartition(this.ctx.storage, now)) return;
+      if (accountId && uuid.test(accountId) && lifecycleMode(this.env)) {
+        try {
+          if (await this.closeAccountIfDue(accountId, now)) return;
+        } catch {
+          this.closeSockets(sockets, "relay lifecycle unavailable");
+          await this.ctx.storage.setAlarm(Date.now() + 10_000);
+          return;
+        }
+      }
+      let retryRoutingRemoval = false;
+      if (pending && accountId && uuid.test(accountId)) {
+        try {
+          if (!await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId) && !await sourceFence(this.env.ACCOUNT_DB, accountId)) {
+            if (await this.activatedLocationAvailable()) await this.applyRoutingRemovalPage(accountId, pending);
+            else retryRoutingRemoval = true;
+          }
+        } catch {
+          retryRoutingRemoval = true;
+          console.error(JSON.stringify({ event: "relay_routing_removal_retry_failed" }));
+        }
+      }
       const state = this.state();
       const deadline = Math.min(state.grace_deadline ?? Number.POSITIVE_INFINITY, (state.last_contact ?? now) + inactivity);
       if (now >= deadline) {
         this.closeSockets(this.ctx.getWebSockets(), "relay access expired");
         return;
       }
-      let next = deadline;
-      for (const socket of this.ctx.getWebSockets()) {
+      let next = retryRoutingRemoval ? Math.min(deadline, Date.now() + routingRemovalRetryDelay) : deadline;
+      for (const socket of sockets) {
         if (socket.readyState !== WebSocket.OPEN) continue;
         const frame: Socket = socket.deserializeAttachment();
+        if (this.endpointSuppressionPending(frame.endpointId)) {
+          socket.close(4403, "endpoint access denied");
+          continue;
+        }
         const expiry = (frame.authenticatedAt ?? frame.openedAt) + leaseDuration;
         if (now >= expiry) {
           socket.close(4401, "liveness proof expired");

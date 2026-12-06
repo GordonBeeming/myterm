@@ -123,7 +123,20 @@ fn run() -> io::Result<Exit> {
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());
         let directory = args.next();
-        if operation.as_deref() == Some("provision-server") {
+        if operation.as_deref() == Some("single-use-holder") {
+            let attempt = args.next().and_then(|value| value.into_string().ok());
+            if let (Some(directory), Some(attempt), None) = (directory, attempt, args.next()) {
+                return finished(
+                    myterm_server::enrollment::command::single_use_holder(&PathBuf::from(directory), &attempt)
+                        .map_err(io::Error::other),
+                );
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: myterm-server enrollment single-use-holder <state-directory> <attempt-uuid>",
+            ));
+        }
+        if let Some(operation @ ("provision-server" | "provision-single-use")) = operation.as_deref() {
             let pin = args.next().and_then(|value| value.into_string().ok());
             let name = args.next().and_then(|value| value.into_string().ok());
             let relay_access = match args.next().as_deref() {
@@ -134,19 +147,19 @@ fn run() -> io::Result<Exit> {
             if let (Some(directory), Some(pin), Some(name), Some(relay_access), None) =
                 (directory, pin, name, relay_access, args.next())
             {
+                let provision = if operation == "provision-single-use" {
+                    myterm_server::enrollment::command::provision_single_use
+                } else {
+                    myterm_server::enrollment::command::provision
+                };
                 return finished(
-                    myterm_server::enrollment::command::provision(
-                        &PathBuf::from(directory),
-                        pin,
-                        name,
-                        relay_access,
-                    )
-                    .map_err(io::Error::other),
+                    provision(&PathBuf::from(directory), pin, name, relay_access)
+                        .map_err(io::Error::other),
                 );
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: myterm-server enrollment provision-server <state-directory> <account-anchor> <name> [--enable-relay]",
+                format!("Usage: myterm-server enrollment {operation} <state-directory> <account-anchor> <name> [--enable-relay]"),
             ));
         }
         if let (Some(operation), Some(directory), None) = (operation, directory, args.next()) {

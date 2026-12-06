@@ -9,6 +9,8 @@
     "build": "WRANGLER_SEND_METRICS=false wrangler deploy --dry-run --outdir dist",
     "test": "npm run build && node --test test/*.test.mjs",
     "prepare-deployment": "node script/prepare-deployment.mjs",
+    "verify-backup": "node script/verify-backup.mjs",
+    "restore-backup": "node script/restore-backup.mjs",
     "measure": "npm run build && MYTERM_RELAY_MEASURE=1 node --test --test-name-pattern=measurement test/relay.test.mjs",
     "dev": "WRANGLER_SEND_METRICS=false wrangler dev --local",
     "migrate:local": "WRANGLER_SEND_METRICS=false wrangler d1 migrations apply ACCOUNT_DB --local"

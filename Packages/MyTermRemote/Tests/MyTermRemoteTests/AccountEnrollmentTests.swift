@@ -501,15 +501,152 @@ private func runFileTool(_ tool: String, arguments: [String]) throws -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] != nil))
+func singleUseEnrollmentKeepsHolderKeysLocalAndRequiresCanonicalAdmission() async throws {
+    let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
+    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+    defer {
+        do { try FileManager.default.removeItem(at: temporary) }
+        catch { Issue.record("Could not remove temporary enrollment state: \(error)") }
+    }
+    let executable = URL(fileURLWithPath: binary)
+    let authorityDirectory = temporary.appendingPathComponent("authority")
+    let authority = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: authorityDirectory)
+    let founder = Curve25519.Signing.PrivateKey()
+    let binding = try await authority.bootstrap(firstClient: founder)
+    let first = temporary.appendingPathComponent("first")
+    let other = temporary.appendingPathComponent("other")
+    let attemptID = UUID()
+    async let firstHolder: EnrollmentSigningIdentity = runEnrollment(binary, "single-use-holder", first, arguments: [attemptID.uuidString])
+    async let secondHolder: EnrollmentSigningIdentity = runEnrollment(binary, "single-use-holder", first, arguments: [attemptID.uuidString.lowercased()])
+    let (holder, retryHolder) = try await (firstHolder, secondHolder)
+    let otherHolder: EnrollmentSigningIdentity = try runEnrollment(binary, "single-use-holder", other, arguments: [attemptID.uuidString])
+    #expect(holder == retryHolder)
+    #expect(holder != otherHolder)
+    await #expect(throws: AccountEnrollmentError.singleUseCredentialInvalidLifetime) {
+        _ = try await authority.issueSingleUseEnrollmentFile(
+            for: holder, attempt: attemptID, signedBy: founder, binding: binding, pinnedAnchor: binding.anchor, lifetimeSeconds: 1_801
+        )
+    }
+    let issued = try await authority.issueSingleUseEnrollmentFile(
+        for: holder, attempt: attemptID, signedBy: founder, binding: binding, pinnedAnchor: binding.anchor
+    )
+    let issuedAgain = try await authority.issueSingleUseEnrollmentFile(
+        for: holder, attempt: attemptID, signedBy: founder, binding: binding, pinnedAnchor: binding.anchor
+    )
+    #expect(issuedAgain == issued)
+    let file = issued.file
+    let fields = try #require(JSONSerialization.jsonObject(with: file) as? [String: Any])
+    #expect(Set(fields.keys) == ["version", "attempt", "binding", "credential"])
+    let certificate = try JSONDecoder().decode(SignedAccountEnrollment.self, from: JSONSerialization.data(
+        withJSONObject: try #require(fields["credential"])
+    ))
+    let credential = try ServerEnrollmentCredential.verified(certificate, binding: binding, pinnedAnchor: binding.anchor)
+    #expect(credential == issued.credential)
+    #expect(credential.expiresAt - credential.issuedAt == 1_800)
+    #expect(credential.mode == .singleUse)
+    #expect(credential.holder == holder)
+    let copied = try provision(executable, to: other, from: file, anchor: binding.anchor, name: "Worker", operation: "provision-single-use")
+    #expect(copied.status != 0)
+    #expect(copied.diagnostic.contains("Use the instance state directory that created the holder key"))
+    let missing = try provision(executable, to: temporary.appendingPathComponent("missing"), from: file,
+                                anchor: binding.anchor, name: "Worker", operation: "provision-single-use")
+    #expect(missing.status != 0)
+    #expect(missing.diagnostic.contains("Use the instance state directory that created the holder key"))
+    let wrongPin = try provision(executable, to: first, from: file, anchor: String(repeating: "0", count: 64),
+                                 name: "Worker", operation: "provision-single-use")
+    #expect(wrongPin.status != 0)
+    let prepared = try requireProvisioned(provision(executable, to: first, from: file, anchor: binding.anchor,
+                                                    name: "Worker", operation: "provision-single-use"))
+    #expect(prepared.server != holder)
+    let retry = try requireProvisioned(provision(executable, to: first, from: file, anchor: binding.anchor,
+                                                 name: "Worker", operation: "provision-single-use"))
+    #expect(retry == prepared)
+    let conflict = try provision(executable, to: first, from: file, anchor: binding.anchor,
+                                   name: "Replacement", operation: "provision-single-use")
+    #expect(conflict.status != 0)
+
+    let membership = try EnrollmentMembershipStore(
+        secrets: EnrollmentTestSecretStore(), binding: binding, pinnedAnchor: binding.anchor
+    )
+    #expect(try await membership.refresh(from: authority).sequence == 1)
+    await #expect(throws: AccountEnrollmentError.freshApprovalRequired) {
+        _ = try await membership.observe(prepared.presentation)
+    }
+    let receipt = try await authority.redeem(prepared.presentation)
+    let revoke = ManageServerEnrollment(account: binding.anchor, actor: EnrollmentSigningIdentity(founder.publicKey),
+                                        change: .revokeCredential(issued.credential.id))
+    _ = try await authority.manage(SignedAccountEnrollment(revoke, signer: founder))
+    let reopened = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: authorityDirectory)
+    #expect(try await reopened.redeem(prepared.presentation) == receipt)
+    #expect(try await membership.refresh(from: reopened).sequence == 3)
+    let admitted = try await membership.observe(prepared.presentation)
+    #expect(admitted.request.server == prepared.server)
+    #expect(!admitted.request.relayAccess)
+    #expect(admitted.membership == .canonical)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"] != nil), arguments: [true, false])
+func singleUseEnrollmentRejectsFirstRedemptionAfterRevocationOrExpiry(revoke: Bool) async throws {
+    let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
+    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+    defer {
+        do { try FileManager.default.removeItem(at: temporary) }
+        catch { Issue.record("Could not remove temporary enrollment state: \(error)") }
+    }
+    let executable = URL(fileURLWithPath: binary)
+    let authority = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: temporary.appendingPathComponent("authority"))
+    let founder = Curve25519.Signing.PrivateKey()
+    let binding = try await authority.bootstrap(firstClient: founder)
+    let instance = temporary.appendingPathComponent("instance")
+    let attempt = UUID()
+    let holder: EnrollmentSigningIdentity = try runEnrollment(binary, "single-use-holder", instance, arguments: [attempt.uuidString])
+    let lifetime: Int64? = revoke ? nil : 15
+    let issued = try await authority.issueSingleUseEnrollmentFile(
+        for: holder, attempt: attempt, signedBy: founder, binding: binding, pinnedAnchor: binding.anchor, lifetimeSeconds: lifetime
+    )
+    let prepared = try requireProvisioned(provision(executable, to: instance, from: issued.file, anchor: binding.anchor,
+                                                    name: "Worker", operation: "provision-single-use"))
+    if revoke {
+        let request = ManageServerEnrollment(account: binding.anchor, actor: EnrollmentSigningIdentity(founder.publicKey),
+                                             change: .revokeCredential(issued.credential.id))
+        _ = try await authority.manage(SignedAccountEnrollment(request, signer: founder))
+    } else {
+        let remaining = Double(issued.credential.expiresAt) + 0.25 - Date().timeIntervalSince1970
+        if remaining > 0 { try await Task.sleep(for: .seconds(remaining)) }
+        await #expect(throws: AccountEnrollmentError.singleUseCredentialExpired(issued.credential.id)) {
+            _ = try await authority.issueSingleUseEnrollmentFile(
+                for: holder, attempt: attempt, signedBy: founder, binding: binding, pinnedAnchor: binding.anchor, lifetimeSeconds: lifetime
+            )
+        }
+        let retry = try requireProvisioned(provision(executable, to: instance, from: issued.file, anchor: binding.anchor,
+                                                     name: "Worker", operation: "provision-single-use"))
+        #expect(retry.presentation == prepared.presentation)
+        #expect(retry.expiryWarning == .expired)
+    }
+    let membership = try EnrollmentMembershipStore(
+        secrets: EnrollmentTestSecretStore(), binding: binding, pinnedAnchor: binding.anchor
+    )
+    let beforeRedeem = try await membership.refresh(from: authority)
+    #expect(beforeRedeem.sequence == (revoke ? 2 : 1))
+    await #expect(throws: AccountEnrollmentError.localAuthorityFailed) {
+        _ = try await authority.redeem(prepared.presentation)
+    }
+    #expect(try await membership.refresh(from: authority) == beforeRedeem)
+}
+
 private func provision(
-    _ executable: URL, to directory: URL, from file: Data, anchor: String, name: String, relay: Bool = false
+    _ executable: URL, to directory: URL, from file: Data, anchor: String, name: String, relay: Bool = false,
+    operation: String = "provision-server"
 ) throws -> (status: Int32, data: Data, diagnostic: String) {
     let process = Process()
     let request = Pipe()
     let response = Pipe()
     let diagnostic = Pipe()
     process.executableURL = executable
-    process.arguments = ["enrollment", "provision-server", directory.path, anchor, name] + (relay ? ["--enable-relay"] : [])
+    process.arguments = ["enrollment", operation, directory.path, anchor, name] + (relay ? ["--enable-relay"] : [])
     process.standardInput = request
     process.standardOutput = response
     process.standardError = diagnostic
@@ -633,21 +770,21 @@ private struct ProvisioningStatus: Decodable, Equatable {
 }
 
 private func runEnrollment<Output: Decodable>(
-    _ binary: String, _ operation: String, _ directory: URL, input: (any Encodable)? = nil
+    _ binary: String, _ operation: String, _ directory: URL, input: (any Encodable)? = nil, arguments: [String] = []
 ) throws -> Output {
-    let result = try enrollmentProcess(binary, operation, directory, input: input)
+    let result = try enrollmentProcess(binary, operation, directory, input: input, arguments: arguments)
     try #require(result.status == 0)
     return try JSONDecoder().decode(Output.self, from: result.response)
 }
 
 private func enrollmentProcess(
-    _ binary: String, _ operation: String, _ directory: URL, input: (any Encodable)?
+    _ binary: String, _ operation: String, _ directory: URL, input: (any Encodable)?, arguments: [String] = []
 ) throws -> (status: Int32, response: Data) {
     let process = Process()
     let request = Pipe()
     let response = Pipe()
     process.executableURL = URL(fileURLWithPath: binary)
-    process.arguments = ["enrollment", operation, directory.path]
+    process.arguments = ["enrollment", operation, directory.path] + arguments
     process.standardInput = request
     process.standardOutput = response
     try process.run()

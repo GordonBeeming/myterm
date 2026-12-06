@@ -26,6 +26,35 @@ final class AgentActivityMarkerTests: XCTestCase {
                        AgentActivityReport(agent: "claude", activity: .finished))
     }
 
+    func testUnknownAntigravityRoutesKeepRecoveryIdentityInReports() throws {
+        let payload = "agent=antigravity;event=working;session=original-id;agy_route=future-mode"
+        let marker = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload))
+        let json = Data(#"{"agent":"antigravity","activity":"working","sessionID":"original-id","antigravityRoute":"future-mode"}"#.utf8)
+        let report = try JSONDecoder().decode(AgentActivityReport.self, from: json)
+        XCTAssertEqual(marker.sessionID, "original-id")
+        XCTAssertNotNil(marker.antigravityRoute)
+        XCTAssertEqual(report, marker)
+    }
+
+    func testAntigravityMarkersPreserveRoutesForBothAgentNames() throws {
+        for agent in ["antigravity", "agy"] {
+            let payload = "agent=\(agent);event=ready;session=original-id;agy_route="
+            let remote = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload + "remote-agent"))
+            let unknown = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload + "unknown"))
+            XCTAssertEqual(remote.agent, "antigravity")
+            XCTAssertEqual(remote.sessionID, "original-id")
+            XCTAssertEqual(remote.antigravityRoute, .remoteAgent)
+            XCTAssertEqual(unknown.agent, remote.agent)
+            XCTAssertEqual(unknown.sessionID, "original-id")
+            XCTAssertEqual(unknown.antigravityRoute, .unknown)
+            let saved = Data(#"{"agent":"\#(agent)","sessionID":"original-id","antigravityRoute":"remote-agent"}"#.utf8)
+            let handle = try JSONDecoder().decode(AgentSessionHandle.self, from: saved)
+            XCTAssertEqual(handle.agent, remote.agent)
+            XCTAssertEqual(handle.sessionID, remote.sessionID)
+            XCTAssertEqual(handle.antigravityRoute, remote.antigravityRoute)
+        }
+    }
+
     func testClaudeObserverSnapshotsCarryAValidatedSequence() throws {
         let base = "agent=claude;event=awaiting_input;session=s;turn=t;claude_observer=1"
         XCTAssertEqual(AgentActivityMarker.report(fromPayload: base + ";seq=42")?.observerSequence, 42)

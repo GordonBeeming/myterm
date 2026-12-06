@@ -1928,6 +1928,140 @@ fn handoff_process_fixture() -> io::Result<()> {
 }
 
 #[test]
+fn replacement_waits_for_checkpoint_ack_before_displacing_the_controller() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut frontend = HandoffProcess::start("frontend", &path, owner.id())?;
+    let (session, client) = ([66; 16], [67; 16]);
+    let ids = [session, client].concat();
+    let mut launch = ids.clone();
+    launch.extend(serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", r#"
+            /bin/stty raw -echo
+            printf 'ready'
+            for index in 1 2 3; do
+                value=$(/bin/dd bs=1 count=1 2>/dev/null)
+                printf 'accepted-%s=%s on %s\n' "$index" "$value" "$$"
+            done
+        "#],
+        "columns": 50, "rows": 8, "cellWidth": 9, "cellHeight": 16,
+    }))?);
+    let mut active = frontend.connect(&path)?;
+    send(&mut active, 11, &launch)?;
+    let (identity, controller, sequence, _) = receive_checkpoint_with_control(&mut active)?;
+    assert_eq!(controller, control(client, 1, true));
+    let shell = u32::from_be_bytes(identity[4..8].try_into().unwrap());
+    send(&mut active, 13, &sequence.to_be_bytes())?;
+    assert_eq!(collect_live_body(&mut active, b"ready", 8192)?, b"ready");
+
+    let mut failed = frontend.connect(&path)?;
+    send(&mut failed, 12, &ids)?;
+    let (candidate_identity, candidate_control, _, _) =
+        receive_checkpoint_with_control(&mut failed)?;
+    assert_eq!(candidate_identity, identity);
+    assert_eq!(candidate_control, controller);
+
+    send(&mut active, 3, b"a")?;
+    let first = format!("accepted-1=a on {shell}\n");
+    assert_eq!(
+        collect_live_body(&mut active, first.as_bytes(), 8192)?,
+        first.as_bytes()
+    );
+    send(&mut failed, 3, b"x")?;
+    assert_eq!(
+        receive_frame(&mut failed, 0x83)?,
+        b"Apply the terminal checkpoint before sending requests"
+    );
+
+    let mut stopping = frontend.connect(&path)?;
+    send(&mut stopping, 12, &ids)?;
+    let (candidate_identity, candidate_control, _, _) =
+        receive_checkpoint_with_control(&mut stopping)?;
+    assert_eq!(candidate_identity, identity);
+    assert_eq!(candidate_control, controller);
+    send(&mut stopping, 9, &[])?;
+    assert_eq!(
+        receive_frame(&mut stopping, 0x83)?,
+        b"Apply the terminal checkpoint before sending requests"
+    );
+
+    send(&mut active, 3, b"b")?;
+    let second = format!("accepted-2=b on {shell}\n");
+    assert_eq!(
+        collect_live_body(&mut active, second.as_bytes(), 8192)?,
+        second.as_bytes()
+    );
+
+    let mut replacement = frontend.connect(&path)?;
+    send(&mut replacement, 12, &ids)?;
+    let (candidate_identity, candidate_control, sequence, _) =
+        receive_checkpoint_with_control(&mut replacement)?;
+    assert_eq!(candidate_identity, identity);
+    assert_eq!(candidate_control, controller);
+    send(&mut replacement, 13, &sequence.to_be_bytes())?;
+    wait_for_handoff_disconnect(&mut active)?;
+    send(&mut replacement, 3, b"c")?;
+    let third = format!("accepted-3=c on {shell}\n");
+    assert_eq!(
+        collect_live_body(&mut replacement, third.as_bytes(), 8192)?,
+        third.as_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stalled_replacement_cannot_throttle_the_live_controller() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let owner = HandoffProcess::start("owner", &path, std::process::id())?;
+    let mut frontend = HandoffProcess::start("frontend", &path, owner.id())?;
+    let ids = [[68; 16], [69; 16]].concat();
+
+    // The candidate's socket reaches the owner first, so descriptor order
+    // cannot give an unfinished attachment priority over the live one.
+    let mut candidate = frontend.connect(&path)?;
+    send(&mut candidate, 16, b"terminal-replay-v1")?;
+    assert_eq!(
+        receive(&mut candidate)?,
+        (0x89, b"terminal-replay-v1".to_vec())
+    );
+
+    let mut launch = ids.clone();
+    launch.extend(serde_json::to_vec(&serde_json::json!({
+        "shell": "/bin/sh",
+        "arguments": ["-c", r#"
+            /bin/stty raw -echo
+            printf 'ready'
+            /bin/dd bs=1 count=1 2>/dev/null >/dev/null
+            /usr/bin/head -c 2097152 /dev/zero
+            printf 'finished'
+        "#],
+        "columns": 50, "rows": 8, "cellWidth": 9, "cellHeight": 16,
+    }))?);
+    let mut active = frontend.connect(&path)?;
+    send(&mut active, 11, &launch)?;
+    let (identity, controller, sequence, _) = receive_checkpoint_with_control(&mut active)?;
+    send(&mut active, 13, &sequence.to_be_bytes())?;
+    assert_eq!(collect_live_body(&mut active, b"ready", 8192)?, b"ready");
+
+    send(&mut candidate, 12, &ids)?;
+    let (candidate_identity, candidate_control, _, _) =
+        receive_checkpoint_with_control(&mut candidate)?;
+    assert_eq!(candidate_identity, identity);
+    assert_eq!(candidate_control, controller);
+    send(&mut active, 3, b"x")?;
+    let mut expected = vec![0; 2 * 1024 * 1024];
+    expected.extend_from_slice(b"finished");
+    assert_eq!(
+        collect_live_body(&mut active, b"finished", expected.len())?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
 fn replacement_replays_ordered_output_to_the_same_controller() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");

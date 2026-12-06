@@ -1,3 +1,4 @@
+import { putRouterBackupValue } from "./backup-router-source";
 import { base64Url, canonicalBase64, fromBase64Url, sha256, utf8, verifyEd25519 } from "./crypto";
 import { endpointId } from "./endpoint-proof";
 import { error, json } from "./http";
@@ -148,7 +149,7 @@ async function acceptManifest(
   const stage = await verifyMoveManifest(storage, origin, accountId, body);
   if (!stage) return error(401, "move_manifest_invalid");
   if (stage.inboxGeneration && !generationEnabled) return error(409, "move_recovery_unavailable");
-  storage.kv.put(moveStageKey, stage);
+  putRouterBackupValue(storage, moveStageKey, stage);
   return json({ manifestDigest: stage.manifestDigest }, 201);
 }
 
@@ -180,7 +181,7 @@ async function acceptRecoveryManifest(storage: DurableObjectStorage, origin: str
   }
   if (index !== chunks.length) return error(400, "move_chunk_invalid");
   if (Date.now() >= scope.expiresAt) return error(409, "move_stage_expired");
-  storage.kv.put<RecoveryStage>(moveStageKey, { ...scope, mode: "recovery", chunks, evidenceDigest, evidence });
+  putRouterBackupValue<RecoveryStage>(storage, moveStageKey, { ...scope, mode: "recovery", chunks, evidenceDigest, evidence });
   return json({ manifestDigest: evidence.binding.manifestDigest }, 201);
 }
 
@@ -205,7 +206,7 @@ async function stageChunk(storage: DurableObjectStorage, stage: StagedMove, body
     }
     if (Date.now() >= stage.expiresAt) return error(409, "move_stage_expired");
   }
-  storage.kv.put(chunkKey(index), ciphertext);
+  putRouterBackupValue(storage, chunkKey(index), ciphertext);
   return json({ stored: true }, 201);
 }
 
@@ -296,7 +297,7 @@ async function prepareMove(storage: DurableObjectStorage, control: R2Bucket, sta
   if (!signed) return error(503, "move_prepared_signature_unavailable");
   if (Date.now() >= expiresAt) return error(409, "move_stage_expired");
   // A prepared transfer can already have committed at the authority when the response is lost.
-  storage.kv.put(movePreparedKey, signed);
+  putRouterBackupValue(storage, movePreparedKey, signed);
   return json(signed, 201);
 }
 
@@ -318,7 +319,7 @@ async function prepareRecoveryMove(storage: DurableObjectStorage, control: R2Buc
   const signed = await signPreparedMove(control, destinationOrigin, stage.signingKey, text, "relay-move-recovery-prepared");
   if (!signed) return error(503, "move_prepared_signature_unavailable");
   if (Date.now() >= expiresAt) return error(409, "move_stage_expired");
-  storage.kv.put(movePreparedKey, signed);
+  putRouterBackupValue(storage, movePreparedKey, signed);
   return json(signed, 201);
 }
 
@@ -426,7 +427,7 @@ async function persistMoveCommit(storage: DurableObjectStorage, commit: NonNulla
   const commitDigest = await sha256(commit.message);
   const stored = storage.kv.get<Committed>(moveCommitKey);
   if (stored) return stored.digest === commitDigest ? json({ commitDigest }) : error(409, "move_stage_committed");
-  storage.kv.put<Committed>(moveCommitKey, { digest: commitDigest,
+  putRouterBackupValue<Committed>(storage, moveCommitKey, { digest: commitDigest,
     receipt: { statement: base64Url(utf8(commit.text)), signature: commit.signature } });
   return json({ commitDigest }, 201);
 }

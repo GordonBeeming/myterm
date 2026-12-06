@@ -49,6 +49,18 @@ final class AgentSessionRecoveryTests: XCTestCase {
                        "the standard sign-in was reported only with the variable unset")
     }
 
+    func testUnknownAntigravityRoutesKeepTheExactConversationWithoutResuming() throws {
+        for route in [#""future-mode""#, "42", "null"] {
+            let saved = Data(#"{"agent":"antigravity","sessionID":"original-id","workingDirectory":"file:///tmp/project/","antigravityRoute":\#(route)}"#.utf8)
+            let handle = try JSONDecoder().decode(AgentSessionHandle.self, from: saved)
+            XCTAssertEqual(handle.sessionID, "original-id")
+            XCTAssertEqual(handle.workingDirectory?.path, "/tmp/project")
+            XCTAssertNil(AgentSessionResume.command(for: handle))
+            let rewritten = try JSONEncoder().encode(handle)
+            XCTAssertNil(AgentSessionResume.command(for: try JSONDecoder().decode(AgentSessionHandle.self, from: rewritten)))
+        }
+    }
+
     func testOnlyClaudeKeepsAProfileAndAnUnsafeOneIsDropped() throws {
         let folder = ClaudeConfiguration.directory(URL(fileURLWithPath: "/Users/someone/.claude-work", isDirectory: true))
         for agent in ["codex", "grok", "antigravity"] {

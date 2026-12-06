@@ -110,3 +110,11 @@ export async function publishInboxCheckpoint(store: Store, { pending, etag }: Wr
   if (await stamp(store) !== pending.next) return false;
   return !!await put(store, { state: "committed", stamp: pending.next }, etag);
 }
+
+// Restore must prove the isolated D1 snapshot carries the same inbox authority as current R2.
+export async function restoredInboxCheckpointIsCurrent(store: Store): Promise<boolean> {
+  const current = await read(store);
+  const mounted = await stamp(store);
+  return current === undefined ? mounted === null :
+    current?.checkpoint.state === "committed" && current.checkpoint.stamp === mounted;
+}

@@ -60,13 +60,29 @@ function inboxFixture(gate, overrides) {
             async function gated(method, key, ...args) {
               const gate = await env.INBOX_TEST_GATE.fetch("http://inbox.test/" + method, { method: "POST", body: key });
               if (!gate.ok) throw new Error("Test storage failure");
-              return env.SECURITY_CONTROL[method](key, ...args);
+              const result = await env.SECURITY_CONTROL[method](key, ...args);
+              if (gate.status === 208) throw new Error("Test storage reply lost after commit");
+              return result;
             }
             super(state, { ...env, SECURITY_CONTROL: {
               get: (...args) => gated("get", ...args),
               head: (...args) => gated("head", ...args),
               put: (...args) => gated("put", ...args),
+              list: (...args) => env.SECURITY_CONTROL.list(...args),
+              delete: (...args) => env.SECURITY_CONTROL.delete(...args),
             } });
+            this.testStorage = state.storage;
+          }
+          restoreLegacyEndpoint(endpointId) {
+            this.testStorage.sql.exec("UPDATE endpoints SET relay_enabled = 1 WHERE id = ?", endpointId);
+          }
+          async runRoutingRecoveryAlarm() {
+            const scheduled = await this.testStorage.getAlarm();
+            if (scheduled === null) throw new Error("Missing routing recovery alarm");
+            await this.testStorage.deleteAlarm();
+            await super.alarm();
+            const checkpoint = this.testStorage.sql.exec("SELECT sequence, digest FROM canonical_routing_checkpoint").one();
+            return JSON.stringify({ scheduled, checkpoint, nextAlarm: await this.testStorage.getAlarm() });
           }
         }
       ` },
@@ -84,7 +100,7 @@ test("preflight reports the version and rejects crossed beta origins and passkey
   assert.equal(supported.status, 200);
   const capabilities = await supported.json();
   assert.equal(capabilities.protocol, 1);
-  assert.equal(capabilities.schema, 10);
+  assert.equal(capabilities.schema, 16);
   const crossed = await relay.dispatchFetch("https://myterm-relay.gordonbeeming.dev/v1/capabilities");
   assert.equal(crossed.status, 421);
   const unsafe = await fixture({ RELAY_RP_ID: "gordonbeeming.dev" }).dispatchFetch(origin + "/v1/capabilities");
@@ -135,6 +151,7 @@ test("managed D1 restore pauses routing and rejects a database from an older gen
   assert.equal(await control.put(marker, JSON.stringify({ generation: "b".repeat(64), state: "paused" }),
     { onlyIf: { etagMatches: paused.etag } }), null);
   assert.equal((await ready()).status, 200);
+  assert.equal((await action(relay, origin, accountId, anchor, endpoint, "connect")).status, 200);
   await db.prepare("DELETE FROM relay_restore_control").run();
   assert.equal((await ready()).status, 503);
   await db.prepare("INSERT INTO relay_restore_control VALUES (1, ?)").bind(generation).run();
@@ -594,15 +611,29 @@ test("authenticated operator bootstrap issues a single-use invitation without gr
     assert.equal(response.status, 200);
     return (await response.json()).publicKey;
   }));
-  const invites = await Promise.all(requests.map(options => {
-    return request("/v1/passkeys/register/finish", {
-      challenge: options.challenge,
-      credential: new VirtualAuthenticator().register(options, selfOrigin),
-    });
+  const proofs = requests.map(options => ({
+    challenge: options.challenge,
+    credential: new VirtualAuthenticator().register(options, selfOrigin),
   }));
-  assert.deepEqual(invites.map(({ status }) => status).sort(), [201, 403]);
-  assert.equal((await request("/v1/passkeys/register/options", { invitation: token })).status, 403);
   const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO relay_backup_write_lease VALUES (1, 'backup-owner', unixepoch('subsec') * 1000 + 30_000)").run();
+  const invites = await Promise.all(proofs.map(proof => request("/v1/passkeys/register/finish", proof)));
+  assert.deepEqual(invites.map(({ status }) => status).sort(), [403, 503]);
+  const deferred = invites.findIndex(response => response.status === 503);
+  assert.equal((await invites[deferred].json()).error, "relay_backup_write_deferred");
+  assert.equal(await db.prepare("SELECT 1 FROM accounts WHERE role = 'personal'").first(), null);
+  const continuation = await db.prepare("SELECT expires_at FROM passkey_challenges WHERE challenge = ?")
+    .bind(proofs[deferred].challenge).first("expires_at");
+  assert.ok(continuation - Date.now() > 23 * 60 * 60 * 1000);
+  await db.prepare("DELETE FROM relay_backup_write_lease").run();
+  await db.prepare("UPDATE registration_invitations SET expires_at = ?").bind(Date.now() - 1_000).run();
+  assert.equal((await request("/v1/passkeys/register/finish", proofs[1 - deferred])).status, 403);
+  assert.equal((await request("/v1/passkeys/register/finish", {
+    ...proofs[deferred], credential: new VirtualAuthenticator().register(requests[deferred], selfOrigin),
+  })).status, 401);
+  assert.equal((await request("/v1/passkeys/register/finish", proofs[deferred])).status, 201);
+  assert.equal((await request("/v1/passkeys/register/finish", proofs[deferred])).status, 401);
+  assert.equal((await request("/v1/passkeys/register/options", { invitation: token })).status, 403);
   const { token_hash: tokenHash } = await db.prepare("SELECT token_hash FROM registration_invitations").first();
   await db.prepare("UPDATE registration_invitations SET expires_at = ?").bind(Date.now()).run();
   const worker = await relay.getWorker();
@@ -625,6 +656,121 @@ async function registerUser(relay, bootstrap) {
   assert.equal(response.status, 201);
   return response.json();
 }
+
+test("deletion evidence blocks verified requests without exposing the ledger to invalid proofs", async () => {
+  const relay = fixture();
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const base = "/v1/accounts/" + accountId;
+  const client = new Endpoint();
+  const anchor = newAnchor();
+  assert.equal((await action(relay, origin, accountId, anchor, client, "genesis", {
+    anchor, signingKey: client.publicKey,
+  }, session)).status, 201);
+  const headers = { Authorization: "Bearer " + session };
+  assert.equal((await post(relay, base + "/deletion", {}, headers)).status, 404);
+  const request = await post(relay, base + "/endpoint-challenge", { endpointId: client.id, purpose: "connect" });
+  assert.equal(request.status, 200);
+  const { nonce } = await request.json();
+  const payload = JSON.stringify({ endpointId: client.id });
+  const connectProof = (signature) => relay.dispatchFetch(origin + base + "/actions/connect", {
+    method: "POST", headers: { "Content-Type": "application/json", "MyTerm-Nonce": nonce, "MyTerm-Signature": signature },
+    body: payload,
+  });
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const key = "relay-suppression/deletion/v1/" + accountId;
+  await control.put(key, "malformed");
+  const unknown = await post(relay, base + "/endpoint-challenge", { endpointId: newAnchor(), purpose: "connect" });
+  assert.equal(unknown.status, 401);
+  const invalid = await connectProof(Buffer.alloc(64).toString("base64url"));
+  assert.deepEqual(await invalid.json(), { error: "endpoint_proof_invalid" });
+
+  await control.put(key, "", {
+    customMetadata: { action: "delete", epoch: "1", timestamp: String(Date.now()) },
+  });
+  assert.equal((await connectProof(client.signature(origin, anchor, "connect", nonce, payload))).status, 401);
+  const previousSession = await post(relay, base + "/endpoint-challenge", { endpointId: client.id, purpose: "genesis" }, headers);
+  assert.equal(previousSession.status, 403);
+});
+
+test("revocation fails without a ledger write and survives an older router", async () => {
+  let storageFault = 503;
+  let failedConfirmation = false;
+  const relay = inboxFixture(async request => {
+    const key = await request.text();
+    const operation = new URL(request.url).pathname;
+    let status = 204;
+    if (key.startsWith("relay-suppression/revocation/")) {
+      if (operation === "/put") status = storageFault;
+      if (operation === "/head" && failedConfirmation && key.endsWith("/" + client.id)) status = 503;
+    }
+    return new Response(null, { status });
+  });
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const founder = new Endpoint();
+  const client = new Endpoint();
+  const unconfirmed = new Endpoint();
+  const server = new Endpoint();
+  const anchor = newAnchor();
+  const signed = (purpose, fields, token) => action(relay, origin, accountId, anchor, founder, purpose, fields, token);
+  const challenge = (endpoint = client) => post(relay, "/v1/accounts/" + accountId + "/endpoint-challenge", {
+    endpointId: endpoint.id, purpose: "connect",
+  });
+  assert.equal((await signed("genesis", { anchor, signingKey: founder.publicKey }, session)).status, 201);
+  for (const endpoint of [client, unconfirmed]) {
+    assert.equal((await signed("admit", {
+      targetEndpointId: endpoint.id, signingKey: endpoint.publicKey, kind: "client", relayEnabled: true,
+    })).status, 201);
+  }
+  assert.equal((await signed("admit", {
+    targetEndpointId: server.id, signingKey: server.publicKey, kind: "server", relayEnabled: true,
+  })).status, 201);
+  assert.equal((await action(relay, origin, accountId, anchor, client, "inbox-enqueue", {
+    targetEndpointId: server.id, operationId: randomBytes(16).toString("base64url"),
+    expiresAt: Date.now() + 60_000, ciphertext: "AQ",
+  })).status, 201);
+  const clientSocket = await connect(relay, origin, accountId, anchor, client);
+  const serverSocket = await connect(relay, origin, accountId, anchor, server);
+  const unconfirmedSocket = await connect(relay, origin, accountId, anchor, unconfirmed);
+  const noCommitClosed = nextWebSocketEvent(unconfirmedSocket, "close");
+  assert.equal((await signed("revoke", { targetEndpointId: unconfirmed.id })).status, 503);
+  assert.equal((await noCommitClosed).code, 4403);
+  assert.equal((await challenge(unconfirmed)).status, 401);
+  assert.equal(clientSocket.readyState, WebSocket.OPEN);
+
+  const reserved = await action(relay, origin, accountId, anchor, client, "connect");
+  assert.equal(reserved.status, 200);
+  const { ticket } = await reserved.json();
+  const upgrade = () => relay.dispatchFetch(`${origin}/v1/accounts/${accountId}/socket`, {
+    headers: { upgrade: "websocket", authorization: "Bearer " + ticket },
+  });
+
+  storageFault = 208;
+  failedConfirmation = true;
+  const closed = nextWebSocketEvent(clientSocket, "close");
+  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 503);
+  assert.equal((await closed).code, 4403);
+  assert.equal((await upgrade()).status, 503);
+  const blocked = nextWebSocketEvent(serverSocket, "message");
+  serverSocket.send(Buffer.concat([Buffer.from(client.id, "hex"), randomBytes(16)]));
+  assert.deepEqual(JSON.parse((await blocked).data), { unavailable: client.id });
+  assert.equal(serverSocket.readyState, WebSocket.OPEN);
+
+  failedConfirmation = false;
+  assert.equal((await upgrade()).status, 401);
+  assert.equal((await challenge()).status, 401);
+  storageFault = 204;
+  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 200);
+  assert.equal((await signed("revoke", { targetEndpointId: unconfirmed.id })).status, 200);
+  assert.equal((await challenge(unconfirmed)).status, 401);
+  const router = (await relay.getDurableObjectNamespace("ACCOUNT_ROUTER")).getByName(accountId);
+  await router.restoreLegacyEndpoint(client.id);
+  const inbox = await action(relay, origin, accountId, anchor, server, "inbox-list");
+  assert.deepEqual(await inbox.json(), { operations: [], next: null });
+  assert.equal((await challenge()).status, 401);
+  serverSocket.close();
+});
 
 test("approval rendezvous completes real native PAKE, private TLS, and canonical admission", {
   skip: !process.env.MYTERM_APPROVAL_SWIFT_PACKAGE || !process.env.MYTERM_ENROLLMENT_RUST_BINARY,
@@ -1229,7 +1375,14 @@ test("canonical routing accepts a challenge-bound grant from the Rust authority"
 });
 
 test("canonical routing removal pages fence only learned identities and recover ordered replay", async () => {
-  const relay = fixture();
+  let removalFault = false;
+  const relay = inboxFixture(async request => {
+    const key = await request.text();
+    if (removalFault && key.startsWith("relay-suppression/routing-removal/") && key.endsWith("/" + removed.id)) {
+      return new Response(null, { status: new URL(request.url).pathname === "/put" ? 208 : 503 });
+    }
+    return new Response(null, { status: 204 });
+  });
   await migrate(relay);
   const { accountId, session } = await registerUser(relay);
   const founder = new Endpoint();
@@ -1280,15 +1433,97 @@ test("canonical routing removal pages fence only learned identities and recover 
 
   const closed = nextWebSocketEvent(removedSocket, "close");
   const finalPage = page(second, third, removal);
+  removalFault = true;
+  assert.equal((await project(finalPage)).status, 503);
+  assert.equal((await closed).code, 4403);
+  assert.equal(survivingSocket.readyState, WebSocket.OPEN);
+  assert.deepEqual((await (await project(undefined)).json()).checkpoint, second);
+  assert.equal((await signed(removed, "connect")).status, 503);
+  const differentPage = await project(page(second, { digest: "91".repeat(32), sequence: third.sequence }, removal));
+  assert.equal(differentPage.status, 409);
+  assert.deepEqual(await differentPage.json(), { error: "canonical_routing_projection_pending", checkpoint: second });
+
+  removalFault = false;
+  assert.equal((await signed(removed, "connect")).status, 401);
   const projected = await project(finalPage);
   assert.equal(projected.status, 200);
   assert.deepEqual((await projected.json()).checkpoint, third);
-  assert.equal((await closed).code, 4403);
   assert.equal(survivingSocket.readyState, WebSocket.OPEN);
   assert.deepEqual((await (await project(finalPage)).json()).checkpoint, third);
   assert.equal((await signed(removed, "relay-setting", { revision: 1, enabled: true })).status, 401);
   assert.equal((await admit(removed)).status, 409);
   survivingSocket.close();
+});
+
+test("an authenticated routing removal page can finish after revoking its only submitting endpoint", async () => {
+  let failSubmitterRemoval = false;
+  let failConfirmation = false;
+  const relay = inboxFixture(async request => {
+    const key = await request.text();
+    if (failSubmitterRemoval && key.startsWith("relay-suppression/routing-removal/") && key.endsWith("/" + founder.id)) {
+      const operation = new URL(request.url).pathname;
+      if (operation === "/put") {
+        failConfirmation = true;
+        return new Response(null, { status: 208 });
+      }
+      if (operation === "/head" && failConfirmation) return new Response(null, { status: 503 });
+    }
+    return new Response(null, { status: 204 });
+  });
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const founder = new Endpoint();
+  const authority = new Endpoint();
+  const removed = new Endpoint();
+  const { receipt: genesis, digest: anchor } = signedAccountStatement(founder, "genesis", {
+    authority: authority.publicKey, firstClient: founder.publicKey, nonce: randomBytes(32).toString("base64url"),
+  });
+  const { receipt: location, digest: locationDigest } = signedAccountStatement(authority, "relay-location", {
+    account: anchor, previous: anchor, relayAccountId: accountId, relayOrigin: origin, sequence: 0,
+  });
+  const signed = (purpose, fields = {}, token) => action(relay, origin, accountId, anchor, founder, purpose, fields, token);
+  assert.equal((await signed("genesis", { anchor, signingKey: founder.publicKey }, session)).status, 201);
+  const founderSocket = await connect(relay, origin, accountId, anchor, founder);
+  const initial = await signed("canonical-route-removals", { genesis, location });
+  assert.equal(initial.status, 200);
+  const { checkpoint: { digest, sequence } } = await initial.json();
+  const after = { digest, sequence };
+  const through = { digest: "90".repeat(32), sequence: 2 };
+  const page = signedAccountStatement(authority, "relay-routing-removal-page", {
+    account: anchor, after, locationDigest, locationSequence: 0,
+    removals: [{ endpointId: founder.id, sequence: 1 }, { endpointId: removed.id, sequence: 2 }], through,
+  }).receipt;
+  const body = { endpointId: founder.id, genesis, location, page };
+  const base = "/v1/accounts/" + accountId;
+  const reservation = await post(relay, base + "/endpoint-challenge", {
+    endpointId: founder.id, purpose: "canonical-route-removals",
+  });
+  assert.equal(reservation.status, 200);
+  const { nonce } = await reservation.json();
+  const closed = nextWebSocketEvent(founderSocket, "close");
+  failSubmitterRemoval = true;
+  const submitted = await post(relay, base + "/actions/canonical-route-removals", body, {
+    "MyTerm-Nonce": nonce,
+    "MyTerm-Signature": founder.signature(origin, anchor, "canonical-route-removals", nonce, JSON.stringify(body)),
+  });
+  assert.equal(submitted.status, 503);
+  assert.equal((await closed).code, 4403);
+
+  failSubmitterRemoval = false;
+  assert.equal((await signed("canonical-route-removals", { genesis, location, page })).status, 401);
+  assert.equal((await signed("connect")).status, 401);
+  const router = (await relay.getDurableObjectNamespace("ACCOUNT_ROUTER")).getByName(accountId);
+  assert.equal((await router.suspend(true)).status, 200);
+  const paused = JSON.parse(await router.runRoutingRecoveryAlarm());
+  assert.deepEqual(paused.checkpoint, after);
+  assert.ok(paused.nextAlarm === null || paused.nextAlarm > Date.now() + 60_000);
+  assert.equal((await router.suspend(false)).status, 200);
+  const resumed = JSON.parse(await router.runRoutingRecoveryAlarm());
+  assert.ok(resumed.scheduled <= Date.now() + 35_000);
+  assert.deepEqual(resumed.checkpoint, through);
+  assert.equal((await signed("connect")).status, 401);
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  assert.ok(await control.head("relay-suppression/routing-removal/v1/" + accountId + "/" + removed.id));
 });
 
 test("approved clients retrieve only their account's latest opaque state with its writer offline", async () => {
@@ -1724,6 +1959,20 @@ test("native passkey sign-in returns a code bound to its S256 verifier and exact
   const expiredHash = createHash("sha256").update(expiredCode).digest("hex");
   const codeHash = createHash("sha256").update(code).digest("hex");
   const db = await relay.getD1Database("ACCOUNT_DB");
+  const candidate = () => db.prepare(
+    "SELECT account_id FROM passkey_authorization_codes WHERE code_hash = ?",
+  ).bind(codeHash).first();
+  const { account_id: accountId } = await candidate();
+  const countSessions = () => db.prepare("SELECT COUNT(*) AS count FROM login_sessions WHERE account_id = ?")
+    .bind(accountId).first("count");
+  const previousSessions = await countSessions();
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const deletionKey = "relay-suppression/deletion/v1/" + accountId;
+  await control.put(deletionKey, "unreadable deletion evidence");
+  assert.equal((await exchange(payload)).status, 503);
+  assert.deepEqual(await candidate(), { account_id: accountId });
+  assert.equal(await countSessions(), previousSessions);
+  await control.delete(deletionKey);
   await db.prepare(
     "INSERT INTO passkey_authorization_codes(code_hash, account_id, code_challenge, redirect_uri, expires_at) " +
     "SELECT ?, account_id, code_challenge, redirect_uri, ? FROM passkey_authorization_codes WHERE code_hash = ?",
@@ -2011,3 +2260,533 @@ async function measuredFrame(source, recipient, frame, ciphertext) {
   assert.deepEqual(received.subarray(48), ciphertext);
   recipient.send(JSON.stringify({ ack: received.subarray(32, 48).toString("base64url") }));
 }
+
+test("personal account deletion requires fresh passkey and a trusted endpoint, then fences the existing socket", async () => {
+  const relay = fixture();
+  await migrate(relay);
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  await control.put("relay-backup-publication/v1", JSON.stringify({
+    version: 1, generation: "12345678-1234-4567-8abc-0123456789ab",
+    revision: "12345678-1234-4567-8abc-9876543210ba", pendingDeletion: null, published: [],
+  }));
+  const authenticator = new VirtualAuthenticator();
+  const { publicKey: registration } = await (await post(relay, "/v1/passkeys/register/options", {})).json();
+  const { accountId, session } = await (await post(relay, "/v1/passkeys/register/finish", {
+    challenge: registration.challenge, credential: authenticator.register(registration, origin),
+  })).json();
+  const endpoint = new Endpoint();
+  const anchor = newAnchor();
+  assert.equal((await action(relay, origin, accountId, anchor, endpoint, "genesis", {
+    anchor, signingKey: endpoint.publicKey,
+  }, session)).status, 201);
+  const socket = await connect(relay, origin, accountId, anchor, endpoint);
+  const deletion = "/v1/accounts/" + accountId + "/deletion";
+  const headers = { Authorization: "Bearer " + session };
+  assert.equal((await post(relay, deletion + "/options", {})).status, 403);
+  assert.equal((await post(relay, deletion + "/finish", {}, headers)).status, 401);
+  const { publicKey } = await (await post(relay, deletion + "/options", {}, headers)).json();
+  const credential = authenticator.authenticate(publicKey, origin);
+  const signedBody = JSON.stringify({ accountId, challenge: publicKey.challenge });
+  const outsider = new Endpoint();
+  assert.equal((await post(relay, deletion + "/finish", {
+    challenge: publicKey.challenge, credential, endpointId: outsider.id,
+    endpointSignature: outsider.signature(origin, anchor, "account-delete", publicKey.challenge, signedBody),
+  }, headers)).status, 401);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO relay_backup_write_lease VALUES (1, 'backup-owner', unixepoch('subsec') * 1000 + 30_000)").run();
+  const closed = nextWebSocketEvent(socket, "close");
+  const response = await post(relay, deletion + "/finish", {
+    challenge: publicKey.challenge, credential, endpointId: endpoint.id,
+    endpointSignature: endpoint.signature(origin, anchor, "account-delete", publicKey.challenge, signedBody),
+  }, headers);
+  assert.equal(response.status, 200);
+  assert.equal((await closed).code, 4403);
+  assert.equal(await db.prepare("SELECT owner FROM relay_backup_write_lease").first("owner"), "backup-owner");
+  const { deletedAt } = await response.json();
+  const marker = await control.head("relay-suppression/deletion/v1/" + accountId);
+  assert.equal(marker.customMetadata.timestamp, String(deletedAt));
+  assert.equal((await post(relay, deletion + "/options", {}, headers)).status, 403);
+});
+
+test("the hourly trigger publishes an archive while authenticated relay sockets remain online", { timeout: 45000 }, async () => {
+  const relay = fixture({
+    RELAY_LIFECYCLE_MODE: "enforce", RELAY_BACKUP_RETENTION_DAYS: "30",
+    RELAY_BACKUP_WRAPPING_KEY: Buffer.alloc(32, 7).toString("base64url"),
+  }, passkeyRateLimits, {
+    r2Buckets: { SECURITY_CONTROL: "backup-e2e-source", BACKUP_EXPORTS: "backup-e2e-exports", BACKUP_KEYS: "backup-e2e-keys" },
+    durableObjects: {
+      ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+      BACKUP_JOB: { className: "RelayBackupJob", useSQLite: true },
+    },
+  });
+  await migrate(relay);
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  await control.put("relay-lifecycle-baseline/v1", JSON.stringify({ version: 1, origin }));
+  const publicationKey = "relay-backup-publication/v1";
+  await control.put(publicationKey, JSON.stringify({
+    version: 1, generation: "12345678-1234-4567-8abc-0123456789ab",
+    revision: "12345678-1234-4567-8abc-9876543210ba", pendingDeletion: null, published: [],
+  }));
+  const { accountId, session } = await registerUser(relay);
+  const endpoint = new Endpoint();
+  const anchor = newAnchor();
+  assert.equal((await action(relay, origin, accountId, anchor, endpoint, "genesis", {
+    anchor, signingKey: endpoint.publicKey,
+  }, session)).status, 201);
+  const socket = await connect(relay, origin, accountId, anchor, endpoint);
+  const worker = await relay.getWorker();
+  assert.equal((await worker.scheduled({ cron: "0 * * * *" })).outcome, "ok");
+  let archive;
+  for (let i = 0; i < 85; i++) {
+    const marker = await (await control.get(publicationKey)).json();
+    archive = marker.published[0];
+    if (archive) break;
+    await delay(250);
+  }
+  assert.ok(archive);
+  assert.equal(socket.readyState, WebSocket.OPEN);
+  const exports = await relay.getR2Bucket("BACKUP_EXPORTS");
+  assert.ok((await exports.list()).objects.some(({ key }) => key.endsWith("/manifest")));
+  assert.equal((await (await relay.getR2Bucket("BACKUP_KEYS")).list()).objects.length, 1);
+  socket.close();
+});
+
+test("queued cron and backup alarms leave an isolated restore target alone", async () => {
+  const generation = "a".repeat(64);
+  const relay = fixture({
+    RELAY_RESTORE_GENERATION: generation, RELAY_LIFECYCLE_MODE: "enforce", RELAY_BACKUP_RETENTION_DAYS: "30",
+    RELAY_BACKUP_WRAPPING_KEY: Buffer.alloc(32, 7).toString("base64url"),
+  }, passkeyRateLimits, {
+    modules: [
+      { type: "ESModule", path: "test/restore-scheduled-wrapper.js", contents: `
+        import worker, { AccountRouter, RelayBackupJob } from "../dist/index.js";
+        export default worker;
+        export { AccountRouter };
+        export class RestoreBackupProbe extends RelayBackupJob {
+          kickoff() { throw new Error("Unexpected backup kickoff"); }
+          maintenance() { throw new Error("Unexpected backup maintenance"); }
+          async invokeQueuedAlarm() {
+            await super.kickoff(Date.now());
+            await this.ctx.storage.deleteAlarm();
+            await super.alarm();
+            return await this.ctx.storage.getAlarm();
+          }
+        }
+      ` },
+      { type: "ESModule", path: "dist/index.js" },
+    ],
+    r2Buckets: { SECURITY_CONTROL: "restore-target-control", BACKUP_EXPORTS: "restore-target-exports", BACKUP_KEYS: "restore-target-keys" },
+    durableObjects: {
+      ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+      BACKUP_JOB: { className: "RestoreBackupProbe", useSQLite: true },
+    },
+  });
+  await migrate(relay);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO relay_restore_control VALUES (1, ?)").bind(generation).run();
+  await db.prepare("INSERT INTO passkey_challenges (challenge, purpose, expires_at) VALUES ('staged-cleanup', 'login', 1)").run();
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  await control.put("relay-restore-interlock/v1", JSON.stringify({ generation, state: "ready" }));
+  const worker = await relay.getWorker();
+  for (const cron of localManifest.triggers.crons) {
+    assert.equal((await worker.scheduled({ cron })).outcome, "ok");
+  }
+  assert.ok(await db.prepare("SELECT 1 FROM passkey_challenges WHERE challenge = 'staged-cleanup'").first());
+  const backup = (await relay.getDurableObjectNamespace("BACKUP_JOB")).getByName("hourly");
+  assert.equal(await backup.invokeQueuedAlarm(), null);
+});
+
+test("restored private move alarms enforce the original expiry and preserve prepared and committed moves", async () => {
+  const generation = "a".repeat(64);
+  const relay = fixture({ RELAY_RESTORE_GENERATION: generation, RELAY_LIFECYCLE_MODE: "enforce" }, passkeyRateLimits, {
+    modules: [
+      { type: "ESModule", path: "test/restore-move-wrapper.js", contents: `
+        import worker, { AccountRouter as Router } from "../dist/index.js";
+        export default worker;
+        export class AccountRouter extends Router {
+          moveAlarm() { return this.ctx.storage.getAlarm(); }
+          async runMoveAlarm() {
+            await this.ctx.storage.deleteAlarm();
+            await super.alarm();
+          }
+        }
+      ` },
+      { type: "ESModule", path: "dist/index.js" },
+    ],
+  });
+  await migrate(relay);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const gate = "relay-restore-interlock/v1";
+  await control.put(gate, JSON.stringify({ generation, state: "paused" }));
+  const routers = await relay.getDurableObjectNamespace("ACCOUNT_ROUTER");
+  const leasedAccount = crypto.randomUUID();
+  const leasedRouter = routers.getByName(leasedAccount);
+  const pin = { challenge: "fixture-challenge", locationDigest: "b".repeat(64), locationSequence: 1 };
+  assert.equal(await leasedRouter.restoredLeasePinMatches(leasedAccount, generation, pin), false);
+  await leasedRouter.mountRestorePage(generation, "move_metadata", JSON.stringify([
+    { cursor: "account-write-lease-adoption-v1", row: pin },
+  ]));
+  assert.equal(await leasedRouter.restoredLeasePinMatches(leasedAccount, generation, pin), true);
+  assert.equal(await leasedRouter.restoredLeasePinMatches(leasedAccount, generation, { ...pin, locationSequence: 2 }), false);
+  const reserve = "destination-move-reservation-v1";
+  const stage = "destination-move-stage-v1";
+  const chunk = "destination-move-chunk-v1/0";
+  const marker = "destination-move-private-partition";
+  const registeredAt = Date.now() - 1_000;
+  const index = account => db.prepare("SELECT account_id FROM backup_move_partitions WHERE account_id = ?").bind(account).first();
+  const rows = async (partition, table) => JSON.parse(await partition.backupSourcePage(table, null)).rows;
+  const mount = async (expiresAt, retained) => {
+    const account = crypto.randomUUID();
+    await db.prepare("INSERT INTO accounts VALUES (?, 'personal', ?, ?)").bind(account, account, registeredAt).run();
+    await db.prepare("INSERT INTO backup_move_partitions VALUES (?)").bind(account).run();
+    await control.put("relay-lifecycle/v1/" + account, JSON.stringify({
+      version: 1, accountId: account, revision: crypto.randomUUID(), prior: null,
+      next: { registeredAt, anchor: null, lastContact: null, graceDeadline: null, suspended: false, settings: [], move: null, closureAt: null },
+      validUntil: null, validFrom: null,
+    }));
+    const canonical = routers.getByName(account);
+    const partition = routers.getByName(reserve + "/" + account);
+    const transferPrivateKey = { backupBuffer: "AQID" };
+    const metadata = [
+      { cursor: marker, row: true },
+      { cursor: reserve, row: { requestId: "fixture", expiresAt, ticket: {}, transferPrivateKey } },
+      { cursor: stage, row: { phase: "staged" } },
+      ...(retained ? [{ cursor: retained, row: true }] : []),
+    ];
+    await partition.mountRestorePage(generation, "move_metadata", JSON.stringify(metadata));
+    await partition.mountRestorePage(generation, "move_chunks", JSON.stringify([{ cursor: chunk, row: transferPrivateKey }]));
+    assert.equal(await partition.moveAlarm(), null);
+    await canonical.reconcileRestoredLifecycle(account, generation);
+    return { account, partition };
+  };
+  const expectPurged = async ({ account, partition }) => {
+    assert.deepEqual(await rows(partition, "move_metadata"), [{ cursor: marker, row: true }]);
+    assert.deepEqual(await rows(partition, "move_chunks"), []);
+    assert.equal(await index(account), null);
+  };
+  const expectRetained = async ({ account, partition }, expiresAt) => {
+    const reservation = (await rows(partition, "move_metadata")).find(row => row.cursor === reserve);
+    assert.equal(reservation?.row.expiresAt, expiresAt);
+    assert.deepEqual(reservation.row.transferPrivateKey, { backupBuffer: "AQID" });
+    assert.equal((await rows(partition, "move_chunks")).length, 1);
+    assert.ok(await index(account));
+  };
+
+  const past = Date.now() - 100;
+  await expectPurged(await mount(past));
+  const preparedKey = "destination-move-prepared-v1";
+  const committedKey = "destination-move-commit-v1";
+  const prepared = await mount(past, preparedKey);
+  const committed = await mount(past, committedKey);
+  const expiry = Date.now() + 10_000;
+  const pending = await mount(expiry);
+  assert.equal(await pending.partition.moveAlarm(), expiry);
+  await delay(Math.max(0, expiry - Date.now()) + 25);
+  await pending.partition.runMoveAlarm();
+  assert.ok(await pending.partition.moveAlarm() > expiry);
+  await expectRetained(pending, expiry);
+
+  await db.prepare("INSERT INTO relay_restore_control VALUES (1, ?)").bind(generation).run();
+  await control.put(gate, JSON.stringify({ generation, state: "ready" }));
+  await pending.partition.runMoveAlarm();
+  assert.equal(await pending.partition.moveAlarm(), null);
+  await expectPurged(pending);
+  for (const [protectedMove, proof] of [[prepared, preparedKey], [committed, committedKey]]) {
+    await protectedMove.partition.runMoveAlarm();
+    assert.equal(await protectedMove.partition.moveAlarm(), null);
+    assert.ok((await rows(protectedMove.partition, "move_metadata")).some(row => row.cursor === proof));
+    await expectRetained(protectedMove, past);
+  }
+});
+
+test("an owner-scoped D1 backup lease defers mutations while the relay continues forwarding ciphertext", async () => {
+  const relay = fixture();
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const anchor = newAnchor();
+  const client = new Endpoint();
+  const server = new Endpoint();
+  const signed = (endpoint, purpose, fields = {}, proof = undefined) =>
+    action(relay, origin, accountId, anchor, endpoint, purpose, fields, proof);
+  assert.equal((await signed(client, "genesis", { anchor, signingKey: client.publicKey }, session)).status, 201);
+  assert.equal((await signed(client, "admit", {
+    targetEndpointId: server.id, signingKey: server.publicKey, kind: "server", relayEnabled: true,
+  })).status, 201);
+  const fromClient = await connect(relay, origin, accountId, anchor, client);
+  const fromServer = await connect(relay, origin, accountId, anchor, server);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO relay_backup_write_lease VALUES (1, 'backup-owner', unixepoch('subsec') * 1000 + 30_000)").run();
+  const payload = { expectedRevision: 0, ciphertext: Buffer.from("encrypted-state").toString("base64url") };
+  const paused = await signed(client, "state-write", payload);
+  assert.equal(paused.status, 503);
+  assert.deepEqual(await paused.json(), { error: "relay_backup_write_deferred" });
+
+  const ciphertext = Buffer.from([0xff, 0x03, 0x05]);
+  const delivering = nextWebSocketEvent(fromServer, "message");
+  fromClient.send(Buffer.concat([Buffer.from(server.id, "hex"), ciphertext]));
+  assert.deepEqual(Buffer.from((await delivering).data).subarray(48), ciphertext);
+  await db.prepare("UPDATE relay_backup_write_lease SET expires_at = unixepoch('subsec') * 1000 - 1").run();
+  assert.equal((await signed(client, "state-write", payload)).status, 200);
+  fromClient.close();
+  fromServer.close();
+});
+
+test("scheduled lifecycle closes a dormant account at its original absolute deadline and removes active rows", async () => {
+  const relay = fixture({ RELAY_LIFECYCLE_MODE: "enforce" }, passkeyRateLimits, {
+    durableObjects: {
+      ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+      BACKUP_JOB: { className: "RelayBackupJob", useSQLite: true },
+    },
+  });
+  await migrate(relay);
+  const accountId = "9b7a4af7-2fc2-419f-8e24-90d22b257b78";
+  const registeredAt = Date.now() - 90 * 86_400_000 - 5000;
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  await db.prepare("INSERT INTO accounts VALUES (?, 'personal', ?, ?)").bind(accountId, "dormant-auth-handle", registeredAt).run();
+  await db.prepare("INSERT INTO passkeys VALUES (?, ?, ?, ?)").bind("dormant-passkey", accountId, [3, 6, 9], 0).run();
+  await control.put("relay-lifecycle-baseline/v1", JSON.stringify({ version: 1, origin }));
+  await control.put("relay-lifecycle/v1/" + accountId, JSON.stringify({
+    version: 1, accountId, revision: "12345678-1234-4567-8abc-0123456789ab", prior: null,
+    next: { registeredAt, anchor: null, lastContact: null, graceDeadline: null, suspended: false, settings: [], move: null, closureAt: null },
+    validUntil: null, validFrom: null,
+  }));
+  await control.put("relay-backup-publication/v1", JSON.stringify({
+    version: 1, generation: "12345678-1234-4567-8abc-0123456789ab", revision: "12345678-1234-4567-8abc-9876543210ba",
+    pendingDeletion: null, published: [],
+  }));
+  const worker = await relay.getWorker();
+  assert.equal((await worker.scheduled({ cron: "* * * * *" })).outcome, "ok");
+  const deletionKey = "relay-suppression/deletion/v1/" + accountId;
+  assert.equal((await control.head(deletionKey)).customMetadata.timestamp, String(registeredAt + 90 * 86_400_000));
+  assert.equal((await worker.scheduled({ cron: "* * * * *" })).outcome, "ok");
+  assert.equal(await db.prepare("SELECT 1 FROM accounts WHERE id = ?").bind(accountId).first(), null);
+  assert.equal(await db.prepare("SELECT 1 FROM passkeys WHERE account_id = ?").bind(accountId).first(), null);
+  assert.equal(await control.head("relay-lifecycle/v1/" + accountId), null);
+  assert.ok(await control.head(deletionKey));
+});
+
+test("a lost initialization response leaves only a scoped trusted registration receipt and a fresh login retries it", async () => {
+  const relay = fixture({ RELAY_LIFECYCLE_MODE: "enforce" }, passkeyRateLimits, {
+    modules: [
+      { type: "ESModule", path: "test/lifecycle-registration-wrapper.js", contents: `
+        import relay, { AccountRouter } from "../dist/index.js";
+        export { AccountRouter };
+        let failed = false;
+        export default { fetch(request, env, ctx) {
+          const control = env.SECURITY_CONTROL;
+          const fault = {
+            head: (...args) => control.head(...args),
+            get: (...args) => control.get(...args),
+            put: async (key, ...args) => {
+              if (!failed && key.startsWith("relay-lifecycle/v1/")) {
+                failed = true;
+                throw new Error("fixture ordinary lifecycle outage");
+              }
+              return control.put(key, ...args);
+            },
+          };
+          return relay.fetch(request, { ...env, SECURITY_CONTROL: fault }, ctx);
+        } };
+      ` },
+      { type: "ESModule", path: "dist/index.js" },
+    ],
+  });
+  await migrate(relay);
+  const authenticator = new VirtualAuthenticator();
+  const { publicKey } = await (await post(relay, "/v1/passkeys/register/options", {})).json();
+  assert.equal((await post(relay, "/v1/passkeys/register/finish", {
+    challenge: publicKey.challenge, credential: authenticator.register(publicKey, origin),
+  })).status, 503);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const receipt = await db.prepare("SELECT account_id FROM relay_pending_lifecycle_registration").first();
+  assert.ok(receipt?.account_id);
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  assert.equal(await control.head("relay-lifecycle/v1/" + receipt.account_id), null);
+  const { publicKey: assertion } = await (await post(relay, "/v1/passkeys/login/options", {})).json();
+  const signed = await post(relay, "/v1/passkeys/login/finish", {
+    challenge: assertion.challenge, credential: authenticator.authenticate(assertion, origin),
+  });
+  assert.equal(signed.status, 200);
+  assert.equal((await signed.json()).accountId, receipt.account_id);
+  assert.ok(await control.head("relay-lifecycle/v1/" + receipt.account_id));
+  assert.equal(await db.prepare("SELECT account_id FROM relay_pending_lifecycle_registration").first(), null);
+});
+
+test("one invalid lifecycle record cannot block expired backup key pruning", async () => {
+  const relay = fixture({
+    RELAY_LIFECYCLE_MODE: "enforce", RELAY_BACKUP_RETENTION_DAYS: "30",
+    RELAY_BACKUP_WRAPPING_KEY: Buffer.alloc(32, 7).toString("base64url"),
+  }, passkeyRateLimits, {
+    r2Buckets: { SECURITY_CONTROL: "fault-control", BACKUP_EXPORTS: "fault-exports", BACKUP_KEYS: "fault-keys" },
+    durableObjects: {
+      ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+      BACKUP_JOB: { className: "RelayBackupJob", useSQLite: true },
+    },
+  });
+  await migrate(relay);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const keys = await relay.getR2Bucket("BACKUP_KEYS");
+  const badAccount = "3be46bc0-29d8-4978-85c3-1614596b1c6f";
+  await db.prepare("INSERT INTO accounts VALUES (?, 'personal', ?, ?)").bind(badAccount, "faulted", Date.now()).run();
+  await control.put("relay-lifecycle/v1/" + badAccount, "corrupted");
+  await control.put("relay-backup-publication/v1", JSON.stringify({
+    version: 1, generation: "12345678-1234-4567-8abc-0123456789ab", revision: "12345678-1234-4567-8abc-9876543210ba",
+    pendingDeletion: null, published: [],
+  }));
+  const oldHour = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 3_600_000;
+  const expired = "relay-backups/v1/" + oldHour + "/12345678-1234-4567-8abc-0123456789ab/data-key";
+  await keys.put(expired, "expired-test-key", { customMetadata: { expiresAt: String(Date.now() - 1) } });
+  const worker = await relay.getWorker();
+  assert.equal((await worker.scheduled({ cron: "* * * * *" })).outcome, "exception");
+  assert.equal(await keys.head(expired), null);
+  assert.ok(await db.prepare("SELECT id FROM accounts WHERE id = ?").bind(badAccount).first());
+});
+
+test("a failed active purge leaves a durable ticket and cannot starve a later account", async () => {
+  const poison = "12345678-1234-4567-8000-000000000001";
+  const healthy = "12345678-1234-4567-8000-000000000002";
+  const relay = fixture({ RELAY_LIFECYCLE_MODE: "enforce" }, passkeyRateLimits, {
+    durableObjects: {
+      ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+      BACKUP_JOB: { className: "RelayBackupJob", useSQLite: true },
+    },
+    modules: [
+      { type: "ESModule", path: "test/deletion-flow-wrapper.js", contents: `
+        import relay, { AccountRouter as Router, RelayBackupJob } from "../dist/index.js";
+        export default relay;
+        export { RelayBackupJob };
+        export class AccountRouter extends Router {
+          async purgeAfterAccountDeletion(accountId) {
+            if (this.ctx.id.name === "${poison}" && !this.ctx.storage.kv.get("injected-failure")) {
+              this.ctx.storage.kv.put("injected-failure", true);
+              await this.ctx.storage.sync();
+              throw new Error("fixture purge outage");
+            }
+            return super.purgeAfterAccountDeletion(accountId);
+          }
+        }
+      ` },
+      { type: "ESModule", path: "dist/index.js" },
+    ],
+  });
+  await migrate(relay);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const now = Date.now();
+  await control.put("relay-backup-publication/v1", JSON.stringify({
+    version: 1, generation: "12345678-1234-4567-8abc-0123456789ab", revision: "12345678-1234-4567-8abc-9876543210ba",
+    pendingDeletion: null, published: [],
+  }));
+  const queue = (id, at) => "relay-active-deletion-queue/v1/" + String(at).padStart(16, "0") + "/" + id;
+  const suppression = (id) => "relay-suppression/deletion/v1/" + id;
+  for (const [id, at] of [[poison, now - 100], [healthy, now - 50]]) {
+    await db.prepare("INSERT INTO accounts VALUES (?, 'personal', ?, ?)").bind(id, id, now - 1000).run();
+    await control.put(suppression(id), "", { customMetadata: { action: "delete", epoch: "1", timestamp: String(at) } });
+    await control.put(queue(id, at), "", { customMetadata: { action: "active-delete", epoch: "1", timestamp: String(at) } });
+  }
+
+  const worker = await relay.getWorker();
+  const storedAccount = id => db.prepare("SELECT id FROM accounts WHERE id = ?").bind(id).first();
+  assert.equal((await worker.scheduled({ cron: "* * * * *" })).outcome, "exception");
+  assert.ok(await storedAccount(poison));
+  assert.ok(await control.head(queue(poison, now - 100)));
+  assert.equal(await storedAccount(healthy), null);
+  assert.equal(await control.head(queue(healthy, now - 50)), null);
+  assert.equal((await worker.scheduled({ cron: "* * * * *" })).outcome, "ok");
+  assert.equal(await storedAccount(poison), null);
+  assert.equal(await control.head(queue(poison, now - 100)), null);
+  assert.ok(await control.head(suppression(poison)));
+  assert.ok(await control.head(suppression(healthy)));
+});
+
+test("production backup alarms finish a bounded D1 fallback under continuous writes across sixteen accounts",
+  { timeout: 210_000 }, async t => {
+    const remainingHour = 3_600_000 - Date.now() % 3_600_000;
+    if (remainingHour < 220_000) {
+      t.skip("The live alarm test needs an uninterrupted current export hour.");
+      return;
+    }
+    const relay = fixture({
+      RELAY_LIFECYCLE_MODE: "enforce", RELAY_BACKUP_RETENTION_DAYS: "30", RELAY_BACKUP_D1_QUIESCENCE: "1",
+      RELAY_BACKUP_WRAPPING_KEY: Buffer.alloc(32, 7).toString("base64url"),
+    }, passkeyRateLimits, {
+      r2Buckets: { SECURITY_CONTROL: "scheduled-pressure-control", BACKUP_EXPORTS: "scheduled-pressure-exports",
+        BACKUP_KEYS: "scheduled-pressure-keys" },
+      durableObjects: {
+        ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+        BACKUP_JOB: { className: "RelayBackupJob", useSQLite: true },
+      },
+    });
+    await migrate(relay);
+    const db = await relay.getD1Database("ACCOUNT_DB");
+    const control = await relay.getR2Bucket("SECURITY_CONTROL");
+    const publicationKey = "relay-backup-publication/v1";
+    await control.put("relay-lifecycle-baseline/v1", JSON.stringify({ version: 1, origin }));
+    await control.put(publicationKey, JSON.stringify({
+      version: 1, generation: "12345678-1234-4567-8abc-0123456789ab",
+      revision: "12345678-1234-4567-8abc-9876543210ba", pendingDeletion: null, published: [],
+    }));
+    const accounts = [];
+    for (let i = 0; i < 16; i++) {
+      const { accountId, session } = await registerUser(relay);
+      const endpoint = new Endpoint();
+      const anchor = newAnchor();
+      assert.equal((await action(relay, origin, accountId, anchor, endpoint, "genesis", {
+        anchor, signingKey: endpoint.publicKey,
+      }, session)).status, 201);
+      await db.prepare("INSERT INTO opaque_account_state VALUES (?, 1, ?)").bind(accountId, "fixture-state").run();
+      accounts.push(accountId);
+    }
+
+    let running = true;
+    let writes = 0;
+    let deferrals = 0;
+    let firstDeferral = null;
+    let lastDeferral = null;
+    const writer = (async () => {
+      while (running) {
+        const accountId = accounts[(writes + deferrals) % accounts.length];
+        try {
+          await db.prepare("UPDATE opaque_account_state SET revision = revision + 1 WHERE account_id = ?").bind(accountId).run();
+          writes++;
+        } catch (cause) {
+          if (!String(cause).includes("relay_backup_write_quiesced")) throw cause;
+          lastDeferral = performance.now();
+          firstDeferral ??= lastDeferral;
+          deferrals++;
+        }
+        await delay(50);
+      }
+    })();
+    const started = performance.now();
+    try {
+      const worker = await relay.getWorker();
+      assert.equal((await worker.scheduled({ cron: "0 * * * *" })).outcome, "ok");
+      let archive;
+      let owner;
+      for (let i = 0; i < 1_000; i++) {
+        const marker = await (await control.get(publicationKey)).json();
+        archive = marker.published[0];
+        if (archive) break;
+        const active = await db.prepare("SELECT owner, expires_at FROM relay_backup_write_lease").first();
+        if (active) {
+          owner ??= active.owner;
+          assert.equal(active.owner, owner, "A second lease was needed before the archive published.");
+          assert.ok(active.expires_at > Date.now(), "The production fallback reached the end of its 30-second lease.");
+        }
+        await delay(200);
+      }
+      assert.ok(archive, "The production alarms did not publish an archive.");
+      assert.equal(archive.id, owner, "The archive must come from the actual D1 fallback attempt.");
+      assert.ok(writes > 100 && deferrals > 0, "Continuous D1 writes must force the fallback and observe deferrals.");
+      assert.ok(lastDeferral - firstDeferral < 30_000);
+      t.diagnostic(JSON.stringify({ accounts: accounts.length, writes, deferrals,
+        elapsedMs: Math.round(performance.now() - started), deferralMs: Math.round(lastDeferral - firstDeferral) }));
+    } finally {
+      running = false;
+      await writer;
+    }
+  });

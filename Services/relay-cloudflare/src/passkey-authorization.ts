@@ -1,4 +1,5 @@
 import { base64Url, canonicalBase64, randomToken, sha256, utf8 } from "./crypto";
+import { accountDeletion } from "./account-suppression";
 import { error, json, RelayRequestError } from "./http";
 
 const redirectUris = new Set([
@@ -46,18 +47,27 @@ export async function exchangePasskeyCode(
     sha256(utf8(session)),
   ]);
   const codeChallenge = base64Url(new Uint8Array(verifierHash));
+  const usableCode = "code_hash = ? AND code_challenge = ? AND redirect_uri = ? AND expires_at > unixepoch('subsec') * 1000";
+  const candidate = await env.ACCOUNT_DB.prepare(
+    `SELECT account_id FROM passkey_authorization_codes WHERE ${usableCode}`,
+  ).bind(codeHash, codeChallenge, redirectUri).first<{ account_id: string }>();
+  if (!candidate || await accountDeletion(env.SECURITY_CONTROL, candidate.account_id)) {
+    return error(401, "invalid_authorization_code");
+  }
+
   const expiresAt = Date.now() + sessionLifetime;
   const records = await env.ACCOUNT_DB.batch<{ account_id: string }>([
     env.ACCOUNT_DB.prepare(
       "INSERT INTO login_sessions(token_hash, account_id, expires_at) " +
       "SELECT ?, account_id, ? FROM passkey_authorization_codes " +
-      "WHERE code_hash = ? AND code_challenge = ? AND redirect_uri = ? AND expires_at > unixepoch('subsec') * 1000",
-    ).bind(sessionHash, expiresAt, codeHash, codeChallenge, redirectUri),
+      `WHERE ${usableCode} AND account_id = ?`,
+    ).bind(sessionHash, expiresAt, codeHash, codeChallenge, redirectUri, candidate.account_id),
     env.ACCOUNT_DB.prepare(
       "DELETE FROM passkey_authorization_codes " +
       "WHERE code_hash = ? AND EXISTS (SELECT 1 FROM login_sessions WHERE token_hash = ?) RETURNING account_id",
     ).bind(codeHash, sessionHash),
   ]);
   const accountId = records[1]?.results[0]?.account_id;
-  return accountId ? json({ accountId, session, expiresAt }) : error(401, "invalid_authorization_code");
+  return accountId && !await accountDeletion(env.SECURITY_CONTROL, accountId)
+    ? json({ accountId, session, expiresAt }) : error(401, "invalid_authorization_code");
 }

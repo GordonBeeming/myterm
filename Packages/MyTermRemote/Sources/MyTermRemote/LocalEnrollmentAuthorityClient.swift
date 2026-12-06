@@ -45,6 +45,18 @@ public actor LocalEnrollmentAuthorityClient {
         let fileConfirmed: Bool?
     }
 
+    private struct SingleUseEnrollmentFile: Encodable {
+        let version = 1
+        let attempt: String
+        let binding: EnrollmentAccountBinding
+        let credential: SignedAccountEnrollment
+    }
+
+    public struct IssuedSingleUseEnrollment: Sendable, Equatable {
+        public let credential: ServerEnrollmentCredential
+        public let file: Data
+    }
+
     private struct MembershipEventScope: Encodable {
         let account: String
         let digest: String
@@ -264,6 +276,36 @@ public actor LocalEnrollmentAuthorityClient {
         }
         guard fileConfirmed else { throw AccountEnrollmentError.deploymentFileNotConfirmed(id) }
         return issued
+    }
+
+    public func issueSingleUseEnrollmentFile(
+        for holder: EnrollmentSigningIdentity, attempt: UUID, signedBy approver: Curve25519.Signing.PrivateKey,
+        binding: EnrollmentAccountBinding, pinnedAnchor: String, lifetimeSeconds: Int64? = nil
+    ) throws -> IssuedSingleUseEnrollment {
+        let lifetime = lifetimeSeconds ?? ServerEnrollmentCredential.maximumSingleUseLifetime
+        guard (1...ServerEnrollmentCredential.maximumSingleUseLifetime).contains(lifetime) else {
+            throw AccountEnrollmentError.singleUseCredentialInvalidLifetime
+        }
+        _ = try binding.verifiedAuthority(pinnedAnchor: pinnedAnchor)
+        let request = IssueEnrollmentCredential(
+            account: pinnedAnchor, operation: attempt, creator: EnrollmentSigningIdentity(approver.publicKey),
+            holder: holder, mode: .singleUse, lifetimeSeconds: lifetimeSeconds
+        )
+        let signed = try SignedAccountEnrollment(request, signer: approver)
+        let receipt = try issue(signed)
+        let credential = try ServerEnrollmentCredential.verified(receipt, binding: binding, pinnedAnchor: pinnedAnchor)
+        guard credential.mode == request.mode, credential.holder == request.holder, credential.creator == request.creator,
+              credential.expiresAt - credential.issuedAt == lifetime,
+              try credential.id == signed.digest(IssueEnrollmentCredential.self) else {
+            throw AccountEnrollmentError.invalidArtifact
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+        guard now >= credential.issuedAt else { throw AccountEnrollmentError.singleUseCredentialNotYetValid(credential.id) }
+        guard now < credential.expiresAt else { throw AccountEnrollmentError.singleUseCredentialExpired(credential.id) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let file = try encoder.encode(SingleUseEnrollmentFile(attempt: request.operation, binding: binding, credential: receipt))
+        return IssuedSingleUseEnrollment(credential: credential, file: file)
     }
 
     public func issue(_ request: SignedAccountEnrollment) throws -> SignedAccountEnrollment {
