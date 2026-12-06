@@ -9,6 +9,18 @@ public enum CodexLauncher: String, Codable, Hashable, Sendable {
     case statusline = "codex-statusline"
 }
 
+public enum AntigravityRoute: String, Codable, Hashable, Sendable {
+    case local
+    case remoteAgent = "remote-agent"
+    /// A reported launch whose recovery command cannot be constructed safely.
+    case unknown
+
+    static func decode<Key: CodingKey>(from values: KeyedDecodingContainer<Key>, forKey key: Key) -> Self? {
+        guard values.contains(key) else { return nil }
+        return (try? values.decode(Self.self, forKey: key)) ?? .unknown
+    }
+}
+
 public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
     /// Lowercased agent name, as reported by the hook.
     public let agent: String
@@ -16,16 +28,21 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
     public let sessionID: String
     public let workingDirectory: URL?
     public let codexLauncher: CodexLauncher?
+    /// Nil for older saves and launches that did not report a route.
+    public let antigravityRoute: AntigravityRoute?
     /// The Claude sign-in the conversation belongs to. A conversation lives in its profile's own
     /// folder, so resuming it under another profile finds nothing. Claude only.
     public let claudeConfiguration: ClaudeConfiguration?
+
+    public var requiresManualRecovery: Bool { antigravityRoute == .unknown }
 
     public init?(
         agent: String,
         sessionID: String?,
         workingDirectory: URL? = nil,
         codexLauncher: CodexLauncher? = nil,
-        claudeConfiguration: ClaudeConfiguration? = nil
+        claudeConfiguration: ClaudeConfiguration? = nil,
+        antigravityRoute: AntigravityRoute? = nil
     ) {
         let name = agent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !name.isEmpty, let sessionID = Self.validatedSessionID(sessionID) else { return nil }
@@ -34,6 +51,7 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
         self.sessionID = sessionID
         self.workingDirectory = workingDirectory?.standardizedFileURL
         self.codexLauncher = name == "codex" ? (codexLauncher ?? .standard) : nil
+        self.antigravityRoute = (name == "antigravity" || name == "agy") ? antigravityRoute : nil
         self.claudeConfiguration = name == "claude" ? claudeConfiguration.flatMap(Self.validated) : nil
     }
 
@@ -54,6 +72,7 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
         case workingDirectory
         case codexLauncher
         case claudeConfiguration
+        case antigravityRoute
     }
 
     /// Decode the persisted schema and record recognized keys so channel recovery can reject newer fields.
@@ -67,7 +86,8 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
             workingDirectory: try container.decodeIfPresent(URL.self, forKey: .workingDirectory),
             codexLauncher: try container.decodeIfPresent(CodexLauncher.self, forKey: .codexLauncher),
             // An unreadable profile costs the profile, never the conversation.
-            claudeConfiguration: try? container.decodeIfPresent(ClaudeConfiguration.self, forKey: .claudeConfiguration)
+            claudeConfiguration: try? container.decodeIfPresent(ClaudeConfiguration.self, forKey: .claudeConfiguration),
+            antigravityRoute: AntigravityRoute.decode(from: container, forKey: .antigravityRoute)
         ) else {
             throw DecodingError.dataCorruptedError(
                 forKey: .sessionID,
@@ -111,7 +131,8 @@ public enum AgentSessionResume {
         case "codex":
             "\((handle.codexLauncher ?? .standard).rawValue) resume \(shellQuoted(handle.sessionID))"
         case "antigravity", "agy":
-            "agy --conversation \(shellQuoted(handle.sessionID))"
+            handle.requiresManualRecovery ? nil :
+                "agy\(handle.antigravityRoute == .remoteAgent ? " --remote-agent" : "") --conversation \(shellQuoted(handle.sessionID))"
         case "grok":
             "grok --resume \(shellQuoted(handle.sessionID))"
         default:

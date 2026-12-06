@@ -482,6 +482,25 @@ final class AgentHookCommandTests: XCTestCase {
         XCTAssertEqual(report(in: written)?.sessionID, "session")
     }
 
+    func testAntigravityHookReportsOnlyTheAllowlistedLaunchRoute() throws {
+        try configureProcessAncestors([("ttys999", "/usr/local/bin/agy")], ownerCommand: "/bin/sh")
+        let payload = #"{"conversationId":"conversation","workspacePaths":["/tmp/a project"]}"#
+        let marker = try run(.ready, agent: "antigravity", stdin: payload,
+            environment: ["MYTERM_PANE_ID": "pane", "MYTERM_AGY_ROUTE": "remote-agent", "MYTERM_AGY_ROUTE_PID": "4200"])
+        XCTAssertTrue(marker.contains(";agy_route=remote-agent\u{1B}\\"))
+
+        let suspicious = try run(.ready, agent: "antigravity", stdin: payload,
+            environment: ["MYTERM_PANE_ID": "pane", "MYTERM_AGY_ROUTE": "remote-agent;project=private", "MYTERM_AGY_ROUTE_PID": "4200"])
+        XCTAssertEqual(report(in: suspicious)?.sessionID, "conversation")
+        XCTAssertFalse(suspicious.contains("agy_route"))
+        XCTAssertFalse(suspicious.contains("project=private"))
+
+        let inherited = try run(.ready, agent: "antigravity", stdin: payload,
+            environment: ["MYTERM_PANE_ID": "pane", "MYTERM_AGY_ROUTE": "remote-agent", "MYTERM_AGY_ROUTE_PID": "4199"])
+        XCTAssertEqual(report(in: inherited)?.sessionID, "conversation")
+        XCTAssertFalse(inherited.contains("agy_route"))
+    }
+
     func testAntigravityNativeHooksAndStatusUseDistinctQuestionAndPermissionTokens() throws {
         try configureProcessAncestors([("ttys999", "/usr/local/bin/agy")], ownerCommand: "/bin/sh")
         let question = try XCTUnwrap(report(in: run(.awaitingInput, agent: "antigravity", stdin:

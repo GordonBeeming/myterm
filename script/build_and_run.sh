@@ -260,7 +260,7 @@ cp "$ROOT_DIR/Resources/myterm-agent-normalize.js" "$APP_RESOURCES/myterm-agent-
 cp "$ROOT_DIR/Resources/myterm-antigravity-status" "$APP_RESOURCES/myterm-antigravity-status"
 cp "$ROOT_DIR/Resources/myterm-bash-startup" "$APP_RESOURCES/myterm-bash-startup"
 cp "$ROOT_DIR/Resources/myterm-fish-startup.fish" "$APP_RESOURCES/myterm-fish-startup.fish"
-for launcher in codex codex-statusline myterm-codex myterm-claude; do
+for launcher in agy codex codex-statusline myterm-codex myterm-claude; do
   cp "$ROOT_DIR/Resources/$launcher" "$APP_RESOURCES/$launcher"
   chmod +x "$APP_RESOURCES/$launcher"
 done

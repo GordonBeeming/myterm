@@ -26,6 +26,16 @@ final class AgentActivityMarkerTests: XCTestCase {
                        AgentActivityReport(agent: "claude", activity: .finished))
     }
 
+    func testUnknownAntigravityRoutesKeepRecoveryIdentityInReports() throws {
+        let payload = "agent=antigravity;event=working;session=original-id;agy_route=future-mode"
+        let marker = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload))
+        let json = Data(#"{"agent":"antigravity","activity":"working","sessionID":"original-id","antigravityRoute":"future-mode"}"#.utf8)
+        let report = try JSONDecoder().decode(AgentActivityReport.self, from: json)
+        XCTAssertEqual(marker.sessionID, "original-id")
+        XCTAssertNotNil(marker.antigravityRoute)
+        XCTAssertEqual(report, marker)
+    }
+
     func testClaudeObserverSnapshotsCarryAValidatedSequence() throws {
         let base = "agent=claude;event=awaiting_input;session=s;turn=t;claude_observer=1"
         XCTAssertEqual(AgentActivityMarker.report(fromPayload: base + ";seq=42")?.observerSequence, 42)

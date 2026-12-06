@@ -1,0 +1,50 @@
+#!/bin/sh
+# MyTerm Antigravity shim
+set -eu
+remaining=${PATH:-/usr/bin:/bin}
+original=''
+while :; do
+  directory=${remaining%%:*}
+  candidate="${directory:-.}/agy"
+  if [ -f "$candidate" ] && [ -x "$candidate" ] &&
+     ! head -c 64 "$candidate" 2>/dev/null | LC_ALL=C grep -aqx '# MyTerm Antigravity shim'; then
+    original=$candidate
+    break
+  fi
+  case "$remaining" in *:*) remaining=${remaining#*:};; *) break;; esac
+done
+if [ -z "$original" ]; then echo "myterm: agy was not found outside MyTerm's launcher" >&2; exit 127; fi
+if [ -z "${MYTERM_PANE_ID:-}" ]; then exec "$original" "$@"; fi
+
+# Read only the route flags. A prompt can look like a flag, and everything after a subcommand
+# or the option terminator belongs to the native CLI.
+route=local
+named_project=false
+new_project=false
+skip_value=false
+for argument in "$@"; do
+  if [ "$skip_value" = true ]; then skip_value=false; continue; fi
+  case "$argument" in
+    --|-) break;;
+    --?*) option=${argument#--};;
+    -?*) option=${argument#-};;
+    *) break;;
+  esac
+  case "$option" in
+    remote-agent|remote-agent=true|remote-agent=True|remote-agent=TRUE|remote-agent=1|remote-agent=t|remote-agent=T) route=remote-agent;;
+    remote-agent=false|remote-agent=False|remote-agent=FALSE|remote-agent=0|remote-agent=f|remote-agent=F) route=local;;
+    remote-agent=*) route=unknown;;
+    project) named_project=true; skip_value=true;;
+    project=) named_project=false;;
+    project=*) named_project=true;;
+    new-project=false|new-project=False|new-project=FALSE|new-project=0|new-project=f|new-project=F) new_project=false;;
+    new-project|new-project=*) new_project=true;;
+    add-dir|agent|conversation|conversation-path|effort|input-format|json-schema|log-file|mode|model|output-format|print-timeout|settings|prompt|prompt-interactive|print|resume|i|p|r) skip_value=true;;
+  esac
+done
+if [ "$route" = remote-agent ] && { [ "$named_project" = true ] || [ "$new_project" = true ]; }; then
+  # Recovery has no project selector. Using the default project could open the wrong route.
+  route=unknown
+fi
+export MYTERM_AGY_ROUTE="$route" MYTERM_AGY_ROUTE_PID="$$"
+exec "$original" "$@"
