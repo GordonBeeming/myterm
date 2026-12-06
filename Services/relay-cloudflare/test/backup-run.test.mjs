@@ -74,7 +74,16 @@ const source = `
       }
       return routerBackupStamp(this.ctx.storage);
     }
+    async insertAccountDuringNextCapture(id) {
+      this.ctx.storage.kv.put("fixture-insert-account", id);
+    }
     async backupSourcePage(table, cursor) {
+      const lateAccount = this.ctx.storage.kv.get("fixture-insert-account");
+      if (lateAccount) {
+        this.ctx.storage.kv.delete("fixture-insert-account");
+        await this.env.ACCOUNT_DB.prepare("INSERT INTO accounts VALUES (?, 'personal', ?, 1000)")
+          .bind(lateAccount, lateAccount).run();
+      }
       return JSON.stringify(routerBackupSourcePage(this.ctx.storage, table, cursor));
     }
   }
@@ -127,6 +136,9 @@ const source = `
           chunk => rows.push(chunk));
         return Response.json(rows);
       }
+      case "insert-during-next-capture":
+        await env.ROUTERS.getByName(account).insertAccountDuringNextCapture(endpoint);
+        return Response.json(true);
       case "seed":
         await env.ROUTERS.getByName(account).seed(endpoint, mutate);
         return Response.json(true);
@@ -386,4 +398,26 @@ test("a real persisted archive restores the same protected records after replaci
   } finally {
     t.after(() => rm(directory, { recursive: true, force: true }));
   }
+});
+
+test("a router roster change during optimistic precapture aborts before publishing the frozen D1 checkpoint", async t => {
+  const { db, call } = await fixture(t, true);
+  await db.prepare("INSERT INTO accounts VALUES (?, 'personal', ?, 1000)").bind(account, account).run();
+  await call("seed", { endpoint: "current-router" });
+  assert.equal(await call("step"), "continue");
+  await db.prepare("UPDATE accounts SET user_handle = ? WHERE id = ?").bind("changed-after-start", account).run();
+  assert.equal(await finish(call), "retry-hour");
+
+  // This account sorts before the router whose snapshot creates it, so the
+  // precapture traversal will not discover it. The frozen roster must catch it.
+  const earlier = "12345678-1234-4567-8000-000000000000";
+  await call("insert-during-next-capture", { endpoint: earlier });
+  assert.equal(await finish(call), "retry-hour");
+  assert.equal(await call("verify"), null);
+  assert.equal(await db.prepare("SELECT owner FROM relay_backup_write_lease").first(), null);
+
+  assert.equal(await finish(call), "complete");
+  const records = await call("verify");
+  assert.deepEqual(records.filter(chunk => chunk.table === "accounts").flatMap(chunk => chunk.rows).map(row => row.id),
+    [account, earlier]);
 });

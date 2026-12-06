@@ -2536,3 +2536,92 @@ test("a failed active purge leaves a durable ticket and cannot starve a later ac
   assert.ok(await control.head(suppression(poison)));
   assert.ok(await control.head(suppression(healthy)));
 });
+
+test("production backup alarms finish a bounded D1 fallback under continuous writes across sixteen accounts",
+  { timeout: 210_000 }, async t => {
+    const remainingHour = 3_600_000 - Date.now() % 3_600_000;
+    if (remainingHour < 220_000) {
+      t.skip("The live alarm test needs an uninterrupted current export hour.");
+      return;
+    }
+    const relay = fixture({
+      RELAY_LIFECYCLE_MODE: "enforce", RELAY_BACKUP_RETENTION_DAYS: "30", RELAY_BACKUP_D1_QUIESCENCE: "1",
+      RELAY_BACKUP_WRAPPING_KEY: Buffer.alloc(32, 7).toString("base64url"),
+    }, passkeyRateLimits, {
+      r2Buckets: { SECURITY_CONTROL: "scheduled-pressure-control", BACKUP_EXPORTS: "scheduled-pressure-exports",
+        BACKUP_KEYS: "scheduled-pressure-keys" },
+      durableObjects: {
+        ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+        BACKUP_JOB: { className: "RelayBackupJob", useSQLite: true },
+      },
+    });
+    await migrate(relay);
+    const db = await relay.getD1Database("ACCOUNT_DB");
+    const control = await relay.getR2Bucket("SECURITY_CONTROL");
+    const publicationKey = "relay-backup-publication/v1";
+    await control.put("relay-lifecycle-baseline/v1", JSON.stringify({ version: 1, origin }));
+    await control.put(publicationKey, JSON.stringify({
+      version: 1, generation: "12345678-1234-4567-8abc-0123456789ab",
+      revision: "12345678-1234-4567-8abc-9876543210ba", pendingDeletion: null, published: [],
+    }));
+    const accounts = [];
+    for (let i = 0; i < 16; i++) {
+      const { accountId, session } = await registerUser(relay);
+      const endpoint = new Endpoint();
+      const anchor = newAnchor();
+      assert.equal((await action(relay, origin, accountId, anchor, endpoint, "genesis", {
+        anchor, signingKey: endpoint.publicKey,
+      }, session)).status, 201);
+      await db.prepare("INSERT INTO opaque_account_state VALUES (?, 1, ?)").bind(accountId, "fixture-state").run();
+      accounts.push(accountId);
+    }
+
+    let running = true;
+    let writes = 0;
+    let deferrals = 0;
+    let firstDeferral = null;
+    let lastDeferral = null;
+    const writer = (async () => {
+      while (running) {
+        const accountId = accounts[(writes + deferrals) % accounts.length];
+        try {
+          await db.prepare("UPDATE opaque_account_state SET revision = revision + 1 WHERE account_id = ?").bind(accountId).run();
+          writes++;
+        } catch (cause) {
+          if (!String(cause).includes("relay_backup_write_quiesced")) throw cause;
+          lastDeferral = performance.now();
+          firstDeferral ??= lastDeferral;
+          deferrals++;
+        }
+        await delay(50);
+      }
+    })();
+    const started = performance.now();
+    try {
+      const worker = await relay.getWorker();
+      assert.equal((await worker.scheduled({ cron: "0 * * * *" })).outcome, "ok");
+      let archive;
+      let owner;
+      for (let i = 0; i < 1_000; i++) {
+        const marker = await (await control.get(publicationKey)).json();
+        archive = marker.published[0];
+        if (archive) break;
+        const active = await db.prepare("SELECT owner, expires_at FROM relay_backup_write_lease").first();
+        if (active) {
+          owner ??= active.owner;
+          assert.equal(active.owner, owner, "A second lease was needed before the archive published.");
+          assert.ok(active.expires_at > Date.now(), "The production fallback reached the end of its 30-second lease.");
+        }
+        await delay(200);
+      }
+      assert.ok(archive, "The production alarms did not publish an archive.");
+      assert.equal(archive.id, owner, "The archive must come from the actual D1 fallback attempt.");
+      assert.ok(writes > 100 && deferrals > 0, "Continuous D1 writes must force the fallback and observe deferrals.");
+      assert.ok(lastDeferral - firstDeferral < 30_000);
+      t.diagnostic(JSON.stringify({ accounts: accounts.length, writes, deferrals,
+        elapsedMs: Math.round(performance.now() - started), deferralMs: Math.round(lastDeferral - firstDeferral) }));
+    } finally {
+      running = false;
+      await writer;
+    }
+  });

@@ -17,14 +17,19 @@ type RouterRef = { name: string; accountId: string };
 type Phase =
   | { kind: "database"; table: number; cursor: number | null }
   | { kind: "routers"; previous: string | null; router?: RouterRef; table: number; cursor: string | number | null; stamp?: string }
+  | { kind: "freeze" }
+  | { kind: "verify-roster"; previous: string | null }
   | { kind: "validate"; checkpointAt: number; previous: string | null }
+  | { kind: "manifest"; checkpointAt: number }
   | { kind: "verify"; cursor: BackupPosition | null }
   | { kind: "publish" };
-type Run = { attempt: BackupAttempt; sourceStamp: string; quiesced: boolean; deletionGeneration: string; head: BackupPosition | null; phase: Phase };
+type Run = { attempt: BackupAttempt; sourceStamp: string | null; quiesced: boolean; deletionGeneration: string; head: BackupPosition | null; phase: Phase };
 type BackupStepResult = "continue" | "complete" | "retry-hour" | "exhausted";
 const maxAttemptsPerHour = 3;
 const attemptTally = "relay-backup-hourly-attempt-tally";
 const progressKey = "relay-backup-run-v1";
+const excludedRouter = "excluded";
+const rosterPageSize = 8;
 
 function saveRun(storage: DurableObjectStorage, run: Run) {
   storage.kv.put(progressKey, run);
@@ -59,12 +64,10 @@ async function createRun(sources: Sources, storage: DurableObjectStorage, policy
   const deletionGeneration = await backupPublicationGeneration(sources.control);
   const attempt = await startBackup(sources, policy, now);
   storage.sql.exec("INSERT INTO relay_backup_expiry_schedule VALUES (?, ?, ?, NULL)", attempt.id, attempt.hour, attempt.expiresAt);
-  if (quiesce && await acquireBackupWriteLease(sources.db, attempt.id) === null) {
-    await discardBackupKey(sources, attempt);
-    return null;
-  }
-  const sourceStamp = await d1BackupStamp(sources.db);
-  const run: Run = { attempt, sourceStamp, quiesced: quiesce, deletionGeneration, head: null, phase: { kind: "database", table: 0, cursor: null } };
+  const run: Run = { attempt, sourceStamp: quiesce ? null : await d1BackupStamp(sources.db),
+    quiesced: quiesce, deletionGeneration, head: null, phase: quiesce
+      ? { kind: "routers", previous: null, table: 0, cursor: null }
+      : { kind: "database", table: 0, cursor: null } };
   saveRun(storage, run);
   return run;
 }
@@ -99,8 +102,9 @@ export async function stepBackupRun(sources: Sources, storage: DurableObjectStor
     storage.kv.put(attemptTally, { hour: policy.hour, count: count + 1 });
   }
   const run = existing ?? await createRun(sources, storage, policy, now, !!sources.quiesceOnRetry && count > 0);
-  if (!run) return "retry-hour";
-  if (run.quiesced && run.phase.kind !== "verify" && run.phase.kind !== "publish" &&
+  const phase = run.phase.kind;
+  if (run.quiesced && run.sourceStamp !== null &&
+      (phase === "database" || phase === "verify-roster" || phase === "validate") &&
       !await backupWriteLeaseActive(sources.db, run.attempt.id)) return abandon(sources, storage, run, now);
   try {
     return await advanceBackupRun(sources, storage, run, now);
@@ -132,10 +136,24 @@ async function advanceBackupRun(sources: Sources, storage: DurableObjectStorage,
 
   const phase = run.phase;
   switch (phase.kind) {
+    case "freeze":
+      // Router fetches dominate the schedule. Hold the D1 lease only from the
+      // database capture until roster and router stamp verification finish.
+      if (await acquireBackupWriteLease(sources.db, run.attempt.id) === null) return abandon(sources, storage, run, now);
+      try {
+        run.sourceStamp = await d1BackupStamp(sources.db);
+      } catch (cause) {
+        await releaseBackupWriteLease(sources.db, run.attempt.id);
+        throw cause;
+      }
+      run.phase = { kind: "database", table: 0, cursor: null };
+      break;
     case "database": {
       const table = d1BackupTables[phase.table];
       if (!table) {
-        run.phase = { kind: "routers", previous: null, table: 0, cursor: null };
+        run.phase = run.quiesced
+          ? { kind: "verify-roster", previous: null }
+          : { kind: "routers", previous: null, table: 0, cursor: null };
         break;
       }
       const entries = await d1BackupPage(sources.db, table, phase.cursor);
@@ -155,11 +173,17 @@ async function advanceBackupRun(sources: Sources, storage: DurableObjectStorage,
       if (!phase.router) {
         const [router] = await backupAccountRouters(sources.db, phase.previous, 1);
         if (!router) {
-          run.phase = { kind: "validate", checkpointAt: now, previous: null };
+          run.phase = run.quiesced && run.sourceStamp === null
+            ? { kind: "freeze" } : { kind: "validate", checkpointAt: now, previous: null };
         } else if (await accountIsExportable(sources, router.accountId, now)) {
           run.phase = { ...phase, router };
         } else {
-          run.phase = { ...phase, previous: router.name };
+          storage.transactionSync(() => {
+            recordRouter(storage, router.name, excludedRouter);
+            run.phase = { ...phase, previous: router.name };
+            saveRun(storage, run);
+          });
+          return "continue";
         }
         break;
       }
@@ -187,26 +211,47 @@ async function advanceBackupRun(sources: Sources, storage: DurableObjectStorage,
         : { ...phase, table: phase.table + 1, cursor: null, stamp: page.stamp };
       break;
     }
+    case "verify-roster": {
+      const current = await backupAccountRouters(sources.db, phase.previous, rosterPageSize);
+      const captured = storage.sql.exec<{ name: string }>(
+        "SELECT name FROM relay_backup_router_validation WHERE name > ? ORDER BY name LIMIT ?",
+        phase.previous ?? "", rosterPageSize,
+      ).toArray();
+      if (current.length !== captured.length || current.some((router, index) => router.name !== captured[index]?.name)) {
+        return abandon(sources, storage, run, now);
+      }
+      run.phase = current.length === rosterPageSize
+        ? { kind: "verify-roster", previous: current.at(-1)!.name }
+        : { kind: "validate", checkpointAt: now, previous: null };
+      break;
+    }
     case "validate": {
       const next = storage.sql.exec<{ name: string; stamp: string }>(
         "SELECT name, stamp FROM relay_backup_router_validation WHERE name > ? ORDER BY name LIMIT 1", phase.previous ?? "",
       ).toArray()[0];
       if (next) {
-        if (await sources.routerByName(next.name).backupSourceStamp() !== next.stamp) return abandon(sources, storage, run, now);
+        if (next.stamp !== excludedRouter && await sources.routerByName(next.name).backupSourceStamp() !== next.stamp) {
+          return abandon(sources, storage, run, now);
+        }
         run.phase = { ...phase, previous: next.name };
         break;
       }
       // The publication generation also serializes deletion relative to the last CAS.
-      // All DO collection finished before any DO validation began. The D1 timestamps
-      // straddle those intervals, so the observed values share a checkpoint instant.
+      // Every captured router retained its stamp through the checkpoint. D1 is
+      // stable across that same instant, and its router roster matches in fallback mode.
       if (await d1BackupStamp(sources.db) !== run.sourceStamp ||
           (run.quiesced && !await backupWriteLeaseActive(sources.db, run.attempt.id)) ||
           await backupPublicationGeneration(sources.control) !== run.deletionGeneration) return abandon(sources, storage, run, now);
+      run.phase = { kind: "manifest", checkpointAt: phase.checkpointAt };
+      saveRun(storage, run);
+      if (run.quiesced) await releaseBackupWriteLease(sources.db, run.attempt.id);
+      return "continue";
+    }
+    case "manifest":
       if (run.quiesced) await releaseBackupWriteLease(sources.db, run.attempt.id);
       await stageBackupManifest(sources, run.attempt, run.head, phase.checkpointAt, now);
       run.phase = { kind: "verify", cursor: run.head };
       break;
-    }
     case "verify": {
       if (!phase.cursor) {
         run.phase = { kind: "publish" };
