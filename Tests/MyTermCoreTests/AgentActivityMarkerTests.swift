@@ -36,6 +36,18 @@ final class AgentActivityMarkerTests: XCTestCase {
         XCTAssertEqual(report, marker)
     }
 
+    func testAntigravityMarkersPreserveRoutesForBothAgentNames() throws {
+        for agent in ["antigravity", "agy"] {
+            let payload = "agent=\(agent);event=ready;session=original-id;agy_route="
+            let remote = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload + "remote-agent"))
+            let unknown = try XCTUnwrap(AgentActivityMarker.report(fromPayload: payload + "unknown"))
+            XCTAssertEqual(remote.sessionID, "original-id")
+            XCTAssertEqual(remote.antigravityRoute, .remoteAgent)
+            XCTAssertEqual(unknown.sessionID, "original-id")
+            XCTAssertEqual(unknown.antigravityRoute, .unknown)
+        }
+    }
+
     func testClaudeObserverSnapshotsCarryAValidatedSequence() throws {
         let base = "agent=claude;event=awaiting_input;session=s;turn=t;claude_observer=1"
         XCTAssertEqual(AgentActivityMarker.report(fromPayload: base + ";seq=42")?.observerSequence, 42)

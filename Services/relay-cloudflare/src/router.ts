@@ -1,7 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import { approvalRendezvous, initializeApprovalRendezvous } from "./approval-rendezvous";
 import { acknowledgeOperation, enqueueOperation, listOperations, readState, writeState } from "./account-storage";
-import { accountDeletion, endpointRevocation, recordEndpointRevocation, recordRoutingRemoval } from "./account-suppression";
+import {
+  accountDeletion, endpointRevocation, recordEndpointRevocation, recordRoutingRemoval, SuppressionWriteRejected,
+} from "./account-suppression";
 import { adoptWriteLeases, installWriteLease, offerWriteLease, writeLeaseGate,
   type WriteLeaseAdoptionPin, type WriteLeaseGate, type WriteLeaseScope } from "./account-write-leases";
 import { sourceMovePasskeyOptions, sourceMovePasskeyProof } from "./accounts";
@@ -161,6 +163,9 @@ export class AccountRouter extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS canonical_routing_tombstones (
         endpoint_id TEXT PRIMARY KEY
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS pending_endpoint_suppressions (
+        endpoint_id TEXT PRIMARY KEY
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS canonical_admission_receipts (
         nonce TEXT PRIMARY KEY,
         payload_digest TEXT NOT NULL,
@@ -195,7 +200,7 @@ export class AccountRouter extends DurableObject<Env> {
     const guard = () => {
       if (Date.now() >= deadline) throw new RelayRequestError(503, "account_storage_timeout");
       const current = this.endpoint(endpoint.id);
-      if (!current?.relay_enabled || current.revision !== endpoint.revision ||
+      if (!current?.relay_enabled || current.revision !== endpoint.revision || this.endpointSuppressionPending(endpoint.id) ||
           generation !== this.suspensionGeneration || !this.usable(this.state(), Date.now())) {
         throw new RelayRequestError(401, "endpoint_unauthorized");
       }
@@ -306,6 +311,10 @@ export class AccountRouter extends DurableObject<Env> {
 
   private routingTombstoned(id: string): boolean {
     return this.sql.exec("SELECT 1 FROM canonical_routing_tombstones WHERE endpoint_id = ?", id).toArray().length > 0;
+  }
+
+  private endpointSuppressionPending(id: string): boolean {
+    return this.sql.exec("SELECT 1 FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id).toArray().length > 0;
   }
 
   private routingProjection(): RoutingProjection | undefined {
@@ -896,7 +905,7 @@ export class AccountRouter extends DurableObject<Env> {
           if (lease === null) return error(409, "relay_write_lease_required");
           return this.queueStorage(endpoint, restoreGeneration, (guard) => enqueueOperation({ ...inbox, lease }, body, Date.now(), (id) => {
             const target = this.endpoint(id);
-            return target?.kind === "server" && !!target.relay_enabled;
+            return target?.kind === "server" && !!target.relay_enabled && !this.endpointSuppressionPending(id);
           }, (id) => {
             const issuer = this.endpoint(id);
             return issuer?.kind === "client" && !issuer.relay_enabled;
@@ -906,7 +915,8 @@ export class AccountRouter extends DurableObject<Env> {
           if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
           if (await this.leaseMutationGate(leaseScope) === null) return error(409, "relay_write_lease_required");
           return this.queueStorage(endpoint, restoreGeneration, (guard) =>
-            listOperations(inbox, body, Date.now(), (id) => !!this.endpoint(id)?.relay_enabled, guard));
+            listOperations(inbox, body, Date.now(),
+              (id) => !!this.endpoint(id)?.relay_enabled && !this.endpointSuppressionPending(id), guard));
         case "inbox-ack": {
           if (endpoint.kind !== "server") return error(403, "enrolled_server_required");
           const lease = await this.leaseMutationGate(leaseScope);
@@ -1015,8 +1025,7 @@ export class AccountRouter extends DurableObject<Env> {
     }
 
     for (const { endpointId } of page.removals) {
-      await recordRoutingRemoval(this.env.SECURITY_CONTROL, accountId, endpointId, Date.now());
-      this.applyEndpointRevocation(endpointId, true);
+      await this.suppressEndpoint(accountId, endpointId, true);
     }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`INSERT INTO canonical_routing_checkpoint VALUES (1, ?, ?, ?, ?)
@@ -1072,14 +1081,38 @@ export class AccountRouter extends DurableObject<Env> {
     if (!endpointId(id) || id === approver || this.endpoint(id)?.kind !== "client") {
       return error(400, "invalid_revocation");
     }
-    await recordEndpointRevocation(this.env.SECURITY_CONTROL, accountId, id, Date.now());
-    this.applyEndpointRevocation(id);
+    await this.suppressEndpoint(accountId, id, false);
     return json({ endpointId: id });
+  }
+
+  private async suppressEndpoint(accountId: string, id: string, canonical: boolean): Promise<void> {
+    const wasPending = this.endpointSuppressionPending(id);
+    const record = canonical ? recordRoutingRemoval : recordEndpointRevocation;
+    this.sql.exec("INSERT OR IGNORE INTO pending_endpoint_suppressions VALUES (?)", id);
+    try {
+      // Hibernated sockets can outlive this request. Store the fence before R2 can change.
+      await this.ctx.storage.sync();
+      await record(this.env.SECURITY_CONTROL, accountId, id, Date.now());
+      if (wasPending && !canonical) await this.revokedEndpoint(accountId, id);
+      else this.applyEndpointRevocation(id, canonical);
+    } catch (cause) {
+      if (!wasPending && cause instanceof SuppressionWriteRejected) {
+        this.sql.exec("DELETE FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id);
+      } else {
+        this.closeSockets(this.ctx.getWebSockets(id), "endpoint access denied");
+      }
+      throw cause;
+    }
   }
 
   private async revokedEndpoint(accountId: string, id: string): Promise<boolean> {
     const record = await endpointRevocation(this.env.SECURITY_CONTROL, accountId, id);
-    if (!record) return false;
+    if (!record) {
+      if (this.endpointSuppressionPending(id)) {
+        this.sql.exec("DELETE FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id);
+      }
+      return false;
+    }
     this.applyEndpointRevocation(id, record === "routing-remove");
     return true;
   }
@@ -1090,6 +1123,7 @@ export class AccountRouter extends DurableObject<Env> {
       this.sql.exec("UPDATE endpoints SET relay_enabled = 0 WHERE id = ?", id);
       this.sql.exec("DELETE FROM endpoint_challenges WHERE endpoint_id = ?", id);
       this.sql.exec("DELETE FROM connect_tickets WHERE endpoint_id = ?", id);
+      this.sql.exec("DELETE FROM pending_endpoint_suppressions WHERE endpoint_id = ?", id);
     });
     this.closeSockets(this.ctx.getWebSockets(id), "endpoint access revoked");
   }
@@ -1249,7 +1283,8 @@ export class AccountRouter extends DurableObject<Env> {
         const endpoint = this.endpoint(socket.endpointId);
         const now = Date.now();
         const state = this.state();
-        if (hasMovedSource(this.ctx.storage) || !endpoint?.relay_enabled || !state.anchor || !this.usable(state, now) ||
+        if (hasMovedSource(this.ctx.storage) || !endpoint?.relay_enabled || this.endpointSuppressionPending(socket.endpointId) ||
+            !state.anchor || !this.usable(state, now) ||
             now - (socket.authenticatedAt ?? socket.openedAt) >= leaseDuration) {
           webSocket.close(4403, "relay access denied");
           return;
@@ -1363,7 +1398,7 @@ export class AccountRouter extends DurableObject<Env> {
     const input = new Uint8Array(message);
     const destination = bytesId(input.subarray(0, 32));
     const peer = this.endpoint(destination);
-    if (!peer?.relay_enabled || peer.kind === sender.kind) {
+    if (!peer?.relay_enabled || peer.kind === sender.kind || this.endpointSuppressionPending(destination)) {
       socket.send(JSON.stringify({ unavailable: destination }));
       return;
     }
@@ -1458,6 +1493,10 @@ export class AccountRouter extends DurableObject<Env> {
       for (const socket of sockets) {
         if (socket.readyState !== WebSocket.OPEN) continue;
         const frame: Socket = socket.deserializeAttachment();
+        if (this.endpointSuppressionPending(frame.endpointId)) {
+          socket.close(4403, "endpoint access denied");
+          continue;
+        }
         const expiry = (frame.authenticatedAt ?? frame.openedAt) + leaseDuration;
         if (now >= expiry) {
           socket.close(4401, "liveness proof expired");

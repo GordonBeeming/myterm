@@ -83,7 +83,7 @@ public struct AgentActivityReport: Codable, Equatable, Hashable, Sendable {
         self.sessionID = AgentSessionHandle.validatedSessionID(sessionID)
         self.workingDirectory = workingDirectory
         self.codexLauncher = codexLauncher
-        self.antigravityRoute = agent == "antigravity" ? antigravityRoute : nil
+        self.antigravityRoute = (agent == "antigravity" || agent == "agy") ? antigravityRoute : nil
         self.sessionTitle = AgentSessionTitle.sanitized(sessionTitle)
         // Turn IDs are opaque comparison values, not command arguments. Native hooks
         // fingerprint them before transport; recovery's identifier rules do not apply.

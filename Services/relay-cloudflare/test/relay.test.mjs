@@ -671,10 +671,16 @@ test("deletion evidence blocks verified requests without exposing the ledger to 
 
 test("revocation fails without a ledger write and survives an older router", async () => {
   let storageFault = 503;
+  let failedConfirmation = false;
   const relay = inboxFixture(async request => {
     const key = await request.text();
-    const revocationWrite = new URL(request.url).pathname === "/put" && key.startsWith("relay-suppression/revocation/");
-    return new Response(null, { status: revocationWrite ? storageFault : 204 });
+    const operation = new URL(request.url).pathname;
+    let status = 204;
+    if (key.startsWith("relay-suppression/revocation/")) {
+      if (operation === "/put") status = storageFault;
+      if (operation === "/head" && failedConfirmation && key.endsWith("/" + client.id)) status = 503;
+    }
+    return new Response(null, { status });
   });
   await migrate(relay);
   const { accountId, session } = await registerUser(relay);
@@ -697,14 +703,40 @@ test("revocation fails without a ledger write and survives an older router", asy
     targetEndpointId: server.id, operationId: randomBytes(16).toString("base64url"),
     expiresAt: Date.now() + 60_000, ciphertext: "AQ",
   })).status, 201);
-  const clientSocket = await connect(relay, origin, accountId, anchor, client);
+  let clientSocket = await connect(relay, origin, accountId, anchor, client);
+  const serverSocket = await connect(relay, origin, accountId, anchor, server);
   assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 503);
   assert.equal((await challenge()).status, 200);
+  assert.equal(clientSocket.readyState, WebSocket.OPEN);
+
+  failedConfirmation = true;
+  const noCommitClosed = nextWebSocketEvent(clientSocket, "close");
+  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 503);
+  assert.equal((await noCommitClosed).code, 4403);
+  assert.equal((await challenge()).status, 503);
+  failedConfirmation = false;
+  clientSocket = await connect(relay, origin, accountId, anchor, client);
+
+  const reserved = await action(relay, origin, accountId, anchor, client, "connect");
+  assert.equal(reserved.status, 200);
+  const { ticket } = await reserved.json();
+  const upgrade = () => relay.dispatchFetch(`${origin}/v1/accounts/${accountId}/socket`, {
+    headers: { upgrade: "websocket", authorization: "Bearer " + ticket },
+  });
 
   storageFault = 208;
-  const closed = nextWebSocketEvent(clientSocket, "close", 3000);
-  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 200);
+  failedConfirmation = true;
+  const closed = nextWebSocketEvent(clientSocket, "close");
+  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 503);
   assert.equal((await closed).code, 4403);
+  assert.equal((await upgrade()).status, 503);
+  const blocked = nextWebSocketEvent(serverSocket, "message");
+  serverSocket.send(Buffer.concat([Buffer.from(client.id, "hex"), randomBytes(16)]));
+  assert.deepEqual(JSON.parse((await blocked).data), { unavailable: client.id });
+  assert.equal(serverSocket.readyState, WebSocket.OPEN);
+
+  failedConfirmation = false;
+  assert.equal((await upgrade()).status, 401);
   assert.equal((await challenge()).status, 401);
   storageFault = 204;
   assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 200);
@@ -713,6 +745,7 @@ test("revocation fails without a ledger write and survives an older router", asy
   const inbox = await action(relay, origin, accountId, anchor, server, "inbox-list");
   assert.deepEqual(await inbox.json(), { operations: [], next: null });
   assert.equal((await challenge()).status, 401);
+  serverSocket.close();
 });
 
 test("approval rendezvous completes real native PAKE, private TLS, and canonical admission", {
@@ -1318,7 +1351,14 @@ test("canonical routing accepts a challenge-bound grant from the Rust authority"
 });
 
 test("canonical routing removal pages fence only learned identities and recover ordered replay", async () => {
-  const relay = fixture();
+  let removalFault = false;
+  const relay = inboxFixture(async request => {
+    const key = await request.text();
+    if (removalFault && key.startsWith("relay-suppression/routing-removal/")) {
+      return new Response(null, { status: new URL(request.url).pathname === "/put" ? 208 : 503 });
+    }
+    return new Response(null, { status: 204 });
+  });
   await migrate(relay);
   const { accountId, session } = await registerUser(relay);
   const founder = new Endpoint();
@@ -1369,10 +1409,18 @@ test("canonical routing removal pages fence only learned identities and recover 
 
   const closed = nextWebSocketEvent(removedSocket, "close");
   const finalPage = page(second, third, removal);
+  removalFault = true;
+  assert.equal((await project(finalPage)).status, 503);
+  assert.equal((await closed).code, 4403);
+  assert.equal(survivingSocket.readyState, WebSocket.OPEN);
+  assert.deepEqual((await (await project(undefined)).json()).checkpoint, second);
+  assert.equal((await signed(removed, "connect")).status, 503);
+
+  removalFault = false;
+  assert.equal((await signed(removed, "connect")).status, 401);
   const projected = await project(finalPage);
   assert.equal(projected.status, 200);
   assert.deepEqual((await projected.json()).checkpoint, third);
-  assert.equal((await closed).code, 4403);
   assert.equal(survivingSocket.readyState, WebSocket.OPEN);
   assert.deepEqual((await (await project(finalPage)).json()).checkpoint, third);
   assert.equal((await signed(removed, "relay-setting", { revision: 1, enabled: true })).status, 401);
