@@ -1,13 +1,16 @@
 import { readBackupChunk, readBackupManifest } from "./backup-archive";
-import { backupPublicationGeneration, publishedBackup, soleInterveningDeletion } from "./backup-publication";
+import {
+  backupPublicationGeneration, holdRestoreAcceptance, publishedBackup, recoverPendingBackupDeletion,
+  releaseRestoreAcceptance, soleInterveningDeletion,
+} from "./backup-publication";
 import { reconcileBackupChunk, RestoreEvidenceError, verifyRestoreArchive, type VerifiedChunk } from "./backup-verification";
 import { sha256, utf8 } from "./crypto";
-import { acceptPausedRestore, pausedRestoreGate, readyRestoreGate } from "./restore-interlock";
+import { acceptPausedRestore, pausedRestoreGate, readyRestoreGate, restoreEvidenceDrained } from "./restore-interlock";
 import { d1BackupTables, restoreD1Row, type D1BackupTable } from "./backup-source";
 import { canonicalBase64 } from "./crypto";
 import { endpointId } from "./endpoint-proof";
 import { acknowledgmentKey } from "./inbox-acknowledgements";
-import { restoredWriteLeaseIsCurrent } from "./account-write-leases";
+import { restoredWriteLeaseEvidence, type WriteLeaseAdoptionPin } from "./account-write-leases";
 import { accountDeletion } from "./account-suppression";
 import { deleteSuppressedAccountRows } from "./deleted-account-cleanup";
 import { expiredSourceForwarding } from "./source-move-write-fence";
@@ -22,6 +25,22 @@ type Session = { generation: string; hour: number; phase: "staging" | "staged" |
 
 function restoreUnavailable(): never {
   throw new RestoreEvidenceError("relay_restore_verification_failed");
+}
+
+function freshTargetRequired(): never {
+  throw new RestoreEvidenceError("relay_restore_fresh_target_required");
+}
+
+async function checkPausedRestoreEvidence(control: R2Bucket, generation: string) {
+  const paused = await pausedRestoreGate(control, generation);
+  if (!paused) restoreUnavailable();
+  try {
+    await recoverPendingBackupDeletion(control);
+  } catch {
+    throw new RestoreEvidenceError("relay_restore_deletion_recovery_pending");
+  }
+  if (!await restoreEvidenceDrained(control)) throw new RestoreEvidenceError("relay_restore_live_evidence_pending");
+  return paused;
 }
 
 async function session(db: D1Database) {
@@ -56,11 +75,12 @@ export async function stageNextRestoreChunk(store: RestoreStore, generation: str
   expected: RecoverySpec, clock: () => number): Promise<"checked" | "staged"> {
   await beginRestore(store, generation, hour);
   const active = await session(store.target);
-  if (!active) restoreUnavailable();
+  if (!active || active.generation !== generation || active.hour !== hour) restoreUnavailable();
+  await checkPausedRestoreEvidence(store.control, generation);
   if (active.phase !== "staging") return "staged";
 
   const evidenceStamp = await backupPublicationGeneration(store.control);
-  if (active.evidence_generation !== null && evidenceStamp !== active.evidence_generation) restoreUnavailable();
+  if (active.evidence_generation !== null && evidenceStamp !== active.evidence_generation) freshTargetRequired();
   const receipt = await publishedBackup(store.control, hour, clock());
   if (!receipt) restoreUnavailable();
   const manifest = await readBackupManifest(store, receipt, clock());
@@ -118,17 +138,17 @@ async function confirmedAck(control: R2Bucket, row: Record<string, unknown>) {
   }
 }
 
-export async function applyNextRestoreChunk(store: RestoreStore, generation: string, clock: () => number,
+export async function applyNextRestoreChunk(store: RestoreStore, generation: string, hour: number, clock: () => number,
   writeRouter: (chunk: VerifiedChunk) => Promise<void>): Promise<"applied" | "done"> {
   const active = await session(store.target);
-  if (!active || active.phase !== "staged" || active.generation !== generation ||
-      !await pausedRestoreGate(store.control, generation) ||
-      await backupPublicationGeneration(store.control) !== active.evidence_generation) restoreUnavailable();
+  if (!active || active.phase !== "staged" || active.generation !== generation || active.hour !== hour) restoreUnavailable();
+  await checkPausedRestoreEvidence(store.control, generation);
   const row = await store.target.prepare(`SELECT position, chunk_index, chunk_digest, router_name, table_name
       FROM relay_restore_staged_chunks ORDER BY CASE WHEN router_name IS NULL THEN 0 ELSE 1 END,
         ${priority}, position LIMIT 1`)
     .first<{ position: number; chunk_index: number; chunk_digest: string; router_name: string | null; table_name: string }>();
   if (!row) return "done";
+  if (await backupPublicationGeneration(store.control) !== active.evidence_generation) freshTargetRequired();
   const receipt = await publishedBackup(store.control, active.hour, clock());
   if (!receipt) restoreUnavailable();
   const manifest = await readBackupManifest(store, receipt, clock());
@@ -167,18 +187,21 @@ export async function verifyRestoredStateEvidence(store: RestoreStore, accountId
   }
 }
 
-export async function reconcileNextRestoredAccount(store: RestoreStore, generation: string,
+export async function reconcileNextRestoredAccount(store: RestoreStore, generation: string, hour: number,
   reconcileLifecycle: (accountId: string) => Promise<void>,
-  purgeRouter: (accountId: string) => Promise<void> = async () => {}, now = Date.now()): Promise<"checked" | "verified" | "draining"> {
+  purgeRouter: (accountId: string) => Promise<void>,
+  verifyLeasePin: (accountId: string, pin: WriteLeaseAdoptionPin) => Promise<boolean>,
+  now = Date.now()): Promise<"checked" | "verified" | "draining"> {
   const active = await session(store.target);
-  const paused = await pausedRestoreGate(store.control, generation);
-  if (!active || active.generation !== generation || !paused) restoreUnavailable();
+  if (!active || active.generation !== generation || active.hour !== hour) restoreUnavailable();
+  const paused = await checkPausedRestoreEvidence(store.control, generation);
   // Account lifecycle publications started before the pause carry a five-second
   // provider deadline. Start the final journal reconciliation after those drain.
   if (now < paused.pausedAt + 5_000) return "draining";
   const currentEvidence = await backupPublicationGeneration(store.control);
   if (active.phase === "verified" && currentEvidence === active.evidence_generation) return "verified";
   if (active.phase === "staging" || await store.target.prepare("SELECT 1 FROM relay_restore_staged_chunks LIMIT 1").first()) {
+    if (active.evidence_generation !== null && currentEvidence !== active.evidence_generation) freshTargetRequired();
     restoreUnavailable();
   }
   if (currentEvidence !== active.evidence_generation) {
@@ -199,12 +222,13 @@ export async function reconcileNextRestoredAccount(store: RestoreStore, generati
     await reconcileLifecycle(account.id);
   } else {
     await verifyRestoredStateEvidence(store, account.id);
-    if (!await restoredWriteLeaseIsCurrent({ db: store.target, control: store.control }, account.id)) {
+    const pin = await restoredWriteLeaseEvidence({ db: store.target, control: store.control }, account.id);
+    if (pin === null || (pin !== false && !await verifyLeasePin(account.id, pin))) {
       throw new RestoreEvidenceError("relay_restore_newer_lease_missing");
     }
     if (!await restoredInboxCheckpointIsCurrent({ db: store.target, control: store.control, accountId: account.id })) {
-    throw new RestoreEvidenceError("relay_restore_newer_inbox_missing");
-  }
+      throw new RestoreEvidenceError("relay_restore_newer_inbox_missing");
+    }
     if (account.role === "personal") {
       await reconcileLifecycle(account.id);
       if (await accountDeletion(store.control, account.id) !== null) {
@@ -226,15 +250,23 @@ export async function reconcileNextRestoredAccount(store: RestoreStore, generati
   return "checked";
 }
 
-export async function acceptRestoredRelay(store: RestoreStore, generation: string, now: number) {
+export async function acceptRestoredRelay(store: RestoreStore, generation: string, hour: number, now: number) {
   const active = await session(store.target);
-  if (!active || active.phase !== "verified" || active.generation !== generation) restoreUnavailable();
+  if (!active || active.phase !== "verified" || active.generation !== generation || active.hour !== hour ||
+      active.evidence_generation === null) restoreUnavailable();
   const gate = await readyRestoreGate({ db: store.target, control: store.control });
-  if (gate?.generation === generation) return;
-  const paused = await pausedRestoreGate(store.control, generation);
-  if (!paused || await backupPublicationGeneration(store.control) !== active.evidence_generation ||
-      !await publishedBackup(store.control, active.hour, now)) restoreUnavailable();
-  await store.target.prepare("UPDATE relay_restore_control SET generation = ? WHERE singleton = 1").bind(generation).run();
+  if (gate?.generation === generation) {
+    await releaseRestoreAcceptance(store.control, generation);
+    return;
+  }
+  const paused = await checkPausedRestoreEvidence(store.control, generation);
+  if (!await holdRestoreAcceptance(store.control, generation, active.evidence_generation, hour, now)) restoreUnavailable();
+  const stamped = await store.target.prepare(`UPDATE relay_restore_control SET generation = ? WHERE singleton = 1
+    AND EXISTS (SELECT 1 FROM relay_restore_import WHERE singleton = 1 AND generation = ? AND hour = ?
+      AND phase = 'verified' AND evidence_generation = ?) RETURNING singleton`)
+    .bind(generation, generation, hour, active.evidence_generation).first();
+  if (!stamped) restoreUnavailable();
   if (!await acceptPausedRestore(store.control, generation, paused.etag) &&
       (await readyRestoreGate({ db: store.target, control: store.control }))?.generation !== generation) restoreUnavailable();
+  await releaseRestoreAcceptance(store.control, generation);
 }

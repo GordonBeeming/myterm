@@ -19,8 +19,18 @@ const bundle = build({
     export default { async fetch(request, env) {
       const { command, args, fault } = await request.json();
       const { CONTROL } = env;
+      const earlierTimestamp = object => new Proxy(object, {
+        get(target, property) {
+          if (property === "uploaded") return new Date(args[1].registeredAt - 1);
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
       const bucket = fault ? {
-        get: key => CONTROL.get(key),
+        get: async key => {
+          const object = await CONTROL.get(key);
+          return object && fault === "initial-provider-skew" ? earlierTimestamp(object) : object;
+        },
         head: key => {
           if (fault === "ledger-offline" && key.startsWith("relay-suppression/")) throw new Error("ledger offline");
           return CONTROL.head(key);
@@ -28,7 +38,7 @@ const bundle = build({
         put: async (...args) => {
           const result = await CONTROL.put(...args);
           if (fault === "lost-reply") throw new Error("write reply lost");
-          return result;
+          return result && fault === "first-provider-skew" ? earlierTimestamp(result) : result;
         },
         delete: key => CONTROL.delete(key),
       } : CONTROL;
@@ -84,6 +94,16 @@ test("backfill preserves the absolute deadline and restores a dormant personal a
   assert.deepEqual(restored.state, dormant(registeredAt));
   const pending = await call("claimLifecycleClosure", id, restored, registeredAt + 90 * day - 1);
   assert.equal(pending.status, "denied");
+});
+
+test("registration retries an initial publication written before its recorded creation time", async t => {
+  const { call, request } = await fixture(t);
+  const id = randomUUID();
+  const state = dormant(Date.now());
+  await assert.rejects(request("initializeLifecycle", [id, state], "first-provider-skew"), /relay_lifecycle_evidence_invalid/);
+  const repaired = await request("initializeLifecycle", [id, state], "initial-provider-skew");
+  assert.deepEqual(repaired.state, state);
+  assert.equal((await call("readLifecycle", id)).etag, repaired.etag);
 });
 
 test("reconnect clears grace once while ordinary authenticated activity preserves it", async t => {
@@ -186,6 +206,26 @@ test("restoring an old server setting uses the latest journal and independent re
   assert.deepEqual(await call("reconcileLifecycleSettings", id, restored, [oldServer]), {
     settings: [], suppressed: [serverId],
   });
+});
+
+test("a committed server admission can supply the endpoint missing from the archived router", async t => {
+  const { call, request } = await fixture(t);
+  const id = randomUUID();
+  const { publicKey } = generateKeyPairSync("ed25519");
+  const key = publicKey.export({ format: "jwk" }).x;
+  const endpointId = createHash("sha256").update(Buffer.from(key, "base64url")).digest("hex");
+  const now = Date.now();
+  const baseline = await call("initializeLifecycle", id, { ...dormant(now - day), anchor, lastContact: now - 1_000 });
+  const setting = { endpointId, enabled: true, revision: 0, admissionKey: key };
+  const admission = { kind: "admit-server", setting };
+  assert.equal((await call("updateLifecycle", id, baseline, admission, now, now)).status, "expired");
+  await assert.rejects(request("updateLifecycle", [id, baseline, admission, now, now + 5_000], "lost-reply"), /write reply lost/);
+  const restored = await call("requireLifecycleForRestore", id);
+  assert.deepEqual(await call("reconcileLifecycleSettings", id, restored, []), { settings: [setting], suppressed: [] });
+  const disabled = await call("updateLifecycle", id, restored,
+    { kind: "setting", setting: { endpointId, enabled: false, revision: 1 } }, Date.now());
+  assert.equal(disabled.head.state.settings[0].admissionKey, key);
+  assert.ok(disabled.head.state.graceDeadline);
 });
 
 test("a committed move keeps its original forwarding deadline and fences old source jobs", async t => {

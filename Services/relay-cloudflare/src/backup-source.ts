@@ -35,6 +35,15 @@ export async function d1BackupStamp(db: D1Database): Promise<string> {
   return row?.stamp ?? initialStamp;
 }
 
+export async function d1BackupCheckpointReady(db: D1Database, expectedStamp: string | null): Promise<boolean> {
+  // Restore needs the independent lifecycle record. Receipt removal confirms it was written.
+  const result = await db.withSession("first-primary").prepare(`
+    SELECT COALESCE((SELECT stamp FROM relay_backup_source_stamp WHERE singleton = 1), ?) = ?
+      AND NOT EXISTS (SELECT 1 FROM relay_pending_lifecycle_registration) AS ready
+  `).bind(initialStamp, expectedStamp).first<number>("ready");
+  return result === 1;
+}
+
 export async function d1BackupPage(db: D1Database, table: D1BackupTable, after: number | null): Promise<D1BackupRow[]> {
   if (!Object.hasOwn(sources, table) || (after !== null && !Number.isSafeInteger(after))) throw new Error("relay_backup_invalid_page");
   const { account, columns } = sources[table];

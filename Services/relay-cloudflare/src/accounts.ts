@@ -15,6 +15,7 @@ import type { Configuration } from "./config";
 import { accountDeletion } from "./account-suppression";
 import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
 import { bearer, error, json, readJson } from "./http";
+import { uuid } from "./move-reservation";
 import { exchangePasskeyCode, nativeAuthorization } from "./passkey-authorization";
 
 const challengeLifetime = 5 * 60 * 1000;
@@ -106,6 +107,25 @@ async function invitationAvailable(env: Env, hash: string): Promise<boolean> {
     await env.SECURITY_CONTROL.head(consumedInvitationKey(hash)) === null;
 }
 
+async function reserveRegistrationInvitation(env: Env, hash: string, attempt: string): Promise<string | null> {
+  const invitation = await env.ACCOUNT_DB.prepare(
+    "SELECT expires_at FROM registration_invitations WHERE token_hash = ?",
+  ).bind(hash).first<{ expires_at: number }>();
+  if (!invitation || invitation.expires_at <= Date.now()) return null;
+
+  const key = consumedInvitationKey(hash);
+  const accountId = crypto.randomUUID();
+  const saved = await env.SECURITY_CONTROL.put(key, accountId, {
+    onlyIf: { etagDoesNotMatch: "*" },
+    customMetadata: { accountId, attempt, consumedAt: String(Date.now()) },
+  }) ?? await env.SECURITY_CONTROL.head(key);
+  // Only the exact verified proof may recover a reserved invitation. Legacy
+  // markers have no proof binding and remain permanently consumed.
+  const reservedId = saved?.customMetadata?.accountId;
+  return saved?.customMetadata?.attempt === attempt && reservedId && uuid.test(reservedId)
+    ? reservedId : null;
+}
+
 async function registerOptions(
   env: Env, config: Configuration, body: Record<string, unknown>, bootstrap: boolean,
 ): Promise<Response> {
@@ -178,7 +198,15 @@ async function registrationFinish(
   const credentialResponse = registrationCredential(body.credential);
   const challenge = body.challenge;
   if (!credentialResponse || !canonicalBase64(challenge, 32)) return error(400, "invalid_passkey_response");
-  const claimed = await consumeChallenge(env, challenge, bootstrap ? "bootstrap" : "register");
+  const lifecycle = !bootstrap && lifecycleMode(env);
+  const store = { db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL };
+  const restore = await readyRestoreGate(store);
+  if (!restore) return error(503, "relay_restore_unavailable");
+  const purpose = bootstrap ? "bootstrap" : "register";
+  const claimed = await env.ACCOUNT_DB.prepare(
+    "SELECT user_handle, invitation_hash, code_challenge, redirect_uri FROM passkey_challenges " +
+    "WHERE challenge = ? AND purpose = ? AND expires_at > ?",
+  ).bind(challenge, purpose, Date.now()).first<Challenge>();
   if (!claimed?.user_handle) return error(401, "invalid_passkey_challenge");
 
   let credential: WebAuthnCredential;
@@ -193,31 +221,27 @@ async function registrationFinish(
     return error(401, "passkey_verification_failed");
   }
 
-  const accountId = crypto.randomUUID();
-  if (claimed.invitation_hash) {
-    if (!await invitationAvailable(env, claimed.invitation_hash)) return error(403, "invitation_unavailable");
-    // The recovery control bucket stays current even if the account database is restored.
-    const consumed = await env.SECURITY_CONTROL.put(consumedInvitationKey(claimed.invitation_hash), accountId, {
-      onlyIf: { etagDoesNotMatch: "*" },
-      customMetadata: { accountId, consumedAt: String(Date.now()) },
-    });
-    if (!consumed) return error(403, "invitation_unavailable");
-  }
+  const current = await readyRestoreGate(store);
+  if (!current || current.generation !== restore.generation) return error(503, "relay_restore_unavailable");
+  const proofDigest = claimed.invitation_hash ? await sha256(utf8(JSON.stringify([challenge, credentialResponse]))) : null;
+  const accountId = claimed.invitation_hash && proofDigest
+    ? await reserveRegistrationInvitation(env, claimed.invitation_hash, proofDigest) : crypto.randomUUID();
+  if (!accountId) return error(403, "invitation_unavailable");
 
   const now = Date.now();
   const authorization = await authorizationRecord(env, claimed, accountId, now);
-  const lifecycle = !bootstrap && lifecycleMode(env);
-  const restore = lifecycle ? await readyRestoreGate({ db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL }) : null;
-  if (lifecycle && !restore) return error(503, "relay_restore_unavailable");
   try {
     await env.ACCOUNT_DB.batch([
-      env.ACCOUNT_DB.prepare("INSERT INTO accounts(id, role, user_handle, created_at) VALUES (?, ?, ?, ?)")
-        .bind(accountId, bootstrap ? "operator" : "personal", claimed.user_handle, now),
+      env.ACCOUNT_DB.prepare("INSERT INTO accounts(id, role, user_handle, created_at) " +
+        "SELECT ?, ?, user_handle, ? FROM passkey_challenges WHERE challenge = ? AND purpose = ?")
+        .bind(accountId, bootstrap ? "operator" : "personal", now, challenge, purpose),
       env.ACCOUNT_DB.prepare("INSERT INTO passkeys(id, account_id, public_key, counter) VALUES (?, ?, ?, ?)")
         .bind(credential.id, accountId, credential.publicKey, credential.counter),
       authorization.statement,
-      ...(lifecycle && restore ? [env.ACCOUNT_DB.prepare("INSERT INTO relay_pending_lifecycle_registration VALUES (?, ?, ?)")
+      ...(lifecycle ? [env.ACCOUNT_DB.prepare("INSERT INTO relay_pending_lifecycle_registration VALUES (?, ?, ?)")
         .bind(accountId, now, restore.generation)] : []),
+      // A deferred account batch retains the challenge so its proof can resume.
+      env.ACCOUNT_DB.prepare("DELETE FROM passkey_challenges WHERE challenge = ? AND purpose = ?").bind(challenge, purpose),
     ]);
   } catch (cause) {
     if (String(cause).includes("UNIQUE constraint failed")) return error(409, "registration_conflict");

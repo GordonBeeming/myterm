@@ -1,4 +1,5 @@
 import { accountDeletion, endpointRevocation } from "./account-suppression";
+import { canonicalBase64 } from "./crypto";
 import { endpointId, validSigningKey } from "./endpoint-proof";
 import { uuid } from "./move-reservation";
 import { sourceMoveFencesClosure, sourceMoveLifecycleEvidence } from "./source-move-write-fence";
@@ -9,7 +10,7 @@ const optOutGrace = 30 * day;
 const maxRecordBytes = 256 * 1024;
 const prefix = "relay-lifecycle/v1/";
 
-export type RelaySetting = { endpointId: string; enabled: boolean; revision: number };
+export type RelaySetting = { endpointId: string; enabled: boolean; revision: number; admissionKey?: string };
 export type LifecycleMove = { role: "source" | "destination"; generation: string; forwardingExpiresAt: number | null };
 export type AccountLifecycle = {
   registeredAt: number;
@@ -43,7 +44,8 @@ function timestamp(value: unknown): value is number {
 
 function setting(value: unknown): value is RelaySetting {
   return !!value && typeof value === "object" && "endpointId" in value && endpointId(value.endpointId) &&
-    "enabled" in value && typeof value.enabled === "boolean" && "revision" in value && revision(value.revision);
+    "enabled" in value && typeof value.enabled === "boolean" && "revision" in value && revision(value.revision) &&
+    (!("admissionKey" in value) || canonicalBase64(value.admissionKey, 32));
 }
 
 function move(value: unknown): value is LifecycleMove {
@@ -109,18 +111,20 @@ function effectivePublication(record: R2Object, publication: Publication): { hea
   return { head: { accountId: publication.accountId, state, etag: record.etag }, applied };
 }
 
-export async function readLifecycle(control: R2Bucket, accountId: string): Promise<LifecycleHead | null> {
-  const object = await control.get(lifecycleKey(accountId));
-  if (!object) return null;
+async function readPublication(object: R2ObjectBody, accountId: string) {
   if (object.size > maxRecordBytes) invalidEvidence();
   const data = await object.json<unknown>().catch(() => invalidEvidence());
-  const publication = decodePublication(data, accountId);
-  return effectivePublication(object, publication).head;
+  return decodePublication(data, accountId);
+}
+
+export async function readLifecycle(control: R2Bucket, accountId: string): Promise<LifecycleHead | null> {
+  const object = await control.get(lifecycleKey(accountId));
+  return object ? effectivePublication(object, await readPublication(object, accountId)).head : null;
 }
 
 async function putLifecycle(
   control: R2Bucket, accountId: string, next: AccountLifecycle, prior: LifecycleHead | null,
-  validUntil: number | null = null, validFrom: number | null = null,
+  validUntil: number | null = null, validFrom: number | null = null, rejectedInitialETag?: string,
 ) {
   const key = lifecycleKey(accountId);
   if (prior !== null && prior.accountId !== accountId) invalidEvidence();
@@ -131,7 +135,10 @@ async function putLifecycle(
   decodePublication(publication, accountId);
   const body = JSON.stringify(publication);
   if (new TextEncoder().encode(body).length > maxRecordBytes) throw new Error("relay_lifecycle_record_too_large");
-  const object = await control.put(key, body, { onlyIf: prior === null ? { etagDoesNotMatch: "*" } : { etagMatches: prior.etag } });
+  const previousETag = prior?.etag ?? rejectedInitialETag;
+  const object = await control.put(key, body, {
+    onlyIf: previousETag ? { etagMatches: previousETag } : { etagDoesNotMatch: "*" },
+  });
   return object && effectivePublication(object, publication);
 }
 
@@ -141,7 +148,24 @@ export async function initializeLifecycle(control: R2Bucket, accountId: string, 
   if (baseline.closureAt !== null || await accountDeletion(control, accountId) !== null) {
     throw new Error("relay_lifecycle_unavailable");
   }
-  const saved = (await putLifecycle(control, accountId, baseline, null))?.head ?? await readLifecycle(control, accountId);
+  const key = lifecycleKey(accountId);
+  const existing = await control.get(key);
+  let saved: LifecycleHead | null;
+  if (!existing) {
+    saved = (await putLifecycle(control, accountId, baseline, null))?.head ?? await readLifecycle(control, accountId);
+  } else {
+    const publication = await readPublication(existing, accountId);
+    const uploadedAt = existing.uploaded.getTime();
+    // Only the exact initial publication can be retried if the provider clock
+    // was behind the registration timestamp. Replacing it requires its ETag.
+    if (publication.prior === null && timestamp(uploadedAt) && uploadedAt < baseline.registeredAt &&
+        JSON.stringify(publication.next) === JSON.stringify(baseline)) {
+      saved = (await putLifecycle(control, accountId, baseline, null, null, null, existing.etag))?.head ??
+        await readLifecycle(control, accountId);
+    } else {
+      saved = effectivePublication(existing, publication).head;
+    }
+  }
   if (!saved || saved.state.closureAt !== null) throw new Error("relay_lifecycle_unavailable");
   if (await accountDeletion(control, accountId) !== null) {
     await control.delete(lifecycleKey(accountId));
@@ -229,16 +253,22 @@ async function nextLifecycle(
       const previous = state.settings.find(entry => entry.endpointId === action.setting.endpointId);
       if (!previous) return null;
       if (action.setting.revision <= previous.revision) return state;
-      const settings = state.settings.map(entry => entry === previous ? action.setting : entry);
+      const { endpointId: id, enabled, revision: nextRevision } = action.setting;
+      const replacement = { ...previous, endpointId: id, enabled, revision: nextRevision };
+      const settings = state.settings.map(entry => entry === previous ? replacement : entry);
       const startsGrace = state.graceDeadline === null && previous.enabled && !action.setting.enabled &&
         !await enabledServersRemain(control, accountId, settings);
       return { ...state, lastContact: now, settings, graceDeadline: state.graceDeadline ?? (startsGrace ? now + optOutGrace : null) };
     }
     case "admit-server": {
       if (!setting(action.setting) || state.anchor === null ||
+          (action.setting.admissionKey !== undefined && !await validSigningKey(action.setting.admissionKey, action.setting.endpointId)) ||
           await endpointRevocation(control, accountId, action.setting.endpointId)) return null;
       const previous = state.settings.find(entry => entry.endpointId === action.setting.endpointId);
-      return previous ? state : { ...state, settings: state.settings.concat(action.setting) };
+      if (!previous) return { ...state, settings: state.settings.concat(action.setting) };
+      if (!action.setting.admissionKey || previous.admissionKey) return state;
+      const admissionKey = action.setting.admissionKey;
+      return { ...state, settings: state.settings.map(entry => entry === previous ? { ...entry, admissionKey } : entry) };
     }
     case "remove-server": {
       if (!endpointId(action.endpointId) || !await endpointRevocation(control, accountId, action.endpointId)) return null;
@@ -336,9 +366,14 @@ export async function reconcileLifecycleSettings(
     }
     const authoritative = settingsById.get(id);
     const saved = archivedById.get(id);
+    if (authoritative?.admissionKey && !saved && await validSigningKey(authoritative.admissionKey, id)) {
+      reconciled.push(authoritative);
+      continue;
+    }
     if (!authoritative || !saved || !revision(saved.revision) || saved.revision > authoritative.revision ||
         (saved.relay_enabled !== 0 && saved.relay_enabled !== 1) ||
         (saved.revision === authoritative.revision && !!saved.relay_enabled !== authoritative.enabled) ||
+        (authoritative.admissionKey !== undefined && authoritative.admissionKey !== saved.signing_key) ||
         !await validSigningKey(saved.signing_key, id)) throw new Error("relay_lifecycle_restore_mismatch");
     reconciled.push(authoritative);
   }

@@ -31,13 +31,18 @@ async function removeAccountRows(db: D1Database, accountId: string, deletedAt: n
 
 // A retired predecessor keeps current, independent retirement authority. Its active
 // records become dispensable only at the original forwarding deadline.
-export async function purgeExpiredSourceRecords(scope: CleanupScope, accountId: string, now: number) {
+export async function purgeExpiredSourceRecords(
+  scope: CleanupScope, accountId: string, now: number, cleanupRouters: () => Promise<void>,
+) {
   if (!uuid.test(accountId)) return false;
   const expiry = (await expiredSourceForwarding(scope.control, accountId, now))?.forwardingExpiresAt;
   if (expiry === undefined || expiry === null) return false;
-  await removeAccountRows(scope.db, accountId, expiry);
   await scope.control.delete(activeControlPrefixes.filter(prefix => !prefix.endsWith("source-fence/v1/"))
     .map(prefix => prefix + accountId).concat("relay-lifecycle/v1/" + accountId));
+  // Keep the account discoverable by both the live sweep and restore cursor
+  // until the control records and both Durable Object partitions are gone.
+  await cleanupRouters();
+  await removeAccountRows(scope.db, accountId, expiry);
   return true;
 }
 

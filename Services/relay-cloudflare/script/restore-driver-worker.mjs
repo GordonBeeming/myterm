@@ -6,6 +6,7 @@ const diagnosticCodes = new Set([
   "relay_restore_newer_state_missing", "relay_restore_state_evidence_unavailable",
   "relay_restore_newer_inbox_missing", "relay_restore_newer_lease_missing",
   "relay_restore_acknowledgement_evidence_missing", "relay_lifecycle_restore_mismatch",
+  "relay_restore_fresh_target_required", "relay_restore_deletion_recovery_pending", "relay_restore_live_evidence_pending",
 ]);
 
 // This driver requires Cloudflare Access in front of its operator-only hostname.

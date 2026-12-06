@@ -3,7 +3,7 @@ import { canonicalBase64, randomToken, sha256, verifyEd25519 } from "./crypto";
 import { endpointId } from "./endpoint-proof";
 import { error, json } from "./http";
 import { signedStatement, signSourceMove, sourceMoveSigningKey, statementMessage } from "./move-reservation";
-import { readyRestoreGate, restoreGenerationPredicate } from "./restore-interlock";
+import { readyRestoreGate, restoreGenerationPredicate, withLiveRestoreEvidence } from "./restore-interlock";
 
 const leaseProtocol = 1;
 const offerLifetime = 60_000;
@@ -223,11 +223,13 @@ export async function adoptWriteLeases(
     return error(409, "relay_write_lease_adoption_conflict");
   }
   const digest = await adoptionDigest(row);
-  if (!existing) {
-    await control.put(key, "", {
+  const recorded = await withLiveRestoreEvidence(store, undefined, `lease-adopt:${relayAccountId}:${digest}`, async () => {
+    const marker = existing ?? await control.put(key, "", {
       onlyIf: { etagDoesNotMatch: "*" }, customMetadata: { adoptionDigest: digest, authority },
-    });
-  }
+    }) ?? await control.head(key);
+    return marker?.size === 0 && marker.customMetadata?.adoptionDigest === digest && marker.customMetadata?.authority === authority;
+  });
+  if (!recorded) return error(409, "relay_write_lease_adoption_conflict");
   const gate = await adoptedLocation(store, { ...scope, location: { digest: locationDigest, sequence: locationSequence } });
   if (!gate) return error(409, "relay_write_lease_adoption_conflict");
   const signingKey = await sourceMoveSigningKey(control, relayOrigin);
@@ -295,9 +297,9 @@ export async function installWriteLease(store: Store, scope: Scope, body: Record
   }
   const installed = await leaseRow(store.db, gate.account_id);
   if (installed?.renewal === renewal && installed.offer_digest === offerDigest && installed.expires_at === expiresAt) {
-    const restore = await readyRestoreGate(store);
-    if (!restore || restore.generation !== gate.restoreGeneration) return error(503, "relay_restore_unavailable");
-    if (!await publishInstalledLease(store.control, installed)) return error(503, "relay_write_lease_installation_unavailable");
+    const recorded = await withLiveRestoreEvidence(store, gate.restoreGeneration,
+      `lease-install:${gate.account_id}:${offerDigest}:${renewal}`, () => publishInstalledLease(store.control, installed));
+    if (!recorded) return error(503, "relay_write_lease_installation_unavailable");
     return json({ expiresAt, renewal });
   }
   return error(409, "relay_write_lease_conflict");
@@ -305,11 +307,14 @@ export async function installWriteLease(store: Store, scope: Scope, body: Record
 
 // This comparison runs while a restore target is paused. It cannot reuse the
 // live admission gate, which deliberately refuses a paused target.
-export async function restoredWriteLeaseIsCurrent({ db, control }: Store, accountId: string): Promise<boolean> {
+export async function restoredWriteLeaseEvidence(
+  { db, control }: Store, accountId: string,
+): Promise<WriteLeaseAdoptionPin | false | null> {
   const row = await leaseRow(db, accountId);
   const marker = await control.head(adoptionKey(accountId));
   const current = await installedWitness(control, accountId);
-  if (!row || !marker) return !row && !marker && current === undefined;
-  return marker.size === 0 && marker.customMetadata?.adoptionDigest === await adoptionDigest(row) &&
-    marker.customMetadata?.authority === row.authority_key && await installedRelation(row, current) === "current";
+  if (!row || !marker) return !row && !marker && current === undefined ? false : null;
+  if (marker.size !== 0 || marker.customMetadata?.adoptionDigest !== await adoptionDigest(row) ||
+      marker.customMetadata?.authority !== row.authority_key || await installedRelation(row, current) !== "current") return null;
+  return { challenge: row.adoption_challenge, locationDigest: row.location_digest, locationSequence: row.location_sequence };
 }

@@ -5,7 +5,7 @@ import { appendBackupChunk, BackupChunkConflict, BackupIntegrityError, backupHou
 import { acceptBackupPublication, backupPublicationGeneration, publishedBackup } from "./backup-publication";
 import { routerBackupTables, type RouterBackupTable, type routerBackupSourcePage } from "./backup-router-source";
 import { acquireBackupWriteLease, backupWriteLeaseActive, releaseBackupWriteLease } from "./backup-quiescence";
-import { backupAccountRouters, d1BackupPage, d1BackupStamp, d1BackupTables } from "./backup-source";
+import { backupAccountRouters, d1BackupCheckpointReady, d1BackupPage, d1BackupStamp, d1BackupTables } from "./backup-source";
 
 export type BackupRouter = {
   backupSourceStamp(): Promise<string>;
@@ -23,7 +23,15 @@ type Phase =
   | { kind: "manifest"; checkpointAt: number }
   | { kind: "verify"; cursor: BackupPosition | null }
   | { kind: "publish" };
-type Run = { attempt: BackupAttempt; sourceStamp: string | null; quiesced: boolean; deletionGeneration: string; head: BackupPosition | null; phase: Phase };
+type Run = {
+  attempt: BackupAttempt;
+  sourceStamp: string | null;
+  quiesced: boolean;
+  databaseCheckpointValidated?: true;
+  deletionGeneration: string;
+  head: BackupPosition | null;
+  phase: Phase;
+};
 type BackupStepResult = "continue" | "complete" | "retry-hour" | "exhausted";
 const maxAttemptsPerHour = 3;
 const attemptTally = "relay-backup-hourly-attempt-tally";
@@ -103,8 +111,11 @@ export async function stepBackupRun(sources: Sources, storage: DurableObjectStor
   }
   const run = existing ?? await createRun(sources, storage, policy, now, !!sources.quiesceOnRetry && count > 0);
   const phase = run.phase.kind;
+  // Interrupted older runs can reach these phases without the D1 checkpoint proof.
+  if (!run.databaseCheckpointValidated && (phase === "manifest" || phase === "verify" || phase === "publish" ||
+      (run.quiesced && phase === "validate"))) return abandon(sources, storage, run, now);
   if (run.quiesced && run.sourceStamp !== null &&
-      (phase === "database" || phase === "verify-roster" || phase === "validate") &&
+      (phase === "database" || phase === "verify-roster") &&
       !await backupWriteLeaseActive(sources.db, run.attempt.id)) return abandon(sources, storage, run, now);
   try {
     return await advanceBackupRun(sources, storage, run, now);
@@ -137,8 +148,7 @@ async function advanceBackupRun(sources: Sources, storage: DurableObjectStorage,
   const phase = run.phase;
   switch (phase.kind) {
     case "freeze":
-      // Router fetches dominate the schedule. Hold the D1 lease only from the
-      // database capture until roster and router stamp verification finish.
+      // Router fetches dominate the schedule. Freeze only for D1 capture and its roster check.
       if (await acquireBackupWriteLease(sources.db, run.attempt.id) === null) return abandon(sources, storage, run, now);
       try {
         run.sourceStamp = await d1BackupStamp(sources.db);
@@ -220,12 +230,21 @@ async function advanceBackupRun(sources: Sources, storage: DurableObjectStorage,
       if (current.length !== captured.length || current.some((router, index) => router.name !== captured[index]?.name)) {
         return abandon(sources, storage, run, now);
       }
-      run.phase = current.length === rosterPageSize
-        ? { kind: "verify-roster", previous: current.at(-1)!.name }
-        : { kind: "validate", checkpointAt: now, previous: null };
-      break;
+      if (current.length === rosterPageSize) {
+        run.phase = { kind: "verify-roster", previous: current.at(-1)!.name };
+        break;
+      }
+      if (!await d1BackupCheckpointReady(sources.db, run.sourceStamp) ||
+          !await backupWriteLeaseActive(sources.db, run.attempt.id)) return abandon(sources, storage, run, now);
+      run.databaseCheckpointValidated = true;
+      run.phase = { kind: "validate", checkpointAt: now, previous: null };
+      saveRun(storage, run);
+      await releaseBackupWriteLease(sources.db, run.attempt.id);
+      return "continue";
     }
     case "validate": {
+      // A restart after saving the frozen checkpoint may leave the lease in D1.
+      if (run.quiesced && phase.previous === null) await releaseBackupWriteLease(sources.db, run.attempt.id);
       const next = storage.sql.exec<{ name: string; stamp: string }>(
         "SELECT name, stamp FROM relay_backup_router_validation WHERE name > ? ORDER BY name LIMIT 1", phase.previous ?? "",
       ).toArray()[0];
@@ -236,19 +255,16 @@ async function advanceBackupRun(sources: Sources, storage: DurableObjectStorage,
         run.phase = { ...phase, previous: next.name };
         break;
       }
+      // Every captured router retained its stamp through the checkpoint. Fallback
+      // already proved D1 at that instant and released its lease before these RPCs.
       // The publication generation also serializes deletion relative to the last CAS.
-      // Every captured router retained its stamp through the checkpoint. D1 is
-      // stable across that same instant, and its router roster matches in fallback mode.
-      if (await d1BackupStamp(sources.db) !== run.sourceStamp ||
-          (run.quiesced && !await backupWriteLeaseActive(sources.db, run.attempt.id)) ||
+      if ((!run.quiesced && !await d1BackupCheckpointReady(sources.db, run.sourceStamp)) ||
           await backupPublicationGeneration(sources.control) !== run.deletionGeneration) return abandon(sources, storage, run, now);
+      run.databaseCheckpointValidated = true;
       run.phase = { kind: "manifest", checkpointAt: phase.checkpointAt };
-      saveRun(storage, run);
-      if (run.quiesced) await releaseBackupWriteLease(sources.db, run.attempt.id);
-      return "continue";
+      break;
     }
     case "manifest":
-      if (run.quiesced) await releaseBackupWriteLease(sources.db, run.attempt.id);
       await stageBackupManifest(sources, run.attempt, run.head, phase.checkpointAt, now);
       run.phase = { kind: "verify", cursor: run.head };
       break;

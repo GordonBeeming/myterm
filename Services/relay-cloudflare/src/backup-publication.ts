@@ -14,6 +14,7 @@ type PublicationControl = {
   generation: string;
   revision: string;
   pendingDeletion: PendingDeletion | null;
+  restoreAcceptance?: string;
   lastDeletion?: PendingDeletion & { predecessor: string };
   published: PublishedBackup[];
 };
@@ -34,6 +35,8 @@ async function publicationControl(control: R2Bucket) {
   const value = await object.json<PublicationControl>();
   if (!value || value.version !== 1 || typeof value.generation !== "string" || !uuid.test(value.generation) ||
       typeof value.revision !== "string" || !uuid.test(value.revision) ||
+      (value.restoreAcceptance !== undefined && (typeof value.restoreAcceptance !== "string" ||
+        !/^[0-9a-f]{64}$/.test(value.restoreAcceptance) || value.pendingDeletion !== null)) ||
       (value.pendingDeletion !== null && (!value.pendingDeletion || typeof value.pendingDeletion.accountId !== "string" ||
         !uuid.test(value.pendingDeletion.accountId) || !Number.isSafeInteger(value.pendingDeletion.timestamp) ||
         value.pendingDeletion.timestamp <= 0)) || !Array.isArray(value.published) || value.published.length > maxHours ||
@@ -82,7 +85,7 @@ export async function acceptBackupPublication(control: R2Bucket, generation: str
     const { value, etag } = await publicationControl(control);
     const existing = value.published.find(published => published.hour === entry.hour);
     if (existing) return existing.id === entry.id && existing.expiresAt === entry.expiresAt;
-    if (value.pendingDeletion || value.generation !== generation) return false;
+    if (value.pendingDeletion || value.restoreAcceptance || value.generation !== generation) return false;
     const published = value.published.filter(existing => now < existing.expiresAt);
     published.push(entry);
     published.sort((left, right) => left.hour - right.hour);
@@ -109,10 +112,32 @@ export async function recoverPendingBackupDeletion(control: R2Bucket) {
   if (value.pendingDeletion) await finishDeletion(control, value.pendingDeletion);
 }
 
+export async function holdRestoreAcceptance(control: R2Bucket, restoreGeneration: string, evidence: string, hour: number, now: number) {
+  for (let attempt = 0; attempt < maxContentionAttempts; attempt++) {
+    const { value, etag } = await publicationControl(control);
+    if (value.pendingDeletion || value.generation !== evidence ||
+        !value.published.some(entry => entry.hour === hour && now < entry.expiresAt)) return false;
+    if (value.restoreAcceptance) return value.restoreAcceptance === restoreGeneration;
+    if (await replaceControl(control, etag, { ...value, restoreAcceptance: restoreGeneration })) return true;
+  }
+  return false;
+}
+
+export async function releaseRestoreAcceptance(control: R2Bucket, restoreGeneration: string) {
+  for (let attempt = 0; attempt < maxContentionAttempts; attempt++) {
+    const { value, etag } = await publicationControl(control);
+    if (value.restoreAcceptance !== restoreGeneration) return;
+    const { restoreAcceptance: _, ...unlocked } = value;
+    if (await replaceControl(control, etag, unlocked)) return;
+  }
+  unavailable();
+}
+
 export async function writeAccountDeletionForBackup(control: R2Bucket, accountId: string, timestamp: number): Promise<number> {
   if (!uuid.test(accountId) || !Number.isSafeInteger(timestamp) || timestamp <= 0) unavailable();
   for (let index = 0; index < maxContentionAttempts; index++) {
     const { value, etag } = await publicationControl(control);
+    if (value.restoreAcceptance) unavailable();
     if (value.pendingDeletion) {
       if (value.pendingDeletion.accountId !== accountId) return unavailable();
       return finishDeletion(control, value.pendingDeletion);

@@ -4,6 +4,8 @@ import { dirname, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { moveForwardingLifetime, otlpEnvironment, otlpLogsEndpoint, relayIdentity } from "../src/config.ts";
 
+const d1ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -12,6 +14,7 @@ async function main() {
       revision: { type: "string" },
       "account-id": { type: "string" },
       "database-id": { type: "string" },
+      "source-database-id": { type: "string" },
       name: { type: "string" },
       registration: { type: "string" },
       "forwarding-days": { type: "string" },
@@ -31,7 +34,7 @@ async function main() {
     throw new Error("Select beta, live or self-hosted.");
   }
   if (!/^[a-f0-9]{32}$/.test(accountId ?? "")) throw new Error("A valid Cloudflare account ID is required.");
-  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(databaseId ?? "")) {
+  if (!d1ID.test(databaseId ?? "")) {
     throw new Error("A valid D1 database ID is required.");
   }
 
@@ -84,6 +87,7 @@ async function main() {
   }
 
   const targetName = values["restore-target-name"];
+  const sourceDatabaseId = values["source-database-id"];
   const restoreGeneration = values["restore-generation"];
   const driverName = values["restore-driver-name"];
   if (driverName !== undefined && (!/^[a-z][a-z0-9-]{2,37}[a-z0-9]$/.test(driverName) ||
@@ -95,6 +99,10 @@ async function main() {
         reservedNames.includes(targetName) || !/^[a-f0-9]{64}$/.test(restoreGeneration ?? "") || backupDays === undefined)) {
     throw new Error("A restore requires a separate Worker name, generation and backup configuration.");
   }
+  if (targetName && (!d1ID.test(sourceDatabaseId ?? "") || sourceDatabaseId === databaseId)) {
+    throw new Error("Supply the current source D1 database ID and a different restore target database ID.");
+  }
+  if (!targetName && sourceDatabaseId !== undefined) throw new Error("A source D1 database ID requires a restore target.");
 
   const output = resolve(root, ".wrangler", "deploy", (targetName ?? workerName) + ".json");
   const directory = dirname(output);
@@ -155,6 +163,13 @@ async function main() {
   await mkdir(directory, { recursive: true });
   await writeFile(output, JSON.stringify(manifest, null, 2) + "\n");
   console.log(relative(process.cwd(), output));
+  if (targetName) {
+    const promotionPath = resolve(directory, targetName + ".promoted.json");
+    const promoted = { ...manifest, triggers: local.triggers, vars: { ...manifest.vars } };
+    delete promoted.vars.RELAY_RESTORE_GENERATION;
+    await writeFile(promotionPath, JSON.stringify(promoted, null, 2) + "\n");
+    console.log(relative(process.cwd(), promotionPath));
+  }
   if (driverName) {
     const driver = resolve(directory, driverName + ".json");
     const driverManifest = {

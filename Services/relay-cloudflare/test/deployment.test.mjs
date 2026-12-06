@@ -94,15 +94,25 @@ test("a restore target has no active cron triggers or public routes", t => {
   const target = "restore-target-" + suffix;
   const driver = "restore-driver-" + suffix;
   const targetPath = ".wrangler/deploy/" + target + ".json";
+  const promotionPath = ".wrangler/deploy/" + target + ".promoted.json";
   const driverPath = ".wrangler/deploy/" + driver + ".json";
-  t.after(() => { rmSync(targetPath, { force: true }); rmSync(driverPath, { force: true }); });
-  execFileSync(process.execPath, [
+  t.after(() => {
+    for (const path of [targetPath, promotionPath, driverPath]) rmSync(path, { force: true });
+  });
+  const targetDb = "12345678-1234-4000-8000-000000000001";
+  const sourceDb = "12345678-1234-4000-8000-000000000002";
+  const args = [
     "script/prepare-deployment.mjs", "--channel", "self-hosted", "--name", logical, "--origin", "https://relay.example.test",
     "--revision", "0123456789012345678901234567890123456789", "--account-id", "0123456789abcdef0123456789abcdef",
-    "--database-id", "12345678-1234-4000-8000-000000000001", "--backup-retention-days", "30", "--lifecycle-mode", "enforce",
+    "--database-id", targetDb, "--backup-retention-days", "30", "--lifecycle-mode", "enforce",
     "--restore-target-name", target, "--restore-driver-name", driver, "--restore-generation", "a".repeat(64),
-  ]);
+  ];
+  assert.throws(() => execFileSync(process.execPath, args, { stdio: "pipe" }), /different restore target database ID/);
+  assert.throws(() => execFileSync(process.execPath, [...args, "--source-database-id", targetDb], { stdio: "pipe" }),
+    /different restore target database ID/);
+  execFileSync(process.execPath, [...args, "--source-database-id", sourceDb]);
   const targetManifest = JSON.parse(readFileSync(targetPath, "utf8"));
+  const promoted = JSON.parse(readFileSync(promotionPath, "utf8"));
   const driverManifest = JSON.parse(readFileSync(driverPath, "utf8"));
   assert.deepEqual(targetManifest.routes, []);
   assert.deepEqual(targetManifest.triggers, { crons: [] });
@@ -111,6 +121,13 @@ test("a restore target has no active cron triggers or public routes", t => {
   assert.equal(driverManifest.workers_dev, false);
   assert.equal(targetManifest.r2_buckets[0].bucket_name, logical + "-security-control");
   assert.equal(targetManifest.vars.RELAY_RESTORE_GENERATION, "a".repeat(64));
+  assert.equal(promoted.name, targetManifest.name);
+  assert.deepEqual(promoted.routes, []);
+  assert.deepEqual(promoted.d1_databases, targetManifest.d1_databases);
+  assert.deepEqual(promoted.r2_buckets, targetManifest.r2_buckets);
+  assert.deepEqual(promoted.durable_objects, targetManifest.durable_objects);
+  assert.equal(promoted.vars.RELAY_RESTORE_GENERATION, undefined);
+  assert.deepEqual(promoted.triggers, JSON.parse(readFileSync("wrangler.jsonc", "utf8")).triggers);
   assert.deepEqual(driverManifest.services, [
     { binding: "RELAY_RESTORE_OPERATOR", service: target, entrypoint: "RelayRestoreOperator" },
   ]);

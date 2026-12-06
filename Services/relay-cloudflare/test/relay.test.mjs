@@ -68,6 +68,8 @@ function inboxFixture(gate, overrides) {
               get: (...args) => gated("get", ...args),
               head: (...args) => gated("head", ...args),
               put: (...args) => gated("put", ...args),
+              list: (...args) => env.SECURITY_CONTROL.list(...args),
+              delete: (...args) => env.SECURITY_CONTROL.delete(...args),
             } });
             this.testStorage = state.storage;
           }
@@ -609,15 +611,22 @@ test("authenticated operator bootstrap issues a single-use invitation without gr
     assert.equal(response.status, 200);
     return (await response.json()).publicKey;
   }));
-  const invites = await Promise.all(requests.map(options => {
-    return request("/v1/passkeys/register/finish", {
-      challenge: options.challenge,
-      credential: new VirtualAuthenticator().register(options, selfOrigin),
-    });
+  const proofs = requests.map(options => ({
+    challenge: options.challenge,
+    credential: new VirtualAuthenticator().register(options, selfOrigin),
   }));
-  assert.deepEqual(invites.map(({ status }) => status).sort(), [201, 403]);
-  assert.equal((await request("/v1/passkeys/register/options", { invitation: token })).status, 403);
   const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO relay_backup_write_lease VALUES (1, 'backup-owner', unixepoch('subsec') * 1000 + 30_000)").run();
+  const invites = await Promise.all(proofs.map(proof => request("/v1/passkeys/register/finish", proof)));
+  assert.deepEqual(invites.map(({ status }) => status).sort(), [403, 503]);
+  const deferred = invites.findIndex(response => response.status === 503);
+  assert.equal((await invites[deferred].json()).error, "relay_backup_write_deferred");
+  assert.equal(await db.prepare("SELECT 1 FROM accounts WHERE role = 'personal'").first(), null);
+  await db.prepare("DELETE FROM relay_backup_write_lease").run();
+  assert.equal((await request("/v1/passkeys/register/finish", proofs[1 - deferred])).status, 403);
+  assert.equal((await request("/v1/passkeys/register/finish", proofs[deferred])).status, 201);
+  assert.equal((await request("/v1/passkeys/register/finish", proofs[deferred])).status, 401);
+  assert.equal((await request("/v1/passkeys/register/options", { invitation: token })).status, 403);
   const { token_hash: tokenHash } = await db.prepare("SELECT token_hash FROM registration_invitations").first();
   await db.prepare("UPDATE registration_invitations SET expires_at = ?").bind(Date.now()).run();
   const worker = await relay.getWorker();
@@ -2404,6 +2413,15 @@ test("restored private move alarms enforce the original expiry and preserve prep
   const gate = "relay-restore-interlock/v1";
   await control.put(gate, JSON.stringify({ generation, state: "paused" }));
   const routers = await relay.getDurableObjectNamespace("ACCOUNT_ROUTER");
+  const leasedAccount = crypto.randomUUID();
+  const leasedRouter = routers.getByName(leasedAccount);
+  const pin = { challenge: "fixture-challenge", locationDigest: "b".repeat(64), locationSequence: 1 };
+  assert.equal(await leasedRouter.restoredLeasePinMatches(leasedAccount, generation, pin), false);
+  await leasedRouter.mountRestorePage(generation, "move_metadata", JSON.stringify([
+    { cursor: "account-write-lease-adoption-v1", row: pin },
+  ]));
+  assert.equal(await leasedRouter.restoredLeasePinMatches(leasedAccount, generation, pin), true);
+  assert.equal(await leasedRouter.restoredLeasePinMatches(leasedAccount, generation, { ...pin, locationSequence: 2 }), false);
   const reserve = "destination-move-reservation-v1";
   const stage = "destination-move-stage-v1";
   const chunk = "destination-move-chunk-v1/0";

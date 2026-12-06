@@ -139,6 +139,7 @@ const passkeyAction = button.textContent;
 const authorization = { redirectUri: query.get("redirect_uri"), codeChallenge: query.get("code_challenge") };
 
 let options;
+let registrationProof;
 async function prepare(message = "") {
   try {
     const { publicKey } = await post(route + "/options", { authorization, invitation });
@@ -165,12 +166,13 @@ async function prepare(message = "") {
 async function signIn() {
   button.disabled = true;
   status.textContent = "";
-  if (!options) {
+  if (!options && !registrationProof) {
     await prepare();
     return;
   }
   try {
-    const proof = await passkeyResponse(options, registering);
+    const proof = registrationProof ?? await passkeyResponse(options, registering);
+    if (registering) registrationProof = proof;
     // Once submitted, the relay may have consumed the challenge even if the response is lost.
     options = undefined;
     const { code } = await post(route + "/finish", proof);
@@ -179,7 +181,15 @@ async function signIn() {
     callback.searchParams.set("code", code);
     callback.searchParams.set("state", query.get("state"));
     location.assign(callback);
-  } catch {
+  } catch (error) {
+    if (registrationProof && (error.message === "relay_backup_write_deferred" ||
+        error.message === "relay_restore_unavailable" || error.message === "relay_unavailable")) {
+      button.textContent = "Retry registration";
+      status.textContent = "The relay is temporarily unavailable. Try this registration again.";
+      button.disabled = false;
+      return;
+    }
+    registrationProof = undefined;
     await prepare("Passkey verification did not finish. Try again.");
   }
 }

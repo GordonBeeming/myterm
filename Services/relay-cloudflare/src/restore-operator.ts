@@ -32,20 +32,20 @@ export class RelayRestoreOperator extends WorkerEntrypoint<Env> {
         return stageNextRestoreChunk(resources, generation, hour, { deployment: config.origin, schema: relaySchema,
           protocol: relayProtocol }, Date.now);
       case "apply":
-        return applyNextRestoreChunk(resources, generation, Date.now, async chunk => {
+        return applyNextRestoreChunk(resources, generation, hour, Date.now, async chunk => {
           const router = chunk.router;
           const table = routerBackupTables.find(name => name === chunk.table);
           if (!router || !table) throw new Error("relay_restore_invalid_router_page");
           await env.ACCOUNT_ROUTER.getByName(router.name).mountRestorePage(generation, table, JSON.stringify(chunk.rows));
         });
       case "reconcile":
-        return reconcileNextRestoredAccount(resources, generation,
+        return reconcileNextRestoredAccount(resources, generation, hour,
           id => env.ACCOUNT_ROUTER.getByName(id).reconcileRestoredLifecycle(id, generation), async id => {
             await env.ACCOUNT_ROUTER.getByName(id).purgeAfterAccountDeletion(id);
             await env.ACCOUNT_ROUTER.getByName(privateMovePartition(id)).purgeAfterAccountDeletion(id);
-          });
+          }, (id, pin) => env.ACCOUNT_ROUTER.getByName(id).restoredLeasePinMatches(id, generation, pin));
       case "accept":
-        await acceptRestoredRelay(resources, generation, Date.now());
+        await acceptRestoredRelay(resources, generation, hour, Date.now());
         return "accepted";
     }
     throw new Error("relay_restore_unavailable");

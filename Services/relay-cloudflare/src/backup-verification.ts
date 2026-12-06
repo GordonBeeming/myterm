@@ -17,7 +17,9 @@ export type VerifiedChunk = { table: string; router?: RouterRef; rows: Record<st
 
 export class RestoreEvidenceError extends Error {
   constructor(readonly code: "relay_restore_verification_failed" | "relay_restore_newer_state_missing" |
-    "relay_restore_state_evidence_unavailable" | "relay_restore_newer_lease_missing" | "relay_restore_newer_inbox_missing" | "relay_restore_acknowledgement_evidence_missing") {
+    "relay_restore_state_evidence_unavailable" | "relay_restore_newer_lease_missing" | "relay_restore_newer_inbox_missing" |
+    "relay_restore_acknowledgement_evidence_missing" | "relay_restore_fresh_target_required" | "relay_restore_deletion_recovery_pending" |
+    "relay_restore_live_evidence_pending") {
     super(code);
   }
 }
