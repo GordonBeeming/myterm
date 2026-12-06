@@ -1421,7 +1421,7 @@ test("canonical routing removal pages fence only learned identities and recover 
   assert.equal(survivingSocket.readyState, WebSocket.OPEN);
   assert.deepEqual((await (await project(undefined)).json()).checkpoint, second);
   assert.equal((await signed(removed, "connect")).status, 503);
-  const differentPage = await project(page(second, { sequence: third.sequence, digest: "91".repeat(32) }, removal));
+  const differentPage = await project(page(second, { digest: "91".repeat(32), sequence: third.sequence }, removal));
   assert.equal(differentPage.status, 409);
   assert.deepEqual(await differentPage.json(), { error: "canonical_routing_projection_pending", checkpoint: second });
 
@@ -1468,7 +1468,8 @@ test("an authenticated routing removal page can finish after revoking its only s
   const founderSocket = await connect(relay, origin, accountId, anchor, founder);
   const initial = await signed("canonical-route-removals", { genesis, location });
   assert.equal(initial.status, 200);
-  const { checkpoint: after } = await initial.json();
+  const { checkpoint: { digest, sequence } } = await initial.json();
+  const after = { digest, sequence };
   const through = { digest: "90".repeat(32), sequence: 2 };
   const page = signedAccountStatement(authority, "relay-routing-removal-page", {
     account: anchor, after, locationDigest, locationSequence: 0,
