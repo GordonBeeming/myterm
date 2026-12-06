@@ -62,3 +62,7 @@ export function otlpEnvironment(channel: string, value: unknown) {
       value === "staging" || value === "production")) return value;
   return null;
 }
+
+export function lifecycleMode(env: Env & { RELAY_LIFECYCLE_MODE?: string }): "bootstrap" | "enforce" | null {
+  return env.RELAY_LIFECYCLE_MODE === "bootstrap" || env.RELAY_LIFECYCLE_MODE === "enforce" ? env.RELAY_LIFECYCLE_MODE : null;
+}

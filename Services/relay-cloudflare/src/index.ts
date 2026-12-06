@@ -1,28 +1,49 @@
 import { pruneExpiredOperations } from "./account-storage";
+import { backupMutationDeferred } from "./backup-quiescence";
+import { backupConfigured, relayProtocol, relaySchema } from "./backup-job";
 import { accountRequest, pruneExpiredAuthentication } from "./accounts";
-import { configuration, inboxGenerationMoveFeature, writeLeaseControlsAvailable } from "./config";
+import { configuration, inboxGenerationMoveFeature, lifecycleMode, writeLeaseControlsAvailable } from "./config";
 import { error, json, RelayRequestError } from "./http";
 
 import { accountRoute } from "./routes";
 import { readyRestoreGate } from "./restore-interlock";
 import { publishMoveIdentity } from "./move-reservation";
+import { reportOperationalSignal } from "./telemetry-signals";
 import { reportCapabilities, reportCleanup } from "./telemetry";
 import { passkeyPage, passkeyScript, passkeyStyle, relayOperatorPage, relayOperatorScript, webAuthnScript }
   from "./passkey-page";
 export { AccountRouter } from "./router";
+export { RelayBackupJob } from "./backup-job";
+export { RelayRestoreOperator } from "./restore-operator";
+
+
+async function scheduledStorageCleanup(operation: Promise<void>) {
+  try {
+    await operation;
+  } catch (cause) {
+    if (!backupMutationDeferred(cause)) throw cause;
+  }
+}
 
 export default {
   async scheduled(controller, env) {
     const startedAt = Date.now();
     const config = configuration(env);
+    const backup = backupConfigured(env);
+    const maintenance = backup || lifecycleMode(env) ? env.BACKUP_JOB.getByName("hourly") : null;
+    if (controller.cron === "0 * * * *") {
+      if (backup) await maintenance?.kickoff(controller.scheduledTime);
+      return;
+    }
     if (!await readyRestoreGate({ db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL })) {
       await reportCleanup(env, config, startedAt, "skipped");
       return;
     }
     const cutoff = Math.min(controller.scheduledTime, Date.now());
     const results = await Promise.allSettled([
-      pruneExpiredAuthentication(env.ACCOUNT_DB, cutoff),
-      pruneExpiredOperations(env.ACCOUNT_DB, cutoff),
+      scheduledStorageCleanup(pruneExpiredAuthentication(env.ACCOUNT_DB, cutoff)),
+      scheduledStorageCleanup(pruneExpiredOperations(env.ACCOUNT_DB, cutoff)),
+      maintenance?.maintenance(),
     ]);
     const failed = results.some(result => result.status === "rejected");
     await reportCleanup(env, config, startedAt, failed ? "failure" : "success");
@@ -45,7 +66,7 @@ export default {
       return error(503, "relay_restore_unavailable");
     }
     if (capabilities) {
-      return json({ protocol: 1, schema: 10, revision: config.revision, channel: config.channel,
+      return json({ protocol: relayProtocol, schema: relaySchema, revision: config.revision, channel: config.channel,
         features: ["passkeys", "native-passkey-pkce-v1", "approved-endpoint-relay-v1", "frame-flow-control-v1",
           "opaque-account-state-v1", "pending-operation-inbox-v1", "canonical-relay-routes-v1", "live-source-account-move-v1",
           ...(writeLeaseControlsAvailable(env) ? [inboxGenerationMoveFeature] : [])] });
@@ -63,9 +84,19 @@ export default {
       }
       const scoped = url.pathname.match(/^\/v1\/accounts\/([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})(\/[^?]+)$/);
       if (scoped?.[1] && scoped[2]) return await accountRoute(request, env, config, scoped[1], scoped[2], restore.generation);
-      return await accountRequest(request, env, config, url.pathname);
+      const response = await accountRequest(request, env, config, url.pathname);
+      if (response.status === 429 &&
+          (url.pathname === "/v1/passkeys/register/options" || url.pathname === "/v1/passkeys/login/options")) {
+        ctx.waitUntil(reportOperationalSignal(env, config, startedAt, "auth_rate_limited"));
+      }
+      return response;
     } catch (cause) {
       if (cause instanceof RelayRequestError) return error(cause.status, cause.code);
+      if (backupMutationDeferred(cause)) {
+        ctx.waitUntil(reportOperationalSignal(env, config, startedAt, "backup_write_deferred"));
+        return error(503, "relay_backup_write_deferred");
+      }
+      ctx.waitUntil(reportOperationalSignal(env, config, startedAt, "storage_unavailable"));
       console.error(JSON.stringify({ event: "relay_request_failed" }));
       return error(503, "relay_unavailable");
     }

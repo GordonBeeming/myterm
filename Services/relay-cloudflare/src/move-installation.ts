@@ -1,3 +1,4 @@
+import { putRouterBackupValue } from "./backup-router-source";
 import { acknowledgmentKey } from "./account-storage";
 import { randomToken, sha256, verifyEd25519 } from "./crypto";
 import { error, json } from "./http";
@@ -171,7 +172,7 @@ export async function installMoveStorage(
     if (Date.now() >= expiresAt) return error(401, "move_installation_proof_invalid");
     if (!await persistAcknowledgement(control, accountId, record)) return error(409, "move_acknowledgement_conflict");
   }
-  storage.kv.put(progressKey, { ...progress, offset: next });
+  putRouterBackupValue(storage, progressKey, { ...progress, offset: next });
   if (next < receipts.length) return json({ commitDigest, acknowledgementsRemaining: receipts.length - next }, 202);
   if (Date.now() >= expiresAt) return error(401, "move_installation_proof_invalid");
   const settled = await sealStorage(db, accountId, commitDigest, snapshotDigest, records, expiresAt);

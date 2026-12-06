@@ -32,6 +32,13 @@ export async function accountRoute(
   }
   if (request.method !== "POST") return error(405, "method_not_allowed");
 
+  if (route === "/deletion/options" || route === "/deletion/finish") {
+    if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
+    const router = env.ACCOUNT_ROUTER.getByName(accountId);
+    if (route === "/deletion/options") return router.accountDeletionOptions(accountId);
+    return router.deleteWithPasskey(accountId, await readJsonBody(request));
+  }
+
   if (route === "/move-stage/routing") {
     if (!await ownsAccount(env, request, accountId)) return error(403, "account_session_required");
     const payload = await readJsonBody(request, maxRoutingRemovalRequestBytes);

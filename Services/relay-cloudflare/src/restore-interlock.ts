@@ -36,3 +36,15 @@ export async function readyRestoreGate({ db, control }: Store): Promise<ReadyRes
     return null;
   }
 }
+
+// The restore driver may write only against this exact operator-paused generation.
+export async function pausedRestoreGate(control: R2Bucket, generation: string): Promise<{ etag: string; pausedAt: number } | null> {
+  if (!endpointId(generation)) return null;
+  const marker = await control.get(key);
+  if (!marker || marker.size > 128 || await marker.text() !== JSON.stringify({ generation, state: "paused" })) return null;
+  return { etag: marker.etag, pausedAt: marker.uploaded.getTime() };
+}
+
+export async function acceptPausedRestore(control: R2Bucket, generation: string, etag: string): Promise<boolean> {
+  return !!await control.put(key, JSON.stringify({ generation, state: "ready" }), { onlyIf: { etagMatches: etag } });
+}

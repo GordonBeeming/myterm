@@ -1,3 +1,6 @@
+import { completePendingLifecycleRegistration } from "./lifecycle-registration";
+import { readyRestoreGate } from "./restore-interlock";
+import { lifecycleMode } from "./config";
 import { isIP } from "node:net";
 import {
   generateAuthenticationOptions,
@@ -40,12 +43,12 @@ export async function pruneExpiredAuthentication(db: D1Database, cutoff: number)
   const removed = await db.batch(tables.map(table => db.prepare(
     `DELETE FROM ${table} WHERE rowid IN (
       SELECT rowid FROM ${table} WHERE expires_at <= ? ORDER BY expires_at LIMIT ?
-    )`,
+    ) RETURNING 1 AS removed`,
   ).bind(cutoff, batchSize)));
   console.log(JSON.stringify({
     event: "relay_auth_cleanup",
-    removed: Object.fromEntries(tables.map((table, index) => [table, removed[index]?.meta.changes ?? 0])),
-    batchLimitReached: removed.some(result => result.meta.changes === batchSize),
+    removed: Object.fromEntries(tables.map((table, index) => [table, removed[index]?.results.length ?? 0])),
+    batchLimitReached: removed.some(result => result.results.length === batchSize),
   }));
 }
 
@@ -203,6 +206,9 @@ async function registrationFinish(
 
   const now = Date.now();
   const authorization = await authorizationRecord(env, claimed, accountId, now);
+  const lifecycle = !bootstrap && lifecycleMode(env);
+  const restore = lifecycle ? await readyRestoreGate({ db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL }) : null;
+  if (lifecycle && !restore) return error(503, "relay_restore_unavailable");
   try {
     await env.ACCOUNT_DB.batch([
       env.ACCOUNT_DB.prepare("INSERT INTO accounts(id, role, user_handle, created_at) VALUES (?, ?, ?, ?)")
@@ -210,11 +216,14 @@ async function registrationFinish(
       env.ACCOUNT_DB.prepare("INSERT INTO passkeys(id, account_id, public_key, counter) VALUES (?, ?, ?, ?)")
         .bind(credential.id, accountId, credential.publicKey, credential.counter),
       authorization.statement,
+      ...(lifecycle && restore ? [env.ACCOUNT_DB.prepare("INSERT INTO relay_pending_lifecycle_registration VALUES (?, ?, ?)")
+        .bind(accountId, now, restore.generation)] : []),
     ]);
   } catch (cause) {
     if (String(cause).includes("UNIQUE constraint failed")) return error(409, "registration_conflict");
     throw cause;
   }
+  if (lifecycle) await completePendingLifecycleRegistration(env.ACCOUNT_DB, env.SECURITY_CONTROL, accountId);
   return json({ ...authorization.body, role: bootstrap ? "operator" : "personal" }, 201);
 }
 
@@ -239,6 +248,9 @@ async function loginFinish(env: Env, config: Configuration, body: Record<string,
   const verified = await authenticatedPasskey(env, config, credentialResponse, challenge);
   if (!verified) return error(401, "passkey_verification_failed");
   const { passkey, newCounter } = verified;
+  if (passkey.role === "personal" && lifecycleMode(env)) {
+    await completePendingLifecycleRegistration(env.ACCOUNT_DB, env.SECURITY_CONTROL, passkey.id);
+  }
   const authorization = await authorizationRecord(env, claimed, passkey.id, Date.now(), {
     id: passkey.credential_id, counter: passkey.counter,
   });

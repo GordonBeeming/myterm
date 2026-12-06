@@ -302,3 +302,14 @@ export async function installWriteLease(store: Store, scope: Scope, body: Record
   }
   return error(409, "relay_write_lease_conflict");
 }
+
+// This comparison runs while a restore target is paused. It cannot reuse the
+// live admission gate, which deliberately refuses a paused target.
+export async function restoredWriteLeaseIsCurrent({ db, control }: Store, accountId: string): Promise<boolean> {
+  const row = await leaseRow(db, accountId);
+  const marker = await control.head(adoptionKey(accountId));
+  const current = await installedWitness(control, accountId);
+  if (!row || !marker) return !row && !marker && current === undefined;
+  return marker.size === 0 && marker.customMetadata?.adoptionDigest === await adoptionDigest(row) &&
+    marker.customMetadata?.authority === row.authority_key && await installedRelation(row, current) === "current";
+}

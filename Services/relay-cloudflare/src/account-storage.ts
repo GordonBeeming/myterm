@@ -60,7 +60,7 @@ export async function writeState(
   }
   guard();
   const updated = await updateState(db, accountId, { revision, ciphertext }, predicate);
-  if (updated.meta.changes === 1) return json({ revision });
+  if (updated === 1) return json({ revision });
 
   guard();
   const state = await currentState(db, accountId);
@@ -76,12 +76,12 @@ function updateState(db: D1Database, accountId: string, next: StateRow, predicat
   const { revision, ciphertext } = next;
   if (revision === 1) {
     return db.prepare(`INSERT INTO opaque_account_state(account_id, revision, ciphertext)
-      SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM opaque_account_state WHERE account_id = ?) AND ${predicate.sql}`)
-      .bind(accountId, revision, ciphertext, accountId, ...predicate.bindings).run();
+      SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM opaque_account_state WHERE account_id = ?) AND ${predicate.sql} RETURNING 1 AS applied`)
+      .bind(accountId, revision, ciphertext, accountId, ...predicate.bindings).first<number>("applied");
   }
   return db.prepare(`UPDATE opaque_account_state SET revision = ?, ciphertext = ? WHERE account_id = ?
-      AND revision = ? AND ${predicate.sql}${priorCiphertext === undefined ? "" : " AND ciphertext = ?"}`)
-    .bind(revision, ciphertext, accountId, revision - 1, ...predicate.bindings, ...(priorCiphertext === undefined ? [] : [priorCiphertext])).run();
+      AND revision = ? AND ${predicate.sql}${priorCiphertext === undefined ? "" : " AND ciphertext = ?"} RETURNING 1 AS applied`)
+    .bind(revision, ciphertext, accountId, revision - 1, ...predicate.bindings, ...(priorCiphertext === undefined ? [] : [priorCiphertext])).first<number>("applied");
 }
 
 async function writeWitnessedState(
@@ -215,14 +215,14 @@ export async function enqueueOperation(
          HAVING COUNT(*) < ?
          AND COUNT(*) FILTER (WHERE issuer_id NOT IN revoked_issuers) < ?
          AND COUNT(*) FILTER (WHERE issuer_id = ?) < ?
-         AND COUNT(*) FILTER (WHERE target_id = ? AND issuer_id NOT IN revoked_issuers) < ?)`,
+         AND COUNT(*) FILTER (WHERE target_id = ? AND issuer_id NOT IN revoked_issuers) < ?) RETURNING 1 AS applied`,
     ).bind(JSON.stringify(revoked), accountId, actorId, operationId, targetEndpointId, expiresAt, ciphertext,
       accountId, actorId, operationId, ...predicate.bindings, ...prior.bindings, expiresAt, accountId,
       maxRetainedOperations, maxPendingOperations, actorId, maxOperationsPerEndpoint, targetEndpointId, maxOperationsPerEndpoint),
     ...(write && inbox.lease ? [advanceInboxCheckpoint(inbox, write, inbox.lease.restoreGeneration)] : []),
   ]);
   if (write && !await publishInboxCheckpoint(inbox, write)) return error(503, "relay_inbox_checkpoint_unavailable");
-  if (queued?.meta.changes === 1) return json({ queued: true }, 201);
+  if (queued?.results.length === 1) return json({ queued: true }, 201);
   if (expiresAt <= Date.now()) return error(400, "invalid_pending_operation");
   if (inbox.lease && !await canWriteUnderLease(db, predicate)) return error(409, "relay_write_lease_required");
   if (!inbox.lease && inbox.restoreGeneration !== undefined && !await canWriteUnderLease(db, predicate)) {

@@ -15,6 +15,13 @@ async function main() {
       name: { type: "string" },
       registration: { type: "string" },
       "forwarding-days": { type: "string" },
+      "backup-retention-days": { type: "string" },
+      "backup-d1-quiescence": { type: "boolean" },
+      "lifecycle-mode": { type: "string" },
+      "restore-target-name": { type: "string" },
+      "restore-driver-name": { type: "string" },
+      "restore-generation": { type: "string" },
+      "telemetry-account-audit": { type: "boolean" },
       "otlp-logs-endpoint": { type: "string" },
       "otlp-environment": { type: "string" },
     },
@@ -44,7 +51,22 @@ async function main() {
     throw new Error("Check the HTTPS OTLP logs endpoint and deployment environment.");
   }
   if (requestedEnvironment !== undefined && !endpoint) throw new Error("The OTLP environment requires a logs endpoint.");
+  if (values["telemetry-account-audit"] && !endpoint) throw new Error("Account audit references require an OTLP logs endpoint.");
 
+  const lifecycle = values["lifecycle-mode"];
+  if (lifecycle !== undefined && lifecycle !== "bootstrap" && lifecycle !== "enforce") {
+    throw new Error("Select bootstrap or enforce for lifecycle mode.");
+  }
+  const backupDays = values["backup-retention-days"];
+  if (backupDays !== undefined && !/^(?:[1-9]|[12][0-9]|30)$/.test(backupDays)) {
+    throw new Error("Backup retention must be between 1 and 30 days.");
+  }
+  if (values["backup-d1-quiescence"] && backupDays === undefined) {
+    throw new Error("Enable backups before choosing bounded D1 write quiescence.");
+  }
+  if (backupDays !== undefined && lifecycle !== "enforce") {
+    throw new Error("Enable backup after the lifecycle baseline is verified and enforced.");
+  }
   const requestedDays = values["forwarding-days"];
   if (requestedDays !== undefined && !/^[1-9][0-9]*$/.test(requestedDays)) {
     throw new Error("Forwarding days must be a positive integer.");
@@ -61,7 +83,20 @@ async function main() {
     throw new Error("Use a distinct Worker name for a self-hosted installation.");
   }
 
-  const output = resolve(root, ".wrangler", "deploy", workerName + ".json");
+  const targetName = values["restore-target-name"];
+  const restoreGeneration = values["restore-generation"];
+  const driverName = values["restore-driver-name"];
+  if (driverName !== undefined && (!/^[a-z][a-z0-9-]{2,37}[a-z0-9]$/.test(driverName) ||
+      [workerName, targetName, ...reservedNames].includes(driverName) || (!targetName && lifecycle !== "bootstrap"))) {
+    throw new Error("Use a distinct private recovery driver name for bootstrap or isolated restore.");
+  }
+  if ((targetName !== undefined || restoreGeneration !== undefined) &&
+      (!targetName || !/^[a-z][a-z0-9-]{2,37}[a-z0-9]$/.test(targetName) || targetName === workerName ||
+        reservedNames.includes(targetName) || !/^[a-f0-9]{64}$/.test(restoreGeneration ?? "") || backupDays === undefined)) {
+    throw new Error("A restore requires a separate Worker name, generation and backup configuration.");
+  }
+
+  const output = resolve(root, ".wrangler", "deploy", (targetName ?? workerName) + ".json");
   const directory = dirname(output);
   const resourcePath = (path) => relative(directory, resolve(root, path));
   // A logical deployment keeps its counters across revisions and database replacements.
@@ -72,8 +107,8 @@ async function main() {
     $schema: resourcePath(local.$schema),
     main: resourcePath(local.main),
     account_id: accountId,
-    name: workerName,
-    routes: [{ pattern: identity.rpId, custom_domain: true }],
+    name: targetName ?? workerName,
+    routes: targetName ? [] : [{ pattern: identity.rpId, custom_domain: true }],
     ratelimits: local.ratelimits.flatMap((binding, index) => {
       if (binding.name === "RELAY_CAPABILITIES_TELEMETRY_RATE") {
         return endpoint ? [{ ...binding, namespace_id: String(rateNamespace + (1n << 50n)) }] : [];
@@ -92,18 +127,45 @@ async function main() {
       RELAY_REVISION: identity.revision,
       RELAY_MOVE_FORWARDING_SECONDS: String(forwardingLifetime / 1000),
       ...(endpoint ? { RELAY_OTLP_LOGS_ENDPOINT: endpoint } : {}),
+      ...(backupDays !== undefined ? { RELAY_BACKUP_RETENTION_DAYS: backupDays } : {}),
+      ...(lifecycle !== undefined ? { RELAY_LIFECYCLE_MODE: lifecycle } : {}),
+      ...(restoreGeneration !== undefined ? { RELAY_RESTORE_GENERATION: restoreGeneration } : {}),
+      ...(values["backup-d1-quiescence"] ? { RELAY_BACKUP_D1_QUIESCENCE: "1" } : {}),
       ...(requestedEnvironment ? { RELAY_OTLP_ENVIRONMENT: requestedEnvironment } : {}),
     },
-    secrets: { required: [...local.secrets.required, ...(endpoint ? ["RELAY_OTLP_AUTHORIZATION"] : [])] },
+    secrets: { required: [
+      ...local.secrets.required,
+      ...(endpoint ? ["RELAY_OTLP_AUTHORIZATION"] : []),
+      ...(backupDays !== undefined ? ["RELAY_BACKUP_WRAPPING_KEY"] : []),
+      ...(values["telemetry-account-audit"] ? ["RELAY_TELEMETRY_REFERENCE_KEY"] : []),
+    ] },
     d1_databases: [{
-      binding: "ACCOUNT_DB", database_name: workerName, database_id: databaseId,
+      binding: "ACCOUNT_DB", database_name: targetName ?? workerName, database_id: databaseId,
       migrations_dir: resourcePath("migrations"),
     }],
-    r2_buckets: [{ binding: "SECURITY_CONTROL", bucket_name: workerName + "-security-control" }],
+    r2_buckets: [
+      { binding: "SECURITY_CONTROL", bucket_name: workerName + "-security-control" },
+      ...(backupDays === undefined ? [] : [
+        { binding: "BACKUP_EXPORTS", bucket_name: workerName + "-backup-exports" },
+        { binding: "BACKUP_KEYS", bucket_name: workerName + "-backup-keys" },
+      ]),
+    ],
   };
   await mkdir(directory, { recursive: true });
   await writeFile(output, JSON.stringify(manifest, null, 2) + "\n");
   console.log(relative(process.cwd(), output));
+  if (driverName) {
+    const driver = resolve(directory, driverName + ".json");
+    const driverManifest = {
+      $schema: manifest.$schema, main: resourcePath("script/restore-driver-worker.mjs"), name: driverName,
+      compatibility_date: local.compatibility_date, compatibility_flags: local.compatibility_flags,
+      account_id: accountId, workers_dev: false, preview_urls: false, routes: [], observability: { enabled: false },
+      services: [{ binding: "RELAY_RESTORE_OPERATOR", service: targetName ?? workerName, entrypoint: "RelayRestoreOperator" }],
+      secrets: { required: ["RELAY_RESTORE_DRIVER_TOKEN"] },
+    };
+    await writeFile(driver, JSON.stringify(driverManifest, null, 2) + "\n");
+    console.log(relative(process.cwd(), driver));
+  }
 }
 
 try {

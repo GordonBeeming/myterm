@@ -28,7 +28,7 @@ test("public rate counter namespaces survive replacing the deployment database",
   const restored = prepare("98765432-4321-4000-8000-000000000002", publicRegistration);
   assert.notEqual(original.d1_databases[0].database_id, restored.d1_databases[0].database_id);
   assert.deepEqual(original.ratelimits, restored.ratelimits);
-  assert.deepEqual(restored.triggers.crons, ["* * * * *"]);
+  assert.deepEqual(restored.triggers.crons, ["* * * * *", "0 * * * *"]);
   assert.equal(new Set(original.ratelimits.map(binding => binding.namespace_id)).size, 4);
   assert.equal(original.secrets.required.includes("RELAY_REGISTRATION_RATE_KEY"), true);
 });
@@ -42,7 +42,7 @@ test("self-hosted invitation registration preserves login limits and their names
   assert.deepEqual(prepared.ratelimits.map(binding => binding.name), ["LOGIN_SOURCE_RATE", "LOGIN_EDGE_RATE"]);
   assert.deepEqual(prepared.ratelimits, open.ratelimits.filter(binding => binding.name.startsWith("LOGIN_")));
   assert.deepEqual(prepared.secrets.required, ["RELAY_OPERATOR_BOOTSTRAP", "RELAY_REGISTRATION_RATE_KEY"]);
-  assert.deepEqual(prepared.triggers.crons, ["* * * * *"]);
+  assert.deepEqual(prepared.triggers.crons, ["* * * * *", "0 * * * *"]);
 });
 
 test("forwarding defaults to fourteen days and a self-hosted operator can set a different duration", (t) => {
@@ -70,4 +70,45 @@ test("acceptance telemetry adds only its explicit destination, tier and required
   assert.throws(() => prepare(databaseId, ["--otlp-logs-endpoint", endpoint + "?secret=synthetic", "--otlp-environment", "test"]));
   assert.throws(() => prepare(databaseId, ["--otlp-logs-endpoint", "https://collector.example.test/otlp/v1/logs",
     "--otlp-environment", "test"]));
+});
+
+test("backup activation selects separate deployment buckets and a required wrapping key without exposing it", t => {
+  const prepare = deploymentManifest(t);
+  const db = "12345678-1234-4000-8000-000000000001";
+  const off = prepare(db);
+  assert.deepEqual(off.r2_buckets.map(({ binding }) => binding), ["SECURITY_CONTROL"]);
+  const on = prepare(db, ["--backup-retention-days", "30", "--lifecycle-mode", "enforce"]);
+  assert.equal(on.vars.RELAY_BACKUP_RETENTION_DAYS, "30");
+  assert.equal(on.secrets.required.includes("RELAY_BACKUP_WRAPPING_KEY"), true);
+  assert.equal(on.vars.RELAY_BACKUP_WRAPPING_KEY, undefined);
+  assert.deepEqual(on.r2_buckets.map(({ binding }) => binding), ["SECURITY_CONTROL", "BACKUP_EXPORTS", "BACKUP_KEYS"]);
+  assert.equal(new Set(on.r2_buckets.map(({ bucket_name }) => bucket_name)).size, 3);
+  assert.throws(() => prepare(db, ["--backup-retention-days", "31"]));
+});
+
+test("a restore target and its private driver have independent names and no public routes", t => {
+  const suffix = randomBytes(5).toString("hex");
+  const logical = "source-relay-" + suffix;
+  const target = "restore-target-" + suffix;
+  const driver = "restore-driver-" + suffix;
+  const targetPath = ".wrangler/deploy/" + target + ".json";
+  const driverPath = ".wrangler/deploy/" + driver + ".json";
+  t.after(() => { rmSync(targetPath, { force: true }); rmSync(driverPath, { force: true }); });
+  execFileSync(process.execPath, [
+    "script/prepare-deployment.mjs", "--channel", "self-hosted", "--name", logical, "--origin", "https://relay.example.test",
+    "--revision", "0123456789012345678901234567890123456789", "--account-id", "0123456789abcdef0123456789abcdef",
+    "--database-id", "12345678-1234-4000-8000-000000000001", "--backup-retention-days", "30", "--lifecycle-mode", "enforce",
+    "--restore-target-name", target, "--restore-driver-name", driver, "--restore-generation", "a".repeat(64),
+  ]);
+  const targetManifest = JSON.parse(readFileSync(targetPath, "utf8"));
+  const driverManifest = JSON.parse(readFileSync(driverPath, "utf8"));
+  assert.deepEqual(targetManifest.routes, []);
+  assert.equal(targetManifest.workers_dev, false);
+  assert.deepEqual(driverManifest.routes, []);
+  assert.equal(driverManifest.workers_dev, false);
+  assert.equal(targetManifest.r2_buckets[0].bucket_name, logical + "-security-control");
+  assert.equal(targetManifest.vars.RELAY_RESTORE_GENERATION, "a".repeat(64));
+  assert.deepEqual(driverManifest.services, [
+    { binding: "RELAY_RESTORE_OPERATOR", service: target, entrypoint: "RelayRestoreOperator" },
+  ]);
 });

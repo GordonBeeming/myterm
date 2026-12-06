@@ -1,4 +1,5 @@
-const deletionKey = (accountId: string) => "relay-suppression/deletion/v1/" + accountId;
+const deletionPrefix = "relay-suppression/deletion/v1/";
+const deletionKey = (accountId: string) => deletionPrefix + accountId;
 const revocationKey = (accountId: string, endpointId: string) => "relay-suppression/revocation/v1/" + accountId + "/" + endpointId;
 const removalKey = (accountId: string, endpointId: string) => "relay-suppression/routing-removal/v1/" + accountId + "/" + endpointId;
 
@@ -50,4 +51,31 @@ export function recordEndpointRevocation(control: R2Bucket, accountId: string, e
 
 export function recordRoutingRemoval(control: R2Bucket, accountId: string, endpointId: string, timestamp: number) {
   return suppress(control, removalKey(accountId, endpointId), "routing-remove", timestamp);
+}
+
+// Account deletion callers must acquire the publication fence in backup-publication.ts first.
+export function commitAccountDeletion(control: R2Bucket, accountId: string, timestamp: number) {
+  return suppress(control, deletionKey(accountId), "delete", timestamp);
+}
+
+
+const activeDeletionPrefix = "relay-active-deletion-queue/v1/";
+
+export function activeDeletionKey(accountId: string, timestamp: number) {
+  return activeDeletionPrefix + String(timestamp).padStart(16, "0") + "/" + accountId;
+}
+
+export async function queueActiveDeletion(control: R2Bucket, accountId: string, timestamp: number) {
+  await suppress(control, activeDeletionKey(accountId, timestamp), "active-delete", timestamp);
+}
+
+export async function listActiveDeletions(control: R2Bucket, cursor?: string) {
+  const page = await control.list({ prefix: activeDeletionPrefix, include: ["customMetadata"], limit: 8, cursor });
+  const tasks = page.objects.map(object => {
+    const timestamp = markerTimestamp(object, "active-delete");
+    const expectedPrefix = activeDeletionPrefix + String(timestamp).padStart(16, "0") + "/";
+    if (!object.key.startsWith(expectedPrefix)) throw new Error("relay_suppression_evidence_invalid");
+    return { key: object.key, accountId: object.key.slice(expectedPrefix.length), timestamp };
+  });
+  return { tasks, cursor: page.truncated ? page.cursor : null };
 }

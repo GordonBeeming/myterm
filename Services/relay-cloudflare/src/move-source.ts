@@ -166,7 +166,7 @@ export async function commitSourceFence(
       FROM passkeys WHERE id = ? AND account_id = ? AND counter = ?
         AND unixepoch('subsec') * 1000 < ?
         AND NOT EXISTS(SELECT 1 FROM source_move_aborts WHERE account_id = ? AND request_id = ?)
-      ON CONFLICT(account_id) DO NOTHING`)
+      ON CONFLICT(account_id) DO NOTHING RETURNING 1 AS applied`)
       .bind(sourceAccountId, requestId, ticketDigest, proof.authorizationDigest, finishDigest, account, sourceOrigin, signingKey, previous,
         proof.authorityKey, proof.issuerEndpointId, proof.membershipSequence, proof.membershipHead,
         proof.ticketExpiry, sourceAccountId, sourceAccountId,
@@ -175,7 +175,7 @@ export async function commitSourceFence(
       AND EXISTS(SELECT 1 FROM source_move_fences WHERE account_id = ? AND authorization_digest = ?)`)
       .bind(passkey.after, passkey.id, sourceAccountId, passkey.before, sourceAccountId, proof.authorizationDigest),
   ]);
-  if (insert?.meta.changes === 1) return sourceFence(db, sourceAccountId);
+  if (insert?.results.length === 1) return sourceFence(db, sourceAccountId);
 }
 
 export async function abortSourceFence(db: D1Database, accountId: string, binding: SourceMoveBinding): Promise<void> {

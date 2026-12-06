@@ -1,7 +1,7 @@
 import { otlpEnvironment, otlpLogsEndpoint, type Configuration } from "./config";
 import { parseObject, readBody } from "./http";
 
-type TelemetryBindings = {
+export type TelemetryBindings = {
   RELAY_OTLP_LOGS_ENDPOINT?: string;
   RELAY_OTLP_AUTHORIZATION?: string;
   RELAY_OTLP_ENVIRONMENT?: string;
@@ -25,7 +25,7 @@ function validBasicAuthorization(value: unknown): value is string {
   }
 }
 
-function destination(env: Env & TelemetryBindings, config: Configuration | null): Destination | null {
+export function destination(env: Env & TelemetryBindings, config: Configuration | null): Destination | null {
   if (!config) return null;
   const endpoint = otlpLogsEndpoint(env.RELAY_OTLP_LOGS_ENDPOINT, config.channel, config.rpId);
   const environment = otlpEnvironment(config.channel, env.RELAY_OTLP_ENVIRONMENT);
@@ -34,7 +34,7 @@ function destination(env: Env & TelemetryBindings, config: Configuration | null)
     ? { endpoint, authorization, environment, revision: config.revision } : null;
 }
 
-const text = (key: string, stringValue: string) => ({ key, value: { stringValue } });
+export const text = (key: string, stringValue: string) => ({ key, value: { stringValue } });
 const integer = (key: string, value: number) => ({ key, value: { intValue: String(value) } });
 type Attribute = ReturnType<typeof text> | ReturnType<typeof integer>;
 
@@ -53,9 +53,9 @@ async function collectorAccepted(response: Response): Promise<boolean> {
   return !rejected;
 }
 
-async function sendLog(
+export async function sendLog(
   { endpoint, authorization, environment, revision }: Destination,
-  name: "relay.cleanup" | "relay.capabilities", severityNumber: 9 | 13 | 17,
+  name: "relay.cleanup" | "relay.capabilities" | "relay.backup" | "relay.security" | "relay.operation", severityNumber: 9 | 13 | 17,
   startedAt: number, observedAt: number, attributes: Attribute[],
 ) {
   const body = JSON.stringify({
@@ -122,4 +122,13 @@ export async function reportCapabilities(
   const healthy = status === 200;
   await sendLog(target, "relay.capabilities", healthy ? 9 : 17, startedAt, observedAt,
     [text("event.outcome", healthy ? "success" : "failure"), integer("http.response.status_code", status)]);
+}
+
+export async function reportBackup(
+  env: Env & TelemetryBindings, config: Configuration | null, hour: number, outcome: "success" | "failure",
+): Promise<void> {
+  const target = destination(env, config);
+  const attributes = [text("event.outcome", outcome), integer("backup.hour_start_unix_ms", hour)];
+  if (outcome === "failure") attributes.push(text("error.type", "relay_backup_failed"));
+  if (target) await sendLog(target, "relay.backup", outcome === "failure" ? 17 : 9, hour, Date.now(), attributes);
 }
