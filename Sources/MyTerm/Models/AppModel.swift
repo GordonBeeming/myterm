@@ -106,6 +106,9 @@ final class AppModel {
     /// What each tab's agent last reported, from hooks or OSC 7501, before reading quietens it.
     /// OSC 7501 reports correct the tab only when they disagree with this.
     var agentLastReportedActivity: [TabID: AgentActivity] = [:]
+    /// Tabs whose last state an OSC 7501 report filed before any hook said the same. The hook
+    /// that follows still records its session, but files no second notification.
+    var agentActivityFiledByStatus: Set<TabID> = []
     /// When each tab's agent last changed state. Runtime only.
     var agentLastChangeDates: [TabID: Date] = [:]
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
@@ -3218,14 +3221,18 @@ final class AppModel {
             report = accepted
             // Read before the report is recorded, which would show it.
             let turnMayBeActive = agentAttention[tabID] == .working || agentAttention[tabID] == .awaitingInput
+            let filedByStatus = agentActivityFiledByStatus.remove(tabID) != nil
+                && agentLastReportedActivity[tabID] == report.activity
             agentLastReportedActivity[tabID] = report.activity
-            recordAgentActivity(
-                report,
-                workspaceID: workspaceID,
-                tabGroupID: tabGroupID,
-                tabID: tabID,
-                isRestoration: isRestoration
-            )
+            if !filedByStatus {
+                recordAgentActivity(
+                    report,
+                    workspaceID: workspaceID,
+                    tabGroupID: tabGroupID,
+                    tabID: tabID,
+                    isRestoration: isRestoration
+                )
+            }
             recordAgentSession(
                 report,
                 workspaceID: workspaceID,
@@ -3257,6 +3264,7 @@ final class AppModel {
             if let agent = report.agentName,
                let activity = report.correctedActivity(after: agentLastReportedActivity[tabID]) {
                 agentLastReportedActivity[tabID] = activity
+                agentActivityFiledByStatus.insert(tabID)
                 // Attention only: the report has no conversation ID, so session recovery stays with the hooks.
                 recordAgentActivity(AgentActivityReport(agent: agent, activity: activity),
                                     workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)

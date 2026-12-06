@@ -175,6 +175,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         let cellPixels: LocalRustTerminalConnection.CellPixels?
     }
     private var rustRequestedGeometry: RustGeometry?
+    /// True only while a live event is applied. Output replayed on attach can hold a probe that
+    /// was already answered, and a second answer would reach the program as typed input.
+    private var rustAppliesLiveEvent = false
     private var rustMaySendInput: Bool {
         rustConnection != nil && rustController?.ownerConnected == true && rustController?.owner == rustSelection?.clientID
     }
@@ -276,7 +279,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
         terminal.onProgramStatus = { [weak self] report in
             Task { @MainActor [weak self] in
-                self?.onEvent?(.programStatus(report))
+                guard let self else { return }
+                #if DEBUG || MYTERM_RUST_WORKSPACES
+                if self.rustWorkspace != nil, !self.isRunning { return }
+                #endif
+                self.onEvent?(.programStatus(report))
             }
         }
         terminal.onShellReady = { [weak self] token in
@@ -725,6 +732,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         terminal.onPersistentResizeRequest = { [weak self] columns, rows in
             guard let self, !self.remoteControllerActive else { return }
             self.resize(columns: columns, rows: rows)
+        }
+        terminal.onProgramStatusProbe = { [weak self] in
+            guard let self, self.rustAppliesLiveEvent, self.isRunning, self.rustMaySendInput else { return }
+            try? self.sendProcessInput(Data(ProgramStatusReport.probeReply.utf8))
         }
         terminal.onPersistentResize = { [weak self] columns, rows in
             self?.recordRemoteGeometry(columns: columns, rows: rows)
@@ -1214,6 +1225,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func handleRustEvent(_ event: LocalRustTerminalConnection.WorkspaceEvent) throws {
+        rustAppliesLiveEvent = true
+        defer { rustAppliesLiveEvent = false }
         switch event {
         case .sequenced(let sequence, let event):
             try applySequencedRustEvent(sequence, event: event)
@@ -2091,6 +2104,9 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     var onContentChanged: (() -> Void)?
     var onAgentActivity: ((AgentActivityReport) -> Void)?
     var onProgramStatus: ((ProgramStatusReport) -> Void)?
+    /// Answers the OSC 7501 probe when `sendsTerminalResponses` is off, which a checkpoint-backed
+    /// session needs: its host emulator answers other queries, but not this one.
+    var onProgramStatusProbe: (() -> Void)?
     fileprivate var onShellActivity: ((ShellActivity) -> Void)?
     var onShellReady: ((String) -> Void)?
     var onRawOutput: ((Data) -> Void)?
@@ -2172,11 +2188,16 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
             self.onAgentActivity?(report)
         }
         getTerminal().registerOscHandler(code: ProgramStatusReport.oscCode) { [weak self] payload in
-            guard let self, let text = String(bytes: payload, encoding: .utf8) else { return }
+            // With the setting off, MyTerm neither answers the probe nor reads reports. A program
+            // can report without a probe, or keep reporting after the setting changes.
+            guard let self, UserDefaults.standard.bool(forKey: ProgramStatusReport.settingKey),
+                  let text = String(bytes: payload, encoding: .utf8) else { return }
             if ProgramStatusReport.isProbe(text) {
-                // No answer means the program never reports, which is how the setting turns this off.
-                guard UserDefaults.standard.bool(forKey: ProgramStatusReport.settingKey) else { return }
-                self.getTerminal().sendResponse(text: ProgramStatusReport.probeReply)
+                if self.sendsTerminalResponses {
+                    self.getTerminal().sendResponse(text: ProgramStatusReport.probeReply)
+                } else {
+                    self.onProgramStatusProbe?()
+                }
             } else if let report = ProgramStatusReport(payload: text) {
                 self.onProgramStatus?(report)
             }

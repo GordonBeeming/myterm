@@ -11,6 +11,9 @@ public struct MarqueeText: View {
     private let pause: Double = 1.5
     @State private var textWidth: CGFloat = 0
     @State private var availableWidth: CGFloat = 0
+    /// When the current cycle began. Each new line, and each new appearance, starts at the
+    /// readable pause instead of part-way through a scroll.
+    @State private var startDate = Date()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(_ text: String, pointsPerSecond: Double = 30) {
@@ -33,7 +36,7 @@ public struct MarqueeText: View {
                             Text(text)
                         }
                         .fixedSize()
-                        .offset(x: -offset(at: context.date))
+                        .offset(x: -offset(at: context.date.timeIntervalSince(startDate)))
                     }
                     // A fixed width, not a flexible frame: a flexible frame grows to the
                     // text's full width, and the text then draws past its capsule.
@@ -47,14 +50,24 @@ public struct MarqueeText: View {
                 Text(text).fixedSize().hidden()
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
             }
+            .onAppear { startDate = Date() }
+            .onChange(of: text) { startDate = Date() }
+            .onChange(of: scrolls) { startDate = Date() }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
     }
 
-    private func offset(at date: Date) -> CGFloat {
-        let distance = Double(textWidth + gap)
-        let travel = distance / pointsPerSecond
-        let phase = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: travel + pause)
+    private func offset(at elapsed: TimeInterval) -> CGFloat {
+        Self.offset(elapsed: elapsed, textWidth: textWidth, gap: gap, pause: pause,
+                    pointsPerSecond: pointsPerSecond)
+    }
+
+    /// The scroll position `elapsed` seconds into the cycles: still for `pause`, then moving one
+    /// copy and the gap to the left, then still again.
+    static func offset(elapsed: TimeInterval, textWidth: CGFloat, gap: CGFloat, pause: Double,
+                       pointsPerSecond: Double) -> CGFloat {
+        let travel = Double(textWidth + gap) / pointsPerSecond
+        let phase = max(0, elapsed).truncatingRemainder(dividingBy: travel + pause)
         return phase < pause ? 0 : CGFloat((phase - pause) * pointsPerSecond)
     }
 }

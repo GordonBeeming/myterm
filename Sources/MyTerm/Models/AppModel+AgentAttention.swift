@@ -135,6 +135,7 @@ extension AppModel {
         setIfChanged(\.agentStatusLines, forTab: tabID, to: nil)
         setIfChanged(\.agentLastReportedActivity, forTab: tabID, to: nil)
         setIfChanged(\.agentLastChangeDates, forTab: tabID, to: nil)
+        if agentActivityFiledByStatus.contains(tabID) { agentActivityFiledByStatus.remove(tabID) }
     }
 
     /// The inbox button and its shortcut. With the sidebar setting on, the sidebar switches between

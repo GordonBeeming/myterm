@@ -1175,6 +1175,22 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.model.agentAttention(forTab: fixture.tabID), .finished)
     }
 
+    func testAHookAfterAStatusReportFilesNothingTwice() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.working, session: "a")
+        let filed = fixture.model.agentInbox.history.count
+
+        fixture.session.emit(.programStatus(ProgramStatusReport(state: .done, app: "claude-code")))
+        XCTAssertEqual(fixture.model.agentInbox.history.count, filed + 1, "the report files the turn")
+        fixture.emit(.finished, session: "a")
+        XCTAssertEqual(fixture.model.agentInbox.history.count, filed + 1, "the hook for the same turn files nothing")
+        XCTAssertEqual(fixture.savedSession?.sessionID, "a", "the hook still records its conversation")
+
+        fixture.emit(.working, session: "a")
+        fixture.emit(.finished, session: "a")
+        XCTAssertEqual(fixture.model.agentInbox.history.count, filed + 2, "the next turn files again")
+    }
+
     func testTheInboxButtonSwitchesTheSidebarOnlyWhenTheSettingIsOn() throws {
         let model = try makeFixture(isActive: true).model
         model.showSessionInbox(inSidebar: false)
