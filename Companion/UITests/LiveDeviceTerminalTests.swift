@@ -63,6 +63,76 @@ final class LiveDeviceTerminalTests: XCTestCase {
         add(screenshot)
     }
 
+    /// On a regular-width screen the inbox stays beside the open terminal, so tapping another row
+    /// replaces the terminal in place. The second session must attach rather than stay on the
+    /// "Attaching terminal" placeholder.
+    @MainActor
+    func testSwitchingTerminalsFromTheInboxAttachesEach() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MYTERM_LIVE_DEVICE_TEST"] == "1",
+                          "Requires an explicitly selected paired development Mac.")
+        let app = XCUIApplication()
+        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsSessionInbox", "YES"]
+        app.launch()
+        // A compact screen replaces the inbox with the terminal, so there is no row left to tap
+        // and nothing is replaced in place.
+        try XCTSkipUnless(app.windows.firstMatch.horizontalSizeClass == .regular,
+                          "Needs a regular-width screen, where the inbox stays beside the terminal.")
+        let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
+        let host = app.staticTexts[hostName].firstMatch
+        XCTAssertTrue(host.waitForExistence(timeout: 15), "Paired development host must be available")
+        host.tap()
+
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "session-destination-"))
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 20), "The inbox must list the Mac's sessions")
+        let placeholder = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", "Attaching terminal")).firstMatch
+        let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch
+        // The status label is named after its tab, so it shows which session the pane holds. Only
+        // these texts mean the checkpoint is in and nothing failed. Restoring, a restore failure or
+        // a dropped connection all read differently.
+        let readyStatuses: Set<String> = ["You have control", "Requesting control…", "View only",
+                                          "View only — another device has control"]
+        func status(of rowID: String) -> XCUIElement {
+            let tabID = String(rowID.dropFirst("session-destination-".count))
+            return app.descendants(matching: .any)["terminal-status-\(tabID)"].firstMatch
+        }
+        func showsAttached(_ rowID: String) -> XCTNSPredicateExpectation {
+            let label = status(of: rowID)
+            return XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                surface.exists && !placeholder.exists && label.exists && readyStatuses.contains(label.label)
+            }, object: nil)
+        }
+
+        // Browser rows open no terminal, so walk the rows until two terminals have opened.
+        var opened: [String] = []
+        let rowIDs = (0..<min(rows.count, 12)).map { rows.element(boundBy: $0).identifier }
+        for rowID in rowIDs where opened.count < 2 {
+            app.buttons[rowID].firstMatch.tap()
+            // A browser row opens no terminal, so its status label never appears.
+            guard status(of: rowID).waitForExistence(timeout: 10) || placeholder.exists else { continue }
+            let result = XCTWaiter.wait(for: [showsAttached(rowID)], timeout: 20)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "inbox-switch-\(opened.count + 1)"
+            shot.lifetime = .keepAlways
+            add(shot)
+            XCTAssertEqual(result, .completed,
+                           "Terminal \(opened.count + 1) (\(rowID)) must attach, not stay on Attaching terminal")
+            opened.append(rowID)
+        }
+        XCTAssertEqual(opened.count, 2, "The inbox needs two terminal sessions for this check")
+
+        // Switch back to the first session while the second is open.
+        if let first = opened.first {
+            app.buttons[first].firstMatch.tap()
+            XCTAssertEqual(XCTWaiter.wait(for: [showsAttached(first)], timeout: 20), .completed,
+                           "Returning to the first session must attach it again")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "inbox-switch-back"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+    }
+
     @MainActor
     private static func screenContains(_ marker: String, in app: XCUIApplication) -> Bool {
         guard let image = app.screenshot().image.cgImage else { return false }
