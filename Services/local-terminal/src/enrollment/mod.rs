@@ -64,6 +64,8 @@ pub enum Error {
     InvalidSignature,
     UntrustedEndpoint,
     InvalidCredential,
+    SingleUseHolderUnavailable,
+    SingleUseCredentialExpired,
     CredentialConsumed,
     FreshApprovalRequired,
     DeploymentCredentialExpired,
@@ -99,6 +101,12 @@ impl std::fmt::Display for Error {
             Self::InvalidSignature => "Enrollment signature could not be verified",
             Self::UntrustedEndpoint => "Enrollment operation requires a trusted endpoint",
             Self::InvalidCredential => "Invalid enrollment credential",
+            Self::SingleUseHolderUnavailable => {
+                "Use the instance state directory that created the holder key for this single-use enrollment attempt"
+            }
+            Self::SingleUseCredentialExpired => {
+                "Single-use enrollment credential expired. Start a new attempt for an unprepared server."
+            }
             Self::CredentialConsumed => "Single-use credential has already enrolled a server",
             Self::FreshApprovalRequired => "Server needs fresh approval from a trusted endpoint",
             Self::DeploymentCredentialExpired => {

@@ -1,3 +1,4 @@
+use super::statements::valid_id;
 use super::storage::{
     install_json, prepare_state_directory, publish_file, read_bounded, read_json, signing_key,
     stage_file, validate_state_directory,
@@ -17,6 +18,7 @@ use zeroize::Zeroizing;
 
 const MAX_INPUT: u64 = 96 * 1024;
 const DEPLOYMENT_CREDENTIAL_VERSION: u8 = 1;
+const SINGLE_USE_CREDENTIAL_VERSION: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -125,14 +127,15 @@ pub struct EnrollmentPresentation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ProvisioningInput {
+struct ProvisioningInput<Holder> {
     binding: AccountBinding,
     pinned_anchor: String,
     credential: Signed,
     name: String,
     #[serde(default)]
     relay_access: bool,
-    holder_seed: Secret,
+    #[serde(rename = "holderSeed")]
+    holder: Holder,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,6 +145,15 @@ struct DeploymentCredentialFile {
     binding: AccountBinding,
     credential: Signed,
     holder_seed: Secret,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SingleUseCredentialFile {
+    version: u8,
+    attempt: String,
+    binding: AccountBinding,
+    credential: Signed,
 }
 
 #[derive(Serialize)]
@@ -366,7 +378,9 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
                 }
             }
         }
-        "prepare-server" => output(&prepare_server(input()?, directory, None)?),
+        "prepare-server" => output(&prepare_server(input()?, directory, None, |seed| {
+            holder_key(&seed)
+        })?),
         "relay-admission-begin" => {
             output(&super::relay_admission::ProvisionedAdmission::load(directory)?.begin()?)
         }
@@ -526,13 +540,74 @@ pub fn provision(
         credential: file.credential,
         name,
         relay_access,
-        holder_seed: file.holder_seed,
+        holder: file.holder_seed,
     };
     output(&prepare_server(
         provisioning,
         directory,
         Some(CredentialMode::Reusable),
+        |seed| holder_key(&seed),
     )?)
+}
+
+pub fn provision_single_use(
+    directory: &Path,
+    pinned_anchor: String,
+    name: String,
+    relay_access: bool,
+) -> Result<()> {
+    let file: SingleUseCredentialFile = input()?;
+    if file.version != SINGLE_USE_CREDENTIAL_VERSION {
+        return Err(Error::InvalidArtifact);
+    }
+    let provisioning = ProvisioningInput {
+        binding: file.binding,
+        pinned_anchor,
+        credential: file.credential,
+        name,
+        relay_access,
+        holder: single_use_holder_path(directory, &file.attempt)?,
+    };
+    output(&prepare_server(
+        provisioning,
+        directory,
+        Some(CredentialMode::SingleUse),
+        |path| {
+            match validate_state_directory(directory).and_then(|()| signing_key(&path, false)) {
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    Err(Error::SingleUseHolderUnavailable)
+                }
+                result => result,
+            }
+        },
+    )?)
+}
+
+fn single_use_holder_path(directory: &Path, attempt: &str) -> Result<PathBuf> {
+    if !valid_id(attempt, 32) {
+        return Err(Error::InvalidArtifact);
+    }
+    Ok(directory.join(format!("single-use-holder-{attempt}.key")))
+}
+
+pub fn single_use_holder(directory: &Path, attempt_uuid: &str) -> Result<()> {
+    let bytes = attempt_uuid.as_bytes();
+    if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&index| bytes[index] != b'-') {
+        return Err(Error::InvalidArtifact);
+    }
+    let attempt = attempt_uuid.replace('-', "").to_ascii_lowercase();
+    let path = single_use_holder_path(directory, &attempt)?;
+    prepare_state_directory(directory)?;
+    let key = match signing_key(&path, false) {
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            if exists(&directory.join("prepared-server.json"))? {
+                return Err(Error::IdentityConflict);
+            }
+            signing_key(&path, true)?
+        }
+        result => result?,
+    };
+    output(&SigningIdentity::from_key(&key))
 }
 
 fn export_deployment_credential(
@@ -661,10 +736,11 @@ fn install_binding(path: &Path, binding: &AccountBinding) -> Result<()> {
     }
 }
 
-fn prepare_server(
-    input: ProvisioningInput,
+fn prepare_server<Holder>(
+    input: ProvisioningInput<Holder>,
     directory: &Path,
     expected_mode: Option<CredentialMode>,
+    load_holder: impl FnOnce(Holder) -> Result<SigningKey>,
 ) -> Result<ProvisioningStatus> {
     if input.binding.anchor != input.pinned_anchor
         || AccountGenesis::anchor(&input.binding.genesis)? != input.pinned_anchor
@@ -674,11 +750,15 @@ fn prepare_server(
     let genesis: AccountGenesis = input.binding.genesis.read()?;
     let authority = genesis.authority.key()?;
     let credential = Credential::verify(&input.credential, &input.binding.anchor, &authority)?;
-    let holder = holder_key(&input.holder_seed)?;
-    if expected_mode.is_some_and(|mode| credential.mode != mode)
-        || SigningIdentity::from_key(&holder) != credential.holder
-    {
+    if expected_mode.is_some_and(|mode| credential.mode != mode) {
         return Err(Error::InvalidCredential);
+    }
+    let holder = load_holder(input.holder)?;
+    if SigningIdentity::from_key(&holder) != credential.holder {
+        return Err(match expected_mode {
+            Some(CredentialMode::SingleUse) => Error::SingleUseHolderUnavailable,
+            _ => Error::InvalidCredential,
+        });
     }
     EnrollmentRequest::validate_name(&input.name)?;
     let directory_exists = match validate_state_directory(directory) {
@@ -712,10 +792,14 @@ fn prepare_server(
         Err(error) => return Err(error),
     }
     let status = credential.status(now);
-    if status == CredentialStatus::Expired && expected_mode == Some(CredentialMode::Reusable) {
-        return Err(Error::DeploymentCredentialExpired);
+    if status == CredentialStatus::Expired {
+        return Err(match expected_mode {
+            Some(CredentialMode::SingleUse) => Error::SingleUseCredentialExpired,
+            Some(CredentialMode::Reusable) => Error::DeploymentCredentialExpired,
+            None => Error::FreshApprovalRequired,
+        });
     }
-    if now < credential.issued_at || status == CredentialStatus::Expired {
+    if now < credential.issued_at {
         return Err(Error::FreshApprovalRequired);
     }
     if !directory_exists {

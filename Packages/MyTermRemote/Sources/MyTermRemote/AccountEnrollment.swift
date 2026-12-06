@@ -11,6 +11,9 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
     case invalidCheckpoint
     case membershipCatchUpRequired
     case localAuthorityFailed
+    case singleUseCredentialInvalidLifetime
+    case singleUseCredentialNotYetValid(String)
+    case singleUseCredentialExpired(String)
     case deploymentDestinationExists
     case deploymentDestinationUnavailable
     case deploymentExportUncertain(String)
@@ -30,6 +33,10 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
         case .invalidCheckpoint: "MyTerm could not verify the order of the membership update."
         case .membershipCatchUpRequired: "Membership updates are still being applied. Try signing in again to continue."
         case .localAuthorityFailed: "The local MyTerm enrollment authority could not complete the request."
+        case .singleUseCredentialInvalidLifetime: "A single-use enrollment credential must last between 1 and 1,800 seconds."
+        case .singleUseCredentialNotYetValid(let id):
+            "Single-use enrollment credential \(id) is not valid yet. Check the clock and retry the same attempt."
+        case .singleUseCredentialExpired(let id): "Single-use enrollment credential \(id) expired. Start a new attempt for an unprepared server. If the server was already prepared, recover its saved presentation."
         case .deploymentDestinationExists:
             "A file already exists at that destination. No credential was issued. Choose a new filename."
         case .deploymentDestinationUnavailable:
@@ -243,6 +250,7 @@ public enum EnrollmentCredentialStatus: String, Codable, Sendable {
 
 public struct ServerEnrollmentCredential: AccountEnrollmentStatement, Equatable {
     public static let signingPurpose = "server-enrollment-credential"
+    static let maximumSingleUseLifetime: Int64 = 1_800
     public let account: String
     public let id: String
     public let creator: EnrollmentSigningIdentity
@@ -263,7 +271,7 @@ public struct ServerEnrollmentCredential: AccountEnrollmentStatement, Equatable 
 
     func validate() throws {
         guard id.isEnrollmentHex(byteCount: 32), issuedAt > 0, expiresAt > issuedAt,
-              mode == .reusable || expiresAt - issuedAt <= 1_800 else {
+              mode == .reusable || expiresAt - issuedAt <= Self.maximumSingleUseLifetime else {
             throw AccountEnrollmentError.invalidArtifact
         }
     }
