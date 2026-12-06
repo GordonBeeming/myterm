@@ -1334,10 +1334,14 @@ final class SceneModel {
             guard case .terminal(let visible) = path.last else { return false }
             return visible.id == id || (includesSecondary && secondaryTerminal?.id == id)
         }
-        traceAttach("screen disappeared", session: route.sessionID,
-                    "stillPresented=\(isCurrentlyPresented(route.id))")
-        if !isCurrentlyPresented(route.id) { await detach(route) }
-        if let secondary, !isCurrentlyPresented(secondary.id) { await detach(secondary) }
+        // Checked only once the lock is held. A return to this session can queue its attach
+        // first, and a check made before waiting would then detach the session now on screen.
+        await withWorkspaceVisibilityLock {
+            traceAttach("screen disappeared", session: route.sessionID,
+                        "stillPresented=\(isCurrentlyPresented(route.id))")
+            if !isCurrentlyPresented(route.id) { await detachLocked(route) }
+            if let secondary, !isCurrentlyPresented(secondary.id) { await detachLocked(secondary) }
+        }
     }
 
     func sendInput(_ data: Data, route: TerminalRoute) async {
