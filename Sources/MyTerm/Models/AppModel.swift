@@ -100,6 +100,17 @@ final class AppModel {
     /// Tabs whose finished turn the workspace row has already shown. The tab keeps its own marker;
     /// only the row stops counting it.
     var rowAcknowledgedFinishedTabs: Set<TabID> = []
+    /// The line a program last reported about its work through OSC 7501, for each tab.
+    /// Runtime only, for the same reason as `agentAttention`.
+    var agentStatusLines: [TabID: String] = [:]
+    /// What each tab's agent last reported, from hooks or OSC 7501, before reading quietens it.
+    /// OSC 7501 reports correct the tab only when they disagree with this.
+    var agentLastReportedActivity: [TabID: AgentActivity] = [:]
+    /// Tabs whose last state an OSC 7501 report filed before any hook said the same. The hook
+    /// that follows still records its session, but files no second notification.
+    var agentActivityFiledByStatus: Set<TabID> = []
+    /// When each tab's agent last changed state. Runtime only.
+    var agentLastChangeDates: [TabID: Date] = [:]
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
     /// Runtime only: it says what is running now, which is the one thing a saved handle cannot say.
     var liveAgentTabs: [TabID: String] = [:]
@@ -171,6 +182,8 @@ final class AppModel {
     @ObservationIgnored private var terminalActivity = TerminalActivity()
     @ObservationIgnored private let terminalActivityURL: URL
     var isSessionInboxPresented = false
+    /// The sidebar shows the inbox in place of the workspace list.
+    var isSidebarInboxShown = false
     var isTerminalSnippetsPresented = false {
         didSet {
             if isTerminalSnippetsPresented && !oldValue {
@@ -3208,13 +3221,18 @@ final class AppModel {
             report = accepted
             // Read before the report is recorded, which would show it.
             let turnMayBeActive = agentAttention[tabID] == .working || agentAttention[tabID] == .awaitingInput
-            recordAgentActivity(
-                report,
-                workspaceID: workspaceID,
-                tabGroupID: tabGroupID,
-                tabID: tabID,
-                isRestoration: isRestoration
-            )
+            let filedByStatus = agentActivityFiledByStatus.remove(tabID) != nil
+                && agentLastReportedActivity[tabID] == report.activity
+            agentLastReportedActivity[tabID] = report.activity
+            if !filedByStatus {
+                recordAgentActivity(
+                    report,
+                    workspaceID: workspaceID,
+                    tabGroupID: tabGroupID,
+                    tabID: tabID,
+                    isRestoration: isRestoration
+                )
+            }
             recordAgentSession(
                 report,
                 workspaceID: workspaceID,
@@ -3242,6 +3260,19 @@ final class AppModel {
                 recordAgentTitle(title, workspaceID: workspaceID, tabGroupID: tabGroupID,
                                  tabID: tabID, sessionID: sessionID)
             }
+        case .programStatus(let report):
+            if let agent = report.agentName,
+               let activity = report.correctedActivity(after: agentLastReportedActivity[tabID]) {
+                agentLastReportedActivity[tabID] = activity
+                agentActivityFiledByStatus.insert(tabID)
+                // Attention only: the report has no conversation ID, so session recovery stays with the hooks.
+                recordAgentActivity(AgentActivityReport(agent: agent, activity: activity),
+                                    workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+            }
+            let line = report.statusLine(replacing: agentStatusLines[tabID])
+            guard line != agentStatusLines[tabID] else { return }
+            agentStatusLines[tabID] = line
+            companionHost.workspaceDidChange()
         case .titleChanged(let title):
             recordAgentTitle(
                 title,

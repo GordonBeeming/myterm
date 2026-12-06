@@ -74,3 +74,46 @@ public struct SessionNavigationItem: Identifiable, Equatable, Sendable {
         }
     }
 }
+
+/// The status groups an inbox can show. An agent that asks a question is not working, so it
+/// is in Done, where its attention marker keeps it distinct.
+public enum SessionInboxSection: String, CaseIterable, Identifiable, Sendable {
+    case working
+    case done
+
+    public static let settingKey = "groupsInboxByStatus"
+    /// The Mac setting that shows the inbox in place of the workspace list.
+    public static let sidebarSettingKey = "showsInboxInSidebar"
+
+    public var id: Self { self }
+
+    public var title: String {
+        switch self {
+        case .working: "Working"
+        case .done: "Done"
+        }
+    }
+
+    public init(_ activity: AgentActivity?) {
+        self = activity == .working ? .working : .done
+    }
+
+    /// A short age for a row, such as "now", "4m", "2h" or "3d".
+    public static func age(since date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        switch seconds {
+        case ..<60: return "now"
+        case ..<3600: return "\(seconds / 60)m"
+        case ..<86400: return "\(seconds / 3600)h"
+        default: return "\(seconds / 86400)d"
+        }
+    }
+
+    /// Keeps the given order inside each group and leaves out empty groups.
+    public static func group(_ items: [SessionNavigationItem]) -> [(section: Self, items: [SessionNavigationItem])] {
+        allCases.compactMap { section in
+            let members = items.filter { Self($0.tab.agentActivity) == section }
+            return members.isEmpty ? nil : (section, members)
+        }
+    }
+}

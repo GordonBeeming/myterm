@@ -70,6 +70,8 @@ extension AppModel {
                                     isRunning: tab.terminalSession.flatMap { terminalSessions[$0.id]?.isRunning },
                                     agentActivity: agentAttention[tab.id],
                                     agentActivityDate: agentInbox.history.first { $0.tabID == tab.id }?.date,
+                                    agentStatusLine: agentStatusLines[tab.id],
+                                    agentLastChangeDate: agentLastChangeDates[tab.id],
                                     browserProfileStoreID: tab.browserSession?.profile?.persistentStoreID
                                 )
                             }

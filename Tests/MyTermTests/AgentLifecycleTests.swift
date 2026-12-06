@@ -1145,6 +1145,76 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.model.agentInbox.history.count, 1, "A later live completion remains a new event")
     }
 
+    func testClaudesStatusReportsCatchWhatTheHooksMiss() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, session: "a")
+        fixture.emit(.working, session: "a")
+
+        fixture.session.emit(.programStatus(ProgramStatusReport(state: .blocked, app: "claude-code", kind: "permission")))
+        XCTAssertEqual(fixture.model.agentAttention(forTab: fixture.tabID), .awaitingInput, "a permission prompt")
+
+        fixture.session.emit(.programStatus(ProgramStatusReport(state: .working, app: "claude-code", message: "Running tests")))
+        XCTAssertEqual(fixture.model.agentAttention(forTab: fixture.tabID), .working, "the prompt was answered")
+        XCTAssertEqual(fixture.model.agentStatusLines[fixture.tabID], "Running tests")
+        XCTAssertNotNil(fixture.model.agentLastChangeDates[fixture.tabID], "a working row has an age")
+
+        fixture.session.emit(.programStatus(ProgramStatusReport(state: .idle, app: "claude-code")))
+        XCTAssertNil(fixture.model.agentAttention(forTab: fixture.tabID), "an interrupted turn is not working")
+        XCTAssertNil(fixture.model.agentStatusLines[fixture.tabID])
+        XCTAssertEqual(fixture.savedSession?.sessionID, "a", "the conversation stays with the hooks")
+    }
+
+    func testStatusReportsAgreeingWithHooksFileNothingTwice() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.working, session: "a")
+        fixture.emit(.finished, session: "a")
+        let filed = fixture.model.agentInbox.history.count
+
+        fixture.session.emit(.programStatus(ProgramStatusReport(state: .done, app: "claude-code", message: "Tests pass")))
+        XCTAssertEqual(fixture.model.agentInbox.history.count, filed, "the hook already filed this turn")
+        XCTAssertEqual(fixture.model.agentAttention(forTab: fixture.tabID), .finished)
+    }
+
+    func testAHookAfterAStatusReportFilesNothingTwice() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.working, session: "a")
+        let filed = fixture.model.agentInbox.history.count
+
+        fixture.session.emit(.programStatus(ProgramStatusReport(state: .done, app: "claude-code")))
+        XCTAssertEqual(fixture.model.agentInbox.history.count, filed + 1, "the report files the turn")
+        fixture.emit(.finished, session: "a")
+        XCTAssertEqual(fixture.model.agentInbox.history.count, filed + 1, "the hook for the same turn files nothing")
+        XCTAssertEqual(fixture.savedSession?.sessionID, "a", "the hook still records its conversation")
+
+        fixture.emit(.working, session: "a")
+        fixture.emit(.finished, session: "a")
+        XCTAssertEqual(fixture.model.agentInbox.history.count, filed + 2, "the next turn files again")
+    }
+
+    func testTheInboxButtonSwitchesTheSidebarOnlyWhenTheSettingIsOn() throws {
+        let model = try makeFixture(isActive: true).model
+        model.showSessionInbox(inSidebar: false)
+        XCTAssertTrue(model.isSessionInboxPresented, "without the setting the inbox is a sheet")
+        XCTAssertFalse(model.isSidebarInboxShown)
+
+        model.isSessionInboxPresented = false
+        model.isSidebarVisible = false
+        model.showSessionInbox(inSidebar: true)
+        XCTAssertTrue(model.isSidebarInboxShown)
+        XCTAssertTrue(model.isSidebarVisible, "a hidden sidebar opens to show the inbox")
+        XCTAssertFalse(model.isSessionInboxPresented)
+
+        model.showSessionInbox(inSidebar: true)
+        XCTAssertFalse(model.isSidebarInboxShown, "the button switches back to the workspaces")
+    }
+
+    func testAResumedConversationIsNotNewlyFinished() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.emit(.programStatus(ProgramStatusReport(state: .done, app: "claude-code")))
+        XCTAssertNil(fixture.model.agentAttention(forTab: fixture.tabID))
+        XCTAssertTrue(fixture.model.agentInbox.history.isEmpty)
+    }
+
     // MARK: - Fixture
 
     @MainActor

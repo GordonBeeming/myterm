@@ -1,4 +1,5 @@
 import AppKit
+import MyTermCore
 import SwiftTerm
 import XCTest
 @testable import MyTermPlatform
@@ -417,6 +418,39 @@ final class TerminalSessionConfigurationTests: XCTestCase {
         view.apply(runtimeConfiguration: TerminalRuntimeConfiguration())
         XCTAssertEqual(view.nativeForegroundColor, .textColor)
         XCTAssertEqual(view.nativeBackgroundColor, .textBackgroundColor)
+    }
+
+    @MainActor
+    func testProgramStatusIsIgnoredWhileTheSettingIsOff() {
+        let key = ProgramStatusReport.settingKey
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        let view = MyTermLocalProcessTerminalView(frame: .zero)
+        var sent: [Data] = []
+        var reports: [ProgramStatusReport] = []
+        var explicitProbes = 0
+        view.onPersistentInput = { sent.append($0) }
+        view.onProgramStatus = { reports.append($0) }
+        view.onProgramStatusProbe = { explicitProbes += 1 }
+        let probe = "\u{1B}]7501;?\u{1B}\\"
+        let report = "\u{1B}]7501;state=working:app=claude-code\u{1B}\\"
+
+        UserDefaults.standard.set(false, forKey: key)
+        view.feed(text: probe + report)
+        XCTAssertTrue(sent.isEmpty, "no probe answer with the setting off")
+        XCTAssertTrue(reports.isEmpty, "an unsolicited report is not read with the setting off")
+
+        UserDefaults.standard.set(true, forKey: key)
+        view.feed(text: probe + report)
+        XCTAssertEqual(sent, [Data(ProgramStatusReport.probeReply.utf8)])
+        XCTAssertEqual(reports.map(\.state), [.working])
+        XCTAssertEqual(explicitProbes, 0)
+
+        // A checkpoint-backed view sends no automatic replies, so the session answers instead.
+        view.sendsTerminalResponses = false
+        view.feed(text: probe)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(explicitProbes, 1)
     }
 
     @MainActor

@@ -67,6 +67,7 @@ extension AppModel {
             return
         }
         setIfChanged(\.agentAttention, forTab: tabID, to: isInFrontOfUser ? shown.flatMap(\.afterReading) : shown)
+        agentLastChangeDates[tabID] = Date()
         if let sessionID = store.workspaces
             .first(where: { $0.id == workspaceID })?
             .tab(groupID: tabGroupID, tabID: tabID)?
@@ -131,6 +132,23 @@ extension AppModel {
         updateAgentInbox { $0.markRead(tabID: tabID) }
         setIfChanged(\.agentAttention, forTab: tabID, to: nil)
         if rowAcknowledgedFinishedTabs.contains(tabID) { rowAcknowledgedFinishedTabs.remove(tabID) }
+        setIfChanged(\.agentStatusLines, forTab: tabID, to: nil)
+        setIfChanged(\.agentLastReportedActivity, forTab: tabID, to: nil)
+        setIfChanged(\.agentLastChangeDates, forTab: tabID, to: nil)
+        if agentActivityFiledByStatus.contains(tabID) { agentActivityFiledByStatus.remove(tabID) }
+    }
+
+    /// The inbox button and its shortcut. With the sidebar setting on, the sidebar switches between
+    /// the workspace list and the inbox; otherwise the inbox opens as a sheet.
+    func showSessionInbox(
+        inSidebar: Bool = UserDefaults.standard.bool(forKey: SessionInboxSection.sidebarSettingKey)
+    ) {
+        guard inSidebar else {
+            isSessionInboxPresented = true
+            return
+        }
+        isSidebarInboxShown.toggle()
+        if isSidebarInboxShown { isSidebarVisible = true }
     }
 
     /// Brings a tab forward, for a banner the user clicked.
