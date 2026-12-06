@@ -27,6 +27,8 @@ async function scheduledStorageCleanup(operation: Promise<void>) {
 
 export default {
   async scheduled(controller, env) {
+    // Old triggers can still deliver events while their removal propagates.
+    if ("RELAY_RESTORE_GENERATION" in env) return;
     const startedAt = Date.now();
     const config = configuration(env);
     const backup = backupConfigured(env);

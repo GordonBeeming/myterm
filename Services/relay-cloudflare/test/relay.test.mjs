@@ -2335,6 +2335,51 @@ test("the hourly trigger publishes an archive while authenticated relay sockets 
   socket.close();
 });
 
+test("queued cron and backup alarms leave an isolated restore target alone", async () => {
+  const generation = "a".repeat(64);
+  const relay = fixture({
+    RELAY_RESTORE_GENERATION: generation, RELAY_LIFECYCLE_MODE: "enforce", RELAY_BACKUP_RETENTION_DAYS: "30",
+    RELAY_BACKUP_WRAPPING_KEY: Buffer.alloc(32, 7).toString("base64url"),
+  }, passkeyRateLimits, {
+    modules: [
+      { type: "ESModule", path: "test/restore-scheduled-wrapper.js", contents: `
+        import worker, { AccountRouter, RelayBackupJob } from "../dist/index.js";
+        export default worker;
+        export { AccountRouter };
+        export class RestoreBackupProbe extends RelayBackupJob {
+          kickoff() { throw new Error("Unexpected backup kickoff"); }
+          maintenance() { throw new Error("Unexpected backup maintenance"); }
+          async invokeQueuedAlarm() {
+            await super.kickoff(Date.now());
+            await this.ctx.storage.deleteAlarm();
+            await super.alarm();
+            return await this.ctx.storage.getAlarm();
+          }
+        }
+      ` },
+      { type: "ESModule", path: "dist/index.js" },
+    ],
+    r2Buckets: { SECURITY_CONTROL: "restore-target-control", BACKUP_EXPORTS: "restore-target-exports", BACKUP_KEYS: "restore-target-keys" },
+    durableObjects: {
+      ACCOUNT_ROUTER: { className: "AccountRouter", useSQLite: true },
+      BACKUP_JOB: { className: "RestoreBackupProbe", useSQLite: true },
+    },
+  });
+  await migrate(relay);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  await db.prepare("INSERT INTO relay_restore_control VALUES (1, ?)").bind(generation).run();
+  await db.prepare("INSERT INTO passkey_challenges (challenge, purpose, expires_at) VALUES ('staged-cleanup', 'login', 1)").run();
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  await control.put("relay-restore-interlock/v1", JSON.stringify({ generation, state: "ready" }));
+  const worker = await relay.getWorker();
+  for (const cron of localManifest.triggers.crons) {
+    assert.equal((await worker.scheduled({ cron })).outcome, "ok");
+  }
+  assert.ok(await db.prepare("SELECT 1 FROM passkey_challenges WHERE challenge = 'staged-cleanup'").first());
+  const backup = (await relay.getDurableObjectNamespace("BACKUP_JOB")).getByName("hourly");
+  assert.equal(await backup.invokeQueuedAlarm(), null);
+});
+
 test("an owner-scoped D1 backup lease defers mutations while the relay continues forwarding ciphertext", async () => {
   const relay = fixture();
   await migrate(relay);

@@ -78,6 +78,8 @@ test("backup activation selects separate deployment buckets and a required wrapp
   const off = prepare(db);
   assert.deepEqual(off.r2_buckets.map(({ binding }) => binding), ["SECURITY_CONTROL"]);
   const on = prepare(db, ["--backup-retention-days", "30", "--lifecycle-mode", "enforce"]);
+  assert.deepEqual(on.triggers.crons, ["* * * * *", "0 * * * *"]);
+  assert.equal(on.vars.RELAY_RESTORE_GENERATION, undefined);
   assert.equal(on.vars.RELAY_BACKUP_RETENTION_DAYS, "30");
   assert.equal(on.secrets.required.includes("RELAY_BACKUP_WRAPPING_KEY"), true);
   assert.equal(on.vars.RELAY_BACKUP_WRAPPING_KEY, undefined);
@@ -86,7 +88,7 @@ test("backup activation selects separate deployment buckets and a required wrapp
   assert.throws(() => prepare(db, ["--backup-retention-days", "31"]));
 });
 
-test("a restore target and its private driver have independent names and no public routes", t => {
+test("a restore target has no active cron triggers or public routes", t => {
   const suffix = randomBytes(5).toString("hex");
   const logical = "source-relay-" + suffix;
   const target = "restore-target-" + suffix;
@@ -103,6 +105,7 @@ test("a restore target and its private driver have independent names and no publ
   const targetManifest = JSON.parse(readFileSync(targetPath, "utf8"));
   const driverManifest = JSON.parse(readFileSync(driverPath, "utf8"));
   assert.deepEqual(targetManifest.routes, []);
+  assert.deepEqual(targetManifest.triggers, { crons: [] });
   assert.equal(targetManifest.workers_dev, false);
   assert.deepEqual(driverManifest.routes, []);
   assert.equal(driverManifest.workers_dev, false);

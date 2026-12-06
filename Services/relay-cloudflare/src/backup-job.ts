@@ -131,7 +131,7 @@ export class RelayBackupJob extends DurableObject<Env> {
   }
 
   override async alarm() {
-    if (this.running) return;
+    if ("RELAY_RESTORE_GENERATION" in this.env || this.running) return;
     const hour = this.ctx.storage.kv.get<number>(jobKey);
     if (hour === undefined) return;
     this.running = true;

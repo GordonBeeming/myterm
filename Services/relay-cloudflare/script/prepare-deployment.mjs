@@ -109,6 +109,7 @@ async function main() {
     account_id: accountId,
     name: targetName ?? workerName,
     routes: targetName ? [] : [{ pattern: identity.rpId, custom_domain: true }],
+    triggers: targetName ? { crons: [] } : local.triggers,
     ratelimits: local.ratelimits.flatMap((binding, index) => {
       if (binding.name === "RELAY_CAPABILITIES_TELEMETRY_RATE") {
         return endpoint ? [{ ...binding, namespace_id: String(rateNamespace + (1n << 50n)) }] : [];
