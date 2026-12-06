@@ -88,6 +88,7 @@ for (const leased of [false, true]) test(
               get: (...args) => env.SECURITY_CONTROL.get(...args),
               list: (...args) => env.SECURITY_CONTROL.list(...args),
               put: (...args) => env.SECURITY_CONTROL.put(...args),
+              delete: (...args) => env.SECURITY_CONTROL.delete(...args),
             } });
           }
         }
