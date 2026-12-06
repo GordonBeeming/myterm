@@ -9,6 +9,7 @@ import {
   type WebAuthnCredential,
 } from "@simplewebauthn/server";
 import type { Configuration } from "./config";
+import { accountDeletion } from "./account-suppression";
 import { base64Url, canonicalBase64, fromBase64Url, randomToken, sha256, utf8 } from "./crypto";
 import { bearer, error, json, readJson } from "./http";
 import { exchangePasskeyCode, nativeAuthorization } from "./passkey-authorization";
@@ -51,10 +52,11 @@ export async function pruneExpiredAuthentication(db: D1Database, cutoff: number)
 export async function loginSession(env: Env, request: Request): Promise<Identity | null> {
   const secret = bearer(request);
   if (!canonicalBase64(secret, 32)) return null;
-  return env.ACCOUNT_DB.prepare(
+  const account = await env.ACCOUNT_DB.prepare(
     "SELECT accounts.id, accounts.role FROM login_sessions JOIN accounts ON accounts.id = login_sessions.account_id " +
     "WHERE token_hash = ? AND expires_at > ?",
   ).bind(await sha256(utf8(secret)), Date.now()).first<Identity>();
+  return account?.role === "personal" && await accountDeletion(env.SECURITY_CONTROL, account.id) ? null : account;
 }
 
 function validCredential(value: unknown): value is Record<string, unknown> & { id: string; response: Record<string, unknown> } {
@@ -259,16 +261,18 @@ async function authenticatedPasskey(
   ).bind(credentialResponse.id).first<Passkey>();
   if (!passkey || passkey.user_handle !== credentialResponse.response.userHandle ||
       (accountId !== undefined && (passkey.id !== accountId || passkey.role !== "personal"))) return undefined;
+  let result;
   try {
-    const result = await verifyAuthenticationResponse({
+    result = await verifyAuthenticationResponse({
       response: credentialResponse, expectedChallenge: challenge, expectedOrigin: config.origin,
       expectedRPID: config.rpId, requireUserVerification: true,
       credential: { id: passkey.credential_id, publicKey: new Uint8Array(passkey.public_key), counter: passkey.counter },
     });
-    if (result.verified) return { passkey, newCounter: result.authenticationInfo.newCounter };
   } catch {
     return undefined;
   }
+  if (!result.verified || (passkey.role === "personal" && await accountDeletion(env.SECURITY_CONTROL, passkey.id))) return undefined;
+  return { passkey, newCounter: result.authenticationInfo.newCounter };
 }
 
 export function sourceMovePasskeyOptions(env: Env, challenge: string, timeout: number) {

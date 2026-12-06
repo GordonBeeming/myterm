@@ -60,13 +60,19 @@ function inboxFixture(gate, overrides) {
             async function gated(method, key, ...args) {
               const gate = await env.INBOX_TEST_GATE.fetch("http://inbox.test/" + method, { method: "POST", body: key });
               if (!gate.ok) throw new Error("Test storage failure");
-              return env.SECURITY_CONTROL[method](key, ...args);
+              const result = await env.SECURITY_CONTROL[method](key, ...args);
+              if (gate.status === 208) throw new Error("Test storage reply lost after commit");
+              return result;
             }
             super(state, { ...env, SECURITY_CONTROL: {
               get: (...args) => gated("get", ...args),
               head: (...args) => gated("head", ...args),
               put: (...args) => gated("put", ...args),
             } });
+            this.testStorage = state.storage;
+          }
+          restoreLegacyEndpoint(endpointId) {
+            this.testStorage.sql.exec("UPDATE endpoints SET relay_enabled = 1 WHERE id = ?", endpointId);
           }
         }
       ` },
@@ -135,6 +141,7 @@ test("managed D1 restore pauses routing and rejects a database from an older gen
   assert.equal(await control.put(marker, JSON.stringify({ generation: "b".repeat(64), state: "paused" }),
     { onlyIf: { etagMatches: paused.etag } }), null);
   assert.equal((await ready()).status, 200);
+  assert.equal((await action(relay, origin, accountId, anchor, endpoint, "connect")).status, 200);
   await db.prepare("DELETE FROM relay_restore_control").run();
   assert.equal((await ready()).status, 503);
   await db.prepare("INSERT INTO relay_restore_control VALUES (1, ?)").bind(generation).run();
@@ -625,6 +632,88 @@ async function registerUser(relay, bootstrap) {
   assert.equal(response.status, 201);
   return response.json();
 }
+
+test("deletion evidence blocks verified requests without exposing the ledger to invalid proofs", async () => {
+  const relay = fixture();
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const base = "/v1/accounts/" + accountId;
+  const client = new Endpoint();
+  const anchor = newAnchor();
+  assert.equal((await action(relay, origin, accountId, anchor, client, "genesis", {
+    anchor, signingKey: client.publicKey,
+  }, session)).status, 201);
+  const headers = { Authorization: "Bearer " + session };
+  assert.equal((await post(relay, base + "/deletion", {}, headers)).status, 404);
+  const request = await post(relay, base + "/endpoint-challenge", { endpointId: client.id, purpose: "connect" });
+  assert.equal(request.status, 200);
+  const { nonce } = await request.json();
+  const payload = JSON.stringify({ endpointId: client.id });
+  const connectProof = (signature) => relay.dispatchFetch(origin + base + "/actions/connect", {
+    method: "POST", headers: { "Content-Type": "application/json", "MyTerm-Nonce": nonce, "MyTerm-Signature": signature },
+    body: payload,
+  });
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const key = "relay-suppression/deletion/v1/" + accountId;
+  await control.put(key, "malformed");
+  const unknown = await post(relay, base + "/endpoint-challenge", { endpointId: newAnchor(), purpose: "connect" });
+  assert.equal(unknown.status, 401);
+  const invalid = await connectProof(Buffer.alloc(64).toString("base64url"));
+  assert.deepEqual(await invalid.json(), { error: "endpoint_proof_invalid" });
+
+  await control.put(key, "", {
+    customMetadata: { action: "delete", epoch: "1", timestamp: String(Date.now()) },
+  });
+  assert.equal((await connectProof(client.signature(origin, anchor, "connect", nonce, payload))).status, 401);
+  const previousSession = await post(relay, base + "/endpoint-challenge", { endpointId: client.id, purpose: "genesis" }, headers);
+  assert.equal(previousSession.status, 403);
+});
+
+test("revocation fails without a ledger write and survives an older router", async () => {
+  let storageFault = 503;
+  const relay = inboxFixture(async request => {
+    const key = await request.text();
+    const revocationWrite = new URL(request.url).pathname === "/put" && key.startsWith("relay-suppression/revocation/");
+    return new Response(null, { status: revocationWrite ? storageFault : 204 });
+  });
+  await migrate(relay);
+  const { accountId, session } = await registerUser(relay);
+  const founder = new Endpoint();
+  const client = new Endpoint();
+  const server = new Endpoint();
+  const anchor = newAnchor();
+  const signed = (purpose, fields, token) => action(relay, origin, accountId, anchor, founder, purpose, fields, token);
+  const challenge = () => post(relay, "/v1/accounts/" + accountId + "/endpoint-challenge", {
+    endpointId: client.id, purpose: "connect",
+  });
+  assert.equal((await signed("genesis", { anchor, signingKey: founder.publicKey }, session)).status, 201);
+  assert.equal((await signed("admit", {
+    targetEndpointId: client.id, signingKey: client.publicKey, kind: "client", relayEnabled: true,
+  })).status, 201);
+  assert.equal((await signed("admit", {
+    targetEndpointId: server.id, signingKey: server.publicKey, kind: "server", relayEnabled: true,
+  })).status, 201);
+  assert.equal((await action(relay, origin, accountId, anchor, client, "inbox-enqueue", {
+    targetEndpointId: server.id, operationId: randomBytes(16).toString("base64url"),
+    expiresAt: Date.now() + 60_000, ciphertext: "AQ",
+  })).status, 201);
+  const clientSocket = await connect(relay, origin, accountId, anchor, client);
+  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 503);
+  assert.equal((await challenge()).status, 200);
+
+  storageFault = 208;
+  const closed = nextWebSocketEvent(clientSocket, "close", 3000);
+  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 200);
+  assert.equal((await closed).code, 4403);
+  assert.equal((await challenge()).status, 401);
+  storageFault = 204;
+  assert.equal((await signed("revoke", { targetEndpointId: client.id })).status, 200);
+  const router = (await relay.getDurableObjectNamespace("ACCOUNT_ROUTER")).getByName(accountId);
+  await router.restoreLegacyEndpoint(client.id);
+  const inbox = await action(relay, origin, accountId, anchor, server, "inbox-list");
+  assert.deepEqual(await inbox.json(), { operations: [], next: null });
+  assert.equal((await challenge()).status, 401);
+});
 
 test("approval rendezvous completes real native PAKE, private TLS, and canonical admission", {
   skip: !process.env.MYTERM_APPROVAL_SWIFT_PACKAGE || !process.env.MYTERM_ENROLLMENT_RUST_BINARY,

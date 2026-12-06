@@ -1,4 +1,5 @@
 import { maxInboxRequestBytes, maxStateRequestBytes } from "./account-storage";
+import { accountDeletion } from "./account-suppression";
 import { loginSession } from "./accounts";
 import { approvalRequestLimit } from "./approval-rendezvous";
 import { maxRoutingRemovalRequestBytes } from "./canonical-routing";
@@ -75,6 +76,7 @@ export async function accountRoute(
     if (!await personalAccountExists(env, accountId)) return error(404, "account_not_found");
     const { suspended } = await readJson(request);
     if (typeof suspended !== "boolean") return error(400, "invalid_suspension");
+    if (await accountDeletion(env.SECURITY_CONTROL, accountId)) return error(401, "account_deleted");
     return env.ACCOUNT_ROUTER.getByName(accountId).suspend(suspended);
   }
 

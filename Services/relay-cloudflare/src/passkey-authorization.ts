@@ -1,4 +1,5 @@
 import { base64Url, canonicalBase64, randomToken, sha256, utf8 } from "./crypto";
+import { accountDeletion } from "./account-suppression";
 import { error, json, RelayRequestError } from "./http";
 
 const redirectUris = new Set([
@@ -59,5 +60,6 @@ export async function exchangePasskeyCode(
     ).bind(codeHash, sessionHash),
   ]);
   const accountId = records[1]?.results[0]?.account_id;
-  return accountId ? json({ accountId, session, expiresAt }) : error(401, "invalid_authorization_code");
+  return accountId && !await accountDeletion(env.SECURITY_CONTROL, accountId)
+    ? json({ accountId, session, expiresAt }) : error(401, "invalid_authorization_code");
 }

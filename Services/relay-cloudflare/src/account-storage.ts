@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { endpointRevocation } from "./account-suppression";
 import { canWriteUnderLease, usesWriteLeases, witnessedWritePredicate, type WitnessedWriteLease } from "./account-write-leases";
 import { canonicalBase64 } from "./crypto";
 import { endpointId } from "./endpoint-proof";
@@ -252,9 +253,13 @@ export async function listOperations(
   ).bind(accountId, actorId, now, afterIssuer, afterOperation, inboxPageSize + 1).all<PendingOperation>();
   const page = result.results.slice(0, inboxPageSize);
   guard();
-  const lookups = await Promise.allSettled(page.map(async (row) => ({
-    row, acknowledged: !!await control.head(acknowledgmentKey(accountId, row.issuer_id, row.operation_id)),
-  })));
+  const lookups = await Promise.allSettled(page.map(async (row) => {
+    const [acknowledged, revoked] = await Promise.all([
+      control.head(acknowledgmentKey(accountId, row.issuer_id, row.operation_id)),
+      endpointRevocation(control, accountId, row.issuer_id),
+    ]);
+    return { row, acknowledged: !!acknowledged, revoked: !!revoked };
+  }));
   const checked = lookups.map((lookup) => {
     if (lookup.status === "rejected") throw lookup.reason;
     return lookup.value;
@@ -272,8 +277,8 @@ export async function listOperations(
   const last = page.at(-1);
   return () => {
     const now = Date.now();
-    const operations = checked.filter(({ row, acknowledged }) =>
-      !acknowledged && row.expires_at > now && isIssuer(row.issuer_id),
+    const operations = checked.filter(({ row, acknowledged, revoked }) =>
+      !acknowledged && !revoked && row.expires_at > now && isIssuer(row.issuer_id),
     ).map(({ row }) => ({
       operationId: row.operation_id, issuerEndpointId: row.issuer_id, expiresAt: row.expires_at, ciphertext: row.ciphertext,
     }));
