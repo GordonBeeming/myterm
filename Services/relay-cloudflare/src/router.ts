@@ -472,6 +472,8 @@ export class AccountRouter extends DurableObject<Env> {
       await abortSourceFence(this.env.ACCOUNT_DB, accountId, binding);
       const pending = this.ctx.storage.kv.get<SourceMoveState>(sourceMoveStepUp);
       if (pending && sourceMoveMatches(binding, pending)) this.ctx.storage.kv.delete(sourceMoveStepUp);
+      const removal = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+      if (removal && this.routingRemovalPageCanResume(removal, this.state())) await this.scheduleRoutingRemovalRetry();
       return json({ requestId: binding.requestId, aborted: true });
     });
   }
@@ -1054,18 +1056,14 @@ export class AccountRouter extends DurableObject<Env> {
     });
   }
 
-  private async resumeRoutingRemovalPage(accountId: string, page: RoutingRemovalPage): Promise<void> {
-    const state = this.state();
-    const projection = this.routingProjection();
+  private routingRemovalPageCanResume(page: RoutingRemovalPage, state: State): boolean {
+    if (state.anchor !== page.account || !this.usable(state, Date.now())) return false;
     const location = this.expectedRoutingLocation();
-    if (state.anchor !== page.account || !this.usable(state, Date.now()) ||
-        (location && (location.digest !== page.locationDigest || location.sequence !== page.locationSequence)) ||
-        (projection ? (projection.location_digest !== page.locationDigest || projection.location_sequence !== page.locationSequence ||
-          projection.sequence !== page.after.sequence || projection.digest !== page.after.digest) :
-          (page.after.sequence !== 0 || page.after.digest !== page.account)) ||
-        !await this.activatedLocationAvailable() || await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId) ||
-        await sourceFence(this.env.ACCOUNT_DB, accountId)) return;
-    await this.applyRoutingRemovalPage(accountId, page);
+    if (location && (location.digest !== page.locationDigest || location.sequence !== page.locationSequence)) return false;
+    const projection = this.routingProjection();
+    return projection ? projection.location_digest === page.locationDigest && projection.location_sequence === page.locationSequence &&
+      projection.sequence === page.after.sequence && projection.digest === page.after.digest :
+      page.after.sequence === 0 && page.after.digest === page.account;
   }
 
   private scheduleRoutingRemovalRetry(): Promise<void> {
@@ -1227,6 +1225,11 @@ export class AccountRouter extends DurableObject<Env> {
       if (suspended) {
         await this.ctx.storage.delete("endpoint-challenge-key");
         this.challengeKey = undefined;
+      } else {
+        const pending = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+        if (pending && this.routingRemovalPageCanResume(pending, { ...this.state(), suspended: 0 })) {
+          await this.scheduleRoutingRemovalRetry();
+        }
       }
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("UPDATE account_state SET suspended = ? WHERE singleton = 1", Number(suspended));
@@ -1493,7 +1496,8 @@ export class AccountRouter extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.serialize(async () => {
-      const pending = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+      const page = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
+      const pending = page && this.routingRemovalPageCanResume(page, this.state()) ? page : undefined;
       if (!await readyRestoreGate(this.leaseStore())) {
         this.sql.exec("DELETE FROM connect_tickets");
         this.closeSockets(this.ctx.getWebSockets(), "relay restore paused");
@@ -1521,11 +1525,15 @@ export class AccountRouter extends DurableObject<Env> {
         return;
       }
       if (await purgeMoveReservationPartition(this.ctx.storage, now)) return;
+      let retryRoutingRemoval = false;
       if (pending && accountId && uuid.test(accountId)) {
-        await this.scheduleRoutingRemovalRetry();
         try {
-          await this.resumeRoutingRemovalPage(accountId, pending);
+          if (!await sourceMoveRetired(this.env.SECURITY_CONTROL, accountId) && !await sourceFence(this.env.ACCOUNT_DB, accountId)) {
+            if (await this.activatedLocationAvailable()) await this.applyRoutingRemovalPage(accountId, pending);
+            else retryRoutingRemoval = true;
+          }
         } catch {
+          retryRoutingRemoval = true;
           console.error(JSON.stringify({ event: "relay_routing_removal_retry_failed" }));
         }
       }
@@ -1535,8 +1543,7 @@ export class AccountRouter extends DurableObject<Env> {
         this.closeSockets(this.ctx.getWebSockets(), "relay access expired");
         return;
       }
-      const pendingRetry = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
-      let next = pendingRetry ? Math.min(deadline, Date.now() + routingRemovalRetryDelay) : deadline;
+      let next = retryRoutingRemoval ? Math.min(deadline, Date.now() + routingRemovalRetryDelay) : deadline;
       for (const socket of sockets) {
         if (socket.readyState !== WebSocket.OPEN) continue;
         const frame: Socket = socket.deserializeAttachment();

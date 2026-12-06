@@ -75,10 +75,12 @@ function inboxFixture(gate, overrides) {
             this.testStorage.sql.exec("UPDATE endpoints SET relay_enabled = 1 WHERE id = ?", endpointId);
           }
           async runRoutingRecoveryAlarm() {
-            if (await this.testStorage.getAlarm() === null) throw new Error("Missing routing recovery alarm");
+            const scheduled = await this.testStorage.getAlarm();
+            if (scheduled === null) throw new Error("Missing routing recovery alarm");
             await this.testStorage.deleteAlarm();
             await super.alarm();
-            return this.testStorage.sql.exec("SELECT sequence, digest FROM canonical_routing_checkpoint").one();
+            const checkpoint = this.testStorage.sql.exec("SELECT sequence, digest FROM canonical_routing_checkpoint").one();
+            return JSON.stringify({ scheduled, checkpoint, nextAlarm: await this.testStorage.getAlarm() });
           }
         }
       ` },
@@ -1495,7 +1497,14 @@ test("an authenticated routing removal page can finish after revoking its only s
   assert.equal((await signed("canonical-route-removals", { genesis, location, page })).status, 401);
   assert.equal((await signed("connect")).status, 401);
   const router = (await relay.getDurableObjectNamespace("ACCOUNT_ROUTER")).getByName(accountId);
-  assert.deepEqual(await router.runRoutingRecoveryAlarm(), through);
+  assert.equal((await router.suspend(true)).status, 200);
+  const paused = JSON.parse(await router.runRoutingRecoveryAlarm());
+  assert.deepEqual(paused.checkpoint, after);
+  assert.ok(paused.nextAlarm === null || paused.nextAlarm > Date.now() + 60_000);
+  assert.equal((await router.suspend(false)).status, 200);
+  const resumed = JSON.parse(await router.runRoutingRecoveryAlarm());
+  assert.ok(resumed.scheduled <= Date.now() + 35_000);
+  assert.deepEqual(resumed.checkpoint, through);
   assert.equal((await signed("connect")).status, 401);
   const control = await relay.getR2Bucket("SECURITY_CONTROL");
   assert.ok(await control.head("relay-suppression/routing-removal/v1/" + accountId + "/" + removed.id));
