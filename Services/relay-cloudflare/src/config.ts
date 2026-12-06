@@ -44,3 +44,21 @@ export function configuration(env: Env) {
 }
 
 export type Configuration = NonNullable<ReturnType<typeof configuration>>;
+
+export function otlpLogsEndpoint(value: unknown, channel: string, relayHostname: string): string | null {
+  if (channel === "local" || relayHostname === "grafana.net" || relayHostname.endsWith(".grafana.net") ||
+      typeof value !== "string" || value.length > 256) return null;
+  const url = URL.parse(value);
+  if (!url || url.href !== value || url.protocol !== "https:" || url.username || url.password ||
+      url.port || url.search || url.hash) return null;
+  const grafanaCloud = /^otlp-gateway-[a-z0-9-]+(?:\.(?:aws|gcp|azure)-[a-z0-9-]+)?\.grafana\.net$/.test(url.hostname);
+  return grafanaCloud && url.pathname === "/otlp/v1/logs" ? value : null;
+}
+
+export function otlpEnvironment(channel: string, value: unknown) {
+  if (channel === "beta" && value === undefined) return "staging";
+  if (channel === "live" && value === undefined) return "production";
+  if (channel === "self-hosted" && (value === "test" || value === "development" ||
+      value === "staging" || value === "production")) return value;
+  return null;
+}

@@ -6,22 +6,31 @@ import { error, json, RelayRequestError } from "./http";
 import { accountRoute } from "./routes";
 import { readyRestoreGate } from "./restore-interlock";
 import { publishMoveIdentity } from "./move-reservation";
+import { reportCapabilities, reportCleanup } from "./telemetry";
 import { passkeyPage, passkeyScript, passkeyStyle, relayOperatorPage, relayOperatorScript, webAuthnScript }
   from "./passkey-page";
 export { AccountRouter } from "./router";
 
 export default {
   async scheduled(controller, env) {
-    if (!await readyRestoreGate({ db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL })) return;
+    const startedAt = Date.now();
+    const config = configuration(env);
+    if (!await readyRestoreGate({ db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL })) {
+      await reportCleanup(env, config, startedAt, "skipped");
+      return;
+    }
     const cutoff = Math.min(controller.scheduledTime, Date.now());
     const results = await Promise.allSettled([
       pruneExpiredAuthentication(env.ACCOUNT_DB, cutoff),
       pruneExpiredOperations(env.ACCOUNT_DB, cutoff),
     ]);
-    if (results.some(result => result.status === "rejected")) throw new Error("relay_cleanup_failed");
+    const failed = results.some(result => result.status === "rejected");
+    await reportCleanup(env, config, startedAt, failed ? "failure" : "success");
+    if (failed) throw new Error("relay_cleanup_failed");
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    const startedAt = Date.now();
     const config = configuration(env);
     if (!config) return error(503, "relay_configuration_invalid");
     const url = new URL(request.url);
@@ -29,11 +38,13 @@ export default {
     if (url.origin !== config.origin || (origin !== null && origin !== config.origin)) {
       return error(421, "relay_origin_mismatch");
     }
+    const capabilities = request.method === "GET" && url.pathname === "/v1/capabilities";
     const restore = await readyRestoreGate({ db: env.ACCOUNT_DB, control: env.SECURITY_CONTROL });
+    if (capabilities) ctx.waitUntil(reportCapabilities(env, config, startedAt, restore ? 200 : 503));
     if (!restore) {
       return error(503, "relay_restore_unavailable");
     }
-    if (request.method === "GET" && url.pathname === "/v1/capabilities") {
+    if (capabilities) {
       return json({ protocol: 1, schema: 10, revision: config.revision, channel: config.channel,
         features: ["passkeys", "native-passkey-pkce-v1", "approved-endpoint-relay-v1", "frame-flow-control-v1",
           "opaque-account-state-v1", "pending-operation-inbox-v1", "canonical-relay-routes-v1", "live-source-account-move-v1",

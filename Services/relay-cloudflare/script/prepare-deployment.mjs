@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { moveForwardingLifetime, relayIdentity } from "../src/config.ts";
+import { moveForwardingLifetime, otlpEnvironment, otlpLogsEndpoint, relayIdentity } from "../src/config.ts";
 
 async function main() {
   const { values } = parseArgs({
@@ -15,6 +15,8 @@ async function main() {
       name: { type: "string" },
       registration: { type: "string" },
       "forwarding-days": { type: "string" },
+      "otlp-logs-endpoint": { type: "string" },
+      "otlp-environment": { type: "string" },
     },
   });
   const { channel, origin, revision, name, registration, "account-id": accountId, "database-id": databaseId } = values;
@@ -34,6 +36,14 @@ async function main() {
   const mode = registration ?? (channel === "self-hosted" ? "invitation" : "public");
   const identity = relayIdentity(channel, origin ?? "", URL.parse(origin ?? "")?.hostname ?? "", mode, revision ?? "");
   if (!identity) throw new Error("Check the relay channel, HTTPS origin, registration mode and immutable revision.");
+
+  const requestedEndpoint = values["otlp-logs-endpoint"];
+  const requestedEnvironment = values["otlp-environment"];
+  const endpoint = otlpLogsEndpoint(requestedEndpoint, channel, identity.rpId);
+  if (requestedEndpoint !== undefined && (!endpoint || !otlpEnvironment(channel, requestedEnvironment))) {
+    throw new Error("Check the HTTPS OTLP logs endpoint and deployment environment.");
+  }
+  if (requestedEnvironment !== undefined && !endpoint) throw new Error("The OTLP environment requires a logs endpoint.");
 
   const requestedDays = values["forwarding-days"];
   if (requestedDays !== undefined && !/^[1-9][0-9]*$/.test(requestedDays)) {
@@ -65,6 +75,9 @@ async function main() {
     name: workerName,
     routes: [{ pattern: identity.rpId, custom_domain: true }],
     ratelimits: local.ratelimits.flatMap((binding, index) => {
+      if (binding.name === "RELAY_CAPABILITIES_TELEMETRY_RATE") {
+        return endpoint ? [{ ...binding, namespace_id: String(rateNamespace + (1n << 50n)) }] : [];
+      }
       const login = binding.name.startsWith("LOGIN_");
       if (!login && mode !== "public") return [];
       // Separate the login namespace range without renumbering existing registration counters.
@@ -78,7 +91,10 @@ async function main() {
       RELAY_REGISTRATION: identity.registration,
       RELAY_REVISION: identity.revision,
       RELAY_MOVE_FORWARDING_SECONDS: String(forwardingLifetime / 1000),
+      ...(endpoint ? { RELAY_OTLP_LOGS_ENDPOINT: endpoint } : {}),
+      ...(requestedEnvironment ? { RELAY_OTLP_ENVIRONMENT: requestedEnvironment } : {}),
     },
+    secrets: { required: [...local.secrets.required, ...(endpoint ? ["RELAY_OTLP_AUTHORIZATION"] : [])] },
     d1_databases: [{
       binding: "ACCOUNT_DB", database_name: workerName, database_id: databaseId,
       migrations_dir: resourcePath("migrations"),

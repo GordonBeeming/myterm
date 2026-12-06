@@ -96,6 +96,22 @@ During an authorized deployment check, verify that Cloudflare accepts the genera
 
 Check the deployed Worker's **Settings → Trigger Events → View events** for scheduled outcomes. Use the real-time log stream to inspect the sanitized `relay_auth_cleanup` event, which reports the deleted-row counts and flags full batches. Persistent invocation logs are disabled in the manifest. In the isolated acceptance database, verify that scheduled runs drain expired rows and leave active credentials usable. [Cloudflare Cron Trigger history](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events) [Cloudflare real-time logs](https://developers.cloudflare.com/workers/observability/logs/real-time-logs/)
 
+## Application telemetry
+
+Enable the Worker’s OTLP log exporter by adding `--otlp-logs-endpoint "$grafana_otlp_logs_endpoint"` when preparing the deployment manifest. Use the full HTTPS logs URL for the Grafana Cloud OTLP gateway. For a gateway base URL ending in `/otlp`, append `/v1/logs`. Keep that deployment’s write-only OTLP credential in the protected secrets configuration as `RELAY_OTLP_AUTHORIZATION`, with the HTTP header value in the form `Basic <encoded credential>`. Give QA and production separate credentials even when their gateway URLs match.
+
+The Worker takes `deployment.environment.name` from deployment configuration. Hosted beta uses `staging`, hosted live uses `production`, and the invitation-only self-hosted QA relay uses `--otlp-environment test`. A self-hosted operator who enables export must choose `test`, `development`, `staging` or `production`. Self-hosted relays have no destination by default.
+
+The exporter sends `relay.cleanup` for each scheduled cleanup invocation. A separate Cloudflare rate limit samples `relay.capabilities` at an approximate threshold of 10 observations per minute per location. Records contain the relay revision, elapsed time and a bounded outcome or status. Cloudflare observability stays disabled. Each export has a two-second timeout and one delivery attempt. Cleanup continues to report its own outcome if export fails.
+
+Use the environment stream label in Grafana after checking the stack’s OTLP label mapping. For example, this selector finds the QA cleanup records on the default mapping.
+
+```logql
+{service_name="myterm-relay", deployment_environment_name="test"} |= "relay.cleanup"
+```
+
+Run `npm run build && node --test test/telemetry.test.mjs test/deployment.test.mjs` for local Workerd verification against a synthetic collector. Hosted ingestion, access isolation, alert queries and email delivery still need provider acceptance.
+
 ## Native passkey sign-in
 
 Open `/auth/register` or `/auth/login` in an authentication session. Query parameters are `redirect_uri`, `state`, `code_challenge` and `code_challenge_method=S256`, using the MyTerm callback allowlist. Registration accepts a one-use invitation in the `bootstrap_token` fragment, or `invitation` as its alias. The callback includes an authorization `code` and the original `state`. After validating both, exchange with `POST /v1/passkeys/session` using `{code, codeVerifier, redirectUri}`. The response contains `{accountId, session, expiresAt}`. The code expires after 90 seconds and is redeemed atomically. `expiresAt` is milliseconds since the Unix epoch.
