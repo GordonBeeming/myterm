@@ -21,7 +21,8 @@ import { bearer, error, json, parseObject, RelayRequestError } from "./http";
 import { activatedMoveKey, movedLocationReady, unsealMovedLocation, type ActivationScope, type VerifiedActivation } from "./move-activation";
 import { vacantMoveStorage } from "./move-installation";
 import {
-  emptyPrivateMovePartition, hasMoveReservation, issueMoveReservation, privateMovePartition, purgeMoveReservationPartition, sourceMoveSigningKey, uuid, type MoveRequest,
+  emptyPrivateMovePartition, hasMoveReservation, issueMoveReservation, moveReservationCleanupAt, privateMovePartition,
+  purgeMoveReservationPartition, sourceMoveSigningKey, uuid, type MoveRequest,
 } from "./move-reservation";
 import {
   abortSourceFence, commitSourceFence, sourceFence, sourceFenceResponse, sourceMoveAborted, sourceMoveMatches,
@@ -61,6 +62,7 @@ const maxQueuedSuspensions = 4;
 const maxStorageRequests = 8;
 const storageRequestTimeout = 5_000;
 const routingRemovalRetryDelay = 30_000;
+const restoreAlarmRetryDelay = 30_000;
 const accountDeletionChallenge = "personal-account-deletion-challenge-v1";
 const pendingRoutingRemovalPage = "pending-routing-removal-page-v1";
 const sourceMoveStepUp = "source-move-step-up-v1";
@@ -419,6 +421,29 @@ export class AccountRouter extends DurableObject<Env> {
     for (const id of suppressed) this.applyEndpointRevocation(id, true);
     const next = deadline ?? retired?.forwardingExpiresAt;
     if (next) await this.ctx.storage.setAlarm(Math.min(next, Date.now() + 60_000));
+    if (await this.env.ACCOUNT_DB.prepare("SELECT 1 FROM backup_move_partitions WHERE account_id = ?").bind(accountId).first()) {
+      await this.movePartition(accountId).reconcileRestoredPrivateMove(accountId, generation);
+    }
+  }
+
+  async reconcileRestoredPrivateMove(accountId: string, generation: string): Promise<void> {
+    const env = this.env as Env & { RELAY_RESTORE_GENERATION?: string };
+    if (!uuid.test(accountId) || env.RELAY_RESTORE_GENERATION !== generation ||
+        !this.ctx.id.equals(this.env.ACCOUNT_ROUTER.idFromName(privateMovePartition(accountId)))) {
+      throw new RelayRequestError(503, "relay_restore_unavailable");
+    }
+    await this.serialize(async () => {
+      if (!await pausedRestoreGate(this.env.SECURITY_CONTROL, generation)) {
+        throw new RelayRequestError(503, "relay_restore_unavailable");
+      }
+      await this.purgePrivateMovePartition(accountId, Date.now());
+    });
+  }
+
+  private async purgePrivateMovePartition(accountId: string, now: number): Promise<void> {
+    if (await purgeMoveReservationPartition(this.ctx.storage, now) && emptyPrivateMovePartition(this.ctx.storage)) {
+      await this.env.ACCOUNT_DB.prepare("DELETE FROM backup_move_partitions WHERE account_id = ?").bind(accountId).run();
+    }
   }
 
   async maintainAccountLifecycle(accountId: string): Promise<void> {
@@ -1872,15 +1897,29 @@ export class AccountRouter extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.serialize(async () => {
+      const accountId = this.ctx.id.name;
+      const privatePrefix = privateMovePartition("");
+      const privateAccount = accountId?.startsWith(privatePrefix) ? accountId.slice(privatePrefix.length) : undefined;
+      const privateAccountId = privateAccount && uuid.test(privateAccount) ? privateAccount : undefined;
       const page = this.ctx.storage.kv.get<RoutingRemovalPage>(pendingRoutingRemovalPage);
       const pending = page && this.routingRemovalPageCanResume(page, this.state()) ? page : undefined;
       if (!await readyRestoreGate(this.leaseStore())) {
         this.sql.exec("DELETE FROM connect_tickets");
         this.closeSockets(this.ctx.getWebSockets(), "relay restore paused");
         if (pending) await this.scheduleRoutingRemovalRetry();
+        if (privateAccountId) {
+          const expiry = moveReservationCleanupAt(this.ctx.storage);
+          const now = Date.now();
+          if (expiry !== undefined) await this.ctx.storage.setAlarm(expiry > now ? expiry : now + restoreAlarmRetryDelay);
+          else if (emptyPrivateMovePartition(this.ctx.storage)) await this.ctx.storage.setAlarm(now + restoreAlarmRetryDelay);
+        }
         return;
       }
-      const accountId = this.ctx.id.name;
+      const now = Date.now();
+      if (privateAccountId) {
+        await this.purgePrivateMovePartition(privateAccountId, now);
+        return;
+      }
       const sockets = this.ctx.getWebSockets();
       if (accountId && uuid.test(accountId) && (pending || sockets.length > 0)) {
         const unavailable = await accountDeletion(this.env.SECURITY_CONTROL, accountId).catch(() => {
@@ -1894,20 +1933,11 @@ export class AccountRouter extends DurableObject<Env> {
           return;
         }
       }
-      const now = Date.now();
       if (hasMovedSource(this.ctx.storage)) {
         if (accountId && uuid.test(accountId) && lifecycleMode(this.env) === "enforce" &&
             await this.purgeExpiredSource(accountId, now)) return;
         const forwardingExpiry = scheduleForwardingCleanup(this.ctx.storage, now);
         if (forwardingExpiry !== null) await this.ctx.storage.setAlarm(forwardingExpiry);
-        return;
-      }
-      if (await purgeMoveReservationPartition(this.ctx.storage, now)) {
-        const prefix = privateMovePartition("");
-        const id = accountId?.startsWith(prefix) ? accountId.slice(prefix.length) : undefined;
-        if (id && uuid.test(id) && emptyPrivateMovePartition(this.ctx.storage)) {
-          await this.env.ACCOUNT_DB.prepare("DELETE FROM backup_move_partitions WHERE account_id = ?").bind(id).run();
-        }
         return;
       }
       if (accountId && uuid.test(accountId) && lifecycleMode(this.env)) {

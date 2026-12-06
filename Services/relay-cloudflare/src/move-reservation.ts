@@ -242,17 +242,25 @@ export function removeMoveReservation(storage: DurableObjectStorage, cancellatio
   });
 }
 
-function clearExpiredMoveReservation(storage: DurableObjectStorage, now: number): void {
+export function moveReservationCleanupAt(storage: DurableObjectStorage): number | undefined {
   const pending = storage.kv.get<Reservation>(reservationKey);
-  if (pending && now >= pending.expiresAt && storage.kv.get(movePreparedKey) === undefined &&
-      storage.kv.get(moveCommitKey) === undefined) removeMoveReservation(storage);
+  if (!pending || storage.kv.get(movePreparedKey) !== undefined || storage.kv.get(moveCommitKey) !== undefined) return undefined;
+  if (!Number.isSafeInteger(pending.expiresAt) || pending.expiresAt <= 0) throw new Error("invalid_move_reservation_expiry");
+  return pending.expiresAt;
+}
+
+function clearExpiredMoveReservation(storage: DurableObjectStorage, now: number): void {
+  const expiry = moveReservationCleanupAt(storage);
+  if (expiry !== undefined && now >= expiry) removeMoveReservation(storage);
 }
 
 export async function purgeMoveReservationPartition(storage: DurableObjectStorage, now: number): Promise<boolean> {
   if (storage.kv.get(privatePartitionMarker) !== true) return false;
-  clearExpiredMoveReservation(storage, now);
-  const pending = storage.kv.get<Reservation>(reservationKey);
-  if (pending && now < pending.expiresAt) await storage.setAlarm(pending.expiresAt);
+  const expiry = moveReservationCleanupAt(storage);
+  if (expiry !== undefined) {
+    if (now >= expiry) removeMoveReservation(storage);
+    else await storage.setAlarm(expiry);
+  }
   return true;
 }
 

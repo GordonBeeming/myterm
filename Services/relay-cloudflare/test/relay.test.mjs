@@ -2380,6 +2380,101 @@ test("queued cron and backup alarms leave an isolated restore target alone", asy
   assert.equal(await backup.invokeQueuedAlarm(), null);
 });
 
+test("restored private move alarms enforce the original expiry and preserve prepared and committed moves", async () => {
+  const generation = "a".repeat(64);
+  const relay = fixture({ RELAY_RESTORE_GENERATION: generation, RELAY_LIFECYCLE_MODE: "enforce" }, passkeyRateLimits, {
+    modules: [
+      { type: "ESModule", path: "test/restore-move-wrapper.js", contents: `
+        import worker, { AccountRouter as Router } from "../dist/index.js";
+        export default worker;
+        export class AccountRouter extends Router {
+          moveAlarm() { return this.ctx.storage.getAlarm(); }
+          async runMoveAlarm() {
+            await this.ctx.storage.deleteAlarm();
+            await super.alarm();
+          }
+        }
+      ` },
+      { type: "ESModule", path: "dist/index.js" },
+    ],
+  });
+  await migrate(relay);
+  const db = await relay.getD1Database("ACCOUNT_DB");
+  const control = await relay.getR2Bucket("SECURITY_CONTROL");
+  const gate = "relay-restore-interlock/v1";
+  await control.put(gate, JSON.stringify({ generation, state: "paused" }));
+  const routers = await relay.getDurableObjectNamespace("ACCOUNT_ROUTER");
+  const reserve = "destination-move-reservation-v1";
+  const stage = "destination-move-stage-v1";
+  const chunk = "destination-move-chunk-v1/0";
+  const marker = "destination-move-private-partition";
+  const registeredAt = Date.now() - 1_000;
+  const index = account => db.prepare("SELECT account_id FROM backup_move_partitions WHERE account_id = ?").bind(account).first();
+  const rows = async (partition, table) => JSON.parse(await partition.backupSourcePage(table, null)).rows;
+  const mount = async (expiresAt, retained) => {
+    const account = crypto.randomUUID();
+    await db.prepare("INSERT INTO accounts VALUES (?, 'personal', ?, ?)").bind(account, account, registeredAt).run();
+    await db.prepare("INSERT INTO backup_move_partitions VALUES (?)").bind(account).run();
+    await control.put("relay-lifecycle/v1/" + account, JSON.stringify({
+      version: 1, accountId: account, revision: crypto.randomUUID(), prior: null,
+      next: { registeredAt, anchor: null, lastContact: null, graceDeadline: null, suspended: false, settings: [], move: null, closureAt: null },
+      validUntil: null, validFrom: null,
+    }));
+    const canonical = routers.getByName(account);
+    const partition = routers.getByName(reserve + "/" + account);
+    const transferPrivateKey = { backupBuffer: "AQID" };
+    const metadata = [
+      { cursor: marker, row: true },
+      { cursor: reserve, row: { requestId: "fixture", expiresAt, ticket: {}, transferPrivateKey } },
+      { cursor: stage, row: { phase: "staged" } },
+      ...(retained ? [{ cursor: retained, row: true }] : []),
+    ];
+    await partition.mountRestorePage(generation, "move_metadata", JSON.stringify(metadata));
+    await partition.mountRestorePage(generation, "move_chunks", JSON.stringify([{ cursor: chunk, row: transferPrivateKey }]));
+    assert.equal(await partition.moveAlarm(), null);
+    await canonical.reconcileRestoredLifecycle(account, generation);
+    return { account, partition };
+  };
+  const expectPurged = async ({ account, partition }) => {
+    assert.deepEqual(await rows(partition, "move_metadata"), [{ cursor: marker, row: true }]);
+    assert.deepEqual(await rows(partition, "move_chunks"), []);
+    assert.equal(await index(account), null);
+  };
+  const expectRetained = async ({ account, partition }, expiresAt) => {
+    const reservation = (await rows(partition, "move_metadata")).find(row => row.cursor === reserve);
+    assert.equal(reservation?.row.expiresAt, expiresAt);
+    assert.deepEqual(reservation.row.transferPrivateKey, { backupBuffer: "AQID" });
+    assert.equal((await rows(partition, "move_chunks")).length, 1);
+    assert.ok(await index(account));
+  };
+
+  const past = Date.now() - 100;
+  await expectPurged(await mount(past));
+  const preparedKey = "destination-move-prepared-v1";
+  const committedKey = "destination-move-commit-v1";
+  const prepared = await mount(past, preparedKey);
+  const committed = await mount(past, committedKey);
+  const expiry = Date.now() + 10_000;
+  const pending = await mount(expiry);
+  assert.equal(await pending.partition.moveAlarm(), expiry);
+  await delay(Math.max(0, expiry - Date.now()) + 25);
+  await pending.partition.runMoveAlarm();
+  assert.ok(await pending.partition.moveAlarm() > expiry);
+  await expectRetained(pending, expiry);
+
+  await db.prepare("INSERT INTO relay_restore_control VALUES (1, ?)").bind(generation).run();
+  await control.put(gate, JSON.stringify({ generation, state: "ready" }));
+  await pending.partition.runMoveAlarm();
+  assert.equal(await pending.partition.moveAlarm(), null);
+  await expectPurged(pending);
+  for (const [protectedMove, proof] of [[prepared, preparedKey], [committed, committedKey]]) {
+    await protectedMove.partition.runMoveAlarm();
+    assert.equal(await protectedMove.partition.moveAlarm(), null);
+    assert.ok((await rows(protectedMove.partition, "move_metadata")).some(row => row.cursor === proof));
+    await expectRetained(protectedMove, past);
+  }
+});
+
 test("an owner-scoped D1 backup lease defers mutations while the relay continues forwarding ciphertext", async () => {
   const relay = fixture();
   await migrate(relay);

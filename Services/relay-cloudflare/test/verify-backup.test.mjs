@@ -8,7 +8,8 @@ import { readOnlyBucket } from "../script/verify-backup.mjs";
 test("R2 verification fetches only an exact listed key and validates raw and gzip responses", async t => {
   const key = "fixtures/opaque-data";
   const missingKey = key + ".part";
-  const data = Buffer.from("synthetic archive bytes".repeat(20));
+  const fixture = { witness: "synthetic archive bytes".repeat(20) };
+  const data = Buffer.from(JSON.stringify(fixture));
   const etag = "a".repeat(32);
   const listed = { key, etag, size: data.length };
   const entries = [{ ...listed, key: missingKey + ".metadata" }, listed];
@@ -47,6 +48,8 @@ test("R2 verification fetches only an exact listed key and validates raw and gzi
     const result = await bucket.get(key);
     assert.equal(result.etag, etag);
     assert.deepEqual(Buffer.from(result.arrayBuffer()), data);
+    assert.equal(await result.text(), data.toString());
+    assert.deepEqual(await result.json(), fixture);
   }
 
   const differentTag = { ...gzip, headers: { ...gzip.headers, ETag: `"${"b".repeat(32)}-gzip"` } };

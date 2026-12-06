@@ -81,7 +81,8 @@ export function readOnlyBucket(accountId, bucket, token, fetchObject = fetch) {
       const gzip = response.headers.get("Content-Encoding") === "gzip" && etag === `"${metadata.etag}-gzip"`;
       if (!response.ok || (etag !== `"${metadata.etag}"` && !gzip)) reject();
       const body = await boundedBody(response, metadata.size);
-      return { ...metadata, arrayBuffer: () => body, json: () => JSON.parse(new TextDecoder().decode(body)) };
+      const text = () => new TextDecoder().decode(body);
+      return { ...metadata, arrayBuffer: () => body, text, json: () => JSON.parse(text()) };
     },
   };
 }
