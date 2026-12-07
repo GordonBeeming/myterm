@@ -34,9 +34,28 @@ func nativeRelayLeaseCannotReplaceAnActiveEndpointSocket() throws {
 
 @Test
 func nativeOwnerPreservesBacklogFailureWhenCheckpointAckRacesWithStreamEnd() async throws {
-    let owner = try await fixtureOwner(endingWith: NativeTerminalWire.frame(0x91, payload: Data()))
+    let (ackStarted, markAckStarted) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    let (ackMayFinish, resumeAck) = AsyncStream<Void>.makeStream()
+    let (owner, incoming) = try await fixtureOwner(onCheckpointApplied: {
+        markAckStarted.yield(true)
+        for await _ in ackMayFinish {}
+    })
+    let acknowledgment = Task {
+        defer { markAckStarted.finish() }
+        try await owner.acknowledgeCheckpoint(40)
+    }
+    defer {
+        resumeAck.finish()
+        acknowledgment.cancel()
+    }
+    let didStart = await ackStarted.first { $0 }
+    try #require(didStart == true)
+
+    incoming.yield(try NativeTerminalWire.frame(0x91, payload: Data()))
+    incoming.finish()
     await #expect(throws: RemoteError.terminalOutputBehind) { try await owner.nextEvent() }
-    await #expect(throws: RemoteError.terminalOutputBehind) { try await owner.acknowledgeCheckpoint(40) }
+    resumeAck.finish()
+    await #expect(throws: RemoteError.terminalOutputBehind) { try await acknowledgment.value }
     await #expect(throws: RemoteError.controlDenied) { try await owner.sendInput(Data([1])) }
 }
 
@@ -79,41 +98,49 @@ func legacyRelayHeartbeatPropagatesWriteFailureWithoutWaitingForInboundEOF() asy
 @Test(arguments: [39, 40, 42])
 func nativeOwnerDistinguishesInvalidSequencesFromAMissedOutput(_ sequence: UInt8) async throws {
     let event = try NativeTerminalWire.frame(0x8a, payload: Data([0, 0, 0, 0, 0, 0, 0, sequence, 65]))
-    let owner = try await fixtureOwner(endingWith: event)
+    let (owner, _) = try await fixtureOwner(endingWith: event)
     let expected: RemoteError = sequence <= 40 ? .invalidMessage : .terminalOutputBehind
     await #expect(throws: expected) { try await owner.nextEvent() }
     await #expect(throws: expected) { try await owner.acknowledgeCheckpoint(40) }
 }
 
-private func fixtureOwner(endingWith event: Data) async throws -> NativeRelayTerminalOwner {
+private func fixtureOwner(
+    endingWith event: Data? = nil,
+    onCheckpointApplied: (@Sendable () async -> Void)? = nil
+) async throws -> (NativeRelayTerminalOwner, AsyncThrowingStream<Data, Error>.Continuation) {
     let sessionID = UUID()
     let clientID = UUID()
     let controller = NativeTerminalWire.Controller(owner: clientID, revision: 1, ownerConnected: true)
-    let stream = AsyncThrowingStream<Data, Error> { continuation in
-        do {
-            let frames = try [
-                NativeTerminalWire.frame(0x8a, payload: Data([2]) + NativeTerminalWire.uuidBytes(sessionID)),
-                NativeTerminalWire.frame(0x81, payload: Data([0, 0, 0, 2, 0, 0, 0, 3, 1])),
-                NativeTerminalWire.frame(0x84, payload: NativeTerminalWire.expectedController(controller) + Data([1])),
-                NativeTerminalWire.frame(0x86, payload: Data([0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 1])),
-                NativeTerminalWire.frame(0x87, payload: Data([42])),
-                event,
-            ]
-            for frame in frames { continuation.yield(frame) }
-            continuation.finish()
-        } catch { continuation.finish(throwing: error) }
+    let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+    let attachment = try [
+        NativeTerminalWire.frame(0x8a, payload: Data([2]) + NativeTerminalWire.uuidBytes(sessionID)),
+        NativeTerminalWire.frame(0x81, payload: Data([0, 0, 0, 2, 0, 0, 0, 3, 1])),
+        NativeTerminalWire.frame(0x84, payload: NativeTerminalWire.expectedController(controller) + Data([1])),
+        NativeTerminalWire.frame(0x86, payload: Data([0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 1])),
+        NativeTerminalWire.frame(0x87, payload: Data([42])),
+    ]
+    for frame in attachment { continuation.yield(frame) }
+    if let event {
+        continuation.yield(event)
+        continuation.finish()
     }
     let owner = NativeRelayTerminalOwner(incoming: stream, clientID: clientID) { request in
         let header = try NativeTerminalWire.frameHeader(Data(request.prefix(5)))
-        if header.kind == 20 { #expect(request.dropFirst(5) == Data(count: 16)) }
-        else { #expect(header.kind == 18) }
+        switch header.kind {
+        case 20: #expect(request.dropFirst(5) == Data(count: 16))
+        case 13:
+            #expect(request.dropFirst(5) == Data([0, 0, 0, 0, 0, 0, 0, 40]))
+            let applied = try #require(onCheckpointApplied)
+            await applied()
+        default: #expect(header.kind == 18)
+        }
     }
     let sessions = try await owner.sessions()
     #expect(sessions == [sessionID])
     let attached = try await owner.attach(sessionID: sessionID)
     #expect(attached.checkpointSequence == 40)
     #expect(attached.controller == controller)
-    return owner
+    return (owner, continuation)
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_RUST_RELAY_TEST_EXECUTABLE"] != nil))

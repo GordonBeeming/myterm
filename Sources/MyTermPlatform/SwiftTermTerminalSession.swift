@@ -555,17 +555,21 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // The ID names the agent run and stays with it, so every report of that run says the same
         // thing and the server can tell a repeat from a new decision.
         let newID = command == nil ? nil : (rearmID ?? restoreRearmID)
+        var cancellationNotice: String?
         if deferredRestoreRun != nil {
             fallbackResume.replace(command: command)
             deferredRestoreRun = command
         } else if fallbackResume.command != command || restoreRearmID != newID || restoreDirectory != directory {
             // A decline only authorizes fallback for the exact request the server saw.
-            fallbackResume.replace(command: nil)
+            cancellationNotice = fallbackResume.cancel(
+                currentCommand: command, previousRearm: restoreRearmID, currentRearm: newID
+            )
         }
         guard restoreCommand != command || restoreDirectory != directory || restoreRearmID != newID else { return }
         restoreRearmID = newID
         restoreCommand = command
         restoreDirectory = directory
+        if let cancellationNotice { onEvent?(.runtimeNotice(cancellationNotice)) }
         // A shell reports its folder on every cd. Only where it settles needs to reach the server.
         restorePublishTask?.cancel()
         restorePublishTask = Task { @MainActor [weak self] in
@@ -595,7 +599,6 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         let revision = nextRestoreRevision()
         let rearm = restoreRearmID
         let requestedRun = runningNow.map { command ?? $0 }
-        let uncertainResume = "MyTerm could not confirm whether the saved agent command started. Check the pane before running it again."
         let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
         Task { @MainActor in
             var attempt = 0
@@ -611,14 +614,17 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     guard rustSelection == selection else { return }
                     switch outcome {
                     case .saved:
-                        break
+                        if let requestedRun, fallbackResume.command == requestedRun,
+                           restoreCommand == command, restoreRearmID == rearm, restoreDirectory == directory {
+                            fallbackResume.replace(command: nil)
+                        }
                     case .unsupported:
                         guard let requestedRun, fallbackResume.command == requestedRun,
                               restoreCommand == command, restoreRearmID == rearm, restoreDirectory == directory else { break }
                         // A failed request might have reached the server before its reply was lost.
                         guard attempt == 0 else {
                             fallbackResume.replace(command: nil)
-                            onEvent?(.runtimeNotice(uncertainResume))
+                            onEvent?(.runtimeNotice(DeferredResume.uncertainNotice(command: requestedRun)))
                             break
                         }
                         fallbackResume.serverCannotRun()
@@ -641,8 +647,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     attempt += 1
                     logger.trace("Could not save the server restore command: \(error.localizedDescription, privacy: .public)")
                     guard attempt < 4 else {
-                        if runningNow != nil {
-                            onEvent?(.runtimeNotice(uncertainResume))
+                        if let requestedRun, rustSelection == selection, fallbackResume.command == requestedRun,
+                           restoreCommand == command, restoreRearmID == rearm, restoreDirectory == directory {
+                            fallbackResume.replace(command: nil)
+                            onEvent?(.runtimeNotice(DeferredResume.uncertainNotice(command: requestedRun)))
                         }
                         return
                     }
@@ -2766,6 +2774,18 @@ struct DeferredResume: Equatable {
 
     /// The saved command changed while the fallback was waiting. Nothing is typed for the old one.
     mutating func replace(command: String?) { self.command = command }
+
+    mutating func cancel(currentCommand: String?, previousRearm: String?, currentRearm: String?) -> String? {
+        defer { self.command = nil }
+        guard let pending = command, let currentCommand, previousRearm == currentRearm else { return nil }
+        let notice = "The restore settings changed while the saved agent command was pending. Check whether the agent is already open before retrying."
+        guard pending == currentCommand || currentRearm != nil else { return notice }
+        return notice + " The current command to run from the original directory is shown below.\n" + currentCommand
+    }
+
+    static func uncertainNotice(command: String) -> String {
+        "MyTerm could not confirm whether the saved agent command started. Check whether the agent is already open before running this command from its original directory.\n" + command
+    }
 
     /// A person typed in the pane. The shell is theirs now, so the command never goes in with it.
     mutating func userTyped() { if command != nil { preempted = true } }

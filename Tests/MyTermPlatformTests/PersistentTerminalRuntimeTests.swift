@@ -425,6 +425,28 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         XCTAssertEqual(changed.take(), "claude --resume 'new'")
     }
 
+    func testCancellingTheSamePendingFallbackShowsItsCurrentCommandWithoutTypingIt() {
+        let original = "claude --resume 'abc'"
+        let renamed = "claude --resume 'abc' --name 'New title'"
+        var resume = DeferredResume(command: original)
+        resume.serverCannotRun()
+        let notice = resume.cancel(currentCommand: renamed, previousRearm: "run", currentRearm: "run")
+        XCTAssertEqual(notice?.split(separator: "\n").last, Substring(renamed))
+        resume.shellReady()
+        XCTAssertNil(resume.take())
+
+        var replaced = DeferredResume(command: original)
+        XCTAssertNil(replaced.cancel(currentCommand: renamed, previousRearm: "run", currentRearm: "new-run"))
+        XCTAssertNil(replaced.command)
+    }
+
+    func testUnconfirmedFallbackNoticeShowsTheOriginalCommandAndAsksTheUserToCheckFirst() {
+        let command = "codex resume 'original-id'"
+        let notice = DeferredResume.uncertainNotice(command: command)
+        XCTAssertEqual(notice.split(separator: "\n").last, Substring(command))
+        XCTAssertTrue(notice.contains("Check whether the agent is already open before running"))
+    }
+
     func testAFallbackResumeIsNotTypedIntoWhatAPersonHasStartedTyping() {
         var late = DeferredResume(command: "claude --resume 'abc'")
         late.shellReady()

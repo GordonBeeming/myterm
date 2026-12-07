@@ -706,9 +706,43 @@ final class AgentLifecycleTests: XCTestCase {
             XCTAssertEqual(combinedNotice?.message.split(separator: "\n").first, Substring(hostMessage))
             XCTAssertEqual(combinedNotice?.message.split(separator: "\n").last, Substring(manualCommand))
 
+            reopened.session.emit(.restoredAgentActivity(AgentActivityReport(
+                agent: agent, activity: .ready, sessionID: "original-id"
+            )))
+            XCTAssertEqual(reopened.savedSession?.resumeDispatchFailed, true)
+            XCTAssertNil(reopened.session.restoreCommands.last?.command)
+            XCTAssertEqual(reopened.model.terminalNotices[try reopened.terminalSessionID()], combinedNotice)
+
             reopened.emit(.ready, agent: agent, session: "original-id")
+            XCTAssertNil(reopened.savedSession?.resumeDispatchFailed)
             XCTAssertEqual(reopened.model.terminalNotices[try reopened.terminalSessionID()]?.message, hostMessage)
         }
+    }
+
+    func testAnInitialResumeFailureFollowsItsTerminalIntoAnotherPane() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        fixture.model.persistWorkspaceStore()
+
+        let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+        let sessionID = try relaunched.terminalSessionID()
+        XCTAssertEqual(relaunched.engine.configurations.first?.initialCommand, "codex resume 'original-id'")
+        relaunched.model.createTerminalTab()
+        guard case .moved(let newGroupID) = relaunched.model.moveTabToNewGroup(
+            workspaceID: relaunched.workspaceID, sourceTabGroupID: relaunched.tabGroupID, tabID: relaunched.tabID,
+            beside: relaunched.tabGroupID, edge: .right
+        ) else { return XCTFail("precondition: the tab moves into a new pane") }
+
+        relaunched.session.emit(.initialCommandFailed(TerminalSessionFailure(
+            message: "The shell cannot dispatch this initial command."
+        )))
+
+        let moved = relaunched.model.tab(workspaceID: relaunched.workspaceID, tabGroupID: newGroupID,
+                                        tabID: relaunched.tabID)?.terminalSession
+        XCTAssertEqual(moved?.agentSession?.sessionID, "original-id")
+        XCTAssertEqual(moved?.agentSession?.resumeDispatchFailed, true)
+        XCTAssertNil(relaunched.session.restoreCommands.last?.command)
+        XCTAssertTrue(relaunched.model.terminalNotices[sessionID]?.message.contains("codex resume 'original-id'") == true)
     }
 
     func testOnlyTheCurrentFallbackRunCanPutItsConversationIntoManualRecovery() throws {

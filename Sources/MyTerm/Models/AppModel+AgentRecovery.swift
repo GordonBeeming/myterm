@@ -105,8 +105,14 @@ extension AppModel {
                current.agent != reported.agent || current.sessionID != reported.sessionID {
                 retireAgentSession(current.sessionID, forTab: tabID)
             }
-            handle = reported
+            if isRestoration, continued?.resumeDispatchFailed == true {
+                handle = reported.recordingResumeDispatchFailure()
+            } else {
+                handle = reported
+            }
         }
+
+        if !isRestoration { pendingInitialAgentResumes.removeValue(forKey: sessionID) }
 
         // A SessionStart is a run beginning, even for a conversation the pane already holds, such
         // as one rejoined before the app heard the last run end.
