@@ -1938,6 +1938,13 @@ extension TerminalView {
         let buffer = terminal.displayBuffer
         let vy = buffer.yBase + buffer.y
         
+        #if os(macOS)
+        if vy >= buffer.yDisp + buffer.rows {
+            setCaretShown(false)
+            return
+        }
+        setCaretShown(!terminal.cursorHidden)
+        #else
         if vy >= buffer.yDisp + buffer.rows {
             caretView.removeFromSuperview()
             return
@@ -1946,6 +1953,7 @@ extension TerminalView {
         } else if terminal.cursorHidden == true && caretView.superview == self {
             caretView.removeFromSuperview()
         }
+        #endif
         let doublePosition = buffer.lines [vy].renderMode == .single ? 1.0 : 2.0
         #if os(iOS) || os(visionOS)
         let offset = (cellDimension.height * (CGFloat(buffer.y+(buffer.yBase))))

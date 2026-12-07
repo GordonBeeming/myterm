@@ -424,6 +424,9 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         } else {
             try updateMetalRenderer(enabled: false)
             useMetalRenderer = false
+            // Only now does the caret own the cursor again; restoring it inside
+            // updateMetalRenderer would still see Metal as the renderer.
+            setCaretShown(!terminal.cursorHidden)
         }
     }
 
@@ -450,10 +453,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
             metalView = nil
             metalRenderer = nil
             metalBoundWindow = nil
-            if let caretView = caretView {
-                caretView.isHidden = false
-                caretView.updateCursorStyle()
-            }
+            caretView?.updateCursorStyle()
             needsDisplay = true
         }
     }
@@ -579,7 +579,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         metalBoundWindow = nil
         useMetalRenderer = false
         if let caretView = caretView {
-            caretView.isHidden = false
+            setCaretShown(!terminal.cursorHidden)
             caretView.updateCursorStyle()
         }
         needsDisplay = true
@@ -2865,9 +2865,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
             queueMetalDisplay()
             return
         }
-        if caretView.superview == nil {
-            addSubview(caretView)
-        }
+        setCaretShown(true)
     }
 
     open func hideCursor(source: Terminal) {
@@ -2875,7 +2873,19 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
             queueMetalDisplay()
             return
         }
-        caretView.removeFromSuperview()
+        setCaretShown(false)
+    }
+
+    /// Shows or hides the caret without leaving the view hierarchy. TUIs hide and
+    /// show the cursor around every redraw; adding and removing the subview each
+    /// time invalidated its autoresizing constraints, and a SwiftUI host answers
+    /// that by laying out its whole window again on the next display cycle.
+    /// While Metal draws the cursor the caret view stays hidden regardless.
+    func setCaretShown(_ shown: Bool) {
+        guard let caretView else { return }
+        if caretView.superview !== self { addSubview(caretView) }
+        let hidden = !shown || useMetalRenderer
+        if caretView.isHidden != hidden { caretView.isHidden = hidden }
     }
     
     open func cursorStyleChanged (source: Terminal, newStyle: CursorStyle) {
