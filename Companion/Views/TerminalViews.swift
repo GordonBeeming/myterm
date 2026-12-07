@@ -275,16 +275,23 @@ struct CompanionTerminalPane: View {
     var showsControlBar = true
     var requestsKeyboardFocus = true
     var onToggleMaximise: (() -> Void)?
+    @AppStorage(CompanionTerminalSettings.fitsTerminalToScreenKey) private var fitsTerminalToScreen = false
+    @AppStorage(CompanionTerminalSettings.matchesDeviceAppearanceKey) private var matchesDeviceAppearance = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if let state = scene.terminalStates[route.id] {
             let currentRoute = state.route
+            let palette = TerminalAppearancePalette.palette(matchesDeviceAppearance: matchesDeviceAppearance,
+                                                            colorScheme: colorScheme)
             VStack(spacing: 0) {
                 if showsControlBar {
                     TerminalControlBar(scene: scene, state: state)
                 }
                 RemoteTerminalView(state: state,
                                    requestsKeyboardFocus: requestsKeyboardFocus && scene.sheet == nil,
+                                   fitsToScreen: fitsTerminalToScreen,
+                                   palette: palette,
                                    onToggleMaximise: onToggleMaximise) { data in
                     Task { await scene.sendInput(data, route: currentRoute) }
                 } onPasteImage: { data in
@@ -306,7 +313,7 @@ struct CompanionTerminalPane: View {
                 .id(currentRoute.id)
                 .padding(.horizontal, 8)
                 .padding(.top, 3)
-                .background(.black)
+                .background(TerminalAppearancePalette.paneBackground(palette))
                 .overlay(alignment: .bottomLeading) {
                     if state.showsHorizontalScrollHint && !state.isAwaitingCheckpoint {
                         Label("Scroll sideways", systemImage: "arrow.left.and.right")
@@ -525,6 +532,10 @@ struct RemoteTerminalView: UIViewRepresentable {
     private static let logger = Logger(subsystem: AppConfiguration.bundleIdentifier, category: "TerminalRendering")
     let state: TerminalSurfaceState
     var requestsKeyboardFocus = true
+    /// Fit terminal to screen: a view-only terminal shrinks its text to show every column.
+    var fitsToScreen = false
+    /// Match device light or dark mode. `nil` keeps the terminal's own colors.
+    var palette: TerminalAppearancePalette?
     var onToggleMaximise: (() -> Void)?
     let onInput: (Data) -> Void
     let onPasteImage: (Data) -> Void
@@ -545,6 +556,10 @@ struct RemoteTerminalView: UIViewRepresentable {
         }
         view.onLayoutGeometryChanged = { [weak coordinator = context.coordinator] view in
             coordinator?.requestNativeResize(from: view)
+        }
+        view.onWidthChanged = { [weak coordinator = context.coordinator] view in
+            coordinator?.recordDisplay("width changed", view: view)
+            coordinator?.refitFont(view)
         }
         view.terminalDelegate = context.coordinator
         view.sendsTerminalResponses = false
@@ -578,6 +593,7 @@ struct RemoteTerminalView: UIViewRepresentable {
         coordinator.pendingResize?.cancel()
         coordinator.pendingResize = nil
         (view as? ClipboardTerminalView)?.onLayoutGeometryChanged = nil
+        (view as? ClipboardTerminalView)?.onWidthChanged = nil
         view.onFollowOutputChanged = nil
         view.onViewportChanged = nil
         view.terminalDelegate = nil
@@ -601,10 +617,14 @@ struct RemoteTerminalView: UIViewRepresentable {
         let gainedFocus = requestsKeyboardFocus && !context.coordinator.requestedFocus
         context.coordinator.requestedFocus = requestsKeyboardFocus
         view.automaticallyResizesTerminal = acceptsControl && !state.usesNativeRelay
-        let changedFont = view.font.pointSize != state.fontSize
+        let fontSize = context.coordinator.displayFontSize(for: view)
+        let changedFont = view.font.pointSize != fontSize
         if changedFont {
-            view.font = .monospacedSystemFont(ofSize: state.fontSize, weight: .regular)
+            let previous = view.font.pointSize
+            view.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            context.coordinator.recordDisplay("font set \(previous)->\(fontSize)", view: view)
         }
+        context.coordinator.applyAppearance(to: view)
         // A view-only pane cannot reach the application, so its pans scroll the
         // local scrollback instead of being reported as wheel movement.
         view.allowMouseReporting = acceptsControl
@@ -644,6 +664,8 @@ struct RemoteTerminalView: UIViewRepresentable {
         } else {
             feedPendingOutput(into: view, coordinator: context.coordinator)
         }
+        // The controller's grid can change while the output is applied.
+        context.coordinator.refitFont(view)
         if context.coordinator.followOutputRevision.map({ $0 != state.followOutputRevision }) ?? state.isFollowingOutput {
             view.followOutput()
         }
@@ -744,8 +766,61 @@ struct RemoteTerminalView: UIViewRepresentable {
         var followOutputRevision: Int?
         var viewportUpdatePending = false
         var isDismantled = false
+        /// The palette last given to the view. `nil` while the view keeps SwiftTerm's own colors.
+        var appliedPalette: TerminalAppearancePalette?
 
         init(parent: RemoteTerminalView) { self.parent = parent }
+
+        /// The person's text size, or with Fit terminal to screen on and another device in
+        /// control, the size that shows every column of that device's grid.
+        @MainActor func displayFontSize(for view: TerminalView) -> CGFloat {
+            let state = parent.state
+            guard parent.fitsToScreen else { return state.fontSize }
+            let scale = view.traitCollection.displayScale
+            return TerminalFontFit.effectiveFontSize(
+                preferred: state.fontSize, fitsToScreen: true, hasControl: state.ownsControl,
+                availableWidth: view.bounds.width, columns: view.getTerminal().getDims().cols
+            ) { size in TerminalFontFit.measuredCellWidth(fontSize: size, displayScale: scale) }
+        }
+
+        @MainActor func refitFont(_ view: TerminalView) {
+            guard parent.fitsToScreen, !isDismantled else { return }
+            let size = displayFontSize(for: view)
+            if view.font.pointSize != size {
+                let previous = view.font.pointSize
+                view.font = .monospacedSystemFont(ofSize: size, weight: .regular)
+                recordDisplay("font refit \(previous)->\(size)", view: view)
+            }
+        }
+
+        /// Records the geometry that decides the sideways hint and the fitted text size.
+        @MainActor func recordDisplay(_ message: String, view: TerminalView) {
+            let state = parent.state
+            let dims = view.getTerminal().getDims()
+            let detail = "boundsW=\(view.bounds.width) contentW=\(view.contentSize.width)"
+                + " offsetX=\(view.contentOffset.x) cols=\(dims.cols) cellW=\(dims.cols > 0 ? view.contentSize.width / CGFloat(dims.cols) : 0)"
+                + " font=\(view.font.pointSize) owns=\(state.ownsControl) fit=\(parent.fitsToScreen)"
+                + " awaiting=\(state.isAwaitingCheckpoint) native=\(state.usesNativeRelay) inWindow=\(view.window != nil)"
+            Task { await DiagnosticsLog.shared.record(category: "display", message, detail: detail) }
+        }
+
+        @MainActor func applyAppearance(to view: TerminalView) {
+            let palette = parent.palette
+            guard palette != nil || appliedPalette != nil else { return }
+            // Turning the setting off puts back the colors the view started with.
+            let target = palette ?? .dark
+            // A terminal reset puts SwiftTerm's default foreground back, so the view is checked too.
+            guard target != appliedPalette
+                    || !TerminalAppearancePalette.sameColor(view.nativeForegroundColor, target.foreground)
+            else { return }
+            view.nativeForegroundColor = target.foreground
+            view.layer.backgroundColor = target.background.cgColor
+            view.indicatorStyle = target.indicatorStyle
+            // SwiftTerm paints default-background cells clear over the layer's color. Setting it
+            // again also makes SwiftTerm drop its cached text attributes and redraw in the new colors.
+            view.nativeBackgroundColor = .clear
+            appliedPalette = palette
+        }
 
         /// SwiftTerm clears its control modifier after it applies it to one key, so the
         /// bar's ctrl key must clear too.
@@ -780,10 +855,12 @@ struct RemoteTerminalView: UIViewRepresentable {
                 let state = self.parent.state
                 state.viewport = view.captureViewport()
                 if state.isFollowingOutput != view.followsOutput { state.isFollowingOutput = view.followsOutput }
-                let canScrollSideways = view.contentSize.width > view.bounds.width + 1
-                    && view.contentOffset.x < 1
-                if state.showsHorizontalScrollHint != canScrollSideways {
+                if let canScrollSideways = TerminalScrollHint.showsHint(
+                    contentWidth: view.contentSize.width, boundsWidth: view.bounds.width,
+                    offsetX: view.contentOffset.x, isInWindow: view.window != nil
+                ), state.showsHorizontalScrollHint != canScrollSideways {
                     state.showsHorizontalScrollHint = canScrollSideways
+                    self.recordDisplay(canScrollSideways ? "sideways hint shown" : "sideways hint hidden", view: view)
                 }
                 let bracketed = view.getTerminal().bracketedPasteMode
                 if state.bracketedPasteMode != bracketed { state.bracketedPasteMode = bracketed }
@@ -1124,9 +1201,11 @@ final class ClipboardTerminalView: TerminalView {
     var onPasteImage: ((Data) -> Void)?
     var onToggleMaximise: (() -> Void)?
     var onLayoutGeometryChanged: ((TerminalView) -> Void)?
+    var onWidthChanged: ((TerminalView) -> Void)?
     var canMaximise = false
     var clipboard: UIPasteboard = .general
     private var lastLayoutGeometry: TerminalImageGeometry?
+    private var lastLayoutWidth: CGFloat?
 
     /// `TerminalView` is a `UIScrollView`, and UIKit rewinds the active scroll view to the top when
     /// the status bar is tapped. A tap anywhere near the title then threw the scrollback back to
@@ -1144,6 +1223,10 @@ final class ClipboardTerminalView: TerminalView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if bounds.width != lastLayoutWidth {
+            lastLayoutWidth = bounds.width
+            onWidthChanged?(self)
+        }
         guard let onLayoutGeometryChanged else { return }
         let geometry = imageRenderingGeometry
         guard geometry != lastLayoutGeometry else { return }
