@@ -1,6 +1,8 @@
 #if DEBUG
+import AppKit
 import Darwin
 import Foundation
+import SwiftTerm
 import XCTest
 @testable import MyTermPlatform
 
@@ -126,6 +128,111 @@ final class DirectRustTerminalConnectionTests: XCTestCase {
         ))
     }
 
+    func testFreshNativeViewImportsDirectCheckpointThenAppliesResizeAndLiveOutputInOrder() async throws {
+        let endpoint = try DirectFixture().endpoint()
+        let session = UUID()
+        let client = UUID()
+        let active = try await endpoint.connect()
+        defer { active.disconnect() }
+        let fresh = try await endpoint.connect()
+        defer { fresh.disconnect() }
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(15)) }
+            catch { return }
+            XCTFail("Timed out waiting for the Direct checkpoint and PTY events")
+            active.disconnect()
+            fresh.disconnect()
+        }
+        defer { timeout.cancel() }
+        try await active.negotiateWorkspaceReplay()
+        let command = #"""
+            /bin/stty raw -echo
+            printf 'before'
+            read_byte() { /bin/dd bs=1 count=1 2>/dev/null; }
+            [ "$(read_byte)" = b ] || exit 91
+            printf '\033[2;1Hduring %s' "$(/bin/stty size)"
+            [ "$(read_byte)" = c ] || exit 92
+            printf '\033[3;1Hafter'
+            """#
+        try active.beginWorkspace(sessionID: session, clientID: client, launch: .init(
+            shell: "/bin/sh", arguments: ["-c", command], cwd: "/tmp", environment: [:],
+            columns: 30, rows: 6, cellWidth: 9, cellHeight: 16, scrollback: nil
+        ), replay: true)
+        let original = try await active.workspaceAttachment()
+        let initial = try XCTUnwrap(original.checkpoint)
+        try active.acknowledgeWorkspaceCheckpoint(sequence: initial.sequence)
+        var activeSequence = initial.sequence
+        let before = Data("before".utf8)
+        let initialOutput = try await receiveWorkspaceOutput(active, after: &activeSequence, count: before.count)
+        XCTAssertEqual(initialOutput, before)
+
+        try await fresh.negotiateWorkspaceReplay()
+        try fresh.beginWorkspace(sessionID: session, clientID: client, launch: nil, replay: true)
+        let attachment = try await fresh.workspaceAttachment()
+        let checkpoint = try XCTUnwrap(attachment.checkpoint)
+        XCTAssertEqual(attachment.shellPID, original.shellPID)
+        XCTAssertEqual(attachment.control.owner, client)
+        XCTAssertEqual(checkpoint.sequence, activeSequence)
+
+        // Leave the new view unapplied until the old controller sees both events.
+        let pixels = LocalRustTerminalConnection.CellPixels(width: 11, height: 18)
+        active.resize(columns: 36, rows: 8, cellPixels: pixels)
+        XCTAssertTrue(active.sendInput(Array("b".utf8)[...]))
+        guard case .sequenced(let sequence, .geometry(let columns, let rows, let appliedPixels)) =
+                try await nextNonControlEvent(from: active) else {
+            return XCTFail("Expected the server-applied resize before output from subsequent input")
+        }
+        XCTAssertEqual(sequence, activeSequence + 1)
+        XCTAssertEqual(columns, 36)
+        XCTAssertEqual(rows, 8)
+        XCTAssertEqual(appliedPixels, pixels)
+        activeSequence = sequence
+        let during = Data("\u{1B}[2;1Hduring 8 36".utf8)
+        let activeOutput = try await receiveWorkspaceOutput(active, after: &activeSequence, count: during.count)
+        XCTAssertEqual(activeOutput, during)
+
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 240, height: 120))
+        view.sendsTerminalResponses = false
+        try view.importWezTermCheckpoint(checkpoint.bytes, expectedSequence: checkpoint.sequence,
+                                        adoptingServerGeometry: true)
+        let terminal = view.getTerminal()
+        XCTAssertEqual(terminal.cols, 30)
+        XCTAssertEqual(terminal.rows, 6)
+        XCTAssertEqual(terminal.getLine(row: 0)?.translateToString().hasPrefix("before"), true)
+        XCTAssertEqual(terminal.getLine(row: 1)?.translateToString(trimRight: true).allSatisfy(\.isWhitespace), true)
+        try fresh.acknowledgeWorkspaceCheckpoint(sequence: checkpoint.sequence)
+
+        guard case .sequenced(let resizeSequence, .geometry(let newColumns, let newRows, let newPixels)) =
+                try await nextNonControlEvent(from: fresh) else {
+            return XCTFail("The replacement view did not receive the resize before live output")
+        }
+        XCTAssertEqual(resizeSequence, sequence)
+        XCTAssertEqual(newColumns, columns)
+        XCTAssertEqual(newRows, rows)
+        XCTAssertEqual(newPixels, pixels)
+        view.applyTerminalGeometry(columns: newColumns, rows: newRows)
+        XCTAssertEqual(terminal.cols, 36)
+        XCTAssertEqual(terminal.rows, 8)
+        var freshSequence = resizeSequence
+        let pending = try await receiveWorkspaceOutput(fresh, after: &freshSequence, count: during.count)
+        XCTAssertEqual(pending, during)
+        view.feed(byteArray: Array(pending)[...])
+        XCTAssertEqual(freshSequence, activeSequence)
+        XCTAssertEqual(terminal.getLine(row: 1)?.translateToString().hasPrefix("during 8 36"), true)
+        XCTAssertTrue(fresh.sendInput(Array("c".utf8)[...]))
+        let final = Data("\u{1B}[3;1Hafter".utf8)
+        let after = try await receiveWorkspaceOutput(fresh, after: &freshSequence, count: final.count)
+        XCTAssertEqual(after, final)
+        view.feed(byteArray: Array(after)[...])
+        XCTAssertEqual(terminal.getLine(row: 2)?.translateToString().hasPrefix("after"), true)
+        do {
+            _ = try await nextNonControlEvent(from: fresh)
+            XCTFail("The shell did not report its exit")
+        } catch LocalRustTerminalError.sessionEnded(let message) {
+            XCTAssertTrue(message.contains("exit status: 0"), message)
+        }
+    }
+
     func testRestartedSwiftProcessReattachesToSavedDirectShell() async throws {
         let fixture = try DirectFixture()
         let saved = try fixture.loadSelection()
@@ -159,6 +266,29 @@ final class DirectRustTerminalConnectionTests: XCTestCase {
             throw LocalRustTerminalError.invalidMessage
         }
         return (serverPID, shellPID)
+    }
+
+    private func receiveWorkspaceOutput(_ connection: LocalRustTerminalConnection, after sequence: inout UInt64,
+                                        count: Int) async throws -> Data {
+        var bytes = Data()
+        while bytes.count < count {
+            guard case .sequenced(let next, .output(let output)) = try await nextNonControlEvent(from: connection) else {
+                throw LocalRustTerminalError.invalidMessage
+            }
+            XCTAssertEqual(next, sequence + 1)
+            sequence = next
+            bytes.append(output)
+        }
+        return bytes
+    }
+
+    private func nextNonControlEvent(from connection: LocalRustTerminalConnection) async throws
+        -> LocalRustTerminalConnection.WorkspaceEvent {
+        while true {
+            let event = try await connection.nextWorkspaceEvent()
+            if case .control(_, rejected: false) = event { continue }
+            return event
+        }
     }
 
     @discardableResult
