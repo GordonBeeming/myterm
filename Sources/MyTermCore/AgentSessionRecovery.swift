@@ -34,7 +34,16 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
     /// folder, so resuming it under another profile finds nothing. Claude only.
     public let claudeConfiguration: ClaudeConfiguration?
 
-    public var requiresManualRecovery: Bool { antigravityRoute == .unknown }
+    /// A known failure to dispatch the resume command requires a deliberate retry.
+    public private(set) var resumeDispatchFailed: Bool?
+
+    public var requiresManualRecovery: Bool { antigravityRoute == .unknown || resumeDispatchFailed == true }
+
+    public func recordingResumeDispatchFailure() -> Self {
+        var handle = self
+        handle.resumeDispatchFailed = true
+        return handle
+    }
 
     public init?(
         agent: String,
@@ -74,6 +83,7 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
         case codexLauncher
         case claudeConfiguration
         case antigravityRoute
+        case resumeDispatchFailed
     }
 
     /// Decode the persisted schema and record recognized keys so channel recovery can reject newer fields.
@@ -97,6 +107,9 @@ public struct AgentSessionHandle: Codable, Equatable, Hashable, Sendable {
             )
         }
         self = handle
+        if container.contains(.resumeDispatchFailed) {
+            resumeDispatchFailed = (try? container.decode(Bool.self, forKey: .resumeDispatchFailed)) ?? true
+        }
     }
 
     /// The identifier reaches MyTerm as terminal bytes, which any program can write. Accepting only
@@ -126,14 +139,30 @@ public enum AgentSessionResume {
     /// user named and the conversation it holds agree from the first line. It is the user's own
     /// text and reaches the agent as typed: the quoting is what makes it safe on a command line.
     public static func command(for handle: AgentSessionHandle, name: String? = nil) -> String? {
+        guard !handle.requiresManualRecovery else { return nil }
+        return resumeCommand(for: handle, name: name)
+    }
+
+    public static func manualCommand(for handle: AgentSessionHandle) -> String? {
+        guard handle.resumeDispatchFailed == true,
+              handle.agent == "codex" || handle.agent == "grok",
+              !handle.sessionID.hasPrefix("-"),
+              let command = resumeCommand(for: handle) else { return nil }
+        guard let directory = handle.workingDirectory?.path,
+              directory.unicodeScalars.allSatisfy({
+                  $0.properties.generalCategory != .control && !CharacterSet.newlines.contains($0)
+              }) else { return command }
+        return "cd \(shellQuoted(directory)) && \(command)"
+    }
+
+    private static func resumeCommand(for handle: AgentSessionHandle, name: String? = nil) -> String? {
         switch handle.agent {
         case "claude":
             claudeProfilePrefix(handle.claudeConfiguration) + claudeResume(handle.sessionID, name: name)
         case "codex":
             "\((handle.codexLauncher ?? .standard).rawValue) resume \(shellQuoted(handle.sessionID))"
         case "antigravity":
-            handle.requiresManualRecovery ? nil :
-                "agy\(handle.antigravityRoute == .remoteAgent ? " --remote-agent" : "") --conversation \(shellQuoted(handle.sessionID))"
+            "agy\(handle.antigravityRoute == .remoteAgent ? " --remote-agent" : "") --conversation \(shellQuoted(handle.sessionID))"
         case "grok":
             "grok --resume \(shellQuoted(handle.sessionID))"
         default:

@@ -656,7 +656,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private func typeRestoreCommand(_ command: String) {
         guard isRunning else { return }
         do { try sendProcessInput(Data((command + "\n").utf8)) }
-        catch { onEvent?(.initialCommandFailed(TerminalSessionFailure(message: error.localizedDescription))) }
+        catch { onEvent?(.runtimeOperationFailed(TerminalSessionFailure(message: error.localizedDescription))) }
     }
 
     private func attachLegacyWorkspaceHost(identifier: UUID, directory: URL) {
@@ -966,7 +966,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
                 if !resuming {
                     recordRemoteGeometry(columns: terminal.getTerminal().cols, rows: terminal.getTerminal().rows)
-                    try finishStartup(startupFailure: startupFailure, runInitialCommand: runInitialCommand && attached.launched)
+                    try finishStartup(startupFailure: attached.launched ? startupFailure : nil,
+                                      runInitialCommand: runInitialCommand && attached.launched)
                     if attached.state.shellReady, let startupToken { receiveShellReadiness(startupToken) }
                 }
                 let currentSession: @MainActor () -> SwiftTermTerminalSession? = { [weak self] in self }
@@ -1469,7 +1470,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
         isRunning = true
         if let startupFailure {
-            onEvent?(.initialCommandFailed(startupFailure))
+            if runInitialCommand, configuration.initialCommand != nil {
+                onEvent?(.initialCommandFailed(startupFailure))
+            } else {
+                onEvent?(.runtimeOperationFailed(startupFailure))
+            }
         } else if runInitialCommand, startupToken == nil, persistentConnection?.createdHost != false {
             sendInitialCommand()
         } else if startupToken != nil {
@@ -1834,7 +1839,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             persistentConnection = nil
             emitTermination(exitCode: message.exitCode, explanation: message.text)
         case "error": onEvent?(.failed(TerminalSessionFailure(message: message.text ?? "Terminal host error.")))
-        case "inputError": onEvent?(.initialCommandFailed(TerminalSessionFailure(message: message.text ?? "The terminal could not accept this input.")))
+        case "inputError": onEvent?(.runtimeOperationFailed(TerminalSessionFailure(message: message.text ?? "The terminal could not accept this input.")))
         default: onEvent?(.failed(TerminalSessionFailure(message: "Unexpected terminal host message.")))
         }
     }
@@ -1847,7 +1852,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         #endif
         if let connection = persistentConnection {
             do { try connection.send(.init(kind: "configure", generation: connection.attachment.generation, scrollbackLines: min(runtimeConfiguration.scrollbackLines, 100_000), imageGeometry: imageHostGeometry)) }
-            catch { onEvent?(.initialCommandFailed(TerminalSessionFailure(message: error.localizedDescription))) }
+            catch { onEvent?(.runtimeOperationFailed(TerminalSessionFailure(message: error.localizedDescription))) }
         }
     }
 
