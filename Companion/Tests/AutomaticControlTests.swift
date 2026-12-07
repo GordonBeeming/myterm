@@ -1,6 +1,8 @@
 import Foundation
 import MyTermCore
 import MyTermRemote
+import SwiftTerm
+import UIKit
 import XCTest
 @testable import MyTermCompanion
 
@@ -192,4 +194,79 @@ final class AutomaticControlTests: XCTestCase {
         XCTAssertFalse(state.ownsControl)
         XCTAssertEqual(state.receiveTypedInput(bytes("l")), .requestControl(attempt: state.heldInput.attempt))
     }
+
+    // MARK: Review fixes
+
+    func testUnansweredRequestStopsWaitingAndDropsItsKeys() {
+        let state = viewer()
+        _ = state.receiveTypedInput(bytes("l"))
+        state.beginUserControlRequest()
+        state.expireControlRequest(serial: state.controlRequestSerial)
+        XCTAssertFalse(state.isControlRequestPending, "The pane stops waiting, so Take over works again")
+        XCTAssertFalse(state.heldInput.isHolding)
+        XCTAssertTrue(state.takesControlOnView, "Opening or focusing the terminal can ask again")
+    }
+
+    func testExpiryOfAnEarlierRequestLeavesTheCurrentOneAlone() {
+        let state = viewer()
+        state.beginUserControlRequest()
+        let earlier = state.controlRequestSerial
+        _ = state.receiveTypedInput(bytes("l"))
+        state.beginUserControlRequest()
+        state.expireControlRequest(serial: earlier)
+        XCTAssertTrue(state.isControlRequestPending)
+        XCTAssertTrue(state.heldInput.isHolding)
+    }
+
+    func testAnsweredRequestDoesNotExpire() {
+        let state = viewer(revision: 4)
+        _ = state.receiveTypedInput(bytes("l"))
+        state.beginUserControlRequest()
+        let serial = state.controlRequestSerial
+        state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
+        state.expireControlRequest(serial: serial)
+        XCTAssertEqual(state.releaseAcceptedInput(), bytes("l"))
+    }
+
+    func testKeyReleaseOrRepeatGoesWithAHeldPressButNeverAsksForControl() {
+        let state = viewer()
+        XCTAssertEqual(state.receiveTypedInput(bytes("\u{1b}[97;1:3u"), asksForControl: false), .dropped,
+                       "A release alone does not take control")
+        XCTAssertFalse(state.heldInput.isHolding)
+        _ = state.receiveTypedInput(bytes("a"))
+        XCTAssertEqual(state.receiveTypedInput(bytes("a"), asksForControl: false), .held, "A repeat waits with its press")
+        state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
+        XCTAssertEqual(state.releaseAcceptedInput(), bytes("aa"))
+        XCTAssertEqual(state.receiveTypedInput(bytes("b"), asksForControl: false), .send(bytes("b")))
+    }
+
+    func testKeyBarTextCountsAsTyping() {
+        let view = ClipboardTerminalView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        let closable: TerminalView = view
+        addTeardownBlock { await MainActor.run { closable.updateUiClosed() } }
+        XCTAssertEqual(view.inputOrigin, .terminal)
+        var origins: [ClipboardTerminalView.InputOrigin] = []
+        let delegate = OriginRecorder { origins.append($0) }
+        view.terminalDelegate = delegate
+        view.typeFromAccessory("x")
+        XCTAssertEqual(origins, [.typed])
+    }
+}
+
+@MainActor
+private final class OriginRecorder: NSObject, @preconcurrency TerminalViewDelegate {
+    let record: (ClipboardTerminalView.InputOrigin) -> Void
+    init(_ record: @escaping (ClipboardTerminalView.InputOrigin) -> Void) { self.record = record }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        record((source as? ClipboardTerminalView)?.inputOrigin ?? .terminal)
+    }
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
+    func bell(source: TerminalView) {}
+    func clipboardCopy(source: TerminalView, content: Data) {}
+    func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 }

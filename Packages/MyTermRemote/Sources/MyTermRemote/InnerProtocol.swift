@@ -258,10 +258,30 @@ public enum ControlAction: String, Codable, Sendable {
 public struct ControlRequestParameters: Codable, Equatable, Sendable {
     public let action: ControlAction
     public let leaseID: UUID?
+    /// The control this client last saw. When present, the host takes over or acquires only while
+    /// that is still the current control, so a request made from a stale view is rejected. Absent
+    /// for an explicit Take control, which always applies.
+    public let observed: ObservedControl?
 
-    public init(action: ControlAction, leaseID: UUID? = nil) {
+    public init(action: ControlAction, leaseID: UUID? = nil, observed: ObservedControl? = nil) {
         self.action = action
         self.leaseID = leaseID
+        self.observed = observed
+    }
+}
+
+/// The lease a client saw when it asked for control. `nil` means no device held a lease, so the
+/// host itself had control.
+public struct ObservedControl: Codable, Equatable, Sendable {
+    public let leaseID: UUID?
+
+    public init(leaseID: UUID?) {
+        self.leaseID = leaseID
+    }
+
+    /// Whether the control this describes is still the current control.
+    public func matches(currentLeaseID: UUID?) -> Bool {
+        leaseID == currentLeaseID
     }
 }
 
@@ -375,6 +395,13 @@ extension ResizeParameters {
 extension ControlRequestParameters {
     enum CodingKeys: String, CodingKey {
         case action
+        case leaseID = "lease_id"
+        case observed
+    }
+}
+
+extension ObservedControl {
+    enum CodingKeys: String, CodingKey {
         case leaseID = "lease_id"
     }
 }

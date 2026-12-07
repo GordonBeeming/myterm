@@ -286,6 +286,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         terminal.onKeyWithoutControl = { [weak self] event in
             self?.takeControlForTypedKey(event) ?? false
         }
+        terminal.onKeyUpWithoutControl = { [weak self] event in
+            self?.holdKeyReleaseForTakeover(event) ?? false
+        }
         terminal.onProgramStatus = { [weak self] report in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1280,6 +1283,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             guard rustAppliedSequence == nil else { throw LocalRustTerminalError.invalidMessage }
             try applyRustGeometry(columns: columns, rows: rows, cellPixels: pixels)
         case .control(let controller, let rejected):
+            // Keys held for a rejected request are never sent, even if control is back here by now.
+            if rejected { heldRustKeys.drop() }
             applyRustController(controller)
             if rejected {
                 onEvent?(.runtimeNotice("Terminal control changed before the request was accepted."))
@@ -2048,6 +2053,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private func takeControlForTypedKey(_ event: NSEvent) -> Bool {
         guard UserDefaults.standard.bool(forKey: AutomaticRemoteControl.settingKey) else { return false }
         let commandHeld = event.modifierFlags.contains(.command)
+        guard !terminal.keyScrollsLocally(event) else { return false }
         if AutomaticRemoteControl.keyTakesControl(settingEnabled: true, anotherDeviceControls: remoteControllerActive,
                                                   commandHeld: commandHeld) {
             // This Mac grants its own lease at once.
@@ -2065,7 +2071,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 performRustRecoveryAction()
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(5))
-                    self?.heldRustKeys.drop(attempt: attempt)
+                    self?.expireRustTakeover(attempt: attempt)
                 }
             }
             return true
@@ -2073,6 +2079,30 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         #endif
         return false
     }
+
+    /// A key release while a takeover is in flight waits with its press, so a program that
+    /// reports key events never gets a press without its release.
+    private func holdKeyReleaseForTakeover(_ event: NSEvent) -> Bool {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        guard heldRustKeys.isHolding else { return false }
+        _ = heldRustKeys.hold(event)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    #if DEBUG || MYTERM_RUST_WORKSPACES
+    /// The session owner did not answer in time. The keys are dropped, and Take control is offered
+    /// again, because sending the request cleared it.
+    private func expireRustTakeover(attempt: Int) {
+        guard heldRustKeys.isHolding, heldRustKeys.attempt == attempt else { return }
+        heldRustKeys.drop()
+        if !rustMaySendInput, rustController != nil, rustRecovery?.action == nil {
+            rustRecovery?.action = .takeControl
+        }
+    }
+    #endif
 
     private func emitTermination(exitCode: Int32?, explanation: String? = nil) {
         guard !didTerminate else { return }
@@ -2202,6 +2232,8 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     var onRawOutput: ((Data) -> Void)?
     /// Take control automatically: asked first about each key. Returns true when it consumed it.
     var onKeyWithoutControl: ((NSEvent) -> Bool)?
+    /// Take control automatically: asked first about each key release. Returns true when it held it.
+    var onKeyUpWithoutControl: ((NSEvent) -> Bool)?
     var currentWorkingDirectory: URL?
     private let contentChangeCoalescer = TerminalContentChangeCoalescer()
     // AppKit owns local monitor tokens and requires the opaque value again for removal.
@@ -2221,6 +2253,9 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     private var wantsGPURendering = false
     private static let renderingLogger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-rendering")
     private var remoteControlBanner: RemoteControlBannerView?
+    private var remoteControlBannerControllerName: String?
+    /// Refreshes the banner when Take control automatically changes. Removed in deinit, which is nonisolated.
+    nonisolated(unsafe) private var settingsObserver: NSObjectProtocol?
     private var connectionPendingLabel: NSTextField?
     private var pendingLinkClickRowText: String?
     private var isSelectingTextForCurrentGesture = false
@@ -2297,6 +2332,9 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     }
 
     deinit {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
         if let keyEventMonitor {
             NSEvent.removeMonitor(keyEventMonitor)
         }
@@ -2307,15 +2345,38 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         if active {
             let banner = remoteControlBanner ?? RemoteControlBannerView()
             banner.takeControl = takeControl
-            banner.showsSizedBy(UserDefaults.standard.bool(forKey: AutomaticRemoteControl.settingKey)
-                                ? (controllerName ?? "another device") : nil)
-            if banner.superview == nil { addSubview(banner) }
+            remoteControlBannerControllerName = controllerName
             remoteControlBanner = banner
+            refreshRemoteControlBanner()
+            if banner.superview == nil { addSubview(banner) }
+            if settingsObserver == nil {
+                // The setting changes the banner at once, without a change of control.
+                let refresh: @MainActor () -> Void = { [weak self] in self?.refreshRemoteControlBanner() }
+                settingsObserver = NotificationCenter.default.addObserver(
+                    forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+                ) { _ in
+                    MainActor.assumeIsolated { refresh() }
+                }
+            }
             needsLayout = true
         } else {
             remoteControlBanner?.removeFromSuperview()
             remoteControlBanner = nil
+            remoteControlBannerControllerName = nil
+            if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
+            settingsObserver = nil
         }
+    }
+
+    /// "Sized by" only while a named device holds control. A pause kept on this Mac after that
+    /// device let go shows the input-paused banner.
+    private func refreshRemoteControlBanner() {
+        guard let banner = remoteControlBanner else { return }
+        let showsStatus = UserDefaults.standard.bool(forKey: AutomaticRemoteControl.settingKey)
+            && remoteControlBannerControllerName != nil
+        let name = showsStatus ? remoteControlBannerControllerName : nil
+        guard name != banner.sizedByName || !banner.hasPresentation else { return }
+        banner.showsSizedBy(name)
     }
 
     override func layout() {
@@ -2553,8 +2614,11 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     }
 
     private func installKeyEventMonitor() {
-        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self, self.window?.firstResponder === self else { return event }
+            if event.type == .keyUp {
+                return self.onKeyUpWithoutControl?(event) == true ? nil : event
+            }
             if self.onKeyWithoutControl?(event) == true { return nil }
             return self.translateKeyEvent(event)
         }
@@ -2562,7 +2626,18 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
     /// Sends a key that waited for control, through the same path a live key takes.
     func replayKeyEvent(_ event: NSEvent) {
-        if let unhandled = translateKeyEvent(event) { keyDown(with: unhandled) }
+        if event.type == .keyUp {
+            keyUp(with: event)
+        } else if let unhandled = translateKeyEvent(event) {
+            keyDown(with: unhandled)
+        }
+    }
+
+    /// Page Up and Page Down scroll this view's history unless a program asked for every key.
+    func keyScrollsLocally(_ event: NSEvent) -> Bool {
+        guard getTerminal().keyboardEnhancementFlags.isEmpty,
+              let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first else { return false }
+        return Int(scalar.value) == NSPageUpFunctionKey || Int(scalar.value) == NSPageDownFunctionKey
     }
 
     /// Sends the keys MyTerm encodes itself and returns any other key for SwiftTerm.
@@ -2723,6 +2798,8 @@ private final class RemoteControlBannerView: NSVisualEffectView {
     private let button = NSButton(title: "Request control", target: nil, action: nil)
     /// Take control automatically shows a small "Sized by" status instead of the banner.
     private(set) var isSizedByStatus = false
+    private(set) var sizedByName: String?
+    private(set) var hasPresentation = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2757,6 +2834,8 @@ private final class RemoteControlBannerView: NSVisualEffectView {
     /// `nil` shows the banner. A device name shows "Sized by <device>" with Take over.
     func showsSizedBy(_ deviceName: String?) {
         isSizedByStatus = deviceName != nil
+        sizedByName = deviceName
+        hasPresentation = true
         if let deviceName {
             label.stringValue = "Sized by \(deviceName)"
             label.textColor = .secondaryLabelColor

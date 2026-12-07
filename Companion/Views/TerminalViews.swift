@@ -211,7 +211,8 @@ struct TerminalScreen: View {
 
     private func terminalPane(_ value: TerminalRoute) -> some View {
         CompanionTerminalPane(scene: scene, route: value, showTerminalKeys: showTerminalKeys,
-                              showsControlBar: !environment.usesVerticalToolbar)
+                              showsControlBar: !environment.usesVerticalToolbar,
+                              isFocusedPane: focusedRoute.id == value.id)
             .simultaneousGesture(TapGesture().onEnded { focusedRouteID = value.id })
     }
 
@@ -268,7 +269,7 @@ struct HideKeyboardButton: View {
     }
 }
 
-/// Changes when a focused terminal becomes ready, which is when Take control automatically asks for control.
+/// Take control automatically asks for control when a pane that owes a request becomes ready.
 private struct ControlOnViewTrigger: Equatable {
     let routeID: TerminalSurfaceID
     let isActive: Bool
@@ -280,7 +281,10 @@ struct CompanionTerminalPane: View {
     let showTerminalKeys: Bool
     var showsControlBar = true
     var requestsKeyboardFocus = true
+    /// The pane the person last tapped, where a screen shows more than one terminal.
+    var isFocusedPane = true
     var onToggleMaximise: (() -> Void)?
+    @State private var owesControlRequest = false
     @AppStorage(CompanionTerminalSettings.fitsTerminalToScreenKey) private var fitsTerminalToScreen = false
     @AppStorage(CompanionTerminalSettings.matchesDeviceAppearanceKey) private var matchesDeviceAppearance = false
     @AppStorage(AutomaticRemoteControl.settingKey) private var takesControlAutomatically = false
@@ -300,7 +304,14 @@ struct CompanionTerminalPane: View {
                                    fitsToScreen: fitsTerminalToScreen,
                                    palette: palette,
                                    takesControlAutomatically: takesControlAutomatically,
-                                   onToggleMaximise: onToggleMaximise) { data in
+                                   onToggleMaximise: onToggleMaximise,
+                                   onFollowUpInput: { data in
+                    Task {
+                        await scene.sendTypedInput(data, route: currentRoute,
+                                                   takesControlAutomatically: takesControlAutomatically,
+                                                   asksForControl: false)
+                    }
+                }) { data in
                     Task {
                         await scene.sendTypedInput(data, route: currentRoute,
                                                    takesControlAutomatically: takesControlAutomatically)
@@ -342,12 +353,18 @@ struct CompanionTerminalPane: View {
                         SizedByAnotherDeviceStatus(scene: scene, state: state)
                     }
                 }
-                .task(id: ControlOnViewTrigger(
-                    routeID: currentRoute.id,
-                    isActive: takesControlAutomatically && requestsKeyboardFocus && !state.isAwaitingCheckpoint
-                )) {
-                    guard takesControlAutomatically, requestsKeyboardFocus else { return }
-                    await scene.takeControlOnView(currentRoute, takesControlAutomatically: true)
+                // Opening or focusing the pane owes one request. A checkpoint reload does not, so
+                // a viewer stays a viewer after a resync.
+                .onChange(of: takesControlAutomatically && requestsKeyboardFocus && isFocusedPane,
+                          initial: true) { _, opened in
+                    owesControlRequest = opened
+                }
+                .onChange(of: ControlOnViewTrigger(routeID: currentRoute.id,
+                                                   isActive: owesControlRequest && !state.isAwaitingCheckpoint),
+                          initial: true) { _, trigger in
+                    guard trigger.isActive else { return }
+                    owesControlRequest = false
+                    Task { await scene.takeControlOnView(currentRoute, takesControlAutomatically: true) }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if !state.isFollowingOutput {
@@ -361,9 +378,13 @@ struct CompanionTerminalPane: View {
                 }
                 if showTerminalKeys {
                     TerminalAccessoryBar(state: state) { bytes in
-                        Task { await scene.sendInput(bytes, route: currentRoute) }
+                        Task {
+                            await scene.sendTypedInput(bytes, route: currentRoute,
+                                                       takesControlAutomatically: takesControlAutomatically)
+                        }
                     }
-                    .disabled(!state.ownsControl)
+                    // With Take control automatically on, a key here asks for control like typing does.
+                    .disabled(!state.ownsControl && !(takesControlAutomatically && !state.isAwaitingCheckpoint))
                     .accessibilityIdentifier("terminal-keys")
                 }
             }
@@ -595,6 +616,9 @@ struct RemoteTerminalView: UIViewRepresentable {
     /// Take control automatically: a view-only terminal takes keys, and typing asks for control.
     var takesControlAutomatically = false
     var onToggleMaximise: (() -> Void)?
+    /// Take control automatically: key releases and repeats on a view-only terminal. They go with
+    /// a held press, but they never ask for control by themselves.
+    var onFollowUpInput: ((Data) -> Void)?
     let onInput: (Data) -> Void
     let onPasteImage: (Data) -> Void
     let onResize: (Int, Int) -> Void
@@ -1009,15 +1033,22 @@ struct RemoteTerminalView: UIViewRepresentable {
         nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
         nonisolated func send(source: TerminalView, data: ArraySlice<UInt8>) {
             let value = Data(data)
-            // Read now: the flag is set only while UIKit delivers a key to the view.
-            let typed = Thread.isMainThread && MainActor.assumeIsolated {
-                (source as? ClipboardTerminalView)?.isDeliveringTypedInput == true
-            }
+            // Read now: the flags are set only while UIKit delivers a key to the view.
+            let origin: ClipboardTerminalView.InputOrigin = Thread.isMainThread ? MainActor.assumeIsolated {
+                (source as? ClipboardTerminalView)?.inputOrigin ?? .terminal
+            } : .terminal
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 // Take control automatically: a view-only terminal sends focus reports too. Only
                 // typing may ask for control.
-                if self.parent.takesControlAutomatically, !self.parent.state.ownsControl, !typed { return }
+                if self.parent.takesControlAutomatically, !self.parent.state.ownsControl {
+                    switch origin {
+                    case .typed: self.parent.onInput(value)
+                    case .keyFollowUp: self.parent.onFollowUpInput?(value)
+                    case .terminal: return
+                    }
+                    return
+                }
                 self.parent.onInput(value)
             }
         }
@@ -1127,7 +1158,9 @@ private struct TerminalAccessoryBar: View {
     /// protocol and keeps its composition state correct.
     private func text(_ character: String) -> some View {
         Button(character) {
-            if let view = state.keyInput {
+            if let view = state.keyInput as? ClipboardTerminalView {
+                view.typeFromAccessory(character)
+            } else if let view = state.keyInput {
                 view.insertTextFromAccessory(character)
             } else {
                 send(Data(character.utf8))
@@ -1331,6 +1364,18 @@ final class ClipboardTerminalView: TerminalView {
     /// True while UIKit delivers a typed key or text, so the input it sends can be told apart
     /// from the focus reports the terminal sends by itself.
     private(set) var isDeliveringTypedInput = false
+    /// Hardware keys that are down. SwiftTerm sends their repeats from a timer.
+    private var keysDown = Set<UIKeyboardHIDUsage>()
+    private var isEndingPresses = false
+
+    enum InputOrigin { case typed, keyFollowUp, terminal }
+
+    /// Where the input the view sends right now comes from.
+    var inputOrigin: InputOrigin {
+        if isDeliveringTypedInput { return .typed }
+        if isEndingPresses || !keysDown.isEmpty { return .keyFollowUp }
+        return .terminal
+    }
 
     private func deliveringTypedInput(_ body: () -> Void) {
         let previous = isDeliveringTypedInput
@@ -1343,12 +1388,33 @@ final class ClipboardTerminalView: TerminalView {
         deliveringTypedInput { super.insertText(text) }
     }
 
+    /// A key bar key is typed by the person, the same as the keyboard.
+    func typeFromAccessory(_ text: String) {
+        deliveringTypedInput { insertTextFromAccessory(text) }
+    }
+
     override func deleteBackward() {
         deliveringTypedInput { super.deleteBackward() }
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses { if let key = press.key { keysDown.insert(key.keyCode) } }
         deliveringTypedInput { super.pressesBegan(presses, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        endingPresses(presses) { super.pressesEnded(presses, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        endingPresses(presses) { super.pressesCancelled(presses, with: event) }
+    }
+
+    private func endingPresses(_ presses: Set<UIPress>, _ body: () -> Void) {
+        isEndingPresses = true
+        body()
+        isEndingPresses = false
+        for press in presses { if let key = press.key { keysDown.remove(key.keyCode) } }
     }
 
     override func layoutSubviews() {
@@ -1388,7 +1454,8 @@ final class ClipboardTerminalView: TerminalView {
     override func paste(_ sender: Any?) {
         guard acceptsUserInput else { return }
         if let text = clipboard.string, !text.isEmpty {
-            super.paste(sender)
+            // A paste is the person's input, the same as typing it.
+            deliveringTypedInput { super.paste(sender) }
         } else if clipboard.hasImages, let image = clipboard.image,
            let data = image.pngData() {
             onPasteImage?(data)
