@@ -1,6 +1,6 @@
 #if os(macOS)
 import AppKit
-import SwiftTerm
+@testable import SwiftTerm
 import SwiftUI
 import XCTest
 
@@ -37,19 +37,35 @@ final class TerminalHostLayoutTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.close() }
+        // The window is never on screen, so the view would defer every repaint as hidden. Mark it
+        // visible and run its display frames by hand, so each redraw reaches updateDisplay and
+        // the caret placement there, the same as on screen.
+        var pendingFrames: [() -> Void] = []
+        terminal.displayFrameScheduler = { pendingFrames.append($0) }
+        terminal.setDisplayVisible(true)
+        var framesDrawn = 0
+        func drawPendingFrames() {
+            while !pendingFrames.isEmpty {
+                pendingFrames.removeFirst()()
+                framesDrawn += 1
+            }
+        }
         window.layoutIfNeeded()
         terminal.feed(byteArray: Self.redraw(-1)[...])
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        drawPendingFrames()
         window.layoutIfNeeded()
 
         let before = host.layouts
+        framesDrawn = 0
         var framesNeedingLayout = 0
         for index in 0..<50 {
             terminal.feed(byteArray: Self.redraw(index)[...])
+            drawPendingFrames()
             if host.needsLayout || terminal.needsLayout { framesNeedingLayout += 1 }
             window.layoutIfNeeded()
         }
 
+        XCTAssertEqual(framesDrawn, 50, "every redraw should reach a display update")
         XCTAssertEqual(framesNeedingLayout, 0, "redraws that invalidated the host's layout")
         XCTAssertEqual(host.layouts - before, 0, "hosting view layout passes caused by streaming output")
     }

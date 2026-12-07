@@ -424,6 +424,9 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         } else {
             try updateMetalRenderer(enabled: false)
             useMetalRenderer = false
+            // Only now does the caret own the cursor again; restoring it inside
+            // updateMetalRenderer would still see Metal as the renderer.
+            setCaretShown(!terminal.cursorHidden)
         }
     }
 
@@ -450,10 +453,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
             metalView = nil
             metalRenderer = nil
             metalBoundWindow = nil
-            if let caretView = caretView {
-                setCaretShown(!terminal.cursorHidden)
-                caretView.updateCursorStyle()
-            }
+            caretView?.updateCursorStyle()
             needsDisplay = true
         }
     }
