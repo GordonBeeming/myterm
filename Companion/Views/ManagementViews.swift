@@ -286,6 +286,7 @@ struct CompanionSettingsView: View {
     @AppStorage(SessionInboxSection.settingKey) private var groupsInboxByStatus = false
     @AppStorage(CompanionTerminalSettings.fitsTerminalToScreenKey) private var fitsTerminalToScreen = false
     @AppStorage(CompanionTerminalSettings.matchesDeviceAppearanceKey) private var matchesDeviceAppearance = false
+    @AppStorage(AutomaticRemoteControl.settingKey) private var takesControlAutomatically = false
 
     var body: some View {
         Form {
@@ -308,6 +309,11 @@ struct CompanionSettingsView: View {
                 Toggle("Match device light or dark mode", isOn: $matchesDeviceAppearance)
                     .accessibilityIdentifier("terminal-match-appearance")
                 Text("Uses a light terminal in light mode and a dark terminal in dark mode. Colors that a program sets stay the same.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Toggle("Take control automatically", isOn: $takesControlAutomatically)
+                    .accessibilityIdentifier("terminal-take-control-automatically")
+                Text("Typing in a terminal that another device controls takes control, and the terminal resizes to this device. What you type is sent when the Mac agrees, and dropped if it does not.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
