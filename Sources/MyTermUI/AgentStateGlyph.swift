@@ -43,8 +43,14 @@ public struct AgentStateGlyph: View {
         .accessibilityHidden(true)
     }
 
+    /// Every tick re-renders the SwiftUI window hosting the glyph, terminals included, so an
+    /// uncapped timeline repainted the window at display rate for as long as an agent worked.
+    /// A 15pt glyph reads as smooth at this rate.
+    static let frameInterval: TimeInterval = 1.0 / 24
+
     private var timelineGlyph: some View {
-        TimelineView(.animation(paused: reducedMotion || (!isLooping && (kind != "tickDraw" || hasDrawnTick)))) { timeline in
+        TimelineView(.animation(minimumInterval: Self.frameInterval,
+                                paused: reducedMotion || (!isLooping && (kind != "tickDraw" || hasDrawnTick)))) { timeline in
             let elapsed = max(0, timeline.date.timeIntervalSince(appearedAt))
             Canvas { context, size in
                 var scaled = context
