@@ -32,6 +32,54 @@ func nativeRelayLeaseCannotReplaceAnActiveEndpointSocket() throws {
     #expect(throws: RemoteError.connectionInUse) { try RelayEndpointSocketLease.beginNative(scope) }
 }
 
+@Test
+func nativeOwnerPreservesBacklogFailureWhenCheckpointAckRacesWithStreamEnd() async throws {
+    let owner = try await fixtureOwner(endingWith: NativeTerminalWire.frame(0x91, payload: Data()))
+    await #expect(throws: RemoteError.terminalOutputBehind) { try await owner.nextEvent() }
+    await #expect(throws: RemoteError.terminalOutputBehind) { try await owner.acknowledgeCheckpoint(40) }
+    await #expect(throws: RemoteError.controlDenied) { try await owner.sendInput(Data([1])) }
+}
+
+@Test(arguments: [39, 40, 42])
+func nativeOwnerDistinguishesInvalidSequencesFromAMissedOutput(_ sequence: UInt8) async throws {
+    let event = try NativeTerminalWire.frame(0x8a, payload: Data([0, 0, 0, 0, 0, 0, 0, sequence, 65]))
+    let owner = try await fixtureOwner(endingWith: event)
+    let expected: RemoteError = sequence <= 40 ? .invalidMessage : .terminalOutputBehind
+    await #expect(throws: expected) { try await owner.nextEvent() }
+    await #expect(throws: expected) { try await owner.acknowledgeCheckpoint(40) }
+}
+
+private func fixtureOwner(endingWith event: Data) async throws -> NativeRelayTerminalOwner {
+    let sessionID = UUID()
+    let clientID = UUID()
+    let controller = NativeTerminalWire.Controller(owner: clientID, revision: 1, ownerConnected: true)
+    let stream = AsyncThrowingStream<Data, Error> { continuation in
+        do {
+            let frames = try [
+                NativeTerminalWire.frame(0x8a, payload: Data([2]) + NativeTerminalWire.uuidBytes(sessionID)),
+                NativeTerminalWire.frame(0x81, payload: Data([0, 0, 0, 2, 0, 0, 0, 3, 1])),
+                NativeTerminalWire.frame(0x84, payload: NativeTerminalWire.expectedController(controller) + Data([1])),
+                NativeTerminalWire.frame(0x86, payload: Data([0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 1])),
+                NativeTerminalWire.frame(0x87, payload: Data([42])),
+                event,
+            ]
+            for frame in frames { continuation.yield(frame) }
+            continuation.finish()
+        } catch { continuation.finish(throwing: error) }
+    }
+    let owner = NativeRelayTerminalOwner(incoming: stream, clientID: clientID) { request in
+        let header = try NativeTerminalWire.frameHeader(Data(request.prefix(5)))
+        if header.kind == 20 { #expect(request.dropFirst(5) == Data(count: 16)) }
+        else { #expect(header.kind == 18) }
+    }
+    let sessions = try await owner.sessions()
+    #expect(sessions == [sessionID])
+    let attached = try await owner.attach(sessionID: sessionID)
+    #expect(attached.checkpointSequence == 40)
+    #expect(attached.controller == controller)
+    return owner
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MYTERM_RUST_RELAY_TEST_EXECUTABLE"] != nil))
 func swiftRelayTLSAuthenticatesAndReachesTheRustPTYShell() async throws {
     let executable = try #require(ProcessInfo.processInfo.environment["MYTERM_RUST_RELAY_TEST_EXECUTABLE"])
@@ -79,7 +127,7 @@ func swiftRelayTLSAuthenticatesAndReachesTheRustPTYShell() async throws {
     }
 
     let actual = try await RelayTerminalTLS.withConnection(
-        clientKey: approved, pinnedServerKey: pin, carry: carry
+        clientKey: approved, pinnedServerKey: pin, receiveOwnerEvents: true, carry: carry
     ) { terminal in
         let client = try CloudflareCompanionTransport.connectionID(for: approved.endpointID)
         let owner = NativeRelayTerminalOwner(channel: terminal, clientID: client)
@@ -106,6 +154,22 @@ func swiftRelayTLSAuthenticatesAndReachesTheRustPTYShell() async throws {
         }
         try await owner.setControl(false)
         try await readControl(owner, expected: nil)
+        try await owner.setControl(true)
+        try await readControl(owner, expected: client)
+        // Delay the consumer past the shell's exit so the carrier can close with terminal frames still queued.
+        try await owner.sendInput(Data("printf '\\146inal-owner=%s\\n' \"$$\"; exit\n".utf8))
+        try await Task.sleep(for: .milliseconds(150))
+        var finalOutput = Data()
+        do {
+            while true {
+                if case .output(let fragment) = try await owner.nextEvent() {
+                    finalOutput.append(fragment)
+                    try #require(finalOutput.count < 4096)
+                }
+            }
+        } catch RemoteError.disconnected {
+            #expect(String(decoding: finalOutput, as: UTF8.self).contains("final-owner=\(attached.shellPID)"))
+        }
         return attached.shellPID
     }
     #expect(actual > 0)

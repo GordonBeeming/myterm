@@ -93,6 +93,8 @@ const CAPABILITIES_REPLY: u8 = 0x89;
 const SESSION_LIST: u8 = 0x8a;
 const RESTART_STATUS: u8 = 0x8d;
 const PERMISSION_STATUS_REPLY: u8 = 0x90;
+const OUTPUT_BEHIND: u8 = 0x91;
+const SEQUENCED_VIEW_FLAG: u8 = 0x02;
 const SESSION_PAGE_SIZE: usize = 128;
 const SEQUENCE_SIZE: usize = 8;
 const GEOMETRY_FRAME_SIZE: usize = HEADER_SIZE + 4;
@@ -1133,6 +1135,7 @@ impl Server {
             return Ok(());
         }
         let (wire_kind, after, payload) = match kind {
+            REPLAY_ATTACH if client.sequenced_view_negotiated => (CHECKPOINT_ATTACH, None, payload),
             REPLAY_LAUNCH | REPLAY_ATTACH | RESUME if !client.replay_negotiated => {
                 return Err(io::Error::other(
                     "Negotiate terminal replay before attaching",
@@ -1542,6 +1545,10 @@ impl Server {
     }
 
     fn list_sessions(&self, client: &mut Connection, payload: &[u8]) -> io::Result<()> {
+        // An explicit zero cursor asks for the sequenced viewer capability when listing the
+        // first page. Every nonlegacy session ID is nonzero, so older owners still return the
+        // same inventory. An empty request keeps the original response for existing clients.
+        let requests_sequenced_view = payload == NO_OWNER;
         let after = if payload.is_empty() {
             None
         } else {
@@ -1560,7 +1567,12 @@ impl Server {
             .collect();
         matching.sort_unstable();
         let mut reply = Vec::with_capacity(1 + 16 * matching.len().min(SESSION_PAGE_SIZE));
-        reply.push(u8::from(matching.len() > SESSION_PAGE_SIZE));
+        let mut flags = u8::from(matching.len() > SESSION_PAGE_SIZE);
+        if requests_sequenced_view {
+            client.sequenced_view_negotiated = true;
+            flags |= SEQUENCED_VIEW_FLAG;
+        }
+        reply.push(flags);
         for id in matching.into_iter().take(SESSION_PAGE_SIZE) {
             reply.extend_from_slice(&id);
         }
@@ -1878,7 +1890,7 @@ impl Server {
                 {
                     client.queue(kind, packet);
                 } else {
-                    client.end("Local terminal output fell behind. Reattach to continue.");
+                    client.end_output_behind();
                 }
             }
 
@@ -2353,6 +2365,7 @@ struct Connection {
     snapshot: Option<SnapshotDelivery>,
     replay: VecDeque<u8>,
     replay_negotiated: bool,
+    sequenced_view_negotiated: bool,
     sequenced: bool,
     checkpoint_ack: Option<(u64, Instant)>,
     pending_permission: Option<permissions::PendingCheck>,
@@ -2376,6 +2389,7 @@ impl Connection {
             snapshot: None,
             replay: VecDeque::new(),
             replay_negotiated: false,
+            sequenced_view_negotiated: false,
             sequenced: false,
             checkpoint_ack: None,
             pending_permission: None,
@@ -2446,7 +2460,7 @@ impl Connection {
 
     fn queue_bounded(&mut self, kind: u8, bytes: &[u8]) {
         if self.outgoing.len() + HEADER_SIZE + bytes.len() > MAX_QUEUE {
-            self.end("Local terminal output fell behind. Reattach to continue.");
+            self.end_output_behind();
         } else {
             self.queue(kind, bytes);
         }
@@ -2457,9 +2471,21 @@ impl Connection {
         self.observed_control = Some(state);
     }
 
+    fn end_output_behind(&mut self) {
+        if self.sequenced_view_negotiated && self.sequenced {
+            self.close_with_frame(OUTPUT_BEHIND, &[]);
+        } else {
+            self.end("Local terminal output fell behind. Reattach to continue.");
+        }
+    }
+
     fn end(&mut self, message: &str) {
+        self.close_with_frame(END, message.as_bytes());
+    }
+
+    fn close_with_frame(&mut self, kind: u8, payload: &[u8]) {
         if self.closing.is_none() {
-            self.queue(END, message.as_bytes());
+            self.queue(kind, payload);
             self.closing = Some(Instant::now() + HANDSHAKE_TIMEOUT);
         }
     }

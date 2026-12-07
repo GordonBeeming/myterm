@@ -18,36 +18,48 @@ public actor NativeRelayTerminalOwner {
 
     private enum Request: UInt8 {
         case input = 3, resize = 4, view = 6, takeControl = 7, releaseControl = 8
-        case checkpointView = 12, checkpointApplied = 13, sessions = 20
+        case checkpointView = 12, checkpointApplied = 13, sequencedView = 18, sessions = 20
     }
 
-    private let channel: RelayTerminalByteChannel
+    private let sendBytes: @Sendable (Data) async throws -> Void
     public nonisolated let clientID: UUID
     private let reader: Reader
     private var reading = false
     private var controller: NativeTerminalWire.Controller?
     private var checkpointMode = false
+    private var supportsSequencedView = false
+    private var usesSequencedView = false
+    private var lastOutputSequence: UInt64?
     private var outstandingCheckpoint: UInt64?
+    private var streamFailure: (any Error)?
     private var attemptedAttachment = false
 
     init(channel: RelayTerminalByteChannel, clientID: UUID) {
-        self.channel = channel
+        self.init(incoming: channel.incoming, clientID: clientID, send: channel.send)
+    }
+
+    init(incoming: AsyncThrowingStream<Data, Error>, clientID: UUID,
+         send: @escaping @Sendable (Data) async throws -> Void) {
+        sendBytes = send
         self.clientID = clientID
-        reader = Reader(channel.incoming)
+        reader = Reader(incoming)
     }
 
     public func sessions() async throws -> [UUID] {
         guard !attemptedAttachment, !reading else { throw RemoteError.invalidMessage }
         reading = true
         defer { reading = false }
-        var cursor = Data()
+        // The all-zero cursor is before every valid session ID. Old owners answer with the
+        // regular first page, and new owners can advertise the sequenced viewer contract.
+        var cursor = Data(count: 16)
         var result: [UUID] = []
-        for _ in 0..<32 {
+        for page in 0..<32 {
             try await send(.sessions, cursor)
             let (kind, payload) = try await readFrame()
-            guard kind == 0x8a, let more = payload.first, more <= 1,
+            guard kind == 0x8a, let flags = payload.first, flags <= (page == 0 ? 3 : 1),
                   (payload.count - 1).isMultiple(of: 16), payload.count <= 1 + 128 * 16
             else { throw RemoteError.invalidMessage }
+            if page == 0 { supportsSequencedView = flags & 2 != 0 }
             for offset in stride(from: 1, to: payload.count, by: 16) {
                 let id = Data(payload.dropFirst(offset).prefix(16))
                 guard id.contains(where: { $0 != 0 }), cursor.lexicographicallyPrecedes(id) else {
@@ -56,7 +68,7 @@ public actor NativeRelayTerminalOwner {
                 cursor = id
                 result.append(NativeTerminalWire.uuid(id))
             }
-            if more == 0 { return result }
+            if flags & 1 == 0 { return result }
             guard payload.count > 1 else { throw RemoteError.invalidMessage }
         }
         throw RemoteError.messageTooLarge
@@ -68,7 +80,9 @@ public actor NativeRelayTerminalOwner {
         attemptedAttachment = true
         defer { reading = false }
         let ids = NativeTerminalWire.uuidBytes(sessionID) + NativeTerminalWire.uuidBytes(clientID)
-        try await send(checkpoint ? .checkpointView : .view, ids)
+        usesSequencedView = checkpoint && supportsSequencedView
+        let request: Request = usesSequencedView ? .sequencedView : .checkpointView
+        try await send(checkpoint ? request : .view, ids)
         let (kind, identity) = try await readFrame()
         guard kind == 0x81, identity.count == (checkpoint ? 9 : 8),
               !checkpoint || identity.last == 1 || identity.last == 3 else { throw RemoteError.invalidMessage }
@@ -95,6 +109,7 @@ public actor NativeRelayTerminalOwner {
             }
             outstandingCheckpoint = sequence
             checkpointMode = true
+            if usesSequencedView { lastOutputSequence = sequence }
             controller = selected
             return Attachment(shellPID: shellPID, controller: selected, checkpoint: contents,
                               checkpointSequence: sequence)
@@ -105,9 +120,16 @@ public actor NativeRelayTerminalOwner {
 
     /// The owner fences input until the pane applies the checkpoint successfully.
     public func acknowledgeCheckpoint(_ sequence: UInt64) async throws {
+        if let streamFailure { throw streamFailure }
         guard outstandingCheckpoint == sequence else { throw RemoteError.invalidMessage }
         var value = sequence.bigEndian
-        try await send(.checkpointApplied, withUnsafeBytes(of: &value) { Data($0) })
+        do {
+            try await send(.checkpointApplied, withUnsafeBytes(of: &value) { Data($0) })
+        } catch {
+            try Task.checkCancellation()
+            throw streamFailure ?? RemoteError.disconnected
+        }
+        if let streamFailure { throw streamFailure }
         outstandingCheckpoint = nil
     }
 
@@ -118,13 +140,13 @@ public actor NativeRelayTerminalOwner {
     }
 
     public func sendInput(_ input: Data) async throws {
-        guard controller?.owner == clientID, outstandingCheckpoint == nil else { throw RemoteError.controlDenied }
+        guard controller?.owner == clientID, controller?.ownerConnected == true, outstandingCheckpoint == nil else { throw RemoteError.controlDenied }
         guard !input.isEmpty else { return }
         try await send(.input, input)
     }
 
     public func resize(columns: UInt16, rows: UInt16, cellWidth: UInt16, cellHeight: UInt16) async throws {
-        guard controller?.owner == clientID, outstandingCheckpoint == nil else { throw RemoteError.controlDenied }
+        guard controller?.owner == clientID, controller?.ownerConnected == true, outstandingCheckpoint == nil else { throw RemoteError.controlDenied }
         var dimensions = [columns.bigEndian, rows.bigEndian]
         if checkpointMode { dimensions += [cellWidth.bigEndian, cellHeight.bigEndian] }
         try await send(.resize, dimensions.withUnsafeMutableBytes { Data($0) })
@@ -132,30 +154,67 @@ public actor NativeRelayTerminalOwner {
 
     public func nextEvent() async throws -> Event {
         guard !reading, attemptedAttachment else { throw RemoteError.invalidMessage }
+        if let streamFailure { throw streamFailure }
         reading = true
         defer { reading = false }
         let (kind, payload) = try await readFrame()
         switch kind {
-        case 0x82 where !payload.isEmpty: return .output(payload)
-        case 0x88 where [4, 8].contains(payload.count):
-            return .geometry(columns: UInt16(NativeTerminalWire.integer(payload.prefix(2))),
-                             rows: UInt16(NativeTerminalWire.integer(payload.dropFirst(2).prefix(2))))
+        case 0x82 where lastOutputSequence == nil && !payload.isEmpty: return .output(payload)
+        case 0x88 where lastOutputSequence == nil && [4, 8].contains(payload.count):
+            return Self.geometry(payload)
+        case 0x8a where lastOutputSequence != nil && payload.count > 8:
+            try consumeSequence(payload)
+            return .output(Data(payload.dropFirst(8)))
+        case 0x8b where lastOutputSequence != nil && payload.count == 16:
+            try consumeSequence(payload)
+            return Self.geometry(Data(payload.dropFirst(8)))
         case 0x84, 0x85:
-            let state = try NativeTerminalWire.controller(payload)
-            controller = state
-            return .control(state, rejected: kind == 0x85)
-        default: throw RemoteError.invalidMessage
+            do {
+                let state = try NativeTerminalWire.controller(payload)
+                controller = state
+                return .control(state, rejected: kind == 0x85)
+            } catch {
+                throw stopReading(error)
+            }
+        default: throw stopReading(RemoteError.invalidMessage)
         }
     }
 
+    private static func geometry(_ bytes: Data) -> Event {
+        .geometry(columns: UInt16(NativeTerminalWire.integer(bytes.prefix(2))),
+                  rows: UInt16(NativeTerminalWire.integer(bytes.dropFirst(2).prefix(2))))
+    }
+
+    private func consumeSequence(_ payload: Data) throws {
+        let next = NativeTerminalWire.integer(payload.prefix(8))
+        guard let previous = lastOutputSequence, next > previous else {
+            throw stopReading(RemoteError.invalidMessage)
+        }
+        guard next - previous == 1 else { throw stopReading(RemoteError.terminalOutputBehind) }
+        lastOutputSequence = next
+    }
+
     private func send(_ request: Request, _ payload: Data) async throws {
-        try await channel.send(NativeTerminalWire.frame(request.rawValue, payload: payload))
+        try await sendBytes(NativeTerminalWire.frame(request.rawValue, payload: payload))
     }
 
     private func readFrame() async throws -> (UInt8, Data) {
-        let frame = try await reader.read()
-        if frame.0 == 0x83 { throw RemoteError.disconnected }
-        return frame
+        do {
+            let frame = try await reader.read()
+            if frame.0 == 0x83 { throw RemoteError.disconnected }
+            if usesSequencedView, frame.0 == 0x91, frame.1.isEmpty { throw RemoteError.terminalOutputBehind }
+            return frame
+        } catch {
+            throw stopReading(error)
+        }
+    }
+
+    private func stopReading(_ error: any Error) -> any Error {
+        if let streamFailure { return streamFailure }
+        streamFailure = error
+        controller = nil
+        outstandingCheckpoint = nil
+        return error
     }
 
     // The owner admits one reader operation at a time. Its isolation guard

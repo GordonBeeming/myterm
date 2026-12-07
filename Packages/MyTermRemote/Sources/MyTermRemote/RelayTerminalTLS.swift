@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Network
 import NIOCore
 import NIOPosix
 import NIOSSL
@@ -45,6 +46,7 @@ enum RelayTerminalTLS {
     static func withConnection<Output: Sendable>(
         clientKey: CloudflareRelayEndpointKey,
         pinnedServerKey: Data,
+        receiveOwnerEvents: Bool = false,
         carry: @escaping @Sendable (Ciphertext) async throws -> Void,
         use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
     ) async throws -> Output {
@@ -66,14 +68,21 @@ enum RelayTerminalTLS {
         let secured = try await makeChannels(context: context, pinnedServerKey: pinnedServerKey)
         return try await secured.terminal.executeThenClose { inbound, outbound in
             try await secured.wire.executeThenClose { rawInput, rawOutput in
-                try await withThrowingTaskGroup(of: Output.self) { group in
+                try await withThrowingTaskGroup(of: Output?.self) { group in
                     group.addTask {
-                        try await carry(Ciphertext(input: rawInput, output: rawOutput))
+                        defer { secured.wire.channel.close(promise: nil) }
+                        do {
+                            try await carry(Ciphertext(input: rawInput, output: rawOutput))
+                        } catch where receiveOwnerEvents && isTransportClose(error) {
+                            return nil
+                        }
+                        if receiveOwnerEvents { return nil }
                         throw RemoteError.disconnected
                     }
                     group.addTask {
                         try await secured.handshake.get()
-                        return try await runTerminal(inbound, outbound, use: use)
+                        return .some(try await runTerminal(inbound, outbound, receiveOwnerEvents: receiveOwnerEvents,
+                                                           use: use))
                     }
                     defer {
                         // Finishing either side also wakes a handshake promise whose
@@ -82,51 +91,85 @@ enum RelayTerminalTLS {
                         secured.wire.channel.close(promise: nil)
                         group.cancelAll()
                     }
-                    guard let result = try await group.next() else { throw RemoteError.disconnected }
-                    return result
+                    // Closing the wire delivers EOF after ciphertext already written to the pipe.
+                    while let result = try await group.next() {
+                        if let result { return result }
+                    }
+                    throw RemoteError.disconnected
                 }
             }
         }
+    }
+
+    static func isTransportClose(_ error: any Error) -> Bool {
+        if let remote = error as? RemoteError {
+            switch remote {
+            case .disconnected, .offline, .timedOut: return true
+            case .server(let status): return (500..<600).contains(status)
+            default: return false
+            }
+        }
+        if let url = error as? URLError {
+            switch url.code {
+            case .cancelled, .userCancelledAuthentication, .userAuthenticationRequired,
+                 .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+                 .clientCertificateRejected, .clientCertificateRequired:
+                return false
+            default: return true
+            }
+        }
+        if let network = error as? NWError, case .posix = network { return true }
+        return error is POSIXError || error is ChannelError
     }
 
     private static func runTerminal<Output: Sendable>(
         _ inbound: NIOAsyncChannelInboundStream<ByteBuffer>,
         _ outbound: NIOAsyncChannelOutboundWriter<ByteBuffer>,
+        receiveOwnerEvents: Bool,
         use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
     ) async throws -> Output {
         let (records, writer) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(16))
-        return try await withThrowingTaskGroup(of: Output.self) { group in
-            group.addTask {
+        return try await withThrowingTaskGroup(of: Void.self) { producer in
+            producer.addTask {
                 do {
-                    try await decode(inbound, into: writer)
-                    writer.finish(throwing: RemoteError.disconnected)
-                    throw RemoteError.disconnected
+                    try await decode(inbound, receiveOwnerEvents: receiveOwnerEvents, into: writer)
+                    writer.finish()
                 } catch {
                     writer.finish(throwing: error)
-                    throw error
                 }
             }
-            group.addTask {
-                var heartbeat = ByteBuffer()
-                heartbeat.writeInteger(UInt16(0))
-                while !Task.isCancelled {
-                    try await Task.sleep(for: .seconds(1))
-                    try await outbound.write(heartbeat)
-                }
-                throw CancellationError()
-            }
-            group.addTask { try await use(RelayTerminalByteChannel(incoming: records, writer: outbound)) }
             defer {
                 writer.finish()
-                group.cancelAll()
+                producer.cancelAll()
             }
-            guard let result = try await group.next() else { throw RemoteError.disconnected }
-            return result
+            // The consumer must see the last queued frame before the stream's EOF. A typed
+            // owner notice in that frame can distinguish a fallen-behind viewer from an ended PTY.
+            return try await withThrowingTaskGroup(of: Output.self) { group in
+                group.addTask {
+                    var heartbeat = ByteBuffer()
+                    heartbeat.writeInteger(UInt16(0))
+                    while !Task.isCancelled {
+                        try await Task.sleep(for: .seconds(1))
+                        do { try await outbound.write(heartbeat) }
+                        catch {
+                            if receiveOwnerEvents { try await Task.sleep(for: .seconds(2)) }
+                            throw error
+                        }
+                    }
+                    throw CancellationError()
+                }
+                group.addTask { try await use(RelayTerminalByteChannel(incoming: records, writer: outbound)) }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw RemoteError.disconnected }
+                return result
+            }
         }
     }
 
     private static func decode(
         _ stream: NIOAsyncChannelInboundStream<ByteBuffer>,
+        receiveOwnerEvents: Bool,
         into records: AsyncThrowingStream<Data, Error>.Continuation
     ) async throws {
         var pending = ByteBuffer()
@@ -138,9 +181,12 @@ enum RelayTerminalTLS {
                 guard pending.readableBytes >= total else { break }
                 pending.moveReaderIndex(forwardBy: 2)
                 guard size != 0 else { continue }
-                guard let bytes = pending.readBytes(length: size),
-                      case .enqueued = records.yield(Data(bytes)) else {
-                    throw RemoteError.disconnected
+                guard let bytes = pending.readBytes(length: size) else { throw RemoteError.invalidMessage }
+                switch records.yield(Data(bytes)) {
+                case .enqueued: break
+                case .dropped: throw receiveOwnerEvents ? RemoteError.terminalOutputBehind : RemoteError.disconnected
+                case .terminated: return
+                @unknown default: throw RemoteError.invalidMessage
                 }
             }
             pending.discardReadBytes()

@@ -290,6 +290,61 @@ final class SceneStateTests: XCTestCase {
         XCTAssertEqual(state.renderUpdates, [.output(Data("accepted".utf8))])
     }
 
+    func testNativeBacklogPreservesCachedDisplayWhileCheckpointFencesInput() throws {
+        let state = TerminalSurfaceState(route: testTerminalRoute(connectionID: testConnection()))
+        let client = UUID()
+        let owner = NativeTerminalWire.Controller(owner: client, revision: 7, ownerConnected: true)
+        let original = Data([1, 2, 3])
+        state.presentNativeCheckpoint(original, sequence: 30, generation: UUID())
+        state.applyNativeControl(owner, ownClient: client)
+        state.finishNativeCheckpoint(ownClient: client)
+        XCTAssertTrue(state.ownsControl)
+        try state.appendNativeOutput(Data([4]))
+        XCTAssertThrowsError(try state.appendNativeOutput(Data(count: TerminalSurfaceState.maximumBufferedOutputBytes))) {
+            XCTAssertEqual($0 as? RemoteError, .terminalOutputBehind)
+        }
+        let backlogAt = ContinuousClock.now
+        XCTAssertTrue(state.suspendNativeForCheckpoint(now: backlogAt))
+
+        XCTAssertTrue(state.isAwaitingCheckpoint)
+        XCTAssertFalse(state.ownsControl)
+        XCTAssertEqual(state.checkpoint, original)
+        XCTAssertEqual(state.renderUpdates, [.output(Data([4]))])
+        state.applyNativeControl(owner, ownClient: client)
+        XCTAssertFalse(state.ownsControl)
+
+        let replacement = Data([5])
+        state.presentNativeCheckpoint(replacement, sequence: 40, generation: UUID())
+        state.applyNativeControl(owner, ownClient: client)
+        XCTAssertFalse(state.ownsControl)
+        XCTAssertEqual(state.beginNativeCheckpointAcknowledgment(revision: state.checkpointRevision), 40)
+        let appliedAt = backlogAt.advanced(by: .seconds(61))
+        state.finishNativeCheckpoint(ownClient: client, now: appliedAt)
+        XCTAssertTrue(state.ownsControl)
+        XCTAssertEqual(state.checkpoint, replacement)
+        XCTAssertTrue(state.renderUpdates.isEmpty)
+        XCTAssertTrue(state.suspendNativeForCheckpoint(now: appliedAt.advanced(by: .seconds(5))))
+        XCTAssertFalse(state.ownsControl)
+    }
+
+    func testRepeatedNativeBacklogNeedsExplicitRetryAfterRecoveryStops() {
+        let state = TerminalSurfaceState(route: testTerminalRoute(connectionID: testConnection()))
+        let client = UUID()
+        let backlogAt = ContinuousClock.now
+        XCTAssertTrue(state.suspendNativeForCheckpoint(now: backlogAt))
+        state.presentNativeCheckpoint(Data([1]), sequence: 30, generation: UUID())
+        XCTAssertEqual(state.beginNativeCheckpointAcknowledgment(revision: state.checkpointRevision), 30)
+        state.finishNativeCheckpoint(ownClient: client, now: backlogAt)
+
+        XCTAssertFalse(state.suspendNativeForCheckpoint(now: backlogAt.advanced(by: .seconds(4))))
+        XCTAssertFalse(state.suspendNativeForCheckpoint(now: backlogAt.advanced(by: .seconds(60))))
+        XCTAssertTrue(state.isAwaitingCheckpoint)
+        XCTAssertEqual(state.checkpoint, Data([1]))
+
+        state.prepareForReattachment()
+        XCTAssertTrue(state.suspendNativeForCheckpoint())
+    }
+
     func testNativeGeometryIsRenderedInOrderWithOutputAndInvalidatesStaleCompaction() throws {
         let state = TerminalSurfaceState(route: testTerminalRoute(connectionID: testConnection()))
         state.usesNativeRelay = true

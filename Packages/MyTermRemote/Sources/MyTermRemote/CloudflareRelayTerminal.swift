@@ -30,23 +30,31 @@ public struct CloudflareRelayTerminal: Sendable {
     public func withConnection<Output: Sendable>(
         _ use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
     ) async throws -> Output {
+        try await withConnection(receiveOwnerEvents: false, use)
+    }
+
+    private func withConnection<Output: Sendable>(
+        receiveOwnerEvents: Bool,
+        _ use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
+    ) async throws -> Output {
         let scope = RelayEndpointSocketLease.Scope(client: client, account: account, key: localKey)
         let token = try RelayEndpointSocketLease.beginNative(scope)
         defer { RelayEndpointSocketLease.endNative(scope, token: token) }
-        return try await runConnection(nativeToken: token, use)
+        return try await runConnection(nativeToken: token, receiveOwnerEvents: receiveOwnerEvents, use)
     }
 
     public func withOwner<Output: Sendable>(
         _ use: @escaping @Sendable (NativeRelayTerminalOwner) async throws -> Output
     ) async throws -> Output {
         let clientID = try CloudflareCompanionTransport.connectionID(for: localKey.endpointID)
-        return try await withConnection { channel in
+        return try await withConnection(receiveOwnerEvents: true) { channel in
             try await use(NativeRelayTerminalOwner(channel: channel, clientID: clientID))
         }
     }
 
     private func runConnection<Output: Sendable>(
         nativeToken: UUID,
+        receiveOwnerEvents: Bool,
         _ use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
     ) async throws -> Output {
         let serverKey = try await authorizedServerKey()
@@ -55,8 +63,11 @@ public struct CloudflareRelayTerminal: Sendable {
             do {
                 let events = try await socket.connect()
                 let result = try await RelayTerminalTLS.withConnection(
-                    clientKey: localKey, pinnedServerKey: serverKey,
-                    carry: { wire in try await carry(wire, events: events, socket: socket, generation: nativeToken) },
+                    clientKey: localKey, pinnedServerKey: serverKey, receiveOwnerEvents: receiveOwnerEvents,
+                    carry: { wire in
+                        try await carry(wire, events: events, socket: socket, generation: nativeToken,
+                                        receiveOwnerEvents: receiveOwnerEvents)
+                    },
                     use: use
                 )
                 await socket.disconnect()
@@ -81,12 +92,14 @@ public struct CloudflareRelayTerminal: Sendable {
 
     private func carry(_ wire: RelayTerminalTLS.Ciphertext,
                        events: AsyncThrowingStream<CloudflareRelayEvent, Error>,
-                       socket: CloudflareRelaySocket, generation: UUID) async throws {
+                       socket: CloudflareRelaySocket, generation: UUID,
+                       receiveOwnerEvents: Bool) async throws {
         let carrier = NativeRelayCarrier(generation: generation)
         let (oneReady, announceReady) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        try await withThrowingTaskGroup(of: Bool.self) { group in
             group.addTask {
                 var ready = false
+                var canAcknowledge = true
                 defer { announceReady.finish() }
                 for try await event in events {
                     switch event {
@@ -100,11 +113,18 @@ public struct CloudflareRelayTerminal: Sendable {
                         if frame.sender == serverEndpoint, let ciphertext = carrier.serverCiphertext(frame.ciphertext) {
                             try await wire.output.write(ByteBuffer(bytes: ciphertext))
                         }
-                        try await socket.acknowledge(frame.receipt)
+                        if canAcknowledge {
+                            do { try await socket.acknowledge(frame.receipt) }
+                            catch where receiveOwnerEvents && RelayTerminalTLS.isTransportClose(error) {
+                                // The socket has closed, but its event stream can still contain accepted ciphertext.
+                                canAcknowledge = false
+                            }
+                        }
                     case .unavailable(let endpoint):
                         if endpoint == serverEndpoint { throw RemoteError.disconnected }
                     }
                 }
+                return true
             }
             group.addTask {
                 var iterator = oneReady.makeAsyncIterator()
@@ -114,13 +134,20 @@ public struct CloudflareRelayTerminal: Sendable {
                     let bytes = Data(buffer.readableBytesView)
                     for start in stride(from: 0, to: bytes.count, by: RelayTerminalTLS.maximumRecord) {
                         let chunk = Data(bytes.dropFirst(start).prefix(RelayTerminalTLS.maximumRecord))
-                        try await socket.send(destination: serverEndpoint, ciphertext: carrier.frame(chunk, starts: starts))
+                        do {
+                            try await socket.send(destination: serverEndpoint, ciphertext: carrier.frame(chunk, starts: starts))
+                        } catch where receiveOwnerEvents && RelayTerminalTLS.isTransportClose(error) {
+                            return false
+                        }
                         starts = false
                     }
                 }
+                return !receiveOwnerEvents
             }
             defer { group.cancelAll() }
-            _ = try await group.next()
+            while let ended = try await group.next() {
+                if ended { return }
+            }
         }
     }
 }
