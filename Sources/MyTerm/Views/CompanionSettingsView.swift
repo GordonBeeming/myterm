@@ -1,3 +1,4 @@
+import MyTermCore
 import MyTermRemote
 import MyTermUI
 import SwiftUI
@@ -19,6 +20,7 @@ struct CompanionSettingsView: View {
     @State private var diagnosticsError: String?
     @State private var deviceToRevoke: PairedPeer?
     @AppStorage(CompanionHostModel.collectConnectionLogKey) private var collectsConnectionLog = false
+    @AppStorage(AutomaticRemoteControl.settingKey) private var takesControlAutomatically = false
 
     init(companion: CompanionHostModel) {
         _companion = Bindable(wrappedValue: companion)
@@ -237,6 +239,16 @@ struct CompanionSettingsView: View {
                 }
 
                 deploymentCredentialCard
+
+                SettingsCard("Terminal control") {
+                    Toggle("Take control automatically", isOn: $takesControlAutomatically)
+                        .toggleStyle(SettingsSwitchToggleStyle())
+                    Text("Typing in a terminal that a phone or iPad controls takes control back, and "
+                         + "the terminal returns to this Mac's size. The terminal shows which device "
+                         + "sizes it, with Take over.")
+                        .font(Theme.Font.ui(12))
+                        .foregroundStyle(Theme.textSecondary)
+                }
 
                 if let diagnostics = companion.diagnosticsDirectory {
                     SettingsCard("Diagnostics") {

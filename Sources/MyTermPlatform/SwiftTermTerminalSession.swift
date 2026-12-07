@@ -225,6 +225,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private var remoteReplayBytes = 0
     private var remoteCaptureEnabled = false
     private var remoteTakeControlHandler: (@MainActor () -> Void)?
+    /// The name of the Companion device that controls this terminal, for its status.
+    private var remoteControllerName: String?
+    #if DEBUG || MYTERM_RUST_WORKSPACES
+    /// Take control automatically: keys typed while this Mac asks the session owner for control.
+    private var heldRustKeys = HeldInput<NSEvent>()
+    #endif
     private static let maximumRemoteReplayBytes = 4 * 1_024 * 1_024
     private static let maximumRemoteReplayFrames = 4_096
     private static let maximumRemoteInputBytes = 1_024 * 1_024
@@ -276,6 +282,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 #endif
                 self.onEvent?(.agentActivity(report))
             }
+        }
+        terminal.onKeyWithoutControl = { [weak self] event in
+            self?.takeControlForTypedKey(event) ?? false
         }
         terminal.onProgramStatus = { [weak self] report in
             Task { @MainActor [weak self] in
@@ -1303,6 +1312,14 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             rustRequestedGeometry = nil
             resizeRustToFit()
         }
+        if heldRustKeys.isHolding {
+            // Any answer that does not give this Mac control rejects the attempt.
+            if rustMaySendInput && terminal.acceptsUserInput {
+                for event in heldRustKeys.release() { terminal.replayKeyEvent(event) }
+            } else {
+                heldRustKeys.drop()
+            }
+        }
     }
 
     private var rustCellPixels: LocalRustTerminalConnection.CellPixels {
@@ -1355,6 +1372,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func closeRustAttachment(keepingOutage: Bool = false) {
+        heldRustKeys.drop()
         stopWorkingDirectoryPolling()
         connectionLabelTask?.cancel()
         connectionLabelTask = nil
@@ -1999,7 +2017,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
             updateRustInputAvailability()
-            terminal.setRemoteControlBanner(active: active) { [weak self] in
+            terminal.setRemoteControlBanner(active: active, controllerName: remoteControllerName) { [weak self] in
                 self?.remoteTakeControlHandler?()
             }
             if !active { resizeRustToFit() }
@@ -2008,7 +2026,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         #endif
         terminal.acceptsUserInput = !active && !isStarting && !legacyMigrationInputFenced
         terminal.automaticallyResizesTerminal = !active
-        terminal.setRemoteControlBanner(active: active) { [weak self] in
+        terminal.setRemoteControlBanner(active: active, controllerName: remoteControllerName) { [weak self] in
             self?.remoteTakeControlHandler?()
         }
         if !active {
@@ -2018,6 +2036,42 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     public func setRemoteTakeControlHandler(_ handler: (@MainActor () -> Void)?) {
         remoteTakeControlHandler = handler
+    }
+
+    public func setRemoteControllerName(_ name: String?) {
+        remoteControllerName = name
+    }
+
+    /// Take control automatically: a key typed while a Companion device controls this terminal.
+    /// Returns true when the key is consumed. A key is let through only once this Mac has control,
+    /// so it is sent once, and a key from an attempt that is not accepted is never sent (#139).
+    private func takeControlForTypedKey(_ event: NSEvent) -> Bool {
+        guard UserDefaults.standard.bool(forKey: AutomaticRemoteControl.settingKey) else { return false }
+        let commandHeld = event.modifierFlags.contains(.command)
+        if AutomaticRemoteControl.keyTakesControl(settingEnabled: true, anotherDeviceControls: remoteControllerActive,
+                                                  commandHeld: commandHeld) {
+            // This Mac grants its own lease at once.
+            remoteTakeControlHandler?()
+            if remoteControllerActive { return true }
+        }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        let ownerHasAnotherController = rustRecovery?.action == .takeControl || heldRustKeys.isHolding
+        if rustWorkspace != nil,
+           AutomaticRemoteControl.keyTakesControl(settingEnabled: true, anotherDeviceControls: ownerHasAnotherController,
+                                                  commandHeld: commandHeld) {
+            // The session owner answers later, so the key waits for that answer.
+            if heldRustKeys.hold(event) == .requestControl {
+                let attempt = heldRustKeys.attempt
+                performRustRecoveryAction()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(5))
+                    self?.heldRustKeys.drop(attempt: attempt)
+                }
+            }
+            return true
+        }
+        #endif
+        return false
     }
 
     private func emitTermination(exitCode: Int32?, explanation: String? = nil) {
@@ -2146,6 +2200,8 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     fileprivate var onShellActivity: ((ShellActivity) -> Void)?
     var onShellReady: ((String) -> Void)?
     var onRawOutput: ((Data) -> Void)?
+    /// Take control automatically: asked first about each key. Returns true when it consumed it.
+    var onKeyWithoutControl: ((NSEvent) -> Bool)?
     var currentWorkingDirectory: URL?
     private let contentChangeCoalescer = TerminalContentChangeCoalescer()
     // AppKit owns local monitor tokens and requires the opaque value again for removal.
@@ -2246,10 +2302,13 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         }
     }
 
-    func setRemoteControlBanner(active: Bool, takeControl: @escaping @MainActor () -> Void) {
+    func setRemoteControlBanner(active: Bool, controllerName: String? = nil,
+                                takeControl: @escaping @MainActor () -> Void) {
         if active {
             let banner = remoteControlBanner ?? RemoteControlBannerView()
             banner.takeControl = takeControl
+            banner.showsSizedBy(UserDefaults.standard.bool(forKey: AutomaticRemoteControl.settingKey)
+                                ? (controllerName ?? "another device") : nil)
             if banner.superview == nil { addSubview(banner) }
             remoteControlBanner = banner
             needsLayout = true
@@ -2262,6 +2321,14 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     override func layout() {
         super.layout()
         guard let banner = remoteControlBanner else { return }
+        if banner.isSizedByStatus {
+            // Quiet and in the corner, so the smaller grid it describes stays in view.
+            let size = banner.fittingSize
+            let width = min(size.width, bounds.width)
+            banner.frame = NSRect(x: max(0, bounds.width - width - 8), y: max(0, bounds.height - 34),
+                                  width: width, height: 26)
+            return
+        }
         let width = min(max(280, bounds.width * 0.55), bounds.width)
         banner.frame = NSRect(
             x: max(0, (bounds.width - width) / 2),
@@ -2488,35 +2555,46 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     private func installKeyEventMonitor() {
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.window?.firstResponder === self else { return event }
-            let input = TerminalInputEvent(
-                keyCode: event.keyCode,
-                charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
-                modifiers: TerminalInputModifiers(event.modifierFlags)
-            )
-            let kittyKeyboardEnabled = !self.getTerminal().keyboardEnhancementFlags.isEmpty
-            if let sequence = self.wordSelectionInput.sequence(
-                for: input,
-                kittyKeyboardEnabled: kittyKeyboardEnabled,
-                normalShellEditing: self.isShellWordSelectionEditing(),
-                emacsLineEditing: self.emacsWordSelectionEnabled,
-                cursorPosition: self.terminalInputCursorPosition(),
-                characterDistance: self.terminalInputCharacterDistance
-            ) {
-                self.send(sequence)
-                self.scheduleWordSelectionResolutionIfNeeded()
-                return nil
-            }
-            let shouldInspectPasteboard = input.keyCode == 9 && input.modifiers.meaningful == [.command]
-            guard let sequence = TerminalInputTranslator.sequence(
-                for: input,
-                kittyKeyboardEnabled: kittyKeyboardEnabled,
-                clipboardContainsImage: shouldInspectPasteboard && TerminalPasteboard.containsImage(in: .general)
-            ) else {
-                return event
-            }
-            self.send(sequence)
+            if self.onKeyWithoutControl?(event) == true { return nil }
+            return self.translateKeyEvent(event)
+        }
+    }
+
+    /// Sends a key that waited for control, through the same path a live key takes.
+    func replayKeyEvent(_ event: NSEvent) {
+        if let unhandled = translateKeyEvent(event) { keyDown(with: unhandled) }
+    }
+
+    /// Sends the keys MyTerm encodes itself and returns any other key for SwiftTerm.
+    private func translateKeyEvent(_ event: NSEvent) -> NSEvent? {
+        let input = TerminalInputEvent(
+            keyCode: event.keyCode,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+            modifiers: TerminalInputModifiers(event.modifierFlags)
+        )
+        let kittyKeyboardEnabled = !getTerminal().keyboardEnhancementFlags.isEmpty
+        if let sequence = wordSelectionInput.sequence(
+            for: input,
+            kittyKeyboardEnabled: kittyKeyboardEnabled,
+            normalShellEditing: isShellWordSelectionEditing(),
+            emacsLineEditing: emacsWordSelectionEnabled,
+            cursorPosition: terminalInputCursorPosition(),
+            characterDistance: terminalInputCharacterDistance
+        ) {
+            send(sequence)
+            scheduleWordSelectionResolutionIfNeeded()
             return nil
         }
+        let shouldInspectPasteboard = input.keyCode == 9 && input.modifiers.meaningful == [.command]
+        guard let sequence = TerminalInputTranslator.sequence(
+            for: input,
+            kittyKeyboardEnabled: kittyKeyboardEnabled,
+            clipboardContainsImage: shouldInspectPasteboard && TerminalPasteboard.containsImage(in: .general)
+        ) else {
+            return event
+        }
+        send(sequence)
+        return nil
     }
 
     private func scheduleWordSelectionResolutionIfNeeded() {
@@ -2641,6 +2719,10 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 @MainActor
 private final class RemoteControlBannerView: NSVisualEffectView {
     var takeControl: (@MainActor () -> Void)?
+    private let label = NSTextField(labelWithString: "Input is paused on this Mac")
+    private let button = NSButton(title: "Request control", target: nil, action: nil)
+    /// Take control automatically shows a small "Sized by" status instead of the banner.
+    private(set) var isSizedByStatus = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2650,10 +2732,10 @@ private final class RemoteControlBannerView: NSVisualEffectView {
         wantsLayer = true
         layer?.cornerRadius = 8
 
-        let label = NSTextField(labelWithString: "Input is paused on this Mac")
         label.translatesAutoresizingMaskIntoConstraints = false
         label.textColor = .labelColor
-        let button = NSButton(title: "Request control", target: self, action: #selector(takeControlPressed))
+        button.target = self
+        button.action = #selector(takeControlPressed)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.bezelStyle = .rounded
         let controlHelp = "Switches input and resizing to this Mac immediately."
@@ -2671,6 +2753,29 @@ private final class RemoteControlBannerView: NSVisualEffectView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    /// `nil` shows the banner. A device name shows "Sized by <device>" with Take over.
+    func showsSizedBy(_ deviceName: String?) {
+        isSizedByStatus = deviceName != nil
+        if let deviceName {
+            label.stringValue = "Sized by \(deviceName)"
+            label.textColor = .secondaryLabelColor
+            label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            button.title = "Take over"
+            button.controlSize = .small
+            button.bezelStyle = .inline
+            layer?.cornerRadius = 13
+        } else {
+            label.stringValue = "Input is paused on this Mac"
+            label.textColor = .labelColor
+            label.font = .systemFont(ofSize: NSFont.systemFontSize)
+            button.title = "Request control"
+            button.controlSize = .regular
+            button.bezelStyle = .rounded
+            layer?.cornerRadius = 8
+        }
+        superview?.needsLayout = true
+    }
 
     @objc private func takeControlPressed() {
         takeControl?()

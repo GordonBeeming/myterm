@@ -177,6 +177,8 @@ enum SettingsSearch {
         .init(section: .companion, card: nil, title: "Relay", keywords: ["server", "setup link", "connect"]),
         .init(section: .companion, card: nil, title: "Pair a device", keywords: ["iphone", "ipad", "qr code", "phone"]),
         .init(section: .companion, card: nil, title: "Paired devices", keywords: ["revoke", "phone"]),
+        .init(section: .companion, card: nil, title: "Take control automatically",
+              keywords: ["typing", "control", "iphone", "ipad", "take over", "resize"]),
         .init(section: .companion, card: nil, title: "Record this Mac's connection",
               keywords: ["diagnostics", "log", "debug"]),
         .init(section: .companion, card: nil, title: "Deployment credentials",

@@ -2156,6 +2156,7 @@ final class CompanionHostModel {
                 }
                 leases[target.sessionID] = state
                 locallyPausedSessions.insert(target.sessionID)
+                target.session.setRemoteControllerName(peer.peer.name)
                 target.session.setRemoteControllerActive(true)
                 scheduleLeaseExpiry(lease, target: target)
             case .renew:
@@ -2174,6 +2175,7 @@ final class CompanionHostModel {
                 let lease = state.takeover(connectionID: peer.connectionID)
                 leases[target.sessionID] = state
                 locallyPausedSessions.insert(target.sessionID)
+                target.session.setRemoteControllerName(peer.peer.name)
                 target.session.setRemoteControllerActive(true)
                 scheduleLeaseExpiry(lease, target: target)
             }
