@@ -492,7 +492,7 @@ final class SceneModel {
         var attempt = UUID()
         var task: Task<Void, Never>?
         var owner: NativeRelayTerminalOwner?
-        var shellPID: UInt32?
+        var continuity = NativeTerminalContinuity()
     }
 
     @ObservationIgnored private var nativeTerminal: SelectedNativeTerminal?
@@ -891,17 +891,20 @@ final class SceneModel {
         await previous?.task?.value
     }
 
-    private func attachNativeRelay(_ route: TerminalRoute, refreshing: Bool) async {
+    private func attachNativeRelay(_ route: TerminalRoute, refreshing: Bool,
+                                   allowsReplacementShell: Bool = false) async {
         guard isSceneActive, let selected = nativeTerminal, selected.route.id == route.id else { return }
         if selected.task != nil {
             guard refreshing else { return }
             // Invalidate old callbacks before cancellation wakes their socket and reader.
-            nativeTerminal?.attempt = UUID()
+            let retiredAttempt = UUID()
+            nativeTerminal?.attempt = retiredAttempt
             nativeTerminal?.owner = nil
             selected.task?.cancel()
             await selected.task?.value
-            guard isSceneActive, nativeTerminal?.route.id == route.id else { return }
+            guard isSceneActive, nativeTerminal?.attempt == retiredAttempt else { return }
         }
+        nativeTerminal?.continuity.prepareForAttachment(allowsReplacementShell: allowsReplacementShell)
         let state = terminalStates[route.id] ?? restoredTerminalState(for: route)
         state.prepareForReattachment()
         state.usesNativeRelay = true
@@ -959,12 +962,11 @@ final class SceneModel {
                                           route: TerminalRoute, attempt: UUID) throws {
         guard let selected = nativeTerminal, selected.attempt == attempt,
               let state = terminalStates[route.id] else { throw CancellationError() }
-        guard selected.shellPID == nil || selected.shellPID == attachment.shellPID else {
-            throw RemoteError.sessionUnavailable
+        guard let checkpoint = attachment.checkpoint, let sequence = attachment.checkpointSequence else {
+            throw RemoteError.invalidMessage
         }
-        guard let checkpoint = attachment.checkpoint, let sequence = attachment.checkpointSequence,
-              selected.shellPID == nil || sequence >= state.sequence else { throw RemoteError.invalidMessage }
-        nativeTerminal?.shellPID = attachment.shellPID
+        try nativeTerminal?.continuity.accept(shellPID: attachment.shellPID, checkpointSequence: sequence,
+                                              displayedSequence: state.sequence)
         nativeTerminal?.owner = owner
         state.presentNativeCheckpoint(checkpoint, sequence: sequence, generation: attempt)
         state.applyNativeControl(attachment.controller, ownClient: owner.clientID)
@@ -1674,7 +1676,10 @@ final class SceneModel {
         attachRetries.removeValue(forKey: route.id)
         terminalStates[route.id]?.clearRestoreFailure()
         if nativeTerminal?.route.id == route.id {
-            await refreshTerminal(route)
+            await withWorkspaceVisibilityLock {
+                guard selectedConnectionID == route.connectionID else { return }
+                await attachNativeRelay(route, refreshing: true, allowsReplacementShell: true)
+            }
             return
         }
         if connectionPhase.isDown {
@@ -1962,6 +1967,23 @@ final class SceneModel {
             }
         }
         return nil
+    }
+}
+
+struct NativeTerminalContinuity: Sendable {
+    private var shellPID: UInt32?
+
+    mutating func prepareForAttachment(allowsReplacementShell: Bool) {
+        // An explicit Retry can accept a new shell for a pane restored by the server.
+        if allowsReplacementShell { shellPID = nil }
+    }
+
+    mutating func accept(shellPID: UInt32, checkpointSequence: UInt64, displayedSequence: UInt64) throws {
+        if let expected = self.shellPID {
+            guard shellPID == expected else { throw RemoteError.sessionUnavailable }
+            guard checkpointSequence >= displayedSequence else { throw RemoteError.invalidMessage }
+        }
+        self.shellPID = shellPID
     }
 }
 

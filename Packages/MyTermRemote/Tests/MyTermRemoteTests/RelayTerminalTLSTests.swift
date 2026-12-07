@@ -40,6 +40,42 @@ func nativeOwnerPreservesBacklogFailureWhenCheckpointAckRacesWithStreamEnd() asy
     await #expect(throws: RemoteError.controlDenied) { try await owner.sendInput(Data([1])) }
 }
 
+@Test
+func nativeOwnerDrainsBufferedNoticeBeforeFailedHeartbeatEndsHalfOpenStream() async throws {
+    let notice = try NativeTerminalWire.frame(0x91, payload: Data())
+    let (records, writer) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(16))
+    let (terminated, signalTermination) = AsyncStream<Void>.makeStream()
+    writer.onTermination = { _ in signalTermination.finish() }
+    writer.yield(notice)
+
+    await #expect(throws: RemoteError.disconnected) {
+        try await RelayTerminalTLS.consumeWithHeartbeat(receiveOwnerEvents: true, records: writer,
+                                                        heartbeatInterval: .zero, drainGrace: .zero) {
+            throw RemoteError.disconnected
+        } use: {
+            // Model checkpoint import still occupying the consumer after the grace has elapsed.
+            for await _ in terminated {}
+            var reader = records.makeAsyncIterator()
+            let queuedNotice = try await reader.next()
+            #expect(queuedNotice == notice)
+            _ = try await reader.next()
+        }
+    }
+}
+
+@Test
+func legacyRelayHeartbeatPropagatesWriteFailureWithoutWaitingForInboundEOF() async throws {
+    let (records, writer) = AsyncThrowingStream<Data, Error>.makeStream()
+    await #expect(throws: RemoteError.disconnected) {
+        try await RelayTerminalTLS.consumeWithHeartbeat(receiveOwnerEvents: false, records: writer,
+                                                        heartbeatInterval: .zero) {
+            throw RemoteError.disconnected
+        } use: {
+            for try await _ in records {}
+        }
+    }
+}
+
 @Test(arguments: [39, 40, 42])
 func nativeOwnerDistinguishesInvalidSequencesFromAMissedOutput(_ sequence: UInt8) async throws {
     let event = try NativeTerminalWire.frame(0x8a, payload: Data([0, 0, 0, 0, 0, 0, 0, sequence, 65]))

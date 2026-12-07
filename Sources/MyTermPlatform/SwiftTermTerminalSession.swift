@@ -406,10 +406,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     throw TerminalSessionFailure(message: "Automatic startup commands require zsh, bash or fish. Run the saved command manually in this custom shell.")
                 }
             } catch {
-                startupFailure = TerminalSessionFailure(message: error.localizedDescription)
-                // Without the integration no prompt is ever announced, so nothing is typed. The
-                // failure is shown, and the command stays the person's to run.
-                fallbackResume.block()
+                let failure = TerminalSessionFailure(message: error.localizedDescription)
+                startupFailure = failure
+                // Without the integration no prompt is ever announced, so nothing is typed.
+                fallbackResume.block(failure)
                 startupToken = nil
                 environment.removeValue(forKey: "MYTERM_STARTUP_TOKEN")
                 environment.removeValue(forKey: "MYTERM_STARTUP_PARENT_PID")
@@ -555,12 +555,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // The ID names the agent run and stays with it, so every report of that run says the same
         // thing and the server can tell a repeat from a new decision.
         let newID = command == nil ? nil : (rearmID ?? restoreRearmID)
-        // A resume the app is holding to type itself follows the saved command: if the setting went
-        // off or the conversation changed, the old one is not typed.
-        if fallbackResume.command != nil { fallbackResume.replace(command: command) }
-        // The same goes for the command a replacement shell will ask the server to run once it is
-        // attached: turning the setting off must not leave it behind.
-        if deferredRestoreRun != nil { deferredRestoreRun = command }
+        if deferredRestoreRun != nil {
+            fallbackResume.replace(command: command)
+            deferredRestoreRun = command
+        } else if fallbackResume.command != command || restoreRearmID != newID || restoreDirectory != directory {
+            // A decline only authorizes fallback for the exact request the server saw.
+            fallbackResume.replace(command: nil)
+        }
         guard restoreCommand != command || restoreDirectory != directory || restoreRearmID != newID else { return }
         restoreRearmID = newID
         restoreCommand = command
@@ -593,10 +594,15 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         let (command, directory) = (restoreCommand, restoreDirectory)
         let revision = nextRestoreRevision()
         let rearm = restoreRearmID
+        let requestedRun = runningNow.map { command ?? $0 }
+        let uncertainResume = "MyTerm could not confirm whether the saved agent command started. Check the pane before running it again."
         let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
         Task { @MainActor in
             var attempt = 0
             while rustSelection == selection {
+                if let requestedRun,
+                   fallbackResume.command != requestedRun || restoreCommand != command ||
+                   restoreRearmID != rearm || restoreDirectory != directory { return }
                 do {
                     let outcome = try await rustWorkspace.backend.saveRestore(
                         selection: selection, command: command ?? runningNow, directory: directory,
@@ -607,6 +613,14 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     case .saved:
                         break
                     case .unsupported:
+                        guard let requestedRun, fallbackResume.command == requestedRun,
+                              restoreCommand == command, restoreRearmID == rearm, restoreDirectory == directory else { break }
+                        // A failed request might have reached the server before its reply was lost.
+                        guard attempt == 0 else {
+                            fallbackResume.replace(command: nil)
+                            onEvent?(.runtimeNotice(uncertainResume))
+                            break
+                        }
                         fallbackResume.serverCannotRun()
                         typeFallbackResumeIfReady()
                     case .completed:
@@ -628,7 +642,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                     logger.trace("Could not save the server restore command: \(error.localizedDescription, privacy: .public)")
                     guard attempt < 4 else {
                         if runningNow != nil {
-                            onEvent?(.runtimeNotice("MyTerm could not confirm that the saved agent command started. Run it yourself if the agent is not back."))
+                            onEvent?(.runtimeNotice(uncertainResume))
                         }
                         return
                     }
@@ -645,7 +659,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func typeFallbackResumeIfReady() {
-        if let command = fallbackResume.take() {
+        if let blocked = fallbackResume.takeBlocked() {
+            onEvent?(.fallbackResumeDispatchFailed(command: blocked.command, rearmID: restoreRearmID, failure: blocked.failure))
+        } else if let command = fallbackResume.take() {
             typeRestoreCommand(command)
         } else if let command = fallbackResume.takePreempted() {
             onEvent?(.runtimeNotice("MyTerm did not resume the agent because you had started typing. Run it when ready: \(command)"))
@@ -654,9 +670,16 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     /// A server that cannot run the resume leaves it to the app, without retries.
     private func typeRestoreCommand(_ command: String) {
-        guard isRunning else { return }
+        guard isRunning, rustWorkspace != nil else { return }
         do { try sendProcessInput(Data((command + "\n").utf8)) }
-        catch { onEvent?(.runtimeOperationFailed(TerminalSessionFailure(message: error.localizedDescription))) }
+        catch TerminalRemoteSessionError.notRunning,
+              TerminalRemoteSessionError.inputTemporarilyUnavailable,
+              LocalRustTerminalError.backpressure {
+            // These errors happen before the input is queued. A later transport failure cannot
+            // establish whether the shell received the command.
+            let failure = TerminalSessionFailure(message: "The terminal could not accept the saved resume command.")
+            onEvent?(.fallbackResumeDispatchFailed(command: command, rearmID: restoreRearmID, failure: failure))
+        } catch { onEvent?(.runtimeOperationFailed(TerminalSessionFailure(message: error.localizedDescription))) }
     }
 
     private func attachLegacyWorkspaceHost(identifier: UUID, directory: URL) {
@@ -2736,7 +2759,7 @@ struct DeferredResume: Equatable {
     private(set) var command: String?
     private var serverDeclined = false
     private var shellIsReady = false
-    private var blocked = false
+    private var blockingFailure: TerminalSessionFailure?
     private var preempted = false
 
     init(command: String? = nil) { self.command = command }
@@ -2749,18 +2772,24 @@ struct DeferredResume: Equatable {
 
     mutating func serverCannotRun() { serverDeclined = true }
     mutating func shellReady() { shellIsReady = true }
-    mutating func block() { blocked = true }
+    mutating func block(_ failure: TerminalSessionFailure) { blockingFailure = failure }
+
+    mutating func takeBlocked() -> (command: String, failure: TerminalSessionFailure)? {
+        guard serverDeclined, let blockingFailure, let command else { return nil }
+        self.command = nil
+        return (command, blockingFailure)
+    }
 
     /// The command that was held back because a person got to the pane first, so it can be shown
     /// to them instead of typed.
     mutating func takePreempted() -> String? {
-        guard serverDeclined, preempted, !blocked, let command else { return nil }
+        guard serverDeclined, preempted, blockingFailure == nil, let command else { return nil }
         self.command = nil
         return command
     }
 
     mutating func take() -> String? {
-        guard serverDeclined, shellIsReady, !blocked, !preempted, let command else { return nil }
+        guard serverDeclined, shellIsReady, blockingFailure == nil, !preempted, let command else { return nil }
         self.command = nil
         return command
     }

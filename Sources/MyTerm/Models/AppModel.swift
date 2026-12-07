@@ -3136,6 +3136,16 @@ final class AppModel {
             cancelAutomaticLegacyMove(forTab: tabID)
         case .runtimeNotice(let message):
             presentTerminalNotice(message, kind: .notice, sessionID: sessionID)
+        case .fallbackResumeDispatchFailed(let command, let rearmID, let failure):
+            guard let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID),
+                  let session = tab.terminalSession, session.id == sessionID, let recovery = session.agentSession,
+                  agentRunIDs[tabID] == rearmID,
+                  let settings = try? store.resolvedSettings(for: workspaceID),
+                  agentResumeCommand(for: session, name: tab.customTitle, settings: settings) == command else { return }
+            recordAgentResumeDispatchFailure(
+                recovery, workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID
+            )
+            presentTerminalNotice(failure.localizedDescription, kind: .error, sessionID: sessionID)
         case .initialCommandFailed(let error), .runtimeOperationFailed(let error):
             presentTerminalNotice(error.localizedDescription, kind: .error, sessionID: sessionID)
         case .initialCommandSentAfterDelay:

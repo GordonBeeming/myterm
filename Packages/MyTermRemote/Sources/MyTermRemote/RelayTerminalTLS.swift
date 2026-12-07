@@ -143,27 +143,46 @@ enum RelayTerminalTLS {
                 writer.finish()
                 producer.cancelAll()
             }
-            // The consumer must see the last queued frame before the stream's EOF. A typed
-            // owner notice in that frame can distinguish a fallen-behind viewer from an ended PTY.
-            return try await withThrowingTaskGroup(of: Output.self) { group in
-                group.addTask {
-                    var heartbeat = ByteBuffer()
-                    heartbeat.writeInteger(UInt16(0))
-                    while !Task.isCancelled {
-                        try await Task.sleep(for: .seconds(1))
-                        do { try await outbound.write(heartbeat) }
-                        catch {
-                            if receiveOwnerEvents { try await Task.sleep(for: .seconds(2)) }
-                            throw error
-                        }
-                    }
-                    throw CancellationError()
-                }
-                group.addTask { try await use(RelayTerminalByteChannel(incoming: records, writer: outbound)) }
-                defer { group.cancelAll() }
-                guard let result = try await group.next() else { throw RemoteError.disconnected }
-                return result
+            return try await consumeWithHeartbeat(receiveOwnerEvents: receiveOwnerEvents, records: writer) {
+                var heartbeat = ByteBuffer()
+                heartbeat.writeInteger(UInt16(0))
+                try await outbound.write(heartbeat)
+            } use: {
+                try await use(RelayTerminalByteChannel(incoming: records, writer: outbound))
             }
+        }
+    }
+
+    static func consumeWithHeartbeat<Output: Sendable>(
+        receiveOwnerEvents: Bool,
+        records: AsyncThrowingStream<Data, Error>.Continuation,
+        heartbeatInterval: Duration = .seconds(1),
+        drainGrace: Duration = .seconds(2),
+        sendHeartbeat: @escaping @Sendable () async throws -> Void,
+        use: @escaping @Sendable () async throws -> Output
+    ) async throws -> Output {
+        try await withThrowingTaskGroup(of: Output?.self) { group in
+            group.addTask {
+                while !Task.isCancelled {
+                    try await Task.sleep(for: heartbeatInterval)
+                    do { try await sendHeartbeat() }
+                    catch {
+                        guard receiveOwnerEvents else { throw error }
+                        // Bound the wait for more records from a half-open peer. Ending the stream
+                        // leaves its queued owner notices available to a still-busy consumer.
+                        try await Task.sleep(for: drainGrace)
+                        records.finish(throwing: error)
+                        return nil
+                    }
+                }
+                throw CancellationError()
+            }
+            group.addTask { .some(try await use()) }
+            defer { group.cancelAll() }
+            while let result = try await group.next() {
+                if let result { return result }
+            }
+            throw RemoteError.disconnected
         }
     }
 

@@ -290,6 +290,25 @@ final class SceneStateTests: XCTestCase {
         XCTAssertEqual(state.renderUpdates, [.output(Data("accepted".utf8))])
     }
 
+    func testNewNativeContinuityBaselineAcceptsRestoredShellAndStartsCheckingItsSequence() throws {
+        var continuity = NativeTerminalContinuity()
+        try continuity.accept(shellPID: 123, checkpointSequence: 80, displayedSequence: 0)
+        continuity.prepareForAttachment(allowsReplacementShell: false)
+        XCTAssertThrowsError(try continuity.accept(shellPID: 456, checkpointSequence: 8, displayedSequence: 80)) {
+            XCTAssertEqual($0 as? RemoteError, .sessionUnavailable)
+        }
+        XCTAssertThrowsError(try continuity.accept(shellPID: 123, checkpointSequence: 79, displayedSequence: 80)) {
+            XCTAssertEqual($0 as? RemoteError, .invalidMessage)
+        }
+
+        continuity.prepareForAttachment(allowsReplacementShell: true)
+        try continuity.accept(shellPID: 456, checkpointSequence: 8, displayedSequence: 80)
+        XCTAssertThrowsError(try continuity.accept(shellPID: 456, checkpointSequence: 7, displayedSequence: 8)) {
+            XCTAssertEqual($0 as? RemoteError, .invalidMessage)
+        }
+        try continuity.accept(shellPID: 456, checkpointSequence: 9, displayedSequence: 8)
+    }
+
     func testNativeBacklogPreservesCachedDisplayWhileCheckpointFencesInput() throws {
         let state = TerminalSurfaceState(route: testTerminalRoute(connectionID: testConnection()))
         let client = UUID()

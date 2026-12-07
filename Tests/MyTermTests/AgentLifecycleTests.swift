@@ -711,6 +711,34 @@ final class AgentLifecycleTests: XCTestCase {
         }
     }
 
+    func testOnlyTheCurrentFallbackRunCanPutItsConversationIntoManualRecovery() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        let previousRun = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+        fixture.emit(.ready, agent: "codex", session: "replacement-id")
+        let currentRun = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+        let failure = TerminalSessionFailure(message: "The terminal could not accept the saved resume command.")
+
+        fixture.session.emit(.fallbackResumeDispatchFailed(
+            command: "codex resume 'original-id'", rearmID: previousRun, failure: failure
+        ))
+        fixture.session.emit(.fallbackResumeDispatchFailed(
+            command: "codex resume 'replacement-id'", rearmID: previousRun, failure: failure
+        ))
+        XCTAssertEqual(fixture.savedSession?.sessionID, "replacement-id")
+        XCTAssertNil(fixture.savedSession?.resumeDispatchFailed)
+        XCTAssertNil(fixture.model.terminalNotices[try fixture.terminalSessionID()])
+
+        fixture.session.emit(.fallbackResumeDispatchFailed(
+            command: "codex resume 'replacement-id'", rearmID: currentRun, failure: failure
+        ))
+        XCTAssertEqual(fixture.savedSession?.sessionID, "replacement-id")
+        XCTAssertEqual(fixture.savedSession?.resumeDispatchFailed, true)
+        XCTAssertNil(fixture.session.restoreCommands.last?.command)
+        XCTAssertTrue(fixture.model.terminalNotices[try fixture.terminalSessionID()]?
+            .message.contains("codex resume 'replacement-id'") == true)
+    }
+
     func testTurningOffAgentRestorationHidesTheManualRecoveryNotice() throws {
         let fixture = try makeFixture(isActive: false)
         fixture.emit(.ready, agent: "codex", session: "original-id")

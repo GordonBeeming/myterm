@@ -442,10 +442,14 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
 
     func testAFallbackResumeIsNeverTypedWhenTheShellIntegrationFailedOrNeverReports() {
         var failed = DeferredResume(command: "x")
-        failed.block()
+        let failure = TerminalSessionFailure(message: "The startup integration is unavailable.")
+        failed.block(failure)
+        XCTAssertNil(failed.takeBlocked(), "the server may still run the command")
         failed.serverCannotRun()
         failed.shellReady()
         XCTAssertNil(failed.take())
+        XCTAssertEqual(failed.takeBlocked()?.command, "x")
+        XCTAssertNil(failed.takeBlocked(), "the failure is reported once")
 
         var silent = DeferredResume(command: "x")
         silent.serverCannotRun()
