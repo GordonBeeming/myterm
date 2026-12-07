@@ -38,34 +38,39 @@ final class TerminalHostLayoutTests: XCTestCase {
         window.contentView = host
         defer { window.close() }
         // The window is never on screen, so the view would defer every repaint as hidden. Mark it
-        // visible and run its display frames by hand, so each redraw reaches updateDisplay and
-        // the caret placement there, the same as on screen.
+        // visible, and run any scheduled display frame by hand, so each redraw reaches
+        // updateDisplay and the caret placement in it the way it does on screen. Closing a
+        // synchronized-output window paints straight away rather than through a frame.
         var pendingFrames: [() -> Void] = []
         terminal.displayFrameScheduler = { pendingFrames.append($0) }
-        terminal.setDisplayVisible(true)
-        var framesDrawn = 0
         func drawPendingFrames() {
-            while !pendingFrames.isEmpty {
-                pendingFrames.removeFirst()()
-                framesDrawn += 1
-            }
+            while !pendingFrames.isEmpty { pendingFrames.removeFirst()() }
         }
+        // SwiftUI puts the terminal in the window during this first layout, and moving to an
+        // off-screen window marks it hidden, so it is made visible after that.
         window.layoutIfNeeded()
+        terminal.setDisplayVisible(true)
         terminal.feed(byteArray: Self.redraw(-1)[...])
         drawPendingFrames()
         window.layoutIfNeeded()
 
         let before = host.layouts
-        framesDrawn = 0
+        var caretsPlaced = 0
         var framesNeedingLayout = 0
         for index in 0..<50 {
             terminal.feed(byteArray: Self.redraw(index)[...])
             drawPendingFrames()
+            // Each redraw leaves the cursor shown on the prompt line, after "> " at column 3.
+            let caret = try XCTUnwrap(terminal.caretView)
+            let expectedX = terminal.cellDimension.width * 4
+            if caret.superview === terminal, !caret.isHidden, abs(caret.frame.origin.x - expectedX) < 0.5 {
+                caretsPlaced += 1
+            }
             if host.needsLayout || terminal.needsLayout { framesNeedingLayout += 1 }
             window.layoutIfNeeded()
         }
 
-        XCTAssertEqual(framesDrawn, 50, "every redraw should reach a display update")
+        XCTAssertEqual(caretsPlaced, 50, "every redraw should show the caret at the prompt")
         XCTAssertEqual(framesNeedingLayout, 0, "redraws that invalidated the host's layout")
         XCTAssertEqual(host.layouts - before, 0, "hosting view layout passes caused by streaming output")
     }
