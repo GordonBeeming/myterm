@@ -218,6 +218,17 @@ final class AutomaticControlTests: XCTestCase {
         XCTAssertTrue(state.heldInput.isHolding)
     }
 
+    func testKeysExpireEvenAfterAnUpdateClearedThePendingRequest() {
+        let state = viewer()
+        _ = state.receiveTypedInput(bytes("l"))
+        state.beginUserControlRequest()
+        let serial = state.controlRequestSerial
+        // A control update that does not answer the request, such as the other device's renewal.
+        state.applyNativeControl(controller(otherClient, revision: 4), ownClient: ownClient)
+        state.expireControlRequest(serial: serial)
+        XCTAssertFalse(state.heldInput.isHolding, "A later grant cannot send keys from an expired request")
+    }
+
     func testAnsweredRequestDoesNotExpire() {
         let state = viewer(revision: 4)
         _ = state.receiveTypedInput(bytes("l"))

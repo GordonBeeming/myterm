@@ -2296,9 +2296,11 @@ final class TerminalSurfaceState {
     /// Counts control requests, so a timeout acts only on the request it was started for.
     @ObservationIgnored private(set) var controlRequestSerial = 0
 
-    /// The request `serial` got no answer in time: stop waiting, and drop the keys held for it.
+    /// The request `serial` got no grant in time: stop waiting, and drop the keys held for it.
+    /// A control update that does not answer the request can clear the pending flag first, so
+    /// only the serial and a grant decide.
     func expireControlRequest(serial: Int) {
-        guard serial == controlRequestSerial, isControlRequestPending else { return }
+        guard serial == controlRequestSerial, !ownsControl else { return }
         isControlRequestPending = false
         heldInput.drop()
     }

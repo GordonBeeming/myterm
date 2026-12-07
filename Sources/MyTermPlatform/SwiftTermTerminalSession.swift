@@ -1310,6 +1310,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     private func applyRustController(_ controller: LocalRustTerminalConnection.Controller) {
         let previouslyControlled = rustMaySendInput
+        let previousRevision = rustController?.revision
         rustController = controller
         rustRecovery?.action = rustMaySendInput ? nil : .takeControl
         updateRustInputAvailability()
@@ -1318,12 +1319,13 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             resizeRustToFit()
         }
         if heldRustKeys.isHolding {
-            // Any answer that does not give this Mac control rejects the attempt.
             if rustMaySendInput && terminal.acceptsUserInput {
                 for event in heldRustKeys.release() { terminal.replayKeyEvent(event) }
-            } else {
+            } else if controller.revision != previousRevision {
+                // Control moved elsewhere, so the request is stale.
                 heldRustKeys.drop()
             }
+            // The same revision only reports a change of connection, not an answer: keep waiting.
         }
     }
 
@@ -2084,7 +2086,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// reports key events never gets a press without its release.
     private func holdKeyReleaseForTakeover(_ event: NSEvent) -> Bool {
         #if DEBUG || MYTERM_RUST_WORKSPACES
-        guard heldRustKeys.isHolding else { return false }
+        guard heldRustKeys.elements.contains(where: { $0.type == .keyDown && $0.keyCode == event.keyCode })
+        else { return false }
         _ = heldRustKeys.hold(event)
         return true
         #else
@@ -2615,10 +2618,10 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
     private func installKeyEventMonitor() {
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-            guard let self, self.window?.firstResponder === self else { return event }
-            if event.type == .keyUp {
-                return self.onKeyUpWithoutControl?(event) == true ? nil : event
-            }
+            guard let self else { return event }
+            // A release goes to the pane that holds its press, even after focus has moved.
+            if event.type == .keyUp, self.onKeyUpWithoutControl?(event) == true { return nil }
+            guard self.window?.firstResponder === self, event.type == .keyDown else { return event }
             if self.onKeyWithoutControl?(event) == true { return nil }
             return self.translateKeyEvent(event)
         }
@@ -2633,9 +2636,10 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         }
     }
 
-    /// Page Up and Page Down scroll this view's history unless a program asked for every key.
+    /// Page Up and Page Down scroll this view's history in the normal screen, unless a program asked for every key.
     func keyScrollsLocally(_ event: NSEvent) -> Bool {
-        guard getTerminal().keyboardEnhancementFlags.isEmpty,
+        // In the alternate screen, SwiftTerm sends paging keys to the program.
+        guard getTerminal().keyboardEnhancementFlags.isEmpty, !getTerminal().isCurrentBufferAlternate,
               let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first else { return false }
         return Int(scalar.value) == NSPageUpFunctionKey || Int(scalar.value) == NSPageDownFunctionKey
     }
