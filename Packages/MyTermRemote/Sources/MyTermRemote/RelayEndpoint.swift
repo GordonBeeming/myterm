@@ -16,6 +16,7 @@ public enum RemoteError: Error, LocalizedError, Equatable, Sendable {
     case disconnected
     case connectionInUse
     case sessionUnavailable
+    case terminalOutputBehind
     case offline
     case timedOut
     case unsafeRedirect
@@ -42,6 +43,7 @@ public enum RemoteError: Error, LocalizedError, Equatable, Sendable {
         case .disconnected: "The host is not connected."
         case .connectionInUse: "This MyTerm endpoint already has an open terminal connection."
         case .sessionUnavailable: "That terminal session is unavailable on this MyTerm server."
+        case .terminalOutputBehind: "Terminal output fell behind. Reattach to continue."
         case .offline: "The relay could not be reached."
         case .timedOut: "The relay did not respond in time."
         case .unsafeRedirect: "The relay attempted to redirect credentials to another origin."

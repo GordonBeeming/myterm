@@ -71,9 +71,9 @@ final class CompanionMachineListTests: XCTestCase {
                       || app.buttons["Projects"].exists)
         attachScreenshot(app, name: "companion-workspace-sidebar")
 
-        let workspace = app.descendants(matching: .any)["workspace-7C4D2A91-0000-4000-8000-000000000032"]
-        let notes = app.descendants(matching: .any)["workspace-7C4D2A91-0000-4000-8000-000000000031"]
-        let scratch = app.descendants(matching: .any)["workspace-7C4D2A91-0000-4000-8000-000000000033"]
+        let workspace = app.buttons["workspace-7C4D2A91-0000-4000-8000-000000000032"]
+        let notes = app.buttons["workspace-7C4D2A91-0000-4000-8000-000000000031"]
+        let scratch = app.buttons["workspace-7C4D2A91-0000-4000-8000-000000000033"]
         let folder = app.buttons["workspace-folder-7C4D2A91-0000-4000-8000-000000000030"]
         XCTAssertTrue(folder.waitForExistence(timeout: 5))
         XCTAssertTrue(workspace.exists)

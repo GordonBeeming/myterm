@@ -29,6 +29,13 @@ final class AgentSessionRecoveryTests: XCTestCase {
         XCTAssertFalse(AgentSessionResume.canResume(other))
     }
 
+    func testManualRecoveryDoesNotOfferAConversationIdentifierStartingWithAnOptionMarker() throws {
+        for agent in ["codex", "grok"] {
+            let handle = try XCTUnwrap(AgentSessionHandle(agent: agent, sessionID: "--help"))
+            XCTAssertNil(AgentSessionResume.manualCommand(for: handle.recordingResumeDispatchFailure()))
+        }
+    }
+
     func testAClaudeConversationResumesUnderTheProfileItRanIn() throws {
         func command(_ path: String, name: String? = nil) throws -> String? {
             let handle = try XCTUnwrap(AgentSessionHandle(

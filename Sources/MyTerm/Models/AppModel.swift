@@ -76,6 +76,8 @@ final class AppModel {
     private let externalWebOpener: ExternalWebOpener
     @ObservationIgnored private let makeCompanionHost: CompanionHostFactory
     private(set) var terminalSessions: [TerminalSessionID: any TerminalProcessSession] = [:]
+    // Runtime callbacks can be rebound when a pane moves, but the initial dispatch still belongs to its terminal.
+    @ObservationIgnored var pendingInitialAgentResumes: [TerminalSessionID: AgentSessionHandle] = [:]
     private var rustTerminalsStopping: Set<TerminalSessionID> = []
     private(set) var browserControllers: [BrowserSessionID: BrowserSessionController] = [:]
     var browserAddressFocusRequest: BrowserAddressFocusRequest?
@@ -2839,6 +2841,9 @@ final class AppModel {
                 continuityDirectory: terminalContinuityDirectory
             )
         )
+        if initialCommand == nil, resumeCommand != nil {
+            pendingInitialAgentResumes[session.id] = session.agentSession
+        }
         process.onEvent = { [weak self] event in
             self?.handle(
                 event,
@@ -2884,9 +2889,14 @@ final class AppModel {
             #endif
         } catch {
             terminalSessions.removeValue(forKey: session.id)
+            pendingInitialAgentResumes.removeValue(forKey: session.id)
             throw error
         }
         syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+        if settings.restoresAgentSessions, terminalNotices[session.id] == nil,
+           let notice = manualAgentRecoveryNotice(for: session.agentSession) {
+            presentTerminalNotice(notice, kind: .error, sessionID: session.id)
+        }
         // A pane that comes back without its resume command comes back to a prompt, and a pane at
         // its prompt has left its conversation. The name goes with it, whether or not there was a
         // handle to resume. Cleared only once the pane is running: a pane that failed to start has
@@ -3095,7 +3105,12 @@ final class AppModel {
             )
         case .transportAttached:
             cancelReconnectNotice(sessionID: sessionID)
-            if terminalNotices[sessionID]?.kind == .reconnecting { dismissTerminalNotice(sessionID: sessionID) }
+            if terminalNotices[sessionID]?.kind == .reconnecting {
+                dismissTerminalNotice(sessionID: sessionID)
+                if let notice = enabledManualAgentRecoveryNotice(for: sessionID) {
+                    presentTerminalNotice(notice, kind: .error, sessionID: sessionID)
+                }
+            }
             guard let remote = terminalSessions[sessionID] as? any TerminalRemoteSession else { return }
             companionHost.observe(session: remote, workspaceID: workspaceID, groupID: tabGroupID,
                                   tabID: tabID, sessionID: sessionID)
@@ -3121,11 +3136,30 @@ final class AppModel {
             cancelAutomaticLegacyMove(forTab: tabID)
         case .runtimeNotice(let message):
             presentTerminalNotice(message, kind: .notice, sessionID: sessionID)
+        case .fallbackResumeDispatchFailed(let command, let rearmID, let failure):
+            guard let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID),
+                  let session = tab.terminalSession, session.id == sessionID, let recovery = session.agentSession,
+                  agentRunIDs[tabID] == rearmID,
+                  let settings = try? store.resolvedSettings(for: workspaceID),
+                  agentResumeCommand(for: session, name: tab.customTitle, settings: settings) == command else { return }
+            recordAgentResumeDispatchFailure(
+                recovery, workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID
+            )
+            presentTerminalNotice(failure.localizedDescription, kind: .error, sessionID: sessionID)
         case .initialCommandFailed(let error):
+            if let recovery = pendingInitialAgentResumes.removeValue(forKey: sessionID) {
+                recordAgentResumeDispatchFailure(
+                    recovery, workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID
+                )
+            }
+            presentTerminalNotice(error.localizedDescription, kind: .error, sessionID: sessionID)
+        case .runtimeOperationFailed(let error):
             presentTerminalNotice(error.localizedDescription, kind: .error, sessionID: sessionID)
         case .initialCommandSentAfterDelay:
+            pendingInitialAgentResumes.removeValue(forKey: sessionID)
             dismissTerminalNotice(sessionID: sessionID)
         case .processTerminated(let exitCode):
+            pendingInitialAgentResumes.removeValue(forKey: sessionID)
             cancelReconnectNotice(sessionID: sessionID)
             if let exitCode, exitCode != 0 {
                 presentTerminalNotice("Terminal exited with status \(exitCode).", kind: .error, sessionID: sessionID)
@@ -3191,9 +3225,15 @@ final class AppModel {
             else { isRestoration = false }
             // A report about a conversation the pane has already left says nothing about the one
             // it is in now, so neither the cook nor the session hears it.
-            if let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession,
-               isReportOfALeftConversation(report, tabID: tabID, in: terminal) {
+            let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession
+            if let terminal, isReportOfALeftConversation(report, tabID: tabID, in: terminal) {
                 return
+            }
+            if !isRestoration, report.activity == .ready, let saved = terminal?.agentSession,
+               terminal?.id == sessionID, saved.resumeDispatchFailed == true,
+               saved.agent == report.agent, saved.sessionID == report.sessionID {
+                // A live startup can repeat the saved screen's report exactly after a manual retry.
+                nativeAgentReportFilters.removeValue(forKey: tabID)
             }
             guard let accepted = nativeAgentReportFilters[tabID, default: AgentReportFilter()].process(report) else {
                 // A dropped report is a repeat or a straggler, so it never changes which conversation
@@ -3431,6 +3471,7 @@ final class AppModel {
         terminalNotices.removeValue(forKey: sessionID)
         cancelReconnectNotice(sessionID: sessionID)
         stoppedShellSessions.remove(sessionID)
+        pendingInitialAgentResumes.removeValue(forKey: sessionID)
         guard let process = terminalSessions.removeValue(forKey: sessionID) else {
             let directory = terminalContinuityDirectory
             Task { @MainActor [weak self] in
@@ -3558,6 +3599,10 @@ final class AppModel {
                     terminalSessions[sessionID]?.apply(runtimeConfiguration: configuration)
                     // Whether a conversation is resumed is a setting, and the server holds a copy.
                     syncServerRestoreCommand(tab: tab, workspaceID: workspaceID)
+                    if !settings.restoresAgentSessions,
+                       let notice = manualAgentRecoveryNotice(for: tab.terminalSession?.agentSession) {
+                        dismissManualAgentRecoveryNotice(notice, sessionID: sessionID)
+                    }
                 }
                 if let browserID = tab.browserSession?.id {
                     browserControllers[browserID]?.allowsLocalFileJavaScript = settings.allowsLocalFileJavaScript
@@ -4264,7 +4309,22 @@ final class AppModel {
     }
 
     func presentTerminalNotice(_ message: String, kind: TerminalPaneNotice.Kind, sessionID: TerminalSessionID) {
-        terminalNotices[sessionID] = TerminalPaneNotice(message: message, kind: kind)
+        var combined = message
+        if let recovery = enabledManualAgentRecoveryNotice(for: sessionID), !message.hasSuffix(recovery) {
+            combined += "\n" + recovery
+        }
+        terminalNotices[sessionID] = TerminalPaneNotice(message: combined, kind: kind)
+    }
+
+    func dismissManualAgentRecoveryNotice(_ notice: String, sessionID: TerminalSessionID) {
+        guard let current = terminalNotices[sessionID] else { return }
+        if current.message == notice {
+            dismissTerminalNotice(sessionID: sessionID)
+        } else if current.message.hasSuffix("\n" + notice) {
+            terminalNotices[sessionID] = TerminalPaneNotice(
+                message: String(current.message.dropLast(notice.count + 1)), kind: current.kind
+            )
+        }
     }
 
     private func scheduleReconnectNotice(_ message: String, sessionID: TerminalSessionID) {

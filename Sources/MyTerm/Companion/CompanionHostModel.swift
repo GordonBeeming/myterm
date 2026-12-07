@@ -3065,6 +3065,7 @@ final class CompanionHostModel {
         case .disconnected: "disconnected"
         case .connectionInUse: "connection_in_use"
         case .sessionUnavailable: "session_unavailable"
+        case .terminalOutputBehind: "terminal_output_behind"
         case .offline: "offline"
         case .timedOut: "timed_out"
         case .unsafeRedirect: "unsafe_redirect"

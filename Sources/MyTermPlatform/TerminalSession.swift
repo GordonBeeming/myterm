@@ -297,6 +297,9 @@ public enum TerminalSessionEvent: Equatable, Sendable {
     case failed(TerminalSessionFailure)
     /// A startup command could not be sent, but the terminal process is still usable.
     case initialCommandFailed(TerminalSessionFailure)
+    /// The server declined this run and the app verified that its fallback did not submit the command.
+    case fallbackResumeDispatchFailed(command: String, rearmID: String?, failure: TerminalSessionFailure)
+    case runtimeOperationFailed(TerminalSessionFailure)
     /// A shell that missed the readiness grace period became ready, and its startup command was
     /// sent. Any notice that said the command was still waiting no longer applies.
     case initialCommandSentAfterDelay

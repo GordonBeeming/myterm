@@ -10,12 +10,19 @@ owner_pid=''
 cargo_pid=''
 cleanup() {
     local status=$?
+    local pid
     trap - EXIT
     if [[ -n "$cargo_pid" ]]; then
         touch "$fixture/stop"
         if [[ -n "$fixture_pid" ]]; then kill -CONT "$fixture_pid" 2>/dev/null || true; fi
         if [[ -n "$owner_pid" ]]; then kill -CONT "$owner_pid" 2>/dev/null || true; fi
         if ! wait "$cargo_pid"; then status=1; fi
+        for pid in "$fixture_pid" "$owner_pid"; do
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                echo "Direct fixture process $pid is still running" >&2
+                status=1
+            fi
+        done
     fi
     if [[ "$status" != 0 && -f "$fixture/rust.log" ]]; then
         cat "$fixture/rust.log" >&2
@@ -36,7 +43,17 @@ trap cleanup EXIT
 fingerprint="$(openssl x509 -in "$fixture/server.pem" -outform DER | shasum -a 256 | cut -d ' ' -f 1)"
 
 # Build before starting the bounded fixture lifetime.
+python3 -B Vendor/MyTermApproval/prepare.py --swift-host
 swift build --jobs 8 --build-tests
+test_bundle="$(swift build --show-bin-path)/MyTermPlatformTests.xctest"
+test_class=MyTermPlatformTests.DirectRustTerminalConnectionTests
+initial_tests=(
+    "$test_class/testAuthenticatedSwiftClientReattachesToSameRustPTYAfterStall"
+    "$test_class/testDirectEndpointRejectsConfigurationWritableByOtherUsers"
+    "$test_class/testExplicitDirectConfigurationNeverFallsBackToLocal"
+    "$test_class/testFreshNativeViewImportsDirectCheckpointThenAppliesResizeAndLiveOutputInOrder"
+)
+initial_selection="$(IFS=,; printf '%s' "${initial_tests[*]}")"
 python3 Services/terminal-state/dependencies/prepare.py
 cargo +1.99.1 test --locked --manifest-path Services/local-terminal/Cargo.toml \
     --target-dir .build/direct-rust --no-run
@@ -63,10 +80,11 @@ printf 'Direct fixture bound to 127.0.0.1:%s, frontend PID %s, owner PID %s\n' "
 
 export MYTERM_DIRECT_FIXTURE_DIR="$fixture" MYTERM_DIRECT_FIXTURE_PID="$fixture_pid"
 export MYTERM_DIRECT_FIXTURE_OWNER="$owner_pid" MYTERM_DIRECT_FIXTURE_PORT="$port" MYTERM_DIRECT_FIXTURE_PIN="$fingerprint"
-swift test --skip-build --filter 'DirectRustTerminalConnectionTests/(testAuthenticatedSwiftClientReattachesToSameRustPTYAfterStall|testDirectEndpointRejectsConfigurationWritableByOtherUsers|testExplicitDirectConfigurationNeverFallsBackToLocal)'
+# The fixture has a fixed lifetime. Run its already-built test bundle without discovering unrelated SwiftPM tests.
+xcrun xctest -XCTest "$initial_selection" "$test_bundle"
 touch "$fixture/replace"
 await_fixture replacement
 read -r fixture_pid replacement_owner replacement_port < "$fixture/replacement"
 [[ "$replacement_owner" == "$owner_pid" && "$replacement_port" == "$port" ]]
 export MYTERM_DIRECT_FIXTURE_PID="$fixture_pid"
-swift test --skip-build --filter 'DirectRustTerminalConnectionTests/testRestartedSwiftProcessReattachesToSavedDirectShell'
+xcrun xctest -XCTest "$test_class/testRestartedSwiftProcessReattachesToSavedDirectShell" "$test_bundle"

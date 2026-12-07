@@ -16,6 +16,169 @@ use std::process::{Command, Stdio};
 mod directory_possession_fixture;
 
 #[test]
+fn provisioned_server_proves_its_directory_key_across_process_restarts() {
+    use myterm_server::enrollment::command::EnrollmentPresentation;
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let server = root.path().join("server");
+    let authority_state = root.path().join("authority");
+    let founder = SigningKey::generate(&mut OsRng);
+    let ordering = SigningKey::generate(&mut OsRng);
+    let holder = SigningKey::generate(&mut OsRng);
+    let genesis = Signed::sign(
+        &founder,
+        &AccountGenesis::new(&founder, &ordering, &mut OsRng),
+    )
+    .unwrap();
+    let account = AccountGenesis::anchor(&genesis).unwrap();
+    let mut authority =
+        Authority::open(&authority_state, &genesis, account.clone(), &ordering).unwrap();
+    let issuance = Signed::sign(
+        &founder,
+        &IssueCredential {
+            account: account.clone(),
+            operation: "1".repeat(32),
+            creator: SigningIdentity::from_key(&founder),
+            holder: SigningIdentity::from_key(&holder),
+            mode: CredentialMode::Reusable,
+            lifetime_seconds: None,
+        },
+    )
+    .unwrap();
+    let credential = authority.issue(&issuance).unwrap();
+    let run = |operation: &str, value: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_myterm-server"))
+            .args(["enrollment", operation])
+            .arg(&server)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &value).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let success = |output: std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let prepared = success(run(
+        "prepare-server",
+        json!({
+            "binding": { "anchor": account, "genesis": genesis },
+            "pinnedAnchor": account,
+            "credential": credential,
+            "name": "Build server",
+            "holderSeed": URL_SAFE_NO_PAD.encode(holder.to_bytes()),
+        }),
+    ));
+    let presentation: EnrollmentPresentation =
+        serde_json::from_value(prepared["presentation"].clone()).unwrap();
+    let operation = "2".repeat(32);
+    let registration_input = json!({ "operation": operation });
+    let (first, second) = std::thread::scope(|scope| {
+        let register = || success(run("directory-key-register", registration_input.clone()));
+        let first = scope.spawn(register);
+        let second = scope.spawn(register);
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(first, second);
+    let registration: Signed = serde_json::from_value(first).unwrap();
+    let key_file = server.join("server-directory-agreement.key");
+    let key_mode = key_file.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(key_mode, 0o600);
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!run("directory-key-register", registration_input.clone())
+        .status
+        .success());
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(key_mode)).unwrap();
+    assert!(matches!(
+        authority.begin_directory_key_possession(&registration),
+        Err(Error::UntrustedEndpoint)
+    ));
+    authority
+        .redeem(
+            &presentation.credential,
+            &presentation.request,
+            &presentation.possession,
+        )
+        .unwrap();
+    let advance_authority_clock = |floor| {
+        rusqlite::Connection::open(authority_state.join("enrollment.sqlite3"))
+            .unwrap()
+            .execute(
+                "UPDATE account SET last_clock = max(last_clock, ?1) WHERE singleton = 1",
+                [floor],
+            )
+            .unwrap();
+    };
+    let wall_clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // A restored authority can retain a clock floor ahead of the instance's wall clock.
+    advance_authority_clock(wall_clock + 60);
+    let challenge = authority
+        .begin_directory_key_possession(&registration)
+        .unwrap();
+    assert_eq!(
+        success(run("directory-key-register", registration_input)),
+        json!(registration)
+    );
+    let decoded: DirectoryKeyChallenge = challenge.verify(&ordering.verifying_key()).unwrap();
+    assert!(!run(
+        "directory-key-prove",
+        json!({ "operation": "3".repeat(32), "challenge": challenge })
+    )
+    .status
+    .success());
+    let wrong_signer = Signed::sign(&founder, &decoded).unwrap();
+    assert!(!run(
+        "directory-key-prove",
+        json!({ "operation": operation, "challenge": wrong_signer })
+    )
+    .status
+    .success());
+    let proof_input = json!({ "operation": operation, "challenge": challenge });
+    let proof: Signed =
+        serde_json::from_value(success(run("directory-key-prove", proof_input.clone()))).unwrap();
+    let receipt = authority.manage(&proof).unwrap();
+
+    let unused_operation = "4".repeat(32);
+    let unused_registration: Signed = serde_json::from_value(success(run(
+        "directory-key-register",
+        json!({ "operation": unused_operation }),
+    )))
+    .unwrap();
+    let unused_challenge = authority
+        .begin_directory_key_possession(&unused_registration)
+        .unwrap();
+    let unused_decoded: DirectoryKeyChallenge =
+        unused_challenge.verify(&ordering.verifying_key()).unwrap();
+
+    advance_authority_clock(decoded.expires_at.max(unused_decoded.expires_at));
+    let retry: Signed =
+        serde_json::from_value(success(run("directory-key-prove", proof_input))).unwrap();
+    assert_eq!(retry, proof);
+    assert_eq!(authority.manage(&retry).unwrap(), receipt);
+    let unused_proof: Signed = serde_json::from_value(success(run(
+        "directory-key-prove",
+        json!({ "operation": unused_operation, "challenge": unused_challenge }),
+    )))
+    .unwrap();
+    assert!(matches!(
+        authority.manage(&unused_proof),
+        Err(Error::InvalidArtifact)
+    ));
+}
+
+#[test]
 fn first_relay_location_requires_founder_consent_and_cannot_be_replaced() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("authority");

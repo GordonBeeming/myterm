@@ -1,3 +1,4 @@
+use super::directory_possession::DirectoryAgreementKey;
 use super::statements::valid_id;
 use super::storage::{
     install_json, prepare_state_directory, publish_file, read_bounded, read_json, signing_key,
@@ -6,8 +7,9 @@ use super::storage::{
 use super::{relay_access, relay_delivery, relay_peers, relay_socket, relay_write_lease};
 use super::{
     AccountGenesis, Authority, CommitMoveInput, ExportNativeMoveInput, Credential, CredentialMode, CredentialStatus,
-    EnrollmentRequest, Error, HolderProof, IssueCredential, MoveDestinationPin,
-    RelayRoutingCheckpoint, RelayRoutingRequest, Result, Signed, SigningIdentity,
+    DirectoryKeyChallenge, EnrollmentRequest, Error, HolderProof, IssueCredential,
+    ManagementRequest, MembershipOperation, MoveDestinationPin, RelayRoutingCheckpoint,
+    RelayRoutingRequest, RelayRoutingRole, Result, Signed, SigningIdentity,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -115,6 +117,19 @@ struct MembershipEventScope {
 #[serde(deny_unknown_fields)]
 struct RelayRoutingNonce {
     challenge: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryKeyOperation {
+    operation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryKeyProofInput {
+    operation: String,
+    challenge: Signed,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -381,6 +396,22 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
         "prepare-server" => output(&prepare_server(input()?, directory, None, |seed| {
             holder_key(&seed)
         })?),
+        "directory-key-register" => {
+            let request: DirectoryKeyOperation = input()?;
+            output(&server_directory_key_request(
+                directory,
+                request.operation,
+                None,
+            )?)
+        }
+        "directory-key-prove" => {
+            let request: DirectoryKeyProofInput = input()?;
+            output(&server_directory_key_request(
+                directory,
+                request.operation,
+                Some(request.challenge),
+            )?)
+        }
         "relay-admission-begin" => {
             output(&super::relay_admission::ProvisionedAdmission::load(directory)?.begin()?)
         }
@@ -509,6 +540,50 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
 
 pub(super) fn provisioned_authority(directory: &Path, account: &str) -> Result<VerifyingKey> {
     provisioned_genesis(directory, account)?.authority.key()
+}
+
+fn server_directory_key_request(
+    directory: &Path,
+    operation: String,
+    challenge: Option<Signed>,
+) -> Result<Signed> {
+    if !valid_id(&operation, 32) {
+        return Err(Error::InvalidArtifact);
+    }
+    validate_state_directory(directory)?;
+    let (_, enrollment, _) = saved_server(directory)?;
+    let signer = signing_key(&directory.join("server-signing.key"), false)?;
+    if SigningIdentity::from_key(&signer) != enrollment.server {
+        return Err(Error::IdentityConflict);
+    }
+    let key = DirectoryAgreementKey::load(directory, challenge.is_none())?;
+    let registration = key.registration(enrollment.server.clone())?;
+    let change = match challenge {
+        Some(signed) => {
+            let authority = provisioned_authority(directory, &enrollment.account)?;
+            let challenge: DirectoryKeyChallenge = signed.verify(&authority)?;
+            if challenge.account != enrollment.account
+                || challenge.endpoint != enrollment.server
+                || challenge.role != RelayRoutingRole::Server
+                || challenge.operation != operation
+                || challenge.agreement_key != registration.agreement_key
+            {
+                return Err(Error::InvalidArtifact);
+            }
+            // The authority checks expiry on first use and can return a committed receipt later.
+            MembershipOperation::ProveDirectoryKey(challenge.proof(registration, &key)?)
+        }
+        None => MembershipOperation::RegisterDirectoryKey(registration),
+    };
+    Signed::sign(
+        &signer,
+        &ManagementRequest {
+            account: enrollment.account,
+            operation,
+            actor: enrollment.server,
+            change,
+        },
+    )
 }
 
 pub(super) fn provisioned_genesis(directory: &Path, account: &str) -> Result<AccountGenesis> {

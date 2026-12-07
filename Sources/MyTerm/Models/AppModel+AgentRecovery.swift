@@ -25,6 +25,41 @@ extension AppModel {
         return AgentSessionResume.command(for: handle, name: name)
     }
 
+    func manualAgentRecoveryNotice(for handle: AgentSessionHandle?) -> String? {
+        guard let handle, let command = AgentSessionResume.manualCommand(for: handle) else { return nil }
+        return "MyTerm kept the saved conversation. Run this command at the shell prompt in its original directory to resume it.\n\(command)"
+    }
+
+    func enabledManualAgentRecoveryNotice(for sessionID: TerminalSessionID) -> String? {
+        for workspace in store.workspaces {
+            guard let session = workspace.allTabs.lazy.compactMap(\.terminalSession)
+                .first(where: { $0.id == sessionID }) else { continue }
+            guard session.agentSession?.resumeDispatchFailed == true,
+                  (try? store.resolvedSettings(for: workspace.id))?.restoresAgentSessions == true else { return nil }
+            return manualAgentRecoveryNotice(for: session.agentSession)
+        }
+        return nil
+    }
+
+    func recordAgentResumeDispatchFailure(
+        _ handle: AgentSessionHandle,
+        workspaceID: WorkspaceID,
+        tabGroupID: TabGroupID,
+        tabID: TabID,
+        sessionID: TerminalSessionID
+    ) {
+        guard handle.agent == "codex" || handle.agent == "grok",
+              let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession,
+              terminal.id == sessionID, terminal.agentSession == handle else { return }
+        updateAgentSession(
+            handle.recordingResumeDispatchFailure(),
+            workspaceID: workspaceID,
+            tabGroupID: tabGroupID,
+            tabID: tabID,
+            current: handle
+        )
+    }
+
     func recordAgentSession(
         _ report: AgentActivityReport,
         workspaceID: WorkspaceID,
@@ -70,8 +105,14 @@ extension AppModel {
                current.agent != reported.agent || current.sessionID != reported.sessionID {
                 retireAgentSession(current.sessionID, forTab: tabID)
             }
-            handle = reported
+            if isRestoration, continued?.resumeDispatchFailed == true {
+                handle = reported.recordingResumeDispatchFailure()
+            } else {
+                handle = reported
+            }
         }
+
+        if !isRestoration { pendingInitialAgentResumes.removeValue(forKey: sessionID) }
 
         // A SessionStart is a run beginning, even for a conversation the pane already holds, such
         // as one rejoined before the app heard the last run end.
@@ -97,6 +138,10 @@ extension AppModel {
             tabID: tabID,
             current: terminal.agentSession
         )
+        if handle?.resumeDispatchFailed != true,
+           let notice = manualAgentRecoveryNotice(for: terminal.agentSession) {
+            dismissManualAgentRecoveryNotice(notice, sessionID: sessionID)
+        }
         if startsARun, handle == terminal.agentSession {
             // The handle did not change, so nothing above published the new run.
             syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
@@ -229,6 +274,7 @@ extension AppModel {
         guard let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?
             .terminalSession,
             terminal.id == sessionID,
+            terminal.agentSession?.resumeDispatchFailed != true,
             terminal.agentSession != nil || terminal.agentTitle != nil else { return }
 
         if let saved = terminal.agentSession {

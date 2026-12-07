@@ -281,6 +281,113 @@ fn preserves_an_external_live_listener_even_with_a_full_accept_queue() -> io::Re
 }
 
 #[test]
+fn opted_in_viewer_can_distinguish_backlog_from_the_end_of_the_shell() -> io::Result<()> {
+    let server = TestServer::new()?;
+    let mut controller = server.connect()?;
+    let mut launch = vec![41; 32];
+    launch.extend(br#"{"columns":80,"rows":24,"cellWidth":9,"cellHeight":16}"#);
+    send(&mut controller, 11, &launch)?;
+    let (identity, sequence, _) = receive_checkpoint(&mut controller)?;
+    send(&mut controller, 13, &sequence.to_be_bytes())?;
+
+    let mut old_viewer = server.connect()?;
+    send(&mut old_viewer, 20, &[])?;
+    let inventory = [&[0][..], &[41; 16]].concat();
+    assert_eq!(receive(&mut old_viewer)?, (0x8a, inventory));
+    let old_ids = [[41; 16], [42; 16]].concat();
+    send(&mut old_viewer, 12, &old_ids)?;
+    let (_, sequence, _) = receive_checkpoint(&mut old_viewer)?;
+    send(&mut old_viewer, 13, &sequence.to_be_bytes())?;
+
+    let attach = |viewer: &mut UnixStream| -> io::Result<(Vec<u8>, Vec<u8>, u64, Vec<u8>)> {
+        send(viewer, 20, &[0; 16])?;
+        let inventory = [&[2][..], &[41; 16]].concat();
+        assert_eq!(receive(viewer)?, (0x8a, inventory));
+        send(viewer, 18, &[[41; 16], [43; 16]].concat())?;
+        receive_checkpoint_with_control(viewer)
+    };
+    let mut viewer = server.connect()?;
+    let (_, control, sequence, _) = attach(&mut viewer)?;
+    send(&mut viewer, 13, &sequence.to_be_bytes())?;
+    send(
+        &mut controller,
+        3,
+        b"/usr/bin/head -c 1048576 /dev/zero; printf 'owner after burst=%s\\n' \"$$\"\n",
+    )?;
+    let mut drained = 0;
+    // Let the stalled sockets fill but read the queued notices before their close deadlines.
+    while drained < 600 * 1024 {
+        let (kind, bytes) = receive(&mut controller)?;
+        assert_eq!(kind, 0x82);
+        drained += bytes.len();
+    }
+
+    let legacy_end = b"Local terminal output fell behind. Reattach to continue.";
+    loop {
+        let (kind, bytes) = receive(&mut old_viewer)
+            .map_err(|error| io::Error::other(format!("legacy viewer: {error}")))?;
+        if kind == 0x83 {
+            assert_eq!(bytes, legacy_end);
+            break;
+        }
+        assert_eq!(kind, 0x82);
+    }
+    let mut last = sequence;
+    let mut delivered_burst = false;
+    loop {
+        let (kind, bytes) = receive(&mut viewer)
+            .map_err(|error| io::Error::other(format!("sequenced viewer: {error}")))?;
+        if kind == 0x91 {
+            assert!(bytes.is_empty());
+            break;
+        }
+        assert_eq!(kind, 0x8a);
+        last += 1;
+        assert_eq!(&bytes[..8], &last.to_be_bytes());
+        let output = &bytes[8..];
+        if delivered_burst {
+            assert!(output.iter().all(|byte| *byte == 0));
+        } else if let Some(start) = output.iter().position(|byte| *byte == 0) {
+            assert!(output[start..].iter().all(|byte| *byte == 0));
+            delivered_burst = true;
+        }
+    }
+    assert!(delivered_burst);
+
+    let shell_pid = u32::from_be_bytes(identity[4..8].try_into().unwrap());
+    let marker = format!("owner after burst={shell_pid}\r\n");
+    let mut output = Vec::<u8>::new();
+    while !output[output.len().saturating_sub(1024)..]
+        .windows(marker.len())
+        .any(|window| window == marker.as_bytes())
+    {
+        let (kind, bytes) = receive(&mut controller)?;
+        assert_eq!(kind, 0x82);
+        output.extend(bytes);
+        assert!(drained + output.len() <= 1_050_000);
+    }
+
+    let mut recovered = server.connect()?;
+    let (new_identity, new_control, checkpoint, bytes) = attach(&mut recovered)?;
+    assert_eq!(new_identity, identity);
+    assert_eq!(new_control, control);
+    assert!(checkpoint > last);
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(snapshot["sequence"].as_u64(), Some(checkpoint));
+    send(&mut recovered, 13, &checkpoint.to_be_bytes())?;
+    send(&mut controller, 3, b"exit\n")?;
+    loop {
+        let (kind, bytes) = receive(&mut recovered)?;
+        if kind == 0x83 {
+            assert!(bytes.starts_with(b"Terminal shell ended"));
+            break;
+        }
+        assert_eq!(kind, 0x8a);
+    }
+    Ok(())
+}
+
+#[test]
 fn slow_client_receives_large_output_in_order_before_shell_exit() -> io::Result<()> {
     const EXPECTED: usize = 2 * 1024 * 1024;
     let server = TestServer::new()?;

@@ -666,6 +666,186 @@ final class AgentLifecycleTests: XCTestCase {
         }
     }
 
+    func testUndispatchedRecoveryKeepsItsReferenceWithoutAutomaticallyTryingAgain() throws {
+        for agent in ["codex", "grok"] {
+            let fixture = try makeFixture(isActive: false)
+            let directory = fixture.directory.appending(path: "agent's 👩‍💻 project", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            fixture.session.emit(.agentActivity(AgentActivityReport(
+                agent: agent, activity: .ready, sessionID: "original-id", workingDirectory: directory,
+                codexLauncher: agent == "codex" ? .statusline : nil
+            )))
+            let original = try XCTUnwrap(fixture.savedSession)
+            fixture.model.persistWorkspaceStore()
+            let resume = agent == "codex" ? "codex-statusline resume 'original-id'" : "grok --resume 'original-id'"
+            let manualCommand = "cd '\(fixture.directory.path)/agent'\\''s 👩‍💻 project' && \(resume)"
+
+            let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+            XCTAssertNotNil(relaunched.engine.configurations.first?.initialCommand)
+            relaunched.session.emit(.initialCommandFailed(TerminalSessionFailure(
+                message: "The shell cannot dispatch this initial command."
+            )))
+            XCTAssertNil(relaunched.session.restoreCommands.last?.command)
+            let failureNotice = relaunched.model.terminalNotices[try relaunched.terminalSessionID()]
+            XCTAssertEqual(failureNotice?.message.split(separator: "\n").last, Substring(manualCommand))
+            relaunched.session.emit(.idleShellStarted)
+            relaunched.session.emit(.processTerminated(exitCode: 0))
+            relaunched.model.persistTerminalSnapshots()
+            relaunched.model.persistWorkspaceStore()
+
+            let reopened = try makeFixture(in: fixture.directory, isActive: false)
+            XCTAssertNil(reopened.engine.configurations.first?.initialCommand)
+            XCTAssertEqual(reopened.savedSession?.sessionID, original.sessionID)
+            XCTAssertEqual(reopened.savedSession?.workingDirectory, original.workingDirectory)
+            XCTAssertEqual(reopened.savedSession?.codexLauncher, original.codexLauncher)
+            let reopenedNotice = reopened.model.terminalNotices[try reopened.terminalSessionID()]
+            XCTAssertEqual(reopenedNotice?.message.split(separator: "\n").last, Substring(manualCommand))
+            let hostMessage = "Reattached with the most recent terminal history."
+            reopened.session.emit(.runtimeNotice(hostMessage))
+            let combinedNotice = reopened.model.terminalNotices[try reopened.terminalSessionID()]
+            XCTAssertEqual(combinedNotice?.message.split(separator: "\n").first, Substring(hostMessage))
+            XCTAssertEqual(combinedNotice?.message.split(separator: "\n").last, Substring(manualCommand))
+
+            reopened.session.emit(.restoredAgentActivity(AgentActivityReport(
+                agent: agent, activity: .ready, sessionID: "original-id"
+            )))
+            XCTAssertEqual(reopened.savedSession?.resumeDispatchFailed, true)
+            XCTAssertNil(reopened.session.restoreCommands.last?.command)
+            XCTAssertEqual(reopened.model.terminalNotices[try reopened.terminalSessionID()], combinedNotice)
+
+            reopened.emit(.ready, agent: agent, session: "original-id")
+            XCTAssertNil(reopened.savedSession?.resumeDispatchFailed)
+            XCTAssertEqual(reopened.model.terminalNotices[try reopened.terminalSessionID()]?.message, hostMessage)
+        }
+    }
+
+    func testAnInitialResumeFailureFollowsItsTerminalIntoAnotherPane() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        fixture.model.persistWorkspaceStore()
+
+        let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+        let sessionID = try relaunched.terminalSessionID()
+        XCTAssertEqual(relaunched.engine.configurations.first?.initialCommand, "codex resume 'original-id'")
+        relaunched.model.createTerminalTab()
+        guard case .moved(let newGroupID) = relaunched.model.moveTabToNewGroup(
+            workspaceID: relaunched.workspaceID, sourceTabGroupID: relaunched.tabGroupID, tabID: relaunched.tabID,
+            beside: relaunched.tabGroupID, edge: .right
+        ) else { return XCTFail("precondition: the tab moves into a new pane") }
+
+        relaunched.session.emit(.initialCommandFailed(TerminalSessionFailure(
+            message: "The shell cannot dispatch this initial command."
+        )))
+
+        let moved = relaunched.model.tab(workspaceID: relaunched.workspaceID, tabGroupID: newGroupID,
+                                        tabID: relaunched.tabID)?.terminalSession
+        XCTAssertEqual(moved?.agentSession?.sessionID, "original-id")
+        XCTAssertEqual(moved?.agentSession?.resumeDispatchFailed, true)
+        XCTAssertNil(relaunched.session.restoreCommands.last?.command)
+        XCTAssertTrue(relaunched.model.terminalNotices[sessionID]?.message.contains("codex resume 'original-id'") == true)
+    }
+
+    func testOnlyTheCurrentFallbackRunCanPutItsConversationIntoManualRecovery() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        let previousRun = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+        fixture.emit(.ready, agent: "codex", session: "replacement-id")
+        let currentRun = try XCTUnwrap(fixture.session.rearmIDs.last ?? nil)
+        let failure = TerminalSessionFailure(message: "The terminal could not accept the saved resume command.")
+
+        fixture.session.emit(.fallbackResumeDispatchFailed(
+            command: "codex resume 'original-id'", rearmID: previousRun, failure: failure
+        ))
+        fixture.session.emit(.fallbackResumeDispatchFailed(
+            command: "codex resume 'replacement-id'", rearmID: previousRun, failure: failure
+        ))
+        XCTAssertEqual(fixture.savedSession?.sessionID, "replacement-id")
+        XCTAssertNil(fixture.savedSession?.resumeDispatchFailed)
+        XCTAssertNil(fixture.model.terminalNotices[try fixture.terminalSessionID()])
+
+        fixture.session.emit(.fallbackResumeDispatchFailed(
+            command: "codex resume 'replacement-id'", rearmID: currentRun, failure: failure
+        ))
+        XCTAssertEqual(fixture.savedSession?.sessionID, "replacement-id")
+        XCTAssertEqual(fixture.savedSession?.resumeDispatchFailed, true)
+        XCTAssertNil(fixture.session.restoreCommands.last?.command)
+        XCTAssertTrue(fixture.model.terminalNotices[try fixture.terminalSessionID()]?
+            .message.contains("codex resume 'replacement-id'") == true)
+    }
+
+    func testTurningOffAgentRestorationHidesTheManualRecoveryNotice() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        fixture.model.persistWorkspaceStore()
+
+        let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+        relaunched.session.emit(.initialCommandFailed(TerminalSessionFailure(
+            message: "The shell cannot dispatch this initial command."
+        )))
+        relaunched.model.updateGlobalSettings { $0.restoresAgentSessions = false }
+        relaunched.model.persistWorkspaceStore()
+
+        let reopened = try makeFixture(in: fixture.directory, isActive: false)
+        XCTAssertNil(reopened.model.terminalNotices[try reopened.terminalSessionID()])
+        XCTAssertNil(reopened.engine.configurations.first?.initialCommand)
+        XCTAssertEqual(reopened.savedSession?.sessionID, "original-id")
+    }
+
+    func testReattachingToAnIdleShellDoesNotRearmItsOldConversation() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        fixture.model.persistWorkspaceStore()
+
+        let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+        relaunched.model.persistTerminalSnapshots()
+
+        XCTAssertNil(relaunched.savedSession)
+        XCTAssertNil(relaunched.session.restoreCommands.last?.command)
+    }
+
+    func testServerCompletionStillRetiresTheSavedConversation() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        fixture.model.persistWorkspaceStore()
+
+        let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+        relaunched.session.emit(.idleShellStarted)
+
+        XCTAssertNil(relaunched.savedSession)
+        XCTAssertNil(relaunched.session.restoreCommands.last?.command)
+    }
+
+    func testMatchingSessionEndCanBeTheFirstReportAfterReattaching() throws {
+        for agent in ["codex", "grok"] {
+            let fixture = try makeFixture(isActive: false)
+            fixture.emit(.ready, agent: agent, session: "original-id")
+            fixture.model.persistWorkspaceStore()
+
+            let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+            relaunched.emit(.exited, agent: agent, session: "original-id")
+
+            XCTAssertNil(relaunched.savedSession)
+            XCTAssertNil(relaunched.session.restoreCommands.last?.command)
+        }
+    }
+
+    func testStartingAnotherConversationSupersedesTheUndispatchedRecovery() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.emit(.ready, agent: "codex", session: "original-id")
+        fixture.model.persistWorkspaceStore()
+
+        let relaunched = try makeFixture(in: fixture.directory, isActive: false)
+        relaunched.session.emit(.initialCommandFailed(TerminalSessionFailure(
+            message: "The shell cannot dispatch this initial command."
+        )))
+        relaunched.emit(.ready, agent: "codex", session: "new-id")
+        relaunched.model.persistWorkspaceStore()
+
+        let reopened = try makeFixture(in: fixture.directory, isActive: false)
+        XCTAssertEqual(reopened.savedSession?.sessionID, "new-id")
+        XCTAssertEqual(reopened.engine.configurations.first?.initialCommand, "codex resume 'new-id'")
+    }
+
     func testForegroundDetectionDoesNotBlockARejoinedSessionsStartHook() throws {
         let fixture = try makeFixture(isActive: false)
         fixture.emit(.ready, agent: "codex", session: "abc")
