@@ -65,6 +65,54 @@ enum TerminalScrollHint {
     }
 }
 
+/// Watches terminal output for a program setting its default colors.
+///
+/// OSC 10 and OSC 11 set the default text and background colors. `ESC c` resets the terminal,
+/// which puts SwiftTerm's own defaults back. The output, not the colors, decides, because a
+/// program can choose a color that matches a default.
+struct ProgramColorTracker {
+    private(set) var programSetColors = false
+    /// The end of the last chunk, so a sequence split across chunks is still seen.
+    private var tail: [UInt8] = []
+
+    private static let escape: UInt8 = 0x1b
+
+    mutating func scan<Bytes: Collection>(_ bytes: Bytes) where Bytes.Element == UInt8 {
+        let data = tail + Array(bytes)
+        var index = 0
+        var incompleteAt: Int?
+        while index < data.count {
+            guard data[index] == Self.escape else { index += 1; continue }
+            let rest = data.count - index
+            if rest >= 2, data[index + 1] == UInt8(ascii: "c") {
+                programSetColors = false
+                index += 2
+                continue
+            }
+            if rest >= 2, data[index + 1] == UInt8(ascii: "]") {
+                // ESC ] 1 0 ; or ESC ] 1 1 ; followed by a color, not by "?" (a query).
+                guard rest >= 6 else { incompleteAt = index; break }
+                if data[index + 2] == UInt8(ascii: "1"),
+                   data[index + 3] == UInt8(ascii: "0") || data[index + 3] == UInt8(ascii: "1"),
+                   data[index + 4] == UInt8(ascii: ";"), data[index + 5] != UInt8(ascii: "?") {
+                    programSetColors = true
+                }
+                index += 2
+                continue
+            }
+            if rest < 2 { incompleteAt = index; break }
+            index += 1
+        }
+        tail = incompleteAt.map { Array(data[$0...]) } ?? []
+    }
+
+    /// A checkpoint replaces the terminal's state, and its colors are the Mac's theme.
+    mutating func reset() {
+        programSetColors = false
+        tail = []
+    }
+}
+
 /// The colors a terminal uses for text and background that a program has not colored itself.
 struct TerminalAppearancePalette: Equatable {
     let foreground: UIColor
@@ -87,16 +135,6 @@ struct TerminalAppearancePalette: Equatable {
     static func palette(matchesDeviceAppearance: Bool, colorScheme: ColorScheme) -> TerminalAppearancePalette? {
         guard matchesDeviceAppearance else { return nil }
         return colorScheme == .light ? .light : .dark
-    }
-
-    /// Whether something other than this palette changed the default colors. SwiftTerm's own
-    /// defaults come back after a terminal reset, so they do not count as a program's choice.
-    static func programChangedColors(foreground: UIColor, background: UIColor,
-                                     applied: TerminalAppearancePalette) -> Bool {
-        let foregroundChanged = !sameColor(foreground, applied.foreground)
-            && !sameColor(foreground, dark.foreground)
-        let backgroundChanged = background.cgColor.alpha > 0 && !sameColor(background, dark.background)
-        return foregroundChanged || backgroundChanged
     }
 
     /// Compares at SwiftTerm's 16-bit precision, because `UIColor` equality also compares color spaces.

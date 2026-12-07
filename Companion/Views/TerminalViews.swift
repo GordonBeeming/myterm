@@ -719,6 +719,9 @@ struct RemoteTerminalView: UIViewRepresentable {
                 case .output(let bytes):
                     let array = Array(bytes)
                     view.feed(byteArray: array[...])
+                    if palette != nil || coordinator.appliedPalette != nil {
+                        coordinator.programColors.scan(array)
+                    }
                 case .geometry(let columns, let rows):
                     view.applyTerminalGeometry(columns: columns, rows: rows)
                 }
@@ -770,8 +773,8 @@ struct RemoteTerminalView: UIViewRepresentable {
         var isDismantled = false
         /// The palette last given to the view. `nil` while the view keeps SwiftTerm's own colors.
         var appliedPalette: TerminalAppearancePalette?
-        /// A program set the default colors with OSC 10 or 11 since the last checkpoint.
-        var programSetColors = false
+        /// Whether a program set the default colors with OSC 10 or 11 since the last checkpoint.
+        var programColors = ProgramColorTracker()
 
         init(parent: RemoteTerminalView) { self.parent = parent }
 
@@ -817,15 +820,8 @@ struct RemoteTerminalView: UIViewRepresentable {
         @MainActor func applyAppearance(to view: TerminalView, importedCheckpoint: Bool = false) {
             let palette = parent.palette
             guard palette != nil || appliedPalette != nil else { return }
-            if importedCheckpoint {
-                programSetColors = false
-            } else if let applied = appliedPalette, !programSetColors,
-                      TerminalAppearancePalette.programChangedColors(
-                          foreground: view.nativeForegroundColor, background: view.nativeBackgroundColor,
-                          applied: applied) {
-                programSetColors = true
-            }
-            if programSetColors {
+            if importedCheckpoint { programColors.reset() }
+            if programColors.programSetColors {
                 appliedPalette = palette
                 return
             }

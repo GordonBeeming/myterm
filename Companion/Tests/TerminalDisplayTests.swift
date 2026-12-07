@@ -163,9 +163,9 @@ final class TerminalDisplayTests: XCTestCase {
     func testProgramColorsStayAcrossUpdatesAndAppearanceChanges() {
         let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
         coordinator.applyAppearance(to: view)
-        view.feed(text: "\u{1b}]10;rgb:ff/00/00\u{07}")
+        feed("\u{1b}]10;rgb:ff/00/00\u{07}", to: view, coordinator)
         coordinator.applyAppearance(to: view)
-        XCTAssertTrue(coordinator.programSetColors)
+        XCTAssertTrue(coordinator.programColors.programSetColors)
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, .red))
 
         coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: .dark,
@@ -176,28 +176,63 @@ final class TerminalDisplayTests: XCTestCase {
                       "Changing the appearance keeps the program's color")
     }
 
+    func testBlackProgramBackgroundStaysInLightMode() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
+        coordinator.applyAppearance(to: view)
+        feed("\u{1b}]11;rgb:00/00/00\u{1b}\\", to: view, coordinator)
+        coordinator.applyAppearance(to: view)
+        XCTAssertTrue(coordinator.programColors.programSetColors)
+        XCTAssertGreaterThan(view.nativeBackgroundColor.cgColor.alpha, 0, "The program's black background is kept")
+    }
+
     func testCheckpointColorsAreReplacedByThePalette() {
         let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
         coordinator.applyAppearance(to: view)
+        feed("\u{1b}]10;rgb:ff/00/00\u{07}", to: view, coordinator)
         // A checkpoint carries the Mac's theme colors.
         view.nativeForegroundColor = UIColor(red: 0.9, green: 0.9, blue: 0.8, alpha: 1)
         view.nativeBackgroundColor = UIColor(red: 0.1, green: 0.1, blue: 0.2, alpha: 1)
         coordinator.applyAppearance(to: view, importedCheckpoint: true)
-        XCTAssertFalse(coordinator.programSetColors)
+        XCTAssertFalse(coordinator.programColors.programSetColors)
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
         XCTAssertEqual(view.nativeBackgroundColor.cgColor.alpha, 0)
     }
 
-    func testTerminalResetGetsThePaletteBack() {
+    func testTerminalResetAfterAProgramColorGetsThePaletteBack() {
         let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
         coordinator.applyAppearance(to: view)
-        view.feed(text: "\u{1b}c")
+        feed("\u{1b}]10;rgb:ff/00/00\u{07}", to: view, coordinator)
         coordinator.applyAppearance(to: view)
-        XCTAssertFalse(coordinator.programSetColors)
+        feed("\u{1b}c", to: view, coordinator)
+        coordinator.applyAppearance(to: view)
+        XCTAssertFalse(coordinator.programColors.programSetColors)
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
     }
 
+    func testColorTrackerSeesSequencesSplitAcrossChunks() {
+        var tracker = ProgramColorTracker()
+        tracker.scan(Array("abc\u{1b}]1".utf8))
+        XCTAssertFalse(tracker.programSetColors)
+        tracker.scan(Array("1;#000000\u{07}".utf8))
+        XCTAssertTrue(tracker.programSetColors)
+        tracker.scan(Array("text\u{1b}".utf8))
+        tracker.scan(Array("c".utf8))
+        XCTAssertFalse(tracker.programSetColors, "A reset split across chunks is seen")
+    }
+
+    func testColorTrackerIgnoresQueriesAndOtherSequences() {
+        var tracker = ProgramColorTracker()
+        tracker.scan(Array("\u{1b}]10;?\u{07}\u{1b}]11;?\u{07}".utf8))
+        tracker.scan(Array("\u{1b}]0;title\u{07}\u{1b}]12;red\u{07}\u{1b}[31mred".utf8))
+        XCTAssertFalse(tracker.programSetColors)
+    }
+
     // MARK: Helpers
+
+    private func feed(_ text: String, to view: TerminalView, _ coordinator: RemoteTerminalView.Coordinator) {
+        view.feed(text: text)
+        coordinator.programColors.scan(Array(text.utf8))
+    }
 
     private func makePane(fitsToScreen: Bool,
                           palette: TerminalAppearancePalette? = nil) -> (TerminalView, RemoteTerminalView.Coordinator) {
