@@ -160,6 +160,43 @@ final class TerminalDisplayTests: XCTestCase {
         XCTAssertNil(coordinator.appliedPalette)
     }
 
+    func testProgramColorsStayAcrossUpdatesAndAppearanceChanges() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
+        coordinator.applyAppearance(to: view)
+        view.feed(text: "\u{1b}]10;rgb:ff/00/00\u{07}")
+        coordinator.applyAppearance(to: view)
+        XCTAssertTrue(coordinator.programSetColors)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, .red))
+
+        coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: .dark,
+                                                onInput: { _ in }, onPasteImage: { _ in },
+                                                onResize: { _, _ in }, onResync: { _ in })
+        coordinator.applyAppearance(to: view)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, .red),
+                      "Changing the appearance keeps the program's color")
+    }
+
+    func testCheckpointColorsAreReplacedByThePalette() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
+        coordinator.applyAppearance(to: view)
+        // A checkpoint carries the Mac's theme colors.
+        view.nativeForegroundColor = UIColor(red: 0.9, green: 0.9, blue: 0.8, alpha: 1)
+        view.nativeBackgroundColor = UIColor(red: 0.1, green: 0.1, blue: 0.2, alpha: 1)
+        coordinator.applyAppearance(to: view, importedCheckpoint: true)
+        XCTAssertFalse(coordinator.programSetColors)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
+        XCTAssertEqual(view.nativeBackgroundColor.cgColor.alpha, 0)
+    }
+
+    func testTerminalResetGetsThePaletteBack() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
+        coordinator.applyAppearance(to: view)
+        view.feed(text: "\u{1b}c")
+        coordinator.applyAppearance(to: view)
+        XCTAssertFalse(coordinator.programSetColors)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
+    }
+
     // MARK: Helpers
 
     private func makePane(fitsToScreen: Bool,

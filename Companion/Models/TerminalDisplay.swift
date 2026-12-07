@@ -89,6 +89,16 @@ struct TerminalAppearancePalette: Equatable {
         return colorScheme == .light ? .light : .dark
     }
 
+    /// Whether something other than this palette changed the default colors. SwiftTerm's own
+    /// defaults come back after a terminal reset, so they do not count as a program's choice.
+    static func programChangedColors(foreground: UIColor, background: UIColor,
+                                     applied: TerminalAppearancePalette) -> Bool {
+        let foregroundChanged = !sameColor(foreground, applied.foreground)
+            && !sameColor(foreground, dark.foreground)
+        let backgroundChanged = background.cgColor.alpha > 0 && !sameColor(background, dark.background)
+        return foregroundChanged || backgroundChanged
+    }
+
     /// Compares at SwiftTerm's 16-bit precision, because `UIColor` equality also compares color spaces.
     static func sameColor(_ first: UIColor?, _ second: UIColor) -> Bool {
         guard let first else { return false }
