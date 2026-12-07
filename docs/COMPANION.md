@@ -210,6 +210,26 @@ The provisioning operator chooses the server name and whether to enable relay ac
 
 The certificate is valid for at most 30 minutes. If it expires before the instance is prepared, use a new UUID to create a new holder key and request a replacement certificate. If the instance was already prepared, recover its presentation with `provisioning-status` or by repeating preparation with the original file, directory, name and relay option. The authority returns the original receipt if it recorded the admission before expiry. A first redemption after expiry requires fresh trusted approval. Keep the entire state directory out of images. Automatic submission, discovery and directory-key delivery across live endpoints need separate validation.
 
+### Register an admitted server's directory key
+
+After canonical admission, use the instance's state directory to sign a directory key registration. The first request creates a separate P-256 key in that directory. Keep the operation ID and use it again if the request needs a retry.
+
+```sh
+operationId=$(uuidgen | tr -d '-' | tr '[:upper:]' '[:lower:]')
+jq -n --arg operation "$operationId" '{operation: $operation}' |
+  myterm-server enrollment directory-key-register "$instanceState" > "$registrationFile"
+```
+
+Transfer the signed registration to the account authority over your authenticated management connection. Run the authority's `enrollment authority-request "$authorityState"` with `{"operation":"begin-directory-key-possession","request":<signed registration>}`. Return the signed challenge to the instance and complete the proof within two minutes.
+
+```sh
+jq -n --arg operation "$operationId" --slurpfile challenge "$challengeFile" \
+  '{operation: $operation, challenge: $challenge[0]}' |
+  myterm-server enrollment directory-key-prove "$instanceState" > "$proofFile"
+```
+
+Submit `{"operation":"manage","request":<signed proof>}` to the same authority to record the key in signed membership. If you lose the acknowledgement, resubmit the same signed proof. If the authority never received it and the challenge expired, start another registration with a new operation ID. The instance keeps the same key. Automatic registration, enrolled-server discovery and encrypted directory-key delivery across live endpoints are still open.
+
 ## Notifications
 
 The shared [push gateway](../Services/push-gateway/README.md) sends APNs notifications for the distributed companion app. It is separate from user-operated relays. Its Apple signing key must never be distributed to relay operators or included in a container image.

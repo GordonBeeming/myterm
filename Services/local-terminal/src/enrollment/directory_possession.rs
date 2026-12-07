@@ -1,11 +1,17 @@
 use super::statements::{decode, Statement};
+use super::storage::{install_once, read};
 use super::{DirectoryAgreementRegistration, Error, RelayRoutingRole, Result, SigningIdentity};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_int, c_void};
+use std::fs::File;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::ptr::NonNull;
+use zeroize::Zeroizing;
 
 const INFO: &[u8] = b"myterm-directory-key-possession-v1";
+const DIRECTORY_KEY_FILE: &str = "server-directory-agreement.key";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -43,6 +49,20 @@ impl DirectoryKeyChallenge {
         Ok(())
     }
 
+    pub(super) fn proof(
+        self,
+        registration: DirectoryAgreementRegistration,
+        key: &DirectoryAgreementKey,
+    ) -> Result<DirectoryKeyProof> {
+        decode::<32>(&self.challenge_id)?;
+        let nonce = key.open_nonce(&self)?;
+        Ok(DirectoryKeyProof {
+            registration,
+            challenge_id: self.challenge_id,
+            response: URL_SAFE_NO_PAD.encode(&nonce[..]),
+        })
+    }
+
     fn aad(&self) -> Result<String> {
         let endpoint_id = self.endpoint.id()?;
         let role = match self.role {
@@ -72,7 +92,7 @@ pub(super) fn open_for_test(challenge: &DirectoryKeyChallenge, scalar: u8) -> Re
 }
 
 // These symbols come from the checksum-pinned, prefixed BoringSSL archive already linked
-// by the native approval package. The authority issues one RFC 9180 base-mode record.
+// by the native approval package. The challenge uses one RFC 9180 base-mode record.
 extern "C" {
     #[link_name = "MyTermApprovalBSSL_EVP_HPKE_CTX_new"]
     fn hpke_new() -> *mut c_void;
@@ -84,6 +104,45 @@ extern "C" {
     fn hpke_sha256() -> *const c_void;
     #[link_name = "MyTermApprovalBSSL_EVP_hpke_aes_256_gcm"]
     fn hpke_aes_256_gcm() -> *const c_void;
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_KEY_new"]
+    fn hpke_key_new() -> *mut c_void;
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_KEY_free"]
+    fn hpke_key_free(key: *mut c_void);
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_KEY_generate"]
+    fn hpke_key_generate(key: *mut c_void, kem: *const c_void) -> c_int;
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_KEY_init"]
+    fn hpke_key_init(
+        key: *mut c_void,
+        kem: *const c_void,
+        private: *const u8,
+        length: usize,
+    ) -> c_int;
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_KEY_private_key"]
+    fn hpke_key_private(key: *const c_void, out: *mut u8, size: *mut usize, cap: usize) -> c_int;
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_KEY_public_key"]
+    fn hpke_key_public(key: *const c_void, out: *mut u8, size: *mut usize, cap: usize) -> c_int;
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_CTX_setup_recipient"]
+    fn hpke_setup_recipient(
+        context: *mut c_void,
+        key: *const c_void,
+        kdf: *const c_void,
+        aead: *const c_void,
+        enc: *const u8,
+        enc_len: usize,
+        info: *const u8,
+        info_len: usize,
+    ) -> c_int;
+    #[link_name = "MyTermApprovalBSSL_EVP_HPKE_CTX_open"]
+    fn hpke_open(
+        context: *mut c_void,
+        out: *mut u8,
+        out_size: *mut usize,
+        out_cap: usize,
+        input: *const u8,
+        input_len: usize,
+        aad: *const u8,
+        aad_len: usize,
+    ) -> c_int;
     #[link_name = "MyTermApprovalBSSL_EVP_HPKE_CTX_setup_sender"]
     fn hpke_setup(
         context: *mut c_void,
@@ -109,6 +168,132 @@ extern "C" {
         aad: *const u8,
         aad_len: usize,
     ) -> c_int;
+}
+
+pub(super) struct DirectoryAgreementKey(NonNull<c_void>);
+
+impl Drop for DirectoryAgreementKey {
+    fn drop(&mut self) {
+        // BoringSSL allocated the key and this guard is its sole owner.
+        unsafe { hpke_key_free(self.0.as_ptr()) }
+    }
+}
+
+impl DirectoryAgreementKey {
+    pub(super) fn load(directory: &Path, create: bool) -> Result<Self> {
+        let path = directory.join(DIRECTORY_KEY_FILE);
+        match Self::read(&path) {
+            Err(Error::Io(error)) if create && error.kind() == ErrorKind::NotFound => {
+                let key = Self::new()?;
+                let mut private = Zeroizing::new([0; 32]);
+                let mut size = 0;
+                // Both calls use the same live, uniquely owned key and a fixed-width output.
+                let generated = unsafe {
+                    hpke_key_generate(key.0.as_ptr(), hpke_p256()) == 1
+                        && hpke_key_private(
+                            key.0.as_ptr(),
+                            private.as_mut_ptr(),
+                            &mut size,
+                            private.len(),
+                        ) == 1
+                };
+                if !generated || size != private.len() {
+                    return Err(Error::InvalidArtifact);
+                }
+                match install_once(&path, &private[..]) {
+                    Ok(()) => Ok(key),
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
+                        Self::read(&path)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn new() -> Result<Self> {
+        NonNull::new(unsafe { hpke_key_new() })
+            .map(Self)
+            .ok_or(Error::InvalidArtifact)
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        let private = Zeroizing::new(read(path, 32)?);
+        let key = Self::new()?;
+        // BoringSSL imports the scalar from the live buffer without retaining its address.
+        if private.len() != 32
+            || unsafe {
+                hpke_key_init(key.0.as_ptr(), hpke_p256(), private.as_ptr(), private.len())
+            } != 1
+        {
+            return Err(Error::InvalidArtifact);
+        }
+        File::open(path.parent().ok_or(Error::UnsafeStatePermissions)?)?.sync_all()?;
+        Ok(key)
+    }
+
+    pub(super) fn registration(
+        &self,
+        endpoint: SigningIdentity,
+    ) -> Result<DirectoryAgreementRegistration> {
+        let mut public = [0; 65];
+        let mut size = 0;
+        // This key has been initialized with P-256 and the public-point buffer is live.
+        if unsafe {
+            hpke_key_public(
+                self.0.as_ptr(),
+                public.as_mut_ptr(),
+                &mut size,
+                public.len(),
+            )
+        } != 1
+            || size != public.len()
+        {
+            return Err(Error::InvalidArtifact);
+        }
+        Ok(DirectoryAgreementRegistration {
+            endpoint,
+            agreement_key: URL_SAFE_NO_PAD.encode(public),
+        })
+    }
+
+    fn open_nonce(&self, challenge: &DirectoryKeyChallenge) -> Result<Zeroizing<[u8; 32]>> {
+        let enc = decode::<65>(&challenge.encapsulated_key)?;
+        let ciphertext = decode::<48>(&challenge.ciphertext)?;
+        let aad = challenge.aad()?;
+        let context =
+            HpkeContext(NonNull::new(unsafe { hpke_new() }).ok_or(Error::InvalidArtifact)?);
+        let mut nonce = Zeroizing::new([0; 32]);
+        let mut size = 0;
+        // The initialized key, context and disjoint buffers live across both synchronous calls.
+        let opened = unsafe {
+            hpke_setup_recipient(
+                context.0.as_ptr(),
+                self.0.as_ptr(),
+                hpke_sha256(),
+                hpke_aes_256_gcm(),
+                enc.as_ptr(),
+                enc.len(),
+                INFO.as_ptr(),
+                INFO.len(),
+            ) == 1
+                && hpke_open(
+                    context.0.as_ptr(),
+                    nonce.as_mut_ptr(),
+                    &mut size,
+                    nonce.len(),
+                    ciphertext.as_ptr(),
+                    ciphertext.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                ) == 1
+        };
+        if !opened || size != nonce.len() {
+            return Err(Error::InvalidArtifact);
+        }
+        Ok(nonce)
+    }
 }
 
 struct HpkeContext(NonNull<c_void>);
