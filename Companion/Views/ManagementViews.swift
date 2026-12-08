@@ -313,7 +313,7 @@ struct CompanionSettingsView: View {
                     .foregroundStyle(.secondary)
                 Toggle("Take control automatically", isOn: $takesControlAutomatically)
                     .accessibilityIdentifier("terminal-take-control-automatically")
-                Text("Typing in a terminal that another device controls takes control, and the terminal resizes to this device. What you type is sent when the Mac agrees, and dropped if it does not.")
+                Text("Opening a terminal, focusing it or typing in it takes control from another device, and the terminal resizes to this device. What you type is sent when the Mac agrees, and dropped if it does not.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

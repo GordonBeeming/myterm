@@ -1551,7 +1551,7 @@ final class SceneModel {
     func requestControl(_ action: ControlAction, route: TerminalRoute, automatic: Bool = false) async {
         if let selected = nativeTerminal, selected.route.id == route.id {
             guard action != .renew else { return }
-            terminalStates[route.id]?.beginUserControlRequest()
+            terminalStates[route.id]?.beginUserControlRequest(supersedesHeldInput: !automatic)
             if automatic { expireControlRequest(route) }
             do {
                 guard let owner = selected.owner,
@@ -1564,8 +1564,12 @@ final class SceneModel {
             return
         }
         let state = terminalStates[route.id]
+        // Read before the first suspension: the request is about the control this device saw when
+        // it asked, and a control update that lands meanwhile must not change it.
+        let leaseAtRequest = state?.leaseID
+        let requestID = UUID()
         if action != .renew {
-            state?.beginUserControlRequest()
+            state?.beginUserControlRequest(requestID: requestID, supersedesHeldInput: !automatic)
             if automatic { expireControlRequest(route) }
             await DiagnosticsLog.shared.record(
                 category: "control", "requested \(action)",
@@ -1574,8 +1578,9 @@ final class SceneModel {
         do {
             guard route.connectionID == selectedConnectionID, let connection else { throw RemoteError.disconnected }
             try await connection.requestControl(
-                action, route: route, leaseID: terminalStates[route.id]?.leaseID,
-                observed: automatic ? ObservedControl(leaseID: state?.leaseID) : nil)
+                action, route: route, leaseID: leaseAtRequest,
+                observed: automatic ? ObservedControl(leaseID: leaseAtRequest) : nil,
+                requestID: requestID)
         } catch {
             state?.controlRequestFailed()
             errorMessage = error.localizedDescription
@@ -1682,9 +1687,12 @@ final class SceneModel {
         case .activity(let sessionID, let state):
             terminalStates.first(where: { $0.key.sessionID == sessionID })?.value.activity = state
         case .error(let metadata, let error):
-            if error.code == "control_denied", let sessionID = metadata.sessionID {
+            // Only the denial of this device's own request ends it. A denial of a renewal or of
+            // input under a retired lease is about other traffic and keeps a takeover's keys.
+            if error.code == "control_denied", let sessionID = metadata.sessionID,
+               let requestID = metadata.requestID {
                 terminalStates.first(where: { $0.key.sessionID == sessionID })?
-                    .value.controlRequestFailed()
+                    .value.controlRequestFailed(requestID: requestID)
             }
             if error.code == Self.attachRetryableCode, let sessionID = metadata.sessionID {
                 await retryAttach(sessionID: sessionID, reason: error.message)
@@ -2288,10 +2296,17 @@ final class TerminalSurfaceState {
         return true
     }
 
-    func beginUserControlRequest() {
+    /// - Parameter supersedesHeldInput: an explicit Take control, Take over or Release. Keys held
+    ///   for an earlier automatic request are dropped, because their deadline belongs to that request.
+    func beginUserControlRequest(requestID: UUID? = nil, supersedesHeldInput: Bool = false) {
         isControlRequestPending = true
         controlRequestSerial &+= 1
+        pendingControlRequestID = requestID
+        if supersedesHeldInput { heldInput.drop() }
     }
+
+    /// The relay request ID of the control request in flight, so a denial ends only that request.
+    @ObservationIgnored private(set) var pendingControlRequestID: UUID?
 
     /// Counts control requests, so a timeout acts only on the request it was started for.
     @ObservationIgnored private(set) var controlRequestSerial = 0
@@ -2312,7 +2327,14 @@ final class TerminalSurfaceState {
 
     func controlRequestFailed() {
         isControlRequestPending = false
+        pendingControlRequestID = nil
         heldInput.drop()
+    }
+
+    /// The Mac denied the request `requestID`. A denial of any other request changes nothing here.
+    func controlRequestFailed(requestID: UUID) {
+        guard requestID == pendingControlRequestID else { return }
+        controlRequestFailed()
     }
 
     enum TypedInputOutcome: Equatable {

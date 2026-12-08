@@ -47,6 +47,25 @@ public struct HeldInput<Element> {
         return .requestControl
     }
 
+    /// Holds `element` in place of the last held element that `isReplaceable` accepts, when the
+    /// input is full. Returns false when it is not held.
+    public mutating func hold(_ element: Element, replacingLastWhere isReplaceable: (Element) -> Bool) -> Bool {
+        guard isHolding else { return false }
+        if elements.count < capacity {
+            elements.append(element)
+            return true
+        }
+        guard let index = elements.lastIndex(where: isReplaceable) else { return false }
+        elements.remove(at: index)
+        elements.append(element)
+        return true
+    }
+
+    /// Takes out every held element that `shouldRemove` accepts. The attempt stays the same.
+    public mutating func removeAll(where shouldRemove: (Element) -> Bool) {
+        elements.removeAll(where: shouldRemove)
+    }
+
     /// The takeover was accepted: hands over everything held, once.
     public mutating func release() -> [Element] {
         defer { elements.removeAll() }

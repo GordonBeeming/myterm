@@ -262,6 +262,33 @@ final class AutomaticControlTests: XCTestCase {
         view.typeFromAccessory("x")
         XCTAssertEqual(origins, [.typed])
     }
+
+    // MARK: Second review
+
+    func testADenialOfAnotherRequestKeepsTheTakeoverKeys() {
+        let state = viewer()
+        _ = state.receiveTypedInput(bytes("l"))
+        let takeover = UUID()
+        state.beginUserControlRequest(requestID: takeover)
+        // The Mac denies a renewal of a retired lease, which has its own request ID.
+        state.controlRequestFailed(requestID: UUID())
+        XCTAssertTrue(state.isControlRequestPending, "The takeover is still in flight")
+        XCTAssertTrue(state.heldInput.isHolding, "Its keys still wait for the answer")
+        state.controlRequestFailed(requestID: takeover)
+        XCTAssertFalse(state.isControlRequestPending)
+        XCTAssertFalse(state.heldInput.isHolding, "A denial of the takeover itself drops its keys")
+    }
+
+    func testAnExplicitRequestDropsKeysHeldForAnAutomaticOne() {
+        let state = viewer()
+        _ = state.receiveTypedInput(bytes("l"))
+        state.beginUserControlRequest()
+        // An update that is not the answer clears the pending flag, and the person taps Take over.
+        state.applyNativeControl(controller(otherClient, revision: 4), ownClient: ownClient)
+        state.beginUserControlRequest(supersedesHeldInput: true)
+        state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
+        XCTAssertNil(state.releaseAcceptedInput(), "Keys from the automatic request are not sent after their deadline")
+    }
 }
 
 @MainActor

@@ -2088,7 +2088,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         #if DEBUG || MYTERM_RUST_WORKSPACES
         guard heldRustKeys.elements.contains(where: { $0.type == .keyDown && $0.keyCode == event.keyCode })
         else { return false }
-        _ = heldRustKeys.hold(event)
+        // A full input makes room by giving up one of this key's repeats. With none to give up, the
+        // press and everything after it for this key go too, so a grant never sends a press alone.
+        let keyCode = event.keyCode
+        if !heldRustKeys.hold(event, replacingLastWhere: { $0.type == .keyDown && $0.isARepeat && $0.keyCode == keyCode }) {
+            heldRustKeys.removeAll(where: { $0.keyCode == keyCode })
+        }
         return true
         #else
         return false
@@ -2099,7 +2104,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// The session owner did not answer in time. The keys are dropped, and Take control is offered
     /// again, because sending the request cleared it.
     private func expireRustTakeover(attempt: Int) {
-        guard heldRustKeys.isHolding, heldRustKeys.attempt == attempt else { return }
+        // Keys taken out to keep presses paired can leave nothing held, and Take control must still
+        // come back.
+        guard heldRustKeys.attempt == attempt else { return }
         heldRustKeys.drop()
         if !rustMaySendInput, rustController != nil, rustRecovery?.action == nil {
             rustRecovery?.action = .takeControl
@@ -2641,6 +2648,11 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         // In the alternate screen, SwiftTerm sends paging keys to the program.
         guard getTerminal().keyboardEnhancementFlags.isEmpty, !getTerminal().isCurrentBufferAlternate,
               let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first else { return false }
+        // SwiftTerm handles Option as Meta and Control before paging, and both send input.
+        let flags = event.modifierFlags
+        if flags.contains(.control) || (optionAsMetaKey && flags.contains(.option) && !flags.contains(.command)) {
+            return false
+        }
         return Int(scalar.value) == NSPageUpFunctionKey || Int(scalar.value) == NSPageDownFunctionKey
     }
 

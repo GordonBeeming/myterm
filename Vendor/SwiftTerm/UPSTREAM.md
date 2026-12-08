@@ -19,6 +19,8 @@ The myterm additions provide a bounded, versioned terminal checkpoint and native
 - On iOS, `usesIndependentViewport` lets a viewer follow output within its own visible height. `captureViewport()`, `restoreViewport(_:)`, and `followOutput()` preserve local reading intent across checkpoint imports. `onViewportChanged` and `onFollowOutputChanged` report local scrolling changes.
 - On iOS, `insertTextFromAccessory(_:)` is public, so a host's own key bar can type printable keys through the same input path as SwiftTerm's accessory.
 - On iOS, `pressesEnded(_:with:)` is `open`, so a host can tell the key releases it sends apart from output the terminal sends by itself.
+- On iOS, `paste(_:)` sends the bracketed paste delimiters and the text in one `send(data:)`, so a host receives a paste as one input.
+- On iOS, `replace(_:withText:)` is `@objc open`, so a host can tell the software keyboard's replacement edits apart from output the terminal sends by itself.
 - The iOS `coalescesInteractiveOutput` option keeps remote echo on the normal display timer while typing, so separate output chunks can be drawn together. It defaults to `false`.
 - `inverseDefaultBackgroundColor` gives reverse video (SGR 7) an opaque default background while default-background cells are drawn clear over the view's layer. Reversed default text is then drawn in that color on the default foreground color, not as an inverted color on a clear cell. It defaults to `nil`, which keeps SwiftTerm's own inversion.
 

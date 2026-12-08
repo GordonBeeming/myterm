@@ -218,8 +218,8 @@ actor CompanionHostConnection {
     }
 
     func requestControl(_ action: ControlAction, route: TerminalRoute, leaseID: UUID?,
-                        observed: ObservedControl? = nil) async throws {
-        try await send(.controlRequest(metadata(route: route, requestID: UUID()),
+                        observed: ObservedControl? = nil, requestID: UUID = UUID()) async throws {
+        try await send(.controlRequest(metadata(route: route, requestID: requestID),
                                       ControlRequestParameters(action: action, leaseID: leaseID,
                                                                observed: observed)))
     }

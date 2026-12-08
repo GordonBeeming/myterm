@@ -1176,7 +1176,9 @@ private struct TerminalAccessoryBar: View {
             send(Data([0x1b, applicationCursor ? 0x4f : 0x5b, final]))
         }
         .accessibilityLabel("Send \(title)")
-        .buttonRepeatBehavior(.enabled)
+        // A held arrow repeats only with control. On a view-only terminal a repeat would start
+        // another takeover after a failed one, without a new press.
+        .buttonRepeatBehavior(state.ownsControl ? .enabled : .disabled)
     }
 }
 
@@ -1388,6 +1390,11 @@ final class ClipboardTerminalView: TerminalView {
         deliveringTypedInput { super.insertText(text) }
     }
 
+    /// The software keyboard's autocorrect and replacement edits are typing too.
+    override func replace(_ range: UITextRange, withText text: String) {
+        deliveringTypedInput { super.replace(range, withText: text) }
+    }
+
     /// A key bar key is typed by the person, the same as the keyboard.
     func typeFromAccessory(_ text: String) {
         deliveringTypedInput { insertTextFromAccessory(text) }
@@ -1454,7 +1461,8 @@ final class ClipboardTerminalView: TerminalView {
     override func paste(_ sender: Any?) {
         guard acceptsUserInput else { return }
         if let text = clipboard.string, !text.isEmpty {
-            // A paste is the person's input, the same as typing it.
+            // A paste is the person's input, the same as typing it. It arrives as one send, so a
+            // takeover holds or drops the whole paste, never an opening delimiter on its own.
             deliveringTypedInput { super.paste(sender) }
         } else if clipboard.hasImages, let image = clipboard.image,
            let data = image.pngData() {
