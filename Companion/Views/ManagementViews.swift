@@ -284,6 +284,8 @@ struct CompanionSettingsView: View {
     let scene: SceneModel
     @State private var confirmsNotificationReset = false
     @AppStorage(SessionInboxSection.settingKey) private var groupsInboxByStatus = false
+    @AppStorage(CompanionTerminalSettings.fitsTerminalToScreenKey) private var fitsTerminalToScreen = false
+    @AppStorage(CompanionTerminalSettings.matchesDeviceAppearanceKey) private var matchesDeviceAppearance = false
 
     var body: some View {
         Form {
@@ -296,6 +298,18 @@ struct CompanionSettingsView: View {
                 Text("Adaptive panes use the Mac layout when space allows.")
                     .font(.footnote)
                     .foregroundStyle(Color(uiColor: .label).opacity(0.82))
+            }
+            Section("Terminal") {
+                Toggle("Fit terminal to screen", isOn: $fitsTerminalToScreen)
+                    .accessibilityIdentifier("terminal-fit-to-screen")
+                Text("While another device has control, the text gets smaller so every column fits. The Mac's terminal does not change.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Toggle("Match device light or dark mode", isOn: $matchesDeviceAppearance)
+                    .accessibilityIdentifier("terminal-match-appearance")
+                Text("Uses a light terminal in light mode and a dark terminal in dark mode. Colors that a program sets stay the same.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             Section("Inbox") {
                 Toggle("Group by status", isOn: $groupsInboxByStatus)

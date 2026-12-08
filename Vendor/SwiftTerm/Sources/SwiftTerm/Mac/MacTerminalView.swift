@@ -716,6 +716,14 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         needsDisplay = true
     }
 
+    /// The default background that reverse video (SGR 7) uses while default-background cells are
+    /// drawn clear over a backdrop. Inverting the clear cell color would leave reversed text with
+    /// no background, so with this set, reversed default text is drawn in this color on the
+    /// default foreground color. `nil` keeps SwiftTerm's own inversion.
+    public var inverseDefaultBackgroundColor: NSColor? {
+        didSet { colorsChanged() }
+    }
+
     /// This controls whether the backspace should send ^? or ^H, the default is ^?
     public var backspaceSendsControlH: Bool = false
     

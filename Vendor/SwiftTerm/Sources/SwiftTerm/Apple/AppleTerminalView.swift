@@ -585,7 +585,19 @@ extension TerminalView {
         }
         
         var fgColor = mapColor (color: fg, isFg: true, isBold: isBold, useBrightColors: useBrightColors)
-        let bgColor = mapColor (color: bg, isFg: false, isBold: false)
+        var bgColor = mapColor (color: bg, isFg: false, isBold: false)
+        if flags.contains (.inverse), let backdrop = inverseDefaultBackgroundColor,
+           nativeBackgroundColor.cgColor.alpha == 0 {
+            // The swapped colors: the text takes the cell's background, the cell takes its text color.
+            if attribute.bg == .defaultColor || attribute.bg == .defaultInvertedColor {
+                fgColor = backdrop
+            }
+            // Reverse screen mode (DECSCNM) writes text in .defaultInvertedColor, which is also a
+            // default color.
+            if attribute.fg == .defaultColor || attribute.fg == .defaultInvertedColor {
+                bgColor = nativeForegroundColor
+            }
+        }
         // Apply dim/faint attribute (SGR 2)
         if flags.contains (.dim) {
             fgColor = fgColor.dimmedColor (towards: bgColor)
