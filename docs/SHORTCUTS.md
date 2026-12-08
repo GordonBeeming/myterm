@@ -24,7 +24,7 @@ MyTerm exposes its shortcuts through native macOS menus. Pane and navigation key
 | Zoom in browser / increase terminal font size | <kbd>⌘=</kbd> |
 | Close workspace | <kbd>⇧⌘W</kbd> |
 | Previous / next workspace | <kbd>⌃⌘[</kbd> / <kbd>⌃⌘]</kbd> |
-| Select workspace 1–9 | <kbd>⌘1</kbd> … <kbd>⌘9</kbd> |
+| Select workspace 1–9, counted from the top of the sidebar | <kbd>⌘1</kbd> … <kbd>⌘9</kbd> |
 | Toggle sidebar | <kbd>⌘B</kbd> |
 
 ## Tabs
@@ -76,5 +76,7 @@ When a terminal pane has focus, MyTerm also handles the text-editing keys below.
 | Delete to the start of the line | <kbd>⌘⌫</kbd> |
 | Move to the start / end of the line | <kbd>⌘←</kbd> / <kbd>⌘→</kbd> |
 | Move to the start / end of the editable text | <kbd>⌘↑</kbd> / <kbd>⌘↓</kbd> |
+
+The number keys count workspaces the way the sidebar lists them: each folder top to bottom, then the workspaces outside a folder, pinned first within each. A collapsed folder's workspaces have no number. The Workspace menu lists the same nine by name. With **Show workspace numbers while ⌘ is held** on (Settings > General > Workspaces, off by default), holding <kbd>⌘</kbd> on its own shows the number beside each workspace. <kbd>⌃⌘[</kbd> and <kbd>⌃⌘]</kbd> step through the same order, including collapsed folders, which open as their workspace is reached.
 
 Folder colors and workspace emoji prefixes, background colors, pinning, moving, renaming, and closing are available from the relevant sidebar context menu. Returning to a workspace restores keyboard focus to the pane that was focused there most recently. Dragging a divider changes the local pane proportions and MyTerm restores those proportions with the workspace.

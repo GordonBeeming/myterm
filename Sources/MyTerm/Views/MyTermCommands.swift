@@ -182,9 +182,17 @@ struct MyTermCommands: Commands {
                 .shortcut(MyTermCommandShortcuts.previousWorkspace)
             Button("Next Workspace") { startup.model?.selectAdjacentWorkspace(offset: 1) }
                 .shortcut(MyTermCommandShortcuts.nextWorkspace)
+            // Numbered the way the sidebar lists them, so the menu doubles as the key map.
             ForEach(Array(MyTermCommandShortcuts.selectWorkspaceByNumber.enumerated()), id: \.offset) { index, chord in
-                Button("Workspace \(index + 1)") { startup.model?.selectWorkspace(at: index) }
-                    .shortcut(chord)
+                let workspace = startup.model.flatMap { model -> Workspace? in
+                    let numbered = model.numberedWorkspaces
+                    return numbered.indices.contains(index) ? numbered[index] : nil
+                }
+                Button(workspace?.displayTitle ?? "Workspace \(index + 1)") {
+                    startup.model?.selectWorkspace(at: index)
+                }
+                .shortcut(chord)
+                .disabled(workspace == nil)
             }
             Divider()
             Button("Toggle Sidebar") { startup.model?.toggleSidebar() }

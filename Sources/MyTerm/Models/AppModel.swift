@@ -1259,15 +1259,30 @@ final class AppModel {
         }
     }
 
-    func selectWorkspace(at index: Int) {
-        guard workspaces.indices.contains(index) else { return }
-        selectWorkspace(workspaces[index].id)
+    /// The workspaces the number keys pick, in the order the sidebar shows them. A workspace in a
+    /// collapsed folder has no row and no number.
+    var numberedWorkspaces: [Workspace] {
+        SidebarVisibleRows.workspaceOrder(folders: folders, workspaces: workspaces, includingCollapsed: false)
     }
 
+    /// Selects the workspace the sidebar shows at `index`, counting from the top.
+    func selectWorkspace(at index: Int) {
+        let numbered = numberedWorkspaces
+        guard numbered.indices.contains(index) else { return }
+        selectWorkspace(numbered[index].id)
+    }
+
+    /// Steps through the sidebar order, wrapping at either end. Workspaces in collapsed folders
+    /// stay reachable this way, and selecting one expands its folder.
     func selectAdjacentWorkspace(offset: Int) {
-        guard let selectedIndex = workspaces.firstIndex(where: { $0.id == store.selectedWorkspaceID }) else { return }
-        let targetIndex = (selectedIndex + offset + workspaces.count) % workspaces.count
-        selectWorkspace(workspaces[targetIndex].id)
+        let ordered = SidebarVisibleRows.workspaceOrder(folders: folders, workspaces: workspaces, includingCollapsed: true)
+        guard let selectedIndex = ordered.firstIndex(where: { $0.id == store.selectedWorkspaceID }) else { return }
+        let target = ordered[(selectedIndex + offset + ordered.count) % ordered.count]
+        if let folderID = target.folderID,
+           let folder = folders.first(where: { $0.id == folderID }), !folder.isExpanded {
+            setFolderExpanded(folderID, isExpanded: true)
+        }
+        selectWorkspace(target.id)
     }
 
     func createTerminalTab() {

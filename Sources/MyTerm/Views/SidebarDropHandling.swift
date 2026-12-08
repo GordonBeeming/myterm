@@ -151,6 +151,22 @@ enum SidebarVisibleRows {
         }
     }
 
+    /// The workspaces in the order the sidebar lists them: each folder top to bottom, then the
+    /// workspaces outside a folder, pinned first within each. With `includingCollapsed` false, a collapsed
+    /// folder contributes nothing, so the result is exactly the rows on screen.
+    static func workspaceOrder(
+        folders: [WorkspaceFolder],
+        workspaces: [Workspace],
+        includingCollapsed: Bool
+    ) -> [Workspace] {
+        let workspacesByFolder = Dictionary(grouping: workspaces, by: \.folderID)
+        let filed = folders.flatMap { folder -> [Workspace] in
+            guard folder.isExpanded || includingCollapsed else { return [] }
+            return ordered(workspacesByFolder[folder.id, default: []])
+        }
+        return filed + ordered(workspacesByFolder[nil, default: []])
+    }
+
     private static func ordered(_ workspaces: [Workspace]) -> [Workspace] {
         workspaces.filter(\.isPinned) + workspaces.filter { !$0.isPinned }
     }

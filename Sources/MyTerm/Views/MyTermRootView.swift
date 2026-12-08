@@ -475,6 +475,15 @@ private struct WorkspaceSidebar: View {
     /// A row under the pointer would accept the drag, so a drop may still be on its way.
     @State private var isOverDropTarget = false
     @State private var isUnfiledDropTargeted = false
+    @State private var commandKey = CommandKeyObserver()
+    @AppStorage(CommandKeyObserver.showsWorkspaceNumbersKey) private var showsWorkspaceNumbers = false
+
+    /// Shown on each row while ⌘ is held on its own, so the number keys can be learned by looking.
+    private var shortcutNumbers: [WorkspaceID: Int] {
+        guard commandKey.isCommandHeldAlone else { return [:] }
+        let numbered = model.numberedWorkspaces.prefix(MyTermCommandShortcuts.selectWorkspaceByNumber.count)
+        return Dictionary(uniqueKeysWithValues: numbered.enumerated().map { ($0.element.id, $0.offset + 1) })
+    }
 
     private var previewedWorkspaces: [Workspace] {
         SidebarDropCalculations.previewedWorkspaces(model.workspaces, applying: dropPreview)
@@ -508,6 +517,7 @@ private struct WorkspaceSidebar: View {
         let folders = previewedFolders
         let foldersByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
         let workspacesByID = Dictionary(uniqueKeysWithValues: previewedWorkspaces.map { ($0.id, $0) })
+        let shortcutNumbers = shortcutNumbers
         let nextFolderIDs = Dictionary(uniqueKeysWithValues: zip(folders, folders.dropFirst()).map {
             ($0.0.id, $0.1.id)
         })
@@ -531,6 +541,7 @@ private struct WorkspaceSidebar: View {
                     row: SidebarWorkspaceRowModel(workspace: workspace, model: model),
                     rowHeight: sidebarRowHeight,
                     indentation: 0,
+                    shortcutNumber: shortcutNumbers[workspace.id],
                     activeDragItem: $activeDragItem,
                     dropSession: session
                 )
@@ -547,6 +558,11 @@ private struct WorkspaceSidebar: View {
         .scrollContentBackground(.hidden)
         .background(Theme.sidebarGround)
         .environment(\.defaultMinListRowHeight, SidebarRowMetrics.rowHeight)
+        .onAppear { if showsWorkspaceNumbers { commandKey.start() } }
+        .onDisappear { commandKey.stop() }
+        .onChange(of: showsWorkspaceNumbers) { _, shows in
+            if shows { commandKey.start() } else { commandKey.stop() }
+        }
         .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 480)
         .onChange(of: activeDragItem) { _, item in
             // The drag ending anywhere, including a cancel over the terminal, closes the preview.
@@ -656,6 +672,7 @@ private struct WorkspaceSidebar: View {
                     row: SidebarWorkspaceRowModel(workspace: workspace, model: model),
                     rowHeight: sidebarRowHeight,
                     indentation: SidebarRowMetrics.filedWorkspaceIndent,
+                    shortcutNumber: shortcutNumbers[workspace.id],
                     activeDragItem: $activeDragItem,
                     dropSession: dropSession
                 )
@@ -812,6 +829,7 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
     let row: SidebarWorkspaceRowModel
     let rowHeight: CGFloat
     let indentation: CGFloat
+    let shortcutNumber: Int?
     @Binding var activeDragItem: SidebarDragItem?
     let dropSession: SidebarDropSession
 
@@ -828,6 +846,7 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
         lhs.row == rhs.row
             && lhs.rowHeight == rhs.rowHeight
             && lhs.indentation == rhs.indentation
+            && lhs.shortcutNumber == rhs.shortcutNumber
             && lhs.dropSession.layoutKey == rhs.dropSession.layoutKey
     }
 
@@ -893,6 +912,16 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
             )
             .accessibilityHidden(true)
             .padding(.trailing, 2)
+            if let shortcutNumber {
+                Text("⌘\(shortcutNumber)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Theme.textTertiary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(.quaternary))
+                    .padding(.trailing, 2)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.leading, indentation)
         .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
