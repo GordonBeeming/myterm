@@ -258,7 +258,7 @@ The native companion connects to your running Macs through a hosted or self-host
 
 Pairing combines relay passkey sign-in with a one-use QR code and approval on the Mac. Terminal traffic is encrypted between the devices. Wider screens mirror the Mac pane layout; narrow screens use a terminal picker. A per-device setting restores the terminal list. One connection controls input and terminal size at a time.
 
-The companion supports iOS and iPadOS 26 or later. Companion browser tabs use Native proxy. Web pages need a public hostname that resolves to public addresses. See [the browser prototype notes](docs/REMOTE_BROWSER_PROTOTYPE.md) for setup, security boundaries, and limitations, [the companion setup guide](docs/COMPANION.md) for pairing and layouts, and [the TestFlight deployment guide](docs/TESTFLIGHT.md) for building and uploading through GitHub Actions.
+The companion supports iOS and iPadOS 26 or later. Companion browser tabs use Native proxy. Web pages need a public hostname that resolves to public addresses, or a tab opened from localhost or an IP address on the Mac, which can reach that same host. See [the browser prototype notes](docs/REMOTE_BROWSER_PROTOTYPE.md) for setup, security boundaries, and limitations, [the companion setup guide](docs/COMPANION.md) for pairing and layouts, and [the TestFlight deployment guide](docs/TESTFLIGHT.md) for building and uploading through GitHub Actions.
 
 ## Session workflows
 

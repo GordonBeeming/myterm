@@ -1601,6 +1601,11 @@ final class CompanionHostModel {
         if let existing = peer.browserSessions.native[route], existing.sourceURL != url || existing.allowsLocalFileJavaScript != scriptPermission {
             peer.browserSessions.closeNative(route: route)
         }
+        // Resolved before the session exists so the await can't interleave inside the creation
+        // block; the anchor is pinned from the pane's own URL, never from anything the phone sent.
+        let anchor: NativeBrowserDestinationPolicy.LocalAnchor = peer.browserSessions.native[route] == nil
+            && parameters.action == .open && !url.isFileURL
+            ? await NativeBrowserDestinationPolicy().anchor(for: url) : .none
         if peer.browserSessions.native[route] == nil {
             guard parameters.action == .open else {
                 if parameters.action == .data { send(.browserTunnel(metadata, .init(streamID: parameters.streamID, action: .close)), to: peer) }
@@ -1623,6 +1628,8 @@ final class CompanionHostModel {
                 return
             }
             let artifact = url.isFileURL ? CompanionBrowserArtifactServer(artifact: try CompanionBrowserArtifact(selectedFile: url, allowsJavaScript: scriptPermission)) : nil
+            let loopback = CompanionLoopbackForwarder.make(
+                anchor: anchor, url: url, tabID: route.tabID, routeLabel: "\(route.workspaceID.uuidString)/\(route.tabID.uuidString)")
             let tunnel = RemoteBrowserHostTunnel(send: { [weak self, weak peer] parameters in
                 guard let self, let peer else { throw RemoteError.disconnected }
                 try await self.sendBrowserTunnel(parameters, metadata: metadata, peer: peer)
@@ -1632,9 +1639,15 @@ final class CompanionHostModel {
                     try await artifact.registerVirtualOrigin(host)
                     return try await artifact.endpoint()
                 }
-                return try await NativeBrowserDestinationPolicy().resolve(host: host, port: port)
+                if CompanionLoopbackForwarder.isVirtualHost(host) {
+                    // Only a local-anchored tunnel has a forwarder, and it accepts only its own suffix.
+                    guard let loopback else { throw CompanionCommandError.wrongTarget }
+                    try await loopback.registerVirtualHost(host)
+                    return try await loopback.endpoint(port: port)
+                }
+                return try await NativeBrowserDestinationPolicy().resolve(host: host, port: port, anchor: anchor)
             })
-            peer.browserSessions.native[route] = .init(tunnel: tunnel, artifact: artifact, sourceURL: url, allowsLocalFileJavaScript: scriptPermission)
+            peer.browserSessions.native[route] = .init(tunnel: tunnel, artifact: artifact, loopback: loopback, sourceURL: url, allowsLocalFileJavaScript: scriptPermission)
         }
         guard let entry = peer.browserSessions.native[route] else { throw RemoteError.invalidMessage }
         // Socket establishment cannot hold the peer's terminal/control application queue.

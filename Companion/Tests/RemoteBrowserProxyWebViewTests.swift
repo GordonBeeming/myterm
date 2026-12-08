@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import MyTermRemote
 import Network
 import WebKit
@@ -302,14 +303,15 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
 
     /// Keeps process/bootstrap latency outside the deadline for the actual remote navigation.
     private func startRemoteFixture(_ browser: NativeRemoteBrowser, endpoint: RemoteBrowserProxyEndpoint,
-                                    url: URL, beforeBootstrapCompletion: (() async throws -> Void)? = nil) async throws {
+                                    url: URL, anchor: URL? = nil, tabID: UUID = UUID(),
+                                    beforeBootstrapCompletion: (() async throws -> Void)? = nil) async throws {
         var components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         components.path = BrowserHTTPFixture.bootstrapPath
         components.query = nil
         components.fragment = nil
         let bootstrap = try XCTUnwrap(components.url)
         try await BrowserFixtureStartup().run(limit: .seconds(45)) {
-            try await browser.start(endpoint, url: bootstrap, dataStore: .nonPersistent())
+            try await browser.start(endpoint, url: bootstrap, anchor: anchor, tabID: tabID, dataStore: .nonPersistent())
             try await beforeBootstrapCompletion?()
             while (browser.webView?.title != BrowserHTTPFixture.bootstrapTitle || browser.webView?.isLoading == true),
                   browser.error == nil {
@@ -675,13 +677,14 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         await bridge.configure()
         let endpoint = try await bridge.endpoint()
         let browser = NativeRemoteBrowser()
+        let tabID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/"))
         try await browser.start(endpoint, url: url, dataStore: .nonPersistent())
-        XCTAssertEqual(browser.error, "Companion can’t open localhost or IP addresses.")
+        XCTAssertEqual(browser.error, NativeRemoteBrowser.publicTabCopy)
         XCTAssertEqual(browser.address, url.absoluteString)
         browser.webView(try XCTUnwrap(browser.webView), didFinish: nil)
-        XCTAssertEqual(browser.error, "Companion can’t open localhost or IP addresses.",
+        XCTAssertEqual(browser.error, NativeRemoteBrowser.publicTabCopy,
                        "A late page completion must not erase a policy rejection")
         XCTAssertNil(browser.webView?.url)
         let destinations = await bridge.destinations()
@@ -691,5 +694,120 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         XCTAssertEqual(fixture.connections, 0, "A denied address must not open a bare TCP connection")
         await bridge.stop()
         browser.stop()
+    }
+
+    /// The first non-loopback IPv4 address on this machine, which a simulator shares with the Mac.
+    private static func lanIPv4() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(first) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor?.pointee {
+            defer { cursor = entry.ifa_next }
+            guard let address = entry.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET),
+                  entry.ifa_flags & UInt32(IFF_UP) != 0, entry.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var inAddress = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            guard inet_ntop(AF_INET, &inAddress, &buffer, socklen_t(buffer.count)) != nil else { continue }
+            let text = String(cString: buffer)
+            if !text.hasPrefix("169.254.") { return text }
+        }
+        return nil
+    }
+
+    /// WebKit exempts private LAN addresses from proxies as it does loopback, so a tab opened on a LAN
+    /// address reaches the Mac through the local virtual host and never connects directly.
+    func testAddressAnchoredTabLoadsThroughVirtualHostNotDirectly() async throws {
+        let lan = try XCTUnwrap(Self.lanIPv4(), "No non-loopback IPv4 address on this machine")
+        let direct = try BrowserHTTPFixture()
+        let directPort = try await direct.start()
+        defer { direct.stop() }
+        let remote = try BrowserHTTPFixture()
+        let remotePort = try await remote.start()
+        defer { remote.stop() }
+        let bridge = EncryptedBrowserBridge()
+        await bridge.configure(destinationPort: remotePort)
+        let endpoint = try await bridge.endpoint()
+        let browser = NativeRemoteBrowser()
+        let tabID = UUID()
+        registerCleanup(browser, bridge: bridge)
+        let url = try XCTUnwrap(URL(string: "http://\(lan):\(directPort)/page"))
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, tabID: tabID)
+        let deadline = Date().addingTimeInterval(15)
+        while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let destinations = await bridge.destinations()
+        XCTAssertEqual(browser.webView?.title, "Remote fixture", "error=\(browser.error ?? "none"); destinations=\(destinations)")
+        XCTAssertTrue(destinations.contains(browser.virtualHost), "destinations=\(destinations)")
+        XCTAssertEqual(browser.virtualHost, "\(tabID.uuidString.lowercased()).myterm-local.invalid")
+        XCTAssertEqual(direct.connections, 0, "The LAN address must never be contacted directly")
+        XCTAssertEqual(browser.address, "http://\(lan):\(directPort)/page")
+        browser.stop()
+        await bridge.stop()
+    }
+
+    /// A tab opened from a Mac loopback page loads that page through the tunnel under the virtual host,
+    /// and nothing reaches the phone's own loopback.
+    func testLoopbackAnchoredTabLoadsThroughVirtualHost() async throws {
+        let deviceLocal = try BrowserHTTPFixture()
+        let localPort = try await deviceLocal.start()
+        defer { deviceLocal.stop() }
+        let remote = try BrowserHTTPFixture()
+        let remotePort = try await remote.start()
+        defer { remote.stop() }
+        let bridge = EncryptedBrowserBridge()
+        await bridge.configure(destinationPort: remotePort)
+        let endpoint = try await bridge.endpoint()
+        let browser = NativeRemoteBrowser()
+        let tabID = UUID()
+        registerCleanup(browser, bridge: bridge)
+        let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page?a=1#frag"))
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, tabID: tabID)
+        let deadline = Date().addingTimeInterval(15)
+        while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let destinations = await bridge.destinations()
+        XCTAssertEqual(browser.webView?.title, "Remote fixture", "error=\(browser.error ?? "none"); destinations=\(destinations)")
+        XCTAssertTrue(destinations.contains(browser.virtualHost), "destinations=\(destinations)")
+        XCTAssertEqual(browser.webView?.url?.host, browser.virtualHost)
+        XCTAssertEqual(browser.address, "http://localhost:\(localPort)/page?a=1#frag")
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(deviceLocal.connections, 0, "The virtual host must never reach the device's loopback")
+        browser.stop()
+        await bridge.stop()
+    }
+
+    /// Absolute loopback URLs inside a page would go to the phone, so they stay blocked even on a
+    /// loopback tab.
+    func testLoopbackAnchoredTabStillBlocksAbsoluteLoopbackSubresources() async throws {
+        let deviceLocal = try BrowserHTTPFixture()
+        let localPort = try await deviceLocal.start()
+        defer { deviceLocal.stop() }
+        let hosts = ["127.0.0.1", "localhost", "[::1]", "127.1"]
+        let images = hosts.map { "<img src='http://\($0):\(localPort)/pixel'>" }.joined()
+        let remote = try BrowserHTTPFixture(body: "<html><title>Remote fixture</title>\(images)<iframe src='http://localhost:\(localPort)/frame'></iframe></html>")
+        let remotePort = try await remote.start()
+        defer { remote.stop() }
+        let bridge = EncryptedBrowserBridge()
+        await bridge.configure(destinationPort: remotePort)
+        let endpoint = try await bridge.endpoint()
+        let browser = NativeRemoteBrowser()
+        let tabID = UUID()
+        registerCleanup(browser, bridge: bridge)
+        let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page"))
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, tabID: tabID)
+        let deadline = Date().addingTimeInterval(15)
+        while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(browser.webView?.title, "Remote fixture", browser.error ?? "Remote page did not load")
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(deviceLocal.requests, 0)
+        XCTAssertEqual(deviceLocal.receivedHeaderBytes, 0)
+        XCTAssertEqual(deviceLocal.connections, 0)
+        browser.stop()
+        await bridge.stop()
     }
 }
