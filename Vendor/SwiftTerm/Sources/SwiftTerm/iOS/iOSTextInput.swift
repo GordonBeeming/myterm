@@ -141,7 +141,7 @@ extension TerminalView: UITextInput {
         }        
     }
     
-    public func replace(_ range: UITextRange, withText text: String) {
+    @objc open func replace(_ range: UITextRange, withText text: String) {
         guard let r = coerceTextRange(range) else { return }
 
         guard _markedTextRange == nil else { return }

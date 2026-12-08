@@ -981,8 +981,9 @@ final class SceneModel {
         case .geometry(let columns, let rows):
             try state.appendNativeGeometry(columns: Int(columns), rows: Int(rows))
         case .control(let controller, let rejected):
-            state.applyNativeControl(controller, ownClient: owner.clientID)
+            state.applyNativeControl(controller, ownClient: owner.clientID, rejected: rejected)
             if rejected { errorMessage = RemoteError.controlDenied.localizedDescription }
+            sendAcceptedInput(route)
         }
     }
 
@@ -1407,6 +1408,59 @@ final class SceneModel {
         catch { errorMessage = error.localizedDescription }
     }
 
+    /// Take control automatically: a terminal this device opens takes control once. When both
+    /// devices show it, the one that typed last has control, so this does not ask again until the
+    /// terminal is opened or focused again. Leaving the terminal detaches it, which releases control.
+    func takeControlOnView(_ route: TerminalRoute, takesControlAutomatically: Bool) async {
+        guard takesControlAutomatically, let state = terminalStates[route.id], state.takesControlOnView else { return }
+        await requestControl(state.controllerConnectionID == nil ? .acquire : .takeover, route: route,
+                             automatic: true)
+    }
+
+    /// Keys typed in a terminal view. With Take control automatically off this is `sendInput`.
+    /// - Parameter asksForControl: false for a key release or repeat, which goes with a held press
+    ///   but does not start a takeover.
+    func sendTypedInput(_ data: Data, route: TerminalRoute, takesControlAutomatically: Bool,
+                        asksForControl: Bool = true) async {
+        guard takesControlAutomatically, let state = terminalStates[route.id] else {
+            await sendInput(data, route: route)
+            return
+        }
+        switch state.receiveTypedInput(data, asksForControl: asksForControl) {
+        case .send(let bytes):
+            await sendInput(bytes, route: route)
+        case .requestControl:
+            await requestControl(state.controllerConnectionID == nil ? .acquire : .takeover, route: route,
+                                 automatic: true)
+        case .held, .dropped:
+            break
+        }
+    }
+
+    /// An automatic request the Mac never answers must not leave keys waiting to be sent much
+    /// later, or the pane waiting for an answer. Only this surface's current request expires: the
+    /// same terminal opened again has a new surface, and a later request has a new serial.
+    private func expireControlRequest(_ route: TerminalRoute) {
+        guard let state = terminalStates[route.id] else { return }
+        let serial = state.controlRequestSerial
+        Task { [weak state] in
+            try? await Task.sleep(for: Self.heldInputTimeout)
+            state?.expireControlRequest(serial: serial)
+        }
+    }
+
+    static let heldInputTimeout: Duration = .seconds(5)
+
+    /// Releases the held keys in the task that sends them. A key typed earlier whose task runs
+    /// first then sends them ahead of itself, so the keys keep their order.
+    private func sendAcceptedInput(_ route: TerminalRoute) {
+        guard terminalStates[route.id]?.heldInput.isHolding == true else { return }
+        Task {
+            guard let bytes = terminalStates[route.id]?.releaseAcceptedInput() else { return }
+            await sendInput(bytes, route: route)
+        }
+    }
+
     func insertComposedText(_ text: String, appendReturn: Bool, route: TerminalRoute) async throws {
         if let selected = nativeTerminal, selected.route.id == route.id {
             guard let owner = selected.owner, let state = terminalStates[route.id], state.ownsControl else {
@@ -1491,10 +1545,14 @@ final class SceneModel {
         }
     }
 
-    func requestControl(_ action: ControlAction, route: TerminalRoute) async {
+    /// - Parameter automatic: Take control automatically asked, not the person. The request then
+    ///   applies only while the control this device last saw is still current, and it expires
+    ///   after `heldInputTimeout` without an answer.
+    func requestControl(_ action: ControlAction, route: TerminalRoute, automatic: Bool = false) async {
         if let selected = nativeTerminal, selected.route.id == route.id {
             guard action != .renew else { return }
-            terminalStates[route.id]?.beginUserControlRequest()
+            terminalStates[route.id]?.beginUserControlRequest(supersedesHeldInput: !automatic)
+            if automatic { expireControlRequest(route) }
             do {
                 guard let owner = selected.owner,
                       let observed = terminalStates[route.id]?.nativeController else { throw RemoteError.disconnected }
@@ -1506,16 +1564,23 @@ final class SceneModel {
             return
         }
         let state = terminalStates[route.id]
+        // Read before the first suspension: the request is about the control this device saw when
+        // it asked, and a control update that lands meanwhile must not change it.
+        let leaseAtRequest = state?.leaseID
+        let requestID = UUID()
         if action != .renew {
-            state?.beginUserControlRequest()
+            state?.beginUserControlRequest(requestID: requestID, supersedesHeldInput: !automatic)
+            if automatic { expireControlRequest(route) }
             await DiagnosticsLog.shared.record(
                 category: "control", "requested \(action)",
                 detail: "session=\(DiagnosticsLog.short(route.sessionID))")
         }
         do {
             guard route.connectionID == selectedConnectionID, let connection else { throw RemoteError.disconnected }
-            try await connection.requestControl(action, route: route,
-                                                leaseID: terminalStates[route.id]?.leaseID)
+            try await connection.requestControl(
+                action, route: route, leaseID: leaseAtRequest,
+                observed: automatic ? ObservedControl(leaseID: leaseAtRequest) : nil,
+                requestID: requestID)
         } catch {
             state?.controlRequestFailed()
             errorMessage = error.localizedDescription
@@ -1612,6 +1677,7 @@ final class SceneModel {
                 return
             }
             updateLeaseRenewal(for: state)
+            sendAcceptedInput(route)
             if heldBefore != state.ownsControl {
                 await DiagnosticsLog.shared.record(
                     category: "control", state.ownsControl ? "control granted" : "control lost",
@@ -1621,9 +1687,12 @@ final class SceneModel {
         case .activity(let sessionID, let state):
             terminalStates.first(where: { $0.key.sessionID == sessionID })?.value.activity = state
         case .error(let metadata, let error):
-            if error.code == "control_denied", let sessionID = metadata.sessionID {
+            // Only the denial of this device's own request ends it. A denial of a renewal or of
+            // input under a retired lease is about other traffic and keeps a takeover's keys.
+            if error.code == "control_denied", let sessionID = metadata.sessionID,
+               let requestID = metadata.requestID {
                 terminalStates.first(where: { $0.key.sessionID == sessionID })?
-                    .value.controlRequestFailed()
+                    .value.controlRequestFailed(requestID: requestID)
             }
             if error.code == Self.attachRetryableCode, let sessionID = metadata.sessionID {
                 await retryAttach(sessionID: sessionID, reason: error.message)
@@ -2040,7 +2109,8 @@ final class TerminalSurfaceState {
         return sequence
     }
 
-    func applyNativeControl(_ controller: NativeTerminalWire.Controller, ownClient: UUID) {
+    func applyNativeControl(_ controller: NativeTerminalWire.Controller, ownClient: UUID, rejected: Bool = false) {
+        if rejected { heldInput.drop() }
         nativeController = controller
         controllerConnectionID = controller.owner
         holdsLease = controller.owner == ownClient && controller.ownerConnected
@@ -2100,6 +2170,8 @@ final class TerminalSurfaceState {
     private(set) var isControlRequestPending = false
     var activity: String?
     var fontSize: CGFloat = 13
+    /// Take control automatically: keys typed on this view-only terminal while its takeover is in flight.
+    @ObservationIgnored private(set) var heldInput = HeldInput<Data>()
     /// The key bar's sticky ctrl. The terminal view applies it to the next typed key, then clears it.
     var controlModifier = false
     /// The live terminal view, while one is on screen. The key bar types through it so that
@@ -2200,6 +2272,7 @@ final class TerminalSurfaceState {
         // redrawing after a resize produces exactly such a gap, so control could not be held at all.
         ownsControl = false
         isControlRequestPending = false
+        heldInput.drop()
         return true
     }
 
@@ -2223,12 +2296,79 @@ final class TerminalSurfaceState {
         return true
     }
 
-    func beginUserControlRequest() {
+    /// - Parameter supersedesHeldInput: an explicit Take control, Take over or Release. Keys held
+    ///   for an earlier automatic request are dropped, because their deadline belongs to that request.
+    func beginUserControlRequest(requestID: UUID? = nil, supersedesHeldInput: Bool = false) {
         isControlRequestPending = true
+        controlRequestSerial &+= 1
+        pendingControlRequestID = requestID
+        if supersedesHeldInput { heldInput.drop() }
+    }
+
+    /// The relay request ID of the control request in flight, so a denial ends only that request.
+    @ObservationIgnored private(set) var pendingControlRequestID: UUID?
+
+    /// Counts control requests, so a timeout acts only on the request it was started for.
+    @ObservationIgnored private(set) var controlRequestSerial = 0
+
+    /// The request `serial` got no grant in time: stop waiting, and drop the keys held for it.
+    /// A control update that does not answer the request can clear the pending flag first, so
+    /// only the serial and a grant decide.
+    func expireControlRequest(serial: Int) {
+        guard serial == controlRequestSerial, !ownsControl else { return }
+        isControlRequestPending = false
+        heldInput.drop()
+    }
+
+    /// Take control automatically: whether a terminal this device just opened asks for control.
+    var takesControlOnView: Bool {
+        !ownsControl && !isControlRequestPending && !isAwaitingCheckpoint && restoreFailure == nil
     }
 
     func controlRequestFailed() {
         isControlRequestPending = false
+        pendingControlRequestID = nil
+        heldInput.drop()
+    }
+
+    /// The Mac denied the request `requestID`. A denial of any other request changes nothing here.
+    func controlRequestFailed(requestID: UUID) {
+        guard requestID == pendingControlRequestID else { return }
+        controlRequestFailed()
+    }
+
+    enum TypedInputOutcome: Equatable {
+        /// This device has control: send these bytes, which include any input held for the takeover.
+        case send(Data)
+        /// The first key on a view-only terminal: ask for control. The key waits for the answer.
+        case requestControl(attempt: Int)
+        case held
+        case dropped
+    }
+
+    /// Take control automatically. A key typed while another device has control is held, and the
+    /// first one asks for control. Nothing typed here reaches the terminal before the Mac accepts.
+    func receiveTypedInput(_ data: Data, asksForControl: Bool = true) -> TypedInputOutcome {
+        if ownsControl, !isAwaitingCheckpoint {
+            return .send(heldInput.release().reduce(into: Data()) { $0.append($1) } + data)
+        }
+        guard !isAwaitingCheckpoint, restoreFailure == nil else { return .dropped }
+        guard asksForControl || heldInput.isHolding else { return .dropped }
+        switch heldInput.hold(data) {
+        case .requestControl: return .requestControl(attempt: heldInput.attempt)
+        case .held: return .held
+        case .dropped: return .dropped
+        }
+    }
+
+    /// The held input, once, after the Mac accepted the takeover.
+    func releaseAcceptedInput() -> Data? {
+        guard heldInput.isHolding, ownsControl, !isAwaitingCheckpoint else { return nil }
+        return heldInput.release().reduce(into: Data()) { $0.append($1) }
+    }
+
+    func dropHeldInput(attempt: Int) {
+        heldInput.drop(attempt: attempt)
     }
 
     func hasRenewableControl(connectionID: UUID, leaseID: UUID,
@@ -2245,6 +2385,7 @@ final class TerminalSurfaceState {
         holdsLease = false
         ownsControl = false
         isControlRequestPending = false
+        heldInput.drop()
     }
 }
 

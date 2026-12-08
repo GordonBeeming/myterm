@@ -601,13 +601,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     @objc open override func paste (_ sender: Any?) {
         disableSelectionPanGesture()
         if let start = UIPasteboard.general.string {
+            // One send, so a host never sees the delimiters apart from the text.
+            var bytes = [UInt8]()
             if terminal.bracketedPasteMode {
-                send(data: EscapeSequences.bracketedPasteStart[0...])
+                bytes += EscapeSequences.bracketedPasteStart
             }
-            send(txt: start)
+            bytes += Array(start.utf8)
             if terminal.bracketedPasteMode {
-                send(data: EscapeSequences.bracketedPasteEnd[0...])
+                bytes += EscapeSequences.bracketedPasteEnd
             }
+            send(data: bytes[...])
             queuePendingDisplay()
         }
     }
@@ -3042,7 +3045,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
     
-    public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    open override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         keyRepeat?.invalidate()
         keyRepeat = nil
         let wasCommandActive = commandActive

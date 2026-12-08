@@ -217,9 +217,11 @@ actor CompanionHostConnection {
         if let releaseError { throw releaseError }
     }
 
-    func requestControl(_ action: ControlAction, route: TerminalRoute, leaseID: UUID?) async throws {
-        try await send(.controlRequest(metadata(route: route, requestID: UUID()),
-                                      ControlRequestParameters(action: action, leaseID: leaseID)))
+    func requestControl(_ action: ControlAction, route: TerminalRoute, leaseID: UUID?,
+                        observed: ObservedControl? = nil, requestID: UUID = UUID()) async throws {
+        try await send(.controlRequest(metadata(route: route, requestID: requestID),
+                                      ControlRequestParameters(action: action, leaseID: leaseID,
+                                                               observed: observed)))
     }
 
     func sendInput(_ data: Data, route: TerminalRoute, leaseID: UUID,

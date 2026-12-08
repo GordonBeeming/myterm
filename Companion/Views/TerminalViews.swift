@@ -211,7 +211,8 @@ struct TerminalScreen: View {
 
     private func terminalPane(_ value: TerminalRoute) -> some View {
         CompanionTerminalPane(scene: scene, route: value, showTerminalKeys: showTerminalKeys,
-                              showsControlBar: !environment.usesVerticalToolbar)
+                              showsControlBar: !environment.usesVerticalToolbar,
+                              isFocusedPane: focusedRoute.id == value.id)
             .simultaneousGesture(TapGesture().onEnded { focusedRouteID = value.id })
     }
 
@@ -268,15 +269,25 @@ struct HideKeyboardButton: View {
     }
 }
 
+/// Take control automatically asks for control when a pane that owes a request becomes ready.
+private struct ControlOnViewTrigger: Equatable {
+    let routeID: TerminalSurfaceID
+    let isActive: Bool
+}
+
 struct CompanionTerminalPane: View {
     let scene: SceneModel
     let route: TerminalRoute
     let showTerminalKeys: Bool
     var showsControlBar = true
     var requestsKeyboardFocus = true
+    /// The pane the person last tapped, where a screen shows more than one terminal.
+    var isFocusedPane = true
     var onToggleMaximise: (() -> Void)?
+    @State private var owesControlRequest = false
     @AppStorage(CompanionTerminalSettings.fitsTerminalToScreenKey) private var fitsTerminalToScreen = false
     @AppStorage(CompanionTerminalSettings.matchesDeviceAppearanceKey) private var matchesDeviceAppearance = false
+    @AppStorage(AutomaticRemoteControl.settingKey) private var takesControlAutomatically = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -292,8 +303,19 @@ struct CompanionTerminalPane: View {
                                    requestsKeyboardFocus: requestsKeyboardFocus && scene.sheet == nil,
                                    fitsToScreen: fitsTerminalToScreen,
                                    palette: palette,
-                                   onToggleMaximise: onToggleMaximise) { data in
-                    Task { await scene.sendInput(data, route: currentRoute) }
+                                   takesControlAutomatically: takesControlAutomatically,
+                                   onToggleMaximise: onToggleMaximise,
+                                   onFollowUpInput: { data in
+                    Task {
+                        await scene.sendTypedInput(data, route: currentRoute,
+                                                   takesControlAutomatically: takesControlAutomatically,
+                                                   asksForControl: false)
+                    }
+                }) { data in
+                    Task {
+                        await scene.sendTypedInput(data, route: currentRoute,
+                                                   takesControlAutomatically: takesControlAutomatically)
+                    }
                 } onPasteImage: { data in
                     Task {
                         do { try await scene.pasteImage(data, route: currentRoute) }
@@ -326,6 +348,24 @@ struct CompanionTerminalPane: View {
                             .allowsHitTesting(false)
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    if takesControlAutomatically {
+                        SizedByAnotherDeviceStatus(scene: scene, state: state)
+                    }
+                }
+                // Opening or focusing the pane owes one request. A checkpoint reload does not, so
+                // a viewer stays a viewer after a resync.
+                .onChange(of: takesControlAutomatically && requestsKeyboardFocus && isFocusedPane,
+                          initial: true) { _, opened in
+                    owesControlRequest = opened
+                }
+                .onChange(of: ControlOnViewTrigger(routeID: currentRoute.id,
+                                                   isActive: owesControlRequest && !state.isAwaitingCheckpoint),
+                          initial: true) { _, trigger in
+                    guard trigger.isActive else { return }
+                    owesControlRequest = false
+                    Task { await scene.takeControlOnView(currentRoute, takesControlAutomatically: true) }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if !state.isFollowingOutput {
                         Button("Jump to live", systemImage: "arrow.down.to.line") {
@@ -338,9 +378,13 @@ struct CompanionTerminalPane: View {
                 }
                 if showTerminalKeys {
                     TerminalAccessoryBar(state: state) { bytes in
-                        Task { await scene.sendInput(bytes, route: currentRoute) }
+                        Task {
+                            await scene.sendTypedInput(bytes, route: currentRoute,
+                                                       takesControlAutomatically: takesControlAutomatically)
+                        }
                     }
-                    .disabled(!state.ownsControl)
+                    // With Take control automatically on, a key here asks for control like typing does.
+                    .disabled(!state.ownsControl && !(takesControlAutomatically && !state.isAwaitingCheckpoint))
                     .accessibilityIdentifier("terminal-keys")
                 }
             }
@@ -359,6 +403,39 @@ struct CompanionTerminalPane: View {
                                           "waited=\(waited)s")
                     }
                 }
+        }
+    }
+}
+
+/// Take control automatically: the quiet status a terminal shows while another device sizes it.
+/// It never moves the layout, and Take over is the same request as Take control.
+struct SizedByAnotherDeviceStatus: View {
+    let scene: SceneModel
+    let state: TerminalSurfaceState
+
+    var body: some View {
+        if !state.ownsControl, state.controllerConnectionID != nil, !state.isAwaitingCheckpoint,
+           state.restoreFailure == nil, !scene.connectionPhase.isDown {
+            HStack(spacing: 6) {
+                Text("Sized by another device")
+                    .foregroundStyle(.secondary)
+                if state.isControlRequestPending {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button("Take over") {
+                        Task { await scene.requestControl(.takeover, route: state.route) }
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("terminal-take-over")
+                }
+            }
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.regularMaterial, in: Capsule())
+            .padding(6)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("terminal-sized-by-status")
         }
     }
 }
@@ -536,7 +613,12 @@ struct RemoteTerminalView: UIViewRepresentable {
     var fitsToScreen = false
     /// Match device light or dark mode. `nil` keeps the terminal's own colors.
     var palette: TerminalAppearancePalette?
+    /// Take control automatically: a view-only terminal takes keys, and typing asks for control.
+    var takesControlAutomatically = false
     var onToggleMaximise: (() -> Void)?
+    /// Take control automatically: key releases and repeats on a view-only terminal. They go with
+    /// a held press, but they never ask for control by themselves.
+    var onFollowUpInput: ((Data) -> Void)?
     let onInput: (Data) -> Void
     let onPasteImage: (Data) -> Void
     let onResize: (Int, Int) -> Void
@@ -613,7 +695,12 @@ struct RemoteTerminalView: UIViewRepresentable {
             view.controlModifier = state.controlModifier
         }
         let acceptsControl = state.ownsControl && !state.isAwaitingCheckpoint
-        let gainedControl = !view.acceptsUserInput && acceptsControl
+        // With Take control automatically on, a view-only terminal takes keys too. The coordinator
+        // passes on only typed keys, and the scene holds them until the Mac grants control.
+        let acceptsKeys = acceptsControl || (takesControlAutomatically && !state.isAwaitingCheckpoint)
+        let gainedControl = !context.coordinator.hadControl && acceptsControl
+        let gainedKeys = !view.acceptsUserInput && acceptsKeys
+        context.coordinator.hadControl = acceptsControl
         let gainedFocus = requestsKeyboardFocus && !context.coordinator.requestedFocus
         context.coordinator.requestedFocus = requestsKeyboardFocus
         view.automaticallyResizesTerminal = acceptsControl && !state.usesNativeRelay
@@ -653,6 +740,7 @@ struct RemoteTerminalView: UIViewRepresentable {
                 onCheckpointImported?(state.checkpointRevision)
             } catch {
                 view.acceptsUserInput = false
+                context.coordinator.hadControl = false
                 view.automaticallyResizesTerminal = false
                 if context.coordinator.failedCheckpointRevision != state.checkpointRevision {
                     context.coordinator.failedCheckpointRevision = state.checkpointRevision
@@ -673,7 +761,7 @@ struct RemoteTerminalView: UIViewRepresentable {
         }
         context.coordinator.followOutputRevision = state.followOutputRevision
         context.coordinator.synchronizeViewport(from: view)
-        view.acceptsUserInput = acceptsControl
+        view.acceptsUserInput = acceptsKeys
         if state.usesNativeRelay {
             if !acceptsControl {
                 context.coordinator.pendingResize?.cancel()
@@ -684,14 +772,14 @@ struct RemoteTerminalView: UIViewRepresentable {
         } else if gainedControl {
             view.resizeToFit()
         }
-        if requestsKeyboardFocus && (gainedControl || gainedFocus) {
+        if requestsKeyboardFocus && (gainedControl || gainedKeys || gainedFocus) {
             let coordinator = context.coordinator
             Task { @MainActor in
-                guard state.ownsControl, !state.isAwaitingCheckpoint,
-                      coordinator.parent.requestsKeyboardFocus, view.window != nil else { return }
+                guard coordinator.wantsKeys, coordinator.parent.requestsKeyboardFocus,
+                      view.window != nil else { return }
                 _ = view.becomeFirstResponder()
             }
-        } else if (!acceptsControl || !requestsKeyboardFocus), view.isFirstResponder,
+        } else if (!acceptsKeys || !requestsKeyboardFocus), view.isFirstResponder,
                   !context.coordinator.resignRequested {
             let coordinator = context.coordinator
             coordinator.resignRequested = true
@@ -699,10 +787,8 @@ struct RemoteTerminalView: UIViewRepresentable {
             // work until SwiftUI has finished its representable update.
             Task { @MainActor in
                 defer { coordinator.resignRequested = false }
-                let current = coordinator.parent
                 guard view.window != nil, view.isFirstResponder,
-                      !current.state.ownsControl || current.state.isAwaitingCheckpoint
-                        || !current.requestsKeyboardFocus else { return }
+                      !coordinator.wantsKeys || !coordinator.parent.requestsKeyboardFocus else { return }
                 _ = view.resignFirstResponder()
             }
         }
@@ -775,6 +861,17 @@ struct RemoteTerminalView: UIViewRepresentable {
         var appliedPalette: TerminalAppearancePalette?
         /// Whether a program set the default colors with OSC 10 or 11 since the last checkpoint.
         var programColors = ProgramColorTracker()
+
+        /// Whether the last update found this device in control. Kept apart from the view's
+        /// `acceptsUserInput`, which Take control automatically also turns on for a viewer.
+        var hadControl = false
+
+        /// Whether this terminal should hold the keyboard: it has control, or it takes control on
+        /// typing.
+        @MainActor var wantsKeys: Bool {
+            let state = parent.state
+            return !state.isAwaitingCheckpoint && (state.ownsControl || parent.takesControlAutomatically)
+        }
 
         init(parent: RemoteTerminalView) { self.parent = parent }
 
@@ -936,7 +1033,24 @@ struct RemoteTerminalView: UIViewRepresentable {
         nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
         nonisolated func send(source: TerminalView, data: ArraySlice<UInt8>) {
             let value = Data(data)
-            Task { @MainActor [weak self] in self?.parent.onInput(value) }
+            // Read now: the flags are set only while UIKit delivers a key to the view.
+            let origin: ClipboardTerminalView.InputOrigin = Thread.isMainThread ? MainActor.assumeIsolated {
+                (source as? ClipboardTerminalView)?.inputOrigin ?? .terminal
+            } : .terminal
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Take control automatically: a view-only terminal sends focus reports too. Only
+                // typing may ask for control.
+                if self.parent.takesControlAutomatically, !self.parent.state.ownsControl {
+                    switch origin {
+                    case .typed: self.parent.onInput(value)
+                    case .keyFollowUp: self.parent.onFollowUpInput?(value)
+                    case .terminal: return
+                    }
+                    return
+                }
+                self.parent.onInput(value)
+            }
         }
         nonisolated func scrolled(source: TerminalView, position: Double) {
             Task { @MainActor [weak self, weak source] in
@@ -1044,7 +1158,9 @@ private struct TerminalAccessoryBar: View {
     /// protocol and keeps its composition state correct.
     private func text(_ character: String) -> some View {
         Button(character) {
-            if let view = state.keyInput {
+            if let view = state.keyInput as? ClipboardTerminalView {
+                view.typeFromAccessory(character)
+            } else if let view = state.keyInput {
                 view.insertTextFromAccessory(character)
             } else {
                 send(Data(character.utf8))
@@ -1060,7 +1176,9 @@ private struct TerminalAccessoryBar: View {
             send(Data([0x1b, applicationCursor ? 0x4f : 0x5b, final]))
         }
         .accessibilityLabel("Send \(title)")
-        .buttonRepeatBehavior(.enabled)
+        // A held arrow repeats only with control. On a view-only terminal a repeat would start
+        // another takeover after a failed one, without a new press.
+        .buttonRepeatBehavior(state.ownsControl ? .enabled : .disabled)
     }
 }
 
@@ -1245,6 +1363,67 @@ final class ClipboardTerminalView: TerminalView {
         scrollsToTop = false
     }
 
+    /// True while UIKit delivers a typed key or text, so the input it sends can be told apart
+    /// from the focus reports the terminal sends by itself.
+    private(set) var isDeliveringTypedInput = false
+    /// Hardware keys that are down. SwiftTerm sends their repeats from a timer.
+    private var keysDown = Set<UIKeyboardHIDUsage>()
+    private var isEndingPresses = false
+
+    enum InputOrigin { case typed, keyFollowUp, terminal }
+
+    /// Where the input the view sends right now comes from.
+    var inputOrigin: InputOrigin {
+        if isDeliveringTypedInput { return .typed }
+        if isEndingPresses || !keysDown.isEmpty { return .keyFollowUp }
+        return .terminal
+    }
+
+    private func deliveringTypedInput(_ body: () -> Void) {
+        let previous = isDeliveringTypedInput
+        isDeliveringTypedInput = true
+        defer { isDeliveringTypedInput = previous }
+        body()
+    }
+
+    override func insertText(_ text: String) {
+        deliveringTypedInput { super.insertText(text) }
+    }
+
+    /// The software keyboard's autocorrect and replacement edits are typing too.
+    override func replace(_ range: UITextRange, withText text: String) {
+        deliveringTypedInput { super.replace(range, withText: text) }
+    }
+
+    /// A key bar key is typed by the person, the same as the keyboard.
+    func typeFromAccessory(_ text: String) {
+        deliveringTypedInput { insertTextFromAccessory(text) }
+    }
+
+    override func deleteBackward() {
+        deliveringTypedInput { super.deleteBackward() }
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses { if let key = press.key { keysDown.insert(key.keyCode) } }
+        deliveringTypedInput { super.pressesBegan(presses, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        endingPresses(presses) { super.pressesEnded(presses, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        endingPresses(presses) { super.pressesCancelled(presses, with: event) }
+    }
+
+    private func endingPresses(_ presses: Set<UIPress>, _ body: () -> Void) {
+        isEndingPresses = true
+        body()
+        isEndingPresses = false
+        for press in presses { if let key = press.key { keysDown.remove(key.keyCode) } }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         if bounds.width != lastLayoutWidth {
@@ -1282,7 +1461,9 @@ final class ClipboardTerminalView: TerminalView {
     override func paste(_ sender: Any?) {
         guard acceptsUserInput else { return }
         if let text = clipboard.string, !text.isEmpty {
-            super.paste(sender)
+            // A paste is the person's input, the same as typing it. It arrives as one send, so a
+            // takeover holds or drops the whole paste, never an opening delimiter on its own.
+            deliveringTypedInput { super.paste(sender) }
         } else if clipboard.hasImages, let image = clipboard.image,
            let data = image.pngData() {
             onPasteImage?(data)

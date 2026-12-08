@@ -127,6 +127,8 @@ public protocol TerminalRemoteSession: TerminalProcessSession {
     func pasteRemoteImage(_ payload: RemoteTerminalImagePayload) throws
     func setRemoteControllerActive(_ active: Bool)
     func setRemoteTakeControlHandler(_ handler: (@MainActor () -> Void)?)
+    /// The Companion device that controls this terminal, named in its "Sized by" status.
+    func setRemoteControllerName(_ name: String?)
 }
 
 public extension TerminalProcessSession {

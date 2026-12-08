@@ -2148,6 +2148,12 @@ final class CompanionHostModel {
         }
         var state = leases[target.sessionID] ?? ControllerLeaseState()
         do {
+            // A request made from a stale view of control must not displace a controller the
+            // client never saw.
+            if let observed = request.observed, request.action == .acquire || request.action == .takeover,
+               !observed.matches(currentLeaseID: state.lease?.leaseID) {
+                throw RemoteError.controlDenied
+            }
             switch request.action {
             case .acquire:
                 let lease = try state.acquire(connectionID: peer.connectionID)
@@ -2156,6 +2162,7 @@ final class CompanionHostModel {
                 }
                 leases[target.sessionID] = state
                 locallyPausedSessions.insert(target.sessionID)
+                target.session.setRemoteControllerName(peer.peer.name)
                 target.session.setRemoteControllerActive(true)
                 scheduleLeaseExpiry(lease, target: target)
             case .renew:
@@ -2174,6 +2181,7 @@ final class CompanionHostModel {
                 let lease = state.takeover(connectionID: peer.connectionID)
                 leases[target.sessionID] = state
                 locallyPausedSessions.insert(target.sessionID)
+                target.session.setRemoteControllerName(peer.peer.name)
                 target.session.setRemoteControllerActive(true)
                 scheduleLeaseExpiry(lease, target: target)
             }
@@ -2483,6 +2491,8 @@ final class CompanionHostModel {
         retireControl(sessionID: sessionID)
         leases[sessionID] = ControllerLeaseState()
         leaseExpiryTasks.removeValue(forKey: sessionID)?.cancel()
+        // No device sizes the terminal now. A pause kept on this Mac is not "Sized by" anyone.
+        appModel?.companionTerminalSession(sessionID)?.setRemoteControllerName(nil)
         appModel?.companionTerminalSession(sessionID)?.setRemoteControllerActive(locallyPausedSessions.contains(sessionID))
         updateControllerPresentation()
     }

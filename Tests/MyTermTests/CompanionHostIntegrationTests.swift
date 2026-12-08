@@ -647,6 +647,20 @@ final class CompanionHostIntegrationTests: XCTestCase {
         XCTAssertTrue(denied.error.retryable)
         let deniedState = try await requireControlState(second) { $0.leaseID == leaseID }
         XCTAssertNotNil(deniedState.controllerConnectionID)
+
+        networkDiagnostics.setStage("deny automatic takeover from a stale view of control")
+        try await second.channel.send(
+            .controlRequest(
+                deniedMetadata,
+                ControlRequestParameters(action: .takeover, observed: ObservedControl(leaseID: UUID()))
+            ),
+            destinationConnectionID: RelayFrame.broadcastDestination,
+            over: second.socket
+        )
+        _ = try await requireError(second, code: "control_denied")
+        let keptState = try await requireControlState(second) { $0.leaseID == leaseID }
+        XCTAssertEqual(keptState.controllerConnectionID, deniedState.controllerConnectionID,
+                       "The controller the request never saw keeps control")
         try await second.channel.send(
             .workspaceRequest(
                 MessageMetadata(

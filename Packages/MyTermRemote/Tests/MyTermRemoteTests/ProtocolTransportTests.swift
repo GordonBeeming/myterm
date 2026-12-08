@@ -130,6 +130,10 @@ import Testing
         .resize(metadata, ResizeParameters(leaseID: UUID(), generation: generation,
                                            columns: 120, rows: 40)),
         .controlRequest(metadata, ControlRequestParameters(action: .acquire)),
+        .controlRequest(metadata, ControlRequestParameters(action: .takeover, leaseID: UUID(),
+                                                           observed: ObservedControl(leaseID: UUID()))),
+        .controlRequest(metadata, ControlRequestParameters(action: .takeover,
+                                                           observed: ObservedControl(leaseID: nil))),
         .controlState(metadata, ControlStateParameters(controllerConnectionID: UUID(), leaseID: UUID(),
                                                        expiresAt: .now, generation: generation,
                                                        columns: 120, rows: 40)),
@@ -218,4 +222,20 @@ import Testing
     // A transport error is not the peer breaking protocol, and calling it one sent every cause to
     // the relay's log as "protocol error", which is how this went undiagnosed.
     #expect(RelayWebSocketClient.closeCode(for: URLError(.networkConnectionLost)) == .goingAway)
+}
+
+@Test func controlRequestFromAnOlderClientCarriesNoObservedControl() throws {
+    let json = Data(#"{"action":"takeover","lease_id":null}"#.utf8)
+    let request = try JSONDecoder().decode(ControlRequestParameters.self, from: json)
+    #expect(request.action == .takeover)
+    #expect(request.observed == nil, "An explicit Take control always applies")
+}
+
+@Test func observedControlMatchesOnlyTheCurrentLease() {
+    let lease = UUID()
+    #expect(ObservedControl(leaseID: lease).matches(currentLeaseID: lease))
+    #expect(!ObservedControl(leaseID: lease).matches(currentLeaseID: UUID()))
+    #expect(!ObservedControl(leaseID: lease).matches(currentLeaseID: nil))
+    #expect(ObservedControl(leaseID: nil).matches(currentLeaseID: nil), "The Mac itself had control")
+    #expect(!ObservedControl(leaseID: nil).matches(currentLeaseID: lease))
 }
