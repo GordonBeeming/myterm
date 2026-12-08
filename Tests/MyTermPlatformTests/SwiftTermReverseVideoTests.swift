@@ -28,6 +28,16 @@ final class SwiftTermReverseVideoTests: XCTestCase {
         XCTAssertEqual(cell, lightText, "The reversed cell is opaque, so the text stays readable")
     }
 
+    func testReversedTextInReverseScreenModeIsReadable() throws {
+        // DECSCNM (ESC [ ? 5 h) writes with .defaultInvertedColor in both channels.
+        let view = makeView()
+        view.inverseDefaultBackgroundColor = .white
+        let attribute = Attribute(fg: .defaultInvertedColor, bg: .defaultInvertedColor, style: .inverse)
+        let (text, cell) = try colors(view, attribute)
+        XCTAssertEqual(text, .white)
+        XCTAssertEqual(cell, lightText)
+    }
+
     func testOrdinaryCellsStayClear() throws {
         let view = makeView()
         view.inverseDefaultBackgroundColor = .white

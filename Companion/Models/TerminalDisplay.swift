@@ -71,9 +71,9 @@ enum TerminalScrollHint {
 /// which puts SwiftTerm's own defaults back. The output, not the colors, decides, because a
 /// program can choose a color that matches a default.
 struct ProgramColorTracker {
-    /// A program set the default text color with OSC 10.
+    /// A program set the default text color: the first color of OSC 10.
     private(set) var programSetForeground = false
-    /// A program set the default background color with OSC 11.
+    /// A program set the default background color: the first color of OSC 11, or the second of OSC 10.
     private(set) var programSetBackground = false
     var programSetColors: Bool { programSetForeground || programSetBackground }
     /// The end of the last chunk, so a sequence split across chunks is still seen.
@@ -95,24 +95,55 @@ struct ProgramColorTracker {
                 continue
             }
             if rest >= 2, data[index + 1] == UInt8(ascii: "]") {
-                // ESC ] 1 0 ; or ESC ] 1 1 ; followed by a color, not by "?" (a query).
-                guard rest >= 6 else { incompleteAt = index; break }
-                if data[index + 2] == UInt8(ascii: "1"),
-                   data[index + 3] == UInt8(ascii: "0") || data[index + 3] == UInt8(ascii: "1"),
-                   data[index + 4] == UInt8(ascii: ";"), data[index + 5] != UInt8(ascii: "?") {
-                    if data[index + 3] == UInt8(ascii: "0") {
-                        programSetForeground = true
-                    } else {
-                        programSetBackground = true
+                // ESC ] 1 0 ; or ESC ] 1 1 ; then colors separated by ";", as SwiftTerm reads them:
+                // OSC 10 sets the text color, then the background, OSC 11 starts at the background.
+                // A "?" asks for a color and sets nothing.
+                guard rest >= 5 else { incompleteAt = index; break }
+                guard data[index + 2] == UInt8(ascii: "1"),
+                      data[index + 3] == UInt8(ascii: "0") || data[index + 3] == UInt8(ascii: "1"),
+                      data[index + 4] == UInt8(ascii: ";")
+                else {
+                    index += 2
+                    continue
+                }
+                guard let end = Self.oscEnd(in: data, from: index + 5) else {
+                    // Wait for the rest, unless this is not a color sequence a program would send.
+                    if rest <= Self.longestColorSequence { incompleteAt = index; break }
+                    index += 2
+                    continue
+                }
+                let first = data[index + 3] == UInt8(ascii: "0") ? 0 : 1
+                for (offset, group) in data[(index + 5)..<end].split(separator: UInt8(ascii: ";")).enumerated()
+                where group.first != UInt8(ascii: "?") {
+                    switch first + offset {
+                    case 0: programSetForeground = true
+                    case 1: programSetBackground = true
+                    default: break
                     }
                 }
-                index += 2
+                index = end
                 continue
             }
             if rest < 2 { incompleteAt = index; break }
             index += 1
         }
         tail = incompleteAt.map { Array(data[$0...]) } ?? []
+    }
+
+    /// Longer than any color sequence, so a sequence with no end is not kept for the next chunk forever.
+    private static let longestColorSequence = 512
+
+    /// Where a sequence ends: at BEL or at the ESC of ST. Nil when the end has not arrived.
+    private static func oscEnd(in data: [UInt8], from start: Int) -> Int? {
+        var index = start
+        while index < data.count {
+            if data[index] == 0x07 { return index }
+            if data[index] == escape {
+                return index + 1 < data.count ? index : nil
+            }
+            index += 1
+        }
+        return nil
     }
 
     /// A checkpoint replaces the terminal's state, and its colors are the Mac's theme.

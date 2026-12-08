@@ -827,7 +827,9 @@ struct RemoteTerminalView: UIViewRepresentable {
             let keepsBackground = programColors.programSetBackground
             // Turning the setting off puts back the colors the view started with.
             let target = palette ?? .dark
-            guard target != appliedPalette
+            // Compared with the requested palette, not the target: turning the setting off while
+            // the dark palette is on must still clear the reverse-video option.
+            guard palette != appliedPalette
                     || (!keepsForeground && !TerminalAppearancePalette.sameColor(view.nativeForegroundColor, target.foreground))
                     || (!keepsBackground && view.nativeBackgroundColor.cgColor.alpha > 0)
             else { return }

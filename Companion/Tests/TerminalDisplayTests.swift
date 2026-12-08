@@ -261,6 +261,54 @@ final class TerminalDisplayTests: XCTestCase {
         XCTAssertTrue(tracker.programSetBackground)
     }
 
+    func testOneOSC10WithTwoColorsKeepsBoth() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
+        coordinator.applyAppearance(to: view)
+        feed("\u{1b}]10;#ff0000;#0000ff\u{07}", to: view, coordinator)
+        coordinator.applyAppearance(to: view)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, .red))
+        XCTAssertGreaterThan(view.nativeBackgroundColor.cgColor.alpha, 0, "The program's blue background is kept")
+    }
+
+    func testTurningTheSettingOffFromTheDarkPaletteClearsReverseVideo() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .dark)
+        coordinator.applyAppearance(to: view)
+        XCTAssertNotNil(view.inverseDefaultBackgroundColor)
+
+        coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: nil,
+                                                onInput: { _ in }, onPasteImage: { _ in },
+                                                onResize: { _, _ in }, onResync: { _ in })
+        coordinator.applyAppearance(to: view)
+        XCTAssertNil(view.inverseDefaultBackgroundColor)
+        XCTAssertNil(coordinator.appliedPalette)
+    }
+
+    func testColorTrackerReadsEachColorOfOneSequence() {
+        var tracker = ProgramColorTracker()
+        tracker.scan(Array("\u{1b}]10;?;#000000\u{07}".utf8))
+        XCTAssertFalse(tracker.programSetForeground, "A query sets nothing")
+        XCTAssertTrue(tracker.programSetBackground)
+
+        tracker.reset()
+        tracker.scan(Array("\u{1b}]11;#000000;#ff0000\u{1b}\\".utf8))
+        XCTAssertFalse(tracker.programSetForeground, "The second color of OSC 11 is the cursor")
+        XCTAssertTrue(tracker.programSetBackground)
+
+        tracker.reset()
+        tracker.scan(Array("\u{1b}]10;#ff0000;".utf8))
+        tracker.scan(Array("#0000ff\u{07}".utf8))
+        XCTAssertTrue(tracker.programSetForeground)
+        XCTAssertTrue(tracker.programSetBackground, "A sequence split across chunks is read whole")
+    }
+
+    func testColorTrackerDropsAColorSequenceThatNeverEnds() {
+        var tracker = ProgramColorTracker()
+        tracker.scan(Array(("\u{1b}]10;" + String(repeating: "x", count: 600)).utf8))
+        tracker.scan(Array("\u{07}\u{1b}]11;#000000\u{07}".utf8))
+        XCTAssertFalse(tracker.programSetForeground)
+        XCTAssertTrue(tracker.programSetBackground, "Later sequences are still read")
+    }
+
     func testColorTrackerSeesSequencesSplitAcrossChunks() {
         var tracker = ProgramColorTracker()
         tracker.scan(Array("abc\u{1b}]1".utf8))

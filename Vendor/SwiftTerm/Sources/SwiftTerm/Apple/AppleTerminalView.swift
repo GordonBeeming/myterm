@@ -592,7 +592,9 @@ extension TerminalView {
             if attribute.bg == .defaultColor || attribute.bg == .defaultInvertedColor {
                 fgColor = backdrop
             }
-            if attribute.fg == .defaultColor {
+            // Reverse screen mode (DECSCNM) writes text in .defaultInvertedColor, which is also a
+            // default color.
+            if attribute.fg == .defaultColor || attribute.fg == .defaultInvertedColor {
                 bgColor = nativeForegroundColor
             }
         }
