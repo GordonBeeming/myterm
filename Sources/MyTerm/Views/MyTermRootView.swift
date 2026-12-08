@@ -283,6 +283,13 @@ private struct WorkspaceContentView: View {
     @Bindable var model: AppModel
     @AppStorage(SessionInboxSection.sidebarSettingKey) private var showsInboxInSidebar = false
 
+    private var sessionInboxButton: some View {
+        Button("Session inbox",
+               systemImage: showsInboxInSidebar && model.isSidebarInboxShown ? "tray.fill" : "tray") {
+            model.showSessionInbox()
+        }
+    }
+
     private var columnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: { model.isSidebarVisible ? .all : .detailOnly },
@@ -412,14 +419,15 @@ private struct WorkspaceContentView: View {
             )
         }
         .toolbar {
+            // The inbox opens in the sidebar with this setting, so its button sits on that side.
+            if showsInboxInSidebar {
+                ToolbarItem(placement: .navigation) { sessionInboxButton }
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Jump to a tab", systemImage: "magnifyingglass") {
                     model.isSessionJumpPresented = true
                 }
-                Button("Session inbox",
-                       systemImage: showsInboxInSidebar && model.isSidebarInboxShown ? "tray.fill" : "tray") {
-                    model.showSessionInbox()
-                }
+                if !showsInboxInSidebar { sessionInboxButton }
                 Button(action: model.createTerminalTab) {
                     Label("New Terminal Tab", systemImage: "plus.rectangle.on.rectangle")
                 }
