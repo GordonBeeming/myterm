@@ -814,29 +814,33 @@ struct RemoteTerminalView: UIViewRepresentable {
         /// Recolors the terminal's default text and background for the device appearance.
         ///
         /// A checkpoint carries the Mac's colors, which are its theme's defaults, so the palette
-        /// replaces them after `importedCheckpoint`. Colors a program sets later with OSC 10 or 11
-        /// stay until the next checkpoint. A terminal reset puts SwiftTerm's own defaults back,
-        /// which are not a program's choice, so the palette applies again.
+        /// replaces them after `importedCheckpoint`. A color a program sets later with OSC 10 or 11
+        /// stays until the next checkpoint, and the palette still recolors the other one. A
+        /// terminal reset puts SwiftTerm's own defaults back, which are not a program's choice, so
+        /// the palette applies again.
         @MainActor func applyAppearance(to view: TerminalView, importedCheckpoint: Bool = false) {
+            // Also with the setting off, so turning it on later recolors this checkpoint.
+            if importedCheckpoint { programColors.reset() }
             let palette = parent.palette
             guard palette != nil || appliedPalette != nil else { return }
-            if importedCheckpoint { programColors.reset() }
-            if programColors.programSetColors {
-                appliedPalette = palette
-                return
-            }
+            let keepsForeground = programColors.programSetForeground
+            let keepsBackground = programColors.programSetBackground
             // Turning the setting off puts back the colors the view started with.
             let target = palette ?? .dark
             guard target != appliedPalette
-                    || !TerminalAppearancePalette.sameColor(view.nativeForegroundColor, target.foreground)
-                    || view.nativeBackgroundColor.cgColor.alpha > 0
+                    || (!keepsForeground && !TerminalAppearancePalette.sameColor(view.nativeForegroundColor, target.foreground))
+                    || (!keepsBackground && view.nativeBackgroundColor.cgColor.alpha > 0)
             else { return }
-            view.nativeForegroundColor = target.foreground
-            view.layer.backgroundColor = target.background.cgColor
-            view.indicatorStyle = target.indicatorStyle
+            if !keepsForeground { view.nativeForegroundColor = target.foreground }
+            if !keepsBackground {
+                view.layer.backgroundColor = target.background.cgColor
+                view.indicatorStyle = target.indicatorStyle
+            }
+            // Reverse video needs an opaque color for the clear default background.
+            view.inverseDefaultBackgroundColor = palette?.background
             // SwiftTerm paints default-background cells clear over the layer's color. Setting it
             // again also makes SwiftTerm drop its cached text attributes and redraw in the new colors.
-            view.nativeBackgroundColor = .clear
+            view.nativeBackgroundColor = keepsBackground ? view.nativeBackgroundColor : .clear
             appliedPalette = palette
         }
 

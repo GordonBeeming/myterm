@@ -71,7 +71,11 @@ enum TerminalScrollHint {
 /// which puts SwiftTerm's own defaults back. The output, not the colors, decides, because a
 /// program can choose a color that matches a default.
 struct ProgramColorTracker {
-    private(set) var programSetColors = false
+    /// A program set the default text color with OSC 10.
+    private(set) var programSetForeground = false
+    /// A program set the default background color with OSC 11.
+    private(set) var programSetBackground = false
+    var programSetColors: Bool { programSetForeground || programSetBackground }
     /// The end of the last chunk, so a sequence split across chunks is still seen.
     private var tail: [UInt8] = []
 
@@ -85,7 +89,8 @@ struct ProgramColorTracker {
             guard data[index] == Self.escape else { index += 1; continue }
             let rest = data.count - index
             if rest >= 2, data[index + 1] == UInt8(ascii: "c") {
-                programSetColors = false
+                programSetForeground = false
+                programSetBackground = false
                 index += 2
                 continue
             }
@@ -95,7 +100,11 @@ struct ProgramColorTracker {
                 if data[index + 2] == UInt8(ascii: "1"),
                    data[index + 3] == UInt8(ascii: "0") || data[index + 3] == UInt8(ascii: "1"),
                    data[index + 4] == UInt8(ascii: ";"), data[index + 5] != UInt8(ascii: "?") {
-                    programSetColors = true
+                    if data[index + 3] == UInt8(ascii: "0") {
+                        programSetForeground = true
+                    } else {
+                        programSetBackground = true
+                    }
                 }
                 index += 2
                 continue
@@ -108,7 +117,8 @@ struct ProgramColorTracker {
 
     /// A checkpoint replaces the terminal's state, and its colors are the Mac's theme.
     mutating func reset() {
-        programSetColors = false
+        programSetForeground = false
+        programSetBackground = false
         tail = []
     }
 }

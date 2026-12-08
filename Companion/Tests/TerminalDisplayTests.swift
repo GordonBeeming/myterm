@@ -209,6 +209,58 @@ final class TerminalDisplayTests: XCTestCase {
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
     }
 
+    func testCheckpointWithTheSettingOffIsRecoloredWhenItTurnsOn() {
+        let (view, coordinator) = makePane(fitsToScreen: false)
+        feed("\u{1b}]10;rgb:ff/00/00\u{07}", to: view, coordinator)
+        // A checkpoint carries the Mac's theme colors.
+        view.nativeForegroundColor = UIColor(red: 0.9, green: 0.9, blue: 0.8, alpha: 1)
+        coordinator.applyAppearance(to: view, importedCheckpoint: true)
+        XCTAssertFalse(coordinator.programColors.programSetColors, "The checkpoint replaced the program's color")
+
+        coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: .light,
+                                                onInput: { _ in }, onPasteImage: { _ in },
+                                                onResize: { _, _ in }, onResync: { _ in })
+        coordinator.applyAppearance(to: view)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
+    }
+
+    func testProgramBackgroundAfterAResetKeepsThePaletteForeground() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
+        coordinator.applyAppearance(to: view)
+        feed("\u{1b}]10;rgb:ff/00/00\u{07}", to: view, coordinator)
+        coordinator.applyAppearance(to: view)
+        // SwiftTerm's reset keeps the red text color, and the program then sets only a background.
+        feed("\u{1b}c\u{1b}]11;rgb:00/00/00\u{07}", to: view, coordinator)
+        coordinator.applyAppearance(to: view)
+        XCTAssertFalse(coordinator.programColors.programSetForeground)
+        XCTAssertTrue(coordinator.programColors.programSetBackground)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
+        XCTAssertGreaterThan(view.nativeBackgroundColor.cgColor.alpha, 0, "The program's black background is kept")
+    }
+
+    func testReverseVideoUsesThePaletteBackgroundOnlyWhileTheSettingIsOn() {
+        let (view, coordinator) = makePane(fitsToScreen: false, palette: .light)
+        XCTAssertNil(view.inverseDefaultBackgroundColor)
+        coordinator.applyAppearance(to: view)
+        XCTAssertTrue(TerminalAppearancePalette.sameColor(view.inverseDefaultBackgroundColor, .white))
+
+        coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: nil,
+                                                onInput: { _ in }, onPasteImage: { _ in },
+                                                onResize: { _, _ in }, onResync: { _ in })
+        coordinator.applyAppearance(to: view)
+        XCTAssertNil(view.inverseDefaultBackgroundColor, "SwiftTerm's own inversion is back")
+    }
+
+    func testColorTrackerRecordsEachColorAndResetClearsBoth() {
+        var tracker = ProgramColorTracker()
+        tracker.scan(Array("\u{1b}]10;#ff0000\u{07}".utf8))
+        XCTAssertTrue(tracker.programSetForeground)
+        XCTAssertFalse(tracker.programSetBackground)
+        tracker.scan(Array("\u{1b}c\u{1b}]11;#000000\u{07}".utf8))
+        XCTAssertFalse(tracker.programSetForeground)
+        XCTAssertTrue(tracker.programSetBackground)
+    }
+
     func testColorTrackerSeesSequencesSplitAcrossChunks() {
         var tracker = ProgramColorTracker()
         tracker.scan(Array("abc\u{1b}]1".utf8))

@@ -1441,6 +1441,14 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         isOpaque = false
     }
     
+    /// The default background that reverse video (SGR 7) uses while default-background cells are
+    /// drawn clear over a backdrop. Inverting the clear cell color would leave reversed text with
+    /// no background, so with this set, reversed default text is drawn in this color on the
+    /// default foreground color. `nil` keeps SwiftTerm's own inversion.
+    public var inverseDefaultBackgroundColor: UIColor? {
+        didSet { colorsChanged() }
+    }
+
     var _nativeFg, _nativeBg: TTColor!
     var settingFg = false, settingBg = false
     /**
