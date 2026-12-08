@@ -16,6 +16,7 @@ function harness() {
   const holds = [];
   const takenAt = [];
   let clockFails = false;
+  let sessionKnown = true;
   let now = 0;
   const timers = [];
   const api = {
@@ -48,6 +49,13 @@ function harness() {
         reports.push(fields);
         return { exitCode: 0 };
       },
+    },
+    session: {
+      id: async () => {
+        if (!sessionKnown) throw new Error("session unavailable");
+        return "session";
+      },
+      cwd: async () => "/scratch",
     },
     ui: { log: notice => notices.push(notice) },
   };
@@ -110,7 +118,7 @@ function harness() {
   const states = () => reports.map(fields => fields[0]);
   const latest = () => reports.at(-1)[0];
   return { send, start, ask, notify, requestPermission, call, run, reports, notices, states, latest, holdReport, advance, pendingTimers, takenAt,
-    failClock: () => { clockFails = true; },
+    failClock: () => { clockFails = true; }, forgetSession: () => { sessionKnown = false; },
     failReporting: () => { available = false; }, restoreReporting: () => { available = true; } };
 }
 
@@ -177,7 +185,62 @@ test("observer failures preserve original Claude tool errors and call the tool o
   });
   await assert.rejects(tool, error => error === original);
   assert.equal(calls, 1);
-  assert.ok(notices.length >= 1);
+});
+
+test("a report that fails and then gets through shows no warning", async () => {
+  const { start, ask, call, failReporting, restoreReporting, advance, notices, states } = harness();
+  await start();
+  const x = call("Bash", "x", { command: "echo x" });
+  await x.entered;
+  failReporting();
+  await ask("Bash", { command: "echo x" });
+  assert.deepEqual(notices, [], "a busy Mac can fail one report, and a retry usually delivers it");
+  restoreReporting();
+  await advance(500);
+  assert.deepEqual(states(), ["start", "waiting"]);
+  assert.deepEqual(notices, []);
+  await x.finish({ deny: "no" });
+});
+
+test("a turn warns once, when every retry has failed", async () => {
+  const { send, start, notify, failReporting, advance, notices } = harness();
+  await start();
+  failReporting();
+  await notify("elicitation_dialog");
+  await advance(10000);
+  assert.deepEqual(notices, []);
+  await advance(60000);
+  assert.equal(notices.length, 1);
+  await send("turn.complete", { turnId: "turn", isAborted: false });
+  await advance(60000);
+  assert.equal(notices.length, 1, "the same turn does not warn again");
+});
+
+test("a turn the user did not type is reported under the session's own identity", async () => {
+  const { send, call, run, ask, reports, notices, states } = harness();
+  // A background task's notification or a continuation starts a turn with no prompt hook.
+  await send("turn.start", { turnId: "woken", text: "" });
+  const bash = call("Bash", "first", { command: "echo alpha" });
+  await bash.entered;
+  await send("classic.PermissionRequest", {
+    session_id: "session", cwd: "/scratch", prompt_id: "earlier-prompt", tool_name: "Bash", tool_input: { command: "echo alpha" },
+  });
+  await send("classic.Notification", { session_id: "session", prompt_id: "earlier-prompt", notification_type: "permission_prompt" });
+  await run("Bash", "first", { command: "echo alpha" });
+  await bash.finish({ result: "alpha" });
+  await send("turn.complete", { turnId: "woken", isAborted: false });
+  assert.deepEqual(states(), ["start", "waiting", "working", "finished"]);
+  assert.deepEqual(reports.map(fields => fields.slice(1, 4)), Array(4).fill(["session", "/scratch", "woken"]));
+  assert.deepEqual(notices, []);
+});
+
+test("a turn with no prompt and no session identity warns once", async () => {
+  const { send, forgetSession, reports, notices } = harness();
+  forgetSession();
+  await send("turn.start", { turnId: "first", text: "" });
+  await send("turn.start", { turnId: "second", text: "" });
+  assert.deepEqual(reports, []);
+  assert.equal(notices.length, 1);
 });
 
 test("a permission hook that approves a tool by itself never shows a wait", async () => {
@@ -517,12 +580,13 @@ test("once a turn has ended, a callback that joined an earlier send cannot repor
 });
 
 test("a newer turn, even one the mod cannot observe, cancels an older turn's retry", async () => {
-  const { send, start, failReporting, restoreReporting, advance, pendingTimers, states } = harness();
+  const { send, start, failReporting, restoreReporting, forgetSession, advance, pendingTimers, states } = harness();
   await start();
   failReporting();
   await send("turn.complete", { turnId: "turn", isAborted: true });
   assert.equal(pendingTimers(), 1);
   restoreReporting();
+  forgetSession();
   await send("turn.start", { turnId: "unobserved" });
   assert.equal(pendingTimers(), 0);
   await advance(60000);
@@ -556,7 +620,7 @@ test("a clock that fails skips the report and never touches the tool call", asyn
   await assert.rejects(send("tool.call", { tool: "Bash", tool_use_id: "y", command: "echo y" }, async () => { throw original; }),
     error => error === original);
   await assert.doesNotReject(send("turn.complete", { turnId: "turn", isAborted: false }));
-  assert.ok(notices.length >= 1);
+  assert.equal(notices.length, 1);
 });
 
 test("a subagent's permission request does not make the next parent dialog unmatched", async () => {

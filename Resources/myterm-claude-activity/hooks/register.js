@@ -10,6 +10,14 @@ function reportUnavailable($) {
   catch { /* Claude may be closing. */ }
 }
 
+// A busy Mac can make single reports fail, and a retry usually delivers them. So a turn warns
+// once, and only when MyTerm has given up on it.
+function warnOnce($, context) {
+  if (context.warned) return;
+  context.warned = true;
+  reportUnavailable($);
+}
+
 // Resolves true when the pane took the report, or there is no pane to tell.
 async function send($, context, activity, snapshot) {
   try {
@@ -25,7 +33,6 @@ async function send($, context, activity, snapshot) {
   } catch {
     // The mod observes the CLI. A reporting error must never change its result.
   }
-  reportUnavailable($);
   return false;
 }
 
@@ -128,7 +135,7 @@ async function publish($, state, context, final) {
   } catch {
     // Without a time the report cannot be dated, so it is skipped rather than let the failure
     // reach the tool call or turn this hook runs in. The next callback or a retry tries again.
-    reportUnavailable($);
+    warnOnce($, context);
     return;
   }
   // Each round either sends or waits out a send already under way; a few rounds always settle.
@@ -164,7 +171,10 @@ function cancelRetry(context) {
 function scheduleRetry($, state, context) {
   const attempt = context.retry ? context.retry.attempt + 1 : 0;
   cancelRetry(context);
-  if (attempt >= RETRY_DELAYS_MS.length) return;
+  if (attempt >= RETRY_DELAYS_MS.length) {
+    warnOnce($, context);
+    return;
+  }
   const retry = { attempt, sequence: context.latest.sequence, handle: null };
   context.retry = retry;
   retry.handle = $.clock.after(RETRY_DELAYS_MS[attempt], () => resend($, state, context, retry));
@@ -184,6 +194,18 @@ async function sync($, state, context, signal) {
   // brought up to date, and the next live callback or retry sends it.
   if (context !== state.turn || signal?.aborted) return;
   await publish($, state, context);
+}
+
+async function sessionIdentity($) {
+  try {
+    const [session, cwd] = await Promise.all([$.session.id(), $.session.cwd()]);
+    if (typeof session === "string" && session && typeof cwd === "string" && cwd) {
+      return { session, cwd, promptID: undefined };
+    }
+  } catch {
+    // An engine without these calls leaves the turn unobserved, as before.
+  }
+  return undefined;
 }
 
 // Classic hooks provide the conversation identity. Native turn events tell us
@@ -207,9 +229,13 @@ export function register(on) {
       // Whatever starts now, observed or not, is newer than any earlier turn still retrying.
       if (state.newest) cancelRetry(state.newest);
       state.newest = undefined;
-      if (state.prompt && typeof event.turnId === "string") {
+      // A turn the user did not type (a background task's notification, a continuation after
+      // the context was summarized, a scheduled wakeup) has no prompt hook, so the session
+      // names it instead.
+      const identity = state.prompt ?? await sessionIdentity($);
+      if (identity && typeof event.turnId === "string") {
         const context = {
-          ...state.prompt, id: event.turnId, calls: new Map(), callCount: 0, keyed: new Set(), unkeyed: [],
+          ...identity, id: event.turnId, warned: false, calls: new Map(), callCount: 0, keyed: new Set(), unkeyed: [],
           unknownRequests: [], latest: { sequence: 0, status: undefined, takenAt: 0 }, delivered: 0,
           deliveredStatus: undefined, failed: false, started: false, retry: null, final: undefined,
         };
@@ -232,7 +258,7 @@ export function register(on) {
     const context = state.turn;
     // A subagent's request is shown, if at all, by its own dialog the parent's calls cannot answer.
     if (context && !event.agent_id && event.session_id === context.session &&
-        (event.prompt_id === undefined || event.prompt_id === context.promptID)) {
+        (context.promptID === undefined || event.prompt_id === undefined || event.prompt_id === context.promptID)) {
       // A call that has started running was already allowed, so it cannot be the one asking.
       const sameTool = [...context.calls.values()].filter(call => !call.ran && call.event.tool === event.tool_name);
       const byInput = event.tool_input && typeof event.tool_input === "object"
@@ -254,7 +280,7 @@ export function register(on) {
   on("classic.Notification", async ($, event, next) => {
     const context = state.turn;
     if (context && !event.agent_id && event.session_id === context.session &&
-        (event.prompt_id === undefined || event.prompt_id === context.promptID)) {
+        (context.promptID === undefined || event.prompt_id === undefined || event.prompt_id === context.promptID)) {
       if (event.notification_type === "permission_prompt") {
         const candidates = [...context.calls.values()]
           .filter(call => call.permissionRequested && !call.ran && !context.keyed.has(call));
