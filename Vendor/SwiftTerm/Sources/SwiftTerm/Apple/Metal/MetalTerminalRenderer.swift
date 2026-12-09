@@ -531,6 +531,16 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             os_signpost(.begin, log: MetalTerminalRenderer.profileLog, name: "Metal.Commit", signpostID: commitID)
         }
 #endif
+#if os(macOS)
+        // Only a presented frame proves the layer still reaches the screen: a
+        // layer that lost its surface accepts and commits frames but shows none.
+        drawable.addPresentedHandler { [weak terminalView] presented in
+            guard presented.presentedTime > 0 else { return }
+            DispatchQueue.main.async {
+                terminalView?.metalFramePresented()
+            }
+        }
+#endif
         commandBuffer.present(drawable)
         bufferPool.commit(commandBuffer: commandBuffer)
         commandBuffer.commit()

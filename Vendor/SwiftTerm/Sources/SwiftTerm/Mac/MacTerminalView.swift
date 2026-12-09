@@ -262,6 +262,17 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     private weak var metalBoundWindow: NSWindow?
     var metalDirtyRange: ClosedRange<Int>?
     var pendingMetalDisplay: Bool = false
+    /// Armed when a Metal frame is requested and cancelled when one reaches the
+    /// screen. A CAMetalLayer can lose its WindowServer surface and then accept
+    /// every frame without showing any, so a submitted frame proves nothing; only
+    /// the drawable's presented handler does. See MacTerminalView+MetalPresentation.
+    var metalPresentWatchdog: DispatchWorkItem?
+    /// Tells a stale presentation timer apart from the one that replaced it.
+    var metalPresentGeneration: Int = 0
+    /// Rebuilds in a row that still put no frame on screen.
+    var metalUnpresentedRebuilds: Int = 0
+    /// Replaces the presentation timer. Tests use it to fire the watchdog by hand.
+    var metalPresentScheduler: ((DispatchWorkItem) -> Void)?
     /// The cursor position last submitted to the Metal renderer. Used to
     /// detect pure cursor-only moves (no rows dirty) such as the
     /// CSI Ps C / CSI Ps D sequences shells emit in response to Option+Arrow
@@ -528,7 +539,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     /// On failure (renderer init throws), we fall back to CoreGraphics
     /// rendering rather than leaving a frozen Metal view in place — a
     /// degraded but responsive terminal beats a dead one.
-    private func rebindMetalRendererToWindow(_ targetWindow: NSWindow) {
+    func rebindMetalRendererToWindow(_ targetWindow: NSWindow) {
         guard useMetalRenderer, let oldView = metalView else { return }
         // Reuse the old view's MTLDevice when possible so we don't churn
         // GPUs unnecessarily on multi-GPU or eGPU setups.
@@ -567,7 +578,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     /// Tears down the Metal renderer and reverts to CoreGraphics rendering
     /// after an unrecoverable rebind failure. Keeps the terminal usable when
     /// the GPU path can't be restored.
-    private func disableMetalRendererAfterRebindFailure(error: Error) {
+    func disableMetalRendererAfterRebindFailure(error: Error) {
 #if canImport(os)
         os_log("SwiftTerm: Metal renderer rebind failed; falling back to CoreGraphics: %{public}@",
                type: .error, String(describing: error))
