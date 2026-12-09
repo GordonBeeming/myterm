@@ -2247,6 +2247,9 @@ extension TerminalView {
             return
         }
         metalView.setNeedsDisplay(metalView.bounds)
+        #if os(macOS)
+        noteMetalFrameRequested()
+        #endif
     }
 
     func queueMetalDisplay() {
