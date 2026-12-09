@@ -200,18 +200,11 @@ final class RemoteBrowserTests: XCTestCase {
         XCTAssertNil(browser.error)
     }
 
-    private final class StubNavigationAction: WKNavigationAction {
-        private let stubbedRequest: URLRequest
-        init(_ request: URLRequest) { stubbedRequest = request; super.init() }
-        override var request: URLRequest { stubbedRequest }
-        override var targetFrame: WKFrameInfo? { nil }
-    }
-
-    private func newWindow(_ browser: NativeRemoteBrowser, _ method: String, _ url: String) throws -> WKWebView? {
+    private func newWindow(_ browser: NativeRemoteBrowser, _ method: String, _ url: String,
+                           hasTargetFrame: Bool = false) throws -> URLRequest? {
         var request = URLRequest(url: try XCTUnwrap(URL(string: url)))
         request.httpMethod = method
-        return browser.webView(WKWebView(), createWebViewWith: WKWebViewConfiguration(),
-                               for: StubNavigationAction(request), windowFeatures: WKWindowFeatures())
+        return browser.newWindowRequest(request, hasTargetFrame: hasTargetFrame)
     }
 
     func testNewWindowFormPostsToLocalHostsAreRefusedNotLoadedAsGets() throws {
@@ -219,20 +212,56 @@ final class RemoteBrowserTests: XCTestCase {
         browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
         for url in ["http://localhost:3000/login", "http://\(browser.virtualHost):3000/login", "http://192.168.1.20/x"] {
             browser.error = nil
-            XCTAssertNil(try newWindow(browser, "POST", url))
+            XCTAssertNil(try newWindow(browser, "POST", url), url)
             XCTAssertEqual(browser.error, NativeRemoteBrowser.localFormCopy, url)
         }
     }
 
-    func testNewWindowGetsAndNonLocalPostsKeepTheirBehaviour() throws {
+    func testNewWindowLocalGetsLoadUnderTheVirtualHost() throws {
         let browser = NativeRemoteBrowser()
         browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
-        browser.error = nil
-        XCTAssertNil(try newWindow(browser, "POST", "https://example.com/form"))
-        XCTAssertNotEqual(browser.error, NativeRemoteBrowser.localFormCopy)
-        browser.error = nil
-        XCTAssertNil(try newWindow(browser, "GET", "http://localhost:3000/page"))
-        XCTAssertNotEqual(browser.error, NativeRemoteBrowser.localFormCopy)
+        let request = try XCTUnwrap(try newWindow(browser, "GET", "http://localhost:4000/page?x=1#top"))
+        XCTAssertEqual(request.url?.absoluteString, "http://\(browser.virtualHost):4000/page?x=1#top")
+        XCTAssertNil(browser.error)
+        XCTAssertEqual(browser.address, "http://localhost:4000/page?x=1#top")
+    }
+
+    func testNewWindowKeepsNonLocalAndOtherBehaviour() throws {
+        let browser = NativeRemoteBrowser()
+        browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
+        let post = try XCTUnwrap(try newWindow(browser, "POST", "https://example.com/form"))
+        XCTAssertEqual(post.url?.host, "example.com")
+        XCTAssertNil(browser.error)
+        XCTAssertNil(try newWindow(browser, "GET", "http://localhost:3000/page", hasTargetFrame: true),
+                     "A navigation that targets an existing frame is not a new window")
+        XCTAssertNil(try newWindow(browser, "GET", "http://192.168.1.20/"), "Another local host stays refused")
+        XCTAssertEqual(browser.error, "This tab can only reach localhost.")
+    }
+
+    func testEveryIPv6SpellingOfLoopbackPicksTheLoopbackSuffix() throws {
+        for host in ["::1", "0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0001", "::0001"] {
+            XCTAssertEqual(NativeRemoteBrowser.hostKind(host), .loopback, host)
+            XCTAssertEqual(NativeRemoteBrowser.hostKind("[\(host)]"), .loopback, host)
+        }
+        for host in ["::2", "::", "fe80::1", "::ffff:127.0.0.1", "1::1"] {
+            XCTAssertEqual(NativeRemoteBrowser.hostKind(host), .address, host)
+        }
+        let spelled = try XCTUnwrap(URL(string: "http://[0:0:0:0:0:0:0:1]:3000/"))
+        let anchor = NativeRemoteBrowser.anchor(for: spelled)
+        XCTAssertEqual(anchor, .loopback(host: "0:0:0:0:0:0:0:1"))
+        let label = NativeRemoteBrowser.virtualLabel(scopeID: scopeID, host: "0:0:0:0:0:0:0:1")
+        XCTAssertEqual(NativeRemoteBrowser.virtualHost(for: anchor, scopeID: scopeID),
+                       label + ".myterm-loopback.invalid")
+        let short = NativeRemoteBrowser.anchor(for: URL(string: "http://[::1]:3000/"))
+        XCTAssertEqual(NativeRemoteBrowser.virtualHost(for: short, scopeID: scopeID),
+                       NativeRemoteBrowser.virtualLabel(scopeID: scopeID, host: "::1") + ".myterm-loopback.invalid")
+        XCTAssertNotEqual(label, NativeRemoteBrowser.virtualLabel(scopeID: scopeID, host: "::1"),
+                          "The label hashes the host string as written, which the Mac does too")
+        // Navigation stays an exact comparison with the pane's own host.
+        let browser = NativeRemoteBrowser()
+        browser.setAnchor(spelled, scopeID: scopeID)
+        XCTAssertTrue(browser.checkHost(spelled))
+        XCTAssertFalse(browser.checkHost(try XCTUnwrap(URL(string: "http://[::1]:3000/"))))
     }
 
     /// Records what WebKit does with a domain cookie on a virtual `.invalid` host, which the cookie

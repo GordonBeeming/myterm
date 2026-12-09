@@ -42,8 +42,10 @@ actor CompanionLoopbackForwarder {
             guard !text.isEmpty else { return nil }
             candidates = [text]
         }
-        return CompanionLoopbackForwarder(routeLabel: routeLabel, virtualHost: virtualHost,
-                                          candidates: candidates, authorityHost: authorityHost)
+        var namedHost = false
+        if case .loopbackName = anchor { namedHost = true }
+        return CompanionLoopbackForwarder(routeLabel: routeLabel, virtualHost: virtualHost, candidates: candidates,
+                                          authorityHost: authorityHost, keepsCookieDomain: namedHost)
     }
 
     private static let maxListeners = 16
@@ -52,6 +54,7 @@ actor CompanionLoopbackForwarder {
     private let routeLabel: String
     private let candidates: [String]
     nonisolated let authorityHost: String
+    private let keepsCookieDomain: Bool
     private let idleGrace: Duration
     private let listenerFactory: @Sendable (NWParameters) async throws -> NWListener
     private let virtualHost: String
@@ -62,12 +65,13 @@ actor CompanionLoopbackForwarder {
 
     /// `idleGrace` keeps a just-handed-out listener alive long enough for the tunnel to connect to it.
     init(routeLabel: String, virtualHost: String, candidates: [String], authorityHost: String,
-         idleGrace: Duration = .seconds(10),
+         keepsCookieDomain: Bool = false, idleGrace: Duration = .seconds(10),
          listenerFactory: @escaping @Sendable (NWParameters) async throws -> NWListener = { try NWListener(using: $0) }) {
         self.routeLabel = routeLabel
         self.virtualHost = virtualHost.lowercased()
         self.candidates = candidates
         self.authorityHost = authorityHost
+        self.keepsCookieDomain = keepsCookieDomain
         self.idleGrace = idleGrace
         self.listenerFactory = listenerFactory
     }
@@ -164,7 +168,8 @@ actor CompanionLoopbackForwarder {
         let id = UUID()
         let pair = LoopbackConnection(
             client: connection,
-            rewriter: LoopbackHTTPRewriter(virtualHost: virtualHost, authorityHost: authorityHost, port: targetPort),
+            rewriter: LoopbackHTTPRewriter(virtualHost: virtualHost, authorityHost: authorityHost, port: targetPort,
+                                        keepsCookieDomain: keepsCookieDomain),
             candidates: candidates,
             targetPort: targetPort,
             routeLabel: routeLabel,

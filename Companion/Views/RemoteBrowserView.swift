@@ -168,8 +168,16 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     nonisolated static func hostKind(_ host: String) -> HostKind {
         let value = normalizedHost(host)
-        if value == "localhost" || value.hasSuffix(".localhost") || value == "::1" { return .loopback }
-        if value.contains(":") { return .address }
+        if value == "localhost" || value.hasSuffix(".localhost") { return .loopback }
+        if value.contains(":") {
+            // Parsed rather than compared as text, so every spelling of ::1 is loopback.
+            var address = in6_addr()
+            guard value.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1 else { return .address }
+            let isLoopback = withUnsafeBytes(of: &address) { bytes in
+                bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+            }
+            return isLoopback ? .loopback : .address
+        }
         var address = in_addr()
         guard value.withCString({ inet_aton($0, &address) }) == 1 else { return .name }
         // Any 127.x.x.x address is the device itself, whatever spelling inet_aton accepted.
@@ -278,19 +286,37 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     private func load(_ url: URL) {
-        guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return }
-        guard checkHost(url) else { return }
+        if let request = loadRequest(for: url) { webView?.load(request) }
+    }
+
+    /// Checks the address and builds what WebKit should load, with a local host under its virtual
+    /// name. Sets the error and returns nil when the tab may not load it.
+    private func loadRequest(for url: URL) -> URLRequest? {
+        guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return nil }
+        guard checkHost(url) else { return nil }
         error = nil
         var destination = url
         if routesThroughVirtualHost(url) {
             guard let rewritten = Self.virtualURL(url, virtualHost: virtualHost) else {
                 error = Self.httpsLoopbackCopy
-                return
+                return nil
             }
             destination = rewritten
         }
         address = url.absoluteString
-        webView?.load(URLRequest(url: destination))
+        return URLRequest(url: destination)
+    }
+
+    /// What a new-window navigation (target=_blank, window.open) should load in this web view. A
+    /// new-window load is always a GET, so a form post to a local host would silently become a
+    /// different request and is refused instead. Nil means nothing is loaded.
+    func newWindowRequest(_ request: URLRequest, hasTargetFrame: Bool) -> URLRequest? {
+        guard !hasTargetFrame, let url = request.url else { return nil }
+        if request.httpMethod?.uppercased() != "GET", isLocalDestination(url) {
+            error = Self.localFormCopy
+            return nil
+        }
+        return loadRequest(for: url)
     }
 
     func stop() {
@@ -341,14 +367,9 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        guard action.targetFrame == nil, let url = action.request.url else { return nil }
-        // A new-window load is always a GET, so a form post to a local host would silently become a
-        // different request.
-        if action.request.httpMethod?.uppercased() != "GET", isLocalDestination(url) {
-            error = Self.localFormCopy
-            return nil
+        if let request = newWindowRequest(action.request, hasTargetFrame: action.targetFrame != nil) {
+            self.webView?.load(request)
         }
-        load(url)
         return nil
     }
 

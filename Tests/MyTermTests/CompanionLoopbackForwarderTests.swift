@@ -253,6 +253,39 @@ final class CompanionLoopbackForwarderTests: XCTestCase {
         XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data("frame".utf8))), "frame")
     }
 
+    func testNamedHostCookieDomainIsPointedAtTheVirtualHost() throws {
+        var named = LoopbackHTTPRewriter(virtualHost: virtualHost, authorityHost: "app.localhost", port: 3000, keepsCookieDomain: true)
+        _ = try named.rewriteClientBytes(Data(get(virtualHost).utf8))
+        let expiry = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=; Max-Age=0; domain=app.localhost; Path=/\r\n"
+            + "Set-Cookie: b=1; Domain=.App.Localhost\r\nSet-Cookie: c=1; Domain=other.example\r\nContent-Length: 0\r\n\r\n"
+        let expected = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=; Max-Age=0; domain=.\(virtualHost); Path=/\r\n"
+            + "Set-Cookie: b=1; Domain=.\(virtualHost)\r\nSet-Cookie: c=1; Domain=other.example\r\nContent-Length: 0\r\n\r\n"
+        XCTAssertEqual(try serve(&named, expiry), expected)
+
+        var literal = LoopbackHTTPRewriter(virtualHost: virtualHost, authorityHost: "192.168.1.20", port: 3000)
+        _ = try literal.rewriteClientBytes(Data(get(virtualHost).utf8))
+        XCTAssertEqual(try serve(&literal, "HTTP/1.1 200 OK\r\nSet-Cookie: sid=; Max-Age=0; Domain=192.168.1.20; Path=/\r\nContent-Length: 0\r\n\r\n"),
+                       "HTTP/1.1 200 OK\r\nSet-Cookie: sid=; Max-Age=0; Path=/\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    func testNetworkPathLocationIsMappedForThePaneHostOnly() throws {
+        var rewriter = rewriter()
+        for _ in 0..<4 { _ = try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8)) }
+        func location(_ value: String) -> String { "HTTP/1.1 302 Found\r\nLocation: \(value)\r\nContent-Length: 0\r\n\r\n" }
+        XCTAssertEqual(try serve(&rewriter, location("//localhost:3000/asset?q=1#f")), location("//\(virtualHost):3000/asset?q=1#f"))
+        XCTAssertEqual(try serve(&rewriter, location("//other:3000/x")), location("//other:3000/x"))
+        XCTAssertEqual(try serve(&rewriter, location("/relative/path")), location("/relative/path"))
+        XCTAssertEqual(try serve(&rewriter, location("//localhost/x")), location("//\(virtualHost)/x"))
+    }
+
+    func testUnexpectedSwitchingProtocolsIsAProtocolError() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8))
+        XCTAssertThrowsError(try rewriter.rewriteServerBytes(Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".utf8))) {
+            XCTAssertEqual($0 as? LoopbackHTTPRewriter.Failure, .malformedHead)
+        }
+    }
+
     func testIPv6PaneHostIsBracketed() throws {
         let local = "abc.myterm-loopback.invalid"
         var rewriter = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "[::1]", port: 8080)

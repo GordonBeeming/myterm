@@ -40,8 +40,12 @@ struct LoopbackHTTPRewriter {
     private var serverPassthrough = false
 
     /// `authorityHost` is what the dev server should see: the pane's own host, IPv6 literals bracketed.
-    init(virtualHost: String, authorityHost: String = "localhost", port: UInt16) {
-        heads = HeadRewriter(virtualHost: virtualHost.lowercased(), authorityHost: authorityHost.lowercased(), port: port)
+    /// `keepsCookieDomain` is for named loopback hosts: the Companion stores their imported cookies under
+    /// `.<virtual host>`, so a server's `Domain` is pointed there rather than dropped, which keeps
+    /// its expiries deleting the imported cookie. IP literals can't carry a cookie `Domain`, so it is removed.
+    init(virtualHost: String, authorityHost: String = "localhost", port: UInt16, keepsCookieDomain: Bool = false) {
+        heads = HeadRewriter(virtualHost: virtualHost.lowercased(), authorityHost: authorityHost.lowercased(),
+                             port: port, keepsCookieDomain: keepsCookieDomain)
     }
 
     var isPassthrough: Bool { clientPassthrough }
@@ -147,6 +151,15 @@ private func splitAuthority(_ authority: String) -> (host: String, port: String)
     return (host, rest)
 }
 
+/// `//<from>[:port]<rest>` becomes `//<to>[:port]<rest>`: a network-path reference keeps the page's scheme.
+private func mapNetworkPathReference(_ value: String, from: String, to: String) -> String? {
+    guard value.hasPrefix("//") else { return nil }
+    let rest = value.dropFirst(2)
+    let end = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+    guard let parts = splitAuthority(String(rest[..<end]).lowercased()), parts.host == from else { return nil }
+    return "//" + to + parts.port + rest[end...]
+}
+
 /// `http://<from>[:port]<rest>` becomes `http://<to>[:port]<rest>`. The port is kept as sent so a
 /// cross-port request still looks cross-origin to the dev server's CORS check.
 private func mapAbsoluteURL(_ value: String, from: String, to: String) -> String? {
@@ -164,6 +177,7 @@ private struct HeadRewriter {
     let virtualHost: String
     let authorityHost: String
     let port: UInt16
+    let keepsCookieDomain: Bool
 
     private var hostHeader: String { port == 80 ? authorityHost : "\(authorityHost):\(port)" }
     private var bareAuthorityHost: String {
@@ -248,10 +262,13 @@ private struct HeadRewriter {
         var otherCoding = false
         try forEachHeader(&parsed) { name, value in
             switch name.lowercased() {
-            case "access-control-allow-origin", "location":
+            case "access-control-allow-origin":
                 return mapAbsoluteURL(value, from: authorityHost, to: virtualHost)
+            case "location":
+                return mapAbsoluteURL(value, from: authorityHost, to: virtualHost)
+                    ?? mapNetworkPathReference(value, from: authorityHost, to: virtualHost)
             case "set-cookie":
-                return strippingDomain(from: value)
+                return rewritingDomain(in: value)
             case "content-length":
                 contentLength = try Self.parseLength(value, previous: contentLength)
             case "transfer-encoding":
@@ -264,7 +281,8 @@ private struct HeadRewriter {
         }
         let rewritten = try encode(parsed)
         if status == 101 {
-            guard !requests.isEmpty else { throw LoopbackHTTPRewriter.Failure.malformedHead }
+            // A 101 to a request that never asked to upgrade is a protocol error, not a pipe to open.
+            guard let first = requests.first, first.isUpgrade else { throw LoopbackHTTPRewriter.Failure.malformedHead }
             requests.removeFirst()
             return (.init(bytes: rewritten, framing: .untilClose, stop: true), .switching)
         }
@@ -290,12 +308,13 @@ private struct HeadRewriter {
         return length
     }
 
-    /// A `Domain` naming the pane's host would never match the virtual host, so the cookie is made
-    /// host-only instead. Other attributes keep their original spelling.
-    private func strippingDomain(from value: String) -> String? {
+    /// A `Domain` naming the pane's host would never match the virtual host. Named hosts point it at
+    /// `.<virtual host>` (always with the dot, as the Companion stores it); IP literals drop it so the
+    /// cookie is host-only. Other attributes keep their original spelling.
+    private func rewritingDomain(in value: String) -> String? {
         let parts = value.split(separator: ";", omittingEmptySubsequences: false)
-        var kept: [Substring] = []
-        var removed = false
+        var result: [Substring] = []
+        var changed = false
         for (index, part) in parts.enumerated() {
             if index > 0 {
                 let attribute = part.trimmingCharacters(in: .whitespaces)
@@ -304,14 +323,19 @@ private struct HeadRewriter {
                     var domain = attribute[attribute.index(after: equals)...].trimmingCharacters(in: .whitespaces).lowercased()
                     if domain.hasPrefix(".") { domain.removeFirst() }
                     if domain == bareAuthorityHost || domain == authorityHost {
-                        removed = true
+                        changed = true
+                        if keepsCookieDomain {
+                            let leading = part.prefix(while: { $0 == " " || $0 == "\t" })
+                            let name = attribute[..<equals].trimmingCharacters(in: .whitespaces)
+                            result.append(Substring("\(leading)\(name)=.\(virtualHost)"))
+                        }
                         continue
                     }
                 }
             }
-            kept.append(part)
+            result.append(part)
         }
-        return removed ? kept.joined(separator: ";") : nil
+        return changed ? result.joined(separator: ";") : nil
     }
 }
 
