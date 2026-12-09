@@ -193,6 +193,188 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.workspaces.first(where: { $0.id == initialWorkspaceID })?.orderedGroups.count, 1)
     }
 
+    private func turnOnReopeningClosedItems() {
+        let key = AppModel.reopenClosedItemsSettingKey
+        let saved = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        addTeardownBlock { UserDefaults.standard.set(saved, forKey: key) }
+    }
+
+    func testClosingATabRemembersNothingWhileReopeningIsOff() throws {
+        let key = AppModel.reopenClosedItemsSettingKey
+        let saved = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(false, forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: CapturingTerminalEngine(),
+            startsTerminalProcesses: true
+        )
+        model.createTerminalTab()
+        let tabID = try XCTUnwrap(model.selectedTab?.id)
+
+        model.closeTab(tabID)
+
+        XCTAssertNil(model.selectedWorkspace.tab(id: tabID))
+        XCTAssertFalse(model.canReopenClosedItem)
+        XCTAssertFalse(model.closeUndoManager.canUndo)
+    }
+
+    func testUndoReopensAClosedTabInItsOldPlaceWithANewShell() throws {
+        turnOnReopeningClosedItems()
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let engine = CapturingTerminalEngine()
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: engine,
+            startsTerminalProcesses: true
+        )
+        let firstTabID = try XCTUnwrap(model.selectedTab?.id)
+        model.createTerminalTab()
+        let middleTabID = try XCTUnwrap(model.selectedTab?.id)
+        model.renameTab(middleTabID, title: "Middle")
+        model.createTerminalTab()
+        let lastTabID = try XCTUnwrap(model.selectedTab?.id)
+        let middleSessionID = try XCTUnwrap(model.selectedWorkspace.tab(id: middleTabID)?.terminalSession?.id)
+        XCTAssertFalse(model.canReopenClosedItem)
+        XCTAssertFalse(model.closeUndoManager.canUndo)
+
+        model.closeTab(middleTabID)
+
+        XCTAssertEqual(model.selectedWorkspace.tabs.map(\.id), [firstTabID, lastTabID])
+        XCTAssertNil(model.terminalSession(for: middleSessionID))
+        XCTAssertTrue(model.canReopenClosedItem)
+        XCTAssertEqual(model.reopenClosedItemCommandTitle, "Reopen Closed Tab")
+        XCTAssertEqual(model.closeUndoManager.undoMenuItemTitle, "Undo Close Tab")
+        XCTAssertFalse(model.closeUndoManager.canRedo)
+
+        model.closeUndoManager.undo()
+
+        XCTAssertEqual(model.selectedWorkspace.tabs.map(\.id), [firstTabID, middleTabID, lastTabID])
+        XCTAssertEqual(model.selectedTab?.id, middleTabID)
+        XCTAssertEqual(model.selectedTab?.customTitle, "Middle")
+        XCTAssertNotNil(model.terminalSession(for: middleSessionID), "the reopened tab gets a running shell again")
+        XCTAssertEqual(engine.sessions.count, 4)
+        XCTAssertFalse(model.canReopenClosedItem)
+        XCTAssertFalse(model.closeUndoManager.canUndo)
+        XCTAssertFalse(model.closeUndoManager.canRedo, "a reopen is not something Redo should close again")
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testReopeningAClosedWorkspaceRestoresItWithItsTabsAndSelectsIt() throws {
+        turnOnReopeningClosedItems()
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let engine = CapturingTerminalEngine()
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: engine,
+            startsTerminalProcesses: true
+        )
+        let firstWorkspaceID = model.store.selectedWorkspaceID
+        model.createWorkspace()
+        let closedWorkspaceID = model.store.selectedWorkspaceID
+        model.createTerminalTab()
+        model.createWorkspace()
+        let lastWorkspaceID = model.store.selectedWorkspaceID
+        let closedWorkspace = try XCTUnwrap(model.workspaces.first { $0.id == closedWorkspaceID })
+        XCTAssertEqual(closedWorkspace.allTabs.count, 2)
+        // Output printed since the last scheduled snapshot must come back with the workspace.
+        for session in engine.sessions { session.snapshotText = "printed just before the close" }
+
+        model.deleteWorkspace(closedWorkspaceID)
+
+        XCTAssertEqual(model.workspaces.map(\.id), [firstWorkspaceID, lastWorkspaceID])
+        XCTAssertEqual(model.reopenClosedItemCommandTitle, "Reopen Closed Workspace")
+        XCTAssertEqual(model.closeUndoManager.undoMenuItemTitle, "Undo Close Workspace")
+
+        model.reopenClosedItem()
+
+        XCTAssertEqual(model.workspaces.map(\.id), [firstWorkspaceID, closedWorkspaceID, lastWorkspaceID])
+        XCTAssertEqual(model.store.selectedWorkspaceID, closedWorkspaceID)
+        XCTAssertEqual(model.selectedWorkspace.allTabs.map(\.id), closedWorkspace.allTabs.map(\.id))
+        XCTAssertEqual(
+            model.selectedWorkspace.terminalSessions.map(\.recentText),
+            closedWorkspace.terminalSessions.map { _ in "printed just before the close" }
+        )
+        for session in closedWorkspace.terminalSessions {
+            XCTAssertNotNil(model.terminalSession(for: session.id), "every tab of the reopened workspace runs again")
+        }
+        XCTAssertFalse(model.canReopenClosedItem)
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testClosingTheLastTabRemembersTheWorkspaceAndUndoReopensIt() throws {
+        turnOnReopeningClosedItems()
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try makeModel(applicationSupportDirectory: directory)
+        model.createWorkspace()
+        let closedWorkspaceID = model.store.selectedWorkspaceID
+        let onlyTabID = try XCTUnwrap(model.selectedTab?.id)
+
+        model.closeTab(onlyTabID)
+
+        XCTAssertFalse(model.workspaces.contains { $0.id == closedWorkspaceID })
+        XCTAssertEqual(model.reopenClosedItemCommandTitle, "Reopen Closed Workspace")
+
+        model.reopenClosedItem()
+
+        XCTAssertEqual(model.store.selectedWorkspaceID, closedWorkspaceID)
+        XCTAssertEqual(model.selectedTab?.id, onlyTabID)
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testAClosedTabWhosePaneIsGoneReopensInTheFocusedPane() throws {
+        turnOnReopeningClosedItems()
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try makeModel(applicationSupportDirectory: directory)
+        let firstGroupID = model.selectedWorkspace.focusedTabGroupID
+        let firstTabID = try XCTUnwrap(model.selectedTab?.id)
+        model.splitFocusedTerminal(orientation: .horizontal)
+        let splitGroup = try XCTUnwrap(model.selectedWorkspace.orderedGroups.first { $0.id != firstGroupID })
+        let splitTabID = try XCTUnwrap(splitGroup.selectedTabID)
+
+        model.closeTab(splitTabID)
+        XCTAssertEqual(model.selectedWorkspace.orderedGroups.map(\.id), [firstGroupID], "closing the pane's only tab removes the pane")
+
+        model.reopenClosedItem()
+
+        // The pane is not rebuilt; the tab joins the pane that is left, after its tabs.
+        XCTAssertEqual(model.selectedWorkspace.orderedGroups.map(\.id), [firstGroupID])
+        XCTAssertEqual(model.selectedWorkspace.tabs.map(\.id), [firstTabID, splitTabID])
+        XCTAssertEqual(model.selectedTab?.id, splitTabID)
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testUndoKeepsOnlyTheMostRecentCloses() throws {
+        turnOnReopeningClosedItems()
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try makeModel(applicationSupportDirectory: directory)
+        for _ in 0..<(AppModel.reopenableClosedItemLimit + 3) {
+            model.createTerminalTab()
+            model.closeTab(try XCTUnwrap(model.selectedTab?.id))
+        }
+
+        XCTAssertEqual(model.reopenableClosedItems.count, AppModel.reopenableClosedItemLimit)
+        for _ in 0..<AppModel.reopenableClosedItemLimit {
+            XCTAssertTrue(model.closeUndoManager.canUndo)
+            model.closeUndoManager.undo()
+        }
+        XCTAssertFalse(model.closeUndoManager.canUndo)
+        XCTAssertFalse(model.canReopenClosedItem)
+        XCTAssertEqual(model.selectedWorkspace.tabs.count, 1 + AppModel.reopenableClosedItemLimit)
+        XCTAssertNil(model.errorDescription)
+    }
+
     func testCloseTabRemovesAnEntireSplitTerminalTabWithoutStartingProcesses() throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }

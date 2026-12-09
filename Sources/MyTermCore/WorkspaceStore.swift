@@ -19,6 +19,8 @@ public enum WorkspaceStoreError: Error, Equatable, LocalizedError, Sendable {
     case terminalTabRequired(TabID)
     case invalidTabIndex(Int)
     case invalidImportDocument(reason: String)
+    case workspaceAlreadyPresent(WorkspaceID)
+    case tabAlreadyPresent(TabID)
 
     public var errorDescription: String? {
         switch self {
@@ -39,6 +41,8 @@ public enum WorkspaceStoreError: Error, Equatable, LocalizedError, Sendable {
         case .terminalTabRequired(let id): "Tab \(id) is not a terminal tab."
         case .invalidTabIndex(let index): "Tab index \(index) is invalid."
         case .invalidImportDocument(let reason): "Workspaces could not be imported: \(reason)"
+        case .workspaceAlreadyPresent(let id): "Workspace \(id) is already open."
+        case .tabAlreadyPresent(let id): "Tab \(id) is already open."
         }
     }
 }
@@ -775,6 +779,30 @@ public final class WorkspaceStore {
         }
     }
 
+    /// Puts a closed workspace back, with its layout and tabs as they were when it closed.
+    ///
+    /// `index` is the workspace's old position in `workspaces` and is clamped to the current
+    /// count, so a workspace closed from the end still lands at the end. A folder deleted since
+    /// the close is dropped by the snapshot repair, which leaves the workspace at the top level.
+    public func reinsertWorkspace(
+        _ workspace: Workspace,
+        at index: Int,
+        selectsWorkspace: Bool = true
+    ) throws {
+        guard !snapshot.workspaces.contains(where: { $0.id == workspace.id }) else {
+            throw WorkspaceStoreError.workspaceAlreadyPresent(workspace.id)
+        }
+        try mutate { snapshot in
+            snapshot.workspaces.insert(workspace, at: max(0, min(index, snapshot.workspaces.count)))
+            guard selectsWorkspace else { return }
+            snapshot.selectedWorkspaceID = workspace.id
+            if let folderIndex = folderIndex(for: workspace, in: snapshot),
+               !snapshot.folders[folderIndex].isExpanded {
+                snapshot.folders[folderIndex].isExpanded = true
+            }
+        }
+    }
+
     public func selectWorkspace(_ workspaceID: WorkspaceID) throws {
         _ = try workspace(workspaceID)
         try mutate { $0.selectedWorkspaceID = workspaceID }
@@ -854,6 +882,37 @@ public final class WorkspaceStore {
             at: index,
             selectsCreatedTab: selectsCreatedTab
         )
+    }
+
+    /// Puts a closed tab back into a group, keeping its identity, title and session state.
+    ///
+    /// `index` is the tab's old position in the group and is clamped to the group's current
+    /// count. The tab's session IDs are reused, so the caller is expected to have torn down the
+    /// runtime objects that carried them when the tab closed.
+    public func reinsertTab(
+        _ tab: Tab,
+        into workspaceID: WorkspaceID,
+        tabGroupID: TabGroupID,
+        at index: Int,
+        selectsTab: Bool = true
+    ) throws {
+        guard !snapshot.workspaces.contains(where: { $0.tab(id: tab.id) != nil }) else {
+            throw WorkspaceStoreError.tabAlreadyPresent(tab.id)
+        }
+        try mutate { snapshot in
+            let workspaceIndex = try workspaceIndex(workspaceID, in: snapshot)
+            var workspace = snapshot.workspaces[workspaceIndex]
+            var group = try tabGroup(tabGroupID, in: workspace)
+            group.tabs.insert(tab, at: max(0, min(index, group.tabs.count)))
+            if selectsTab {
+                group.selectedTabID = tab.id
+                workspace.focusedTabGroupID = group.id
+            }
+            guard workspace.layout.replaceGroup(id: group.id, with: group) else {
+                throw WorkspaceStoreError.tabGroupNotFound(group.id)
+            }
+            snapshot.workspaces[workspaceIndex] = workspace
+        }
     }
 
     public func selectTab(workspaceID: WorkspaceID, tabGroupID: TabGroupID, tabID: TabID) throws {

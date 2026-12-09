@@ -25,6 +25,7 @@ struct SettingsView: View {
     @AppStorage(ProgramStatusReport.settingKey) private var readsProgramStatus = false
     @AppStorage(SessionInboxSection.sidebarSettingKey) private var showsInboxInSidebar = false
     @AppStorage(CommandKeyObserver.showsWorkspaceNumbersKey) private var showsWorkspaceNumbers = false
+    @AppStorage(AppModel.reopenClosedItemsSettingKey) private var reopensClosedItems = false
 
     @State private var history = SettingsHistory(.general)
     @State private var searchText = ""
@@ -398,6 +399,15 @@ struct SettingsView: View {
                         .accessibilityLabel("Default terminal error: \(message)")
                 }
 
+            }
+
+            SettingsCard("Closed tabs") {
+                Toggle("Reopen closed tabs", isOn: $reopensClosedItems)
+                .toggleStyle(SettingsSwitchToggleStyle())
+
+                Text("Tabs > Reopen Closed Tab (⇧⌘T), and ⌘Z while a terminal has focus, bring back the last closed tab or workspace. MyTerm keeps the last 25 closes.")
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(Theme.textSecondary)
             }
 
             SettingsCard("Links from other apps") {

@@ -3,6 +3,7 @@ import MyTermPlatform
 import SwiftUI
 
 struct TerminalPaneView: View {
+    @AppStorage(AppModel.reopenClosedItemsSettingKey) private var reopensClosedItems = false
     let model: AppModel
     let workspaceID: WorkspaceID
     let tabGroupID: TabGroupID
@@ -61,7 +62,8 @@ struct TerminalPaneView: View {
                             tabID: tab.id,
                             sessionID: session.id
                         )
-                    }
+                    },
+                    undoManager: reopensClosedItems ? model.closeUndoManager : nil
                 )
                 .accessibilityLabel("Terminal pane \(paneTitle), \(isFocused ? "active" : "inactive")")
             } else {

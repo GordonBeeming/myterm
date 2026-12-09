@@ -1136,6 +1136,49 @@ final class TerminalSessionConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testTerminalHostAnswersEditUndoWithTheHostedUndoManager() throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let terminal = MyTermLocalProcessTerminalView(frame: .zero)
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let host = TerminalSessionHostView(contentView: terminal, undoManager: undoManager)
+        window.contentView = host
+        XCTAssertTrue(window.makeFirstResponder(terminal))
+        let undoItem = NSMenuItem(title: "Undo", action: #selector(TerminalSessionHostView.undo(_:)), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: #selector(TerminalSessionHostView.redo(_:)), keyEquivalent: "Z")
+
+        // The terminal view has no undo of its own, so the chain reaches the host before the window.
+        var responder: NSResponder? = window.firstResponder
+        while let current = responder, !current.responds(to: #selector(TerminalSessionHostView.undo(_:))) {
+            responder = current.nextResponder
+        }
+        XCTAssertTrue(responder === host)
+        XCTAssertFalse(host.validateMenuItem(undoItem), "nothing to undo yet")
+
+        var reopened = 0
+        undoManager.beginUndoGrouping()
+        undoManager.registerUndo(withTarget: host) { _ in reopened += 1 }
+        undoManager.setActionName("Close Tab")
+        undoManager.endUndoGrouping()
+
+        XCTAssertTrue(host.validateMenuItem(undoItem))
+        XCTAssertEqual(undoItem.title, "Undo Close Tab")
+        XCTAssertFalse(host.validateMenuItem(redoItem))
+
+        host.undo(nil)
+
+        XCTAssertEqual(reopened, 1)
+        XCTAssertFalse(host.validateMenuItem(undoItem))
+        XCTAssertFalse(host.validateMenuItem(redoItem), "a reopen leaves nothing for Redo")
+        XCTAssertEqual(terminal.undoManager, undoManager, "the hosted terminal reports the same manager")
+    }
+
+    @MainActor
     func testTerminalHostReplacesTheDisplayedSessionAndTransfersFocus() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
