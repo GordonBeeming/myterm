@@ -363,7 +363,7 @@ final class AgentHookCommandTests: XCTestCase {
 
     func testMyTermClaudeLoadsTheModOnlyWhenThePaneDidNotAlready() throws {
         let fake = directory.appending(path: "bin/claude")
-        try "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MYTERM_ARGS_FILE\"\n".write(to: fake, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MYTERM_ARGS_FILE\"\nprintf '%s' \"${CLAUDE_CODE_PLUGIN_DIR_WATCH-unset}\" > \"$MYTERM_ARGS_FILE.watch\"\n".write(to: fake, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
         let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appending(path: "Resources")
@@ -387,9 +387,14 @@ final class AgentHookCommandTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(old.dropFirst().first).contains("/myterm-claude-activity-"))
         XCTAssertFalse(try XCTUnwrap(old.dropFirst().first).hasPrefix(resources.path), "the mod is loaded from outside the signed bundle")
         XCTAssertEqual(old.last, "--resume")
+        func watch() throws -> String { try String(contentsOfFile: arguments.path + ".watch", encoding: .utf8) }
+        XCTAssertEqual(try watch(), "0", "the staged copy is not watched for edits")
+        _ = try launch(["CLAUDE_CODE_PLUGIN_DIR_WATCH": "1"])
+        XCTAssertEqual(try watch(), "1", "a value the user set stands")
         let staged = directory.appending(path: "elsewhere/myterm-claude-activity-" + String(repeating: "a", count: 64))
         try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
         XCTAssertEqual(try launch(["CLAUDE_CODE_PLUGIN_DIRS": "/own:" + staged.path]), ["--resume"])
+        XCTAssertEqual(try watch(), "unset", "a pane that loaded the mod already set its own environment")
         let stale = "/gone/myterm-claude-activity-" + String(repeating: "b", count: 64)
         let custom = directory.appending(path: "plugins/myterm-claude-activity-custom")
         try FileManager.default.createDirectory(at: custom, withIntermediateDirectories: true)

@@ -24,6 +24,14 @@ set. Your Claude settings don't change, so there's nothing to approve again. A p
 before an update doesn't have the variable yet; running `myterm-claude` there stages the mod
 for that one session.
 
+MyTerm also sets `CLAUDE_CODE_PLUGIN_DIR_WATCH=0`, unless you set it yourself. The staged mod
+never changes in place, so Claude has no need to watch it for edits. While Claude watches a
+plugin folder, it prints a line in the transcript for each hook that another plugin skipped. An
+organization's security plugin skips the mod's permission and notification hooks this way, so
+without this setting those lines appear in every session. The lines still go to Claude's debug
+log. Set `CLAUDE_CODE_PLUGIN_DIR_WATCH=1` in your shell to keep live reloading of your own
+plugin folders.
+
 The mod keeps track of every dialog open in the current turn and, after each change, reports
 the whole turn: waiting while any dialog is open, working once they are all answered, and
 finished or interrupted at the end. Reports are numbered within the turn and sent one at a

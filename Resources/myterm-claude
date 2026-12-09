@@ -55,6 +55,10 @@ stage_mod() {
 }
 
 if stage_mod; then
+  # The staged copy never changes in place, so Claude need not watch it. While it watches, each
+  # hook a higher-tier plugin skips is printed in the transcript. A value the user set stands.
+  CLAUDE_CODE_PLUGIN_DIR_WATCH=${CLAUDE_CODE_PLUGIN_DIR_WATCH-0}
+  export CLAUDE_CODE_PLUGIN_DIR_WATCH
   exec claude --plugin-dir "$staged" "$@"
 fi
 echo 'myterm: Claude activity mod could not be prepared. Using standard hooks.' >&2
