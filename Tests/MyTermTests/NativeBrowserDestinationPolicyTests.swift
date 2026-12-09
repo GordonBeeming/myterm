@@ -69,33 +69,46 @@ final class NativeBrowserDestinationPolicyTests: XCTestCase {
         }
     }
 
-    func testAnchorClassifiesPaneURLs() async {
-        let policy = policy(answers: [
-            "nas.lan": ["192.168.1.20"],
-            "mixed.example": ["192.168.1.20", "8.8.8.8"],
-            "public.example": ["8.8.8.8"],
-        ])
+    private var loopbackV6: Data { Data(repeating: 0, count: 15) + Data([1]) }
+
+    func testAnchorClassifiesPaneURLs() throws {
+        // A lookup that answers 127.0.0.1 for everything proves no DNS result can earn a grant.
+        let policy = NativeBrowserDestinationPolicy(lookup: { _ in ["127.0.0.1"] }, interfaces: { [] })
         let cases: [(String, NativeBrowserDestinationPolicy.LocalAnchor)] = [
-            ("http://localhost:3000/", .loopback),
-            ("http://app.localhost/", .loopback),
-            ("http://127.0.0.1:5173/", .loopback),
-            ("http://127.1/", .loopback),
-            ("http://0x7f.0.0.1/", .loopback),
-            ("http://2130706433/", .loopback),
-            ("http://[::1]:8080/", .loopback),
-            ("http://192.168.1.20:8080/", .address([bytes("192.168.1.20")])),
-            ("http://nas.lan/", .address([bytes("192.168.1.20")])),
-            ("http://mixed.example/", .none),
-            ("http://public.example/", .none),
-            ("https://8.8.8.8/", .none),
+            ("http://localhost:3000/", .loopbackName(host: "localhost")),
+            ("http://LocalHost./", .loopbackName(host: "localhost")),
+            ("http://app.localhost/", .loopbackName(host: "app.localhost")),
+            ("http://127.0.0.1:5173/", .literal(host: "127.0.0.1", address: bytes("127.0.0.1"))),
+            ("http://127.0.0.2/", .literal(host: "127.0.0.2", address: bytes("127.0.0.2"))),
+            ("http://127.1/", .literal(host: "127.1", address: bytes("127.0.0.1"))),
+            ("http://0x7f.0.0.1/", .literal(host: "0x7f.0.0.1", address: bytes("127.0.0.1"))),
+            ("http://[::1]:8080/", .literal(host: "::1", address: loopbackV6)),
+            ("http://192.168.1.20:8080/", .literal(host: "192.168.1.20", address: bytes("192.168.1.20"))),
+            ("https://8.8.8.8/", .literal(host: "8.8.8.8", address: bytes("8.8.8.8"))),
+            ("http://nas.lan/", .none),
+            ("http://rebind.example/", .none),
+            ("http://localhost.example.com/", .none),
             ("file:///tmp/index.html", .none),
             ("ftp://192.168.1.20/", .none),
         ]
         for (text, expected) in cases {
-            guard let url = URL(string: text) else { XCTFail(text); continue }
-            let anchor = await policy.anchor(for: url)
-            XCTAssertEqual(anchor, expected, text)
+            let url = try XCTUnwrap(URL(string: text), text)
+            XCTAssertEqual(policy.anchor(for: url), expected, text)
         }
+    }
+
+    func testAnchorSuffixClassAndAuthority() throws {
+        let policy = policy()
+        func anchor(_ text: String) throws -> NativeBrowserDestinationPolicy.LocalAnchor {
+            policy.anchor(for: try XCTUnwrap(URL(string: text)))
+        }
+        XCTAssertTrue(try anchor("http://localhost/").isLoopback)
+        XCTAssertTrue(try anchor("http://127.0.0.2/").isLoopback)
+        XCTAssertTrue(try anchor("http://[::1]/").isLoopback)
+        XCTAssertFalse(try anchor("http://192.168.1.20/").isLoopback)
+        XCTAssertEqual(try anchor("http://[::1]:80/").authorityHost, "[::1]")
+        XCTAssertEqual(try anchor("http://App.Localhost/").authorityHost, "app.localhost")
+        XCTAssertNil(try anchor("http://nas.lan/").authorityHost)
     }
 
     func testPublicAnchorStillRefusesEveryLocalDestination() async {
@@ -107,9 +120,9 @@ final class NativeBrowserDestinationPolicyTests: XCTestCase {
         await assertRefused(local, host: "localhost", anchor: .none)
     }
 
-    func testAddressAnchorAllowsItsHostOnAnyPort() async throws {
+    func testLiteralAnchorAllowsItsAddressOnAnyPort() async throws {
         let policy = policy(answers: ["nas.lan": ["192.168.1.20"]])
-        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.address([bytes("192.168.1.20")])
+        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.literal(host: "192.168.1.20", address: bytes("192.168.1.20"))
         for port: UInt16 in [80, 3000, 65_535] {
             let literal = try await policy.resolve(host: "192.168.1.20", port: port, anchor: anchor)
             XCTAssertEqual(literal.0, "192.168.1.20")
@@ -119,34 +132,36 @@ final class NativeBrowserDestinationPolicyTests: XCTestCase {
         XCTAssertEqual(named.0, "192.168.1.20", "A name must resolve to the pinned numeric address")
     }
 
-    func testAddressAnchorRefusesOtherHostsAndMixedAnswers() async {
+    func testLiteralAnchorRefusesOtherHostsAndMixedAnswers() async {
         let policy = policy(answers: [
             "mixed.example": ["192.168.1.20", "8.8.8.8"],
             "twin.lan": ["192.168.1.20", "192.168.1.21"],
         ])
-        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.address([bytes("192.168.1.20")])
+        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.literal(host: "192.168.1.20", address: bytes("192.168.1.20"))
         for host in ["192.168.1.21", "mixed.example", "twin.lan", "127.0.0.1", "10.0.0.1"] {
             await assertRefused(policy, host: host, anchor: anchor)
         }
     }
 
-    func testLoopbackAnchorRefusesPrivateAddresses() async throws {
+    func testLiteralLoopbackAnchorIsExactlyThatAddress() async throws {
         let policy = policy()
-        for host in ["192.168.1.20", "10.0.0.1", "169.254.169.254"] {
-            await assertRefused(policy, host: host, anchor: .loopback)
-        }
-        let allowed = try await policy.resolve(host: "127.0.0.1", port: 5173, anchor: .loopback)
-        XCTAssertEqual(allowed.0, "127.0.0.1")
-        XCTAssertEqual(allowed.1, 5173)
-        let v6 = try await policy.resolve(host: "::1", port: 5173, anchor: .loopback)
-        XCTAssertEqual(v6.0, "::1")
+        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.literal(host: "127.0.0.2", address: bytes("127.0.0.2"))
+        let allowed = try await policy.resolve(host: "127.0.0.2", port: 4000, anchor: anchor)
+        XCTAssertEqual(allowed.0, "127.0.0.2")
+        await assertRefused(policy, host: "127.0.0.1", anchor: anchor)
+        await assertRefused(policy, host: "::1", anchor: anchor)
     }
 
-    func testAddressAnchorIsPinnedAtCreationNotRelookedUp() async throws {
-        let anchored = NativeBrowserDestinationPolicy(lookup: { _ in ["192.168.1.20"] }, interfaces: { [] })
-        let url = try XCTUnwrap(URL(string: "http://nas.lan/"))
-        let anchor = await anchored.anchor(for: url)
-        let rebound = NativeBrowserDestinationPolicy(lookup: { _ in ["192.168.1.99"] }, interfaces: { [] })
-        await assertRefused(rebound, host: "nas.lan", anchor: anchor)
+    func testLoopbackNameAnchorRefusesPrivateAddresses() async throws {
+        let policy = policy()
+        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.loopbackName(host: "localhost")
+        for host in ["192.168.1.20", "10.0.0.1", "169.254.169.254"] {
+            await assertRefused(policy, host: host, anchor: anchor)
+        }
+        let allowed = try await policy.resolve(host: "127.0.0.1", port: 5173, anchor: anchor)
+        XCTAssertEqual(allowed.0, "127.0.0.1")
+        XCTAssertEqual(allowed.1, 5173)
+        let v6 = try await policy.resolve(host: "::1", port: 5173, anchor: anchor)
+        XCTAssertEqual(v6.0, "::1")
     }
 }

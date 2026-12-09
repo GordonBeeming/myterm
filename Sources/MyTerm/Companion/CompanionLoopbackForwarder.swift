@@ -1,280 +1,56 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Network
 import os
 
-/// Rewrites the request heads of one HTTP/1.1 client stream so a dev server on the Mac's loopback
-/// sees the origin it expects. The phone addresses it as `<uuid>.myterm-loopback.invalid` because
-/// WebKit never proxies a literal `localhost`; host checks in dev servers (Vite `allowedHosts`,
-/// Rails host authorization) would otherwise refuse that name.
-///
-/// Pure bytes-in, bytes-out state with no sockets, so framing and limits are unit-testable.
-struct LoopbackHTTPRewriter {
-    enum Failure: Error, Equatable { case headTooLarge, malformedHead, malformedBody }
-
-    static let maxHeadBytes = 64 * 1_024
-    /// A chunk-size line or one trailer line is never legitimately longer than this.
-    private static let maxLineBytes = 4_096
-    private static let maxStatusLineBytes = 1_024
-
-    private enum State {
-        case head
-        case body(remaining: Int)
-        case chunkSize
-        /// Counts the CRLF that follows every chunk's data.
-        case chunkData(remaining: Int)
-        case trailer
-        /// The request carried `Upgrade`; the server's status line decides what follows.
-        case upgradePending
-        case passthrough
-    }
-
-    private var state = State.head
-    private var buffer = Data()
-    private var trailerBytes = 0
-    private var statusBuffer = Data()
-    private let virtualHost: String
-    private let authorityHost: String
-    private let port: UInt16
-
-    /// `authorityHost` is what the dev server should see: `localhost` for loopback, the pane's own
-    /// host (IPv6 literals already bracketed) for an address-anchored tab.
-    init(virtualHost: String, authorityHost: String = "localhost", port: UInt16) {
-        self.virtualHost = virtualHost.lowercased()
-        self.authorityHost = authorityHost
-        self.port = port
-    }
-
-    var isPassthrough: Bool {
-        if case .passthrough = state { return true }
-        return false
-    }
-
-    private var authority: String { port == 80 ? authorityHost : "\(authorityHost):\(port)" }
-
-    /// Returns the bytes to forward upstream. Throws when the stream must be closed.
-    mutating func rewriteClientBytes(_ input: Data) throws -> Data {
-        var output = Data()
-        var pending = input
-        while !pending.isEmpty {
-            switch state {
-            case .passthrough, .upgradePending:
-                // Nothing is sent before an upgrade answer except the upgraded protocol itself.
-                output.append(pending)
-                pending = Data()
-            case .head:
-                let searchStart = max(0, buffer.count - 3)
-                buffer.append(pending)
-                pending = Data()
-                guard let end = buffer.range(of: Data("\r\n\r\n".utf8), in: searchStart..<buffer.count) else {
-                    guard buffer.count <= Self.maxHeadBytes else { throw Failure.headTooLarge }
-                    continue
-                }
-                guard end.upperBound <= Self.maxHeadBytes else { throw Failure.headTooLarge }
-                let head = Data(buffer.prefix(end.upperBound))
-                pending = Data(buffer.suffix(from: end.upperBound))
-                buffer = Data()
-                output.append(try rewriteHead(head))
-            case .body(let remaining):
-                let taken = min(remaining, pending.count)
-                output.append(pending.prefix(taken))
-                pending.removeFirst(taken)
-                state = remaining == taken ? .head : .body(remaining: remaining - taken)
-            case .chunkData(let remaining):
-                let taken = min(remaining, pending.count)
-                output.append(pending.prefix(taken))
-                pending.removeFirst(taken)
-                state = remaining == taken ? .chunkSize : .chunkData(remaining: remaining - taken)
-            case .chunkSize:
-                guard let line = try takeLine(from: &pending, into: &output, limit: Self.maxLineBytes) else { continue }
-                state = try Self.chunkState(forSizeLine: line)
-                trailerBytes = 0
-            case .trailer:
-                guard let line = try takeLine(from: &pending, into: &output, limit: Self.maxLineBytes) else { continue }
-                trailerBytes += line.count
-                guard trailerBytes <= Self.maxHeadBytes else { throw Failure.headTooLarge }
-                if line == Data("\r\n".utf8) { state = .head }
-            }
-        }
-        return output
-    }
-
-    /// Watches only the status line of the server's first answer to an `Upgrade` request.
-    mutating func serverBytes(_ input: Data) throws {
-        guard case .upgradePending = state else { return }
-        statusBuffer.append(input)
-        guard let newline = statusBuffer.firstIndex(of: 0x0A) else {
-            guard statusBuffer.count <= Self.maxStatusLineBytes else { throw Failure.malformedHead }
-            return
-        }
-        guard newline < Self.maxStatusLineBytes else { throw Failure.malformedHead }
-        let line = String(decoding: statusBuffer.prefix(upTo: newline), as: UTF8.self)
-        statusBuffer = Data()
-        let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-        state = fields.count >= 2 && fields[1] == "101" ? .passthrough : .head
-    }
-
-    /// Accumulates one line (through LF) into `buffer`, forwarding every byte verbatim.
-    /// Returns the full line once its LF has been seen.
-    private mutating func takeLine(from pending: inout Data, into output: inout Data, limit: Int) throws -> Data? {
-        if let lineFeed = pending.firstIndex(of: 0x0A) {
-            let consumed = pending.distance(from: pending.startIndex, to: lineFeed) + 1
-            buffer.append(pending.prefix(consumed))
-            output.append(pending.prefix(consumed))
-            pending.removeFirst(consumed)
-            guard buffer.count <= limit else { throw Failure.malformedBody }
-            defer { buffer = Data() }
-            return buffer
-        }
-        buffer.append(pending)
-        output.append(pending)
-        pending = Data()
-        guard buffer.count <= limit else { throw Failure.malformedBody }
-        return nil
-    }
-
-    private static func chunkState(forSizeLine line: Data) throws -> State {
-        guard line.count >= 2, line.suffix(2) == Data("\r\n".utf8) else { throw Failure.malformedBody }
-        let text = String(decoding: line.dropLast(2), as: UTF8.self)
-        let sizeText = text.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)[0]
-            .trimmingCharacters(in: .whitespaces)
-        guard !sizeText.isEmpty, sizeText.utf8.count <= 15, let size = Int(sizeText, radix: 16), size >= 0 else {
-            throw Failure.malformedBody
-        }
-        return size == 0 ? .trailer : .chunkData(remaining: size + 2)
-    }
-
-    private mutating func rewriteHead(_ head: Data) throws -> Data {
-        guard let text = String(data: head, encoding: .isoLatin1) else { throw Failure.malformedHead }
-        var lines = text.components(separatedBy: "\r\n")
-        guard lines.count >= 3, lines.removeLast().isEmpty, lines.removeLast().isEmpty else { throw Failure.malformedHead }
-        // A bare CR or LF inside a line is how request smuggling hides a second request.
-        guard !lines.contains(where: { $0.contains("\n") || $0.contains("\r") }) else { throw Failure.malformedHead }
-        let requestLine = lines[0].split(separator: " ", omittingEmptySubsequences: false)
-        guard requestLine.count == 3, !requestLine[0].isEmpty, !requestLine[1].isEmpty,
-              requestLine[2].hasPrefix("HTTP/1.") else { throw Failure.malformedHead }
-
-        var contentLength: Int?
-        var chunked = false
-        var upgrade = false
-        for index in 1..<lines.count {
-            let line = lines[index]
-            guard let first = line.first, first != " ", first != "\t",
-                  let colon = line.firstIndex(of: ":") else { throw Failure.malformedHead }
-            let name = String(line[..<colon])
-            guard !name.isEmpty, !name.contains(" "), !name.contains("\t") else { throw Failure.malformedHead }
-            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            switch name.lowercased() {
-            case "host":
-                lines[index] = "\(name): \(authority)"
-            case "origin", "referer":
-                if let rewritten = rewriteOrigin(value) { lines[index] = "\(name): \(rewritten)" }
-            case "content-length":
-                guard !value.isEmpty, value.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
-                      let length = Int(value) else { throw Failure.malformedHead }
-                if let contentLength, contentLength != length { throw Failure.malformedHead }
-                contentLength = length
-            case "transfer-encoding":
-                let codings = value.lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                guard codings.last == "chunked" else { throw Failure.malformedHead }
-                chunked = true
-            case "upgrade":
-                upgrade = true
-            default:
-                break
-            }
-        }
-        guard !(chunked && contentLength != nil) else { throw Failure.malformedHead }
-        if upgrade { state = .upgradePending }
-        else if chunked { state = .chunkSize }
-        else if let contentLength, contentLength > 0 { state = .body(remaining: contentLength) }
-        else { state = .head }
-        guard let rewritten = (lines.joined(separator: "\r\n") + "\r\n\r\n").data(using: .isoLatin1) else {
-            throw Failure.malformedHead
-        }
-        return rewritten
-    }
-
-    /// `http://<virtual host>[:port]/path` becomes `http://<authority host>[:port]/path`. The port is kept
-    /// as sent so a cross-port request still looks cross-origin to the dev server's CORS check.
-    private func rewriteOrigin(_ value: String) -> String? {
-        let scheme = "http://"
-        guard value.lowercased().hasPrefix(scheme) else { return nil }
-        let rest = value.dropFirst(scheme.count)
-        let end = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
-        let originAuthority = rest[..<end].lowercased()
-        let hostPart: String
-        var portPart = ""
-        if let colon = originAuthority.lastIndex(of: ":") {
-            hostPart = String(originAuthority[..<colon])
-            portPart = String(originAuthority[colon...])
-            guard portPart.count > 1, portPart.dropFirst().utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
-        } else {
-            hostPart = originAuthority
-        }
-        guard hostPart == virtualHost else { return nil }
-        return scheme + authorityHost + portPart + rest[end...]
-    }
-}
-
-/// One tab's loopback access. Listens on 127.0.0.1 and forwards each accepted connection to the
-/// same port on the Mac's own loopback, rewriting request heads (see `LoopbackHTTPRewriter`).
-/// The only host it serves is `<tab id>.<suffix>`, fixed when the forwarder is created, so another
-/// tab's virtual host can't borrow this tab's access and a restarted phone proxy needs no re-registering.
+/// One tab's local access. Listens on 127.0.0.1 and forwards each accepted connection to the same
+/// port on the pane's own host (the loopback addresses for `localhost`, or exactly the IP literal),
+/// rewriting both directions through `LoopbackHTTPRewriter`.
+/// The only host it serves is `<label>.<suffix>`, fixed when the forwarder is created from the tab
+/// and the pane's host, so another tab's or host's virtual name can't borrow this access and a
+/// restarted phone proxy needs no re-registering.
 actor CompanionLoopbackForwarder {
     static let hostSuffix = "myterm-loopback.invalid"
     static let localHostSuffix = "myterm-local.invalid"
     enum ForwarderError: Error { case forbidden, tooManyListeners }
-
-    /// Where a forwarder connects onward. Each target owns one virtual-host suffix, so a name for
-    /// the other kind of tunnel is refused.
-    enum Target: Sendable, Equatable {
-        case loopback
-        /// The `.address` anchor's pinned numeric addresses, tried in order.
-        case addresses([String])
-
-        var suffix: String {
-            switch self {
-            case .loopback: return CompanionLoopbackForwarder.hostSuffix
-            case .addresses: return CompanionLoopbackForwarder.localHostSuffix
-            }
-        }
-
-        var candidates: [String] {
-            switch self {
-            case .loopback: return ["127.0.0.1", "::1"]
-            case .addresses(let addresses): return addresses
-            }
-        }
-    }
 
     static func isVirtualHost(_ host: String) -> Bool {
         let lower = host.lowercased()
         return lower.hasSuffix("." + hostSuffix) || lower.hasSuffix("." + localHostSuffix)
     }
 
+    /// `<first 32 hex of SHA-256("<scope id lowercased>|<canonical host>")>.<suffix>`. The Companion
+    /// computes the same name, so it is stable across reconnects yet differs per scope (the tab's browser profile store, else the tab) and per host,
+    /// which keeps cookies and storage from being shared between hosts.
+    static func virtualHost(scopeID: UUID, anchor: NativeBrowserDestinationPolicy.LocalAnchor) -> String? {
+        guard let host = anchor.host else { return nil }
+        let digest = SHA256.hash(data: Data("\(scopeID.uuidString.lowercased())|\(host)".utf8))
+        let label = digest.map { String(format: "%02x", $0) }.joined().prefix(32)
+        return "\(label).\(anchor.isLoopback ? hostSuffix : localHostSuffix)"
+    }
+
     /// The forwarder a tunnel with this anchor gets, or nil when the anchor grants no local access.
-    static func make(anchor: NativeBrowserDestinationPolicy.LocalAnchor, url: URL, tabID: UUID, routeLabel: String) -> CompanionLoopbackForwarder? {
+    static func make(anchor: NativeBrowserDestinationPolicy.LocalAnchor, scopeID: UUID, routeLabel: String) -> CompanionLoopbackForwarder? {
+        guard let virtualHost = virtualHost(scopeID: scopeID, anchor: anchor), let authorityHost = anchor.authorityHost else { return nil }
+        let candidates: [String]
         switch anchor {
-        case .none:
-            return nil
-        case .loopback:
-            return CompanionLoopbackForwarder(routeLabel: routeLabel, tabID: tabID, target: .loopback, authorityHost: "localhost")
-        case .address(let pinned):
-            guard var host = url.host?.lowercased(), !host.isEmpty else { return nil }
-            if host.hasPrefix("[") { host = String(host.dropFirst().dropLast()) }
-            let addresses = NativeBrowserDestinationPolicy.addressTexts(pinned)
-            guard !addresses.isEmpty else { return nil }
-            let authority = host.contains(":") ? "[\(host)]" : host
-            return CompanionLoopbackForwarder(routeLabel: routeLabel, tabID: tabID, target: .addresses(addresses), authorityHost: authority)
+        case .none: return nil
+        case .loopbackName: candidates = ["127.0.0.1", "::1"]
+        case .literal(_, let address):
+            let text = NativeBrowserDestinationPolicy.numericText(address)
+            guard !text.isEmpty else { return nil }
+            candidates = [text]
         }
+        return CompanionLoopbackForwarder(routeLabel: routeLabel, virtualHost: virtualHost,
+                                          candidates: candidates, authorityHost: authorityHost)
     }
 
     private static let maxListeners = 16
     private static let maxConnections = 32
 
     private let routeLabel: String
-    private let target: Target
+    private let candidates: [String]
     private let authorityHost: String
     private let listenerFactory: @Sendable (NWParameters) async throws -> NWListener
     private let virtualHost: String
@@ -283,11 +59,11 @@ actor CompanionLoopbackForwarder {
     private var connections: [UUID: LoopbackConnection] = [:]
     private var closed = false
 
-    init(routeLabel: String, tabID: UUID, target: Target = .loopback, authorityHost: String = "localhost",
+    init(routeLabel: String, virtualHost: String, candidates: [String], authorityHost: String,
          listenerFactory: @escaping @Sendable (NWParameters) async throws -> NWListener = { try NWListener(using: $0) }) {
         self.routeLabel = routeLabel
-        self.target = target
-        self.virtualHost = tabID.uuidString.lowercased() + "." + target.suffix
+        self.virtualHost = virtualHost.lowercased()
+        self.candidates = candidates
         self.authorityHost = authorityHost
         self.listenerFactory = listenerFactory
     }
@@ -297,7 +73,7 @@ actor CompanionLoopbackForwarder {
         guard !closed, host.lowercased() == virtualHost else { throw ForwarderError.forbidden }
     }
 
-    /// The local endpoint that forwards to `port` on the Mac's loopback.
+    /// The local endpoint that forwards to `port` on the pane's host.
     func endpoint(port: UInt16) async throws -> (String, UInt16) {
         guard !closed, port > 0 else { throw ForwarderError.forbidden }
         if let existing = listeners[port] { return ("127.0.0.1", existing.localPort) }
@@ -369,7 +145,7 @@ actor CompanionLoopbackForwarder {
         let pair = LoopbackConnection(
             client: connection,
             rewriter: LoopbackHTTPRewriter(virtualHost: virtualHost, authorityHost: authorityHost, port: targetPort),
-            candidates: target.candidates,
+            candidates: candidates,
             targetPort: targetPort,
             routeLabel: routeLabel,
             onClose: { [weak self] in Task { await self?.forget(id) } })
@@ -489,11 +265,18 @@ private final class LoopbackConnection: @unchecked Sendable {
         upstream.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1_024) { [weak self] data, _, complete, error in
             guard let self, !self.closed else { return }
             guard error == nil else { self.close(); return }
-            let output = data ?? Data()
-            if !output.isEmpty {
-                do { try self.rewriter.serverBytes(output) }
-                catch {
-                    self.fail("upgrade response rejected: \(error)")
+            var output = Data()
+            if let data, !data.isEmpty {
+                do {
+                    let result = try self.rewriter.rewriteServerBytes(data)
+                    output = result.toClient
+                    if !result.toUpstream.isEmpty {
+                        upstream.send(content: result.toUpstream, completion: .contentProcessed { [weak self] error in
+                            if error != nil { self?.close() }
+                        })
+                    }
+                } catch {
+                    self.fail("response rejected: \(error)")
                     return
                 }
             }

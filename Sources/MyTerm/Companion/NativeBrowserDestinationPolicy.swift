@@ -29,36 +29,55 @@ struct NativeBrowserDestinationPolicy: Sendable {
     }
 
     /// The one local host a tunnel may reach, taken from the Mac pane's own URL. The phone can't
-    /// change that URL, so this is the only place local access is granted.
+    /// change that URL, so this is the only place local access is granted. Only forms that need no
+    /// DNS qualify: a lookup here would block the peer's message queue and a public name could
+    /// rebind to a local address before the grant is made.
     enum LocalAnchor: Sendable, Equatable {
         case none
-        /// `localhost`, `*.localhost`, 127.0.0.0/8 and ::1. Reached through the loopback forwarder.
-        case loopback
-        /// Numeric addresses pinned when the tunnel was created.
-        case address(Set<Data>)
+        /// `localhost` or `*.localhost`; `host` is canonical (lowercased, no trailing dot).
+        case loopbackName(host: String)
+        /// An IP literal, public ones included, pinned to exactly that address.
+        case literal(host: String, address: Data)
+
+        /// The pane's own host, canonical.
+        var host: String? {
+            switch self {
+            case .none: return nil
+            case .loopbackName(let host), .literal(let host, _): return host
+            }
+        }
+
+        /// Loopback anchors use the loopback virtual suffix, every other IP the local one.
+        var isLoopback: Bool {
+            switch self {
+            case .none: return false
+            case .loopbackName: return true
+            case .literal(_, let address): return NativeBrowserDestinationPolicy.isLoopback(address)
+            }
+        }
+
+        /// The host as an HTTP authority: IPv6 literals in brackets.
+        var authorityHost: String? {
+            guard let host else { return nil }
+            return host.contains(":") ? "[\(host)]" : host
+        }
     }
 
-    func anchor(for url: URL) async -> LocalAnchor {
+    func anchor(for url: URL) -> LocalAnchor {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              var host = url.host?.lowercased() else { return .none }
+              let host = Self.canonicalHost(url.host) else { return .none }
+        if host == "localhost" || host.hasSuffix(".localhost") { return .loopbackName(host: host) }
+        if let literal = Self.literalBytes(host) { return .literal(host: host, address: literal) }
+        return .none
+    }
+
+    /// Lowercased, brackets and trailing dots removed. Both sides of the virtual-host label use this.
+    static func canonicalHost(_ host: String?) -> String? {
+        guard var host = host?.lowercased() else { return nil }
         if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
         while host.hasSuffix(".") { host.removeLast() }
-        guard !host.isEmpty, host.utf8.count <= 253, !host.contains("\0") else { return .none }
-        if host == "localhost" || host.hasSuffix(".localhost") { return .loopback }
-        if let literal = Self.literalBytes(host) {
-            if Self.isLoopback(literal) { return .loopback }
-            if Self.isPublic(Self.numericText(literal)) { return .none }
-            return .address([literal])
-        }
-        // A failed or mixed lookup grants nothing: the safe default is today's public-only path.
-        guard let answers = try? await lookup(host), !answers.isEmpty, answers.count <= 64 else { return .none }
-        var pinned = Set<Data>()
-        for answer in answers {
-            let unscoped = answer.components(separatedBy: "%")[0]
-            guard let bytes = Self.addressBytes(unscoped), !Self.isPublic(unscoped) else { return .none }
-            pinned.insert(bytes)
-        }
-        return .address(pinned)
+        guard !host.isEmpty, host.utf8.count <= 253, !host.contains("\0") else { return nil }
+        return host
     }
 
     func resolve(host: String, port: UInt16) async throws -> (String, UInt16) {
@@ -91,15 +110,15 @@ struct NativeBrowserDestinationPolicy: Sendable {
         switch anchor {
         case .none:
             return false
-        case .loopback:
+        case .loopbackName:
             return answers.allSatisfy { answer in
                 guard !answer.contains("%"), let bytes = addressBytes(answer) else { return false }
                 return isLoopback(bytes)
             }
-        case .address(let allowed):
+        case .literal(_, let allowed):
             return answers.allSatisfy { answer in
                 guard let bytes = addressBytes(answer.components(separatedBy: "%")[0]) else { return false }
-                return allowed.contains(bytes)
+                return bytes == allowed
             }
         }
     }
@@ -119,11 +138,7 @@ struct NativeBrowserDestinationPolicy: Sendable {
         return nil
     }
 
-    static func addressTexts(_ addresses: Set<Data>) -> [String] {
-        addresses.map(numericText).filter { !$0.isEmpty }.sorted()
-    }
-
-    private static func numericText(_ bytes: Data) -> String {
+    static func numericText(_ bytes: Data) -> String {
         var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
         let family = bytes.count == 4 ? AF_INET : AF_INET6
         let converted = bytes.withUnsafeBytes { inet_ntop(family, $0.baseAddress, &buffer, socklen_t(buffer.count)) != nil }

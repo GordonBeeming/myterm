@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class RemoteBrowserTests: XCTestCase {
-    private let tabID = UUID(uuidString: "0A1B2C3D-0000-4000-8000-00000000ABCD") ?? UUID()
+    private let scopeID = UUID(uuidString: "0A1B2C3D-0000-4000-8000-00000000ABCD") ?? UUID()
 
     func testNavigationRejectsSchemesThatEscapeProxy() {
         for address in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,hello", "ftp://example.com", "https://user:password@example.com"] {
@@ -93,9 +93,12 @@ final class RemoteBrowserTests: XCTestCase {
 
     func testLoopbackTabRefusesHTTPSAndOtherLocalHosts() throws {
         let browser = NativeRemoteBrowser()
-        browser.setAnchor(URL(string: "http://localhost:3000"), tabID: tabID)
+        browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
         XCTAssertTrue(browser.checkHost(try XCTUnwrap(URL(string: "http://localhost:9000/"))))
-        XCTAssertTrue(browser.checkHost(try XCTUnwrap(URL(string: "http://127.0.0.1:9000/"))))
+        XCTAssertFalse(browser.checkHost(try XCTUnwrap(URL(string: "http://127.0.0.1:9000/"))),
+                       "The tab's exact host is the grant, so another loopback spelling is refused")
+        XCTAssertEqual(browser.error, "This tab can only reach localhost.")
+        browser.error = nil
         XCTAssertTrue(browser.checkHost(try XCTUnwrap(URL(string: "https://example.com/"))))
         XCTAssertFalse(browser.checkHost(try XCTUnwrap(URL(string: "https://localhost:3000/"))))
         XCTAssertEqual(browser.error, NativeRemoteBrowser.httpsLoopbackCopy)
@@ -105,7 +108,7 @@ final class RemoteBrowserTests: XCTestCase {
 
     func testAddressTabReachesOnlyItsOwnHost() throws {
         let browser = NativeRemoteBrowser()
-        browser.setAnchor(URL(string: "http://192.168.1.20:8080"), tabID: tabID)
+        browser.setAnchor(URL(string: "http://192.168.1.20:8080"), scopeID: scopeID)
         XCTAssertTrue(browser.checkHost(try XCTUnwrap(URL(string: "http://192.168.1.20:9090/x"))))
         XCTAssertFalse(browser.checkHost(try XCTUnwrap(URL(string: "http://192.168.1.21/"))))
         XCTAssertEqual(browser.error, "This tab can only reach 192.168.1.20.")
@@ -117,7 +120,7 @@ final class RemoteBrowserTests: XCTestCase {
 
     func testPublicTabRefusesLocalHostsWithTheOpenOnMacCopy() throws {
         let browser = NativeRemoteBrowser()
-        browser.setAnchor(URL(string: "https://example.com"), tabID: tabID)
+        browser.setAnchor(URL(string: "https://example.com"), scopeID: scopeID)
         for text in ["http://localhost:3000/", "http://127.0.0.1/", "http://192.168.1.20/", "http://[::1]/"] {
             browser.error = nil
             XCTAssertFalse(browser.checkHost(try XCTUnwrap(URL(string: text))), text)
@@ -127,7 +130,7 @@ final class RemoteBrowserTests: XCTestCase {
 
     func testAddressBarShowsTheLoopbackNameNotTheVirtualHost() throws {
         let browser = NativeRemoteBrowser()
-        browser.setAnchor(URL(string: "http://localhost:3000"), tabID: tabID)
+        browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
         let virtual = try XCTUnwrap(URL(string: "http://\(browser.virtualHost):3000/app?x=1#y"))
         XCTAssertEqual(browser.displayURL(virtual)?.absoluteString, "http://localhost:3000/app?x=1#y")
         let other = try XCTUnwrap(URL(string: "https://example.com/"))
@@ -137,17 +140,45 @@ final class RemoteBrowserTests: XCTestCase {
 
     func testAddressTabUsesTheLocalVirtualHostAndMapsBack() throws {
         let browser = NativeRemoteBrowser()
-        browser.setAnchor(URL(string: "http://192.168.1.20:8080"), tabID: tabID)
-        XCTAssertEqual(browser.virtualHost, "0a1b2c3d-0000-4000-8000-00000000abcd.myterm-local.invalid")
+        browser.setAnchor(URL(string: "http://192.168.1.20:8080"), scopeID: scopeID)
+        XCTAssertEqual(browser.virtualHost, "f1145594e13421de4ebb4c7a20c1ee75.myterm-local.invalid")
         let virtual = try XCTUnwrap(URL(string: "http://\(browser.virtualHost):9090/x"))
         XCTAssertEqual(browser.displayURL(virtual)?.absoluteString, "http://192.168.1.20:9090/x")
-        browser.setAnchor(URL(string: "http://[::1]:3000"), tabID: tabID)
-        XCTAssertEqual(browser.virtualHost, "0a1b2c3d-0000-4000-8000-00000000abcd.myterm-loopback.invalid")
-        browser.setAnchor(URL(string: "http://[::1]:3000"), tabID: tabID)
-        XCTAssertEqual(browser.virtualHost, "0a1b2c3d-0000-4000-8000-00000000abcd.myterm-loopback.invalid",
+        browser.setAnchor(URL(string: "http://[::1]:3000"), scopeID: scopeID)
+        XCTAssertEqual(browser.virtualHost, "212c6807c20f6f7b15bb94cc9675dd6a.myterm-loopback.invalid")
+        browser.setAnchor(URL(string: "http://[::1]:3000"), scopeID: scopeID)
+        XCTAssertEqual(browser.virtualHost, "212c6807c20f6f7b15bb94cc9675dd6a.myterm-loopback.invalid",
                        "The name must survive a restart of the same tab")
         let loopback = try XCTUnwrap(URL(string: "http://\(browser.virtualHost):3000/"))
         XCTAssertEqual(browser.displayURL(loopback)?.absoluteString, "http://[::1]:3000/")
+    }
+
+    func testVirtualLabelMatchesTheMacTestVector() {
+        let tab = UUID(uuidString: "00000000-0000-0000-0000-000000000001") ?? UUID()
+        XCTAssertEqual(NativeRemoteBrowser.virtualLabel(scopeID: tab, host: "localhost"),
+                       "1a961ffa086b03a4a16a88aa08a57295")
+        XCTAssertEqual(NativeRemoteBrowser.virtualHost(for: .loopback(host: "localhost"), scopeID: tab),
+                       "1a961ffa086b03a4a16a88aa08a57295.myterm-loopback.invalid")
+        XCTAssertEqual(NativeRemoteBrowser.virtualLabel(scopeID: tab, host: "[LOCALHOST.]"),
+                       "1a961ffa086b03a4a16a88aa08a57295", "Brackets, case and trailing dots are canonicalized away")
+        XCTAssertNotEqual(NativeRemoteBrowser.virtualLabel(scopeID: tab, host: "127.0.0.1"),
+                          "1a961ffa086b03a4a16a88aa08a57295", "Each host in a tab is its own origin")
+    }
+
+    func testTabsOnTheSameProfileShareAVirtualHostAndProfilesDiffer() throws {
+        let profile = UUID()
+        let otherProfile = UUID()
+        let url = URL(string: "http://localhost:3000")
+        let first = NativeRemoteBrowser()
+        let second = NativeRemoteBrowser()
+        let elsewhere = NativeRemoteBrowser()
+        first.setAnchor(url, scopeID: profile)
+        second.setAnchor(url, scopeID: profile)
+        elsewhere.setAnchor(url, scopeID: otherProfile)
+        XCTAssertEqual(first.virtualHost, second.virtualHost)
+        XCTAssertNotEqual(first.virtualHost, elsewhere.virtualHost)
+        second.setAnchor(URL(string: "http://127.0.0.1:3000"), scopeID: profile)
+        XCTAssertNotEqual(first.virtualHost, second.virtualHost, "Each host keeps its own origin")
     }
 
     func testCaptureNeverExposesTheVirtualLoopbackHost() throws {
@@ -159,7 +190,7 @@ final class RemoteBrowserTests: XCTestCase {
 
     func testBareLoopbackAddressOnALoopbackTabDefaultsToHTTP() throws {
         let browser = NativeRemoteBrowser()
-        browser.setAnchor(URL(string: "http://localhost:3000"), tabID: tabID)
+        browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
         browser.address = "localhost:4000"
         var destinations: [URL] = []
         browser.submit { destinations.append($0) }

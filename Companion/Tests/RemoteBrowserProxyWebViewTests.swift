@@ -303,7 +303,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
 
     /// Keeps process/bootstrap latency outside the deadline for the actual remote navigation.
     private func startRemoteFixture(_ browser: NativeRemoteBrowser, endpoint: RemoteBrowserProxyEndpoint,
-                                    url: URL, anchor: URL? = nil, tabID: UUID = UUID(),
+                                    url: URL, anchor: URL? = nil, scopeID: UUID = UUID(),
                                     beforeBootstrapCompletion: (() async throws -> Void)? = nil) async throws {
         var components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         components.path = BrowserHTTPFixture.bootstrapPath
@@ -311,7 +311,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         components.fragment = nil
         let bootstrap = try XCTUnwrap(components.url)
         try await BrowserFixtureStartup().run(limit: .seconds(45)) {
-            try await browser.start(endpoint, url: bootstrap, anchor: anchor, tabID: tabID, dataStore: .nonPersistent())
+            try await browser.start(endpoint, url: bootstrap, anchor: anchor, scopeID: scopeID, dataStore: .nonPersistent())
             try await beforeBootstrapCompletion?()
             while (browser.webView?.title != BrowserHTTPFixture.bootstrapTitle || browser.webView?.isLoading == true),
                   browser.error == nil {
@@ -677,7 +677,6 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         await bridge.configure()
         let endpoint = try await bridge.endpoint()
         let browser = NativeRemoteBrowser()
-        let tabID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/"))
         try await browser.start(endpoint, url: url, dataStore: .nonPersistent())
@@ -729,10 +728,10 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         await bridge.configure(destinationPort: remotePort)
         let endpoint = try await bridge.endpoint()
         let browser = NativeRemoteBrowser()
-        let tabID = UUID()
+        let scopeID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://\(lan):\(directPort)/page"))
-        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, tabID: tabID)
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, scopeID: scopeID)
         let deadline = Date().addingTimeInterval(15)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
@@ -740,7 +739,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let destinations = await bridge.destinations()
         XCTAssertEqual(browser.webView?.title, "Remote fixture", "error=\(browser.error ?? "none"); destinations=\(destinations)")
         XCTAssertTrue(destinations.contains(browser.virtualHost), "destinations=\(destinations)")
-        XCTAssertEqual(browser.virtualHost, "\(tabID.uuidString.lowercased()).myterm-local.invalid")
+        XCTAssertEqual(browser.virtualHost, NativeRemoteBrowser.virtualLabel(scopeID: scopeID, host: lan) + ".myterm-local.invalid")
         XCTAssertEqual(direct.connections, 0, "The LAN address must never be contacted directly")
         XCTAssertEqual(browser.address, "http://\(lan):\(directPort)/page")
         browser.stop()
@@ -760,10 +759,10 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         await bridge.configure(destinationPort: remotePort)
         let endpoint = try await bridge.endpoint()
         let browser = NativeRemoteBrowser()
-        let tabID = UUID()
+        let scopeID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page?a=1#frag"))
-        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, tabID: tabID)
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, scopeID: scopeID)
         let deadline = Date().addingTimeInterval(15)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
@@ -794,10 +793,10 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         await bridge.configure(destinationPort: remotePort)
         let endpoint = try await bridge.endpoint()
         let browser = NativeRemoteBrowser()
-        let tabID = UUID()
+        let scopeID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page"))
-        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, tabID: tabID)
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, scopeID: scopeID)
         let deadline = Date().addingTimeInterval(15)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))

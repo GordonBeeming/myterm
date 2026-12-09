@@ -69,27 +69,6 @@ final class CompanionLoopbackForwarderTests: XCTestCase {
         XCTAssertEqual(output, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
     }
 
-    func testUpgradeRequestSwitchesToPassthroughOnSwitchingProtocols() throws {
-        var rewriter = rewriter()
-        let upgrade = "GET /ws HTTP/1.1\r\nHost: \(virtualHost):3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
-        let head = text(try rewriter.rewriteClientBytes(Data(upgrade.utf8)))
-        XCTAssertTrue(head.contains("Host: localhost:3000\r\n"))
-        XCTAssertFalse(rewriter.isPassthrough, "Passthrough waits for the server's answer")
-        try rewriter.serverBytes(Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".utf8))
-        XCTAssertTrue(rewriter.isPassthrough)
-        let frame = "Host: \(virtualHost)\r\n\r\n"
-        XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data(frame.utf8))), frame)
-    }
-
-    func testDeclinedUpgradeResumesRewriting() throws {
-        var rewriter = rewriter()
-        _ = try rewriter.rewriteClientBytes(Data("GET / HTTP/1.1\r\nHost: \(virtualHost):3000\r\nUpgrade: h2c\r\n\r\n".utf8))
-        try rewriter.serverBytes(Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8))
-        XCTAssertFalse(rewriter.isPassthrough)
-        let next = text(try rewriter.rewriteClientBytes(Data("GET /b HTTP/1.1\r\nHost: \(virtualHost):3000\r\n\r\n".utf8)))
-        XCTAssertEqual(next, "GET /b HTTP/1.1\r\nHost: localhost:3000\r\n\r\n")
-    }
-
     func testOversizedHeadIsRejected() {
         var rewriter = rewriter()
         let filler = String(repeating: "a", count: 70 * 1_024)
@@ -125,7 +104,157 @@ final class CompanionLoopbackForwarderTests: XCTestCase {
         }
     }
 
+    // MARK: Response side, upgrades and pipelining
+
+    private let get = { (host: String) in "GET / HTTP/1.1\r\nHost: \(host):3000\r\n\r\n" }
+
+    private func serve(_ rewriter: inout LoopbackHTTPRewriter, _ response: String) throws -> String {
+        text(try rewriter.rewriteServerBytes(Data(response.utf8)).toClient)
+    }
+
+    func testUpgradeBuffersClientBytesUntilSwitchingProtocols() throws {
+        var rewriter = rewriter()
+        let upgrade = "GET /ws HTTP/1.1\r\nHost: \(virtualHost):3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        let head = text(try rewriter.rewriteClientBytes(Data(upgrade.utf8)))
+        XCTAssertTrue(head.contains("Host: localhost:3000\r\n"))
+        let early = "early-frame"
+        XCTAssertEqual(try rewriter.rewriteClientBytes(Data(early.utf8)), Data(), "Held until the server answers")
+        XCTAssertFalse(rewriter.isPassthrough)
+        let result = try rewriter.rewriteServerBytes(Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nserver-frame".utf8))
+        XCTAssertEqual(text(result.toUpstream), early, "Held bytes are flushed raw")
+        XCTAssertEqual(text(result.toClient), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nserver-frame")
+        XCTAssertTrue(rewriter.isPassthrough)
+        let frame = "Host: \(virtualHost)\r\n\r\n"
+        XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data(frame.utf8))), frame)
+        XCTAssertEqual(text(try rewriter.rewriteServerBytes(Data("raw".utf8)).toClient), "raw")
+    }
+
+    func testDeclinedUpgradeRewritesThePipelinedRequest() throws {
+        var rewriter = rewriter()
+        let upgrade = "GET / HTTP/1.1\r\nHost: \(virtualHost):3000\r\nUpgrade: h2c\r\n\r\n"
+        let pipelined = "GET /b HTTP/1.1\r\nHost: \(virtualHost):3000\r\nOrigin: http://\(virtualHost):3000\r\n\r\n"
+        let forwarded = text(try rewriter.rewriteClientBytes(Data((upgrade + pipelined).utf8)))
+        XCTAssertEqual(forwarded, "GET / HTTP/1.1\r\nHost: localhost:3000\r\nUpgrade: h2c\r\n\r\n")
+        let result = try rewriter.rewriteServerBytes(Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8))
+        XCTAssertEqual(text(result.toUpstream), "GET /b HTTP/1.1\r\nHost: localhost:3000\r\nOrigin: http://localhost:3000\r\n\r\n")
+        XCTAssertFalse(rewriter.isPassthrough)
+        let later = text(try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8)))
+        XCTAssertEqual(later, "GET / HTTP/1.1\r\nHost: localhost:3000\r\n\r\n")
+    }
+
+    func testHeldUpgradeBytesAreBounded() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data("GET / HTTP/1.1\r\nHost: \(virtualHost)\r\nUpgrade: websocket\r\n\r\n".utf8))
+        XCTAssertThrowsError(try rewriter.rewriteClientBytes(Data(count: 65 * 1_024))) {
+            XCTAssertEqual($0 as? LoopbackHTTPRewriter.Failure, .headTooLarge)
+        }
+    }
+
+    func testResponseHeadersAreMappedBackToTheVirtualHost() throws {
+        // The page at :3000 calls the API on :5000, so the browser's Origin keeps its own port.
+        var rewriter = rewriter(port: 5000)
+        _ = try rewriter.rewriteClientBytes(Data("GET /api HTTP/1.1\r\nHost: \(virtualHost):5000\r\nOrigin: http://\(virtualHost):3000\r\n\r\n".utf8))
+        let response = "HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\n"
+            + "Set-Cookie: a=b; Domain=localhost; Path=/\r\nSet-Cookie: c=d; domain=.LOCALHOST; HttpOnly\r\n"
+            + "Set-Cookie: e=f; Domain=example.com\r\nLocation: http://localhost:5000/next?x=1\r\nContent-Length: 2\r\n\r\nok"
+        let expected = "HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: http://\(virtualHost):3000\r\n"
+            + "Set-Cookie: a=b; Path=/\r\nSet-Cookie: c=d; HttpOnly\r\n"
+            + "Set-Cookie: e=f; Domain=example.com\r\nLocation: http://\(virtualHost):5000/next?x=1\r\nContent-Length: 2\r\n\r\nok"
+        XCTAssertEqual(try serve(&rewriter, response), expected)
+    }
+
+    func testForeignLocationAndOriginAreLeftAlone() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8))
+        let response = "HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nAccess-Control-Allow-Origin: *\r\n"
+            + "Set-Cookie: a=b\r\nContent-Length: 0\r\n\r\n"
+        XCTAssertEqual(try serve(&rewriter, response), response)
+    }
+
+    func testHeadThenGetKeepAliveFramesResponsesByRequest() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data(("HEAD /a HTTP/1.1\r\nHost: \(virtualHost):3000\r\n\r\n" + get(virtualHost)).utf8))
+        // The HEAD answer advertises a length it never sends; reading a body there would swallow the next head.
+        let first = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"
+        let second = "HTTP/1.1 200 OK\r\nLocation: http://localhost:3000/x\r\nContent-Length: 2\r\n\r\nok"
+        let output = try serve(&rewriter, first + second)
+        XCTAssertEqual(output, first + "HTTP/1.1 200 OK\r\nLocation: http://\(virtualHost):3000/x\r\nContent-Length: 2\r\n\r\nok")
+    }
+
+    func testInformationalAnswerDoesNotConsumeTheRequest() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data("POST / HTTP/1.1\r\nHost: \(virtualHost):3000\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello".utf8))
+        let output = try serve(&rewriter, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nLocation: http://localhost:3000/new\r\nContent-Length: 0\r\n\r\n")
+        XCTAssertEqual(output, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nLocation: http://\(virtualHost):3000/new\r\nContent-Length: 0\r\n\r\n")
+        _ = try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8))
+        XCTAssertEqual(try serve(&rewriter, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    func testNoBodyStatusesAndChunkedResponsesKeepFraming() throws {
+        var rewriter = rewriter()
+        for _ in 0..<3 { _ = try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8)) }
+        let response = "HTTP/1.1 204 No Content\r\n\r\n"
+            + "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n0\r\nX-T: 1\r\n\r\n"
+            + "HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\nLocation: http://localhost:3000/c\r\n\r\n"
+        let expected = "HTTP/1.1 204 No Content\r\n\r\n"
+            + "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n0\r\nX-T: 1\r\n\r\n"
+            + "HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\nLocation: http://\(virtualHost):3000/c\r\n\r\n"
+        var output = ""
+        for byte in Data(response.utf8) { output += text(try rewriter.rewriteServerBytes(Data([byte])).toClient) }
+        XCTAssertEqual(output, expected)
+    }
+
+    func testResponseWithoutLengthPassesThroughUntilClose() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8))
+        let body = "Location: http://localhost:3000/ is just text here\r\n\r\n"
+        let response = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + body
+        XCTAssertEqual(try serve(&rewriter, response), response)
+    }
+
+    func testResponseWithoutARequestIsRejected() {
+        var rewriter = rewriter()
+        XCTAssertThrowsError(try rewriter.rewriteServerBytes(Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8)))
+    }
+
+    func testOversizedResponseHeadIsRejected() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data(get(virtualHost).utf8))
+        let response = "HTTP/1.1 200 OK\r\nX-Fill: \(String(repeating: "a", count: 70 * 1_024))\r\n\r\n"
+        XCTAssertThrowsError(try rewriter.rewriteServerBytes(Data(response.utf8))) {
+            XCTAssertEqual($0 as? LoopbackHTTPRewriter.Failure, .headTooLarge)
+        }
+    }
+
+    func testAddressAnchorRewritesBothDirectionsToThePaneHost() throws {
+        let local = "abc.myterm-local.invalid"
+        var rewriter = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "192.168.1.20", port: 8080)
+        let request = "GET / HTTP/1.1\r\nHost: \(local):8080\r\nOrigin: http://\(local):8080\r\n\r\n"
+        XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data(request.utf8))),
+                       "GET / HTTP/1.1\r\nHost: 192.168.1.20:8080\r\nOrigin: http://192.168.1.20:8080\r\n\r\n")
+        XCTAssertEqual(try serve(&rewriter, "HTTP/1.1 302 Found\r\nLocation: http://192.168.1.20:8080/a\r\nContent-Length: 0\r\n\r\n"),
+                       "HTTP/1.1 302 Found\r\nLocation: http://\(local):8080/a\r\nContent-Length: 0\r\n\r\n")
+        var port80 = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "nas.lan", port: 80)
+        XCTAssertEqual(text(try port80.rewriteClientBytes(Data("GET / HTTP/1.1\r\nHost: \(local)\r\n\r\n".utf8))),
+                       "GET / HTTP/1.1\r\nHost: nas.lan\r\n\r\n")
+    }
+
+    func testIPv6PaneHostIsBracketed() throws {
+        let local = "abc.myterm-loopback.invalid"
+        var rewriter = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "[::1]", port: 8080)
+        XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data("GET / HTTP/1.1\r\nHost: \(local):8080\r\nOrigin: http://\(local):3000\r\n\r\n".utf8))),
+                       "GET / HTTP/1.1\r\nHost: [::1]:8080\r\nOrigin: http://[::1]:3000\r\n\r\n")
+        XCTAssertEqual(try serve(&rewriter, "HTTP/1.1 302 Found\r\nLocation: http://[::1]:8080/a\r\nSet-Cookie: a=b; Domain=::1\r\nContent-Length: 0\r\n\r\n"),
+                       "HTTP/1.1 302 Found\r\nLocation: http://\(local):8080/a\r\nSet-Cookie: a=b\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    // MARK: Virtual host and forwarder
+
     private let tabID = UUID(uuidString: "0b2f3c6e-6a5d-4d3e-9c1a-2f0f5f7a9b11") ?? UUID()
+
+    private func anchor(_ text: String) throws -> NativeBrowserDestinationPolicy.LocalAnchor {
+        NativeBrowserDestinationPolicy(lookup: { _ in [] }, interfaces: { [] }).anchor(for: try XCTUnwrap(URL(string: text)))
+    }
 
     private func assertRefused(_ forwarder: CompanionLoopbackForwarder, _ host: String,
                                file: StaticString = #filePath, line: UInt = #line) async {
@@ -138,72 +267,64 @@ final class CompanionLoopbackForwarderTests: XCTestCase {
         }
     }
 
-    func testOnlyTheTabIDNameIsAccepted() async throws {
-        let forwarder = CompanionLoopbackForwarder(routeLabel: "test", tabID: tabID)
-        try await forwarder.registerVirtualHost(virtualHost)
-        try await forwarder.registerVirtualHost(virtualHost.uppercased())
-        // A restarted phone proxy presents the same name again.
-        try await forwarder.registerVirtualHost(virtualHost)
-        for invalid in [UUID().uuidString.lowercased() + "." + CompanionLoopbackForwarder.hostSuffix,
-                        "localhost", "x.myterm-artifact.invalid"] {
-            await assertRefused(forwarder, invalid)
+    /// Shared with the Companion so both sides derive the same name.
+    func testVirtualHostLabelVector() throws {
+        let tab = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        XCTAssertEqual(CompanionLoopbackForwarder.virtualHost(scopeID: tab, anchor: try anchor("http://localhost:3000/")),
+                       "1a961ffa086b03a4a16a88aa08a57295.myterm-loopback.invalid")
+        XCTAssertEqual(CompanionLoopbackForwarder.virtualHost(scopeID: tab, anchor: try anchor("http://LOCALHOST./")),
+                       "1a961ffa086b03a4a16a88aa08a57295.myterm-loopback.invalid", "Canonical host ignores case and trailing dots")
+    }
+
+    func testVirtualHostDiffersPerHostAndTabAndSuffixFollowsAnchorClass() throws {
+        let other = UUID()
+        let names = [
+            CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://localhost/")),
+            CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://app.localhost/")),
+            CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://127.0.0.2/")),
+            CompanionLoopbackForwarder.virtualHost(scopeID: other, anchor: try anchor("http://localhost/")),
+        ]
+        XCTAssertEqual(Set(names.compactMap { $0?.split(separator: ".").first }).count, 4)
+        XCTAssertTrue(try XCTUnwrap(names[2]).hasSuffix(".myterm-loopback.invalid"))
+        let lan = try XCTUnwrap(CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://192.168.1.20/")))
+        XCTAssertTrue(lan.hasSuffix(".myterm-local.invalid"))
+        XCTAssertTrue(lan.hasSuffix(".myterm-local.invalid") && !lan.hasSuffix(".myterm-loopback.invalid"))
+        XCTAssertNil(CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: .none))
+    }
+
+    func testMakeAndStrictRegistration() async throws {
+        XCTAssertNil(CompanionLoopbackForwarder.make(anchor: .none, scopeID: tabID, routeLabel: "t"))
+        XCTAssertNil(CompanionLoopbackForwarder.make(anchor: try anchor("http://nas.lan/"), scopeID: tabID, routeLabel: "t"))
+        let loopback = try XCTUnwrap(CompanionLoopbackForwarder.make(anchor: try anchor("http://localhost:3000/"), scopeID: tabID, routeLabel: "t"))
+        let name = try XCTUnwrap(CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://localhost/")))
+        try await loopback.registerVirtualHost(name)
+        try await loopback.registerVirtualHost(name.uppercased())
+        let otherHost = try XCTUnwrap(CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://app.localhost/")))
+        let otherTab = try XCTUnwrap(CompanionLoopbackForwarder.virtualHost(scopeID: UUID(), anchor: try anchor("http://localhost/")))
+        let wrongSuffix = name.replacingOccurrences(of: CompanionLoopbackForwarder.hostSuffix, with: CompanionLoopbackForwarder.localHostSuffix)
+        for invalid in [otherHost, otherTab, wrongSuffix, "localhost", "x.myterm-artifact.invalid"] {
+            await assertRefused(loopback, invalid)
         }
-        await forwarder.close()
+        let lan = try XCTUnwrap(CompanionLoopbackForwarder.make(anchor: try anchor("http://192.168.1.20:8080/"), scopeID: tabID, routeLabel: "t"))
+        await assertRefused(lan, name)
+        try await lan.registerVirtualHost(try XCTUnwrap(CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://192.168.1.20/"))))
+        await loopback.close()
+        await lan.close()
     }
 
-    func testLoopbackAndLocalSuffixesAreNotInterchangeable() async throws {
-        let loopback = CompanionLoopbackForwarder(routeLabel: "test", tabID: tabID)
-        let local = CompanionLoopbackForwarder(routeLabel: "test", tabID: tabID, target: .addresses(["192.168.1.20"]),
-                                               authorityHost: "192.168.1.20")
-        let localName = virtualHost.replacingOccurrences(of: CompanionLoopbackForwarder.hostSuffix,
-                                                         with: CompanionLoopbackForwarder.localHostSuffix)
-        await assertRefused(loopback, localName)
-        await assertRefused(local, virtualHost)
-        try await local.registerVirtualHost(localName)
-    }
-
-    func testMakeBuildsForwardersFromAnchors() throws {
-        let url = try XCTUnwrap(URL(string: "http://192.168.1.20:8080/"))
-        XCTAssertNil(CompanionLoopbackForwarder.make(anchor: .none, url: url, tabID: tabID, routeLabel: "t"))
-        XCTAssertNotNil(CompanionLoopbackForwarder.make(anchor: .loopback, url: url, tabID: tabID, routeLabel: "t"))
-        XCTAssertNotNil(CompanionLoopbackForwarder.make(anchor: .address([Data([192, 168, 1, 20])]), url: url,
-                                                        tabID: tabID, routeLabel: "t"))
-        XCTAssertNil(CompanionLoopbackForwarder.make(anchor: .address([]), url: url, tabID: tabID, routeLabel: "t"))
-    }
-
-    func testAddressAnchorRewritesHostToThePaneHost() throws {
-        let local = "\(tabID.uuidString.lowercased()).myterm-local.invalid"
-        var rewriter = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "192.168.1.20", port: 8080)
-        let request = "GET / HTTP/1.1\r\nHost: \(local):8080\r\nOrigin: http://\(local):8080\r\n\r\n"
-        XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data(request.utf8))),
-                       "GET / HTTP/1.1\r\nHost: 192.168.1.20:8080\r\nOrigin: http://192.168.1.20:8080\r\n\r\n")
-        var port80 = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "nas.lan", port: 80)
-        XCTAssertEqual(text(try port80.rewriteClientBytes(Data("GET / HTTP/1.1\r\nHost: \(local)\r\n\r\n".utf8))),
-                       "GET / HTTP/1.1\r\nHost: nas.lan\r\n\r\n")
-    }
-
-    func testIPv6PaneHostIsBracketed() throws {
-        let url = try XCTUnwrap(URL(string: "http://[fd00::20]:8080/"))
-        let pinned = NativeBrowserDestinationPolicy.addressTexts([Data([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20])])
-        XCTAssertEqual(pinned, ["fd00::20"])
-        XCTAssertNotNil(CompanionLoopbackForwarder.make(anchor: .address([Data([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20])]),
-                                                        url: url, tabID: tabID, routeLabel: "t"))
-        let local = "\(tabID.uuidString.lowercased()).myterm-local.invalid"
-        var rewriter = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "[fd00::20]", port: 8080)
-        XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data("GET / HTTP/1.1\r\nHost: \(local):8080\r\n\r\n".utf8))),
-                       "GET / HTTP/1.1\r\nHost: [fd00::20]:8080\r\n\r\n")
-    }
-
-    func testSocketLevelForwardingPresentsLocalhostToTheServer() async throws {
+    func testSocketLevelForwardingPresentsThePaneHostAndMapsTheAnswerBack() async throws {
         let server = try HostEchoServer()
         defer { server.stop() }
-        let forwarder = CompanionLoopbackForwarder(routeLabel: "test", tabID: tabID)
+        let forwarder = try XCTUnwrap(CompanionLoopbackForwarder.make(anchor: try anchor("http://localhost:3000/"), scopeID: tabID, routeLabel: "test"))
+        let name = try XCTUnwrap(CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://localhost/")))
+        try await forwarder.registerVirtualHost(name)
         let endpoint = try await forwarder.endpoint(port: server.port)
         XCTAssertEqual(endpoint.0, "127.0.0.1")
 
-        let request = "GET / HTTP/1.1\r\nHost: \(virtualHost):\(server.port)\r\nConnection: close\r\n\r\n"
+        let request = "GET / HTTP/1.1\r\nHost: \(name):\(server.port)\r\nConnection: close\r\n\r\n"
         let response = try await Task.detached { try Self.exchange(port: endpoint.1, request: request) }.value
         XCTAssertTrue(response.contains("seen-host=localhost:\(server.port)"), response)
+        XCTAssertTrue(response.contains("Location: http://\(name):\(server.port)/next"), response)
         await forwarder.close()
     }
 
@@ -285,7 +406,7 @@ private final class HostEchoServer: @unchecked Sendable {
             .first { $0.lowercased().hasPrefix("host:") }
             .map { $0.dropFirst(5).trimmingCharacters(in: .whitespaces) } ?? "none"
         let body = "seen-host=\(host)"
-        let response = Array("HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)
+        let response = Array("HTTP/1.1 200 OK\r\nLocation: http://\(host)/next\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)
         _ = Darwin.send(client, response, response.count, 0)
     }
 }

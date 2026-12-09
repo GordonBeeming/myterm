@@ -1601,11 +1601,6 @@ final class CompanionHostModel {
         if let existing = peer.browserSessions.native[route], existing.sourceURL != url || existing.allowsLocalFileJavaScript != scriptPermission {
             peer.browserSessions.closeNative(route: route)
         }
-        // Resolved before the session exists so the await can't interleave inside the creation
-        // block; the anchor is pinned from the pane's own URL, never from anything the phone sent.
-        let anchor: NativeBrowserDestinationPolicy.LocalAnchor = peer.browserSessions.native[route] == nil
-            && parameters.action == .open && !url.isFileURL
-            ? await NativeBrowserDestinationPolicy().anchor(for: url) : .none
         if peer.browserSessions.native[route] == nil {
             guard parameters.action == .open else {
                 if parameters.action == .data { send(.browserTunnel(metadata, .init(streamID: parameters.streamID, action: .close)), to: peer) }
@@ -1628,8 +1623,12 @@ final class CompanionHostModel {
                 return
             }
             let artifact = url.isFileURL ? CompanionBrowserArtifactServer(artifact: try CompanionBrowserArtifact(selectedFile: url, allowsJavaScript: scriptPermission)) : nil
+            // Pure parsing of the pane's own URL: nothing here awaits, so the peer's message queue never blocks.
+            let anchor = url.isFileURL ? NativeBrowserDestinationPolicy.LocalAnchor.none : NativeBrowserDestinationPolicy().anchor(for: url)
+            // Tabs sharing a profile share one cookie jar, so they must share a virtual name per host.
+            let scopeID = (try? appModel?.companionBrowserProfile(route: route))?.persistentStoreID ?? route.tabID
             let loopback = CompanionLoopbackForwarder.make(
-                anchor: anchor, url: url, tabID: route.tabID, routeLabel: "\(route.workspaceID.uuidString)/\(route.tabID.uuidString)")
+                anchor: anchor, scopeID: scopeID, routeLabel: "\(route.workspaceID.uuidString)/\(route.tabID.uuidString)")
             let tunnel = RemoteBrowserHostTunnel(send: { [weak self, weak peer] parameters in
                 guard let self, let peer else { throw RemoteError.disconnected }
                 try await self.sendBrowserTunnel(parameters, metadata: metadata, peer: peer)
