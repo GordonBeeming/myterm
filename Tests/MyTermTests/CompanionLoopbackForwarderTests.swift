@@ -239,6 +239,20 @@ final class CompanionLoopbackForwarderTests: XCTestCase {
                        "GET / HTTP/1.1\r\nHost: nas.lan\r\n\r\n")
     }
 
+    func testInformationalAnswersDoNotEndTheUpgradeWait() throws {
+        var rewriter = rewriter()
+        _ = try rewriter.rewriteClientBytes(Data("GET /ws HTTP/1.1\r\nHost: \(virtualHost):3000\r\nUpgrade: websocket\r\n\r\n".utf8))
+        XCTAssertEqual(try rewriter.rewriteClientBytes(Data("held".utf8)), Data())
+        let early = try rewriter.rewriteServerBytes(Data("HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n".utf8))
+        XCTAssertEqual(early.toUpstream, Data(), "A 1xx other than 101 must not release or re-run the held bytes")
+        XCTAssertFalse(rewriter.isPassthrough)
+        XCTAssertEqual(try rewriter.rewriteClientBytes(Data("more".utf8)), Data(), "Still holding")
+        let switched = try rewriter.rewriteServerBytes(Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".utf8))
+        XCTAssertEqual(text(switched.toUpstream), "heldmore")
+        XCTAssertTrue(rewriter.isPassthrough)
+        XCTAssertEqual(text(try rewriter.rewriteClientBytes(Data("frame".utf8))), "frame")
+    }
+
     func testIPv6PaneHostIsBracketed() throws {
         let local = "abc.myterm-loopback.invalid"
         var rewriter = LoopbackHTTPRewriter(virtualHost: local, authorityHost: "[::1]", port: 8080)
@@ -310,6 +324,31 @@ final class CompanionLoopbackForwarderTests: XCTestCase {
         try await lan.registerVirtualHost(try XCTUnwrap(CompanionLoopbackForwarder.virtualHost(scopeID: tabID, anchor: try anchor("http://192.168.1.20/"))))
         await loopback.close()
         await lan.close()
+    }
+
+    func testFactoryForwarderUsesTheBracketedIPv6PaneHost() throws {
+        let anchor = try anchor("http://[fd00::20]:8080/")
+        let forwarder = try XCTUnwrap(CompanionLoopbackForwarder.make(anchor: anchor, scopeID: tabID, routeLabel: "t"))
+        XCTAssertEqual(forwarder.authorityHost, "[fd00::20]")
+    }
+
+    func testIdleListenersAreRetiredBeforeTheBoundRefuses() async throws {
+        func forwarder(grace: Duration) throws -> CompanionLoopbackForwarder {
+            CompanionLoopbackForwarder(routeLabel: "t", virtualHost: "a.myterm-loopback.invalid",
+                                       candidates: ["127.0.0.1"], authorityHost: "localhost", idleGrace: grace)
+        }
+        let recent = try forwarder(grace: .seconds(60))
+        for port in 1...16 { _ = try await recent.endpoint(port: UInt16(port)) }
+        do {
+            _ = try await recent.endpoint(port: 17)
+            XCTFail("The bound was not enforced for listeners still in their grace period")
+        } catch CompanionLoopbackForwarder.ForwarderError.tooManyListeners { }
+        await recent.close()
+
+        let idle = try forwarder(grace: .zero)
+        for port in 1...16 { _ = try await idle.endpoint(port: UInt16(port)) }
+        for port in 17...20 { _ = try await idle.endpoint(port: UInt16(port)) }
+        await idle.close()
     }
 
     func testSocketLevelForwardingPresentsThePaneHostAndMapsTheAnswerBack() async throws {

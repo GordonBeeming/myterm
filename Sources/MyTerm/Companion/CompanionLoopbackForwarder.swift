@@ -51,20 +51,24 @@ actor CompanionLoopbackForwarder {
 
     private let routeLabel: String
     private let candidates: [String]
-    private let authorityHost: String
+    nonisolated let authorityHost: String
+    private let idleGrace: Duration
     private let listenerFactory: @Sendable (NWParameters) async throws -> NWListener
     private let virtualHost: String
-    private var listeners: [UInt16: (listener: NWListener, localPort: UInt16)] = [:]
+    private var listeners: [UInt16: (listener: NWListener, localPort: UInt16, lastUsed: ContinuousClock.Instant)] = [:]
     private var starting: [UInt16: Task<UInt16, Error>] = [:]
-    private var connections: [UUID: LoopbackConnection] = [:]
+    private var connections: [UUID: (connection: LoopbackConnection, port: UInt16)] = [:]
     private var closed = false
 
+    /// `idleGrace` keeps a just-handed-out listener alive long enough for the tunnel to connect to it.
     init(routeLabel: String, virtualHost: String, candidates: [String], authorityHost: String,
+         idleGrace: Duration = .seconds(10),
          listenerFactory: @escaping @Sendable (NWParameters) async throws -> NWListener = { try NWListener(using: $0) }) {
         self.routeLabel = routeLabel
         self.virtualHost = virtualHost.lowercased()
         self.candidates = candidates
         self.authorityHost = authorityHost
+        self.idleGrace = idleGrace
         self.listenerFactory = listenerFactory
     }
 
@@ -76,10 +80,14 @@ actor CompanionLoopbackForwarder {
     /// The local endpoint that forwards to `port` on the pane's host.
     func endpoint(port: UInt16) async throws -> (String, UInt16) {
         guard !closed, port > 0 else { throw ForwarderError.forbidden }
-        if let existing = listeners[port] { return ("127.0.0.1", existing.localPort) }
+        if let existing = listeners[port] {
+            listeners[port]?.lastUsed = .now
+            return ("127.0.0.1", existing.localPort)
+        }
         let task: Task<UInt16, Error>
         if let pending = starting[port] { task = pending }
         else {
+            if listeners.count + starting.count >= Self.maxListeners { retireIdleListeners() }
             guard listeners.count + starting.count < Self.maxListeners else { throw ForwarderError.tooManyListeners }
             task = Task { try await self.startListener(targetPort: port) }
             starting[port] = task
@@ -89,8 +97,20 @@ actor CompanionLoopbackForwarder {
             guard !closed else { throw CancellationError() }
             return ("127.0.0.1", local)
         } catch {
-            starting[port] = nil
+            // A newer attempt may already hold this slot; only release our own reservation.
+            if starting[port] == task { starting[port] = nil }
             throw error
+        }
+    }
+
+    /// Frees slots held by listeners nothing is using, so the bound counts ports in use rather than
+    /// every port ever visited.
+    private func retireIdleListeners() {
+        let active = Set(connections.values.map(\.port))
+        let now = ContinuousClock.now
+        for (port, entry) in listeners where !active.contains(port) && now - entry.lastUsed >= idleGrace {
+            entry.listener.cancel()
+            listeners[port] = nil
         }
     }
 
@@ -131,7 +151,7 @@ actor CompanionLoopbackForwarder {
             throw error
         }
         guard !closed else { listener.cancel(); throw CancellationError() }
-        listeners[targetPort] = (listener, localPort)
+        listeners[targetPort] = (listener, localPort, .now)
         starting[targetPort] = nil
         return localPort
     }
@@ -149,12 +169,13 @@ actor CompanionLoopbackForwarder {
             targetPort: targetPort,
             routeLabel: routeLabel,
             onClose: { [weak self] in Task { await self?.forget(id) } })
-        connections[id] = pair
+        connections[id] = (pair, targetPort)
+        listeners[targetPort]?.lastUsed = .now
         pair.start()
     }
 
     private func forget(_ id: UUID) {
-        connections.removeValue(forKey: id)
+        if let port = connections.removeValue(forKey: id)?.port { listeners[port]?.lastUsed = .now }
     }
 
     func close() {
@@ -163,7 +184,7 @@ actor CompanionLoopbackForwarder {
         starting.removeAll()
         for entry in listeners.values { entry.listener.cancel() }
         listeners.removeAll()
-        for connection in connections.values { connection.cancel() }
+        for entry in connections.values { entry.connection.cancel() }
         connections.removeAll()
     }
 }

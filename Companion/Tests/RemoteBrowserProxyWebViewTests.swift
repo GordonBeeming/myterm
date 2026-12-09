@@ -717,7 +717,9 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
     /// WebKit exempts private LAN addresses from proxies as it does loopback, so a tab opened on a LAN
     /// address reaches the Mac through the local virtual host and never connects directly.
     func testAddressAnchoredTabLoadsThroughVirtualHostNotDirectly() async throws {
-        let lan = try XCTUnwrap(Self.lanIPv4(), "No non-loopback IPv4 address on this machine")
+        guard let lan = Self.lanIPv4() else {
+            throw XCTSkip("This host has no non-loopback IPv4 address to bind the LAN fixture on")
+        }
         let direct = try BrowserHTTPFixture()
         let directPort = try await direct.start()
         defer { direct.stop() }

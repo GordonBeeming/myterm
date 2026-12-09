@@ -58,10 +58,9 @@ final class NativeBrowserDestinationPolicyTests: XCTestCase {
     }
 
     private func assertRefused(_ policy: NativeBrowserDestinationPolicy, host: String, port: UInt16 = 3000,
-                               anchor: NativeBrowserDestinationPolicy.LocalAnchor,
                                file: StaticString = #filePath, line: UInt = #line) async {
         do {
-            _ = try await policy.resolve(host: host, port: port, anchor: anchor)
+            _ = try await policy.resolve(host: host, port: port)
             XCTFail("\(host) accepted", file: file, line: line)
         } catch NativeBrowserDestinationPolicy.Rejection.prohibitedAddress {
         } catch {
@@ -111,57 +110,21 @@ final class NativeBrowserDestinationPolicyTests: XCTestCase {
         XCTAssertNil(try anchor("http://nas.lan/").authorityHost)
     }
 
-    func testPublicAnchorStillRefusesEveryLocalDestination() async {
+    func testPublicPaneStillRefusesEveryLocalDestination() async {
         let policy = policy(answers: ["rebind.example": ["192.168.1.20"]])
         for host in ["localhost", "127.0.0.1", "192.168.1.20", "rebind.example"] {
-            await assertRefused(policy, host: host, anchor: .none)
+            await assertRefused(policy, host: host)
         }
         let local = NativeBrowserDestinationPolicy(lookup: { _ in ["127.0.0.1"] }, interfaces: { [] })
-        await assertRefused(local, host: "localhost", anchor: .none)
+        await assertRefused(local, host: "localhost")
     }
 
-    func testLiteralAnchorAllowsItsAddressOnAnyPort() async throws {
-        let policy = policy(answers: ["nas.lan": ["192.168.1.20"]])
-        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.literal(host: "192.168.1.20", address: bytes("192.168.1.20"))
-        for port: UInt16 in [80, 3000, 65_535] {
-            let literal = try await policy.resolve(host: "192.168.1.20", port: port, anchor: anchor)
-            XCTAssertEqual(literal.0, "192.168.1.20")
-            XCTAssertEqual(literal.1, port)
+    func testLocalAnchorNeverWidensTheTunnelsRawResolve() async {
+        // A pane on a local host reaches that host only through the HTTP forwarder; a raw destination
+        // for the same host, on any port, is still refused.
+        let policy = policy(answers: ["nas.lan": ["192.168.1.20"], "app.localhost": ["127.0.0.1"]])
+        for host in ["192.168.1.20", "nas.lan", "127.0.0.1", "127.0.0.2", "::1", "localhost", "app.localhost"] {
+            await assertRefused(policy, host: host)
         }
-        let named = try await policy.resolve(host: "nas.lan", port: 9000, anchor: anchor)
-        XCTAssertEqual(named.0, "192.168.1.20", "A name must resolve to the pinned numeric address")
-    }
-
-    func testLiteralAnchorRefusesOtherHostsAndMixedAnswers() async {
-        let policy = policy(answers: [
-            "mixed.example": ["192.168.1.20", "8.8.8.8"],
-            "twin.lan": ["192.168.1.20", "192.168.1.21"],
-        ])
-        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.literal(host: "192.168.1.20", address: bytes("192.168.1.20"))
-        for host in ["192.168.1.21", "mixed.example", "twin.lan", "127.0.0.1", "10.0.0.1"] {
-            await assertRefused(policy, host: host, anchor: anchor)
-        }
-    }
-
-    func testLiteralLoopbackAnchorIsExactlyThatAddress() async throws {
-        let policy = policy()
-        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.literal(host: "127.0.0.2", address: bytes("127.0.0.2"))
-        let allowed = try await policy.resolve(host: "127.0.0.2", port: 4000, anchor: anchor)
-        XCTAssertEqual(allowed.0, "127.0.0.2")
-        await assertRefused(policy, host: "127.0.0.1", anchor: anchor)
-        await assertRefused(policy, host: "::1", anchor: anchor)
-    }
-
-    func testLoopbackNameAnchorRefusesPrivateAddresses() async throws {
-        let policy = policy()
-        let anchor = NativeBrowserDestinationPolicy.LocalAnchor.loopbackName(host: "localhost")
-        for host in ["192.168.1.20", "10.0.0.1", "169.254.169.254"] {
-            await assertRefused(policy, host: host, anchor: anchor)
-        }
-        let allowed = try await policy.resolve(host: "127.0.0.1", port: 5173, anchor: anchor)
-        XCTAssertEqual(allowed.0, "127.0.0.1")
-        XCTAssertEqual(allowed.1, 5173)
-        let v6 = try await policy.resolve(host: "::1", port: 5173, anchor: anchor)
-        XCTAssertEqual(v6.0, "::1")
     }
 }

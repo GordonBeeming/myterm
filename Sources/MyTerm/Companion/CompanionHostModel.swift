@@ -1644,7 +1644,7 @@ final class CompanionHostModel {
                     try await loopback.registerVirtualHost(host)
                     return try await loopback.endpoint(port: port)
                 }
-                return try await NativeBrowserDestinationPolicy().resolve(host: host, port: port, anchor: anchor)
+                return try await NativeBrowserDestinationPolicy().resolve(host: host, port: port)
             })
             peer.browserSessions.native[route] = .init(tunnel: tunnel, artifact: artifact, loopback: loopback, sourceURL: url, allowsLocalFileJavaScript: scriptPermission)
         }

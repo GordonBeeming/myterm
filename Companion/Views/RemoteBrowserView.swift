@@ -271,6 +271,12 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         return Self.normalizedHost(host) == anchorHost
     }
 
+    /// Any local host, or this tab's own virtual name.
+    private func isLocalDestination(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return host == virtualHost || Self.hostKind(host) != .name
+    }
+
     private func load(_ url: URL) {
         guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return }
         guard checkHost(url) else { return }
@@ -335,7 +341,14 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if action.targetFrame == nil, let url = action.request.url { load(url) }
+        guard action.targetFrame == nil, let url = action.request.url else { return nil }
+        // A new-window load is always a GET, so a form post to a local host would silently become a
+        // different request.
+        if action.request.httpMethod?.uppercased() != "GET", isLocalDestination(url) {
+            error = Self.localFormCopy
+            return nil
+        }
+        load(url)
         return nil
     }
 

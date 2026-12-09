@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 @testable import MyTermCompanion
 
@@ -196,5 +197,40 @@ final class RemoteBrowserTests: XCTestCase {
         browser.submit { destinations.append($0) }
         XCTAssertEqual(destinations.map(\.absoluteString), ["http://localhost:4000"])
         XCTAssertNil(browser.error)
+    }
+
+    private final class StubNavigationAction: WKNavigationAction {
+        private let stubbedRequest: URLRequest
+        init(_ request: URLRequest) { stubbedRequest = request; super.init() }
+        override var request: URLRequest { stubbedRequest }
+        override var targetFrame: WKFrameInfo? { nil }
+    }
+
+    private func newWindow(_ browser: NativeRemoteBrowser, _ method: String, _ url: String) throws -> WKWebView? {
+        var request = URLRequest(url: try XCTUnwrap(URL(string: url)))
+        request.httpMethod = method
+        return browser.webView(WKWebView(), createWebViewWith: WKWebViewConfiguration(),
+                               for: StubNavigationAction(request), windowFeatures: WKWindowFeatures())
+    }
+
+    func testNewWindowFormPostsToLocalHostsAreRefusedNotLoadedAsGets() throws {
+        let browser = NativeRemoteBrowser()
+        browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
+        for url in ["http://localhost:3000/login", "http://\(browser.virtualHost):3000/login", "http://192.168.1.20/x"] {
+            browser.error = nil
+            XCTAssertNil(try newWindow(browser, "POST", url))
+            XCTAssertEqual(browser.error, NativeRemoteBrowser.localFormCopy, url)
+        }
+    }
+
+    func testNewWindowGetsAndNonLocalPostsKeepTheirBehaviour() throws {
+        let browser = NativeRemoteBrowser()
+        browser.setAnchor(URL(string: "http://localhost:3000"), scopeID: scopeID)
+        browser.error = nil
+        XCTAssertNil(try newWindow(browser, "POST", "https://example.com/form"))
+        XCTAssertNotEqual(browser.error, NativeRemoteBrowser.localFormCopy)
+        browser.error = nil
+        XCTAssertNil(try newWindow(browser, "GET", "http://localhost:3000/page"))
+        XCTAssertNotEqual(browser.error, NativeRemoteBrowser.localFormCopy)
     }
 }

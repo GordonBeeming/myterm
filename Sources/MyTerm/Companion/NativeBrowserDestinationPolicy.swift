@@ -80,17 +80,14 @@ struct NativeBrowserDestinationPolicy: Sendable {
         return host
     }
 
+    /// Public destinations only. A local anchor never widens this: local access goes through the
+    /// loopback forwarder, which frames and rewrites HTTP, never through a raw TCP stream.
     func resolve(host: String, port: UInt16) async throws -> (String, UInt16) {
-        try await resolve(host: host, port: port, anchor: .none)
-    }
-
-    func resolve(host: String, port: UInt16, anchor: LocalAnchor) async throws -> (String, UInt16) {
         guard port > 0, !host.isEmpty, host.utf8.count <= 253,
               !host.contains("%"), !host.contains("\0") else { throw Rejection.invalidHost }
         let answers = try await lookup(host)
         try Task.checkCancellation()
         guard !answers.isEmpty, answers.count <= 64 else { throw Rejection.resolutionFailed }
-        if Self.anchorPermits(anchor, answers: answers) { return (answers[0], port) }
         let local = Set(try interfaces().compactMap(Self.addressBytes))
         // Reject mixed answers too: selecting a public answer from a private/public set makes
         // policy depend on resolver ordering and permits rebinding during subsequent connects.
@@ -102,25 +99,6 @@ struct NativeBrowserDestinationPolicy: Sendable {
         // Returning the numeric address pins this socket to the answer that was checked.
         // NWConnection must never receive the original hostname for a second DNS lookup.
         return (answers[0], port)
-    }
-
-    /// Every answer has to sit inside the anchor, so a name that also resolves elsewhere can't
-    /// smuggle a second destination past the check.
-    private static func anchorPermits(_ anchor: LocalAnchor, answers: [String]) -> Bool {
-        switch anchor {
-        case .none:
-            return false
-        case .loopbackName:
-            return answers.allSatisfy { answer in
-                guard !answer.contains("%"), let bytes = addressBytes(answer) else { return false }
-                return isLoopback(bytes)
-            }
-        case .literal(_, let allowed):
-            return answers.allSatisfy { answer in
-                guard let bytes = addressBytes(answer.components(separatedBy: "%")[0]) else { return false }
-                return bytes == allowed
-            }
-        }
     }
 
     static func isLoopback(_ bytes: Data) -> Bool {
