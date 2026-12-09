@@ -70,15 +70,21 @@ final class MyTermBrowserRoutingTests: XCTestCase {
         XCTAssertTrue(staged.hasPrefix(runtime.path))
         XCTAssertEqual(try String(contentsOfFile: staged + "/hooks/register.js", encoding: .utf8), "contents of hooks/register.js")
         XCTAssertTrue(FileManager.default.fileExists(atPath: staged + "/.claude-plugin/plugin.json"))
+        XCTAssertEqual(environment["CLAUDE_CODE_PLUGIN_DIR_WATCH"], "0", "the staged mod is not watched for edits")
 
         let fresh = try MyTermBrowserLauncher.preparedEnvironment(
             executableURL: executable, baseEnvironment: ["PATH": "/usr/bin"], runtimeDirectory: runtime)
         XCTAssertEqual(fresh["CLAUDE_CODE_PLUGIN_DIRS"], staged)
 
+        let watching = try MyTermBrowserLauncher.preparedEnvironment(
+            executableURL: executable, baseEnvironment: ["CLAUDE_CODE_PLUGIN_DIR_WATCH": "1"], runtimeDirectory: runtime)
+        XCTAssertEqual(watching["CLAUDE_CODE_PLUGIN_DIR_WATCH"], "1", "a value the user set reaches the pane")
+
         let bare = try MyTermBrowserLauncher.preparedEnvironment(
             executableURL: root.appendingPathComponent("none/myterm-browser"), baseEnvironment: [:],
             runtimeDirectory: runtime)
         XCTAssertNil(bare["CLAUDE_CODE_PLUGIN_DIRS"])
+        XCTAssertNil(bare["CLAUDE_CODE_PLUGIN_DIR_WATCH"], "with no mod staged, Claude's watch is left alone")
     }
 
     private func makeModResources(in root: URL, omitting omitted: String? = nil) throws -> URL {

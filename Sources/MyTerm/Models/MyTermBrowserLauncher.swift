@@ -20,6 +20,11 @@ enum MyTermBrowserLauncher {
     /// through a symlink or copied under another name is still recognised as one.
     static let bashEnvironmentShimMarker = "# MyTerm BASH_ENV shim"
     static let claudePluginDirectoriesEnvironmentKey = "CLAUDE_CODE_PLUGIN_DIRS"
+    /// Claude watches a plugin folder named in `CLAUDE_CODE_PLUGIN_DIRS` for edits, and while it
+    /// watches one it prints each skipped hook in the transcript. The staged mod never changes in
+    /// place, and a higher-tier plugin such as an organization's security plugin skips some of its
+    /// hooks on every turn, so MyTerm turns the watch off. The lines still reach Claude's debug log.
+    static let claudePluginWatchEnvironmentKey = "CLAUDE_CODE_PLUGIN_DIR_WATCH"
     static let claudeActivityModName = "myterm-claude-activity"
     /// The files that make up the Claude activity mod. Claude writes type declarations beside
     /// a mod it loads, so only these are copied and the signed bundle stays untouched.
@@ -113,6 +118,9 @@ enum MyTermBrowserLauncher {
         if let claudeActivityDirectory {
             environment[claudePluginDirectoriesEnvironmentKey] = claudePluginDirectories(
                 existing: inheritedPluginDirectories, adding: claudeActivityDirectory)
+            // A pane does not inherit this process's environment, so a value the user set, to
+            // keep developing their own plugins live, is carried over here.
+            environment[claudePluginWatchEnvironmentKey] = baseEnvironment[claudePluginWatchEnvironmentKey] ?? "0"
         } else if let inheritedPluginDirectories {
             // Staging failed, so a copy a parent MyTerm staged must not stand in for the one this
             // pane rejected. An empty value is how an override says no plugin directories.
