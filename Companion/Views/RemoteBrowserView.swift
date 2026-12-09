@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import MyTermCore
 import MyTermRemote
@@ -16,6 +17,13 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     var back = false
     var forward = false
     private(set) var artifactHost = UUID().uuidString.lowercased() + ".myterm-artifact.invalid"
+    /// WebKit sends loopback and private IP addresses straight to the phone, bypassing the proxy,
+    /// so a local tab reaches the Mac through this name instead. The Mac maps it back to the tab's
+    /// own host. Derived from the tab and host rather than random per start: the phone's proxy can
+    /// restart while the Mac keeps the tab's session, and the Mac only accepts the name it derives
+    /// the same way.
+    private(set) var virtualHost = ""
+    private(set) var anchor: Anchor = .publicHost
     private var sourceFile: URL?
     private var observations: [NSKeyValueObservation] = []
 
@@ -23,13 +31,64 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// for the tab to close. Debounced by the view that owns this browser.
     var onNavigationCommitted: (() -> Void)?
 
+    /// Which local network the tab's own Mac page lives on. A tab can only ever reach that one host.
+    enum Anchor: Equatable {
+        case publicHost
+        case loopback(host: String)
+        case address(host: String)
+
+        var host: String? {
+            switch self {
+            case .publicHost: nil
+            case .loopback(let host), .address(let host): host
+            }
+        }
+    }
+
+    enum HostKind: Equatable { case name, loopback, address }
+
+    static let publicTabCopy = "Open localhost or IP addresses from a Mac browser pane first."
+    static let httpsLoopbackCopy = "HTTPS localhost isn't supported from Companion; use http."
+    static let httpsLocalCopy = "HTTPS local addresses aren't supported from Companion; use http."
+    static let localFormCopy = "Companion can't submit this form to a local address."
+
+    /// The first 32 hex characters of SHA-256 over "<scope>|<host>", where the scope is the browser
+    /// profile's store ID, or the tab ID when the tab has none. Tabs sharing a profile then share one
+    /// origin and one cookie set per host, and each host is its own origin. The Mac computes the same
+    /// label.
+    static func virtualHost(for anchor: Anchor, scopeID: UUID) -> String {
+        switch anchor {
+        case .publicHost: ""
+        case .address(let host): virtualLabel(scopeID: scopeID, host: host) + ".myterm-local.invalid"
+        case .loopback(let host): virtualLabel(scopeID: scopeID, host: host) + ".myterm-loopback.invalid"
+        }
+    }
+
+    static func virtualLabel(scopeID: UUID, host: String) -> String {
+        let input = Data("\(scopeID.uuidString.lowercased())|\(normalizedHost(host))".utf8)
+        return String(SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined().prefix(32))
+    }
+
+    func setAnchor(_ url: URL?, scopeID: UUID) {
+        anchor = Self.anchor(for: url)
+        virtualHost = Self.virtualHost(for: anchor, scopeID: scopeID)
+    }
+
+    /// How this tab's cookies translate between the phone's virtual domain and the Mac's real one.
+    var cookieMapper: BrowserCookieDomainMapper {
+        BrowserCookieDomainMapper(anchorHost: anchor.host, virtualHost: anchor.host == nil ? nil : virtualHost)
+    }
+
     func start(
         _ endpoint: RemoteBrowserProxyEndpoint,
         url: URL?,
         sourceFile: URL? = nil,
+        anchor anchorURL: URL? = nil,
+        scopeID: UUID = UUID(),
         dataStore: WKWebsiteDataStore
     ) async throws {
         self.sourceFile = sourceFile
+        setAnchor(anchorURL, scopeID: scopeID)
         artifactHost = UUID().uuidString.lowercased() + ".myterm-artifact.invalid"
         guard let port = NWEndpoint.Port(rawValue: endpoint.port) else { throw RemoteError.invalidMessage }
         let proxyEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
@@ -88,7 +147,7 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         }, view.observe(\.canGoForward) { [weak self] view, _ in
             Task { @MainActor in if self?.webView === view { self?.forward = view.canGoForward } }
         }, view.observe(\.url) { [weak self] view, _ in
-            Task { @MainActor in if self?.webView === view { self?.address = view.url?.absoluteString ?? "" } }
+            Task { @MainActor in if self?.webView === view { self?.address = self?.displayURL(view.url)?.absoluteString ?? "" } }
         }]
         webView = view
         if let url {
@@ -96,6 +155,60 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             address = destination.absoluteString
             load(destination)
         }
+    }
+
+    nonisolated static func normalizedHost(_ host: String) -> String {
+        let dots = CharacterSet(charactersIn: ".")
+        var value = host.lowercased().trimmingCharacters(in: dots)
+        if value.hasPrefix("["), value.hasSuffix("]") {
+            value = String(value.dropFirst().dropLast()).trimmingCharacters(in: dots)
+        }
+        return value
+    }
+
+    nonisolated static func hostKind(_ host: String) -> HostKind {
+        let value = normalizedHost(host)
+        if value == "localhost" || value.hasSuffix(".localhost") { return .loopback }
+        if value.contains(":") {
+            // Parsed rather than compared as text, so every spelling of ::1 is loopback.
+            var address = in6_addr()
+            guard value.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1 else { return .address }
+            let isLoopback = withUnsafeBytes(of: &address) { bytes in
+                bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+            }
+            return isLoopback ? .loopback : .address
+        }
+        var address = in_addr()
+        guard value.withCString({ inet_aton($0, &address) }) == 1 else { return .name }
+        // Any 127.x.x.x address is the device itself, whatever spelling inet_aton accepted.
+        return UInt32(bigEndian: address.s_addr) >> 24 == 127 ? .loopback : .address
+    }
+
+    static func anchor(for url: URL?) -> Anchor {
+        guard let url, !url.isFileURL, let host = url.host else { return .publicHost }
+        let value = normalizedHost(host)
+        switch hostKind(value) {
+        case .name: return .publicHost
+        case .loopback: return .loopback(host: value)
+        case .address: return .address(host: value)
+        }
+    }
+
+    /// The same Mac page under the name WebKit will proxy, keeping port, path, query and fragment.
+    /// Nil when the URL can't be carried over.
+    static func virtualURL(_ url: URL, virtualHost: String) -> URL? {
+        guard url.scheme?.lowercased() == "http",
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        components.host = virtualHost
+        return components.url
+    }
+
+    /// Maps the virtual name back to the tab's own host.
+    func displayURL(_ url: URL?) -> URL? {
+        guard let url, let host = anchor.host, url.host == virtualHost,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        components.host = host.contains(":") ? "[" + host + "]" : host
+        return components.url ?? url
     }
 
     static func remoteURL(_ url: URL, source: URL? = nil, artifactHost: String) -> URL {
@@ -113,10 +226,8 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     static func blocksAddress(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else { return false }
-        if host == "localhost" || host.hasSuffix(".localhost") || host.contains(":") { return true }
-        var address = in_addr()
-        return host.withCString { inet_aton($0, &address) == 1 }
+        guard let host = url.host else { return false }
+        return hostKind(host) != .name
     }
 
     static func addressURL(_ value: String) -> URL? {
@@ -129,7 +240,13 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func submit(connect: (URL) -> Void = { _ in }) {
-        guard let url = Self.addressURL(address) else { error = "Enter an HTTP or HTTPS address."; return }
+        guard var url = Self.addressURL(address) else { error = "Enter an HTTP or HTTPS address."; return }
+        // A bare "localhost:3000" defaults to https, which a Mac dev server almost never speaks.
+        if !address.contains("://"), anchor.host != nil, Self.blocksAddress(url),
+           var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.scheme = "http"
+            url = components.url ?? url
+        }
         guard checkHost(url) else { return }
         if webView == nil {
             error = nil
@@ -140,17 +257,66 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func checkHost(_ url: URL) -> Bool {
-        guard Self.blocksAddress(url) else { return true }
-        error = "Companion can’t open localhost or IP addresses."
+        guard let host = url.host, Self.hostKind(host) != .name else { return true }
+        switch anchor {
+        case .publicHost:
+            error = Self.publicTabCopy
+        case .loopback(let anchorHost), .address(let anchorHost):
+            // Exactly the pane's own host, any port: 127.0.0.1 is not localhost to this tab.
+            guard Self.normalizedHost(host) == anchorHost else {
+                error = "This tab can only reach \(anchorHost)."
+                return false
+            }
+            if url.scheme?.lowercased() == "http" { return true }
+            if case .loopback = anchor { error = Self.httpsLoopbackCopy } else { error = Self.httpsLocalCopy }
+        }
         return false
     }
 
+    /// True for the tab's own local host, which must be rewritten before WebKit sees it.
+    private func routesThroughVirtualHost(_ url: URL) -> Bool {
+        guard let host = url.host, let anchorHost = anchor.host else { return false }
+        return Self.normalizedHost(host) == anchorHost
+    }
+
+    /// Any local host, or this tab's own virtual name.
+    private func isLocalDestination(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return host == virtualHost || Self.hostKind(host) != .name
+    }
+
     private func load(_ url: URL) {
-        guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return }
-        guard checkHost(url) else { return }
+        if let request = loadRequest(for: url) { webView?.load(request) }
+    }
+
+    /// Checks the address and builds what WebKit should load, with a local host under its virtual
+    /// name. Sets the error and returns nil when the tab may not load it.
+    private func loadRequest(for url: URL) -> URLRequest? {
+        guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return nil }
+        guard checkHost(url) else { return nil }
         error = nil
+        var destination = url
+        if routesThroughVirtualHost(url) {
+            guard let rewritten = Self.virtualURL(url, virtualHost: virtualHost) else {
+                error = Self.httpsLoopbackCopy
+                return nil
+            }
+            destination = rewritten
+        }
         address = url.absoluteString
-        webView?.load(URLRequest(url: url))
+        return URLRequest(url: destination)
+    }
+
+    /// What a new-window navigation (target=_blank, window.open) should load in this web view. A
+    /// new-window load is always a GET, so a form post to a local host would silently become a
+    /// different request and is refused instead. Nil means nothing is loaded.
+    func newWindowRequest(_ request: URLRequest, hasTargetFrame: Bool) -> URLRequest? {
+        guard !hasTargetFrame, let url = request.url else { return nil }
+        if request.httpMethod?.uppercased() != "GET", isLocalDestination(url) {
+            error = Self.localFormCopy
+            return nil
+        }
+        return loadRequest(for: url)
     }
 
     func stop() {
@@ -176,6 +342,21 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.cancel)
             return
         }
+        if routesThroughVirtualHost(url) {
+            // Navigating the web view in place would send it to the phone's own loopback, so the
+            // request is cancelled and reissued under the virtual name.
+            if action.targetFrame?.isMainFrame == false {
+                decisionHandler(.cancel)
+                return
+            }
+            if action.request.httpMethod?.uppercased() != "GET" {
+                error = Self.localFormCopy
+            } else {
+                load(url)
+            }
+            decisionHandler(.cancel)
+            return
+        }
         guard checkHost(url) else {
             decisionHandler(.cancel)
             return
@@ -186,7 +367,9 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if action.targetFrame == nil, let url = action.request.url { load(url) }
+        if let request = newWindowRequest(action.request, hasTargetFrame: action.targetFrame != nil) {
+            self.webView?.load(request)
+        }
         return nil
     }
 
@@ -257,6 +440,7 @@ struct RemoteBrowserView: View {
             return
         }
         let capturedURL = webView.url
+        let capturedAddress = native.displayURL(capturedURL)
         var selected = ""
         do {
             selected = (try await webView.evaluateJavaScript("String(window.getSelection() || '').slice(0, 16000)")) as? String ?? ""
@@ -268,7 +452,7 @@ struct RemoteBrowserView: View {
             native.error = "The page changed while capturing. Capture it again."
             return
         }
-        guard let sourceURL = Self.captureSourceURL(capturedURL, source: route.url,
+        guard let sourceURL = Self.captureSourceURL(capturedAddress, source: route.url,
                                                      artifactHost: native.artifactHost) else {
             native.error = "The current page URL could not be captured safely. Reload the page and capture it again."
             return
@@ -374,7 +558,8 @@ struct RemoteBrowserView: View {
         store: WKWebsiteDataStore
     ) async {
         let jar = CompanionBrowserCookies(dataStore: store)
-        let local = await jar.all()
+        let mapper = native.cookieMapper
+        let local = mapper.macCookies(await jar.all())
         let pull = await scene.pullBrowserCookies(route, profileStoreID: profileStoreID)
         let stores = scene.browserProfileStores
 
@@ -382,20 +567,25 @@ struct RemoteBrowserView: View {
             // A truncated pull cannot say what the Mac no longer has, so nothing is deleted and the
             // baseline is left alone. Applying what did arrive is still safe, since that only adds,
             // and the next session reconciles properly.
-            await jar.apply(pull.cookies)
+            await jar.apply(mapper.phoneCookies(pull.cookies))
             await DiagnosticsLog.shared.record(
                 category: "browser", "cookie pull incomplete",
                 detail: "applied=\(pull.cookies.count) without reconciling")
             return
         }
 
+        // Also drops anything on a reserved domain, which the Mac should never send.
+        let remote = mapper.macCookies(pull.cookies)
         let plan = BrowserCookieReconciler.plan(
-            local: local, remote: pull.cookies, baseline: stores.baseline(identifier: identifier))
+            local: local, remote: remote,
+            baseline: mapper.inScope(baseline: stores.baseline(identifier: identifier)))
 
-        await jar.remove(plan.deleteLocally)
-        await jar.apply(plan.applyLocally)
+        await jar.remove(mapper.phoneKeys(plan.deleteLocally))
+        await jar.apply(mapper.phoneCookies(plan.applyLocally))
         syncedCookies = plan.synced
-        stores.setBaseline(plan.baseline, identifier: identifier)
+        stores.setBaseline(
+            mapper.merged(baseline: plan.baseline, keeping: stores.baseline(identifier: identifier)),
+            identifier: identifier)
 
         if !plan.push.isEmpty {
             await scene.pushBrowserCookies(
@@ -422,9 +612,11 @@ struct RemoteBrowserView: View {
               let profileStoreID = scene.browserProfileStoreID(route),
               let store = scene.browserProfileStores.store(identifier: identifier) else { return }
         let stores = scene.browserProfileStores
-        let current = await CompanionBrowserCookies(dataStore: store).all()
+        let mapper = native.cookieMapper
+        let current = mapper.macCookies(await CompanionBrowserCookies(dataStore: store).all())
         let outcome = BrowserCookieReconciler.push(
-            current: current, synced: syncedCookies, baseline: stores.baseline(identifier: identifier))
+            current: current, synced: syncedCookies,
+            baseline: mapper.inScope(baseline: stores.baseline(identifier: identifier)))
         guard !outcome.changed.isEmpty || !outcome.removed.isEmpty else { return }
 
         let accepted = await scene.pushBrowserCookies(
@@ -433,7 +625,9 @@ struct RemoteBrowserView: View {
         // Only record the new agreed state if the Mac took the lot; a partial push retries in full.
         guard accepted == outcome.changed.count else { return }
         syncedCookies = Set(current)
-        stores.setBaseline(Set(current.map(\.sortKey)), identifier: identifier)
+        stores.setBaseline(
+            mapper.merged(baseline: Set(current.map(\.sortKey)), keeping: stores.baseline(identifier: identifier)),
+            identifier: identifier)
     }
 
     private func releaseStore() {
@@ -484,7 +678,9 @@ struct RemoteBrowserView: View {
     static func captureSourceURL(_ url: URL?, source: URL?, artifactHost: String) -> URL? {
         guard let resolved = sourceURL(url, source: source, artifactHost: artifactHost) else { return nil }
         let host = resolved.host?.lowercased() ?? ""
-        guard host != "myterm-artifact.invalid", !host.hasSuffix(".myterm-artifact.invalid") else { return nil }
+        guard host != "myterm-artifact.invalid", !host.hasSuffix(".myterm-artifact.invalid"),
+              host != "myterm-loopback.invalid", !host.hasSuffix(".myterm-loopback.invalid"),
+              host != "myterm-local.invalid", !host.hasSuffix(".myterm-local.invalid") else { return nil }
         return resolved
     }
 
@@ -517,6 +713,7 @@ struct RemoteBrowserView: View {
         if let previousOwner { await scene.closeBrowserProxy(route, owner: previousOwner) }
         guard generation == token, !Task.isCancelled else { return }
         let destination = replacementURL ?? route.url
+        native.setAnchor(route.url, scopeID: scene.browserProfileStoreID(route) ?? route.tabID)
         if let destination, !native.checkHost(destination) {
             // Acquiring the shared profile would displace a working tab in another window.
             native.address = destination.absoluteString
@@ -556,7 +753,8 @@ struct RemoteBrowserView: View {
             }
             native.onNavigationCommitted = { schedulePush() }
             try await native.start(endpoint, url: destination,
-                                   sourceFile: route.url, dataStore: store)
+                                   sourceFile: route.url, anchor: route.url, scopeID: scene.browserProfileStoreID(route) ?? route.tabID,
+                                   dataStore: store)
         } catch is CancellationError { return }
         catch {
             guard generation == token else { return }

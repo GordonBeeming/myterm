@@ -28,6 +28,60 @@ struct NativeBrowserDestinationPolicy: Sendable {
         self.interfaces = interfaces
     }
 
+    /// The one local host a tunnel may reach, taken from the Mac pane's own URL. The phone can't
+    /// change that URL, so this is the only place local access is granted. Only forms that need no
+    /// DNS qualify: a lookup here would block the peer's message queue and a public name could
+    /// rebind to a local address before the grant is made.
+    enum LocalAnchor: Sendable, Equatable {
+        case none
+        /// `localhost` or `*.localhost`; `host` is canonical (lowercased, no trailing dot).
+        case loopbackName(host: String)
+        /// An IP literal, public ones included, pinned to exactly that address.
+        case literal(host: String, address: Data)
+
+        /// The pane's own host, canonical.
+        var host: String? {
+            switch self {
+            case .none: return nil
+            case .loopbackName(let host), .literal(let host, _): return host
+            }
+        }
+
+        /// Loopback anchors use the loopback virtual suffix, every other IP the local one.
+        var isLoopback: Bool {
+            switch self {
+            case .none: return false
+            case .loopbackName: return true
+            case .literal(_, let address): return NativeBrowserDestinationPolicy.isLoopback(address)
+            }
+        }
+
+        /// The host as an HTTP authority: IPv6 literals in brackets.
+        var authorityHost: String? {
+            guard let host else { return nil }
+            return host.contains(":") ? "[\(host)]" : host
+        }
+    }
+
+    func anchor(for url: URL) -> LocalAnchor {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = Self.canonicalHost(url.host) else { return .none }
+        if host == "localhost" || host.hasSuffix(".localhost") { return .loopbackName(host: host) }
+        if let literal = Self.literalBytes(host) { return .literal(host: host, address: literal) }
+        return .none
+    }
+
+    /// Lowercased, brackets and trailing dots removed. Both sides of the virtual-host label use this.
+    static func canonicalHost(_ host: String?) -> String? {
+        guard var host = host?.lowercased() else { return nil }
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, host.utf8.count <= 253, !host.contains("\0") else { return nil }
+        return host
+    }
+
+    /// Public destinations only. A local anchor never widens this: local access goes through the
+    /// loopback forwarder, which frames and rewrites HTTP, never through a raw TCP stream.
     func resolve(host: String, port: UInt16) async throws -> (String, UInt16) {
         guard port > 0, !host.isEmpty, host.utf8.count <= 253,
               !host.contains("%"), !host.contains("\0") else { throw Rejection.invalidHost }
@@ -45,6 +99,28 @@ struct NativeBrowserDestinationPolicy: Sendable {
         // Returning the numeric address pins this socket to the answer that was checked.
         // NWConnection must never receive the original hostname for a second DNS lookup.
         return (answers[0], port)
+    }
+
+    static func isLoopback(_ bytes: Data) -> Bool {
+        if bytes.count == 4 { return bytes[bytes.startIndex] == 127 }
+        guard bytes.count == 16 else { return false }
+        return bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[bytes.startIndex + 15] == 1
+    }
+
+    /// Parses every IPv4 spelling `inet_aton` accepts (`127.1`, `0x7f.0.0.1`, `2130706433`) and IPv6.
+    private static func literalBytes(_ host: String) -> Data? {
+        var v4 = in_addr()
+        if inet_aton(host, &v4) == 1 { return withUnsafeBytes(of: v4) { Data($0) } }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 { return withUnsafeBytes(of: v6) { Data($0) } }
+        return nil
+    }
+
+    static func numericText(_ bytes: Data) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let family = bytes.count == 4 ? AF_INET : AF_INET6
+        let converted = bytes.withUnsafeBytes { inet_ntop(family, $0.baseAddress, &buffer, socklen_t(buffer.count)) != nil }
+        return converted ? String(cString: buffer) : ""
     }
 
     static func isPublic(_ text: String) -> Bool {

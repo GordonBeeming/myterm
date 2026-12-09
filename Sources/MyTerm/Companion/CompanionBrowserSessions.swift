@@ -68,13 +68,14 @@ final class CompanionBrowserSessions {
         var openingStreams: Set<UUID> = []
         let tunnel: RemoteBrowserHostTunnel
         let artifact: CompanionBrowserArtifactServer?
+        let loopback: CompanionLoopbackForwarder?
         let sourceURL: URL
         let allowsLocalFileJavaScript: Bool
     }
     var native: [CompanionBrowserRoute: Native] = [:]
     func closeNative(route: CompanionBrowserRoute) {
         if let entry = native.removeValue(forKey: route) {
-            Task { await entry.tunnel.closeAll(); await entry.artifact?.close() }
+            Task { await entry.tunnel.closeAll(); await entry.artifact?.close(); await entry.loopback?.close() }
         }
     }
 

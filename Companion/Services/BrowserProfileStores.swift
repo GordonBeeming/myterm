@@ -285,3 +285,110 @@ final class BrowserProfileStores {
         ))
     }
 }
+
+/// Translates one tab's cookies between the phone's virtual domain and the Mac's real host.
+///
+/// A local tab loads its pages from a name WebKit will proxy, so the phone stores that tab's cookies
+/// under it. The Mac knows them under the pane's real host, so every cookie crossing the link is
+/// renamed on the way, and the baseline and deletion keys stay in the Mac's form. Domains reserved for
+/// virtual hosts never cross the link in either direction, and neither does a cookie on a local host
+/// other than this tab's own, so one tab can't push or delete another tab's cookies.
+///
+/// The baseline is shared by every tab on a profile, so it can hold keys this tab can't see. Those
+/// are out of scope: they are left out of planning, so their absence is never read as a deletion,
+/// and kept when the new baseline is written.
+struct BrowserCookieDomainMapper: Equatable {
+    static let reservedSuffixes = [".myterm-loopback.invalid", ".myterm-local.invalid", ".myterm-artifact.invalid"]
+
+    /// The pane's own host, as the Mac knows it. Nil for a tab on a public site.
+    let anchorHost: String?
+    /// This tab's virtual domain on the phone. Nil for a tab on a public site.
+    let virtualHost: String?
+
+    private static func normalized(_ domain: String) -> String {
+        domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
+    private static func isReserved(_ domain: String) -> Bool {
+        let value = normalized(domain)
+        return reservedSuffixes.contains { value.hasSuffix($0) }
+    }
+
+    /// Reserved for another virtual host, or a local host that isn't this tab's own: something this
+    /// tab's phone jar can never use and must never act on.
+    private func isOutOfScope(_ domain: String) -> Bool {
+        if Self.isReserved(domain) { return true }
+        let value = Self.normalized(domain)
+        return NativeRemoteBrowser.hostKind(value) != .name && value != anchorHost
+    }
+
+    /// A cookie's domain on the Mac side: this tab's virtual domain becomes the real host, keeping
+    /// a leading dot. The dot decides whether subdomains share the cookie, and it is part of the
+    /// cookie's key, so dropping it would delete one cookie and create another.
+    /// Nil when the domain is out of scope for this tab.
+    private func macDomain(_ domain: String) -> String? {
+        if let virtualHost, let anchorHost, Self.normalized(domain) == virtualHost {
+            return (domain.hasPrefix(".") ? "." : "") + anchorHost
+        }
+        return isOutOfScope(domain) ? nil : domain
+    }
+
+    /// A cookie's domain on the phone side: the real host becomes this tab's virtual domain, with the
+    /// same leading dot.
+    private func phoneDomain(_ domain: String) -> String? {
+        if let anchorHost, let virtualHost, Self.normalized(domain) == anchorHost {
+            return (domain.hasPrefix(".") ? "." : "") + virtualHost
+        }
+        return isOutOfScope(domain) ? nil : domain
+    }
+
+    /// A cookie that can't be rebuilt after renaming (an over-long domain) is dropped, as an
+    /// unreadable cookie already is when the jar is read.
+    private func rebuilt(_ cookie: RemoteBrowserCookie, domain: String) -> RemoteBrowserCookie? {
+        guard domain != cookie.domain else { return cookie }
+        return try? RemoteBrowserCookie(
+            name: cookie.name, value: cookie.value, domain: domain, path: cookie.path,
+            expiresAt: cookie.expiresAt, isSecure: cookie.isSecure, isHTTPOnly: cookie.isHTTPOnly,
+            sameSite: cookie.sameSite)
+    }
+
+    /// Phone jar to Mac: what this device may push, and what reconciliation may compare or delete.
+    func macCookies(_ cookies: [RemoteBrowserCookie]) -> [RemoteBrowserCookie] {
+        cookies.compactMap { cookie in macDomain(cookie.domain).flatMap { rebuilt(cookie, domain: $0) } }
+    }
+
+    /// Mac cookies to what the phone's jar should hold.
+    func phoneCookies(_ cookies: [RemoteBrowserCookie]) -> [RemoteBrowserCookie] {
+        cookies.compactMap { cookie in phoneDomain(cookie.domain).flatMap { rebuilt(cookie, domain: $0) } }
+    }
+
+    /// Mac-form deletion keys to the phone's keys. Keys on a reserved domain are dropped.
+    func phoneKeys(_ keys: [RemoteBrowserCookieKey]) -> [RemoteBrowserCookieKey] {
+        keys.compactMap { key in
+            guard let domain = phoneDomain(key.domain) else { return nil }
+            return try? RemoteBrowserCookieKey(domain: domain, path: key.path, name: key.name)
+        }
+    }
+
+    /// Phone-form keys to the Mac's keys. Keys on another tab's reserved domain are dropped.
+    func macKeys(_ keys: [RemoteBrowserCookieKey]) -> [RemoteBrowserCookieKey] {
+        keys.compactMap { key in
+            guard let domain = macDomain(key.domain) else { return nil }
+            return try? RemoteBrowserCookieKey(domain: domain, path: key.path, name: key.name)
+        }
+    }
+
+    private func domain(ofSortKey sortKey: String) -> String {
+        sortKey.components(separatedBy: "\u{1F}").first ?? sortKey
+    }
+
+    /// The baseline keys this tab may plan against.
+    func inScope(baseline: Set<String>) -> Set<String> {
+        baseline.filter { !isOutOfScope(domain(ofSortKey: $0)) }
+    }
+
+    /// The baseline to store after a sync: what this tab planned, plus the keys it couldn't see.
+    func merged(baseline planned: Set<String>, keeping old: Set<String>) -> Set<String> {
+        planned.union(old.filter { isOutOfScope(domain(ofSortKey: $0)) })
+    }
+}
