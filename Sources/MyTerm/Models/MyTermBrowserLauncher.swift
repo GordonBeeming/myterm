@@ -253,7 +253,15 @@ enum MyTermBrowserLauncher {
         guard (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
             throw ClaudeActivityStagingError.unsafeDestination(url.path, reason: "is owned by another user")
         }
-        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        try setPermissions(0o700, of: url, current: attributes)
+    }
+
+    /// Sets the mode only when it differs. A chmod to the same mode still updates the entry's
+    /// change time, and every running Claude watches the staged mod, so a needless one makes each
+    /// of them reload it and print a "hooks.json changed" line whenever a pane opens.
+    private static func setPermissions(_ mode: Int, of url: URL, current attributes: [FileAttributeKey: Any]) throws {
+        guard (attributes[.posixPermissions] as? NSNumber)?.intValue != mode else { return }
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
     }
 
     /// Leaves `url` holding exactly `data` as a 0600 file this user owns. A different file, or a
@@ -264,7 +272,7 @@ enum MyTermBrowserLauncher {
            attributes[.type] as? FileAttributeType == .typeRegular,
            (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
            (try? Data(contentsOf: url)) == data {
-            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try setPermissions(0o600, of: url, current: attributes)
             return
         }
         let update = url.deletingLastPathComponent().appendingPathComponent(".update-\(UUID().uuidString)")
