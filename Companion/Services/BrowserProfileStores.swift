@@ -322,17 +322,23 @@ struct BrowserCookieDomainMapper: Equatable {
         return NativeRemoteBrowser.hostKind(value) != .name && value != anchorHost
     }
 
-    /// A cookie's domain on the Mac side: this tab's virtual domain becomes the real host.
+    /// A cookie's domain on the Mac side: this tab's virtual domain becomes the real host, keeping
+    /// a leading dot. The dot decides whether subdomains share the cookie, and it is part of the
+    /// cookie's key, so dropping it would delete one cookie and create another.
     /// Nil when the domain is out of scope for this tab.
     private func macDomain(_ domain: String) -> String? {
-        if let virtualHost, let anchorHost, Self.normalized(domain) == virtualHost { return anchorHost }
+        if let virtualHost, let anchorHost, Self.normalized(domain) == virtualHost {
+            return (domain.hasPrefix(".") ? "." : "") + anchorHost
+        }
         return isOutOfScope(domain) ? nil : domain
     }
 
-    /// A cookie's domain on the phone side: the real host, with or without a leading dot, becomes
-    /// this tab's virtual domain, host-only.
+    /// A cookie's domain on the phone side: the real host becomes this tab's virtual domain, with the
+    /// same leading dot.
     private func phoneDomain(_ domain: String) -> String? {
-        if let anchorHost, let virtualHost, Self.normalized(domain) == anchorHost { return virtualHost }
+        if let anchorHost, let virtualHost, Self.normalized(domain) == anchorHost {
+            return (domain.hasPrefix(".") ? "." : "") + virtualHost
+        }
         return isOutOfScope(domain) ? nil : domain
     }
 

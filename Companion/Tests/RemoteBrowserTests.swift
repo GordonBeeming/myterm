@@ -1,3 +1,4 @@
+import MyTermCore
 import WebKit
 import XCTest
 @testable import MyTermCompanion
@@ -232,5 +233,21 @@ final class RemoteBrowserTests: XCTestCase {
         browser.error = nil
         XCTAssertNil(try newWindow(browser, "GET", "http://localhost:3000/page"))
         XCTAssertNotEqual(browser.error, NativeRemoteBrowser.localFormCopy)
+    }
+
+    /// Records what WebKit does with a domain cookie on a virtual `.invalid` host, which the cookie
+    /// mapping depends on.
+    func testWebKitKeepsHostOnlyAndDomainCookiesOnAVirtualHost() async throws {
+        let store = WKWebsiteDataStore.nonPersistent()
+        let jar = CompanionBrowserCookies(dataStore: store)
+        let host = "1a961ffa086b03a4a16a88aa08a57295.myterm-loopback.invalid"
+        let hostOnly = try RemoteBrowserCookie(name: "host-only", value: "1", domain: host, path: "/")
+        let domain = try RemoteBrowserCookie(name: "domain", value: "2", domain: "." + host, path: "/")
+
+        await jar.apply([hostOnly, domain])
+        let stored = await jar.all()
+
+        XCTAssertEqual(Set(stored.map(\.sortKey)), Set([hostOnly.sortKey, domain.sortKey]),
+                       "WebKit returned: \(stored.map(\.sortKey))")
     }
 }

@@ -122,9 +122,37 @@ final class BrowserCookieReconcilerTests: XCTestCase {
 
         let mapped = mapper.phoneCookies([plain, dotted, unrelated])
 
-        XCTAssertEqual(mapped.map(\.domain), [Self.virtualHost, Self.virtualHost, "example.com"])
+        XCTAssertEqual(mapped.map(\.domain), [Self.virtualHost, "." + Self.virtualHost, "example.com"])
         XCTAssertEqual(mapped.map(\.name), ["sid", "dotted", "site"])
         XCTAssertEqual(mapped.first?.value, plain.value)
+    }
+
+    func testTheLeadingDotSurvivesTheMappingInBothDirectionsIncludingKeys() throws {
+        let subdomains = BrowserCookieDomainMapper(anchorHost: "app.localhost", virtualHost: Self.virtualHost)
+        for domain in [".app.localhost", "app.localhost"] {
+            let macCookie = try cookie("sid", domain: domain)
+            let phone = subdomains.phoneCookies([macCookie])
+            XCTAssertEqual(phone.map(\.domain), [domain.hasPrefix(".") ? "." + Self.virtualHost : Self.virtualHost])
+            XCTAssertEqual(subdomains.macCookies(phone), [macCookie])
+            XCTAssertEqual(subdomains.macCookies(phone).map(\.sortKey), [macCookie.sortKey])
+
+            let key = RemoteBrowserCookieKey(macCookie)
+            XCTAssertEqual(subdomains.macKeys(subdomains.phoneKeys([key])), [key])
+        }
+    }
+
+    func testAnUnchangedDomainCookiePushesNothingAfterReconcile() throws {
+        let subdomains = BrowserCookieDomainMapper(anchorHost: "app.localhost", virtualHost: Self.virtualHost)
+        let macCookie = try cookie("sid", domain: ".app.localhost")
+
+        let plan = BrowserCookieReconciler.plan(local: [], remote: [macCookie], baseline: [])
+        let onPhone = subdomains.phoneCookies(plan.applyLocally)
+        XCTAssertEqual(onPhone.map(\.domain), ["." + Self.virtualHost])
+
+        let outcome = BrowserCookieReconciler.push(
+            current: subdomains.macCookies(onPhone), synced: plan.synced, baseline: plan.baseline)
+        XCTAssertTrue(outcome.changed.isEmpty, "The same cookie must compare equal after the round trip")
+        XCTAssertTrue(outcome.removed.isEmpty, "Its key must not change, or the Mac's cookie would be deleted")
     }
 
     func testPhoneCookiesOnThisTabsVirtualHostAreSentAsTheAnchorHost() throws {
