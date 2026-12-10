@@ -476,8 +476,8 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     /// Builds an MTKView configured for terminal rendering. Used by both
     /// initial Metal enablement and `rebindMetalRendererToWindow` so the two
     /// paths can never drift out of sync on MTKView configuration.
-    private func makeMetalView(frame: CGRect, device: MTLDevice) -> MTKView {
-        let mtkView = MTKView(frame: frame, device: device)
+    func makeMetalView(frame: CGRect, device: MTLDevice) -> MTKView {
+        let mtkView = TerminalMetalView(frame: frame, device: device)
         mtkView.autoresizingMask = [.width, .height]
         mtkView.isPaused = true
         mtkView.enableSetNeedsDisplay = true
@@ -497,6 +497,16 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
             metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         }
         return mtkView
+    }
+
+    /// Draws the terminal and nothing else. It covers the whole terminal, so
+    /// if it took hits AppKit would see a click land on a view that refuses
+    /// first responder and leave keyboard focus where it was: the click would
+    /// select text in this pane while keys kept going to another one.
+    final class TerminalMetalView: MTKView {
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
     }
 
     /// Inserts the Metal view into the view hierarchy with the correct
