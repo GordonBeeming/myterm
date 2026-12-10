@@ -38,13 +38,29 @@ final class DeviceNetworkMonitor {
     }
 
     /// The relay answered, so the internet works whatever an earlier check said.
-    func connectionCameOnline() {
+    func relayAnswered() {
         state.relayReached()
     }
 
-    /// Checks the internet after a connection went down, at most once per probe interval.
+    /// Checks the internet after a connection went down. A failure inside the spacing interval
+    /// gets one check when the interval ends, if the connection is still down then.
     func connectionWentDown(now: Date = Date()) {
-        guard let generation = state.beginProbe(now: now) else { return }
+        switch state.requestProbe(now: now) {
+        case .start(let generation):
+            probe(generation: generation)
+        case .deferred(let until):
+            Task { [weak self] in
+                let delay = max(until.timeIntervalSinceNow, 0)
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, let generation = self.state.deferredProbeDue(now: Date()) else { return }
+                self.probe(generation: generation)
+            }
+        case .none:
+            break
+        }
+    }
+
+    private func probe(generation: Int) {
         let session = session
         Task { [weak self] in
             var reached = false
@@ -74,11 +90,21 @@ enum InternetProbe {
 /// What this device knows about its internet: whether it has a network path, and what the last
 /// connectivity check said.
 struct DeviceInternetState: Equatable, Sendable {
+    enum ProbeRequest: Equatable, Sendable {
+        case start(generation: Int)
+        /// Too soon after the last check. One check is due at this time.
+        case deferred(until: Date)
+        case none
+    }
+
     private(set) var hasNetworkPath = true
     private(set) var probeFailed = false
     private(set) var lastProbeStart: Date?
     /// Moves on whenever newer evidence arrives, so a check that started before it cannot undo it.
     private(set) var generation = 0
+    /// Whether the last connection news was a failure the relay has not answered since.
+    private(set) var connectionDown = false
+    private(set) var deferredProbePending = false
 
     var isOffline: Bool { !hasNetworkPath || probeFailed }
 
@@ -91,14 +117,32 @@ struct DeviceInternetState: Equatable, Sendable {
 
     mutating func relayReached() {
         probeFailed = false
+        connectionDown = false
         generation += 1
     }
 
-    /// The generation to report back with, or nil when no check is needed: without a path the
-    /// answer is already known, and checks closer together than the interval add nothing.
-    mutating func beginProbe(now: Date) -> Int? {
-        guard hasNetworkPath else { return nil }
-        if let lastProbeStart, now.timeIntervalSince(lastProbeStart) < InternetProbe.minimumInterval { return nil }
+    /// Without a path the answer is already known. Checks closer together than the interval are
+    /// put off to its end, and only one is put off at a time.
+    mutating func requestProbe(now: Date) -> ProbeRequest {
+        connectionDown = true
+        guard hasNetworkPath else { return .none }
+        if let lastProbeStart {
+            let due = lastProbeStart.addingTimeInterval(InternetProbe.minimumInterval)
+            if now < due {
+                guard !deferredProbePending else { return .none }
+                deferredProbePending = true
+                return .deferred(until: due)
+            }
+        }
+        lastProbeStart = now
+        return .start(generation: generation)
+    }
+
+    /// The generation for a put-off check, or nil when the relay answered or the path went away
+    /// while it waited. The generation is taken now, so later evidence still wins over its result.
+    mutating func deferredProbeDue(now: Date) -> Int? {
+        deferredProbePending = false
+        guard connectionDown, hasNetworkPath else { return nil }
         lastProbeStart = now
         return generation
     }

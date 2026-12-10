@@ -45,6 +45,14 @@ enum ConnectionPhase: Equatable, Sendable {
         }
     }
 
+    /// The relay has answered in this phase, which proves the internet works.
+    var provesRelayAnswered: Bool {
+        switch self {
+        case .transportOnline, .authenticating, .online: true
+        case .disconnected, .connecting, .failed: false
+        }
+    }
+
     /// The title to show while this device has no network. A relay error cannot tell "this device
     /// is offline" from "the relay or the Mac is down", so the device's own state decides.
     func title(deviceOffline: Bool) -> String {
@@ -461,8 +469,8 @@ final class SceneModel {
     var connectionPhase: ConnectionPhase = .disconnected {
         didSet {
             guard connectionPhase != oldValue else { return }
-            if connectionPhase == .online {
-                DeviceNetworkMonitor.shared.connectionCameOnline()
+            if connectionPhase.provesRelayAnswered {
+                DeviceNetworkMonitor.shared.relayAnswered()
             } else if connectionPhase.hasFailed {
                 DeviceNetworkMonitor.shared.connectionWentDown()
             }
