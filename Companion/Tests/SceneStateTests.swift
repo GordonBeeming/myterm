@@ -1092,6 +1092,14 @@ final class SceneStateTests: XCTestCase {
 /// failed, so a dead terminal looked like a busy one.
 @MainActor
 final class TerminalRestoreStateTests: XCTestCase {
+    func testAnOfflineDeviceNamesItselfRatherThanTheConnection() {
+        XCTAssertEqual(ConnectionPhase.failed("The relay could not be reached.").title(deviceOffline: true),
+                       "No internet connection")
+        XCTAssertEqual(ConnectionPhase.connecting.title(deviceOffline: true), "No internet connection")
+        XCTAssertEqual(ConnectionPhase.online.title(deviceOffline: true), "Online")
+        XCTAssertEqual(ConnectionPhase.failed("x").title(deviceOffline: false), "Connection failed")
+    }
+
     func testAPhaseThatIsDownIsDistinguishableFromOneOnItsWayUp() {
         XCTAssertTrue(ConnectionPhase.disconnected.isDown)
         XCTAssertTrue(ConnectionPhase.failed("relay unreachable").isDown)
