@@ -1092,6 +1092,94 @@ final class SceneStateTests: XCTestCase {
 /// failed, so a dead terminal looked like a busy one.
 @MainActor
 final class TerminalRestoreStateTests: XCTestCase {
+    func testOnlyApplesSuccessPageCountsAsInternet() {
+        let success = Data("<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>".utf8)
+        XCTAssertTrue(InternetProbe.reachedInternet(data: success, statusCode: 200))
+        XCTAssertFalse(InternetProbe.reachedInternet(data: success, statusCode: 302))
+        XCTAssertFalse(InternetProbe.reachedInternet(data: Data("<html>Sign in to Wi-Fi</html>".utf8), statusCode: 200))
+        XCTAssertFalse(InternetProbe.reachedInternet(data: nil, statusCode: nil))
+    }
+
+    private func startedGeneration(_ request: DeviceInternetState.ProbeRequest,
+                                   file: StaticString = #filePath, line: UInt = #line) -> Int? {
+        guard case .start(let generation) = request else {
+            XCTFail("Expected a check to start, got \(request)", file: file, line: line)
+            return nil
+        }
+        return generation
+    }
+
+    private func at(_ seconds: TimeInterval) -> Date { Date(timeIntervalSince1970: seconds) }
+
+    func testAFailedCheckOnAJoinedNetworkMeansNoInternet() throws {
+        var state = DeviceInternetState()
+        let generation = try XCTUnwrap(startedGeneration(state.requestProbe(now: at(0))))
+        state.finishProbe(generation: generation, reachedInternet: false)
+        XCTAssertTrue(state.isOffline)
+        state.relayReached()
+        XCTAssertFalse(state.isOffline)
+    }
+
+    func testAWorkingInternetLeavesTheFaultWithTheRelay() throws {
+        var state = DeviceInternetState()
+        let generation = try XCTUnwrap(startedGeneration(state.requestProbe(now: at(0))))
+        state.finishProbe(generation: generation, reachedInternet: true)
+        XCTAssertFalse(state.isOffline)
+    }
+
+    func testACheckThatStartedBeforeTheRelayAnsweredCannotMarkTheDeviceOffline() throws {
+        var state = DeviceInternetState()
+        let generation = try XCTUnwrap(startedGeneration(state.requestProbe(now: at(0))))
+        state.relayReached()
+        state.finishProbe(generation: generation, reachedInternet: false)
+        XCTAssertFalse(state.isOffline)
+    }
+
+    func testEveryPhaseInWhichTheRelayAnsweredCountsAsRelayEvidence() {
+        XCTAssertTrue(ConnectionPhase.transportOnline.provesRelayAnswered)
+        XCTAssertTrue(ConnectionPhase.authenticating.provesRelayAnswered)
+        XCTAssertTrue(ConnectionPhase.online.provesRelayAnswered)
+        XCTAssertFalse(ConnectionPhase.connecting.provesRelayAnswered)
+        XCTAssertFalse(ConnectionPhase.disconnected.provesRelayAnswered)
+        XCTAssertFalse(ConnectionPhase.failed("x").provesRelayAnswered)
+    }
+
+    func testAFailureInsideTheIntervalGetsOneCheckWhenItEnds() throws {
+        var state = DeviceInternetState()
+        let first = try XCTUnwrap(startedGeneration(state.requestProbe(now: at(0))))
+        state.finishProbe(generation: first, reachedInternet: true)
+        XCTAssertEqual(state.requestProbe(now: at(5)), .deferred(until: at(10)))
+        XCTAssertEqual(state.requestProbe(now: at(6)), DeviceInternetState.ProbeRequest.none)
+        let deferred = try XCTUnwrap(state.deferredProbeDue(now: at(10)))
+        state.finishProbe(generation: deferred, reachedInternet: false)
+        XCTAssertTrue(state.isOffline)
+    }
+
+    func testAPutOffCheckIsDroppedWhenTheRelayAnswersFirst() throws {
+        var state = DeviceInternetState()
+        _ = try XCTUnwrap(startedGeneration(state.requestProbe(now: at(0))))
+        XCTAssertEqual(state.requestProbe(now: at(5)), .deferred(until: at(10)))
+        state.relayReached()
+        XCTAssertNil(state.deferredProbeDue(now: at(10)))
+    }
+
+    func testNoCheckRunsWithoutANetwork() {
+        var state = DeviceInternetState()
+        state.pathChanged(satisfied: false)
+        XCTAssertTrue(state.isOffline)
+        XCTAssertEqual(state.requestProbe(now: at(100)), DeviceInternetState.ProbeRequest.none)
+        XCTAssertNil(state.deferredProbeDue(now: at(110)))
+    }
+
+    func testANewNetworkForgetsTheLastFailedCheck() throws {
+        var state = DeviceInternetState()
+        let generation = try XCTUnwrap(startedGeneration(state.requestProbe(now: at(0))))
+        state.finishProbe(generation: generation, reachedInternet: false)
+        state.pathChanged(satisfied: true)
+        XCTAssertFalse(state.isOffline)
+        XCTAssertNotNil(startedGeneration(state.requestProbe(now: at(1))))
+    }
+
     func testAnOfflineDeviceNamesItselfRatherThanTheConnection() {
         XCTAssertEqual(ConnectionPhase.failed("The relay could not be reached.").title(deviceOffline: true),
                        "No internet connection")

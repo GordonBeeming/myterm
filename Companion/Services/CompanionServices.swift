@@ -7,21 +7,149 @@ import Observation
 import OSLog
 import UIKit
 
-/// Whether this device has a network path. The connection screens read it to say that the device
-/// itself is offline, which the relay errors alone cannot show.
+/// Whether this device can reach the internet. The connection screens read it to say that the
+/// device itself is offline, which the relay errors alone cannot show.
+///
+/// A network path only says the device joined a network. Wi-Fi without internet, or behind a
+/// sign-in page, still has a path, so a connection that goes down is followed by a request to
+/// Apple's connectivity page to tell "no internet" from "the relay or the Mac is down".
 @MainActor @Observable
 final class DeviceNetworkMonitor {
     static let shared = DeviceNetworkMonitor()
 
-    private(set) var isOffline = false
+    private(set) var state = DeviceInternetState()
+    var isOffline: Bool { state.isOffline }
     private let monitor = NWPathMonitor()
+    private let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.timeoutIntervalForRequest = InternetProbe.timeout
+        configuration.timeoutIntervalForResource = InternetProbe.timeout
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }()
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
-            let offline = path.status != .satisfied
-            Task { @MainActor in self?.isOffline = offline }
+            let satisfied = path.status == .satisfied
+            Task { @MainActor in self?.state.pathChanged(satisfied: satisfied) }
         }
         monitor.start(queue: DispatchQueue(label: "com.gordonbeeming.myterm.companion.network"))
+    }
+
+    /// The relay answered, so the internet works whatever an earlier check said.
+    func relayAnswered() {
+        state.relayReached()
+    }
+
+    /// Checks the internet after a connection went down. A failure inside the spacing interval
+    /// gets one check when the interval ends, if the connection is still down then.
+    func connectionWentDown(now: Date = Date()) {
+        switch state.requestProbe(now: now) {
+        case .start(let generation):
+            probe(generation: generation)
+        case .deferred(let until):
+            Task { [weak self] in
+                let delay = max(until.timeIntervalSinceNow, 0)
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, let generation = self.state.deferredProbeDue(now: Date()) else { return }
+                self.probe(generation: generation)
+            }
+        case .none:
+            break
+        }
+    }
+
+    private func probe(generation: Int) {
+        let session = session
+        Task { [weak self] in
+            var reached = false
+            do {
+                let (data, response) = try await session.data(from: InternetProbe.url)
+                reached = InternetProbe.reachedInternet(data: data,
+                                                        statusCode: (response as? HTTPURLResponse)?.statusCode)
+            } catch {}
+            self?.state.finishProbe(generation: generation, reachedInternet: reached)
+        }
+    }
+}
+
+/// The page Apple's own devices load to check for the internet. It is served over HTTPS, so a
+/// sign-in page that intercepts it fails the check instead of passing it.
+enum InternetProbe {
+    static let url = URL(string: "https://www.apple.com/library/test/success.html")!
+    static let timeout: TimeInterval = 5
+    static let minimumInterval: TimeInterval = 10
+
+    static func reachedInternet(data: Data?, statusCode: Int?) -> Bool {
+        guard statusCode == 200, let data, let body = String(data: data, encoding: .utf8) else { return false }
+        return body.contains("<BODY>Success</BODY>")
+    }
+}
+
+/// What this device knows about its internet: whether it has a network path, and what the last
+/// connectivity check said.
+struct DeviceInternetState: Equatable, Sendable {
+    enum ProbeRequest: Equatable, Sendable {
+        case start(generation: Int)
+        /// Too soon after the last check. One check is due at this time.
+        case deferred(until: Date)
+        case none
+    }
+
+    private(set) var hasNetworkPath = true
+    private(set) var probeFailed = false
+    private(set) var lastProbeStart: Date?
+    /// Moves on whenever newer evidence arrives, so a check that started before it cannot undo it.
+    private(set) var generation = 0
+    /// Whether the last connection news was a failure the relay has not answered since.
+    private(set) var connectionDown = false
+    private(set) var deferredProbePending = false
+
+    var isOffline: Bool { !hasNetworkPath || probeFailed }
+
+    mutating func pathChanged(satisfied: Bool) {
+        hasNetworkPath = satisfied
+        probeFailed = false
+        lastProbeStart = nil
+        generation += 1
+    }
+
+    mutating func relayReached() {
+        probeFailed = false
+        connectionDown = false
+        generation += 1
+    }
+
+    /// Without a path the answer is already known. Checks closer together than the interval are
+    /// put off to its end, and only one is put off at a time.
+    mutating func requestProbe(now: Date) -> ProbeRequest {
+        connectionDown = true
+        guard hasNetworkPath else { return .none }
+        if let lastProbeStart {
+            let due = lastProbeStart.addingTimeInterval(InternetProbe.minimumInterval)
+            if now < due {
+                guard !deferredProbePending else { return .none }
+                deferredProbePending = true
+                return .deferred(until: due)
+            }
+        }
+        lastProbeStart = now
+        return .start(generation: generation)
+    }
+
+    /// The generation for a put-off check, or nil when the relay answered or the path went away
+    /// while it waited. The generation is taken now, so later evidence still wins over its result.
+    mutating func deferredProbeDue(now: Date) -> Int? {
+        deferredProbePending = false
+        guard connectionDown, hasNetworkPath else { return nil }
+        lastProbeStart = now
+        return generation
+    }
+
+    mutating func finishProbe(generation: Int, reachedInternet: Bool) {
+        guard generation == self.generation else { return }
+        probeFailed = !reachedInternet
     }
 }
 
