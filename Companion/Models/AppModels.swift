@@ -45,6 +45,12 @@ enum ConnectionPhase: Equatable, Sendable {
         }
     }
 
+    /// The title to show while this device has no network. A relay error cannot tell "this device
+    /// is offline" from "the relay or the Mac is down", so the device's own state decides.
+    func title(deviceOffline: Bool) -> String {
+        deviceOffline && self != .online ? "No internet connection" : title
+    }
+
     /// True while a probe is still in flight, so a caller can wait for an answer rather than read
     /// a not-yet-online host as unreachable.
     var isSettling: Bool {

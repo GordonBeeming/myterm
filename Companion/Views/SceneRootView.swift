@@ -321,7 +321,7 @@ private struct MachineRow: View {
                     .foregroundStyle(Color(uiColor: .label).opacity(0.82))
                     .accessibilityLabel(host.relay.canonicalOrigin)
                 if let phase {
-                    Text(phase == .online ? "Reachable" : phase.title)
+                    Text(phase == .online ? "Reachable" : phase.title(deviceOffline: DeviceNetworkMonitor.shared.isOffline))
                         .foregroundStyle(Color(uiColor: .label).opacity(0.82))
                 }
             }
@@ -377,7 +377,7 @@ private struct WorkspaceColumn: View {
                 // Only when there is nothing to show. Checking the phase first put this over a
                 // list that had been deliberately kept, so the column still emptied on every
                 // reconnect and there was nothing to move to.
-                ContentUnavailableView(scene.connectionPhase.title,
+                ContentUnavailableView(connectionTitle,
                                        systemImage: "network.slash",
                                        description: Text(connectionDescription))
             } else if showsSessionInbox {
@@ -389,7 +389,7 @@ private struct WorkspaceColumn: View {
                         // The list is the one this Mac last sent, so say so rather than letting it
                         // read as live. Tapping a workspace is still the point of keeping it.
                         Section {
-                            Label(scene.connectionPhase.title, systemImage: "network.slash")
+                            Label(connectionTitle, systemImage: "network.slash")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .accessibilityIdentifier("workspace-list-reconnecting")
@@ -585,8 +585,15 @@ private struct WorkspaceColumn: View {
         } catch { scene.errorMessage = error.localizedDescription }
     }
 
+    private var connectionTitle: String {
+        scene.connectionPhase.title(deviceOffline: DeviceNetworkMonitor.shared.isOffline)
+    }
+
     private var connectionDescription: String {
-        switch scene.connectionPhase {
+        if DeviceNetworkMonitor.shared.isOffline && scene.connectionPhase != .online {
+            return "This \(UIDevice.current.model) is not connected to the internet."
+        }
+        return switch scene.connectionPhase {
         case .failed(let value): value
         case .disconnected: "The Mac is offline or MyTerm is not running."
         default: "Waiting for an encrypted response from the paired Mac."

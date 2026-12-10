@@ -2,9 +2,28 @@ import AuthenticationServices
 import CryptoKit
 import Foundation
 import MyTermRemote
+import Network
 import Observation
 import OSLog
 import UIKit
+
+/// Whether this device has a network path. The connection screens read it to say that the device
+/// itself is offline, which the relay errors alone cannot show.
+@MainActor @Observable
+final class DeviceNetworkMonitor {
+    static let shared = DeviceNetworkMonitor()
+
+    private(set) var isOffline = false
+    private let monitor = NWPathMonitor()
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let offline = path.status != .satisfied
+            Task { @MainActor in self?.isOffline = offline }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.gordonbeeming.myterm.companion.network"))
+    }
+}
 
 enum CompanionClientSignInStage: String, Sendable {
     case callbackConfiguration = "callback_configuration"

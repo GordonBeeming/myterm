@@ -45,7 +45,7 @@ struct CompanionSessionNavigationView: View {
             }
             if scene.connectionPhase != .online {
                 Section {
-                    Label("\(scene.connectionPhase.title) · Last received list",
+                    Label("\(scene.connectionPhase.title(deviceOffline: DeviceNetworkMonitor.shared.isOffline)) · Last received list",
                           systemImage: "network.slash")
                         .font(.footnote).foregroundStyle(supportingText)
                 }
