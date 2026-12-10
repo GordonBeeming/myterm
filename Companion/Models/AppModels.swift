@@ -458,7 +458,16 @@ final class SceneModel {
     var selectedHostID: UUID? { selectedConnectionID?.hostID }
     var selectedWorkspaceID: UUID?
     var secondaryTerminal: TerminalRoute?
-    var connectionPhase: ConnectionPhase = .disconnected
+    var connectionPhase: ConnectionPhase = .disconnected {
+        didSet {
+            guard connectionPhase != oldValue else { return }
+            if connectionPhase == .online {
+                DeviceNetworkMonitor.shared.connectionCameOnline()
+            } else if connectionPhase.hasFailed {
+                DeviceNetworkMonitor.shared.connectionWentDown()
+            }
+        }
+    }
     var connectionID: UUID?
     /// Relay readiness precedes the Mac handshake; terminal messages need the authenticated channel.
     var terminalAttachmentConnectionID: UUID? {

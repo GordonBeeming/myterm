@@ -7,21 +7,105 @@ import Observation
 import OSLog
 import UIKit
 
-/// Whether this device has a network path. The connection screens read it to say that the device
-/// itself is offline, which the relay errors alone cannot show.
+/// Whether this device can reach the internet. The connection screens read it to say that the
+/// device itself is offline, which the relay errors alone cannot show.
+///
+/// A network path only says the device joined a network. Wi-Fi without internet, or behind a
+/// sign-in page, still has a path, so a connection that goes down is followed by a request to
+/// Apple's connectivity page to tell "no internet" from "the relay or the Mac is down".
 @MainActor @Observable
 final class DeviceNetworkMonitor {
     static let shared = DeviceNetworkMonitor()
 
-    private(set) var isOffline = false
+    private(set) var state = DeviceInternetState()
+    var isOffline: Bool { state.isOffline }
     private let monitor = NWPathMonitor()
+    private let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.timeoutIntervalForRequest = InternetProbe.timeout
+        configuration.timeoutIntervalForResource = InternetProbe.timeout
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }()
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
-            let offline = path.status != .satisfied
-            Task { @MainActor in self?.isOffline = offline }
+            let satisfied = path.status == .satisfied
+            Task { @MainActor in self?.state.pathChanged(satisfied: satisfied) }
         }
         monitor.start(queue: DispatchQueue(label: "com.gordonbeeming.myterm.companion.network"))
+    }
+
+    /// The relay answered, so the internet works whatever an earlier check said.
+    func connectionCameOnline() {
+        state.relayReached()
+    }
+
+    /// Checks the internet after a connection went down, at most once per probe interval.
+    func connectionWentDown(now: Date = Date()) {
+        guard let generation = state.beginProbe(now: now) else { return }
+        let session = session
+        Task { [weak self] in
+            var reached = false
+            do {
+                let (data, response) = try await session.data(from: InternetProbe.url)
+                reached = InternetProbe.reachedInternet(data: data,
+                                                        statusCode: (response as? HTTPURLResponse)?.statusCode)
+            } catch {}
+            self?.state.finishProbe(generation: generation, reachedInternet: reached)
+        }
+    }
+}
+
+/// The page Apple's own devices load to check for the internet. It is served over HTTPS, so a
+/// sign-in page that intercepts it fails the check instead of passing it.
+enum InternetProbe {
+    static let url = URL(string: "https://www.apple.com/library/test/success.html")!
+    static let timeout: TimeInterval = 5
+    static let minimumInterval: TimeInterval = 10
+
+    static func reachedInternet(data: Data?, statusCode: Int?) -> Bool {
+        guard statusCode == 200, let data, let body = String(data: data, encoding: .utf8) else { return false }
+        return body.contains("<BODY>Success</BODY>")
+    }
+}
+
+/// What this device knows about its internet: whether it has a network path, and what the last
+/// connectivity check said.
+struct DeviceInternetState: Equatable, Sendable {
+    private(set) var hasNetworkPath = true
+    private(set) var probeFailed = false
+    private(set) var lastProbeStart: Date?
+    /// Moves on whenever newer evidence arrives, so a check that started before it cannot undo it.
+    private(set) var generation = 0
+
+    var isOffline: Bool { !hasNetworkPath || probeFailed }
+
+    mutating func pathChanged(satisfied: Bool) {
+        hasNetworkPath = satisfied
+        probeFailed = false
+        lastProbeStart = nil
+        generation += 1
+    }
+
+    mutating func relayReached() {
+        probeFailed = false
+        generation += 1
+    }
+
+    /// The generation to report back with, or nil when no check is needed: without a path the
+    /// answer is already known, and checks closer together than the interval add nothing.
+    mutating func beginProbe(now: Date) -> Int? {
+        guard hasNetworkPath else { return nil }
+        if let lastProbeStart, now.timeIntervalSince(lastProbeStart) < InternetProbe.minimumInterval { return nil }
+        lastProbeStart = now
+        return generation
+    }
+
+    mutating func finishProbe(generation: Int, reachedInternet: Bool) {
+        guard generation == self.generation else { return }
+        probeFailed = !reachedInternet
     }
 }
 
