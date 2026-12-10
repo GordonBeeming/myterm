@@ -10,7 +10,9 @@ import XCTest
 @MainActor
 final class TerminalMetalClickFocusTests: XCTestCase {
     func testAClickOverTheMetalViewHitsTheTerminal() throws {
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("This Mac has no Metal device, so no pane renders through Metal.")
+        }
         let frame = CGRect(x: 0, y: 0, width: 400, height: 200)
         let container = NSView(frame: frame)
         let terminal = TerminalView(frame: frame)
