@@ -4,7 +4,6 @@ import SwiftUI
 
 struct SessionNavigationView: View {
     let model: AppModel
-    let inbox: Bool
     @State private var query = ""
     @AppStorage(SessionInboxSection.settingKey) private var groupsByStatus = false
     @State private var selection: TabID?
@@ -12,9 +11,9 @@ struct SessionNavigationView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var navigationItems: [SessionNavigationItem] {
-        SessionNavigationItem.items(in: model.companionWorkspaceProjection(), query: query, prioritizeAttention: inbox,
+        SessionNavigationItem.items(in: model.companionWorkspaceProjection(), query: query, prioritizeAttention: true,
                                     recentTabIDs: model.recentSessionTabIDs)
-            .filter { !inbox || $0.tab.kind == .terminal }
+            .filter { $0.tab.kind == .terminal }
     }
 
     var body: some View {
@@ -22,7 +21,7 @@ struct SessionNavigationView: View {
         let items = navigationItems
         VStack(spacing: 12) {
             HStack {
-                Text(inbox ? "Session inbox" : "Jump to a tab").font(.headline)
+                Text("Session inbox").font(.headline)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -31,11 +30,10 @@ struct SessionNavigationView: View {
                 .focused($searchFocused)
                 .onSubmit { open(items.first { $0.id == selection } ?? items.first) }
             if items.isEmpty {
-                ContentUnavailableView(inbox ? "No terminal sessions" : "No matching tabs",
-                                       systemImage: inbox ? "tray" : "magnifyingglass")
+                ContentUnavailableView("No terminal sessions", systemImage: "tray")
             } else {
                 List(selection: $selection) {
-                    if inbox && groupsByStatus {
+                    if groupsByStatus {
                         ForEach(SessionInboxSection.group(items), id: \.section) { group in
                             Section(group.section.title) {
                                 ForEach(group.items) { item in row(item) }
@@ -46,12 +44,10 @@ struct SessionNavigationView: View {
                     }
                 }
             }
-            if inbox {
-                Text(items.contains { $0.tab.agentActivity?.needsAttention == true } ? "Sessions needing attention appear first." : "All caught up. Your sessions remain available below.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("Newest attention first. Reading a question keeps it here until the agent continues.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            Text(items.contains { $0.tab.agentActivity?.needsAttention == true } ? "Sessions needing attention appear first." : "All caught up. Your sessions remain available below.")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("Newest attention first. Reading a question keeps it here until the agent continues.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         .padding().frame(width: 620, height: 450)
         .onAppear { searchFocused = true; selection = items.first?.id }
@@ -68,7 +64,7 @@ struct SessionNavigationView: View {
                     Text(item.tab.title)
                     Text(item.subtitleWithFolderCount).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         .accessibilityLabel(item.accessibleSubtitle)
-                    if inbox, item.tab.agentActivity == .working, let line = item.tab.agentStatusLine {
+                    if item.tab.agentActivity == .working, let line = item.tab.agentStatusLine {
                         MarqueeText(line)
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, 8).padding(.vertical, 3)
@@ -80,7 +76,7 @@ struct SessionNavigationView: View {
                     Text(activity == .awaitingInput ? "Needs reply" : "Finished")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if inbox && groupsByStatus, let date = item.tab.agentLastChangeDate ?? item.tab.agentActivityDate {
+                if groupsByStatus, let date = item.tab.agentLastChangeDate ?? item.tab.agentActivityDate {
                     TimelineView(.everyMinute) { context in
                         Text(SessionInboxSection.age(since: date, now: context.date))
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()

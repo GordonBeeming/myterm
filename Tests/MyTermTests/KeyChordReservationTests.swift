@@ -71,6 +71,7 @@ final class KeyChordTableTests: XCTestCase {
         ("nextWorkspace", MyTermCommandShortcuts.nextWorkspace),
         ("toggleSidebar", MyTermCommandShortcuts.toggleSidebar),
         ("showNotifications", MyTermCommandShortcuts.showNotifications),
+        ("jumpPalette", MyTermCommandShortcuts.jumpPalette),
         ("quickJump", MyTermCommandShortcuts.quickJump),
         ("sessionInbox", MyTermCommandShortcuts.sessionInbox),
         ("newTerminalTab", MyTermCommandShortcuts.newTerminalTab),

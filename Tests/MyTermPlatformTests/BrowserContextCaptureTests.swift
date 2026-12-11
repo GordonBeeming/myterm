@@ -46,4 +46,28 @@ final class BrowserContextCaptureTests: XCTestCase {
         window.contentView = nil
     }
 
+    @MainActor
+    func testPageTextReturnsTruncatedVisibleTextAndNilForAnEmptyPage() async throws {
+        let controller = BrowserSessionController(allowsLocalFileJavaScript: true)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = controller.webView
+        defer { controller.webView.stopLoading(); window.contentView = nil }
+
+        let blank = await controller.pageText(maximumCharacters: 100)
+        XCTAssertNil(blank)
+
+        controller.webView.loadHTMLString("<html><body><p>first line</p><p>second line</p></body></html>", baseURL: nil)
+        let deadline = Date().addingTimeInterval(10)
+        while controller.webView.isLoading || controller.webView.url == nil {
+            guard Date() < deadline else { return XCTFail("Fixture did not load") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let full = await controller.pageText(maximumCharacters: 1_000)
+        XCTAssertEqual(full?.contains("first line"), true)
+        XCTAssertEqual(full?.contains("second line"), true)
+        let truncated = await controller.pageText(maximumCharacters: 5)
+        XCTAssertEqual(truncated, "first")
+    }
 }

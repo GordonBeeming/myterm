@@ -44,6 +44,7 @@ private struct ObservedBrowserTabContent: View {
     @State private var suggestionIndex = 0
     @State private var isFindVisible = false
     @State private var findQuery = ""
+    @State private var lastRunFindToken: UInt64?
     @State private var contextReview: BrowserContextReview?
     @State private var isCapturingContext = false
     @State private var contextError: String?
@@ -385,7 +386,14 @@ private struct ObservedBrowserTabContent: View {
     }
 
     private func handleBrowserRequests() {
-        if findFocusToken != nil { isFindVisible = true }
+        guard let token = findFocusToken else { return }
+        isFindVisible = true
+        // The request stays posted until the field takes focus, and this runs on appear and on every
+        // request change; running per token keeps one jump from stepping on to the next match.
+        guard let query = model.browserFindRequest?.query, !query.isEmpty, lastRunFindToken != token else { return }
+        lastRunFindToken = token
+        findQuery = query
+        findInPane(query)
     }
     private func acknowledgeAddressFocus(_ token: UInt64) {
         model.acknowledgeBrowserAddressFocus(sessionID: browser.id, token: token)

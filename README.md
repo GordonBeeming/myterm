@@ -262,7 +262,7 @@ The companion supports iOS and iPadOS 26 or later. Companion browser tabs use Na
 
 ## Session workflows
 
-MyTerm includes a workspace/tab jump picker, an optional desktop session inbox, shared saved
+MyTerm includes a jump palette (`⌘K`) that finds workspaces, tabs and text inside terminals and browser pages, an optional desktop session inbox, shared saved
 prompts and commands, durable companion drafts, and browser context handoff. The companion
 inbox keeps sessions visible and moves those needing attention to the top. See
 [the session workflow guide](docs/AGENT_WORKFLOWS.md) for controls, limits and terminal-host

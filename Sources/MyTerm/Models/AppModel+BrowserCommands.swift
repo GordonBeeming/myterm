@@ -9,6 +9,14 @@ struct BrowserAddressFocusRequest: Equatable, Sendable {
 struct BrowserFindRequest: Equatable, Sendable {
     let sessionID: BrowserSessionID
     let token: UInt64
+    /// Text to search for as soon as the find bar opens; nil leaves the bar to the person.
+    var query: String?
+
+    init(sessionID: BrowserSessionID, token: UInt64, query: String? = nil) {
+        self.sessionID = sessionID
+        self.token = token
+        self.query = query
+    }
 }
 
 @MainActor
@@ -85,8 +93,15 @@ extension AppModel {
         browserFindRequest = BrowserFindRequest(sessionID: browserID, token: nextBrowserFindToken)
     }
 
+    /// Opens the find bar of a specific browser session with `query` already searched.
+    func requestBrowserFind(in sessionID: BrowserSessionID, query: String) {
+        guard browserControllers[sessionID] != nil else { return }
+        nextBrowserFindToken &+= 1
+        browserFindRequest = BrowserFindRequest(sessionID: sessionID, token: nextBrowserFindToken, query: query)
+    }
+
     func acknowledgeBrowserFind(sessionID: BrowserSessionID, token: UInt64) {
-        guard browserFindRequest == BrowserFindRequest(sessionID: sessionID, token: token) else { return }
+        guard let request = browserFindRequest, request.sessionID == sessionID, request.token == token else { return }
         browserFindRequest = nil
     }
 

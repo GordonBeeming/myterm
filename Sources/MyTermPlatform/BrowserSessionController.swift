@@ -242,6 +242,23 @@ public final class BrowserSessionController: NSObject, ObservableObject {
         }
     }
 
+    /// The page's visible text, truncated to `maximumCharacters`, read on demand for a local search.
+    /// It is never stored or sent anywhere; `captureContext()` still deliberately excludes document dumps.
+    /// Returns nil when the page has no text or cannot be read yet.
+    public func pageText(maximumCharacters: Int) async -> String? {
+        guard maximumCharacters > 0 else { return nil }
+        let script = "document.body ? document.body.innerText.slice(0, \(maximumCharacters)) : ''"
+        do {
+            let result = try await webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
+            guard let text = result as? String, !text.isEmpty else { return nil }
+            return text
+        } catch {
+            // A page that is still loading, blocked or crashed rejects script evaluation. That is an
+            // expected state for a search over open pages, so it reads as "no text" instead of an error.
+            return nil
+        }
+    }
+
     public func zoomIn() {
         lastAction = .zoomIn
         webView.pageZoom = min(webView.pageZoom + 0.1, 5)

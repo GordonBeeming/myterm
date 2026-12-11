@@ -2,9 +2,11 @@
 
 ## Find a session or work through the inbox
 
-On the Mac, **Workspace → Jump to a Tab…** (`⌘P`) searches existing tab titles,
-workspace names, folders and paths. An empty query puts attention first, followed by
-recently visited tabs. Selecting a result reuses that tab.
+On the Mac, **Workspace → Jump to…** (`⌘K`, or `⌘P`) searches folders, workspaces, terminal and
+browser tab titles, and paths. An empty query lists recently visited tabs, then the rest in sidebar order. Selecting a result
+selects that folder, workspace or tab. Start with `!` to search the text inside terminals and
+browser pages; picking a line jumps to that pane and scrolls to it. `$working`, `$reply`,
+`$finished` and `$idle` limit the results to terminals whose agent last reported that state.
 
 **Workspace → Session Inbox…** opens the optional desktop inbox. The companion starts
 with the selected Mac's inbox and offers a workspace view alongside it. Terminal sessions

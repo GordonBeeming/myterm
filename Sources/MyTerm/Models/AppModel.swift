@@ -177,7 +177,9 @@ final class AppModel {
     @ObservationIgnored let agentInboxURL: URL
     /// Whether the notifications popover is open. The toolbar bell and the menu command share it.
     var isAgentNotificationsPresented = false
-    var isSessionJumpPresented = false
+    /// Whether the jump palette is open. Its text, rows and selection live in `jumpPalette`.
+    var isJumpPalettePresented = false
+    @ObservationIgnored let jumpPalette = JumpPaletteModel()
     var recentSessionTabIDs: [TabID] = []
     private(set) var lastFocusedTerminalTabs: [WorkspaceID: TabID] = [:]
     @ObservationIgnored private let terminalStatusFocusURL: URL

@@ -1680,6 +1680,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         terminal.performTextFinderAction(action)
     }
 
+    public func revealMatch(_ text: String, occurrenceFromEnd: Int) {
+        terminal.revealMatch(text, occurrenceFromEnd: occurrenceFromEnd)
+    }
+
     public func terminate() {
         if persistentStartTask != nil {
             pendingStartDisposition = .stop
@@ -2580,6 +2584,24 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
         let text = lines.reversed().joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
         return TerminalOutputSnapshot.plainText(from: text, maximumCharacters: maximumCharacters)
+    }
+
+    /// Selects the match of `text` with `occurrenceFromEnd` later matches after it. After
+    /// `clearSearch()` the first backwards search starts from the end of the buffer, and each
+    /// further one starts before the previous match, so stepping back N+1 times lands on it.
+    /// A backwards search wraps to the last match once it runs out, so the match count is checked
+    /// first: asking for an occurrence that does not exist must not land on a different one.
+    func revealMatch(_ text: String, occurrenceFromEnd: Int) {
+        guard !text.isEmpty, occurrenceFromEnd >= 0 else { return }
+        let options = SearchOptions(caseSensitive: false, regex: false, wholeWord: false)
+        clearSearch()
+        guard searchMatchSummary(text, options: options, limit: occurrenceFromEnd + 1).total > occurrenceFromEnd else {
+            return
+        }
+        // Only the last step scrolls; the ones before it just move the search position.
+        for step in 0...occurrenceFromEnd {
+            guard findPrevious(text, options: options, scrollToResult: step == occurrenceFromEnd) else { return }
+        }
     }
 
     func presentPersistedOutput(_ output: String, maximumCharacters: Int = 8_192) {

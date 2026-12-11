@@ -47,6 +47,8 @@ enum MyTermCommandShortcuts {
     static let previousWorkspace = KeyChord(key: "[", modifiers: [.command, .control])
     static let nextWorkspace = KeyChord(key: "]", modifiers: [.command, .control])
     static let toggleSidebar = KeyChord(key: "b", modifiers: [.command])
+    static let jumpPalette = KeyChord(key: "k", modifiers: [.command])
+    /// Kept as a second way into the palette for people who learned it before ⌘K.
     static let quickJump = KeyChord(key: "p", modifiers: [.command])
     static let sessionInbox = KeyChord(key: "i", modifiers: [.command, .option])
     static let showNotifications = KeyChord(key: "i", modifiers: [.command, .shift])
@@ -92,7 +94,7 @@ enum MyTermCommandShortcuts {
         globalSettings,
         newWorkspace, newFolder, renameWorkspace,
         decreaseWorkspaceFontSize, increaseWorkspaceFontSize,
-        closeWorkspace, previousWorkspace, nextWorkspace, toggleSidebar, showNotifications, quickJump, sessionInbox,
+        closeWorkspace, previousWorkspace, nextWorkspace, toggleSidebar, showNotifications, jumpPalette, quickJump, sessionInbox,
         find,
         newTerminalTab, newBrowserTab, renameTab, reopenClosedTab, previousTab, nextTab,
         togglePaneFullScreen, splitRight, splitBelow, closeFocusedPaneOrTab,
@@ -153,7 +155,9 @@ struct MyTermCommands: Commands {
         }
 
         CommandMenu("Workspace") {
-            Button("Jump to a Tab…") { startup.model?.isSessionJumpPresented = true }
+            Button("Jump to…") { startup.model?.toggleJumpPalette() }
+                .shortcut(MyTermCommandShortcuts.jumpPalette)
+            Button("Jump to a Tab…") { startup.model?.toggleJumpPalette() }
                 .shortcut(MyTermCommandShortcuts.quickJump)
             Button("Session Inbox…") { startup.model?.showSessionInbox() }
                 .shortcut(MyTermCommandShortcuts.sessionInbox)
@@ -186,15 +190,26 @@ struct MyTermCommands: Commands {
                 .shortcut(MyTermCommandShortcuts.nextWorkspace)
             // Numbered the way the sidebar lists them, so the menu doubles as the key map.
             ForEach(Array(MyTermCommandShortcuts.selectWorkspaceByNumber.enumerated()), id: \.offset) { index, chord in
-                let workspace = startup.model.flatMap { model -> Workspace? in
-                    let numbered = model.numberedWorkspaces
-                    return numbered.indices.contains(index) ? numbered[index] : nil
+                let model = startup.model
+                // While the palette is open the same keys pick its rows, so the menu names those.
+                if model?.isJumpPalettePresented == true {
+                    let row = model?.jumpPalette.rows.indices.contains(index) == true ? model?.jumpPalette.rows[index] : nil
+                    Button(row.map { String($0.title.prefix(60)) } ?? "Row \(index + 1)") {
+                        model?.handleNumberShortcut(index)
+                    }
+                    .shortcut(chord)
+                    .disabled(row == nil)
+                } else {
+                    let workspace = model.flatMap { model -> Workspace? in
+                        let numbered = model.numberedWorkspaces
+                        return numbered.indices.contains(index) ? numbered[index] : nil
+                    }
+                    Button(workspace?.displayTitle ?? "Workspace \(index + 1)") {
+                        model?.handleNumberShortcut(index)
+                    }
+                    .shortcut(chord)
+                    .disabled(workspace == nil)
                 }
-                Button(workspace?.displayTitle ?? "Workspace \(index + 1)") {
-                    startup.model?.selectWorkspace(at: index)
-                }
-                .shortcut(chord)
-                .disabled(workspace == nil)
             }
             Divider()
             Button("Toggle Sidebar") { startup.model?.toggleSidebar() }

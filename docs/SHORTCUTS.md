@@ -15,7 +15,8 @@ MyTerm exposes its shortcuts through native macOS menus. Pane and navigation key
 
 | Action | Shortcut |
 | --- | --- |
-| Jump to a tab | <kbd>⌘P</kbd> |
+| Jump to a folder, workspace or tab | <kbd>⌘K</kbd> |
+| Jump to a folder, workspace or tab (same palette) | <kbd>⌘P</kbd> |
 | Session inbox | <kbd>⌥⌘I</kbd> |
 | New workspace | <kbd>⌘N</kbd> |
 | New folder | <kbd>⇧⌘N</kbd> |
@@ -26,6 +27,8 @@ MyTerm exposes its shortcuts through native macOS menus. Pane and navigation key
 | Previous / next workspace | <kbd>⌃⌘[</kbd> / <kbd>⌃⌘]</kbd> |
 | Select workspace 1–9, counted from the top of the sidebar | <kbd>⌘1</kbd> … <kbd>⌘9</kbd> |
 | Toggle sidebar | <kbd>⌘B</kbd> |
+
+The jump palette searches folder, workspace, terminal and browser names. Press the shortcut again, or <kbd>esc</kbd>, to close it. Start the text with `!` to search what terminals have printed, scrollback included, and the text of open browser pages instead. Picking a result jumps to that pane and scrolls to the line. Add `$working`, `$reply`, `$finished` or `$idle` to show only terminals whose agent last reported that state; the filter applies as soon as the word is complete, and a shorter `$` word offers the matching states. A `$` word that names no state is searched for as text, so `!echo $HOME` works. A contents search needs at least one word besides the state. While the palette is open, <kbd>⌘1</kbd> … <kbd>⌘9</kbd> pick the numbered row instead of selecting a workspace.
 
 ## Tabs
 

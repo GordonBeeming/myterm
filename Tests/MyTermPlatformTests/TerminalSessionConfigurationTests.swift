@@ -496,6 +496,31 @@ final class TerminalSessionConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testRevealMatchSelectsTheOccurrenceCountedFromTheEnd() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        // Differing case marks each match: the search ignores case and the selection keeps the buffer's text.
+        view.feed(text: "alpha\r\nbeta\r\nAlpha aLPHA\r\ngamma\r\nALPHA\r\n")
+
+        for (occurrence, expected) in [(0, "ALPHA"), (1, "aLPHA"), (2, "Alpha"), (3, "alpha")] {
+            view.revealMatch("alpha", occurrenceFromEnd: occurrence)
+            XCTAssertEqual(view.getSelection(), expected, "occurrence \(occurrence) from the end")
+        }
+    }
+
+    @MainActor
+    func testRevealMatchLeavesTheSelectionAloneWhenThereIsNoSuchMatch() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.feed(text: "alpha\r\n")
+
+        view.revealMatch("alpha", occurrenceFromEnd: 5)
+        XCTAssertFalse(view.selectionActive)
+        view.revealMatch("", occurrenceFromEnd: 0)
+        XCTAssertFalse(view.selectionActive)
+        view.revealMatch("alpha", occurrenceFromEnd: -1)
+        XCTAssertFalse(view.selectionActive)
+    }
+
+    @MainActor
     func testRenderedTextReturnsOnlyTheRequestedTail() {
         let view = MyTermLocalProcessTerminalView(frame: .zero)
         view.feed(text: (1...100).map { "line \($0)" }.joined(separator: "\r\n"))

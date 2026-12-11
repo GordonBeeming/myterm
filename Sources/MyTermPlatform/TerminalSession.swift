@@ -31,6 +31,9 @@ public protocol TerminalProcessSession: AnyObject {
     func focus()
     /// Opens the engine's find bar over the scrollback, if it has one.
     func showFind()
+    /// Scrolls the terminal to, and selects, the match of `text` that has `occurrenceFromEnd` later
+    /// matches after it (0 is the last match in the buffer). Does nothing when there is no such match.
+    func revealMatch(_ text: String, occurrenceFromEnd: Int)
     func terminate()
     /// Releases the view's attachment while leaving a persistent host running.
     func detach()
@@ -139,6 +142,8 @@ public extension TerminalProcessSession {
     var foregroundClaudeConfiguration: ClaudeConfiguration? { nil }
 
     func showFind() {}
+
+    func revealMatch(_ text: String, occurrenceFromEnd: Int) {}
 
     func apply(runtimeConfiguration: TerminalRuntimeConfiguration) {}
 
