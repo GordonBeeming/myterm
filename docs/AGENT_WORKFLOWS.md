@@ -2,9 +2,21 @@
 
 ## Find a session or work through the inbox
 
-On the Mac, **Workspace → Jump to a Tab…** (`⌘P`) searches existing tab titles,
-workspace names, folders and paths. An empty query puts attention first, followed by
-recently visited tabs. Selecting a result reuses that tab.
+On the Mac, **Workspace → Jump to…** (`⌘K`, or `⌘P`) searches folders, workspaces, terminal and
+browser tab titles, and paths. An empty query lists recently visited tabs, then the rest in the order
+the sidebar shows them, with pinned workspaces first. Selecting a result selects that folder,
+workspace or tab. `$working`, `$reply`, `$finished` and `$idle` limit the results to terminals whose
+agent last reported that state.
+
+Start with `!` to search the text inside terminals and browser pages. Each terminal is searched
+through its scrollback as it was when the search began, including a shell that has since exited.
+Picking a terminal line jumps to that pane and selects the line's last match for the first word you
+typed. If the line has scrolled out of the scrollback since, or an app that uses the alternate
+screen, such as `vim` or `less`, is showing, the pane opens and nothing is selected. Picking a page
+line opens that tab and its find bar on the first word, positioned at that line's first match; if
+the line has changed or gone from the page, the find bar searches for the word without a position.
+Terminals in a workspace that has not been opened since MyTerm launched, and pages that cannot be
+read yet, are counted as not searched.
 
 **Workspace → Session Inbox…** opens the optional desktop inbox. The companion starts
 with the selected Mac's inbox and offers a workspace view alongside it. Terminal sessions

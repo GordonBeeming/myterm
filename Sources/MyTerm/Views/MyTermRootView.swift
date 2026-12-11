@@ -358,11 +358,11 @@ private struct WorkspaceContentView: View {
             }
         }
         .navigationTitle(model.selectedWorkspace.displayTitle)
-        .sheet(isPresented: $model.isSessionJumpPresented) {
-            SessionNavigationView(model: model, inbox: false)
+        .overlay {
+            if model.isJumpPalettePresented { JumpPaletteView(model: model) }
         }
         .sheet(isPresented: $model.isSessionInboxPresented) {
-            SessionNavigationView(model: model, inbox: true)
+            SessionNavigationView(model: model)
         }
         .sheet(isPresented: $model.isTerminalSnippetsPresented) {
             TerminalSnippetsView(model: model)
@@ -424,8 +424,8 @@ private struct WorkspaceContentView: View {
                 ToolbarItem(placement: .navigation) { sessionInboxButton }
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button("Jump to a tab", systemImage: "magnifyingglass") {
-                    model.isSessionJumpPresented = true
+                Button("Jump to…", systemImage: "magnifyingglass") {
+                    model.toggleJumpPalette()
                 }
                 if !showsInboxInSidebar { sessionInboxButton }
                 Button(action: model.createTerminalTab) {

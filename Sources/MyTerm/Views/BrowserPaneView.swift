@@ -44,6 +44,9 @@ private struct ObservedBrowserTabContent: View {
     @State private var suggestionIndex = 0
     @State private var isFindVisible = false
     @State private var findQuery = ""
+    @State private var lastRunFindToken: UInt64?
+    /// The stepping of a jump from the palette, kept so a newer find or closing the bar can stop it.
+    @State private var occurrenceFindTask: Task<Void, Never>?
     @State private var contextReview: BrowserContextReview?
     @State private var isCapturingContext = false
     @State private var contextError: String?
@@ -380,12 +383,27 @@ private struct ObservedBrowserTabContent: View {
     }
 
     private func findInPane(_ query: String, backwards: Bool = false) {
+        occurrenceFindTask?.cancel()
         selectWithoutFocusingContent()
         controller.find(query, backwards: backwards)
     }
 
     private func handleBrowserRequests() {
-        if findFocusToken != nil { isFindVisible = true }
+        guard let token = findFocusToken else { return }
+        isFindVisible = true
+        // The request stays posted until the field takes focus, and this runs on appear and on every
+        // request change; running per token keeps one jump from stepping on to the next match.
+        guard let query = model.browserFindRequest?.query, !query.isEmpty, lastRunFindToken != token else { return }
+        lastRunFindToken = token
+        findQuery = query
+        if let occurrence = model.browserFindRequest?.occurrence {
+            selectWithoutFocusingContent()
+            occurrenceFindTask?.cancel()
+            let controller = controller
+            occurrenceFindTask = Task { _ = await controller.findOccurrence(query, occurrence: occurrence) }
+        } else {
+            findInPane(query)
+        }
     }
     private func acknowledgeAddressFocus(_ token: UInt64) {
         model.acknowledgeBrowserAddressFocus(sessionID: browser.id, token: token)
@@ -394,6 +412,7 @@ private struct ObservedBrowserTabContent: View {
         model.acknowledgeBrowserFind(sessionID: browser.id, token: token)
     }
     private func dismissFind() {
+        occurrenceFindTask?.cancel()
         isFindVisible = false
         focusBrowserContent()
     }

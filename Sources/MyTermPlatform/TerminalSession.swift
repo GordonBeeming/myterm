@@ -31,12 +31,22 @@ public protocol TerminalProcessSession: AnyObject {
     func focus()
     /// Opens the engine's find bar over the scrollback, if it has one.
     func showFind()
+    /// Scrolls the terminal to, and selects, the match of `text` that has `occurrenceFromEnd` later
+    /// matches after it (0 is the last match in the buffer). Does nothing when there is no such match,
+    /// and while an alternate-screen app is showing: the find would search that screen, while the
+    /// text the match was counted in is the normal buffer, so the count would not line up.
+    func revealMatch(_ text: String, occurrenceFromEnd: Int)
     func terminate()
     /// Releases the view's attachment while leaving a persistent host running.
     func detach()
     func insertLocalText(_ text: String) throws
     func apply(runtimeConfiguration: TerminalRuntimeConfiguration)
     func contentSnapshot(maximumCharacters: Int) -> String
+    /// The scrollback as the engine's find reads it: one line per logical line, with rows that were
+    /// soft-wrapped by the terminal's width joined back together. A match counted in this text is
+    /// the match the find steps to, which `contentSnapshot`, with a newline at every row, cannot
+    /// promise. Engines without a find of their own return `contentSnapshot`.
+    func searchableText(maximumCharacters: Int) -> String
     func setContentChangeHandler(_ handler: (@MainActor () -> Void)?)
     func setPaneActive(_ isActive: Bool)
     /// Tells the engine what to run in this pane's folder if its shell is lost and has to be
@@ -140,9 +150,13 @@ public extension TerminalProcessSession {
 
     func showFind() {}
 
+    func revealMatch(_ text: String, occurrenceFromEnd: Int) {}
+
     func apply(runtimeConfiguration: TerminalRuntimeConfiguration) {}
 
     func contentSnapshot(maximumCharacters: Int) -> String { "" }
+
+    func searchableText(maximumCharacters: Int) -> String { contentSnapshot(maximumCharacters: maximumCharacters) }
 
     func setContentChangeHandler(_ handler: (@MainActor () -> Void)?) {}
 

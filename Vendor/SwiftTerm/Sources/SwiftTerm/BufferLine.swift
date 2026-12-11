@@ -21,7 +21,9 @@ public final class BufferLine: CustomDebugStringConvertible {
         /// Renders the bottom of a character, using two cells
         case doubledDown
     }
-    var isWrapped: Bool { didSet { bump() } }
+    /// Whether this row continues the one above it, because a line too long for the terminal's width
+    /// was soft-wrapped onto it. Readable so a host can join rows into logical lines as search does.
+    public internal(set) var isWrapped: Bool { didSet { bump() } }
     var renderMode: RenderLineMode = .single { didSet { bump() } }
     private var data: UnsafeMutableBufferPointer<CharData>
     private var dataSize: Int

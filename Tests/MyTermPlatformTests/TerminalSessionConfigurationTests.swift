@@ -496,6 +496,95 @@ final class TerminalSessionConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testRevealMatchSelectsTheOccurrenceCountedFromTheEnd() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        // Differing case marks each match: the search ignores case and the selection keeps the buffer's text.
+        view.feed(text: "alpha\r\nbeta\r\nAlpha aLPHA\r\ngamma\r\nALPHA\r\n")
+
+        for (occurrence, expected) in [(0, "ALPHA"), (1, "aLPHA"), (2, "Alpha"), (3, "alpha")] {
+            view.revealMatch("alpha", occurrenceFromEnd: occurrence)
+            XCTAssertEqual(view.getSelection(), expected, "occurrence \(occurrence) from the end")
+        }
+    }
+
+    @MainActor
+    func testRevealMatchLeavesTheSelectionAloneWhenThereIsNoSuchMatch() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.feed(text: "alpha\r\n")
+
+        view.revealMatch("alpha", occurrenceFromEnd: 5)
+        XCTAssertFalse(view.selectionActive)
+        view.revealMatch("", occurrenceFromEnd: 0)
+        XCTAssertFalse(view.selectionActive)
+        view.revealMatch("alpha", occurrenceFromEnd: -1)
+        XCTAssertFalse(view.selectionActive)
+    }
+
+    @MainActor
+    func testRevealMatchDoesNothingWhileTheAlternateScreenIsShowing() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.feed(text: "alpha on the normal screen\r\n")
+        view.feed(text: "\u{1B}[?1049h")
+        view.feed(text: "alpha on the alternate screen\r\n")
+        XCTAssertTrue(view.getTerminal().isCurrentBufferAlternate, "the fixture must be on the alternate screen")
+
+        view.revealMatch("alpha", occurrenceFromEnd: 0)
+        XCTAssertFalse(view.selectionActive)
+
+        view.feed(text: "\u{1B}[?1049l")
+        view.revealMatch("alpha", occurrenceFromEnd: 0)
+        XCTAssertTrue(view.selectionActive, "back on the normal screen the reveal works again")
+    }
+
+    @MainActor
+    func testSearchableTextJoinsSoftWrappedRowsSoCountsMatchTheFind() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.getTerminal().resize(cols: 8, rows: 10)
+        view.feed(text: "hit old\r\n123456hit\r\n")
+
+        XCTAssertEqual(view.renderedText(maximumCharacters: 200).trimmingCharacters(in: .newlines), "hit old\n123456hi\nt",
+                       "the plain snapshot has a newline at every row")
+        let searchable = view.searchableText(maximumCharacters: 200)
+        XCTAssertEqual(searchable.trimmingCharacters(in: .newlines), "hit old\n123456hit")
+
+        // The find sees one `hit` after the line `hit old`; counting in the row-split text saw none.
+        let identity = JumpPaletteLineIdentity(duplicatesAfter: 0, identicalLines: 1)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "hit old", identity: identity,
+                                                     firstWord: "hit", in: searchable), 1)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "hit old", identity: identity,
+                                                     firstWord: "hit", in: view.renderedText(maximumCharacters: 200)), 0)
+
+        view.revealMatch("hit", occurrenceFromEnd: 1)
+        XCTAssertEqual(view.getSelection(), "hit")
+    }
+
+    @MainActor
+    func testAWordSplitAcrossAWrapIsOneLineAndIsFound() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.getTerminal().resize(cols: 8, rows: 10)
+        view.feed(text: "123456ca")
+        view.feed(text: "t tail\r\n")
+
+        XCTAssertEqual(view.searchableText(maximumCharacters: 200).trimmingCharacters(in: .newlines), "123456cat tail")
+        view.revealMatch("cat", occurrenceFromEnd: 0)
+        XCTAssertEqual(view.getSelection(), "cat")
+    }
+
+    @MainActor
+    func testAFailedRevealKeepsAnExistingSelection() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.feed(text: "alpha\r\nbeta\r\n")
+        view.revealMatch("beta", occurrenceFromEnd: 0)
+        XCTAssertEqual(view.getSelection(), "beta")
+
+        view.revealMatch("alpha", occurrenceFromEnd: 5)
+        view.revealMatch("missing", occurrenceFromEnd: 0)
+
+        XCTAssertTrue(view.selectionActive)
+        XCTAssertEqual(view.getSelection(), "beta")
+    }
+
+    @MainActor
     func testRenderedTextReturnsOnlyTheRequestedTail() {
         let view = MyTermLocalProcessTerminalView(frame: .zero)
         view.feed(text: (1...100).map { "line \($0)" }.joined(separator: "\r\n"))

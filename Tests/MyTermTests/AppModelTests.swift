@@ -3470,6 +3470,67 @@ final class AppModelTests: XCTestCase {
         model.cancelPaneTabDrag()
     }
 
+    func testRequestBrowserFindCarriesTheQueryAndPlainFindDoesNot() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: nil,
+            startsTerminalProcesses: false
+        )
+        let groupID = model.selectedWorkspace.focusedTabGroupID
+        model.createBrowserTab(in: groupID)
+        let browserID = try XCTUnwrap(model.selectedTab?.browserSession?.id)
+
+        model.requestBrowserFind(in: browserID, query: "needle")
+        let queried = try XCTUnwrap(model.browserFindRequest)
+        XCTAssertEqual(queried.sessionID, browserID)
+        XCTAssertEqual(queried.query, "needle")
+
+        model.acknowledgeBrowserFind(sessionID: browserID, token: queried.token)
+        XCTAssertNil(model.browserFindRequest)
+
+        model.findInSelectedTab()
+        let plain = try XCTUnwrap(model.browserFindRequest)
+        XCTAssertEqual(plain.sessionID, browserID)
+        XCTAssertNil(plain.query)
+        XCTAssertNotEqual(plain.token, queried.token)
+    }
+
+    func testRequestBrowserFindIgnoresASessionWithoutAController() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: nil,
+            startsTerminalProcesses: false
+        )
+
+        model.requestBrowserFind(in: BrowserSessionID(), query: "needle")
+
+        XCTAssertNil(model.browserFindRequest)
+    }
+
+    func testRevealMatchDefaultsToNoOpOnASessionThatDoesNotSearchScrollback() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let engine = CapturingTerminalEngine()
+        _ = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: engine,
+            startsTerminalProcesses: true
+        )
+        let session = try XCTUnwrap(engine.sessions.first)
+
+        session.revealMatch("anything", occurrenceFromEnd: 2)
+
+        XCTAssertEqual(session.snapshotCallCount, 0)
+        XCTAssertEqual(session.showFindCallCount, 0)
+    }
+
     func testFindInSelectedTabOpensTheFocusedTerminalFindBar() throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
