@@ -243,7 +243,7 @@ struct JumpPaletteView: View {
                     .foregroundStyle(Theme.textSecondary)
             }
             HStack(spacing: 14) {
-                Text("↑↓ move")
+                Text("↑↓ or ⇥ move")
                 Text("↩ jump")
                 Text("⌘1–9 jump to a row")
                 Text("esc close")
@@ -393,7 +393,7 @@ private struct StateBadge: View {
 
 // MARK: - Text field
 
-/// An AppKit field so arrow keys, return and escape reach the palette without the field losing
+/// An AppKit field so arrow keys, tab, return and escape reach the palette without the field losing
 /// focus, which a SwiftUI `TextField` cannot promise on every macOS release this app supports.
 private struct JumpPaletteTextField: NSViewRepresentable {
     let text: String
@@ -483,6 +483,8 @@ private struct JumpPaletteTextField: NSViewRepresentable {
             case #selector(NSResponder.insertNewline(_:)): parent.onSubmit()
             case #selector(NSResponder.moveUp(_:)): parent.onMove(-1)
             case #selector(NSResponder.moveDown(_:)): parent.onMove(1)
+            case #selector(NSResponder.insertTab(_:)): parent.onMove(1)
+            case #selector(NSResponder.insertBacktab(_:)): parent.onMove(-1)
             case #selector(NSResponder.cancelOperation(_:)): parent.onEscape()
             default: return false
             }
