@@ -70,4 +70,42 @@ final class BrowserContextCaptureTests: XCTestCase {
         let truncated = await controller.pageText(maximumCharacters: 5)
         XCTAssertEqual(truncated, "first")
     }
+
+    @MainActor
+    func testFindOccurrenceSelectsTheNthMatchFromTheTopWhateverIsSelected() async throws {
+        let controller = BrowserSessionController(allowsLocalFileJavaScript: true)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = controller.webView
+        defer { controller.webView.stopLoading(); window.contentView = nil }
+        controller.webView.loadHTMLString("""
+            <html><body><p id='a'>Alpha one</p><p id='b'>alpha alpha two</p><p id='c'>nothing</p>
+            <p id='d'>ALPHA three</p></body></html>
+            """, baseURL: nil)
+        let deadline = Date().addingTimeInterval(10)
+        while controller.webView.isLoading || controller.webView.url == nil {
+            guard Date() < deadline else { return XCTFail("Fixture did not load") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        func selectedParagraph() async throws -> String? {
+            try await controller.webView.evaluateJavaScript(
+                "window.getSelection().anchorNode ? window.getSelection().anchorNode.parentElement.id : null") as? String
+        }
+        let expected = [(0, "a"), (1, "b"), (2, "b"), (3, "d")]
+        for (occurrence, paragraph) in expected {
+            // Leave the selection somewhere else, as a previous find would.
+            do {
+                _ = try await controller.webView.evaluateJavaScript(
+                    "(() => { const r = document.createRange(); r.selectNodeContents(document.getElementById('d')); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); return true; })()")
+            } catch { return XCTFail("select: \(error)") }
+            let found = await controller.findOccurrence("alpha", occurrence: occurrence)
+            XCTAssertTrue(found, "occurrence \(occurrence)")
+            let selected: String?
+            do { selected = try await selectedParagraph() } catch { return XCTFail("read: \(error)") }
+            XCTAssertEqual(selected, paragraph, "occurrence \(occurrence)")
+        }
+        let beyond = await controller.findOccurrence("alpha", occurrence: 4)
+        XCTAssertFalse(beyond, "a fifth match does not exist, and the find must not wrap to the first")
+    }
 }

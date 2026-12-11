@@ -242,6 +242,47 @@ public final class BrowserSessionController: NSObject, ObservableObject {
         }
     }
 
+    /// `pageText`, but a cancelled caller gets nil straight away. WebKit cannot abandon a script
+    /// that is running, so its late answer is dropped instead of being waited for.
+    public func pageTextUnlessCancelled(maximumCharacters: Int) async -> String? {
+        let relay = PageTextRelay()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                relay.install(continuation)
+                Task { @MainActor [weak self] in
+                    relay.finish(with: await self?.pageText(maximumCharacters: maximumCharacters))
+                }
+            }
+        } onCancel: {
+            relay.finish(with: nil)
+        }
+    }
+
+    /// Selects the match of `query` that has `occurrence` matches before it in the page, with the
+    /// first match being 0. WebKit's find continues from the page's current selection, so the
+    /// selection is cleared first to start from the top, and the find is then stepped forward
+    /// `occurrence + 1` times without wrapping. Returns false when the page has fewer matches or
+    /// the selection could not be cleared, in which case whatever the last step selected stays.
+    public func findOccurrence(_ query: String, occurrence: Int) async -> Bool {
+        guard !query.isEmpty, occurrence >= 0 else { return false }
+        lastAction = .find(query: query, backwards: false)
+        let configuration = WKFindConfiguration()
+        configuration.wraps = false
+        do {
+            _ = try await webView.evaluateJavaScript("window.getSelection().removeAllRanges()")
+        } catch {
+            // A page that is loading, blocked or crashed rejects script; there is nothing to select.
+            return false
+        }
+        for _ in 0...occurrence {
+            let found = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                webView.find(query, configuration: configuration) { continuation.resume(returning: $0.matchFound) }
+            }
+            guard found else { return false }
+        }
+        return true
+    }
+
     /// The page's visible text, truncated to `maximumCharacters`, read on demand for a local search.
     /// It is never stored or sent anywhere; `captureContext()` still deliberately excludes document dumps.
     /// Returns nil when the page has no text or cannot be read yet.
@@ -436,5 +477,37 @@ extension BrowserSessionController: WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         record(error: error)
+    }
+}
+
+/// Hands one result to a continuation exactly once, from whichever of the page's answer and a
+/// cancellation arrives first.
+private final class PageTextRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String?, Never>?
+    private var result: String??
+
+    func install(_ continuation: CheckedContinuation<String?, Never>) {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(returning: result)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func finish(with text: String?) {
+        lock.lock()
+        guard result == nil else {
+            lock.unlock()
+            return
+        }
+        result = .some(text)
+        let waiting = continuation
+        continuation = nil
+        lock.unlock()
+        waiting?.resume(returning: text)
     }
 }

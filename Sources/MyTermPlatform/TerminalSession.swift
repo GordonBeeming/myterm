@@ -32,7 +32,9 @@ public protocol TerminalProcessSession: AnyObject {
     /// Opens the engine's find bar over the scrollback, if it has one.
     func showFind()
     /// Scrolls the terminal to, and selects, the match of `text` that has `occurrenceFromEnd` later
-    /// matches after it (0 is the last match in the buffer). Does nothing when there is no such match.
+    /// matches after it (0 is the last match in the buffer). Does nothing when there is no such match,
+    /// and while an alternate-screen app is showing: the find would search that screen, while the
+    /// text the match was counted in is the normal buffer, so the count would not line up.
     func revealMatch(_ text: String, occurrenceFromEnd: Int)
     func terminate()
     /// Releases the view's attachment while leaving a persistent host running.

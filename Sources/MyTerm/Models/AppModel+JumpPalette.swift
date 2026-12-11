@@ -24,8 +24,10 @@ final class JumpPaletteModel {
     @ObservationIgnored var lastKeyboardMove = Date.distantPast
 
     /// Terminal scrollback and page text read when contents mode was first entered. Held only
-    /// while the palette is open and never written anywhere.
-    @ObservationIgnored var gatherTask: Task<JumpPaletteSourceSnapshot, Never>?
+    /// while the palette is open and never written anywhere. Terminals are read at once; pages
+    /// are read by a task, which a search that excludes browsers never starts.
+    @ObservationIgnored var terminalSnapshot: JumpPaletteTerminalSnapshot?
+    @ObservationIgnored var pageTask: Task<JumpPalettePageSnapshot, Never>?
     @ObservationIgnored var searchTask: Task<Void, Never>?
     @ObservationIgnored var searchGeneration: UInt64 = 0
     /// Whatever held the keyboard when the palette opened, so Escape can give it back.
@@ -45,9 +47,10 @@ final class JumpPaletteModel {
     /// Drops everything the last presentation read, including the cached tab contents.
     func reset() {
         searchTask?.cancel()
-        gatherTask?.cancel()
+        pageTask?.cancel()
         searchTask = nil
-        gatherTask = nil
+        pageTask = nil
+        terminalSnapshot = nil
         searchGeneration &+= 1
         setText("")
         rows = []
@@ -58,11 +61,16 @@ final class JumpPaletteModel {
     }
 }
 
-/// The text read from open tabs, and how many tabs could not be read.
-struct JumpPaletteSourceSnapshot: Sendable {
+/// The scrollback read from terminals, and how many had no session to read from.
+struct JumpPaletteTerminalSnapshot: Sendable {
     var sources: [JumpPaletteContentSource] = []
-    var skippedTerminalCount = 0
-    var skippedBrowserCount = 0
+    var skippedCount = 0
+}
+
+/// The text read from browser pages, and how many could not be read.
+struct JumpPalettePageSnapshot: Sendable {
+    var sources: [JumpPaletteContentSource] = []
+    var skippedCount = 0
 }
 
 enum JumpPaletteLimits {
@@ -131,9 +139,17 @@ extension AppModel {
     /// finished turn once it is read, so `$idle` and `$finished` would never find a real session.
     func jumpPaletteProjection() -> RemoteWorkspaceProjection {
         let base = companionWorkspaceProjection()
+        // The sidebar lists folders' workspaces and then the unfiled ones, pinned first in each, which
+        // is not the order the store keeps them in. The palette's lists follow what the sidebar shows.
+        let sidebarOrder = SidebarVisibleRows.workspaceOrder(
+            folders: folders, workspaces: workspaces, includingCollapsed: true
+        ).map(\.id)
+        let position = Dictionary(uniqueKeysWithValues: sidebarOrder.enumerated().map { ($1, $0) })
         return RemoteWorkspaceProjection(
             folders: base.folders,
-            workspaces: base.workspaces.map { workspace in
+            workspaces: base.workspaces.sorted {
+                position[$0.id, default: Int.max] < position[$1.id, default: Int.max]
+            }.map { workspace in
                 RemoteWorkspaceItem(
                     id: workspace.id, title: workspace.title, folderID: workspace.folderID,
                     isPinned: workspace.isPinned, color: workspace.color, emoji: workspace.emoji,
@@ -204,43 +220,81 @@ extension AppModel {
     }
 
     private func runJumpPaletteContentSearch(_ query: JumpPaletteQuery, generation: UInt64) async {
-        let snapshot = await jumpPaletteSourceSnapshot()
-        guard !Task.isCancelled, jumpPalette.searchGeneration == generation else { return }
+        // The debounce can wake just as the palette closes, so look before reading anything.
+        guard isCurrentJumpPaletteSearch(generation) else { return }
+        let palette = jumpPalette
 
+        let terminals = palette.terminalSnapshot ?? jumpPaletteTerminalSources()
+        palette.terminalSnapshot = terminals
+        // A state filter selects terminals only, so it never waits for a page to be read.
+        let includesPages = query.states.isEmpty
+
+        let terminalRows = await jumpPaletteContentRows(for: query, sources: terminals.sources)
+        guard isCurrentJumpPaletteSearch(generation) else { return }
+        palette.skippedTerminalCount = terminals.skippedCount
+        palette.skippedBrowserCount = 0
+        palette.rows = terminalRows
+        palette.selectedIndex = 0
+        palette.isSearching = includesPages
+        guard includesPages else { return }
+
+        let task = palette.pageTask ?? Task { [self] in await jumpPalettePageSources() }
+        palette.pageTask = task
+        let pages = await task.value
+        guard isCurrentJumpPaletteSearch(generation) else { return }
+        // Searched together, so the terminals-first order and the row cap are the core's.
+        let rows = await jumpPaletteContentRows(for: query, sources: terminals.sources + pages.sources)
+        guard isCurrentJumpPaletteSearch(generation) else { return }
+        palette.skippedBrowserCount = pages.skippedCount
+        palette.rows = rows
+        palette.selectedIndex = 0
+        palette.isSearching = false
+    }
+
+    private func isCurrentJumpPaletteSearch(_ generation: UInt64) -> Bool {
+        !Task.isCancelled && isJumpPalettePresented && jumpPalette.searchGeneration == generation
+    }
+
+    private func jumpPaletteContentRows(for query: JumpPaletteQuery,
+                                        sources: [JumpPaletteContentSource]) async -> [JumpPaletteRow] {
         // The text is read once, but a terminal can have finished since, so each source takes the
         // tab as it is now and a tab that has gone is dropped.
         let current = Dictionary(
             SessionNavigationItem.items(in: jumpPaletteProjection(), prioritizeAttention: false).map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let sources = snapshot.sources.compactMap { source in
+        let fresh = sources.compactMap { source in
             current[source.item.id].map { JumpPaletteContentSource(item: $0, text: source.text) }
         }
-        let rows = await Task.detached(priority: .userInitiated) {
-            JumpPalette.contentRows(for: query, sources: sources)
+        return await Task.detached(priority: .userInitiated) {
+            JumpPalette.contentRows(for: query, sources: fresh)
         }.value
-        guard !Task.isCancelled, jumpPalette.searchGeneration == generation else { return }
-
-        let palette = jumpPalette
-        palette.skippedTerminalCount = snapshot.skippedTerminalCount
-        palette.skippedBrowserCount = snapshot.skippedBrowserCount
-        palette.rows = rows
-        palette.selectedIndex = 0
-        palette.isSearching = false
     }
 
-    /// Reads every tab once per presentation; later keystrokes reuse what the first one read.
-    private func jumpPaletteSourceSnapshot() async -> JumpPaletteSourceSnapshot {
-        if let task = jumpPalette.gatherTask { return await task.value }
-        let task = Task { [self] in await jumpPaletteContentSources() }
-        jumpPalette.gatherTask = task
-        return await task.value
+    /// The scrollback of every terminal that has a session in this process. A shell that has
+    /// exited keeps its session, and so its scrollback, which is still on screen in the pane, so it
+    /// is searched too. Terminals with no session, such as those of a workspace not opened since
+    /// launch, are counted so the palette can say so.
+    func jumpPaletteTerminalSources() -> JumpPaletteTerminalSnapshot {
+        var snapshot = JumpPaletteTerminalSnapshot()
+        for item in SessionNavigationItem.items(in: jumpPaletteProjection(), prioritizeAttention: false)
+        where item.tab.kind == .terminal {
+            guard let sessionID = item.tab.terminalSessionID, let session = terminalSessions[sessionID] else {
+                snapshot.skippedCount += 1
+                continue
+            }
+            let text = session.contentSnapshot(maximumCharacters: JumpPaletteLimits.terminalCharacters)
+            snapshot.sources.append(JumpPaletteContentSource(item: item, text: text))
+        }
+        return snapshot
     }
 
-    /// The text of every tab MyTerm can read right now. A terminal needs a running session and a
-    /// browser needs a loaded page; the ones without are counted so the palette can say so.
-    func jumpPaletteContentSources() async -> JumpPaletteSourceSnapshot {
+    /// The text of every browser page that is loaded. The reads run side by side and are cancelled
+    /// with this task, which closing the palette does, and it then returns an empty snapshot at once
+    /// rather than waiting for WebKit to answer pages nobody will search.
+    func jumpPalettePageSources() async -> JumpPalettePageSnapshot {
         let items = SessionNavigationItem.items(in: jumpPaletteProjection(), prioritizeAttention: false)
+            .filter { $0.tab.kind == .browser }
         let browserSessionIDs = Dictionary(
             workspaces.flatMap(\.allTabs).compactMap { tab in
                 tab.browserSession.map { (tab.id, $0.id) }
@@ -248,41 +302,38 @@ extension AppModel {
             uniquingKeysWith: { first, _ in first }
         )
 
-        var snapshot = JumpPaletteSourceSnapshot()
+        var snapshot = JumpPalettePageSnapshot()
         var pages: [(item: SessionNavigationItem, controller: BrowserSessionController)] = []
         for item in items {
-            switch item.tab.kind {
-            case .terminal:
-                guard let sessionID = item.tab.terminalSessionID,
-                      let session = terminalSessions[sessionID] else {
-                    snapshot.skippedTerminalCount += 1
-                    continue
-                }
-                let text = session.contentSnapshot(maximumCharacters: JumpPaletteLimits.terminalCharacters)
-                snapshot.sources.append(JumpPaletteContentSource(item: item, text: text))
-            case .browser:
-                guard let sessionID = browserSessionIDs[item.id],
-                      let controller = browserControllers[sessionID] else {
-                    snapshot.skippedBrowserCount += 1
-                    continue
-                }
-                pages.append((item, controller))
-            }
-        }
-
-        // Page reads wait on web content, so they run side by side instead of one after another.
-        let reads: [Task<String?, Never>] = pages.map { page in
-            let controller = page.controller
-            return Task { await controller.pageText(maximumCharacters: JumpPaletteLimits.pageCharacters) }
-        }
-        var texts: [String?] = []
-        for read in reads { texts.append(await read.value) }
-        for (index, page) in pages.enumerated() {
-            guard let text = texts[index] else {
-                snapshot.skippedBrowserCount += 1
+            guard let sessionID = browserSessionIDs[item.id], let controller = browserControllers[sessionID] else {
+                snapshot.skippedCount += 1
                 continue
             }
-            snapshot.sources.append(JumpPaletteContentSource(item: page.item, text: text))
+            pages.append((item, controller))
+        }
+
+        // A task group would be the natural shape, but the compiler's isolation checker crashes on
+        // handing it these main-actor controllers. Plain tasks, cancelled with this one, do the same.
+        let reads: [Task<String?, Never>] = pages.map { page in
+            let controller = page.controller
+            return Task {
+                await controller.pageTextUnlessCancelled(maximumCharacters: JumpPaletteLimits.pageCharacters)
+            }
+        }
+        let texts: [String?] = await withTaskCancellationHandler {
+            var collected: [String?] = []
+            for read in reads { collected.append(await read.value) }
+            return collected
+        } onCancel: {
+            for read in reads { read.cancel() }
+        }
+        if Task.isCancelled { return JumpPalettePageSnapshot() }
+        for index in pages.indices {
+            guard let text = texts[index] else {
+                snapshot.skippedCount += 1
+                continue
+            }
+            snapshot.sources.append(JumpPaletteContentSource(item: pages[index].item, text: text))
         }
         return snapshot
     }
@@ -361,10 +412,9 @@ extension AppModel {
             return true
         case .tab(let item):
             return revealJumpPaletteTab(item)
-        case .contentLine(let item, let occurrenceFromEnd, let duplicatesAfter):
+        case .contentLine(let item, _, let duplicatesAfter):
             guard revealJumpPaletteTab(item) else { return false }
-            revealContentMatch(in: item, query: query, lineTitle: row.title,
-                               duplicatesAfter: duplicatesAfter, storedOccurrence: occurrenceFromEnd)
+            revealContentMatch(in: item, query: query, lineTitle: row.title, duplicatesAfter: duplicatesAfter)
             return true
         }
     }
@@ -378,25 +428,34 @@ extension AppModel {
         return true
     }
 
+    /// Scrolls to the line a contents row stands for. Whatever the tab printed or loaded since the
+    /// row was built is allowed for by finding the line again in the text as it is now; a line that
+    /// cannot be found again is not guessed at, and the tab is simply left open.
     private func revealContentMatch(in item: SessionNavigationItem, query: JumpPaletteQuery,
-                                    lineTitle: String, duplicatesAfter: Int, storedOccurrence: Int) {
+                                    lineTitle: String, duplicatesAfter: Int) {
         guard let firstWord = query.words.first else { return }
         switch item.tab.kind {
         case .terminal:
             guard let sessionID = item.tab.terminalSessionID,
                   let session = terminalSession(for: sessionID) else { return }
-            // The text was read when contents mode began and the terminal has kept printing since.
-            // Later output holds more matches, so the count is redone against the text as it is now.
             let current = session.contentSnapshot(maximumCharacters: JumpPaletteLimits.terminalCharacters)
-            let occurrence = JumpPalette.occurrenceFromEnd(
-                ofLineTitled: lineTitle, duplicatesAfter: duplicatesAfter, firstWord: firstWord, in: current)
-                ?? storedOccurrence
+            guard let occurrence = JumpPalette.occurrenceFromEnd(
+                ofLineTitled: lineTitle, duplicatesAfter: duplicatesAfter, firstWord: firstWord, in: current
+            ) else { return }
             session.revealMatch(firstWord, occurrenceFromEnd: occurrence)
         case .browser:
             guard let sessionID = workspaces.first(where: { $0.id == item.workspaceID })?
-                .allTabs.first(where: { $0.id == item.id })?.browserSession?.id else { return }
-            // The row matched every word somewhere on its line, which a phrase search would not.
-            requestBrowserFind(in: sessionID, query: firstWord)
+                .allTabs.first(where: { $0.id == item.id })?.browserSession?.id,
+                let controller = browserControllers[sessionID] else { return }
+            Task { [weak self] in
+                let text = await controller.pageText(maximumCharacters: JumpPaletteLimits.pageCharacters)
+                // A line that has gone still gets the find bar, searching for the word without a position.
+                let occurrence = text.flatMap {
+                    JumpPalette.matchesBefore(lineTitled: lineTitle, duplicatesAfter: duplicatesAfter,
+                                              firstWord: firstWord, in: $0)
+                }
+                self?.requestBrowserFind(in: sessionID, query: firstWord, occurrence: occurrence)
+            }
         }
     }
 

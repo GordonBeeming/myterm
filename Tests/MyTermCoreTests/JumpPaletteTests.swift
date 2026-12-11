@@ -395,6 +395,15 @@ extension JumpPaletteTests {
                                                    firstWord: "error", in: text), "Not enough twins")
     }
 
+    func testMatchesBeforeCountsForwardAndTellsTwinsApart() {
+        let text = "error a\nerror error b\nerror a\nnoise"
+        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error a", duplicatesAfter: 1, firstWord: "error", in: text), 0)
+        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error a", duplicatesAfter: 0, firstWord: "error", in: text), 3)
+        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error error b", duplicatesAfter: 0, firstWord: "ERROR", in: text), 1)
+        XCTAssertNil(JumpPalette.matchesBefore(lineTitled: "error a", duplicatesAfter: 2, firstWord: "error", in: text))
+        XCTAssertNil(JumpPalette.matchesBefore(lineTitled: "gone", duplicatesAfter: 0, firstWord: "error", in: text))
+    }
+
     func testRecountIsNilWhenTheLineIsGoneAndMatchesCappedTitles() {
         XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "gone", duplicatesAfter: 0, firstWord: "x", in: "a\nb"))
         let long = String(repeating: "x", count: 500)

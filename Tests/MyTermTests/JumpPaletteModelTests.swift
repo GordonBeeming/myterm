@@ -220,14 +220,137 @@ final class JumpPaletteModelTests: XCTestCase {
         XCTAssertEqual(fixture.session.reveals.map(\.text), ["error"])
         XCTAssertEqual(fixture.session.reveals.map(\.occurrence), [3], "Later output adds matches after the line")
 
-        fixture.session.snapshot = "scrolled away"
+        // Replacement output with plenty of matches but not the line: nothing is guessed.
+        fixture.session.snapshot = "other\nerror x\nerror y\nerror z\nerror w"
         model.toggleJumpPalette()
         model.setJumpPaletteText("!error one")
         model.open(line)
-        XCTAssertEqual(fixture.session.reveals.last?.occurrence, 1, "A vanished line falls back to the stored count")
+        XCTAssertEqual(fixture.session.reveals.count, 1, "an unidentifiable line opens the tab and reveals nothing")
+        XCTAssertFalse(model.isJumpPalettePresented)
     }
 
-    func testBrowserContentJumpFindsTheFirstWordOnly() throws {
+    func testEqualLinesRevealTheOneThatWasPicked() throws {
+        let fixture = try makeSessionFixture()
+        let model = fixture.model
+        let item = try XCTUnwrap(SessionNavigationItem.items(in: model.companionWorkspaceProjection())
+            .first { $0.id == fixture.tabID })
+        fixture.session.snapshot = "error one\nnoise error\nerror one"
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!error one")
+        model.open(JumpPaletteRow(id: "older", section: .terminalOutput,
+                                  destination: .contentLine(item, occurrenceFromEnd: 2, duplicatesAfter: 1),
+                                  title: "error one", subtitle: ""))
+        XCTAssertEqual(fixture.session.reveals.map(\.occurrence), [2])
+    }
+
+    // MARK: - Gathering
+
+    func testAStoppedShellsScrollbackIsStillSearchedAndNotSkipped() async throws {
+        let fixture = try makeSessionFixture()
+        let model = fixture.model
+        fixture.session.snapshot = "last build log line"
+        fixture.session.isRunning = false
+        fixture.session.emit(.processTerminated(exitCode: 0))
+        let sessionID = try XCTUnwrap(model.selectedTab?.terminalSession?.id)
+        XCTAssertNotNil(model.terminalSession(for: sessionID), "the session object outlives its shell")
+
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!build")
+        try await waitForRows(model) { !$0.isEmpty }
+        XCTAssertEqual(model.jumpPalette.rows.first?.title, "last build log line")
+        XCTAssertEqual(model.jumpPalette.skippedTerminalCount, 0)
+    }
+
+    func testClosingThePaletteBeforeTheDebounceEndsReadsNothingAndKeepsNothing() async throws {
+        let fixture = try makeSessionFixture()
+        let model = fixture.model
+        fixture.session.snapshot = "log"
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!log")
+        model.dismissJumpPalette()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(model.jumpPalette.terminalSnapshot)
+        XCTAssertNil(model.jumpPalette.pageTask)
+        XCTAssertTrue(model.jumpPalette.rows.isEmpty)
+    }
+
+    func testAStateFilteredSearchNeverReadsPagesAndAPlainOneDoes() async throws {
+        let fixture = try makeSessionFixture()
+        let model = fixture.model
+        model.createBrowserTab()
+        fixture.session.snapshot = "build log"
+        fixture.session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .working)))
+
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!log $working ")
+        try await waitForRows(model) { !$0.isEmpty }
+        XCTAssertNil(model.jumpPalette.pageTask, "a state filter excludes browsers, so no page is read")
+        XCTAssertFalse(model.jumpPalette.isSearching)
+
+        model.setJumpPaletteText("!log")
+        try await waitForRows(model) { !$0.isEmpty }
+        for _ in 0..<200 where model.jumpPalette.isSearching { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertNotNil(model.jumpPalette.pageTask)
+        XCTAssertFalse(model.jumpPalette.isSearching)
+
+        model.dismissJumpPalette()
+        XCTAssertNil(model.jumpPalette.pageTask, "nothing read outlives the presentation")
+        XCTAssertNil(model.jumpPalette.terminalSnapshot)
+    }
+
+    func testPaletteListsFollowTheSidebarsOrderNotTheStores() throws {
+        let model = try makeModel()
+        let firstID = model.store.selectedWorkspaceID
+        model.createWorkspace()
+        let pinnedID = model.store.selectedWorkspaceID
+        model.setWorkspacePinned(pinnedID, isPinned: true)
+        model.createWorkspace()
+        let filedID = model.store.selectedWorkspaceID
+        let folderID = try model.store.createFolder(title: "Projects")
+        model.moveWorkspace(filedID, to: folderID)
+        XCTAssertEqual(model.workspaces.map(\.id), [firstID, pinnedID, filedID], "the store's own order")
+
+        let expected = SidebarVisibleRows.workspaceOrder(folders: model.folders, workspaces: model.workspaces,
+                                                         includingCollapsed: true).map(\.id)
+        XCTAssertEqual(expected, [filedID, pinnedID, firstID])
+        XCTAssertEqual(model.jumpPaletteProjection().workspaces.map(\.id), expected)
+        model.toggleJumpPalette()
+        let recentOrder = model.jumpPalette.rows.compactMap { row -> WorkspaceID? in
+            if case .tab(let item) = row.destination { item.workspaceID } else { nil }
+        }
+        XCTAssertEqual(recentOrder, expected)
+    }
+
+    func testBrowserContentJumpFindsTheFirstWordAtTheLinesPosition() async throws {
+        let model = try makeModel()
+        model.createBrowserTab()
+        let tab = try XCTUnwrap(model.selectedTab)
+        let browserID = try XCTUnwrap(tab.browserSession?.id)
+        let controller = try XCTUnwrap(model.browserController(for: browserID))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView = controller.webView
+        defer { controller.webView.stopLoading(); window.contentView = nil }
+        controller.webView.loadHTMLString(
+            "<html><body><p>disk one</p><p>timeout on disk</p><p>disk disk three</p></body></html>", baseURL: nil)
+        for _ in 0..<400 where controller.webView.isLoading || controller.webView.url == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let item = try XCTUnwrap(SessionNavigationItem.items(in: model.companionWorkspaceProjection())
+            .first { $0.id == tab.id })
+
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!disk timeout")
+        model.open(JumpPaletteRow(id: "page", section: .browserPages,
+                                  destination: .contentLine(item, occurrenceFromEnd: 3, duplicatesAfter: 0),
+                                  title: "timeout on disk", subtitle: ""))
+        for _ in 0..<200 where model.browserFindRequest == nil { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.browserFindRequest?.sessionID, browserID)
+        XCTAssertEqual(model.browserFindRequest?.query, "disk", "the first word only")
+        XCTAssertEqual(model.browserFindRequest?.occurrence, 1, "one match, in the line above, comes first")
+    }
+
+    func testBrowserContentJumpForALineThatWentAwayJustOpensTheFindBar() async throws {
         let model = try makeModel()
         model.createBrowserTab()
         let tab = try XCTUnwrap(model.selectedTab)
@@ -240,8 +363,10 @@ final class JumpPaletteModelTests: XCTestCase {
         model.open(JumpPaletteRow(id: "page", section: .browserPages,
                                   destination: .contentLine(item, occurrenceFromEnd: 0, duplicatesAfter: 0),
                                   title: "timeout on disk", subtitle: ""))
+        for _ in 0..<200 where model.browserFindRequest == nil { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(model.browserFindRequest?.sessionID, browserID)
         XCTAssertEqual(model.browserFindRequest?.query, "disk")
+        XCTAssertNil(model.browserFindRequest?.occurrence)
     }
 
     // MARK: - Focus

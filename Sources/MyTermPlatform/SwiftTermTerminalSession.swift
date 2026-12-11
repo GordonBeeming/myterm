@@ -2592,7 +2592,9 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     /// A backwards search wraps to the last match once it runs out, so the match count is checked
     /// first: asking for an occurrence that does not exist must not land on a different one.
     func revealMatch(_ text: String, occurrenceFromEnd: Int) {
-        guard !text.isEmpty, occurrenceFromEnd >= 0 else { return }
+        // The find searches the active buffer, and `renderedText` reads the normal one while an
+        // alternate screen is up, so a count made from that text means nothing to the find.
+        guard !text.isEmpty, occurrenceFromEnd >= 0, !getTerminal().isCurrentBufferAlternate else { return }
         let options = SearchOptions(caseSensitive: false, regex: false, wholeWord: false)
         // The count searches the whole buffer from the top, whatever the current search state, so it
         // can run first: a reveal that cannot happen must leave the person's selection alone.

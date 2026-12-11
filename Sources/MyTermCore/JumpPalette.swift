@@ -313,6 +313,23 @@ public enum JumpPalette {
         return nil
     }
 
+    /// How many matches of `firstWord` sit in the lines before the one shown as `title`, which is
+    /// how many a forward find has to step over to reach that line's first match. Lines are told
+    /// apart from their twins by `duplicatesAfter`, as in `occurrenceFromEnd`. Nil when the line is
+    /// not in `text`.
+    public static func matchesBefore(lineTitled title: String, duplicatesAfter: Int, firstWord: String,
+                                     in text: String) -> Int? {
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        var twinsSeen = 0
+        for index in lines.indices.reversed() where contentTitle(of: lines[index]) == title {
+            if twinsSeen == duplicatesAfter {
+                return lines[..<index].reduce(0) { $0 + matchCount(of: firstWord, in: $1) }
+            }
+            twinsSeen += 1
+        }
+        return nil
+    }
+
     /// Non-overlapping, case-insensitive matches, which is how the terminal's find counts them.
     private static func matchCount(of word: String, in text: String) -> Int {
         guard !word.isEmpty else { return 0 }

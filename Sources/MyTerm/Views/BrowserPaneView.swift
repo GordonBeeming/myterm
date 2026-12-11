@@ -393,7 +393,13 @@ private struct ObservedBrowserTabContent: View {
         guard let query = model.browserFindRequest?.query, !query.isEmpty, lastRunFindToken != token else { return }
         lastRunFindToken = token
         findQuery = query
-        findInPane(query)
+        if let occurrence = model.browserFindRequest?.occurrence {
+            selectWithoutFocusingContent()
+            let controller = controller
+            Task { _ = await controller.findOccurrence(query, occurrence: occurrence) }
+        } else {
+            findInPane(query)
+        }
     }
     private func acknowledgeAddressFocus(_ token: UInt64) {
         model.acknowledgeBrowserAddressFocus(sessionID: browser.id, token: token)

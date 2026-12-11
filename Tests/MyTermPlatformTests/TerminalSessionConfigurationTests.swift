@@ -521,6 +521,22 @@ final class TerminalSessionConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testRevealMatchDoesNothingWhileTheAlternateScreenIsShowing() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.feed(text: "alpha on the normal screen\r\n")
+        view.feed(text: "\u{1B}[?1049h")
+        view.feed(text: "alpha on the alternate screen\r\n")
+        XCTAssertTrue(view.getTerminal().isCurrentBufferAlternate, "the fixture must be on the alternate screen")
+
+        view.revealMatch("alpha", occurrenceFromEnd: 0)
+        XCTAssertFalse(view.selectionActive)
+
+        view.feed(text: "\u{1B}[?1049l")
+        view.revealMatch("alpha", occurrenceFromEnd: 0)
+        XCTAssertTrue(view.selectionActive, "back on the normal screen the reveal works again")
+    }
+
+    @MainActor
     func testAFailedRevealKeepsAnExistingSelection() {
         let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
         view.feed(text: "alpha\r\nbeta\r\n")

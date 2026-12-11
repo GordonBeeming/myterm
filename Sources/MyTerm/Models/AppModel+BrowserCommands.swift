@@ -11,11 +11,15 @@ struct BrowserFindRequest: Equatable, Sendable {
     let token: UInt64
     /// Text to search for as soon as the find bar opens; nil leaves the bar to the person.
     var query: String?
+    /// With a query, the match to land on, counting from the top of the page with the first as 0.
+    /// Nil searches for the next match as the find bar always has.
+    var occurrence: Int?
 
-    init(sessionID: BrowserSessionID, token: UInt64, query: String? = nil) {
+    init(sessionID: BrowserSessionID, token: UInt64, query: String? = nil, occurrence: Int? = nil) {
         self.sessionID = sessionID
         self.token = token
         self.query = query
+        self.occurrence = occurrence
     }
 }
 
@@ -94,10 +98,12 @@ extension AppModel {
     }
 
     /// Opens the find bar of a specific browser session with `query` already searched.
-    func requestBrowserFind(in sessionID: BrowserSessionID, query: String) {
+    func requestBrowserFind(in sessionID: BrowserSessionID, query: String, occurrence: Int? = nil) {
         guard browserControllers[sessionID] != nil else { return }
         nextBrowserFindToken &+= 1
-        browserFindRequest = BrowserFindRequest(sessionID: sessionID, token: nextBrowserFindToken, query: query)
+        browserFindRequest = BrowserFindRequest(
+            sessionID: sessionID, token: nextBrowserFindToken, query: query, occurrence: occurrence
+        )
     }
 
     func acknowledgeBrowserFind(sessionID: BrowserSessionID, token: UInt64) {
