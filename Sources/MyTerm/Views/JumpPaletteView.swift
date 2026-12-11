@@ -284,7 +284,7 @@ private struct JumpPaletteRowView: View {
         switch row.destination {
         case .folder: "folder"
         case .workspace: "rectangle.split.2x1"
-        case .tab(let item), .contentLine(let item, _): item.tab.kind == .browser ? "globe" : "terminal"
+        case .tab(let item), .contentLine(let item, _, _): item.tab.kind == .browser ? "globe" : "terminal"
         case .stateSuggestion: "circle"
         }
     }
@@ -353,7 +353,7 @@ private struct JumpPaletteRowView: View {
         case .folder: kind = "Folder"
         case .workspace: kind = "Workspace"
         case .tab(let item): kind = item.tab.kind == .browser ? "Browser" : "Terminal"
-        case .contentLine(let item, _): kind = item.tab.kind == .browser ? "Browser page text" : "Terminal output"
+        case .contentLine(let item, _, _): kind = item.tab.kind == .browser ? "Browser page text" : "Terminal output"
         case .stateSuggestion: kind = "Agent state filter"
         }
         return [kind, row.title, row.subtitle, row.state?.label ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")

@@ -101,7 +101,10 @@ final class JumpPaletteTests: XCTestCase {
         XCTAssertEqual(echo.mode, .contents)
         XCTAssertEqual(echo.words, ["echo", "$HOME"])
         XCTAssertTrue(echo.states.isEmpty)
-        XCTAssertEqual(JumpPaletteQuery(parsing: "$zzz").pendingStateToken, "zzz", "Still being typed")
+        XCTAssertNil(JumpPaletteQuery(parsing: "$zzz").pendingStateToken, "No state starts with zzz")
+        XCTAssertEqual(JumpPaletteQuery(parsing: "$zzz").words, ["$zzz"])
+        XCTAssertEqual(JumpPaletteQuery(parsing: "!echo $HOME").words, ["echo", "$HOME"], "No trailing space")
+        XCTAssertEqual(JumpPaletteQuery(parsing: "$wo").pendingStateToken, "wo", "Could still become $working")
     }
 
     func testPendingWordThatSpellsAWholeStateIsAppliedWithoutASpace() {
@@ -249,7 +252,9 @@ final class JumpPaletteTests: XCTestCase {
         XCTAssertEqual(rows("relay $f", in: source).map(\.title), ["Finished"])
         XCTAssertEqual(rows("$WO", in: source).map(\.title), ["Working"])
         XCTAssertEqual(rows("!$w", in: source).map(\.title), ["Working"], "Works in contents mode too")
-        XCTAssertTrue(rows("$zzz", in: source).isEmpty)
+        XCTAssertTrue(rows("$zzz", in: source).isEmpty, "A literal word nothing contains")
+        let echo = projection(api: [tab("echo $HOME")])
+        XCTAssertEqual(rows("$HOME", in: echo).map(\.title), ["echo $HOME"], "Typed without a trailing space")
     }
 
     func testContentsModeProducesNoJumpRows() {
@@ -265,9 +270,9 @@ final class JumpPaletteTests: XCTestCase {
         let result = content("!error", [source(terminal, text)])
         XCTAssertEqual(result.map(\.title), ["error three", "error two", "error one"])
         XCTAssertEqual(result.map(\.destination), [
-            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 0),
-            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 1),
-            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 2)])
+            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 0, duplicatesAfter: 0),
+            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 1, duplicatesAfter: 0),
+            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 2, duplicatesAfter: 0)])
         XCTAssertEqual(Set(result.map(\.id)).count, 3)
         XCTAssertEqual(result.first?.subtitle, "Shell · Client · API work")
         XCTAssertEqual(result.first?.section, .terminalOutput)
@@ -275,7 +280,7 @@ final class JumpPaletteTests: XCTestCase {
 
     private func occurrences(_ rows: [JumpPaletteRow]) -> [Int] {
         rows.compactMap { row in
-            if case .contentLine(_, let n) = row.destination { return n } else { return nil }
+            if case .contentLine(_, let n, _) = row.destination { return n } else { return nil }
         }
     }
 
@@ -354,10 +359,10 @@ final class JumpPaletteTests: XCTestCase {
 extension JumpPaletteTests {
     func testRecountFindsTheLastEqualLineAndCountsMatchesAfterIt() {
         let text = "error one\nnoise\nerror one\nerror two  \nERROR error three\n"
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", firstWord: "error", in: text), 3,
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 0, firstWord: "error", in: text), 3,
                        "The later of two equal lines, with 1 + 2 matches after it")
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "ERROR error three", firstWord: "error", in: text), 0)
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error two", firstWord: "error", in: text), 2,
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "ERROR error three", duplicatesAfter: 0, firstWord: "error", in: text), 0)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error two", duplicatesAfter: 0, firstWord: "error", in: text), 2,
                        "Trailing whitespace does not change the line")
     }
 
@@ -367,24 +372,41 @@ extension JumpPaletteTests {
             for: JumpPaletteQuery(parsing: "!error"),
             sources: [source(tab("Shell"), before)]).last)
         XCTAssertEqual(row.title, "error one")
-        guard case .contentLine(_, let stored) = row.destination else { return XCTFail("not a content row") }
+        guard case .contentLine(_, let stored, let twins) = row.destination else { return XCTFail("not a content row") }
         XCTAssertEqual(stored, 1)
         let after = before + "\nerror three\nerror four"
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: row.title, firstWord: "error", in: after), 3)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: row.title, duplicatesAfter: twins, firstWord: "error", in: after), 3)
+    }
+
+    func testEqualLinesAreToldApartByHowManyTwinsFollow() throws {
+        let text = "error one\nnoise error\nerror one"
+        let rows = JumpPalette.contentRows(for: JumpPaletteQuery(parsing: "!error one"),
+                                           sources: [source(tab("Shell"), text)])
+        XCTAssertEqual(rows.map(\.title), ["error one", "error one"])
+        let twins = rows.compactMap { row -> Int? in
+            if case .contentLine(_, _, let n) = row.destination { n } else { nil }
+        }
+        XCTAssertEqual(twins, [0, 1])
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 0,
+                                                     firstWord: "error", in: text), 0)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 1,
+                                                     firstWord: "error", in: text), 2, "Skips the newer twin")
+        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 2,
+                                                   firstWord: "error", in: text), "Not enough twins")
     }
 
     func testRecountIsNilWhenTheLineIsGoneAndMatchesCappedTitles() {
-        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "gone", firstWord: "x", in: "a\nb"))
+        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "gone", duplicatesAfter: 0, firstWord: "x", in: "a\nb"))
         let long = String(repeating: "x", count: 500)
         let capped = String(long.prefix(240))
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: capped, firstWord: "x", in: "\(long)\nxx"), 2)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: capped, duplicatesAfter: 0, firstWord: "x", in: "\(long)\nxx"), 2)
     }
 }
 
 private extension JumpPaletteRow {
     var sourceItem: SessionNavigationItem {
         switch destination {
-        case .tab(let item), .contentLine(let item, _): item
+        case .tab(let item), .contentLine(let item, _, _): item
         default: preconditionFailure("Row has no tab destination")
         }
     }

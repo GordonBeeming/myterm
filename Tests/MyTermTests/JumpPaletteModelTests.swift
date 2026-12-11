@@ -210,7 +210,7 @@ final class JumpPaletteModelTests: XCTestCase {
         let item = try XCTUnwrap(SessionNavigationItem.items(in: model.companionWorkspaceProjection())
             .first { $0.id == fixture.tabID })
         let line = JumpPaletteRow(id: "content", section: .terminalOutput,
-                                  destination: .contentLine(item, occurrenceFromEnd: 1),
+                                  destination: .contentLine(item, occurrenceFromEnd: 1, duplicatesAfter: 0),
                                   title: "error one", subtitle: "")
 
         fixture.session.snapshot = "error one\nerror two\nerror three\nerror four"
@@ -238,7 +238,7 @@ final class JumpPaletteModelTests: XCTestCase {
         model.toggleJumpPalette()
         model.setJumpPaletteText("!disk timeout")
         model.open(JumpPaletteRow(id: "page", section: .browserPages,
-                                  destination: .contentLine(item, occurrenceFromEnd: 0),
+                                  destination: .contentLine(item, occurrenceFromEnd: 0, duplicatesAfter: 0),
                                   title: "timeout on disk", subtitle: ""))
         XCTAssertEqual(model.browserFindRequest?.sessionID, browserID)
         XCTAssertEqual(model.browserFindRequest?.query, "disk")
@@ -261,6 +261,43 @@ final class JumpPaletteModelTests: XCTestCase {
 
         XCTAssertFalse(model.isJumpPalettePresented)
         XCTAssertTrue(window.firstResponder === first)
+    }
+
+    func testEscapeFromATextFieldFocusesTheFieldNotTheSharedEditor() throws {
+        let model = try makeModel()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        let address = NSTextField(frame: NSRect(x: 0, y: 0, width: 140, height: 22))
+        let other = FocusableView(frame: NSRect(x: 150, y: 0, width: 50, height: 22))
+        window.contentView?.addSubview(address)
+        window.contentView?.addSubview(other)
+        XCTAssertTrue(window.makeFirstResponder(address))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertTrue(editor.isFieldEditor)
+        XCTAssertTrue(AppModel.focusTarget(for: editor) === address)
+
+        model.toggleJumpPalette(firstResponder: editor)
+        XCTAssertTrue(window.makeFirstResponder(other))
+        model.toggleJumpPalette()
+
+        let restored = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertTrue(restored.delegate === address, "editing the address field again")
+    }
+
+    func testContentSearchSeesAgentStateChangesAfterTheTextWasCached() async throws {
+        let fixture = try makeSessionFixture()
+        let model = fixture.model
+        fixture.session.snapshot = "build log line"
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!log")
+        try await waitForRows(model) { !$0.isEmpty }
+        XCTAssertEqual(model.jumpPalette.rows.first?.state, nil)
+
+        fixture.session.emit(.agentActivity(AgentActivityReport(agent: "claude", activity: .finished)))
+        model.setJumpPaletteText("!log $finished ")
+        try await waitForRows(model) { !$0.isEmpty }
+        XCTAssertEqual(model.jumpPalette.rows.count, 1, "the cached text, filtered by the state as it is now")
+        XCTAssertEqual(model.jumpPalette.rows.first?.state, .finished)
     }
 
     func testRecentRowsListVisitedTabsBeforeAnUnvisitedOneNeedingAttention() throws {
@@ -301,9 +338,28 @@ final class JumpPaletteModelTests: XCTestCase {
         XCTAssertEqual(decision("a", []), .allow, "Without ⌘ it is only typing")
         XCTAssertEqual(decision("w", [.control]), .allow)
         XCTAssertEqual(Keys.decision(characters: nil, modifiers: [.command]), .swallow)
+        XCTAssertEqual(decision("1", [.control]), .swallow, "⌃1 selects a tab")
+        XCTAssertEqual(decision("\t", [.control]), .swallow, "⌃Tab switches tab")
+        XCTAssertEqual(decision("\t", [.control, .shift]), .swallow)
+        for key in ["a", "e", "k", "n", "p", "f", "b"] {
+            XCTAssertEqual(decision(key, [.control]), .allow, "⌃\(key) is Emacs-style editing")
+        }
+        XCTAssertEqual(decision("x", []), .allow)
+        XCTAssertEqual(decision("a", [.shift]), .allow)
+        // Derived from the reserved list: a chord added there is swallowed with no change here.
+        let added = KeyChord(key: "j", modifiers: [.control, .option])
+        XCTAssertEqual(Keys.decision(characters: "j", modifiers: [.control, .option], reserved: [added]), .swallow)
+        XCTAssertEqual(Keys.decision(characters: "j", modifiers: [.control, .option], reserved: []), .allow)
     }
 
     // MARK: - Helpers
+
+    private func waitForRows(_ model: AppModel, until condition: ([JumpPaletteRow]) -> Bool) async throws {
+        for _ in 0..<200 where !condition(model.jumpPalette.rows) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(condition(model.jumpPalette.rows), "rows did not arrive")
+    }
 
     private func row(_ destination: JumpPaletteRow.Destination) -> JumpPaletteRow {
         JumpPaletteRow(id: UUID().uuidString, section: .workspaces, destination: destination,

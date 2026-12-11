@@ -76,7 +76,9 @@ public struct JumpPaletteQuery: Equatable, Sendable {
         var pending: String?
         if let last = rawWords.last, last.hasPrefix("$"), let end = text.last, !end.isWhitespace {
             let typed = String(last.dropFirst())
-            if JumpPaletteStateToken(rawValue: typed.lowercased()) == nil {
+            // Only a word that could still become a state is pending; `$HOME` never can.
+            if JumpPaletteStateToken(rawValue: typed.lowercased()) == nil,
+               !Self.states(matchingPrefix: typed).isEmpty {
                 pending = typed
                 rawWords.removeLast()
             }
@@ -155,7 +157,10 @@ public struct JumpPaletteRow: Identifiable, Equatable, Sendable {
         /// `occurrenceFromEnd` counts the matches of the first query word in the lines after this
         /// one, not the lines. A host stepping a backwards find that many matches, plus one, lands
         /// on the last match inside this line, because the find counts every match on a line.
-        case contentLine(SessionNavigationItem, occurrenceFromEnd: Int)
+        ///
+        /// `duplicatesAfter` is how many later lines read the same, which tells this line apart
+        /// from its twins when the host works the position out again from newer text.
+        case contentLine(SessionNavigationItem, occurrenceFromEnd: Int, duplicatesAfter: Int)
         case stateSuggestion(JumpPaletteStateToken)
     }
 
@@ -260,18 +265,22 @@ public enum JumpPalette {
         var rows: [JumpPaletteRow] = []
         // Walking backwards lets the count of later matches build up as lines are visited.
         var laterOccurrences = 0
+        var laterLines: [String: Int] = [:]
         for (lineIndex, line) in lines.enumerated().reversed() {
             let text = String(line)
             let occurrence = laterOccurrences
+            let title = contentTitle(of: text)
+            let duplicatesAfter = laterLines[title, default: 0]
+            laterLines[title] = duplicatesAfter + 1
             if let firstWord { laterOccurrences += matchCount(of: firstWord, in: text) }
             guard !text.allSatisfy(\.isWhitespace),
                   query.words.allSatisfy({ text.localizedCaseInsensitiveContains($0) }) else { continue }
 
-            let title = contentTitle(of: text)
             rows.append(JumpPaletteRow(
                 id: "content:\(sourceIndex):\(item.id):\(lineIndex)",
                 section: isTerminal ? .terminalOutput : .browserPages,
-                destination: .contentLine(item, occurrenceFromEnd: firstWord == nil ? 0 : occurrence),
+                destination: .contentLine(item, occurrenceFromEnd: firstWord == nil ? 0 : occurrence,
+                                          duplicatesAfter: duplicatesAfter),
                 title: title, subtitle: subtitle, titleMatch: firstMatch(of: firstWord, in: title),
                 state: isTerminal ? JumpPaletteStateToken(activity: item.tab.agentActivity) : nil))
             if rows.count >= limit { break }
@@ -284,17 +293,21 @@ public enum JumpPalette {
         String(trimmingTrailingWhitespace(line).prefix(maximumContentTitleLength))
     }
 
-    /// Counts again against newer text how many matches of `firstWord` sit after the last line
-    /// shown as `title`, for a host that read the text some time before the row was picked.
-    /// Output that arrived in between adds later matches, and the stored count would land the
-    /// scroll on the wrong one. The last equal line wins because rows list newest first.
-    /// Nil when no line of `text` reads as `title` any more.
-    public static func occurrenceFromEnd(ofLineTitled title: String, firstWord: String,
+    /// Counts again against newer text how many matches of `firstWord` sit after the line shown
+    /// as `title`, for a host that read the text some time before the row was picked. Output that
+    /// arrived in between adds later matches, and the stored count would land the scroll on the
+    /// wrong one. Among lines that read the same, the one with `duplicatesAfter` of them after it
+    /// is meant. Nil when no line of `text` reads as `title` with that many twins after it.
+    public static func occurrenceFromEnd(ofLineTitled title: String, duplicatesAfter: Int, firstWord: String,
                                          in text: String) -> Int? {
         var later = 0
+        var twinsSeen = 0
         for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).reversed() {
             let line = String(line)
-            if contentTitle(of: line) == title { return later }
+            if contentTitle(of: line) == title {
+                if twinsSeen == duplicatesAfter { return later }
+                twinsSeen += 1
+            }
             later += matchCount(of: firstWord, in: line)
         }
         return nil

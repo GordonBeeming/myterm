@@ -521,6 +521,20 @@ final class TerminalSessionConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testAFailedRevealKeepsAnExistingSelection() {
+        let view = MyTermLocalProcessTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 200))
+        view.feed(text: "alpha\r\nbeta\r\n")
+        view.revealMatch("beta", occurrenceFromEnd: 0)
+        XCTAssertEqual(view.getSelection(), "beta")
+
+        view.revealMatch("alpha", occurrenceFromEnd: 5)
+        view.revealMatch("missing", occurrenceFromEnd: 0)
+
+        XCTAssertTrue(view.selectionActive)
+        XCTAssertEqual(view.getSelection(), "beta")
+    }
+
+    @MainActor
     func testRenderedTextReturnsOnlyTheRequestedTail() {
         let view = MyTermLocalProcessTerminalView(frame: .zero)
         view.feed(text: (1...100).map { "line \($0)" }.joined(separator: "\r\n"))

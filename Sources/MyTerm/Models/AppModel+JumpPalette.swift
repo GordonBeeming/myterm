@@ -82,10 +82,20 @@ extension AppModel {
             return
         }
         jumpPalette.reset()
-        jumpPalette.previousFirstResponder = firstResponder
+        jumpPalette.previousFirstResponder = Self.focusTarget(for: firstResponder)
         refreshJumpPaletteRows()
         isJumpPalettePresented = true
         jumpPalette.requestFocus()
+    }
+
+    /// The control to give focus back to. AppKit edits every text field through one shared field
+    /// editor, which the palette's own field reuses, so the editor itself is no use later: it is
+    /// the control that owns it, its delegate, that has to be focused again.
+    static func focusTarget(for responder: NSResponder?) -> NSResponder? {
+        if let editor = responder as? NSTextView, editor.isFieldEditor, let control = editor.delegate as? NSControl {
+            return control
+        }
+        return responder
     }
 
     /// Closes the palette. Unless the caller is about to navigate, the keyboard goes back to
@@ -197,7 +207,15 @@ extension AppModel {
         let snapshot = await jumpPaletteSourceSnapshot()
         guard !Task.isCancelled, jumpPalette.searchGeneration == generation else { return }
 
-        let sources = snapshot.sources
+        // The text is read once, but a terminal can have finished since, so each source takes the
+        // tab as it is now and a tab that has gone is dropped.
+        let current = Dictionary(
+            SessionNavigationItem.items(in: jumpPaletteProjection(), prioritizeAttention: false).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let sources = snapshot.sources.compactMap { source in
+            current[source.item.id].map { JumpPaletteContentSource(item: $0, text: source.text) }
+        }
         let rows = await Task.detached(priority: .userInitiated) {
             JumpPalette.contentRows(for: query, sources: sources)
         }.value
@@ -343,9 +361,10 @@ extension AppModel {
             return true
         case .tab(let item):
             return revealJumpPaletteTab(item)
-        case .contentLine(let item, let occurrenceFromEnd):
+        case .contentLine(let item, let occurrenceFromEnd, let duplicatesAfter):
             guard revealJumpPaletteTab(item) else { return false }
-            revealContentMatch(in: item, query: query, lineTitle: row.title, storedOccurrence: occurrenceFromEnd)
+            revealContentMatch(in: item, query: query, lineTitle: row.title,
+                               duplicatesAfter: duplicatesAfter, storedOccurrence: occurrenceFromEnd)
             return true
         }
     }
@@ -360,7 +379,7 @@ extension AppModel {
     }
 
     private func revealContentMatch(in item: SessionNavigationItem, query: JumpPaletteQuery,
-                                    lineTitle: String, storedOccurrence: Int) {
+                                    lineTitle: String, duplicatesAfter: Int, storedOccurrence: Int) {
         guard let firstWord = query.words.first else { return }
         switch item.tab.kind {
         case .terminal:
@@ -369,7 +388,8 @@ extension AppModel {
             // The text was read when contents mode began and the terminal has kept printing since.
             // Later output holds more matches, so the count is redone against the text as it is now.
             let current = session.contentSnapshot(maximumCharacters: JumpPaletteLimits.terminalCharacters)
-            let occurrence = JumpPalette.occurrenceFromEnd(ofLineTitled: lineTitle, firstWord: firstWord, in: current)
+            let occurrence = JumpPalette.occurrenceFromEnd(
+                ofLineTitled: lineTitle, duplicatesAfter: duplicatesAfter, firstWord: firstWord, in: current)
                 ?? storedOccurrence
             session.revealMatch(firstWord, occurrenceFromEnd: occurrence)
         case .browser:

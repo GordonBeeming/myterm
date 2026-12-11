@@ -1,10 +1,13 @@
 import AppKit
+import MyTermCore
 
-/// Which command-key shortcuts still work while the jump palette has the keyboard.
+/// Which menu shortcuts still work while the jump palette has the keyboard.
 ///
 /// The palette looks modal, but the menu bar is not: without this ⌘W would close the pane under
-/// it and ⌘F would focus a field nobody can see. Everything with ⌘ is swallowed except what the
-/// palette itself uses, what editing a line of text needs, and what belongs to the app or system.
+/// it, ⌃Tab would switch its tab and ⌘F would focus a field nobody can see. Every chord the app
+/// reserves is swallowed, whatever its modifiers, except what the palette itself uses, what
+/// editing a line of text needs, and what belongs to the app or system. Any other ⌘ chord is
+/// swallowed too, and plain typing and unreserved Control keys such as ⌃A and ⌃E pass.
 enum JumpPaletteKeyEquivalents {
     enum Decision: Equatable {
         /// Not the palette's business: let AppKit and the menu bar carry on.
@@ -13,20 +16,40 @@ enum JumpPaletteKeyEquivalents {
         case swallow
     }
 
-    /// `characters` is the event's `charactersIgnoringModifiers`.
-    static func decision(characters: String?, modifiers: NSEvent.ModifierFlags) -> Decision {
+    /// `characters` is the event's `charactersIgnoringModifiers`. `reserved` is every chord the
+    /// app's menus bind, so a shortcut added later is covered without touching this file.
+    static func decision(
+        characters: String?,
+        modifiers: NSEvent.ModifierFlags,
+        reserved: [KeyChord] = MyTermCommandShortcuts.allReserved
+    ) -> Decision {
         let flags = modifiers.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
-        guard flags.contains(.command) else { return .allow }
-        guard let key = characters?.lowercased(), key.unicodeScalars.count == 1 else { return .swallow }
+        let hasCommand = flags.contains(.command)
+        guard let key = characters?.lowercased(), key.unicodeScalars.count == 1 else {
+            return hasCommand ? .swallow : .allow
+        }
 
         let others = flags.subtracting(.command)
+        if hasCommand, isAllowedWithCommand(key: key, others: others) { return .allow }
+
+        var chordModifiers: KeyChordModifiers = []
+        if hasCommand { chordModifiers.insert(.command) }
+        if flags.contains(.shift) { chordModifiers.insert(.shift) }
+        if flags.contains(.option) { chordModifiers.insert(.option) }
+        if flags.contains(.control) { chordModifiers.insert(.control) }
+        let isReserved = reserved.contains {
+            String($0.key).lowercased() == key && $0.modifiers == chordModifiers
+        }
+        return isReserved || hasCommand ? .swallow : .allow
+    }
+
+    private static func isAllowedWithCommand(key: String, others: NSEvent.ModifierFlags) -> Bool {
         if others.isEmpty {
-            let allowed = paletteKeys.union(applicationKeys).union(editingKeys).union(lineEditingKeys).union(digits)
-            return allowed.contains(key) ? .allow : .swallow
+            return paletteKeys.union(applicationKeys).union(editingKeys).union(lineEditingKeys).union(digits)
+                .contains(key)
         }
         // Redo, and selecting by line with ⇧⌘←/→: the same editing keys with Shift held.
-        if others == .shift, key == "z" || lineEditingKeys.contains(key) { return .allow }
-        return .swallow
+        return others == .shift && (key == "z" || lineEditingKeys.contains(key))
     }
 
     /// ⌘K and ⌘P toggle the palette, which is how a person closes it from the keyboard.

@@ -2594,10 +2594,12 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     func revealMatch(_ text: String, occurrenceFromEnd: Int) {
         guard !text.isEmpty, occurrenceFromEnd >= 0 else { return }
         let options = SearchOptions(caseSensitive: false, regex: false, wholeWord: false)
-        clearSearch()
+        // The count searches the whole buffer from the top, whatever the current search state, so it
+        // can run first: a reveal that cannot happen must leave the person's selection alone.
         guard searchMatchSummary(text, options: options, limit: occurrenceFromEnd + 1).total > occurrenceFromEnd else {
             return
         }
+        clearSearch()
         // Only the last step scrolls; the ones before it just move the search position.
         for step in 0...occurrenceFromEnd {
             guard findPrevious(text, options: options, scrollToResult: step == occurrenceFromEnd) else { return }
