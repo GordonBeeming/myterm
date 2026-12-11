@@ -148,6 +148,20 @@ public enum JumpPaletteSection: String, Sendable {
     }
 }
 
+/// How a line was told apart from lines that read the same, when its row was built.
+public struct JumpPaletteLineIdentity: Equatable, Sendable {
+    /// Lines reading the same that come after this one.
+    public let duplicatesAfter: Int
+    /// Every line reading the same, this one included. A host that finds a different number in
+    /// newer text cannot tell which line was meant, since the new twin may sit on either side.
+    public let identicalLines: Int
+
+    public init(duplicatesAfter: Int, identicalLines: Int) {
+        self.duplicatesAfter = duplicatesAfter
+        self.identicalLines = identicalLines
+    }
+}
+
 public struct JumpPaletteRow: Identifiable, Equatable, Sendable {
     public enum Destination: Equatable, Sendable {
         /// `firstWorkspaceID` is where to land; nil for a folder with no workspaces.
@@ -158,9 +172,9 @@ public struct JumpPaletteRow: Identifiable, Equatable, Sendable {
         /// one, not the lines. A host stepping a backwards find that many matches, plus one, lands
         /// on the last match inside this line, because the find counts every match on a line.
         ///
-        /// `duplicatesAfter` is how many later lines read the same, which tells this line apart
-        /// from its twins when the host works the position out again from newer text.
-        case contentLine(SessionNavigationItem, occurrenceFromEnd: Int, duplicatesAfter: Int)
+        /// `line` tells this line apart from lines that read the same when the host works its
+        /// position out again from newer text.
+        case contentLine(SessionNavigationItem, occurrenceFromEnd: Int, line: JumpPaletteLineIdentity)
         case stateSuggestion(JumpPaletteStateToken)
     }
 
@@ -230,7 +244,7 @@ public enum JumpPalette {
         // A state alone would list every line of every matching terminal, which is not a search.
         guard query.mode == .contents, query.pendingStateToken == nil, !query.words.isEmpty else { return [] }
 
-        let eligible = sources.enumerated().filter { _, source in
+        let eligible = sources.filter { source in
             guard !query.states.isEmpty else { return true }
             guard source.item.tab.kind == .terminal,
                   let state = JumpPaletteStateToken(activity: source.item.tab.agentActivity)
@@ -238,15 +252,14 @@ public enum JumpPalette {
             return query.states.contains(state)
         }
         // Terminals fill the row budget before browser pages, whatever order the host supplied.
-        let ordered = eligible.filter { $0.element.item.tab.kind == .terminal }
-            + eligible.filter { $0.element.item.tab.kind != .terminal }
+        let ordered = eligible.filter { $0.item.tab.kind == .terminal }
+            + eligible.filter { $0.item.tab.kind != .terminal }
 
         var rows: [JumpPaletteRow] = []
-        for (index, source) in ordered {
+        for source in ordered {
             guard rows.count < maximumContentRows else { break }
             let remaining = maximumContentRows - rows.count
-            rows += contentRows(for: query, source: source, sourceIndex: index,
-                                limit: min(maximumLinesPerTab, remaining))
+            rows += contentRows(for: query, source: source, limit: min(maximumLinesPerTab, remaining))
         }
         return rows
     }
@@ -254,7 +267,7 @@ public enum JumpPalette {
     // MARK: - Content
 
     private static func contentRows(for query: JumpPaletteQuery, source: JumpPaletteContentSource,
-                                    sourceIndex: Int, limit: Int) -> [JumpPaletteRow] {
+                                    limit: Int) -> [JumpPaletteRow] {
         let item = source.item
         let lines = source.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         let firstWord = query.words.first
@@ -266,6 +279,7 @@ public enum JumpPalette {
         // Walking backwards lets the count of later matches build up as lines are visited.
         var laterOccurrences = 0
         var laterLines: [String: Int] = [:]
+        let totals = Dictionary(lines.map { (contentTitle(of: String($0)), 1) }, uniquingKeysWith: +)
         for (lineIndex, line) in lines.enumerated().reversed() {
             let text = String(line)
             let occurrence = laterOccurrences
@@ -277,10 +291,12 @@ public enum JumpPalette {
                   query.words.allSatisfy({ text.localizedCaseInsensitiveContains($0) }) else { continue }
 
             rows.append(JumpPaletteRow(
-                id: "content:\(sourceIndex):\(item.id):\(lineIndex)",
+                id: "content:\(item.id):\(lineIndex)",
                 section: isTerminal ? .terminalOutput : .browserPages,
                 destination: .contentLine(item, occurrenceFromEnd: firstWord == nil ? 0 : occurrence,
-                                          duplicatesAfter: duplicatesAfter),
+                                          line: JumpPaletteLineIdentity(
+                                            duplicatesAfter: duplicatesAfter,
+                                            identicalLines: totals[title, default: 1])),
                 title: title, subtitle: subtitle, titleMatch: firstMatch(of: firstWord, in: title),
                 state: isTerminal ? JumpPaletteStateToken(activity: item.tab.agentActivity) : nil))
             if rows.count >= limit { break }
@@ -296,38 +312,37 @@ public enum JumpPalette {
     /// Counts again against newer text how many matches of `firstWord` sit after the line shown
     /// as `title`, for a host that read the text some time before the row was picked. Output that
     /// arrived in between adds later matches, and the stored count would land the scroll on the
-    /// wrong one. Among lines that read the same, the one with `duplicatesAfter` of them after it
-    /// is meant. Nil when no line of `text` reads as `title` with that many twins after it.
-    public static func occurrenceFromEnd(ofLineTitled title: String, duplicatesAfter: Int, firstWord: String,
-                                         in text: String) -> Int? {
-        var later = 0
-        var twinsSeen = 0
-        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).reversed() {
-            let line = String(line)
-            if contentTitle(of: line) == title {
-                if twinsSeen == duplicatesAfter { return later }
-                twinsSeen += 1
-            }
-            later += matchCount(of: firstWord, in: line)
-        }
-        return nil
+    /// wrong one. Nil when the line cannot be identified in `text`; see `locate`.
+    public static func occurrenceFromEnd(ofLineTitled title: String, identity: JumpPaletteLineIdentity,
+                                         firstWord: String, in text: String) -> Int? {
+        let lines = textLines(text)
+        guard let index = locate(title, identity: identity, in: lines) else { return nil }
+        return lines[(index + 1)...].reduce(0) { $0 + matchCount(of: firstWord, in: $1) }
     }
 
     /// How many matches of `firstWord` sit in the lines before the one shown as `title`, which is
-    /// how many a forward find has to step over to reach that line's first match. Lines are told
-    /// apart from their twins by `duplicatesAfter`, as in `occurrenceFromEnd`. Nil when the line is
-    /// not in `text`.
-    public static func matchesBefore(lineTitled title: String, duplicatesAfter: Int, firstWord: String,
-                                     in text: String) -> Int? {
-        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        var twinsSeen = 0
-        for index in lines.indices.reversed() where contentTitle(of: lines[index]) == title {
-            if twinsSeen == duplicatesAfter {
-                return lines[..<index].reduce(0) { $0 + matchCount(of: firstWord, in: $1) }
-            }
-            twinsSeen += 1
-        }
-        return nil
+    /// how many a forward find has to step over to reach that line's first match. Nil when the
+    /// line cannot be identified in `text`; see `locate`.
+    public static func matchesBefore(lineTitled title: String, identity: JumpPaletteLineIdentity,
+                                     firstWord: String, in text: String) -> Int? {
+        let lines = textLines(text)
+        guard let index = locate(title, identity: identity, in: lines) else { return nil }
+        return lines[..<index].reduce(0) { $0 + matchCount(of: firstWord, in: $1) }
+    }
+
+    private static func textLines(_ text: String) -> [String] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    /// The index of the line a row stood for. Lines reading the same are told apart by how many of
+    /// them follow, which only holds while the number of them is unchanged: a new twin could have
+    /// landed on either side of the picked line, so a different total means the line is not
+    /// identified, and a guess would select the wrong one.
+    private static func locate(_ title: String, identity: JumpPaletteLineIdentity, in lines: [String]) -> Int? {
+        let matching = lines.indices.filter { contentTitle(of: lines[$0]) == title }
+        guard matching.count == identity.identicalLines else { return nil }
+        let position = matching.count - 1 - identity.duplicatesAfter
+        return matching.indices.contains(position) ? matching[position] : nil
     }
 
     /// Non-overlapping, case-insensitive matches, which is how the terminal's find counts them.

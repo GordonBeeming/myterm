@@ -250,6 +250,9 @@ public final class BrowserSessionController: NSObject, ObservableObject {
             await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
                 relay.install(continuation)
                 Task { @MainActor [weak self] in
+                    // A cancellation that landed before this task ran has already answered, and the
+                    // script is not worth starting for a result nobody will read.
+                    guard !relay.isFinished else { return }
                     relay.finish(with: await self?.pageText(maximumCharacters: maximumCharacters))
                 }
             }
@@ -258,13 +261,22 @@ public final class BrowserSessionController: NSObject, ObservableObject {
         }
     }
 
+    /// Most finds `findOccurrence` will step through. Each step is a round trip to the web
+    /// process, so reaching a match thousands of matches down would keep the page busy for seconds;
+    /// beyond this the caller opens the find bar on the word and leaves the stepping to the person.
+    public static let maximumOccurrenceSteps = 200
+
     /// Selects the match of `query` that has `occurrence` matches before it in the page, with the
     /// first match being 0. WebKit's find continues from the page's current selection, so the
     /// selection is cleared first to start from the top, and the find is then stepped forward
-    /// `occurrence + 1` times without wrapping. Returns false when the page has fewer matches or
-    /// the selection could not be cleared, in which case whatever the last step selected stays.
+    /// `occurrence + 1` times without wrapping. Stepping, rather than selecting a range from the
+    /// page's own text, keeps the count WebKit's: it also finds a word split across inline
+    /// elements and skips hidden text, which a walk over text nodes would count differently.
+    /// Returns false, leaving the page alone, for an occurrence past `maximumOccurrenceSteps`, and
+    /// false as soon as the caller is cancelled or the page has fewer matches.
     public func findOccurrence(_ query: String, occurrence: Int) async -> Bool {
-        guard !query.isEmpty, occurrence >= 0 else { return false }
+        guard !query.isEmpty, occurrence >= 0, occurrence < Self.maximumOccurrenceSteps,
+              !Task.isCancelled else { return false }
         lastAction = .find(query: query, backwards: false)
         let configuration = WKFindConfiguration()
         configuration.wraps = false
@@ -275,10 +287,11 @@ public final class BrowserSessionController: NSObject, ObservableObject {
             return false
         }
         for _ in 0...occurrence {
+            guard !Task.isCancelled else { return false }
             let found = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 webView.find(query, configuration: configuration) { continuation.resume(returning: $0.matchFound) }
             }
-            guard found else { return false }
+            guard found, !Task.isCancelled else { return false }
         }
         return true
     }
@@ -486,6 +499,12 @@ private final class PageTextRelay: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<String?, Never>?
     private var result: String??
+
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return result != nil
+    }
 
     func install(_ continuation: CheckedContinuation<String?, Never>) {
         lock.lock()

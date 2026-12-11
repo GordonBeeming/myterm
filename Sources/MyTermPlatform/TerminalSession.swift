@@ -42,6 +42,11 @@ public protocol TerminalProcessSession: AnyObject {
     func insertLocalText(_ text: String) throws
     func apply(runtimeConfiguration: TerminalRuntimeConfiguration)
     func contentSnapshot(maximumCharacters: Int) -> String
+    /// The scrollback as the engine's find reads it: one line per logical line, with rows that were
+    /// soft-wrapped by the terminal's width joined back together. A match counted in this text is
+    /// the match the find steps to, which `contentSnapshot`, with a newline at every row, cannot
+    /// promise. Engines without a find of their own return `contentSnapshot`.
+    func searchableText(maximumCharacters: Int) -> String
     func setContentChangeHandler(_ handler: (@MainActor () -> Void)?)
     func setPaneActive(_ isActive: Bool)
     /// Tells the engine what to run in this pane's folder if its shell is lost and has to be
@@ -150,6 +155,8 @@ public extension TerminalProcessSession {
     func apply(runtimeConfiguration: TerminalRuntimeConfiguration) {}
 
     func contentSnapshot(maximumCharacters: Int) -> String { "" }
+
+    func searchableText(maximumCharacters: Int) -> String { contentSnapshot(maximumCharacters: maximumCharacters) }
 
     func setContentChangeHandler(_ handler: (@MainActor () -> Void)?) {}
 

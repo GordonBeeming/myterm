@@ -260,7 +260,7 @@ final class JumpPaletteModelTests: XCTestCase {
         let item = try XCTUnwrap(SessionNavigationItem.items(in: model.companionWorkspaceProjection())
             .first { $0.id == fixture.tabID })
         let line = JumpPaletteRow(id: "content", section: .terminalOutput,
-                                  destination: .contentLine(item, occurrenceFromEnd: 1, duplicatesAfter: 0),
+                                  destination: .contentLine(item, occurrenceFromEnd: 1, line: JumpPaletteLineIdentity(duplicatesAfter: 0, identicalLines: 1)),
                                   title: "error one", subtitle: "")
 
         fixture.session.snapshot = "error one\nerror two\nerror three\nerror four"
@@ -279,6 +279,70 @@ final class JumpPaletteModelTests: XCTestCase {
         XCTAssertFalse(model.isJumpPalettePresented)
     }
 
+    func testANewIdenticalLineAfterTheSnapshotLeavesTheOlderLineUnrevealed() throws {
+        let fixture = try makeSessionFixture()
+        let model = fixture.model
+        let item = try XCTUnwrap(SessionNavigationItem.items(in: model.companionWorkspaceProjection())
+            .first { $0.id == fixture.tabID })
+        fixture.session.snapshot = "error one\nnoise error\nerror one\nerror one"
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!error one")
+        model.open(JumpPaletteRow(id: "older", section: .terminalOutput,
+                                  destination: .contentLine(item, occurrenceFromEnd: 2,
+                                      line: JumpPaletteLineIdentity(duplicatesAfter: 1, identicalLines: 2)),
+                                  title: "error one", subtitle: ""))
+        XCTAssertTrue(fixture.session.reveals.isEmpty, "a third identical line makes the pick ambiguous")
+    }
+
+    func testFindingInThePageWhileABrowserPickIsReadingWins() async throws {
+        let model = try makeModel()
+        model.createBrowserTab()
+        let tab = try XCTUnwrap(model.selectedTab)
+        let item = try XCTUnwrap(SessionNavigationItem.items(in: model.companionWorkspaceProjection())
+            .first { $0.id == tab.id })
+
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!disk")
+        model.open(JumpPaletteRow(id: "page", section: .browserPages,
+                                  destination: .contentLine(item, occurrenceFromEnd: 0,
+                                      line: JumpPaletteLineIdentity(duplicatesAfter: 0, identicalLines: 1)),
+                                  title: "disk", subtitle: ""))
+        model.requestSelectedBrowserFind()
+        let theirs = try XCTUnwrap(model.browserFindRequest)
+        XCTAssertNil(theirs.query)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(model.browserFindRequest, theirs, "the late page read must not post over ⌘F")
+    }
+
+    func testAMatchTooFarDownThePageOpensTheFindBarWithoutAPosition() async throws {
+        let model = try makeModel()
+        model.createBrowserTab()
+        let tab = try XCTUnwrap(model.selectedTab)
+        let browserID = try XCTUnwrap(tab.browserSession?.id)
+        let controller = try XCTUnwrap(model.browserController(for: browserID))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView = controller.webView
+        defer { controller.webView.stopLoading(); window.contentView = nil }
+        let filler = (0..<(BrowserSessionController.maximumOccurrenceSteps + 20)).map { "<p>disk \($0)</p>" }.joined()
+        controller.webView.loadHTMLString("<html><body>\(filler)<p>last disk</p></body></html>", baseURL: nil)
+        for _ in 0..<400 where controller.webView.isLoading || controller.webView.url == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let item = try XCTUnwrap(SessionNavigationItem.items(in: model.companionWorkspaceProjection())
+            .first { $0.id == tab.id })
+
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!disk")
+        model.open(JumpPaletteRow(id: "page", section: .browserPages,
+                                  destination: .contentLine(item, occurrenceFromEnd: 0,
+                                      line: JumpPaletteLineIdentity(duplicatesAfter: 0, identicalLines: 1)),
+                                  title: "last disk", subtitle: ""))
+        for _ in 0..<200 where model.browserFindRequest == nil { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.browserFindRequest?.query, "disk")
+        XCTAssertNil(model.browserFindRequest?.occurrence)
+    }
+
     func testEqualLinesRevealTheOneThatWasPicked() throws {
         let fixture = try makeSessionFixture()
         let model = fixture.model
@@ -288,7 +352,7 @@ final class JumpPaletteModelTests: XCTestCase {
         model.toggleJumpPalette()
         model.setJumpPaletteText("!error one")
         model.open(JumpPaletteRow(id: "older", section: .terminalOutput,
-                                  destination: .contentLine(item, occurrenceFromEnd: 2, duplicatesAfter: 1),
+                                  destination: .contentLine(item, occurrenceFromEnd: 2, line: JumpPaletteLineIdentity(duplicatesAfter: 1, identicalLines: 2)),
                                   title: "error one", subtitle: ""))
         XCTAssertEqual(fixture.session.reveals.map(\.occurrence), [2])
     }
@@ -392,7 +456,7 @@ final class JumpPaletteModelTests: XCTestCase {
         model.toggleJumpPalette()
         model.setJumpPaletteText("!disk timeout")
         model.open(JumpPaletteRow(id: "page", section: .browserPages,
-                                  destination: .contentLine(item, occurrenceFromEnd: 3, duplicatesAfter: 0),
+                                  destination: .contentLine(item, occurrenceFromEnd: 3, line: JumpPaletteLineIdentity(duplicatesAfter: 0, identicalLines: 1)),
                                   title: "timeout on disk", subtitle: ""))
         for _ in 0..<200 where model.browserFindRequest == nil { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(model.browserFindRequest?.sessionID, browserID)
@@ -411,7 +475,7 @@ final class JumpPaletteModelTests: XCTestCase {
         model.toggleJumpPalette()
         model.setJumpPaletteText("!disk timeout")
         model.open(JumpPaletteRow(id: "page", section: .browserPages,
-                                  destination: .contentLine(item, occurrenceFromEnd: 0, duplicatesAfter: 0),
+                                  destination: .contentLine(item, occurrenceFromEnd: 0, line: JumpPaletteLineIdentity(duplicatesAfter: 0, identicalLines: 1)),
                                   title: "timeout on disk", subtitle: ""))
         for _ in 0..<200 where model.browserFindRequest == nil { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(model.browserFindRequest?.sessionID, browserID)

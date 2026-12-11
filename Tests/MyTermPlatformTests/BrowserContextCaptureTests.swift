@@ -92,8 +92,12 @@ final class BrowserContextCaptureTests: XCTestCase {
             try await controller.webView.evaluateJavaScript(
                 "window.getSelection().anchorNode ? window.getSelection().anchorNode.parentElement.id : null") as? String
         }
-        let expected = [(0, "a"), (1, "b"), (2, "b"), (3, "d")]
-        for (occurrence, paragraph) in expected {
+        func selectionStart() async throws -> Int? {
+            try await controller.webView.evaluateJavaScript(
+                "window.getSelection().rangeCount ? window.getSelection().getRangeAt(0).startOffset : null") as? Int
+        }
+        let expected = [(0, "a", 0), (1, "b", 0), (2, "b", 6), (3, "d", 0)]
+        for (occurrence, paragraph, offset) in expected {
             // Leave the selection somewhere else, as a previous find would.
             do {
                 _ = try await controller.webView.evaluateJavaScript(
@@ -104,8 +108,58 @@ final class BrowserContextCaptureTests: XCTestCase {
             let selected: String?
             do { selected = try await selectedParagraph() } catch { return XCTFail("read: \(error)") }
             XCTAssertEqual(selected, paragraph, "occurrence \(occurrence)")
+            let start = try await selectionStart()
+            XCTAssertEqual(start, offset, "occurrence \(occurrence) starts at this offset in its text")
         }
         let beyond = await controller.findOccurrence("alpha", occurrence: 4)
         XCTAssertFalse(beyond, "a fifth match does not exist, and the find must not wrap to the first")
+    }
+
+    @MainActor
+    func testCancellingFindOccurrenceStopsItBeforeTouchingThePage() async throws {
+        let controller = BrowserSessionController(allowsLocalFileJavaScript: true)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = controller.webView
+        defer { controller.webView.stopLoading(); window.contentView = nil }
+        controller.webView.loadHTMLString("<html><body><p>alpha one</p><p>alpha two</p></body></html>", baseURL: nil)
+        for _ in 0..<400 where controller.webView.isLoading || controller.webView.url == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        _ = try await controller.webView.evaluateJavaScript(
+            "(() => { const r = document.createRange(); r.selectNodeContents(document.body); window.getSelection().addRange(r); return true; })()")
+
+        let stepping = Task { await controller.findOccurrence("alpha", occurrence: 1) }
+        stepping.cancel()
+        let finished = await stepping.value
+        XCTAssertFalse(finished)
+        let kept = try await controller.webView.evaluateJavaScript("window.getSelection().toString()") as? String
+        XCTAssertEqual(kept, "alpha one\n\nalpha two", "the person's selection was not cleared or moved")
+    }
+
+    @MainActor
+    func testFindOccurrenceRefusesAnOccurrenceBeyondTheStepBudget() async throws {
+        let controller = BrowserSessionController(allowsLocalFileJavaScript: true)
+        let beyond = await controller.findOccurrence("alpha", occurrence: BrowserSessionController.maximumOccurrenceSteps)
+        XCTAssertFalse(beyond)
+    }
+
+    @MainActor
+    func testPageTextForACancelledCallerIsNilEvenWhenThePageHasText() async throws {
+        let controller = BrowserSessionController(allowsLocalFileJavaScript: true)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = controller.webView
+        defer { controller.webView.stopLoading(); window.contentView = nil }
+        controller.webView.loadHTMLString("<html><body><p>some text</p></body></html>", baseURL: nil)
+        for _ in 0..<400 where controller.webView.isLoading || controller.webView.url == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let read = Task { await controller.pageTextUnlessCancelled(maximumCharacters: 100) }
+        read.cancel()
+        let text = await read.value
+        XCTAssertNil(text)
+        let uncancelled = await controller.pageTextUnlessCancelled(maximumCharacters: 100)
+        XCTAssertEqual(uncancelled, "some text")
     }
 }

@@ -270,9 +270,9 @@ final class JumpPaletteTests: XCTestCase {
         let result = content("!error", [source(terminal, text)])
         XCTAssertEqual(result.map(\.title), ["error three", "error two", "error one"])
         XCTAssertEqual(result.map(\.destination), [
-            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 0, duplicatesAfter: 0),
-            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 1, duplicatesAfter: 0),
-            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 2, duplicatesAfter: 0)])
+            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 0, line: identity(0, of: 1)),
+            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 1, line: identity(0, of: 1)),
+            .contentLine(try XCTUnwrap(result.first).sourceItem, occurrenceFromEnd: 2, line: identity(0, of: 1))])
         XCTAssertEqual(Set(result.map(\.id)).count, 3)
         XCTAssertEqual(result.first?.subtitle, "Shell · Client · API work")
         XCTAssertEqual(result.first?.section, .terminalOutput)
@@ -357,12 +357,19 @@ final class JumpPaletteTests: XCTestCase {
 }
 
 extension JumpPaletteTests {
+    private func identity(_ after: Int, of total: Int) -> JumpPaletteLineIdentity {
+        JumpPaletteLineIdentity(duplicatesAfter: after, identicalLines: total)
+    }
+
     func testRecountFindsTheLastEqualLineAndCountsMatchesAfterIt() {
         let text = "error one\nnoise\nerror one\nerror two  \nERROR error three\n"
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 0, firstWord: "error", in: text), 3,
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", identity: identity(0, of: 2),
+                                                     firstWord: "error", in: text), 3,
                        "The later of two equal lines, with 1 + 2 matches after it")
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "ERROR error three", duplicatesAfter: 0, firstWord: "error", in: text), 0)
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error two", duplicatesAfter: 0, firstWord: "error", in: text), 2,
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "ERROR error three", identity: identity(0, of: 1),
+                                                     firstWord: "error", in: text), 0)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error two", identity: identity(0, of: 1),
+                                                     firstWord: "error", in: text), 2,
                        "Trailing whitespace does not change the line")
     }
 
@@ -372,10 +379,10 @@ extension JumpPaletteTests {
             for: JumpPaletteQuery(parsing: "!error"),
             sources: [source(tab("Shell"), before)]).last)
         XCTAssertEqual(row.title, "error one")
-        guard case .contentLine(_, let stored, let twins) = row.destination else { return XCTFail("not a content row") }
+        guard case .contentLine(_, let stored, let line) = row.destination else { return XCTFail("not a content row") }
         XCTAssertEqual(stored, 1)
         let after = before + "\nerror three\nerror four"
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: row.title, duplicatesAfter: twins, firstWord: "error", in: after), 3)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: row.title, identity: line, firstWord: "error", in: after), 3)
     }
 
     func testEqualLinesAreToldApartByHowManyTwinsFollow() throws {
@@ -383,32 +390,53 @@ extension JumpPaletteTests {
         let rows = JumpPalette.contentRows(for: JumpPaletteQuery(parsing: "!error one"),
                                            sources: [source(tab("Shell"), text)])
         XCTAssertEqual(rows.map(\.title), ["error one", "error one"])
-        let twins = rows.compactMap { row -> Int? in
-            if case .contentLine(_, _, let n) = row.destination { n } else { nil }
+        let lines = rows.compactMap { row -> JumpPaletteLineIdentity? in
+            if case .contentLine(_, _, let line) = row.destination { line } else { nil }
         }
-        XCTAssertEqual(twins, [0, 1])
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 0,
+        XCTAssertEqual(lines, [identity(0, of: 2), identity(1, of: 2)])
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", identity: lines[0],
                                                      firstWord: "error", in: text), 0)
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 1,
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", identity: lines[1],
                                                      firstWord: "error", in: text), 2, "Skips the newer twin")
-        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", duplicatesAfter: 2,
+        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", identity: identity(2, of: 2),
                                                    firstWord: "error", in: text), "Not enough twins")
+    }
+
+    func testANewTwinMakesTheOlderLineUnidentifiable() {
+        let older = identity(1, of: 2)
+        let before = "error one\nnoise error\nerror one"
+        let after = before + "\nerror one"
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", identity: older,
+                                                     firstWord: "error", in: before), 2)
+        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "error one", identity: older,
+                                                   firstWord: "error", in: after),
+                     "Counting from the end would now pick the middle line")
+        XCTAssertNil(JumpPalette.matchesBefore(lineTitled: "error one", identity: older, firstWord: "error", in: after))
     }
 
     func testMatchesBeforeCountsForwardAndTellsTwinsApart() {
         let text = "error a\nerror error b\nerror a\nnoise"
-        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error a", duplicatesAfter: 1, firstWord: "error", in: text), 0)
-        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error a", duplicatesAfter: 0, firstWord: "error", in: text), 3)
-        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error error b", duplicatesAfter: 0, firstWord: "ERROR", in: text), 1)
-        XCTAssertNil(JumpPalette.matchesBefore(lineTitled: "error a", duplicatesAfter: 2, firstWord: "error", in: text))
-        XCTAssertNil(JumpPalette.matchesBefore(lineTitled: "gone", duplicatesAfter: 0, firstWord: "error", in: text))
+        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error a", identity: identity(1, of: 2), firstWord: "error", in: text), 0)
+        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error a", identity: identity(0, of: 2), firstWord: "error", in: text), 3)
+        XCTAssertEqual(JumpPalette.matchesBefore(lineTitled: "error error b", identity: identity(0, of: 1), firstWord: "ERROR", in: text), 1)
+        XCTAssertNil(JumpPalette.matchesBefore(lineTitled: "error a", identity: identity(2, of: 2), firstWord: "error", in: text))
+        XCTAssertNil(JumpPalette.matchesBefore(lineTitled: "gone", identity: identity(0, of: 1), firstWord: "error", in: text))
     }
 
     func testRecountIsNilWhenTheLineIsGoneAndMatchesCappedTitles() {
-        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "gone", duplicatesAfter: 0, firstWord: "x", in: "a\nb"))
+        XCTAssertNil(JumpPalette.occurrenceFromEnd(ofLineTitled: "gone", identity: identity(0, of: 1), firstWord: "x", in: "a\nb"))
         let long = String(repeating: "x", count: 500)
         let capped = String(long.prefix(240))
-        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: capped, duplicatesAfter: 0, firstWord: "x", in: "\(long)\nxx"), 2)
+        XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: capped, identity: identity(0, of: 1), firstWord: "x", in: "\(long)\nxx"), 2)
+    }
+
+    func testRowIdsDoNotShiftWhenAnEarlierTabCloses() throws {
+        let first = tab("First"), second = tab("Second")
+        let one = JumpPalette.contentRows(for: JumpPaletteQuery(parsing: "!hit"),
+                                          sources: [source(first, "hit"), source(second, "hit")])
+        let two = JumpPalette.contentRows(for: JumpPaletteQuery(parsing: "!hit"), sources: [source(second, "hit")])
+        XCTAssertEqual(one.count, 2)
+        XCTAssertEqual(two.map(\.id), [one[1].id], "The row for the surviving tab keeps its id")
     }
 }
 

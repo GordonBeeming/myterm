@@ -90,9 +90,19 @@ extension AppModel {
         }
     }
 
+    /// Starts a find command for a browser and returns its generation. Anything that began earlier
+    /// and is still waiting can compare against `browserFindGenerations` to see it was overtaken.
+    @discardableResult
+    func beginBrowserFind(for sessionID: BrowserSessionID) -> UInt64 {
+        let generation = browserFindGenerations[sessionID, default: 0] &+ 1
+        browserFindGenerations[sessionID] = generation
+        return generation
+    }
+
     func requestSelectedBrowserFind() {
         guard let browserID = selectedTab?.browserSession?.id,
               browserControllers[browserID] != nil else { return }
+        beginBrowserFind(for: browserID)
         nextBrowserFindToken &+= 1
         browserFindRequest = BrowserFindRequest(sessionID: browserID, token: nextBrowserFindToken)
     }
@@ -100,6 +110,7 @@ extension AppModel {
     /// Opens the find bar of a specific browser session with `query` already searched.
     func requestBrowserFind(in sessionID: BrowserSessionID, query: String, occurrence: Int? = nil) {
         guard browserControllers[sessionID] != nil else { return }
+        beginBrowserFind(for: sessionID)
         nextBrowserFindToken &+= 1
         browserFindRequest = BrowserFindRequest(
             sessionID: sessionID, token: nextBrowserFindToken, query: query, occurrence: occurrence

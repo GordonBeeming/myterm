@@ -45,6 +45,8 @@ private struct ObservedBrowserTabContent: View {
     @State private var isFindVisible = false
     @State private var findQuery = ""
     @State private var lastRunFindToken: UInt64?
+    /// The stepping of a jump from the palette, kept so a newer find or closing the bar can stop it.
+    @State private var occurrenceFindTask: Task<Void, Never>?
     @State private var contextReview: BrowserContextReview?
     @State private var isCapturingContext = false
     @State private var contextError: String?
@@ -381,6 +383,7 @@ private struct ObservedBrowserTabContent: View {
     }
 
     private func findInPane(_ query: String, backwards: Bool = false) {
+        occurrenceFindTask?.cancel()
         selectWithoutFocusingContent()
         controller.find(query, backwards: backwards)
     }
@@ -395,8 +398,9 @@ private struct ObservedBrowserTabContent: View {
         findQuery = query
         if let occurrence = model.browserFindRequest?.occurrence {
             selectWithoutFocusingContent()
+            occurrenceFindTask?.cancel()
             let controller = controller
-            Task { _ = await controller.findOccurrence(query, occurrence: occurrence) }
+            occurrenceFindTask = Task { _ = await controller.findOccurrence(query, occurrence: occurrence) }
         } else {
             findInPane(query)
         }
@@ -408,6 +412,7 @@ private struct ObservedBrowserTabContent: View {
         model.acknowledgeBrowserFind(sessionID: browser.id, token: token)
     }
     private func dismissFind() {
+        occurrenceFindTask?.cancel()
         isFindVisible = false
         focusBrowserContent()
     }

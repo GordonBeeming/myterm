@@ -82,6 +82,9 @@ final class AppModel {
     private(set) var browserControllers: [BrowserSessionID: BrowserSessionController] = [:]
     var browserAddressFocusRequest: BrowserAddressFocusRequest?
     var browserFindRequest: BrowserFindRequest?
+    /// Bumped by every find command aimed at a browser, so a find that was started and then had
+    /// to wait, such as a jump from the palette reading the page, can tell a newer one came first.
+    @ObservationIgnored var browserFindGenerations: [BrowserSessionID: UInt64] = [:]
     /// What each tab's agent is doing. A tab with nothing to say is simply absent.
     /// Runtime only: an indicator that survived a relaunch would point at work the user has moved on from.
     var agentAttention: [TabID: AgentActivity] = [:] {

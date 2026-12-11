@@ -285,7 +285,7 @@ extension AppModel {
                 snapshot.skippedCount += 1
                 continue
             }
-            let text = session.contentSnapshot(maximumCharacters: JumpPaletteLimits.terminalCharacters)
+            let text = session.searchableText(maximumCharacters: JumpPaletteLimits.terminalCharacters)
             snapshot.sources.append(JumpPaletteContentSource(item: item, text: text))
         }
         return snapshot
@@ -417,9 +417,9 @@ extension AppModel {
             return true
         case .tab(let item):
             return revealJumpPaletteTab(item)
-        case .contentLine(let item, _, let duplicatesAfter):
+        case .contentLine(let item, _, let line):
             guard revealJumpPaletteTab(item) else { return false }
-            revealContentMatch(in: item, query: query, lineTitle: row.title, duplicatesAfter: duplicatesAfter)
+            revealContentMatch(in: item, query: query, lineTitle: row.title, line: line)
             return true
         }
     }
@@ -437,29 +437,33 @@ extension AppModel {
     /// row was built is allowed for by finding the line again in the text as it is now; a line that
     /// cannot be found again is not guessed at, and the tab is simply left open.
     private func revealContentMatch(in item: SessionNavigationItem, query: JumpPaletteQuery,
-                                    lineTitle: String, duplicatesAfter: Int) {
+                                    lineTitle: String, line: JumpPaletteLineIdentity) {
         guard let firstWord = query.words.first else { return }
         switch item.tab.kind {
         case .terminal:
             guard let sessionID = item.tab.terminalSessionID,
                   let session = terminalSession(for: sessionID) else { return }
-            let current = session.contentSnapshot(maximumCharacters: JumpPaletteLimits.terminalCharacters)
+            let current = session.searchableText(maximumCharacters: JumpPaletteLimits.terminalCharacters)
             guard let occurrence = JumpPalette.occurrenceFromEnd(
-                ofLineTitled: lineTitle, duplicatesAfter: duplicatesAfter, firstWord: firstWord, in: current
+                ofLineTitled: lineTitle, identity: line, firstWord: firstWord, in: current
             ) else { return }
             session.revealMatch(firstWord, occurrenceFromEnd: occurrence)
         case .browser:
             guard let sessionID = workspaces.first(where: { $0.id == item.workspaceID })?
                 .allTabs.first(where: { $0.id == item.id })?.browserSession?.id,
                 let controller = browserControllers[sessionID] else { return }
+            // Reading the page takes a moment, in which the person may press ⌘F or pick another row.
+            // The newer command wins, so this one only goes ahead if nothing has overtaken it.
+            let generation = beginBrowserFind(for: sessionID)
             Task { [weak self] in
                 let text = await controller.pageText(maximumCharacters: JumpPaletteLimits.pageCharacters)
-                // A line that has gone still gets the find bar, searching for the word without a position.
+                guard let self, self.browserFindGenerations[sessionID] == generation else { return }
+                // A line that has gone, or sits too far down to step to, still gets the find bar on the
+                // word, without a position.
                 let occurrence = text.flatMap {
-                    JumpPalette.matchesBefore(lineTitled: lineTitle, duplicatesAfter: duplicatesAfter,
-                                              firstWord: firstWord, in: $0)
-                }
-                self?.requestBrowserFind(in: sessionID, query: firstWord, occurrence: occurrence)
+                    JumpPalette.matchesBefore(lineTitled: lineTitle, identity: line, firstWord: firstWord, in: $0)
+                }.flatMap { $0 < BrowserSessionController.maximumOccurrenceSteps ? $0 : nil }
+                self.requestBrowserFind(in: sessionID, query: firstWord, occurrence: occurrence)
             }
         }
     }

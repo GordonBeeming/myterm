@@ -1920,6 +1920,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         terminal.renderedText(maximumCharacters: maximumCharacters)
     }
 
+    public func searchableText(maximumCharacters: Int) -> String {
+        terminal.searchableText(maximumCharacters: maximumCharacters)
+    }
+
     public func setContentChangeHandler(_ handler: (@MainActor () -> Void)?) {
         contentChangeHandler = handler
     }
@@ -2583,6 +2587,52 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
         }
 
         let text = lines.reversed().joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+        return TerminalOutputSnapshot.plainText(from: text, maximumCharacters: maximumCharacters)
+    }
+
+    /// The normal buffer with soft-wrapped rows joined into logical lines, the way SwiftTerm's search
+    /// reads them (`SearchLineCache.translateBufferLineToStringWithWrap`): a row that wraps keeps its
+    /// trailing blanks, a wide character that did not fit at the end of a row drops that row's
+    /// filler cell, and a wrapped row is not a new line. Like `renderedText` it is a bounded walk
+    /// from the end, and while an alternate screen is up it falls back to that method's answer.
+    func searchableText(maximumCharacters: Int) -> String {
+        let terminal = getTerminal()
+        guard !terminal.isCurrentBufferAlternate else { return renderedText(maximumCharacters: maximumCharacters) }
+
+        let firstRow = terminal.buffer.totalLinesTrimmed
+        var rowAfterLast = firstRow + terminal.buffer.yDisp + terminal.rows
+        while terminal.getScrollInvariantLine(row: rowAfterLast) != nil { rowAfterLast += 1 }
+
+        var logicalLines: [String] = []
+        var pending = ""
+        var collectedCharacters = 0
+        var row = rowAfterLast - 1
+        while row >= firstRow, collectedCharacters < maximumCharacters,
+              let line = terminal.getScrollInvariantLine(row: row) {
+            let next = terminal.getScrollInvariantLine(row: row + 1)
+            let wrapsToNext = next?.isWrapped ?? false
+            var text = line.translateToString(
+                trimRight: !wrapsToNext, startCol: 0, endCol: -1, skipNullCellsFollowingWide: true,
+                characterProvider: { terminal.getCharacter(for: $0) }
+            ).replacingOccurrences(of: "\u{0}", with: " ")
+            if wrapsToNext, let next, line.count > 0 {
+                let lastCell = line[line.count - 1]
+                if lastCell.getCharacter() == "\u{0}", lastCell.width <= 1, next.getWidth(index: 0) == 2,
+                   !text.isEmpty {
+                    text.removeLast()
+                }
+            }
+            pending = text + pending
+            if !line.isWrapped {
+                logicalLines.append(pending)
+                collectedCharacters += pending.count + 1
+                pending = ""
+            }
+            row -= 1
+        }
+        if !pending.isEmpty { logicalLines.append(pending) }
+
+        let text = logicalLines.reversed().joined(separator: "\n") + (logicalLines.isEmpty ? "" : "\n")
         return TerminalOutputSnapshot.plainText(from: text, maximumCharacters: maximumCharacters)
     }
 
