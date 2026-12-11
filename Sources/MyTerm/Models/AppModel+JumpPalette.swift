@@ -246,8 +246,10 @@ extension AppModel {
         let rows = await jumpPaletteContentRows(for: query, sources: terminals.sources + pages.sources)
         guard isCurrentJumpPaletteSearch(generation) else { return }
         palette.skippedBrowserCount = pages.skippedCount
+        // Same query, more rows: the row someone moved to, or is about to press Return on, stays selected.
+        let selectedID = palette.selectedRow?.id
         palette.rows = rows
-        palette.selectedIndex = 0
+        palette.selectedIndex = selectedID.flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
         palette.isSearching = false
     }
 
@@ -393,7 +395,8 @@ extension AppModel {
         }
     }
 
-    /// Returns false when the destination no longer exists, which is a silent no-op.
+    /// Returns false when nothing was navigated to and so nothing took focus: a destination that no
+    /// longer exists, or a folder with no workspace to select.
     private func navigate(to row: JumpPaletteRow, query: JumpPaletteQuery) -> Bool {
         switch row.destination {
         case .stateSuggestion:
@@ -401,9 +404,11 @@ extension AppModel {
         case .folder(let folderID, let firstWorkspaceID):
             guard folders.contains(where: { $0.id == folderID }) else { return false }
             setFolderExpanded(folderID, isExpanded: true)
-            if let firstWorkspaceID, workspaces.contains(where: { $0.id == firstWorkspaceID }) {
-                selectWorkspace(firstWorkspaceID)
+            // Nothing is focused by expanding alone, so the caller must put the keyboard back.
+            guard let firstWorkspaceID, workspaces.contains(where: { $0.id == firstWorkspaceID }) else {
+                return false
             }
+            selectWorkspace(firstWorkspaceID)
             return true
         case .workspace(let workspaceID):
             guard workspaces.contains(where: { $0.id == workspaceID }) else { return false }

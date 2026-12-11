@@ -55,6 +55,56 @@ final class JumpPaletteModelTests: XCTestCase {
         XCTAssertFalse(model.isJumpPalettePresented)
     }
 
+    func testPickingAnEmptyFolderGivesTheKeyboardBack() throws {
+        let model = try makeModel()
+        let folderID = try model.store.createFolder(title: "Empty")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        let first = FocusableView(), second = FocusableView()
+        window.contentView?.addSubview(first)
+        window.contentView?.addSubview(second)
+        XCTAssertTrue(window.makeFirstResponder(first))
+
+        for firstWorkspaceID in [nil, WorkspaceID()] {
+            model.toggleJumpPalette(firstResponder: window.firstResponder)
+            XCTAssertTrue(window.makeFirstResponder(second), "the palette's field takes focus")
+            model.open(row(.folder(folderID, firstWorkspaceID: firstWorkspaceID)))
+            XCTAssertTrue(window.firstResponder === first, "first workspace \(String(describing: firstWorkspaceID))")
+            XCTAssertFalse(model.isJumpPalettePresented)
+        }
+    }
+
+    func testPageRowsArrivingKeepTheSelectedRow() async throws {
+        let fixture = try makeSessionFixture()
+        let model = fixture.model
+        model.createBrowserTab()
+        let browserTab = try XCTUnwrap(model.selectedTab)
+        let controller = try XCTUnwrap(browserTab.browserSession.flatMap { model.browserController(for: $0.id) })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView = controller.webView
+        defer { controller.webView.stopLoading(); window.contentView = nil }
+        controller.webView.loadHTMLString("<html><body><p>log on the page</p></body></html>", baseURL: nil)
+        for _ in 0..<400 where controller.webView.isLoading || controller.webView.url == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        fixture.session.snapshot = "log one\nlog two\nlog three"
+
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("!log")
+        try await waitForRows(model) { !$0.isEmpty }
+        // Terminal rows come first; select the last of them before the page rows merge in.
+        let terminalCount = model.jumpPalette.rows.count
+        if model.jumpPalette.isSearching {
+            model.moveJumpPaletteSelection(terminalCount - 1)
+        }
+        let picked = model.jumpPalette.selectedRow?.id
+        for _ in 0..<200 where model.jumpPalette.isSearching { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertFalse(model.jumpPalette.isSearching)
+        XCTAssertTrue(model.jumpPalette.rows.contains { $0.section == .browserPages }, "page rows arrived")
+        XCTAssertEqual(model.jumpPalette.selectedRow?.id, picked)
+    }
+
     func testRowsForADestinationThatNoLongerExistsDoNothing() throws {
         let model = try makeModel()
         let selectedBefore = model.store.selectedWorkspaceID
