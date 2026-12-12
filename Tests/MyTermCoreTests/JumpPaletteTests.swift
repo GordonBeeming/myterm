@@ -430,6 +430,17 @@ extension JumpPaletteTests {
         XCTAssertEqual(JumpPalette.occurrenceFromEnd(ofLineTitled: capped, identity: identity(0, of: 1), firstWord: "x", in: "\(long)\nxx"), 2)
     }
 
+    func testGroupsAreRunsOfOneSectionAndJumpsWrap() {
+        func row(_ section: JumpPaletteSection, _ n: Int) -> JumpPaletteRow {
+            JumpPaletteRow(id: "\(n)", section: section, destination: .workspace(WorkspaceID()), title: "\(n)", subtitle: "")
+        }
+        let rows = [row(.workspaces, 0), row(.workspaces, 1), row(.terminals, 2), row(.workspaces, 3)]
+        XCTAssertEqual(JumpPalette.groups(of: rows).map(\.indices), [0..<2, 2..<3, 3..<4])
+        XCTAssertEqual(JumpPalette.groupJumpTarget(from: 3, direction: 1, in: rows), 0)
+        XCTAssertEqual(JumpPalette.groupJumpTarget(from: 0, direction: -1, in: rows), 3)
+        XCTAssertNil(JumpPalette.groupJumpTarget(from: 0, direction: 1, in: []))
+    }
+
     func testRowIdsDoNotShiftWhenAnEarlierTabCloses() throws {
         let first = tab("First"), second = tab("Second")
         let one = JumpPalette.contentRows(for: JumpPaletteQuery(parsing: "!hit"),
