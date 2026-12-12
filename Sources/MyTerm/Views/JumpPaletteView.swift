@@ -101,6 +101,7 @@ struct JumpPaletteView: View {
                 focusToken: palette.focusToken,
                 onChange: model.setJumpPaletteText,
                 onMove: model.moveJumpPaletteSelection,
+                onMoveGroup: model.moveJumpPaletteSelectionByGroup,
                 onSubmit: model.openSelectedJumpPaletteRow,
                 onEscape: { model.dismissJumpPalette() }
             )
@@ -171,7 +172,7 @@ struct JumpPaletteView: View {
 
     private func resultList(maximumHeight: CGFloat) -> some View {
         let rows = palette.rows
-        let groups = sectionGroups(rows)
+        let groups = JumpPalette.groups(of: rows)
         let contentHeight = CGFloat(rows.count) * Layout.rowHeight
             + CGFloat(groups.count) * Layout.headerHeight + 2 * Layout.listPadding
         return ScrollViewReader { proxy in
@@ -184,7 +185,7 @@ struct JumpPaletteView: View {
                             .frame(height: Layout.headerHeight, alignment: .bottom)
                             .padding(.horizontal, 10).padding(.bottom, 4)
                             .accessibilityAddTraits(.isHeader)
-                        ForEach(group.indices, id: \.self) { index in
+                        ForEach(Array(group.indices), id: \.self) { index in
                             rowButton(rows[index], index: index)
                         }
                     }
@@ -197,24 +198,6 @@ struct JumpPaletteView: View {
                 proxy.scrollTo(rows[index].id)
             }
         }
-    }
-
-    private struct SectionGroup {
-        let section: JumpPaletteSection
-        var indices: [Int]
-    }
-
-    /// Consecutive rows of one section share a header. Row order is the core's, untouched.
-    private func sectionGroups(_ rows: [JumpPaletteRow]) -> [SectionGroup] {
-        var groups: [SectionGroup] = []
-        for (index, row) in rows.enumerated() {
-            if let last = groups.indices.last, groups[last].section == row.section {
-                groups[last].indices.append(index)
-            } else {
-                groups.append(SectionGroup(section: row.section, indices: [index]))
-            }
-        }
-        return groups
     }
 
     private func rowButton(_ row: JumpPaletteRow, index: Int) -> some View {
@@ -243,7 +226,8 @@ struct JumpPaletteView: View {
                     .foregroundStyle(Theme.textSecondary)
             }
             HStack(spacing: 14) {
-                Text("↑↓ or ⇥ move")
+                Text("↑↓ move")
+                Text("⇥ next group")
                 Text("↩ jump")
                 Text("⌘1–9 jump to a row")
                 Text("esc close")
@@ -402,6 +386,7 @@ private struct JumpPaletteTextField: NSViewRepresentable {
     let focusToken: UInt64
     let onChange: (String) -> Void
     let onMove: (Int) -> Void
+    let onMoveGroup: (Int) -> Void
     let onSubmit: () -> Void
     let onEscape: () -> Void
 
@@ -483,8 +468,8 @@ private struct JumpPaletteTextField: NSViewRepresentable {
             case #selector(NSResponder.insertNewline(_:)): parent.onSubmit()
             case #selector(NSResponder.moveUp(_:)): parent.onMove(-1)
             case #selector(NSResponder.moveDown(_:)): parent.onMove(1)
-            case #selector(NSResponder.insertTab(_:)): parent.onMove(1)
-            case #selector(NSResponder.insertBacktab(_:)): parent.onMove(-1)
+            case #selector(NSResponder.insertTab(_:)): parent.onMoveGroup(1)
+            case #selector(NSResponder.insertBacktab(_:)): parent.onMoveGroup(-1)
             case #selector(NSResponder.cancelOperation(_:)): parent.onEscape()
             default: return false
             }

@@ -591,6 +591,71 @@ final class JumpPaletteModelTests: XCTestCase {
         XCTAssertEqual(Keys.decision(characters: "j", modifiers: [.control, .option], reserved: []), .allow)
     }
 
+    // MARK: - Group jumps
+
+    private func openPalette(sections: [JumpPaletteSection]) throws -> AppModel {
+        let model = try makeModel()
+        model.toggleJumpPalette()
+        model.jumpPalette.rows = sections.enumerated().map { index, section in
+            JumpPaletteRow(id: "row-\(index)", section: section, destination: .workspace(WorkspaceID()),
+                           title: "Row \(index)", subtitle: "")
+        }
+        model.jumpPalette.selectedIndex = 0
+        return model
+    }
+
+    func testTabJumpsToTheFirstRowOfTheNextGroupAndWraps() throws {
+        // Workspaces 0-1, Terminals 2-4, Browsers 5.
+        let model = try openPalette(sections: [.workspaces, .workspaces, .terminals, .terminals, .terminals, .browsers])
+        let palette = model.jumpPalette
+
+        model.moveJumpPaletteSelectionByGroup(1)
+        XCTAssertEqual(palette.selectedIndex, 2, "from the first row of Workspaces to the first Terminal")
+        palette.selectedIndex = 3
+        model.moveJumpPaletteSelectionByGroup(1)
+        XCTAssertEqual(palette.selectedIndex, 5, "from the middle of a group to the next group's first row")
+        model.moveJumpPaletteSelectionByGroup(1)
+        XCTAssertEqual(palette.selectedIndex, 0, "past the last group wraps to the first")
+    }
+
+    func testShiftTabJumpsToTheFirstRowOfThePreviousGroupAndWraps() throws {
+        let model = try openPalette(sections: [.workspaces, .workspaces, .terminals, .terminals, .terminals, .browsers])
+        let palette = model.jumpPalette
+
+        model.moveJumpPaletteSelectionByGroup(-1)
+        XCTAssertEqual(palette.selectedIndex, 5, "before the first group wraps to the last group's first row")
+        model.moveJumpPaletteSelectionByGroup(-1)
+        XCTAssertEqual(palette.selectedIndex, 2)
+        model.moveJumpPaletteSelectionByGroup(-1)
+        XCTAssertEqual(palette.selectedIndex, 0)
+        palette.selectedIndex = 4
+        model.moveJumpPaletteSelectionByGroup(-1)
+        XCTAssertEqual(palette.selectedIndex, 0, "from the middle of Terminals to Workspaces' first row")
+    }
+
+    func testTabInASingleGroupStepsOneRowAndWraps() throws {
+        let model = try openPalette(sections: [.recent, .recent, .recent])
+        let palette = model.jumpPalette
+
+        model.moveJumpPaletteSelectionByGroup(1)
+        XCTAssertEqual(palette.selectedIndex, 1)
+        model.moveJumpPaletteSelectionByGroup(1)
+        model.moveJumpPaletteSelectionByGroup(1)
+        XCTAssertEqual(palette.selectedIndex, 0, "wraps at the end")
+        model.moveJumpPaletteSelectionByGroup(-1)
+        XCTAssertEqual(palette.selectedIndex, 2, "and at the start")
+    }
+
+    func testTabWithNoRowsDoesNothing() throws {
+        let model = try makeModel()
+        model.toggleJumpPalette()
+        model.setJumpPaletteText("zzz-no-such-thing")
+        XCTAssertTrue(model.jumpPalette.rows.isEmpty)
+        model.moveJumpPaletteSelectionByGroup(1)
+        model.moveJumpPaletteSelectionByGroup(-1)
+        XCTAssertEqual(model.jumpPalette.selectedIndex, 0)
+    }
+
     // MARK: - Helpers
 
     private func waitForRows(_ model: AppModel, until condition: ([JumpPaletteRow]) -> Bool) async throws {

@@ -212,11 +212,46 @@ public struct JumpPaletteContentSource: Sendable {
     }
 }
 
+/// A run of consecutive rows in one section, which the palette shows under one header.
+public struct JumpPaletteGroup: Equatable, Sendable {
+    public let section: JumpPaletteSection
+    public let indices: Range<Int>
+}
+
 public enum JumpPalette {
     public static let recentLimit = 6
     public static let maximumLinesPerTab = 5
     public static let maximumContentRows = 50
     static let maximumContentTitleLength = 240
+
+    /// Consecutive rows of one section form a group. The view's headers and the keyboard's group
+    /// jumps both read groups from here, so they cannot disagree about where one ends.
+    public static func groups(of rows: [JumpPaletteRow]) -> [JumpPaletteGroup] {
+        var groups: [JumpPaletteGroup] = []
+        for (index, row) in rows.enumerated() {
+            if let last = groups.last, last.section == row.section {
+                groups[groups.count - 1] = JumpPaletteGroup(section: row.section, indices: last.indices.lowerBound..<(index + 1))
+            } else {
+                groups.append(JumpPaletteGroup(section: row.section, indices: index..<(index + 1)))
+            }
+        }
+        return groups
+    }
+
+    /// The row Tab (`direction` 1) or Shift-Tab (-1) selects from `index`: the first row of the next
+    /// or previous group, wrapping at the ends. With one group there is nowhere to jump to, so it
+    /// steps a row and wraps. Nil for an empty list.
+    public static func groupJumpTarget(from index: Int, direction: Int, in rows: [JumpPaletteRow]) -> Int? {
+        guard !rows.isEmpty, direction != 0 else { return nil }
+        let groups = groups(of: rows)
+        let step = direction > 0 ? 1 : -1
+        guard groups.count > 1 else {
+            return ((index + step) % rows.count + rows.count) % rows.count
+        }
+        let current = groups.firstIndex { $0.indices.contains(index) } ?? 0
+        let target = ((current + step) % groups.count + groups.count) % groups.count
+        return groups[target].indices.lowerBound
+    }
 
     /// Rows for everything except text inside tabs, which needs `contentRows`.
     public static func rows(for query: JumpPaletteQuery, in projection: RemoteWorkspaceProjection,

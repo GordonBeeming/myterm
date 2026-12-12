@@ -349,6 +349,15 @@ extension AppModel {
         palette.selectedIndex = min(palette.rows.count - 1, max(0, palette.selectedIndex + offset))
     }
 
+    /// Tab and Shift-Tab: the first row of the next or previous group, wrapping at the ends.
+    func moveJumpPaletteSelectionByGroup(_ direction: Int) {
+        let palette = jumpPalette
+        guard let target = JumpPalette.groupJumpTarget(from: palette.selectedIndex, direction: direction,
+                                                       in: palette.rows) else { return }
+        palette.lastKeyboardMove = Date()
+        palette.selectedIndex = target
+    }
+
     func hoverJumpPaletteRow(at index: Int) {
         let palette = jumpPalette
         guard palette.rows.indices.contains(index),
