@@ -241,6 +241,94 @@ final class SceneStateTests: XCTestCase {
         XCTAssertFalse(state.append(output: OutputParameters(generation: generation, sequence: 2, bytes: Data([3]))))
     }
 
+    /// A scene whose iOS background time is recorded instead of requested.
+    private final class BackgroundTimeRecorder {
+        var begun = 0
+        var ended = 0
+        var expire: (@MainActor () -> Void)?
+    }
+
+    private func backgroundScene(graceEnds: Bool) -> (SceneModel, BackgroundTimeRecorder, TerminalSurfaceState) {
+        let scene = SceneModel()
+        let recorder = BackgroundTimeRecorder()
+        scene.beginBackgroundTime = { expired in
+            recorder.begun += 1
+            recorder.expire = expired
+            return { recorder.ended += 1 }
+        }
+        if graceEnds {
+            scene.backgroundGraceSleep = { _ in }
+        } else {
+            scene.backgroundGraceSleep = { _ in try await Task.sleep(for: .seconds(3_600)) }
+        }
+        scene.connectionPhase = .online
+        let route = testTerminalRoute(connectionID: testConnection())
+        let state = TerminalSurfaceState(route: route)
+        scene.terminalStates[route.id] = state
+        return (scene, recorder, state)
+    }
+
+    private func waitForGraceToEnd(_ scene: SceneModel) async {
+        for _ in 0..<1_000 where scene.isInBackgroundGrace { await Task.yield() }
+    }
+
+    func testComingBackInsideTheGracePeriodKeepsTheConnection() async {
+        let (scene, recorder, state) = backgroundScene(graceEnds: false)
+        let services = CompanionServices(secrets: TestSecretStore())
+        await scene.sceneDidEnterBackground(services: services)
+        XCTAssertTrue(scene.isInBackgroundGrace)
+        XCTAssertEqual(scene.connectionPhase, .online, "leaving the app does not disconnect at once")
+        XCTAssertEqual(recorder.begun, 1)
+
+        await scene.sceneDidBecomeActive(services: services)
+        XCTAssertFalse(scene.isInBackgroundGrace)
+        XCTAssertEqual(scene.connectionPhase, .online)
+        XCTAssertTrue(scene.terminalStates.values.contains { $0 === state }, "nothing to reattach")
+        XCTAssertEqual(recorder.ended, 1, "the background time goes back to iOS")
+    }
+
+    func testTheConnectionClosesWhenTheGracePeriodEnds() async {
+        let (scene, recorder, _) = backgroundScene(graceEnds: true)
+        await scene.sceneDidEnterBackground(services: CompanionServices(secrets: TestSecretStore()))
+        await waitForGraceToEnd(scene)
+        XCTAssertFalse(scene.isInBackgroundGrace)
+        XCTAssertEqual(scene.connectionPhase, .disconnected)
+        XCTAssertEqual(recorder.ended, 1)
+    }
+
+    func testTheConnectionClosesWhenIOSTakesTheBackgroundTimeBack() async throws {
+        let (scene, recorder, _) = backgroundScene(graceEnds: false)
+        await scene.sceneDidEnterBackground(services: CompanionServices(secrets: TestSecretStore()))
+        try XCTUnwrap(recorder.expire)()
+        await waitForGraceToEnd(scene)
+        XCTAssertEqual(scene.connectionPhase, .disconnected)
+        XCTAssertEqual(recorder.ended, 1)
+    }
+
+    func testASecondBackgroundNoticeDoesNotStartASecondGracePeriod() async {
+        let (scene, recorder, _) = backgroundScene(graceEnds: false)
+        let services = CompanionServices(secrets: TestSecretStore())
+        await scene.sceneDidEnterBackground(services: services)
+        await scene.sceneDidEnterBackground(services: services)
+        XCTAssertEqual(recorder.begun, 1)
+        await scene.sceneDidBecomeActive(services: services)
+        XCTAssertEqual(recorder.ended, 1)
+    }
+
+    func testComingBackAfterTheGracePeriodReconnectsAsBefore() async {
+        let (scene, recorder, _) = backgroundScene(graceEnds: true)
+        let services = CompanionServices(secrets: TestSecretStore())
+        await scene.sceneDidEnterBackground(services: services)
+        await waitForGraceToEnd(scene)
+        XCTAssertEqual(scene.connectionPhase, .disconnected)
+        await scene.sceneDidBecomeActive(services: services)
+        // The scene is active again, so leaving once more starts a new grace period.
+        scene.backgroundGraceSleep = { _ in try await Task.sleep(for: .seconds(3_600)) }
+        await scene.sceneDidEnterBackground(services: services)
+        XCTAssertEqual(recorder.begun, 2)
+        XCTAssertTrue(scene.isInBackgroundGrace)
+    }
+
     func testRepeatedActiveNotificationDoesNotResetTerminal() async {
         let scene = SceneModel()
         scene.connectionPhase = .online

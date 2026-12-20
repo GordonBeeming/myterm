@@ -738,6 +738,63 @@ final class SceneModel {
         path.removeAll()
     }
 
+    /// How long the connection stays up after the app leaves the screen. A quick visit to another
+    /// app comes back to a live terminal instead of a reattach. It is shorter than the background
+    /// time iOS gives, so the teardown always runs before the app is suspended.
+    static let backgroundGracePeriod: Duration = .seconds(20)
+    /// Injectable so tests can end the grace period without waiting on real seconds.
+    @ObservationIgnored var backgroundGraceSleep: @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+    /// Asks iOS to keep the app running while the grace period lasts. The closure it gets runs if
+    /// iOS takes that time back early. The returned closure gives the time back.
+    @ObservationIgnored var beginBackgroundTime: @MainActor (_ expired: @escaping @MainActor () -> Void)
+        -> @MainActor () -> Void = UIKitBackgroundTime.begin
+    @ObservationIgnored private var backgroundGrace: BackgroundGrace?
+    private struct BackgroundGrace {
+        let id = UUID()
+        var timer: Task<Void, Never>?
+        var endBackgroundTime: (@MainActor () -> Void)?
+    }
+    var isInBackgroundGrace: Bool { backgroundGrace != nil }
+
+    /// The app left the screen. The connection stays up for `backgroundGracePeriod`, then closes
+    /// as `setSceneActive(false)` always did. This device keeps control meanwhile: the Mac, or
+    /// another device with Take control automatically, can take it over by typing.
+    func sceneDidEnterBackground(services: CompanionServices) async {
+        guard isSceneActive, backgroundGrace == nil else { return }
+        var grace = BackgroundGrace()
+        let id = grace.id
+        grace.endBackgroundTime = beginBackgroundTime { [weak self] in
+            Task { await self?.endBackgroundGrace(id, services: services) }
+        }
+        let sleep = backgroundGraceSleep
+        grace.timer = Task { [weak self] in
+            do { try await sleep(Self.backgroundGracePeriod) } catch { return }
+            await self?.endBackgroundGrace(id, services: services)
+        }
+        backgroundGrace = grace
+    }
+
+    /// The app is on screen again. Inside the grace period the connection is still up, so there is
+    /// nothing to reattach. `setSceneActive(true)` still runs, to reconnect if it failed meanwhile.
+    func sceneDidBecomeActive(services: CompanionServices) async {
+        if let grace = backgroundGrace {
+            backgroundGrace = nil
+            grace.timer?.cancel()
+            grace.endBackgroundTime?()
+        }
+        await setSceneActive(true, services: services)
+    }
+
+    private func endBackgroundGrace(_ id: UUID, services: CompanionServices) async {
+        guard let grace = backgroundGrace, grace.id == id else { return }
+        backgroundGrace = nil
+        grace.timer?.cancel()
+        await setSceneActive(false, services: services)
+        grace.endBackgroundTime?()
+    }
+
     func setSceneActive(_ active: Bool, services: CompanionServices) async {
         // `.failed` counts as much as `.disconnected`. It did not, so a connection that had run out
         // of retries sat there for good: coming back to the app changed neither flag, the guard
@@ -2472,5 +2529,30 @@ enum CompanionImagePreparation {
     private static func unreadableImage() -> NSError {
         NSError(domain: "MyTermImagePaste", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "This image could not be prepared for upload. Choose another photo."])
+    }
+}
+
+/// Background time from UIKit for the connection's grace period. iOS ends an app that keeps the
+/// time past its expiry, so the expiry handler gives it back itself, after the scene starts its
+/// teardown.
+@MainActor
+final class UIKitBackgroundTime {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+
+    static func begin(_ expired: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+        let time = UIKitBackgroundTime()
+        time.identifier = UIApplication.shared.beginBackgroundTask(withName: "Keep the terminal connected") {
+            MainActor.assumeIsolated {
+                expired()
+                time.end()
+            }
+        }
+        return { time.end() }
+    }
+
+    private func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
     }
 }
