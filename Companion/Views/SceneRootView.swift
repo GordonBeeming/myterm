@@ -60,8 +60,11 @@ struct SceneRootView: View {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                guard phase != .inactive else { return }
-                Task { await scene.setSceneActive(phase == .active, services: services) }
+                switch phase {
+                case .active: Task { await scene.sceneDidBecomeActive(services: services) }
+                case .background: Task { await scene.sceneDidEnterBackground(services: services) }
+                default: break
+                }
             }
             .task {
                 await scene.setSceneActive(true, services: services)
