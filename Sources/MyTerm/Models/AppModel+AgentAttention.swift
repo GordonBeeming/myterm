@@ -57,6 +57,7 @@ extension AppModel {
         if !(isRestoration && report.activity == .finished) {
             rowAcknowledgedFinishedTabs.remove(tabID)
         }
+        setIfChanged(\.agentStatus, forTab: tabID, to: shown)
         if isRestoration {
             // The helper remembers process state, not which user already read its last turn.
             // Reconstruct questions/working state without manufacturing a fresh inbox event.
@@ -135,6 +136,7 @@ extension AppModel {
         setIfChanged(\.agentStatusLines, forTab: tabID, to: nil)
         setIfChanged(\.agentLastReportedActivity, forTab: tabID, to: nil)
         setIfChanged(\.agentLastChangeDates, forTab: tabID, to: nil)
+        setIfChanged(\.agentStatus, forTab: tabID, to: nil)
         if agentActivityFiledByStatus.contains(tabID) { agentActivityFiledByStatus.remove(tabID) }
     }
 

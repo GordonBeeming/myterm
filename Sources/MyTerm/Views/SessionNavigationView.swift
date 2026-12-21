@@ -45,6 +45,9 @@ struct SessionNavigationView: View {
                         ForEach(items) { item in row(item) }
                     }
                 }
+                // Rows slide to their new place, so the user can see what moved.
+                .animation(.snappy, value: inbox
+                    ? SessionInboxSection.layout(of: items, grouped: groupsByStatus) : [])
             }
             if inbox {
                 Text(items.contains { $0.tab.agentActivity?.needsAttention == true } ? "Sessions needing attention appear first." : "All caught up. Your sessions remain available below.")

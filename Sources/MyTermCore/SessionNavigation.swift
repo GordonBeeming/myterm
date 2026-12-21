@@ -56,8 +56,9 @@ public struct SessionNavigationItem: Identifiable, Equatable, Sendable {
                     (item.tab.title + " " + item.subtitle).localizedCaseInsensitiveContains(word)
                 }
         }.sorted { lhs, rhs in
-            let lhsAttention = lhs.tab.agentActivity?.needsAttention == true
-            let rhsAttention = rhs.tab.agentActivity?.needsAttention == true
+            // The agent's status, not the read state, so opening a row never moves it.
+            let lhsAttention = lhs.tab.inboxStatus?.needsAttention == true
+            let rhsAttention = rhs.tab.inboxStatus?.needsAttention == true
             if lhsAttention != rhsAttention { return lhsAttention }
             if !prioritizeAttention {
                 // Only an empty quick-jump query uses actual navigation history. Unvisited tabs
@@ -109,10 +110,16 @@ public enum SessionInboxSection: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Which rows sit where, so a view can animate a move. A status change can move a row between
+    /// groups without changing the flat order, so the groups are part of the value.
+    public static func layout(of items: [SessionNavigationItem], grouped: Bool) -> [[TabID]] {
+        grouped ? group(items).map { $0.items.map(\.id) } : [items.map(\.id)]
+    }
+
     /// Keeps the given order inside each group and leaves out empty groups.
     public static func group(_ items: [SessionNavigationItem]) -> [(section: Self, items: [SessionNavigationItem])] {
         allCases.compactMap { section in
-            let members = items.filter { Self($0.tab.agentActivity) == section }
+            let members = items.filter { Self($0.tab.inboxStatus) == section }
             return members.isEmpty ? nil : (section, members)
         }
     }

@@ -148,6 +148,10 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
     /// When the agent last changed state, of any kind, which `agentActivityDate` does not track
     /// for working. Absent from older hosts.
     public let agentLastChangeDate: Date?
+    /// What the agent itself last reported. Unlike `agentActivity`, reading the tab does not
+    /// change it, so the inbox can order rows by it without a click moving the row. Absent from
+    /// older hosts.
+    public let agentStatus: AgentActivity?
     /// Identifies the website data store backing this browser tab on the host, so a companion can
     /// key its own store the same way and inherit the workspace's browser-data boundary instead of
     /// inventing one. Absent from hosts that predate companion cookie sharing.
@@ -158,7 +162,7 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
                 workingDirectory: URL? = nil, isRunning: Bool? = nil,
                 agentActivity: AgentActivity? = nil, agentActivityDate: Date? = nil,
                 agentStatusLine: String? = nil, agentLastChangeDate: Date? = nil,
-                browserProfileStoreID: UUID? = nil) {
+                agentStatus: AgentActivity? = nil, browserProfileStoreID: UUID? = nil) {
         self.id = id
         self.title = title
         self.kind = kind
@@ -170,8 +174,15 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
         self.agentActivityDate = agentActivityDate
         self.agentStatusLine = agentStatusLine
         self.agentLastChangeDate = agentLastChangeDate
+        self.agentStatus = agentStatus
         self.browserProfileStoreID = browserProfileStoreID
     }
+}
+
+extension RemoteTabProjection {
+    /// The state the inbox orders and groups rows by. An older host sends no `agentStatus`, so
+    /// its rows fall back to the read-dependent activity.
+    public var inboxStatus: AgentActivity? { agentStatus ?? agentActivity }
 }
 
 public struct RemoteEmptyPayload: Codable, Equatable, Sendable {
