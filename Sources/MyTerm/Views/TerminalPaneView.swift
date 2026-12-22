@@ -27,16 +27,19 @@ struct TerminalPaneView: View {
             }
             #if DEBUG || MYTERM_RUST_WORKSPACES
             if let process = model.terminalSession(for: session.id) as? SwiftTermTerminalSession,
-               let action = process.rustRecovery?.action {
+               let recovery = process.rustRecovery,
+               let action = recovery.action {
                 HStack(spacing: 12) {
-                    Label(rustRecoveryStatus(action), systemImage: action == .takeControl ? "eye" : "terminal")
+                    Label(rustRecoveryStatus(action, waitingForServer: recovery.isWaitingForServer),
+                          systemImage: action == .takeControl ? "eye" : "terminal")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
-                    Button(rustActionTitle(action)) {
+                    Button(rustActionTitle(action, waitingForServer: recovery.isWaitingForServer)) {
                         model.dismissTerminalNotice(sessionID: session.id)
                         process.performRustRecoveryAction()
                     }
+                    .disabled(recovery.isHeldByClose)
                     .accessibilityIdentifier("terminal-rust-recovery")
                 }
                 .padding(.horizontal, 12)
@@ -83,8 +86,9 @@ struct TerminalPaneView: View {
     }
 
     #if DEBUG || MYTERM_RUST_WORKSPACES
-    private func rustRecoveryStatus(_ action: LocalRustWorkspaceRecovery.Action) -> String {
+    private func rustRecoveryStatus(_ action: LocalRustWorkspaceRecovery.Action, waitingForServer: Bool) -> String {
         switch action {
+        case .reattach where waitingForServer: "Waiting for the MyTerm server. This pane reconnects when it's back."
         case .reattach: "Saved shell disconnected"
         case .startNewShell: "Saved shell unavailable"
         case .retryStartup: "Terminal startup needs attention"
@@ -92,8 +96,9 @@ struct TerminalPaneView: View {
         }
     }
 
-    private func rustActionTitle(_ action: LocalRustWorkspaceRecovery.Action) -> String {
+    private func rustActionTitle(_ action: LocalRustWorkspaceRecovery.Action, waitingForServer: Bool) -> String {
         switch action {
+        case .reattach where waitingForServer: "Reconnect Now"
         case .reattach: "Reconnect"
         case .startNewShell: "Start New Shell"
         case .retryStartup: "Retry Terminal Startup"

@@ -7,20 +7,28 @@ import MyTermRemote
 import os
 
 enum LocalRustTerminalError: LocalizedError {
-    case missingServer, launch(String), invalidMessage, disconnected, backpressure, server(String)
+    case missingServer, launch(String), invalidMessage, disconnected, backpressure, inputQueueFull, server(String)
     case frontendUnavailable, restorePending, missingSession, sessionEnded(String), checkpointUnavailable, controlChanged
     case incompatibleReplay, replayGap
+    /// The service was started, or kicked, but has not opened its socket yet. It is only slow, and
+    /// this is raised before anything is sent to it, so asking again cannot repeat a launch.
+    case serviceNotListening(String)
     case directConfiguration(String), directPeer, directAdmission, directUnavailable, directLocalNetwork
     case directDisconnected, directTimeout
+
+    /// What a pane says while it waits for the server and reconnects by itself. The error's own
+    /// text still tells a person who has to act, such as one closing a pane.
+    static let serverWaitingMessage = "The MyTerm server is unavailable. This pane reconnects when it's running again. The terminal session may still be running."
 
     var errorDescription: String? {
         switch self {
         case .missingServer: "The local Rust server is unavailable. Start a new shell explicitly to restart it."
         case .frontendUnavailable: "The MyTerm server is unavailable. Reattach when it is running again. The terminal session may still be running."
-        case let .launch(message): "Could not start the local Rust server. \(message)"
+        case let .launch(message), let .serviceNotListening(message): "Could not start the local Rust server. \(message)"
         case .invalidMessage: "The local Rust server sent an invalid message."
         case .disconnected: "The local Rust server disconnected. Try reattaching to the saved shell."
         case .backpressure: "The local terminal input queue is full."
+        case .inputQueueFull: "The terminal isn't reading input, so this input wasn't sent."
         case let .server(message), let .sessionEnded(message): message
         case .restorePending: "MyTerm is still restoring its saved shells. Reattach in a moment."
         case .missingSession: "The saved shell is no longer running. Start a new shell when you’re ready."
@@ -143,7 +151,7 @@ struct LocalRustTerminalEndpoint: Sendable {
             Thread.sleep(forTimeInterval: 0.025)
         } while ProcessInfo.processInfo.systemUptime < deadline
         guard starting else { throw LocalRustTerminalError.frontendUnavailable }
-        throw LocalRustTerminalError.launch("The service did not open its local socket. See \(serviceLog.path).")
+        throw LocalRustTerminalError.serviceNotListening("The service did not open its local socket. See \(serviceLog.path).")
     }
 
     private func checkOrRecoverFrontend(path: String, authenticatedPID: (Int32) throws -> pid_t) throws {
@@ -425,12 +433,22 @@ final class LocalRustTerminalConnection: Sendable {
         case geometry(columns: Int, rows: Int, cellPixels: CellPixels)
     }
 
+    /// Input that is queued behind earlier writes and not yet picked up by its write. Every access
+    /// happens under `writeBudget`'s lock.
+    private final class InputBatch: @unchecked Sendable {
+        var bytes: [UInt8]
+        init(_ bytes: [UInt8]) { self.bytes = bytes }
+    }
+
     private struct WriteBudget {
         var bytes = 0
         var requests = 0
         /// Input writes queued or still being written to the socket.
         var inputInFlight = 0
         var unacknowledgedInput = false
+        /// The batch that further input may still join. It is a reference because closing it must
+        /// not lose what the queued write holds.
+        var openInput: InputBatch?
     }
 
     private static let maximumFrameLength = 65_536
@@ -776,13 +794,53 @@ final class LocalRustTerminalConnection: Sendable {
 
     func sendInput(_ data: ArraySlice<UInt8>) -> Bool {
         guard !data.isEmpty else { return true }
-        return enqueue(data.count, input: true) { connection in
-            var cursor = data.startIndex
-            while cursor < data.endIndex {
-                let end = data.index(cursor, offsetBy: min(Self.maximumFrameLength, data.endIndex - cursor))
-                try connection.send(.input, bytes: Data(data[cursor..<end]))
-                cursor = end
+        // Input that arrives while earlier input still waits joins that write, so a burst of key
+        // events costs one request and only the byte budget bounds it.
+        enum Outcome { case joined, opened(InputBatch), refused }
+        let outcome = writeBudget.withLock { budget -> Outcome in
+            guard data.count <= Self.maximumQueuedInputBytes - budget.bytes else { return .refused }
+            if let open = budget.openInput {
+                open.bytes.append(contentsOf: data)
+                budget.bytes += data.count
+                return .joined
             }
+            guard budget.requests < 64 else { return .refused }
+            let batch = InputBatch(Array(data))
+            budget.requests += 1
+            budget.bytes += data.count
+            budget.inputInFlight += 1
+            budget.unacknowledgedInput = true
+            budget.openInput = batch
+            return .opened(batch)
+        }
+        switch outcome {
+        case .refused: return false
+        case .joined: return true
+        case let .opened(batch):
+            writes.async {
+                let taken = self.writeBudget.withLock { budget -> [UInt8] in
+                    if budget.openInput === batch { budget.openInput = nil }
+                    let taken = batch.bytes
+                    batch.bytes = []
+                    return taken
+                }
+                defer {
+                    self.writeBudget.withLock { budget in
+                        budget.requests -= 1
+                        budget.bytes -= taken.count
+                        budget.inputInFlight -= 1
+                    }
+                }
+                do {
+                    var cursor = taken.startIndex
+                    while cursor < taken.endIndex {
+                        let end = taken.index(cursor, offsetBy: min(Self.maximumFrameLength, taken.endIndex - cursor))
+                        try self.send(.input, bytes: Data(taken[cursor..<end]))
+                        cursor = end
+                    }
+                } catch { self.disconnect() }
+            }
+            return true
         }
     }
 
@@ -800,6 +858,8 @@ final class LocalRustTerminalConnection: Sendable {
             return shouldSchedule
         }
         guard shouldSchedule else { return }
+        // Input typed after this point must not join a write queued before the resize.
+        writeBudget.withLock { $0.openInput = nil }
         writes.async {
             let resize = self.pendingResize.withLock { pending in
                 let resize = pending
@@ -836,15 +896,13 @@ final class LocalRustTerminalConnection: Sendable {
         }
     }
 
-    private func enqueue(_ size: Int, input: Bool = false, write: @escaping @Sendable (LocalRustTerminalConnection) throws -> Void) -> Bool {
+    private func enqueue(_ size: Int, write: @escaping @Sendable (LocalRustTerminalConnection) throws -> Void) -> Bool {
         let reserved = writeBudget.withLock { budget in
             guard budget.requests < 64, size <= Self.maximumQueuedInputBytes - budget.bytes else { return false }
             budget.requests += 1
             budget.bytes += size
-            if input {
-                budget.inputInFlight += 1
-                budget.unacknowledgedInput = true
-            }
+            // Input queued before this frame must stay before it.
+            budget.openInput = nil
             return true
         }
         guard reserved else { return false }
@@ -853,7 +911,6 @@ final class LocalRustTerminalConnection: Sendable {
                 self.writeBudget.withLock { budget in
                     budget.requests -= 1
                     budget.bytes -= size
-                    if input { budget.inputInFlight -= 1 }
                 }
             }
             do { try write(self) }

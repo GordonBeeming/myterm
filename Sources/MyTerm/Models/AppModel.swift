@@ -3391,15 +3391,21 @@ final class AppModel {
         rustTerminalsStopping.formUnion(ids)
         defer { rustTerminalsStopping.subtract(ids) }
         // Preserve the pane and its saved selection if the server cannot stop its shell.
-        for id in ids {
-            let session = terminalSessions[id] as? SwiftTermTerminalSession
-            await session?.waitForPendingRustWorkspaceStart()
-            if try engine.hasSavedSelection(paneID: id.rawValue) {
-                try await engine.stopExisting(paneID: id.rawValue)
-            } else if try await session?.stopAttachedLegacyWorkspace() != true {
-                try await PersistentTerminalRuntime.stopExistingAsync(identifier: id.rawValue,
-                    directory: terminalContinuityDirectory, waitsForExit: true)
+        do {
+            for id in ids {
+                let session = terminalSessions[id] as? SwiftTermTerminalSession
+                await session?.waitForPendingRustWorkspaceStart()
+                if try engine.hasSavedSelection(paneID: id.rawValue) {
+                    try await engine.stopExisting(paneID: id.rawValue)
+                } else if try await session?.stopAttachedLegacyWorkspace() != true {
+                    try await PersistentTerminalRuntime.stopExistingAsync(identifier: id.rawValue,
+                        directory: terminalContinuityDirectory, waitsForExit: true)
+                }
             }
+        } catch {
+            // The panes stay open, so any that were waiting for their server go back to waiting.
+            for id in ids { (terminalSessions[id] as? SwiftTermTerminalSession)?.resumeAutomaticRecoveryAfterFailedStop() }
+            throw error
         }
         #endif
     }
