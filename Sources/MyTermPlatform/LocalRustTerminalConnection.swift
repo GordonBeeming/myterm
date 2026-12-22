@@ -440,6 +440,12 @@ final class LocalRustTerminalConnection: Sendable {
         init(_ bytes: [UInt8]) { self.bytes = bytes }
     }
 
+    /// Geometry waiting for its write. Mutated under `writeBudget`'s lock.
+    private final class ResizeSlot: @unchecked Sendable {
+        var bytes: Data
+        init(_ bytes: Data) { self.bytes = bytes }
+    }
+
     private struct WriteBudget {
         var bytes = 0
         var requests = 0
@@ -449,6 +455,9 @@ final class LocalRustTerminalConnection: Sendable {
         /// The batch that further input may still join. It is a reference because closing it must
         /// not lose what the queued write holds.
         var openInput: InputBatch?
+        /// The queued resize that a newer one may replace. It stops being replaceable once any other
+        /// write is queued behind it, so the newer geometry can't be sent ahead of that write.
+        var openResize: ResizeSlot?
     }
 
     private static let maximumFrameLength = 65_536
@@ -463,7 +472,6 @@ final class LocalRustTerminalConnection: Sendable {
     private let reads = DispatchQueue(label: "myterm.rust-terminal.output", qos: .userInitiated)
     private let writes = DispatchQueue(label: "myterm.rust-terminal.input", qos: .userInitiated)
     private let writeBudget = OSAllocatedUnfairLock(initialState: WriteBudget())
-    private let pendingResize = OSAllocatedUnfairLock(initialState: Data?.none)
 
     init(descriptor: Int32, peerPID: UInt32) {
         transport = .local(descriptor: descriptor, peerPID: peerPID)
@@ -811,6 +819,7 @@ final class LocalRustTerminalConnection: Sendable {
             budget.inputInFlight += 1
             budget.unacknowledgedInput = true
             budget.openInput = batch
+            budget.openResize = nil
             return .opened(batch)
         }
         switch outcome {
@@ -852,21 +861,23 @@ final class LocalRustTerminalConnection: Sendable {
         }
         let bytes = dimensions.withUnsafeBytes { Data($0) }
         // Keep space for the latest geometry even if a paste has filled the input budget.
-        let shouldSchedule = pendingResize.withLock { pending in
-            let shouldSchedule = pending == nil
-            pending = bytes
-            return shouldSchedule
-        }
-        guard shouldSchedule else { return }
-        // Input typed after this point must not join a write queued before the resize.
-        writeBudget.withLock { $0.openInput = nil }
-        writes.async {
-            let resize = self.pendingResize.withLock { pending in
-                let resize = pending
-                pending = nil
-                return resize
+        let scheduled = writeBudget.withLock { budget -> ResizeSlot? in
+            if let open = budget.openResize {
+                open.bytes = bytes
+                return nil
             }
-            guard let resize else { return }
+            let slot = ResizeSlot(bytes)
+            budget.openResize = slot
+            // Input typed after this point must not join a write queued before the resize.
+            budget.openInput = nil
+            return slot
+        }
+        guard let slot = scheduled else { return }
+        writes.async {
+            let resize = self.writeBudget.withLock { budget -> Data in
+                if budget.openResize === slot { budget.openResize = nil }
+                return slot.bytes
+            }
             do { try self.send(.resize, bytes: resize) }
             catch { self.disconnect() }
         }
@@ -901,8 +912,9 @@ final class LocalRustTerminalConnection: Sendable {
             guard budget.requests < 64, size <= Self.maximumQueuedInputBytes - budget.bytes else { return false }
             budget.requests += 1
             budget.bytes += size
-            // Input queued before this frame must stay before it.
+            // Input and geometry queued before this frame must stay before it.
             budget.openInput = nil
+            budget.openResize = nil
             return true
         }
         guard reserved else { return false }

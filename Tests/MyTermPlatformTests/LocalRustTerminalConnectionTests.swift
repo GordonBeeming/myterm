@@ -124,6 +124,68 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         XCTAssertEqual(Array(kinds.suffix(3)), [3, 4, 3], "the resize sits between the two keystrokes")
     }
 
+    func testEachResizeKeepsItsOwnGeometryAndPlaceBetweenInputs() throws {
+        let (connection, peer) = try makeConnection(sendBuffer: 4_096)
+        defer { connection.disconnect() }
+        let blocker = stallWriter(connection)
+        XCTAssertTrue(connection.sendInput(Array("A".utf8)[...]))
+        connection.resize(columns: 100, rows: 30)
+        XCTAssertTrue(connection.sendInput(Array("B".utf8)[...]))
+        connection.resize(columns: 120, rows: 40)
+        XCTAssertTrue(connection.sendInput(Array("C".utf8)[...]))
+
+        var frames: [(UInt8, Data)] = []
+        var inputCount = 0
+        while inputCount < blocker.count + 3 {
+            let frame = try Self.readFrame(peer)
+            frames.append(frame)
+            if frame.0 == 3 { inputCount += frame.1.count }
+        }
+        let tail = Array(frames.suffix(5))
+        XCTAssertEqual(tail.map(\.0), [3, 4, 3, 4, 3])
+        XCTAssertEqual(tail.map(\.1), [
+            Data("A".utf8), Data([0, 100, 0, 30]), Data("B".utf8), Data([0, 120, 0, 40]), Data("C".utf8),
+        ], "each resize carries the geometry it was made with, between the keystrokes around it")
+    }
+
+    func testResizesWithNoInputBetweenThemStillCollapseIntoOneWrite() throws {
+        let (connection, peer) = try makeConnection(sendBuffer: 4_096)
+        defer { connection.disconnect() }
+        let blocker = stallWriter(connection)
+        connection.resize(columns: 100, rows: 30)
+        connection.resize(columns: 110, rows: 35)
+        connection.resize(columns: 120, rows: 40)
+        XCTAssertTrue(connection.sendInput(Array("X".utf8)[...]))
+
+        var frames: [(UInt8, Data)] = []
+        var inputCount = 0
+        while inputCount < blocker.count + 1 {
+            let frame = try Self.readFrame(peer)
+            frames.append(frame)
+            if frame.0 == 3 { inputCount += frame.1.count }
+        }
+        let resizes = frames.filter { $0.0 == 4 }
+        XCTAssertEqual(resizes.map(\.1), [Data([0, 120, 0, 40])], "only the latest geometry is sent, once")
+    }
+
+    func testAControlFrameBetweenTwoResizesKeepsBothAroundIt() throws {
+        let (connection, peer) = try makeConnection(sendBuffer: 4_096)
+        defer { connection.disconnect() }
+        let blocker = stallWriter(connection)
+        connection.resize(columns: 100, rows: 30)
+        try connection.acknowledgeWorkspaceCheckpoint(sequence: 7)
+        connection.resize(columns: 120, rows: 40)
+        XCTAssertTrue(connection.sendInput(Array("X".utf8)[...]))
+        var frames: [(UInt8, Data)] = []
+        var inputCount = 0
+        while inputCount < blocker.count + 1 {
+            let frame = try Self.readFrame(peer)
+            frames.append(frame)
+            if frame.0 == 3 { inputCount += frame.1.count }
+        }
+        XCTAssertEqual(Array(frames.suffix(4)).map(\.0), [4, 13, 4, 3])
+    }
+
     func testAControlFrameClosesTheInputBatchBeforeIt() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { connection.disconnect() }
