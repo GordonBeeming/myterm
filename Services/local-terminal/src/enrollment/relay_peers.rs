@@ -13,6 +13,7 @@ use serde::Deserialize;
 use std::path::Path;
 
 const MAX_EVENTS: usize = 64;
+const MAX_ATOMIC_EVENTS: usize = 512;
 const MAX_SEQUENCE: i64 = 9_007_199_254_740_991;
 
 pub(super) fn ready_inbox_membership(
@@ -67,16 +68,18 @@ pub(super) fn apply(
     directory: &Path,
     enrollment: &EnrollmentRequest,
     page: MembershipPage,
+    require_complete: bool,
 ) -> Result<RelayRoutingCheckpoint> {
     let genesis = provisioned_genesis(directory, &enrollment.account)?;
     let authority = genesis.authority.key()?;
     let grant: RelayRoutingAuthorization = page.authorization.verify(&authority)?;
+    let max_events = if require_complete { MAX_ATOMIC_EVENTS } else { MAX_EVENTS };
     if grant.request.account != enrollment.account
         || grant.request.endpoint != enrollment.server
         || grant.role != RelayRoutingRole::Server
         || !(1..=MAX_SEQUENCE).contains(&grant.membership_sequence)
         || !valid_id(&grant.membership_head, 64)
-        || page.events.len() > MAX_EVENTS
+        || page.events.len() > max_events
     {
         return Err(Error::InvalidArtifact);
     }
@@ -155,8 +158,9 @@ pub(super) fn apply(
                 digest: event_digest,
             };
         }
-        if checkpoint.sequence == grant.membership_sequence
-            && checkpoint.digest != grant.membership_head
+        if (require_complete && checkpoint.sequence != grant.membership_sequence)
+            || (checkpoint.sequence == grant.membership_sequence
+                && checkpoint.digest != grant.membership_head)
         {
             return Err(Error::InvalidArtifact);
         }
@@ -173,6 +177,22 @@ pub(super) fn apply(
         )?;
         Ok(checkpoint)
     })
+}
+
+pub(super) fn installed_checkpoint(
+    directory: &Path,
+    enrollment: &EnrollmentRequest,
+) -> Result<RelayRoutingCheckpoint> {
+    let initial = RelayRoutingCheckpoint { sequence: 0, digest: enrollment.account.clone() };
+    let Some(mut connection) = open_settings(directory)? else { return Ok(initial); };
+    let tx = connection.transaction()?;
+    read_intent(&tx, enrollment)?;
+    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema
+        WHERE name = 'relay_peer_checkpoint' AND type = 'table')", [], |row| row.get(0))?;
+    if !exists { return Ok(initial); }
+    Ok(tx.query_row("SELECT sequence, digest FROM relay_peer_checkpoint WHERE singleton = 1", [],
+        |row| Ok(RelayRoutingCheckpoint { sequence: row.get(0)?, digest: row.get(1)? }))
+        .optional()?.unwrap_or(initial))
 }
 
 /// Returns a canonical client pin only after this server has caught up to its signed membership head.

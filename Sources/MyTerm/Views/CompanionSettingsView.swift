@@ -471,7 +471,7 @@ struct CompanionSettingsView: View {
                 try await companion.approveNativeDevice(requestID: request, code: code, serverDirectory: directory)
                 nativeRequest = ""
                 nativeApprovalFailed = false
-                nativeApprovalMessage = "Companion approved."
+                nativeApprovalMessage = "Approval sent. Finish connecting in Companion."
             } catch is CancellationError {
                 return
             } catch {

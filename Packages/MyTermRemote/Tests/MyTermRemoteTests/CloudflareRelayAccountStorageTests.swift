@@ -207,8 +207,8 @@ func nativeSwiftApprovalInteroperatesWithWorkerd() async throws {
     let binding = try await authority.bootstrap(firstClient: founder)
     let account = try CloudflareRelayAccount(id: signedIn.accountId, anchor: binding.anchor)
     try await client.establish(account: account, key: founderRoute, signedIn: signedIn)
-    _ = try await authority.initializeRelayLocation(relay: relay, relayAccountID: account.id, signedBy: founder,
-                                                    binding: binding, pinnedAnchor: account.anchor)
+    let location = try await authority.initializeRelayLocation(relay: relay, relayAccountID: account.id, signedBy: founder,
+                                                               binding: binding, pinnedAnchor: account.anchor)
     let founderAgreement = P256.KeyAgreement.PrivateKey()
     _ = try await authority.registerDirectoryKey(binding: binding, role: .client, identity: founder, agreement: founderAgreement)
     let serverDirectory = local.appendingPathComponent("server", isDirectory: true)
@@ -220,6 +220,21 @@ func nativeSwiftApprovalInteroperatesWithWorkerd() async throws {
     let server = try requireProvisioned(provision(executable, to: serverDirectory, from: credential.file,
         anchor: account.anchor, name: "Test terminal server", relay: true, operation: "provision-single-use"))
     _ = try await authority.redeem(server.presentation)
+    _ = try await authority.prepareLocalRelayPeer(at: serverDirectory, binding: binding, location: location)
+    let before: EnrollmentMembershipCheckpoint = try runEnrollment(binary, "relay-membership-checkpoint", serverDirectory)
+    let challenge = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64URL }
+    let request: SignedAccountEnrollment = try runEnrollment(binary, "relay-routing-request", serverDirectory,
+                                                             input: ["challenge": challenge])
+    let grant = try await authority.authorizeRelayRouting(request)
+    struct MembershipSync: Encodable {
+        let authorization: SignedAccountEnrollment
+        let events: [SignedAccountEnrollment]
+    }
+    let incomplete = try enrollmentProcess(binary, "relay-membership-sync", serverDirectory,
+        input: MembershipSync(authorization: grant, events: []))
+    #expect(incomplete.status != 0)
+    let after: EnrollmentMembershipCheckpoint = try runEnrollment(binary, "relay-membership-checkpoint", serverDirectory)
+    #expect(after == before)
     let newSigning = Curve25519.Signing.PrivateKey()
     let newAgreement = P256.KeyAgreement.PrivateKey()
     let applicant = try CloudflareApprovalRendezvous(relay: client, applicant: signedIn,

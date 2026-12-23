@@ -161,6 +161,7 @@ struct SceneRootView: View {
         guard nativeAccount == account else { return }
         preferredCompactColumn = .sidebar
         nativeAccount = nil
+        if !services.isLoading { consumePendingNotification() }
     }
 
     private func selectConnection(_ connectionID: SavedConnectionID) {
@@ -547,7 +548,7 @@ private struct MachineRow: View {
 
 @MainActor @ToolbarContentBuilder
 private func machineListToolbar(services: CompanionServices, scene: SceneModel) -> some ToolbarContent {
-    if !services.savedHosts.isEmpty {
+    if !services.savedHosts.isEmpty || !services.nativeAccounts.isEmpty {
         ToolbarItem(placement: .primaryAction) {
             Button("Add Mac", systemImage: "plus") { scene.sheet = .addHost }
                 .accessibilityIdentifier("add-mac")
@@ -734,6 +735,11 @@ private struct WorkspaceColumn: View {
                             }
                         }
                     }
+                }
+            }
+            if !services.nativeAccounts.isEmpty {
+                Button("Accounts and Macs", systemImage: "list.bullet") {
+                    scene.selectedConnectionID = nil
                 }
             }
             Section {

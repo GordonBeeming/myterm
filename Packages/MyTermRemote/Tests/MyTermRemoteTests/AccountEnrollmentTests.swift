@@ -777,7 +777,7 @@ func runEnrollment<Output: Decodable>(
     return try JSONDecoder().decode(Output.self, from: result.response)
 }
 
-private func enrollmentProcess(
+func enrollmentProcess(
     _ binary: String, _ operation: String, _ directory: URL, input: (any Encodable)?, arguments: [String] = []
 ) throws -> (status: Int32, response: Data) {
     let process = Process()

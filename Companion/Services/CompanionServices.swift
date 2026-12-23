@@ -385,6 +385,7 @@ actor NativeCompanionAccountCatalog {
         var records = try records()
         records.removeAll { $0.account == record.account }
         records.append(record)
+        try Task.checkCancellation()
         try secrets.write(try JSONEncoder().encode(records), account: storageKey)
         return records.map(\.account)
     }
@@ -595,12 +596,19 @@ final class CompanionServices {
 
     func finishNativeEnrollment(_ attempt: NativeCompanionEnrollment) async throws {
         let approved = try await attempt.rendezvous.authenticate()
-        let binding = try await attempt.rendezvous.completeAsApplicant(secrets: secrets)
-        guard binding.anchor == approved.accountAnchor, let serverEndpointID = await attempt.rendezvous.preparedServerEndpointID
-        else { throw RemoteError.wrongPeer }
-        nativeAccounts = try await nativeAccountCatalog.save(.init(account: attempt.account, binding: binding,
+        _ = try await attempt.rendezvous.completeAsApplicant(secrets: secrets) { [self] binding, serverEndpointID in
+            try Task.checkCancellation()
+            guard binding.anchor == approved.accountAnchor, let serverEndpointID else { throw RemoteError.wrongPeer }
+            try await saveNativeEnrollment(attempt, binding: binding, serverEndpointID: serverEndpointID)
+        }
+    }
+
+    private func saveNativeEnrollment(_ attempt: NativeCompanionEnrollment, binding: EnrollmentAccountBinding,
+                                      serverEndpointID: String) async throws {
+        let account = NativeCompanionAccountCatalog.Record(account: attempt.account, binding: binding,
             endpointPrivateKey: attempt.signingKey.rawRepresentation,
-            directoryPrivateKey: attempt.agreementKey.rawRepresentation, serverEndpointID: serverEndpointID))
+            directoryPrivateKey: attempt.agreementKey.rawRepresentation, serverEndpointID: serverEndpointID)
+        nativeAccounts = try await nativeAccountCatalog.save(account)
     }
 
     func removeNativeAccount(_ account: NativeCompanionAccount) async {

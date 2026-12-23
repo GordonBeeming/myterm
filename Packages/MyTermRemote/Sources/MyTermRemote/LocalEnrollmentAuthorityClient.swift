@@ -11,13 +11,18 @@ public actor LocalEnrollmentAuthorityClient {
         case authorityRequest = "authority-request"
         case issueMoveInstallation = "issue-move-installation"
         case relayRoutingRequest = "relay-routing-request"
-        case relayMembership = "relay-membership"
+        case relayMembership = "relay-membership-sync"
+        case relayMembershipCheckpoint = "relay-membership-checkpoint"
         case relayLocation = "relay-location"
         case provisioningStatus = "provisioning-status"
         case relayAccess = "relay-access"
 
         var inputLimit: Int {
-            self == .issueMoveInstallation ? 32 * 1_024 * 1_024 : 96 * 1_024
+            switch self {
+            case .issueMoveInstallation: 32 * 1_024 * 1_024
+            case .relayMembership: 1_024 * 1_024
+            default: 96 * 1_024
+            }
         }
     }
 
@@ -344,23 +349,28 @@ public actor LocalEnrollmentAuthorityClient {
               accepted.membershipSequence == checkpoint.sequence, accepted.membershipHead == checkpoint.digest else {
             throw AccountEnrollmentError.invalidCheckpoint
         }
-        var installed: EnrollmentMembershipCheckpoint = try await server.run(.relayMembership,
-            input: Page(authorization: authorization, events: []))
-        for _ in 0..<8 {
+        var installed: EnrollmentMembershipCheckpoint = try await server.run(.relayMembershipCheckpoint)
+        var history: [SignedAccountEnrollment] = []
+        while installed != checkpoint {
             try Task.checkCancellation()
-            if installed == checkpoint { return }
-            let pending = try events(after: installed, pinnedAnchor: binding.anchor)
-            var next: [SignedAccountEnrollment] = []
-            for event in pending.prefix(64) {
-                let candidate = next + [event]
-                if try JSONEncoder().encode(Page(authorization: authorization, events: candidate)).count >
-                    Operation.relayMembership.inputLimit { break }
-                next = candidate
+            guard installed.sequence < checkpoint.sequence, history.count < 512 else {
+                throw AccountEnrollmentError.membershipCatchUpRequired
             }
-            guard !next.isEmpty else { throw AccountEnrollmentError.invalidCheckpoint }
-            installed = try await server.run(.relayMembership, input: Page(authorization: authorization, events: next))
+            let pending = try events(after: installed, pinnedAnchor: binding.anchor)
+            guard !pending.isEmpty else { throw AccountEnrollmentError.invalidCheckpoint }
+            for signed in pending.prefix(min(512 - history.count, Int(checkpoint.sequence - installed.sequence))) {
+                let event = try signed.verify(EnrollmentMembershipEvent.self, signer: authority)
+                guard event.sequence == installed.sequence + 1, event.previous == installed.digest,
+                      event.account == binding.anchor else { throw AccountEnrollmentError.invalidCheckpoint }
+                history.append(signed)
+                installed = try EnrollmentMembershipCheckpoint(sequence: event.sequence,
+                    digest: signed.digest(EnrollmentMembershipEvent.self))
+            }
         }
-        guard installed == checkpoint else { throw AccountEnrollmentError.membershipCatchUpRequired }
+        try Task.checkCancellation()
+        let applied: EnrollmentMembershipCheckpoint = try await server.run(.relayMembership,
+            input: Page(authorization: authorization, events: history))
+        guard applied == checkpoint else { throw AccountEnrollmentError.invalidCheckpoint }
     }
 
     func prepareLocalRelayPeer(at directory: URL, binding: EnrollmentAccountBinding,

@@ -16,6 +16,7 @@ struct AddHostView: View {
     @State private var customRelay = ""
     @State private var workerEnrollment: WorkerEnrollmentAttempt?
     @State private var nativeEnrollment: NativeCompanionEnrollment?
+    @State private var nativeAttemptID: UUID?
 
     private var enrollmentRelay: String {
         (selectedRelay.isEmpty ? customRelay : selectedRelay).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -33,6 +34,7 @@ struct AddHostView: View {
                             .monospacedDigit()
                         ProgressView("Waiting for approval…")
                         Button("Start over") {
+                            nativeAttemptID = nil
                             pairingTask?.cancel()
                             self.nativeEnrollment = nil
                         }
@@ -111,6 +113,7 @@ struct AddHostView: View {
             .tint(Theme.accent)
             .navigationTitle("Add connection")
             .toolbar { Button("Cancel", role: .cancel) {
+                nativeAttemptID = nil
                 pairingTask?.cancel()
                 services.cancelSignIn()
                 dismiss()
@@ -164,22 +167,27 @@ struct AddHostView: View {
 
     private func startNativeEnrollment() {
         guard !isPairing else { return }
+        let attemptID = UUID()
+        nativeAttemptID = attemptID
         isPairing = true
         let relay = enrollmentRelay
         pairingTask = Task {
             do {
                 let enrollment = try await services.beginNativeEnrollment(origin: relay)
+                guard !Task.isCancelled, nativeAttemptID == attemptID else { return }
                 nativeEnrollment = enrollment
                 isPairing = false
                 try await services.finishNativeEnrollment(enrollment)
+                guard !Task.isCancelled, nativeAttemptID == attemptID else { return }
+                nativeAttemptID = nil
                 dismiss()
-            } catch is CancellationError {
-                return
             } catch {
+                guard !Task.isCancelled, nativeAttemptID == attemptID else { return }
+                nativeAttemptID = nil
                 nativeEnrollment = nil
-                errorMessage = error.localizedDescription
+                if !(error is CancellationError) { errorMessage = error.localizedDescription }
+                isPairing = false
             }
-            isPairing = false
         }
     }
 

@@ -488,11 +488,17 @@ pub fn run(operation: &str, directory: &Path) -> Result<()> {
             }
             output(&intent)
         }
-        "relay-membership" => {
-            let page = input()?;
+        "relay-membership" | "relay-membership-sync" => {
+            let require_complete = operation == "relay-membership-sync";
+            let page = if require_complete { bounded_input(1024 * 1024)? } else { input()? };
             validate_state_directory(directory)?;
             let (_, enrollment, _) = saved_server(directory)?;
-            output(&relay_peers::apply(directory, &enrollment, page)?)
+            output(&relay_peers::apply(directory, &enrollment, page, require_complete)?)
+        }
+        "relay-membership-checkpoint" => {
+            validate_state_directory(directory)?;
+            let (_, enrollment, _) = saved_server(directory)?;
+            output(&relay_peers::installed_checkpoint(directory, &enrollment)?)
         }
         "relay-location" => {
             let receipt = input()?;

@@ -1,9 +1,11 @@
 import CryptoKit
 import Foundation
+import os
 
 /// A single request owned locally by one participant. The relay carries public PAKE inputs
 /// and opaque TLS records while the human-entered code stays in the native context.
 public actor CloudflareApprovalRendezvous {
+    private static let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "relay-approval")
     private static let maximumPrivateRecord = 48_000
     private static let maximumRelayBytes = 2 * 1024 * 1024
     public nonisolated let rendezvousID: String
@@ -324,7 +326,10 @@ extension CloudflareApprovalRendezvous {
     }
 
     /// Complete the verified applicant flow and install its real canonical relay route.
-    public func completeAsApplicant(secrets: any SecretStore) async throws -> EnrollmentAccountBinding {
+    public func completeAsApplicant(
+        secrets: any SecretStore,
+        persistAdmission: (@Sendable (EnrollmentAccountBinding, String?) async throws -> Void)? = nil
+    ) async throws -> EnrollmentAccountBinding {
         guard participant.applicant, let tls else { throw RemoteError.authenticationRequired }
         let secure = tls.binding
         try await sendApplicantRegistration()
@@ -376,6 +381,21 @@ extension CloudflareApprovalRendezvous {
         do { try await relay.submitCanonicalClientAdmission(submission) }
         catch RemoteError.offline { try await relay.submitCanonicalClientAdmission(submission) }
         catch RemoteError.timedOut { try await relay.submitCanonicalClientAdmission(submission) }
+        try Task.checkCancellation()
+        if let persistAdmission {
+            // Keep the rendezvous open until the caller has durably stored the admitted identity.
+            try await persistAdmission(bootstrap.account, bootstrap.serverEndpointID)
+        }
+        do { try await finishApplicantRendezvous() }
+        catch where persistAdmission != nil {
+            // The account is already saved and usable. An abandoned rendezvous expires on the relay.
+            Self.logger.notice("Could not close a completed approval rendezvous.")
+        }
+        preparedServerEndpointID = bootstrap.serverEndpointID
+        return bootstrap.account
+    }
+
+    private func finishApplicantRendezvous() async throws {
         guard let attempt else { throw RemoteError.authenticationRequired }
         let finished = requestFor("finish", attempt: attempt)
         let receipt: AttemptReceipt
@@ -383,8 +403,6 @@ extension CloudflareApprovalRendezvous {
         catch RemoteError.offline { receipt = try await action(finished) }
         catch RemoteError.timedOut { receipt = try await action(finished) }
         guard receipt.attempt == attempt else { throw RemoteError.invalidResponse }
-        preparedServerEndpointID = bootstrap.serverEndpointID
-        return bootstrap.account
     }
 
     #if os(macOS)
