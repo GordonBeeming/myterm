@@ -511,9 +511,12 @@ final class SceneModel {
 
     private struct SelectedNativeTerminal: Sendable {
         let route: TerminalRoute
-        let transport: CloudflareRelayTerminal
+        let serverEndpointID: String
+        let discoverTransport: @MainActor @Sendable () async throws -> CloudflareRelayTerminal
         var attempt = UUID()
         var task: Task<Void, Never>?
+        var connectionTask: Task<Bool, Error>?
+        var didTimeOut = false
         var owner: NativeRelayTerminalOwner?
         var continuity = NativeTerminalContinuity()
     }
@@ -952,14 +955,24 @@ final class SceneModel {
                         groupID: route.groupID, tabID: route.tabID)
     }
 
-    func selectNativeRelay(_ route: TerminalRoute, transport: CloudflareRelayTerminal) async throws {
-        guard selectedConnectionID == route.connectionID,
-              transport.matches(origin: route.connectionID.relayOrigin, accountID: route.connectionID.accountID)
-        else { throw RemoteError.wrongPeer }
+    func selectNativeRelay(
+        _ route: TerminalRoute, serverEndpointID: String,
+        discoverTransport: @escaping @MainActor @Sendable () async throws -> CloudflareRelayTerminal
+    ) async throws {
+        guard try CloudflareCompanionTransport.connectionID(for: serverEndpointID) == route.hostID else {
+            throw RemoteError.wrongPeer
+        }
+        selectedConnectionID = route.connectionID
         await stopConnection()
-        guard selectedConnectionID == route.connectionID else { throw RemoteError.wrongPeer }
-        nativeTerminal = SelectedNativeTerminal(route: route, transport: transport)
-        if path.last != .terminal(route) { path.append(.terminal(route)) }
+        try Task.checkCancellation()
+        guard selectedConnectionID == route.connectionID else { throw CancellationError() }
+        activeHost = nil
+        // An explicit choice starts a new continuity baseline. Retry preserves the current one.
+        terminalStates.removeValue(forKey: route.id)
+        recentTerminalStates.removeValue(forKey: route.id)
+        nativeTerminal = SelectedNativeTerminal(route: route, serverEndpointID: serverEndpointID,
+                                                discoverTransport: discoverTransport)
+        path = [.terminal(route)]
         await attachNativeRelay(route, refreshing: false)
     }
 
@@ -971,9 +984,9 @@ final class SceneModel {
         await previous?.task?.value
     }
 
-    private func attachNativeRelay(_ route: TerminalRoute, refreshing: Bool,
-                                   allowsReplacementShell: Bool = false) async {
-        guard isSceneActive, let selected = nativeTerminal, selected.route.id == route.id else { return }
+    private func attachNativeRelay(_ route: TerminalRoute, refreshing: Bool) async {
+        guard isSceneActive, selectedConnectionID == route.connectionID,
+              let selected = nativeTerminal, selected.route.id == route.id else { return }
         if selected.task != nil {
             guard refreshing else { return }
             // Invalidate old callbacks before cancellation wakes their socket and reader.
@@ -984,7 +997,6 @@ final class SceneModel {
             await selected.task?.value
             guard isSceneActive, nativeTerminal?.attempt == retiredAttempt else { return }
         }
-        nativeTerminal?.continuity.prepareForAttachment(allowsReplacementShell: allowsReplacementShell)
         let state = terminalStates[route.id] ?? restoredTerminalState(for: route)
         state.prepareForReattachment()
         state.usesNativeRelay = true
@@ -994,34 +1006,76 @@ final class SceneModel {
         nativeTerminal?.attempt = attempt
         armRestoreDeadline(for: route, nativeAttempt: attempt)
         nativeTerminal?.task = Task { [weak self] in
-            do {
-                while !Task.isCancelled {
-                    let retry: Bool = try await selected.transport.withOwner { [weak self] owner in
-                        guard let self else { throw CancellationError() }
+            var retries = 0
+            var retryingSince: ContinuousClock.Instant?
+            while !Task.isCancelled {
+                let operation = Task { [weak self] in
+                    let transport = try await selected.discoverTransport()
+                    try Task.checkCancellation()
+                    guard transport.matches(origin: route.connectionID.relayOrigin, accountID: route.connectionID.accountID,
+                                            serverEndpointID: selected.serverEndpointID) else { throw RemoteError.wrongPeer }
+                    return try await transport.withOwner { [weak self] owner in
                         do {
                             let live = try await owner.sessions()
                             guard live.contains(route.sessionID) else { throw RemoteError.sessionUnavailable }
                             let attached = try await owner.attach(sessionID: route.sessionID)
-                            try await self.publishNativeAttachment(attached, owner: owner, route: route, attempt: attempt)
+                            try await self?.publishNativeAttachment(attached, owner: owner, route: route, attempt: attempt)
                             while !Task.isCancelled {
                                 let event = try await owner.nextEvent()
+                                guard let self else { throw CancellationError() }
                                 try await self.applyNativeEvent(event, owner: owner, route: route, attempt: attempt)
                             }
-                            return false
+                            throw CancellationError()
                         } catch RemoteError.terminalOutputBehind {
-                            guard try await self.suspendNativeAttachment(route, attempt: attempt) else {
+                            guard try await self?.suspendNativeAttachment(route, attempt: attempt) == true else {
                                 throw RemoteError.terminalOutputBehind
                             }
                             return true
                         }
                     }
-                    // The relay lease closes with the connection, before requesting the replacement.
-                    if !retry { return }
                 }
-            } catch {
-                self?.nativeRelayEnded(error, route: route, attempt: attempt)
+                self?.nativeTerminal?.didTimeOut = false
+                self?.nativeTerminal?.connectionTask = operation
+                do {
+                    let retry = try await withTaskCancellationHandler { try await operation.value } onCancel: {
+                        operation.cancel()
+                    }
+                    if !retry { return }
+                } catch {
+                    guard let self, !Task.isCancelled, self.nativeTerminal?.attempt == attempt else { return }
+                    let failure = self.nativeTerminal?.didTimeOut == true ? RemoteError.timedOut : error
+                    let interruptedAt = self.now()
+                    if ReconnectBackoff.countsAsStable(onlineFor: self.onlineSince.map({ interruptedAt - $0 })) {
+                        retries = 0
+                        retryingSince = nil
+                    }
+                    retryingSince = retryingSince ?? interruptedAt
+                    let elapsed = retryingSince.map { interruptedAt - $0 } ?? .zero
+                    guard CloudflareRelayTerminal.isRecoverableTransportFailure(failure),
+                          !ReconnectBackoff.hasGivenUp(retryingFor: elapsed) else {
+                        self.nativeRelayEnded(failure, route: route, attempt: attempt)
+                        return
+                    }
+                    self.pauseNativeConnection(route)
+                    retries += 1
+                    self.traceAttach("native relay reconnecting", session: route.sessionID, "attempt=\(retries)")
+                    do { try await Task.sleep(for: ReconnectBackoff.delay(forAttempt: retries)) }
+                    catch { return }
+                    guard !Task.isCancelled, self.nativeTerminal?.attempt == attempt else { return }
+                    self.armRestoreDeadline(for: route, nativeAttempt: attempt)
+                }
             }
         }
+    }
+
+    private func pauseNativeConnection(_ route: TerminalRoute) {
+        nativeTerminal?.owner = nil
+        nativeTerminal?.connectionTask = nil
+        cancelRestoreDeadline(for: route.id)
+        terminalStates[route.id]?.nativeConnectionInterrupted()
+        onlineSince = nil
+        connectionID = nil
+        connectionPhase = .connecting
     }
 
     private func suspendNativeAttachment(_ route: TerminalRoute, attempt: UUID) throws -> Bool {
@@ -1079,6 +1133,7 @@ final class SceneModel {
             state.finishNativeCheckpoint(ownClient: owner.clientID)
             cancelRestoreDeadline(for: route.id)
             connectionID = selected.attempt
+            onlineSince = now()
             connectionPhase = .online
         } catch let failure as RemoteError where failure == .terminalOutputBehind || failure == .disconnected {
             // A write can fail while the reader still has a typed backlog notice buffered.
@@ -1095,13 +1150,21 @@ final class SceneModel {
     private func nativeRelayEnded(_ error: Error, route: TerminalRoute, attempt: UUID) {
         guard nativeTerminal?.attempt == attempt else { return }
         nativeTerminal?.task = nil
-        nativeTerminal?.owner = nil
-        cancelRestoreDeadline(for: route.id)
-        let state = terminalStates[route.id]
-        state?.clearControl()
-        state?.recordRestoreFailure(error.localizedDescription)
-        connectionID = nil
-        connectionPhase = .failed(error.localizedDescription)
+        pauseNativeConnection(route)
+        let message: String
+        switch error as? RemoteError {
+        case .authenticationRequired, .authenticationRevoked, .wrongPeer:
+            message = "This device no longer has access to the MyTerm server. Check your account approval."
+        case .sessionUnavailable:
+            message = RemoteError.sessionUnavailable.localizedDescription
+        case .unsupportedVersion:
+            message = "Update the MyTerm server to view this terminal."
+        default:
+            message = "The MyTerm server is unavailable. Check relay access and retry."
+        }
+        terminalStates[route.id]?.recordRestoreFailure(message)
+        connectionPhase = .failed(message)
+        traceAttach("native relay stopped", session: route.sessionID, "failure=\(Self.traceName(error))")
     }
 
     func attach(_ route: TerminalRoute, requestingFreshCheckpoint: Bool = false,
@@ -1361,19 +1424,26 @@ final class SceneModel {
         await withWorkspaceVisibilityLock { await detachLocked(route) }
     }
 
-    private func cancelNativeRelayAttachment(_ route: TerminalRoute, failure: String? = nil) async {
+    private func cancelNativeRelayAttachment(_ route: TerminalRoute) async {
         guard let selected = nativeTerminal, selected.route.id == route.id else { return }
         cancelRestoreDeadline(for: route.id)
         let stopped = UUID()
         nativeTerminal?.attempt = stopped
         nativeTerminal?.owner = nil
-        terminalStates[route.id]?.clearControl()
+        terminalStates[route.id]?.nativeConnectionInterrupted()
         connectionID = nil
-        connectionPhase = failure.map(ConnectionPhase.failed) ?? .disconnected
+        connectionPhase = .disconnected
         selected.task?.cancel()
         await selected.task?.value
         guard nativeTerminal?.attempt == stopped else { return }
         nativeTerminal?.task = nil
+    }
+
+    func closeNativeTerminalForInventory() async {
+        await withWorkspaceVisibilityLock {
+            guard path.isEmpty, let route = nativeTerminal?.route else { return }
+            await cancelNativeRelayAttachment(route)
+        }
     }
 
     private func detachLocked(_ route: TerminalRoute) async {
@@ -1471,7 +1541,8 @@ final class SceneModel {
     func sendInput(_ data: Data, route: TerminalRoute) async {
         if let selected = nativeTerminal, selected.route.id == route.id {
             do {
-                guard let owner = selected.owner, terminalStates[route.id]?.ownsControl == true else {
+                guard let owner = selected.owner, let state = terminalStates[route.id],
+                      state.ownsControl, !state.isControlRequestPending else {
                     throw RemoteError.controlDenied
                 }
                 try await owner.sendInput(data)
@@ -1492,7 +1563,8 @@ final class SceneModel {
     /// devices show it, the one that typed last has control, so this does not ask again until the
     /// terminal is opened or focused again. Leaving the terminal detaches it, which releases control.
     func takeControlOnView(_ route: TerminalRoute, takesControlAutomatically: Bool) async {
-        guard takesControlAutomatically, let state = terminalStates[route.id], state.takesControlOnView else { return }
+        guard takesControlAutomatically, let state = terminalStates[route.id],
+              !state.usesNativeRelay, state.takesControlOnView else { return }
         await requestControl(state.controllerConnectionID == nil ? .acquire : .takeover, route: route,
                              automatic: true)
     }
@@ -1502,7 +1574,13 @@ final class SceneModel {
     ///   but does not start a takeover.
     func sendTypedInput(_ data: Data, route: TerminalRoute, takesControlAutomatically: Bool,
                         asksForControl: Bool = true) async {
-        guard takesControlAutomatically, let state = terminalStates[route.id] else {
+        guard let state = terminalStates[route.id] else { return }
+        if state.usesNativeRelay {
+            guard state.ownsControl, !state.isAwaitingCheckpoint else { return }
+            await sendInput(data, route: route)
+            return
+        }
+        guard takesControlAutomatically else {
             await sendInput(data, route: route)
             return
         }
@@ -1630,16 +1708,18 @@ final class SceneModel {
     ///   after `heldInputTimeout` without an answer.
     func requestControl(_ action: ControlAction, route: TerminalRoute, automatic: Bool = false) async {
         if let selected = nativeTerminal, selected.route.id == route.id {
-            guard action != .renew else { return }
-            terminalStates[route.id]?.beginUserControlRequest(supersedesHeldInput: !automatic)
-            if automatic { expireControlRequest(route) }
+            guard !automatic, action != .renew, let state = terminalStates[route.id],
+                  !state.isAwaitingCheckpoint, !state.isControlRequestPending, let owner = selected.owner,
+                  let observed = state.nativeController else { return }
+            state.beginNativeControlRequest(take: action != .release)
+            expireControlRequest(route)
             do {
-                guard let owner = selected.owner,
-                      let observed = terminalStates[route.id]?.nativeController else { throw RemoteError.disconnected }
                 try await owner.setControl(action != .release, observed: observed)
             } catch {
-                terminalStates[route.id]?.controlRequestFailed()
-                errorMessage = error.localizedDescription
+                guard nativeTerminal?.attempt == selected.attempt, nativeTerminal?.owner === owner else { return }
+                state.nativeControlWasDenied()
+                state.controlRequestFailed()
+                errorMessage = RemoteError.controlDenied.localizedDescription
             }
             return
         }
@@ -1827,7 +1907,7 @@ final class SceneModel {
         if nativeTerminal?.route.id == route.id {
             await withWorkspaceVisibilityLock {
                 guard selectedConnectionID == route.connectionID else { return }
-                await attachNativeRelay(route, refreshing: true, allowsReplacementShell: true)
+                await attachNativeRelay(route, refreshing: true)
             }
             return
         }
@@ -1850,11 +1930,16 @@ final class SceneModel {
             catch { return }
             guard let self, let state = self.terminalStates[route.id],
                   state.isAwaitingCheckpoint else { return }
-            if let nativeAttempt, self.nativeTerminal?.attempt != nativeAttempt { return }
+            if let nativeAttempt {
+                guard self.nativeTerminal?.attempt == nativeAttempt else { return }
+                self.restoreDeadlines.removeValue(forKey: route.id)
+                self.nativeTerminal?.didTimeOut = true
+                self.nativeTerminal?.connectionTask?.cancel()
+                return
+            }
             self.restoreDeadlines.removeValue(forKey: route.id)
             let failure = "This terminal did not finish restoring."
             state.recordRestoreFailure(failure)
-            if nativeAttempt != nil { await self.cancelNativeRelayAttachment(route, failure: failure) }
             await DiagnosticsLog.shared.record(
                 category: "terminal", "restore timed out",
                 detail: "session=\(DiagnosticsLog.short(route.sessionID))")
@@ -2122,11 +2207,6 @@ final class SceneModel {
 struct NativeTerminalContinuity: Sendable {
     private var shellPID: UInt32?
 
-    mutating func prepareForAttachment(allowsReplacementShell: Bool) {
-        // An explicit Retry can accept a new shell for a pane restored by the server.
-        if allowsReplacementShell { shellPID = nil }
-    }
-
     mutating func accept(shellPID: UInt32, checkpointSequence: UInt64, displayedSequence: UInt64) throws {
         if let expected = self.shellPID {
             guard shellPID == expected else { throw RemoteError.sessionUnavailable }
@@ -2189,12 +2269,26 @@ final class TerminalSurfaceState {
         return sequence
     }
 
+    private var nativeControlRequested = false
+
+    func beginNativeControlRequest(take: Bool) {
+        nativeControlRequested = take
+        if !take { ownsControl = false }
+        beginUserControlRequest()
+    }
+
+    func nativeControlWasDenied() {
+        nativeControlRequested = false
+        ownsControl = false
+        heldInput.drop()
+    }
+
     func applyNativeControl(_ controller: NativeTerminalWire.Controller, ownClient: UUID, rejected: Bool = false) {
-        if rejected { heldInput.drop() }
+        if rejected { nativeControlWasDenied() }
         nativeController = controller
         controllerConnectionID = controller.owner
         holdsLease = controller.owner == ownClient && controller.ownerConnected
-        ownsControl = !isAwaitingCheckpoint && holdsLease
+        ownsControl = (!usesNativeRelay || nativeControlRequested) && !isAwaitingCheckpoint && holdsLease
         isControlRequestPending = false
     }
 
@@ -2289,11 +2383,18 @@ final class TerminalSurfaceState {
         return true
     }
 
+    func nativeConnectionInterrupted() {
+        nativeControlRequested = false
+        nativeCheckpointSequence = nil
+        nativeController = nil
+        isAwaitingCheckpoint = true
+        clearControl()
+    }
+
     func prepareForReattachment() {
         nextNativeRecovery = .now
-        isAwaitingCheckpoint = true
         restoreFailure = nil
-        clearControl()
+        nativeConnectionInterrupted()
     }
 
     func recordRestoreFailure(_ reason: String) {
@@ -2395,7 +2496,8 @@ final class TerminalSurfaceState {
     /// A control update that does not answer the request can clear the pending flag first, so
     /// only the serial and a grant decide.
     func expireControlRequest(serial: Int) {
-        guard serial == controlRequestSerial, !ownsControl else { return }
+        guard serial == controlRequestSerial, usesNativeRelay ? isControlRequestPending : !ownsControl else { return }
+        if usesNativeRelay { nativeControlWasDenied() }
         isControlRequestPending = false
         heldInput.drop()
     }

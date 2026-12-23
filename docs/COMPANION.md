@@ -17,6 +17,12 @@ The Mac can open workspaces and terminals before relay setup. Once your hosted r
 
 The existing self-hosted Go relay continues to use the legacy pairing QR code. Operators of the new Cloudflare relay can follow its [deployment guide](../Services/relay-cloudflare/README.md).
 
+### Open a Rust terminal with the Mac app closed
+
+Start with a running MyTerm server whose enrollment and relay activation are complete. In Companion, open **Add Mac → Connect to a MyTerm server** and sign in to the same Cloudflare relay account.
+
+In MyTerm on the Mac that runs the server, paste the device request into **Settings → Companion**, enter the eight-digit code, choose the server's enrollment state folder, and select **Approve Companion**. After approval, open **MyTerm servers** in Companion and select the existing terminal. You can quit the Mac app while the MyTerm server keeps running.
+
 ## Build and test
 
 Use Xcode 27.1 or newer with its matching Metal component. CI pins Xcode 27.2 on GitHub’s macOS 27 runner, which includes the iPhone Duo simulator and iOS 27.2 runtime. Check the selected installation with: [GitHub runner inventory](https://github.com/actions/runner-images/blob/xcode-27-arm64/20261123.0387/images/macos/xcode-27-arm64-Readme.md)

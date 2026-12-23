@@ -637,7 +637,7 @@ func singleUseEnrollmentRejectsFirstRedemptionAfterRevocationOrExpiry(revoke: Bo
     #expect(try await membership.refresh(from: authority) == beforeRedeem)
 }
 
-private func provision(
+func provision(
     _ executable: URL, to directory: URL, from file: Data, anchor: String, name: String, relay: Bool = false,
     operation: String = "provision-server"
 ) throws -> (status: Int32, data: Data, diagnostic: String) {
@@ -658,7 +658,7 @@ private func provision(
     return (process.terminationStatus, data, String(decoding: diagnostic.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
 }
 
-private func requireProvisioned(_ result: (status: Int32, data: Data, diagnostic: String)) throws -> ProvisioningStatus {
+func requireProvisioned(_ result: (status: Int32, data: Data, diagnostic: String)) throws -> ProvisioningStatus {
     try #require(result.status == 0)
     return try JSONDecoder().decode(ProvisioningStatus.self, from: result.data)
 }
@@ -763,13 +763,13 @@ private struct ProvisioningInput: Encodable {
     let holderSeed: String
 }
 
-private struct ProvisioningStatus: Decodable, Equatable {
+struct ProvisioningStatus: Decodable, Equatable {
     let server: EnrollmentSigningIdentity
     let expiryWarning: EnrollmentCredentialStatus
     let presentation: ServerEnrollmentPresentation
 }
 
-private func runEnrollment<Output: Decodable>(
+func runEnrollment<Output: Decodable>(
     _ binary: String, _ operation: String, _ directory: URL, input: (any Encodable)? = nil, arguments: [String] = []
 ) throws -> Output {
     let result = try enrollmentProcess(binary, operation, directory, input: input, arguments: arguments)
@@ -777,7 +777,7 @@ private func runEnrollment<Output: Decodable>(
     return try JSONDecoder().decode(Output.self, from: result.response)
 }
 
-private func enrollmentProcess(
+func enrollmentProcess(
     _ binary: String, _ operation: String, _ directory: URL, input: (any Encodable)?, arguments: [String] = []
 ) throws -> (status: Int32, response: Data) {
     let process = Process()

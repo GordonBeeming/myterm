@@ -27,6 +27,14 @@ public struct CloudflareRelayTerminal: Sendable {
         client.relay.canonicalOrigin == origin && account.id == accountID
     }
 
+    public func matches(origin: String, accountID: UUID, serverEndpointID: String) -> Bool {
+        matches(origin: origin, accountID: accountID) && serverEndpoint == serverEndpointID
+    }
+
+    public static func isRecoverableTransportFailure(_ error: any Error) -> Bool {
+        RelayTerminalTLS.isTransportClose(error)
+    }
+
     public func withConnection<Output: Sendable>(
         _ use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
     ) async throws -> Output {

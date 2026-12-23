@@ -509,6 +509,16 @@ final class CompanionHostModel {
         }
     }
 
+    func approveNativeDevice(requestID: String, code: EndpointApprovalCode, serverDirectory: URL) async throws {
+        guard let reference = deploymentAccountReference, let link = workerLink,
+              link.relay == reference.relay, link.accountID == reference.accountID else {
+            throw RemoteError.authenticationRequired
+        }
+        let executable = try deploymentAuthority(for: reference)
+        try await workerLinkStore.approveNativeDevice(link, client: makeWorkerClient(link.relay),
+            executable: executable, requestID: requestID, code: code, serverDirectory: serverDirectory)
+    }
+
     func approveWorkerDevice(requestCode: String) {
         guard status == .connected, let link = workerLink, let identity, let registry = pairingRegistry,
               !isApprovingWorkerDevice, workerPairing == nil, let generation = connectionFence.generation else { return }

@@ -15,6 +15,35 @@ private final class InMemorySecretStore: SecretStore, @unchecked Sendable {
 
 final class MachineNavigationTests: XCTestCase {
     @MainActor
+    func testNativeDiscoveryRejectsASavedApprovalWithTheWrongEndpointAfterRelaunch() async throws {
+        let secrets = InMemorySecretStore()
+        let identity = Curve25519.Signing.PrivateKey()
+        let authority = Curve25519.Signing.PrivateKey()
+        let genesis = EnrollmentAccountGenesis(firstClient: EnrollmentSigningIdentity(identity.publicKey),
+                                              authority: EnrollmentSigningIdentity(authority.publicKey))
+        let binding = try EnrollmentAccountGenesis.binding(from: SignedAccountEnrollment(genesis, signer: identity))
+        let relay = try RelayEndpoint(XCTUnwrap(URL(string: "https://relay.example.com")))
+        let account = NativeCompanionAccount(relay: relay, accountID: UUID())
+        let catalog = NativeCompanionAccountCatalog(secrets: secrets)
+        _ = try await catalog.save(.init(account: account, binding: binding,
+            endpointPrivateKey: Curve25519.Signing.PrivateKey().rawRepresentation,
+            directoryPrivateKey: P256.KeyAgreement.PrivateKey().rawRepresentation,
+            serverEndpointID: String(repeating: "a", count: 64)))
+
+        let relaunched = CompanionServices(secrets: secrets)
+        do {
+            _ = try await relaunched.discoverNativeServers(for: account)
+            XCTFail("Discovery must require the approved endpoint key.")
+        } catch RemoteError.wrongPeer {}
+
+        let foreignAccount = NativeCompanionAccount(relay: relay, accountID: UUID())
+        do {
+            _ = try await relaunched.discoverNativeServers(for: foreignAccount)
+            XCTFail("A saved approval must not authorize another account on the same relay.")
+        } catch RemoteError.authenticationRequired {}
+    }
+
+    @MainActor
     func testRemovingTheOnlyPairingWhileItsConnectionIsPendingClearsTheSelection() async throws {
         let secrets = InMemorySecretStore()
         let host = try host(named: "Only Mac")

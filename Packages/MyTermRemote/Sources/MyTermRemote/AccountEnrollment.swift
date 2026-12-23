@@ -11,6 +11,7 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
     case invalidCheckpoint
     case membershipCatchUpRequired
     case localAuthorityFailed
+    case serverRelayNotReady
     case singleUseCredentialInvalidLifetime
     case singleUseCredentialNotYetValid(String)
     case singleUseCredentialExpired(String)
@@ -33,6 +34,7 @@ public enum AccountEnrollmentError: LocalizedError, Sendable, Equatable {
         case .invalidCheckpoint: "MyTerm could not verify the order of the membership update."
         case .membershipCatchUpRequired: "Membership updates are still being applied. Try signing in again to continue."
         case .localAuthorityFailed: "The local MyTerm enrollment authority could not complete the request."
+        case .serverRelayNotReady: "Finish enabling relay access for this MyTerm server before approving Companion."
         case .singleUseCredentialInvalidLifetime: "A single-use enrollment credential must last between 1 and 1,800 seconds."
         case .singleUseCredentialNotYetValid(let id):
             "Single-use enrollment credential \(id) is not valid yet. Check the clock and retry the same attempt."

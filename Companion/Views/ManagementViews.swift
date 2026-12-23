@@ -15,6 +15,8 @@ struct AddHostView: View {
     @State private var selectedRelay = AppConfiguration.defaultHostedRelay.origin
     @State private var customRelay = ""
     @State private var workerEnrollment: WorkerEnrollmentAttempt?
+    @State private var nativeEnrollment: NativeCompanionEnrollment?
+    @State private var nativeAttemptID: UUID?
 
     private var enrollmentRelay: String {
         (selectedRelay.isEmpty ? customRelay : selectedRelay).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -24,7 +26,19 @@ struct AddHostView: View {
         NavigationStack {
             Form {
                 Section {
-                    if let workerEnrollment {
+                    if let nativeEnrollment {
+                        ShareLink(item: nativeEnrollment.requestID) {
+                            Label("Share device request", systemImage: "square.and.arrow.up")
+                        }
+                        LabeledContent("Approval code", value: nativeEnrollment.approvalCode)
+                            .monospacedDigit()
+                        ProgressView("Waiting for approval…")
+                        Button("Start over") {
+                            nativeAttemptID = nil
+                            pairingTask?.cancel()
+                            self.nativeEnrollment = nil
+                        }
+                    } else if let workerEnrollment {
                         ShareLink(item: workerEnrollment.request.code) {
                             Label("Share approval request", systemImage: "square.and.arrow.up")
                         }
@@ -54,20 +68,24 @@ struct AddHostView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
+                        Button("Connect to a MyTerm server") { startNativeEnrollment() }
+                            .disabled(enrollmentRelay.isEmpty)
                         Button("Sign in with a passkey") { startWorkerEnrollment() }
                             .disabled(enrollmentRelay.isEmpty)
                     }
                 } header: {
-                    Text(workerEnrollment == nil ? "Use your relay account" : "Device approval")
+                    Text(workerEnrollment == nil && nativeEnrollment == nil ? "Use your relay account" : "Device approval")
                         .foregroundStyle(Theme.textSecondary)
                 } footer: {
-                    Text(workerEnrollment == nil
-                         ? "On your Mac, find your relay in Settings → Companion."
-                         : "Share the request with your Mac. Approve it there, then scan or paste the approval here.")
+                    Text(nativeEnrollment != nil
+                         ? "Open Settings → Companion on a trusted Mac. Paste the device request and enter the approval code."
+                         : workerEnrollment == nil
+                             ? "On your Mac, find your relay in Settings → Companion."
+                             : "Share the request with your Mac. Approve it there, then scan or paste the approval here.")
                         .foregroundStyle(Theme.textSecondary)
                 }
                 .disabled(isPairing)
-                if workerEnrollment == nil {
+                if workerEnrollment == nil && nativeEnrollment == nil {
                     Section {
                         Menu {
                             Button("Scan QR code", systemImage: "qrcode.viewfinder") { showingScanner = true }
@@ -93,8 +111,9 @@ struct AddHostView: View {
                 }
             }
             .tint(Theme.accent)
-            .navigationTitle("Add Mac")
+            .navigationTitle("Add connection")
             .toolbar { Button("Cancel", role: .cancel) {
+                nativeAttemptID = nil
                 pairingTask?.cancel()
                 services.cancelSignIn()
                 dismiss()
@@ -143,6 +162,32 @@ struct AddHostView: View {
             do { workerEnrollment = try await services.beginWorkerEnrollment(origin: relay) }
             catch is CancellationError { return }
             catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func startNativeEnrollment() {
+        guard !isPairing else { return }
+        let attemptID = UUID()
+        nativeAttemptID = attemptID
+        isPairing = true
+        let relay = enrollmentRelay
+        pairingTask = Task {
+            do {
+                let enrollment = try await services.beginNativeEnrollment(origin: relay)
+                guard !Task.isCancelled, nativeAttemptID == attemptID else { return }
+                nativeEnrollment = enrollment
+                isPairing = false
+                try await services.finishNativeEnrollment(enrollment)
+                guard !Task.isCancelled, nativeAttemptID == attemptID else { return }
+                nativeAttemptID = nil
+                dismiss()
+            } catch {
+                guard !Task.isCancelled, nativeAttemptID == attemptID else { return }
+                nativeAttemptID = nil
+                nativeEnrollment = nil
+                if !(error is CancellationError) { errorMessage = error.localizedDescription }
+                isPairing = false
+            }
         }
     }
 

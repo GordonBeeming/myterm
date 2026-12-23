@@ -189,6 +189,7 @@ func nativeSwiftApprovalInteroperatesWithWorkerd() async throws {
     let binary = try #require(ProcessInfo.processInfo.environment["MYTERM_ENROLLMENT_RUST_BINARY"])
     let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: local) }
+    try FileManager.default.createDirectory(at: local, withIntermediateDirectories: false)
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [WorkerdStorageFixture.self]
     let session = URLSession(configuration: configuration)
@@ -200,14 +201,40 @@ func nativeSwiftApprovalInteroperatesWithWorkerd() async throws {
     let signedIn = try await client.exchange(attempt: login, callback: callback)
     let founder = Curve25519.Signing.PrivateKey()
     let founderRoute = try CloudflareRelayEndpointKey(rawRepresentation: founder.rawRepresentation)
-    let authority = LocalEnrollmentAuthorityClient(executable: URL(fileURLWithPath: binary), stateDirectory: local)
+    let executable = URL(fileURLWithPath: binary)
+    let authority = LocalEnrollmentAuthorityClient(executable: executable,
+        stateDirectory: local.appendingPathComponent("authority", isDirectory: true))
     let binding = try await authority.bootstrap(firstClient: founder)
     let account = try CloudflareRelayAccount(id: signedIn.accountId, anchor: binding.anchor)
     try await client.establish(account: account, key: founderRoute, signedIn: signedIn)
-    _ = try await authority.initializeRelayLocation(relay: relay, relayAccountID: account.id, signedBy: founder,
-                                                     binding: binding, pinnedAnchor: account.anchor)
+    let location = try await authority.initializeRelayLocation(relay: relay, relayAccountID: account.id, signedBy: founder,
+                                                               binding: binding, pinnedAnchor: account.anchor)
     let founderAgreement = P256.KeyAgreement.PrivateKey()
     _ = try await authority.registerDirectoryKey(binding: binding, role: .client, identity: founder, agreement: founderAgreement)
+    let serverDirectory = local.appendingPathComponent("server", isDirectory: true)
+    let enrollmentID = UUID()
+    let holder: EnrollmentSigningIdentity = try runEnrollment(binary, "single-use-holder", serverDirectory,
+                                                               arguments: [enrollmentID.uuidString])
+    let credential = try await authority.issueSingleUseEnrollmentFile(for: holder, attempt: enrollmentID,
+        signedBy: founder, binding: binding, pinnedAnchor: account.anchor)
+    let server = try requireProvisioned(provision(executable, to: serverDirectory, from: credential.file,
+        anchor: account.anchor, name: "Test terminal server", relay: true, operation: "provision-single-use"))
+    _ = try await authority.redeem(server.presentation)
+    _ = try await authority.prepareLocalRelayPeer(at: serverDirectory, binding: binding, location: location)
+    let before: EnrollmentMembershipCheckpoint = try runEnrollment(binary, "relay-membership-checkpoint", serverDirectory)
+    let challenge = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64URL }
+    let request: SignedAccountEnrollment = try runEnrollment(binary, "relay-routing-request", serverDirectory,
+                                                             input: ["challenge": challenge])
+    let grant = try await authority.authorizeRelayRouting(request)
+    struct MembershipSync: Encodable {
+        let authorization: SignedAccountEnrollment
+        let events: [SignedAccountEnrollment]
+    }
+    let incomplete = try enrollmentProcess(binary, "relay-membership-sync", serverDirectory,
+        input: MembershipSync(authorization: grant, events: []))
+    #expect(incomplete.status != 0)
+    let after: EnrollmentMembershipCheckpoint = try runEnrollment(binary, "relay-membership-checkpoint", serverDirectory)
+    #expect(after == before)
     let newSigning = Curve25519.Signing.PrivateKey()
     let newAgreement = P256.KeyAgreement.PrivateKey()
     let applicant = try CloudflareApprovalRendezvous(relay: client, applicant: signedIn,
@@ -223,12 +250,20 @@ func nativeSwiftApprovalInteroperatesWithWorkerd() async throws {
 
     let secrets = ApprovalBridgeSecrets()
     async let finishApplicant = applicant.completeAsApplicant(secrets: secrets)
-    async let finishApprover: Void = approver.completeAsApprover(in: authority)
+    async let finishApprover: Void = approver.completeAsApprover(in: authority, localServerDirectory: serverDirectory)
     let (approvedBinding, _) = try await (finishApplicant, finishApprover)
     #expect(approvedBinding == binding)
     let store = try EnrollmentMembershipStore(secrets: secrets, binding: binding, pinnedAnchor: account.anchor)
     #expect(try await store.approvedClients().contains(EnrollmentSigningIdentity(newSigning.publicKey)))
     #expect(try await store.directoryAgreementKeys().count == 2)
+    let discovered = try #require(await store.servers().first)
+    #expect(discovered.membership == .canonical)
+    #expect(discovered.request.server == server.server)
+    #expect(discovered.request.relayAccess)
+    #expect(try await applicant.preparedServerEndpointID == server.server.id)
+    await #expect(throws: AccountEnrollmentError.serverRelayNotReady) {
+        try await authority.requireReadyLocalRelayServer(at: serverDirectory, pinnedAnchor: binding.anchor)
+    }
     let key = try CloudflareRelayEndpointKey(rawRepresentation: newSigning.rawRepresentation)
     _ = try await client.connectTicket(account: account, key: key)
 }
