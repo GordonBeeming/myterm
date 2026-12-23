@@ -80,10 +80,28 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
 
     // MARK: Input coalescing
 
+    /// `_IOR('f', 127, int)` from <sys/filio.h>.
+    private nonisolated static let bytesAvailableRequest: UInt = 0x4004_667F
+
     /// Keeps the connection's writer blocked inside one large frame so later input has to queue.
-    private func stallWriter(_ connection: LocalRustTerminalConnection, bytes: Int = 1_048_576) -> [UInt8] {
+    private func stallWriter(_ connection: LocalRustTerminalConnection, peer: FileHandle,
+                             bytes: Int = 1_048_576) -> [UInt8] {
         let blocker = (0..<bytes).map { UInt8(truncatingIfNeeded: $0 % 241) }
         XCTAssertTrue(connection.sendInput(blocker[...]))
+        // The writer must own the blocker batch before later input arrives, or that input joins it.
+        // Bytes reaching the peer prove the batch was taken.
+        let deadline = Date().addingTimeInterval(5)
+        var available: Int32 = 0
+        repeat {
+            // FIONREAD is a function-like macro, which Swift does not import.
+            guard ioctl(peer.fileDescriptor, Self.bytesAvailableRequest, &available) == 0 else {
+                XCTFail("Could not inspect the peer socket: \(String(cString: strerror(errno)))")
+                return blocker
+            }
+            if available > 0 { return blocker }
+            usleep(5_000)
+        } while Date() < deadline
+        XCTFail("The writer never started on the blocking input")
         return blocker
     }
 
@@ -102,7 +120,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     func testInputQueuedBehindAPeerThatStoppedReadingIsKeptWhole() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { connection.disconnect() }
-        let blocker = stallWriter(connection)
+        let blocker = stallWriter(connection, peer: peer)
         let typed = (0..<1_000).map { UInt8(truncatingIfNeeded: $0 % 251) }
         for byte in typed {
             XCTAssertTrue(connection.sendInput([byte][...]), "a fast typist's keystrokes must not be refused while the peer is slow")
@@ -115,7 +133,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     func testInputNeverOvertakesAResizeSentBetweenTwoKeystrokes() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { connection.disconnect() }
-        let blocker = stallWriter(connection)
+        let blocker = stallWriter(connection, peer: peer)
         XCTAssertTrue(connection.sendInput(Array("a".utf8)[...]))
         connection.resize(columns: 100, rows: 30)
         XCTAssertTrue(connection.sendInput(Array("b".utf8)[...]))
@@ -127,7 +145,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     func testEachResizeKeepsItsOwnGeometryAndPlaceBetweenInputs() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { connection.disconnect() }
-        let blocker = stallWriter(connection)
+        let blocker = stallWriter(connection, peer: peer)
         XCTAssertTrue(connection.sendInput(Array("A".utf8)[...]))
         connection.resize(columns: 100, rows: 30)
         XCTAssertTrue(connection.sendInput(Array("B".utf8)[...]))
@@ -151,7 +169,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     func testResizesWithNoInputBetweenThemStillCollapseIntoOneWrite() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { connection.disconnect() }
-        let blocker = stallWriter(connection)
+        let blocker = stallWriter(connection, peer: peer)
         connection.resize(columns: 100, rows: 30)
         connection.resize(columns: 110, rows: 35)
         connection.resize(columns: 120, rows: 40)
@@ -171,7 +189,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     func testAControlFrameBetweenTwoResizesKeepsBothAroundIt() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { connection.disconnect() }
-        let blocker = stallWriter(connection)
+        let blocker = stallWriter(connection, peer: peer)
         connection.resize(columns: 100, rows: 30)
         try connection.acknowledgeWorkspaceCheckpoint(sequence: 7)
         connection.resize(columns: 120, rows: 40)
@@ -189,7 +207,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     func testAControlFrameClosesTheInputBatchBeforeIt() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { connection.disconnect() }
-        let blocker = stallWriter(connection)
+        let blocker = stallWriter(connection, peer: peer)
         XCTAssertTrue(connection.sendInput(Array("a".utf8)[...]))
         try connection.acknowledgeWorkspaceCheckpoint(sequence: 7)
         XCTAssertTrue(connection.sendInput(Array("b".utf8)[...]))
@@ -208,7 +226,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         let (other, otherPeer) = try makeConnection(sendBuffer: 4_096)
         defer { other.disconnect() }
         defer { withExtendedLifetime(otherPeer) {} }
-        _ = stallWriter(other)
+        _ = stallWriter(other, peer: otherPeer)
         var accepted = 0
         var refusal: Error?
         for sequence in 0..<200 {
@@ -232,7 +250,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     func testDisconnectingWithQueuedInputReportsUncertainInput() throws {
         let (connection, peer) = try makeConnection(sendBuffer: 4_096)
         defer { withExtendedLifetime(peer) {} }
-        _ = stallWriter(connection)
+        _ = stallWriter(connection, peer: peer)
         for byte in 0..<10 { XCTAssertTrue(connection.sendInput([UInt8(byte)][...])) }
         XCTAssertTrue(connection.disconnectWithUnacknowledgedInput(), "input still waiting for the socket may never arrive")
     }
