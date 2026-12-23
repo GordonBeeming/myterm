@@ -10,6 +10,11 @@ public actor LocalEnrollmentAuthorityClient {
         case configureAuthority = "configure-authority"
         case authorityRequest = "authority-request"
         case issueMoveInstallation = "issue-move-installation"
+        case relayRoutingRequest = "relay-routing-request"
+        case relayMembership = "relay-membership"
+        case relayLocation = "relay-location"
+        case provisioningStatus = "provisioning-status"
+        case relayAccess = "relay-access"
 
         var inputLimit: Int {
             self == .issueMoveInstallation ? 32 * 1_024 * 1_024 : 96 * 1_024
@@ -322,6 +327,77 @@ public actor LocalEnrollmentAuthorityClient {
 
     public func authorizeRelayRouting(_ request: SignedAccountEnrollment) throws -> SignedAccountEnrollment {
         try run(.authorityRequest, input: AuthorityRequest(operation: "authorize-relay-routing", request: request))
+    }
+
+    /// Install the current signed client pins in a provisioned server on this Mac.
+    func synchronizeRelayMembership(on serverDirectory: URL, binding: EnrollmentAccountBinding,
+                                    checkpoint: EnrollmentMembershipCheckpoint, serverEndpointID: String) async throws {
+        struct Page: Encodable {
+            let authorization: SignedAccountEnrollment
+            let events: [SignedAccountEnrollment]
+        }
+        let server = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: serverDirectory)
+        let authorization = try await relayMembershipAuthorization(for: server)
+        let authority = try binding.verifiedAuthority(pinnedAnchor: binding.anchor)
+        let accepted = try authorization.verify(EnrollmentRoutingAuthorization.self, signer: authority)
+        guard try accepted.request.endpoint.id == serverEndpointID,
+              accepted.membershipSequence == checkpoint.sequence, accepted.membershipHead == checkpoint.digest else {
+            throw AccountEnrollmentError.invalidCheckpoint
+        }
+        var installed: EnrollmentMembershipCheckpoint = try await server.run(.relayMembership,
+            input: Page(authorization: authorization, events: []))
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            if installed == checkpoint { return }
+            let pending = try events(after: installed, pinnedAnchor: binding.anchor)
+            var next: [SignedAccountEnrollment] = []
+            for event in pending.prefix(64) {
+                let candidate = next + [event]
+                if try JSONEncoder().encode(Page(authorization: authorization, events: candidate)).count >
+                    Operation.relayMembership.inputLimit { break }
+                next = candidate
+            }
+            guard !next.isEmpty else { throw AccountEnrollmentError.invalidCheckpoint }
+            installed = try await server.run(.relayMembership, input: Page(authorization: authorization, events: next))
+        }
+        guard installed == checkpoint else { throw AccountEnrollmentError.membershipCatchUpRequired }
+    }
+
+    func prepareLocalRelayPeer(at directory: URL, binding: EnrollmentAccountBinding,
+                               location: SignedAccountEnrollment) async throws -> String {
+        struct Provisioning: Decodable { let presentation: ServerEnrollmentPresentation }
+        let server = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: directory)
+        let status: Provisioning = try await server.run(.provisioningStatus)
+        let enrolled = try ServerEnrollmentRequest.verified(status.presentation.request, pinnedAnchor: binding.anchor)
+        guard enrolled.relayAccess else { throw RemoteError.wrongPeer }
+        let _: EnrollmentRelayLocation = try await server.run(.relayLocation, input: location)
+        let authorization = try await relayMembershipAuthorization(for: server)
+        let signer = try binding.verifiedAuthority(pinnedAnchor: binding.anchor)
+        let accepted = try authorization.verify(EnrollmentRoutingAuthorization.self, signer: signer)
+        guard accepted.role == "server", accepted.request.endpoint == enrolled.server else { throw RemoteError.wrongPeer }
+        return try accepted.request.endpoint.id
+    }
+
+    private func relayMembershipAuthorization(for server: LocalEnrollmentAuthorityClient) async throws
+        -> SignedAccountEnrollment {
+        struct Nonce: Encodable { let challenge: String }
+        let challenge = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64URL }
+        let request: SignedAccountEnrollment = try await server.run(.relayRoutingRequest, input: Nonce(challenge: challenge))
+        return try authorizeRelayRouting(request)
+    }
+
+    public func requireReadyLocalRelayServer(at directory: URL, pinnedAnchor: String) async throws {
+        struct Access: Decodable {
+            let account: String
+            let enabled: Bool
+            let pendingDelivery: Bool
+        }
+        let server = LocalEnrollmentAuthorityClient(executable: executable, stateDirectory: directory)
+        let access: Access = try await server.run(.relayAccess, input: ["operation": "status"])
+        guard access.account == pinnedAnchor else { throw AccountEnrollmentError.wrongAccount }
+        guard access.enabled, !access.pendingDelivery else { throw AccountEnrollmentError.serverRelayNotReady }
+        // An authenticated settings delivery requires an installed location and a canonical route.
+        _ = try await relayMembershipAuthorization(for: server)
     }
 
     public func issueDirectoryEpoch(_ proposal: SignedAccountEnrollment) throws -> SignedAccountEnrollment {

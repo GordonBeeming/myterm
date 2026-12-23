@@ -7,6 +7,7 @@ struct SceneRootView: View {
     let services: CompanionServices
     @State private var scene = SceneModel()
     @State private var hasOfferedAutoSelect = false
+    @State private var nativeAccount: NativeCompanionAccount?
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
     @SceneStorage("workspaceSidebarCollapsed") private var workspaceSidebarCollapsed = false
     @Environment(\.scenePhase) private var scenePhase
@@ -87,6 +88,7 @@ struct SceneRootView: View {
             // Connection ownership stays at the scene root so changing the sidebar selection has
             // the same lifecycle in compact, expanded and multi-window layouts.
             .onChange(of: scene.selectedConnectionID) { _, connectionID in
+                guard nativeAccount == nil else { return }
                 preferredCompactColumn = .sidebar
                 guard let connectionID,
                       let host = services.savedHosts.first(where: { $0.connectionID == connectionID }) else {
@@ -113,14 +115,31 @@ struct SceneRootView: View {
             .onChange(of: services.isLoading, initial: true) { _, _ in offerAutoSelect() }
             .onChange(of: services.hostStatuses) { _, _ in offerAutoSelect() }
             .onChange(of: services.savedHosts.map(\.connectionID)) { _, _ in offerAutoSelect() }
+            .onChange(of: services.nativeAccounts) { _, accounts in
+                guard let nativeAccount, !accounts.contains(nativeAccount) else { return }
+                Task { await closeNativeAccount(nativeAccount) }
+            }
     }
 
     @ViewBuilder
     private var shell: some View {
-        if scene.selectedConnectionID == nil {
+        if let nativeAccount {
+            NavigationSplitView(columnVisibility: columnVisibility,
+                                preferredCompactColumn: $preferredCompactColumn) {
+                NativeServerSidebar(services: services, scene: scene, account: nativeAccount,
+                                    returnToMachines: { await closeNativeAccount(nativeAccount) })
+                    .id(nativeAccount.id)
+            } detail: {
+                DetailColumn(scene: scene, showsNativeSessions: true)
+            }
+            .navigationSplitViewStyle(.balanced)
+        } else if scene.selectedConnectionID == nil {
             NavigationSplitView(columnVisibility: machineListColumnVisibility,
                                 preferredCompactColumn: $preferredCompactColumn) {
-                HostSidebar(services: services, scene: scene, openConnection: selectConnection)
+                HostSidebar(services: services, scene: scene, openConnection: selectConnection) { account in
+                    preferredCompactColumn = .sidebar
+                    nativeAccount = account
+                }
             } detail: {
                 ContentUnavailableView("Choose a Mac", systemImage: "desktopcomputer")
             }
@@ -134,6 +153,14 @@ struct SceneRootView: View {
             }
             .navigationSplitViewStyle(.balanced)
         }
+    }
+
+    private func closeNativeAccount(_ account: NativeCompanionAccount) async {
+        guard nativeAccount == account else { return }
+        await scene.disconnect()
+        guard nativeAccount == account else { return }
+        preferredCompactColumn = .sidebar
+        nativeAccount = nil
     }
 
     private func selectConnection(_ connectionID: SavedConnectionID) {
@@ -169,6 +196,7 @@ struct SceneRootView: View {
     /// With several pairings, only offer the existing starred-Mac shortcut on initial entry.
     private func offerAutoSelect() {
         guard !services.isLoading, !services.savedHosts.isEmpty,
+              services.nativeAccounts.isEmpty, nativeAccount == nil,
               !hasOfferedAutoSelect || services.savedHosts.count == 1,
               scene.selectedConnectionID == nil else { return }
         switch MachineAutoSelection.choice(hosts: services.savedHosts,
@@ -185,7 +213,7 @@ struct SceneRootView: View {
     }
 
     private func consumePendingNotification() {
-        guard let destination = NotificationRouteBroker.shared.claim(),
+        guard nativeAccount == nil, let destination = NotificationRouteBroker.shared.claim(),
               services.savedHosts.contains(where: { $0.connectionID == destination.connectionID }) else {
             return
         }
@@ -197,13 +225,15 @@ private struct HostSidebar: View {
     let services: CompanionServices
     let scene: SceneModel
     let openConnection: (SavedConnectionID) -> Void
+    let openNativeAccount: (NativeCompanionAccount) -> Void
+    @State private var accountToRemove: NativeCompanionAccount?
 
     var body: some View {
         @Bindable var scene = scene
         List(selection: $scene.selectedConnectionID) {
             if services.isLoading {
                 ProgressView("Loading Macs")
-            } else if services.savedHosts.isEmpty {
+            } else if services.savedHosts.isEmpty && services.nativeAccounts.isEmpty {
                 ContentUnavailableView {
                     Label("No paired Macs", systemImage: "desktopcomputer")
                 } description: {
@@ -215,11 +245,185 @@ private struct HostSidebar: View {
                         .accessibilityIdentifier("add-mac")
                 }
             } else {
-                MachineSections(services: services, scene: scene, openConnection: openConnection)
+                if !services.nativeAccounts.isEmpty {
+                    Section("Personal accounts") {
+                        ForEach(services.nativeAccounts) { account in
+                            Button {
+                                openNativeAccount(account)
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Label("MyTerm servers", systemImage: "server.rack")
+                                    Text(account.relay.url.host ?? account.relay.canonicalOrigin)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .accessibilityIdentifier("myterm-servers")
+                            .contextMenu {
+                                Button("Remove from this device", role: .destructive) { accountToRemove = account }
+                            }
+                        }
+                    }
+                }
+                if !services.savedHosts.isEmpty {
+                    MachineSections(services: services, scene: scene, openConnection: openConnection)
+                }
             }
         }
         .navigationTitle("Macs")
         .toolbar { machineListToolbar(services: services, scene: scene) }
+        .confirmationDialog("Remove this saved connection?", isPresented: Binding(
+            get: { accountToRemove != nil },
+            set: { if !$0 { accountToRemove = nil } }
+        ), presenting: accountToRemove) { account in
+            Button("Remove from this device", role: .destructive) {
+                Task { await services.removeNativeAccount(account) }
+            }
+        }
+    }
+}
+
+private struct NativeServerSidebar: View {
+    let services: CompanionServices
+    let scene: SceneModel
+    let account: NativeCompanionAccount
+    let returnToMachines: @MainActor () async -> Void
+
+    @State private var servers: [NativeCompanionServer] = []
+    @State private var selectedServer: NativeCompanionServer?
+    @State private var sessions: [UUID] = []
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+    @State private var refreshID = UUID()
+    @State private var sessionToOpen: UUID?
+
+    var body: some View {
+        List {
+            if isLoading {
+                ProgressView(selectedServer == nil ? "Finding MyTerm servers" : "Finding terminal sessions")
+            } else if let errorMessage {
+                ContentUnavailableView {
+                    Label(errorMessage, systemImage: "exclamationmark.circle")
+                } actions: {
+                    Button("Retry") { refreshID = UUID() }
+                }
+            } else if selectedServer != nil {
+                if sessions.isEmpty {
+                    ContentUnavailableView("No active terminal sessions", systemImage: "terminal")
+                }
+                ForEach(sessions, id: \.self) { sessionID in
+                    Button {
+                        sessionToOpen = sessionID
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Label("View session", systemImage: "terminal")
+                            Text(sessionID.uuidString.lowercased())
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(sessionToOpen != nil)
+                    .accessibilityIdentifier("view-native-session-\(sessionID.uuidString.lowercased())")
+                }
+            } else {
+                if servers.isEmpty {
+                    ContentUnavailableView("No MyTerm servers with relay access", systemImage: "server.rack")
+                }
+                ForEach(servers) { server in
+                    Button {
+                        selectedServer = server
+                        refreshID = UUID()
+                    } label: {
+                        Label(server.name, systemImage: "server.rack")
+                    }
+                }
+            }
+        }
+        .navigationTitle(selectedServer?.name ?? "MyTerm servers")
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button(selectedServer == nil ? "Accounts and Macs" : "MyTerm servers",
+                       systemImage: "chevron.left") {
+                    Task {
+                        if selectedServer == nil {
+                            await returnToMachines()
+                        } else {
+                            await scene.disconnect()
+                            selectedServer = nil
+                            refreshID = UUID()
+                        }
+                    }
+                }
+            }
+            if scene.path.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Refresh", systemImage: "arrow.clockwise") { refreshID = UUID() }
+                        .disabled(isLoading || sessionToOpen != nil)
+                }
+            }
+        }
+        .task(id: refreshID) { await load() }
+        .task(id: sessionToOpen) {
+            guard let sessionID = sessionToOpen, let server = selectedServer else { return }
+            defer { if sessionToOpen == sessionID { sessionToOpen = nil } }
+            do {
+                let serverID = try CloudflareCompanionTransport.connectionID(for: server.id)
+                let connection = SavedConnectionID(relayOrigin: account.relay.canonicalOrigin,
+                                                   accountID: account.accountID, hostID: serverID)
+                // This route comes from server inventory. It carries no account layout metadata.
+                let route = TerminalRoute(connectionID: connection, workspaceID: serverID,
+                                          groupID: serverID, tabID: sessionID, sessionID: sessionID,
+                                          title: "Terminal session")
+                try await scene.selectNativeRelay(route, serverEndpointID: server.id) {
+                    let servers = try await services.discoverNativeServers(for: account)
+                    guard let current = servers.first(where: { $0.id == server.id }) else {
+                        throw RemoteError.wrongPeer
+                    }
+                    return current.transport
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                errorMessage = "This terminal is unavailable."
+            }
+        }
+    }
+
+    private func load() async {
+        guard scene.path.isEmpty else { return }
+        let generation = refreshID
+        let serverID = selectedServer?.id
+        isLoading = true
+        errorMessage = nil
+        defer { if generation == refreshID { isLoading = false } }
+        do {
+            let current = try await services.discoverNativeServers(for: account)
+            try Task.checkCancellation()
+            guard generation == refreshID else { return }
+            if let serverID {
+                guard let server = current.first(where: { $0.id == serverID }) else {
+                    throw RemoteError.wrongPeer
+                }
+                await scene.closeNativeTerminalForInventory()
+                guard scene.path.isEmpty, generation == refreshID else { return }
+                let liveSessions = try await server.transport.withOwner { try await $0.sessions() }
+                try Task.checkCancellation()
+                guard generation == refreshID else { return }
+                sessions = liveSessions
+            } else {
+                servers = current
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, generation == refreshID else { return }
+            switch error as? RemoteError {
+            case .wrongPeer, .authenticationRequired, .authenticationRevoked:
+                errorMessage = "Check this device’s approval and the MyTerm server’s relay access."
+            default:
+                errorMessage = serverID == nil ? "MyTerm servers are unavailable." : "This MyTerm server is unavailable."
+            }
+        }
     }
 }
 
@@ -724,11 +928,18 @@ private struct CompanionWorkspaceRow: View {
 
 private struct DetailColumn: View {
     let scene: SceneModel
+    var showsNativeSessions = false
 
     var body: some View {
         @Bindable var scene = scene
         NavigationStack(path: $scene.path) {
-            WorkspaceDetail(scene: scene)
+            Group {
+                if showsNativeSessions {
+                    ContentUnavailableView("Choose a terminal session", systemImage: "terminal")
+                } else {
+                    WorkspaceDetail(scene: scene)
+                }
+            }
                 .navigationDestination(for: CompanionRoute.self) { route in
                     switch route {
                     // Opening another session replaces the pushed route in place, and SwiftUI can

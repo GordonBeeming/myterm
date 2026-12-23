@@ -8,6 +8,7 @@ public actor CloudflareApprovalRendezvous {
     private static let maximumRelayBytes = 2 * 1024 * 1024
     public nonisolated let rendezvousID: String
     public nonisolated let approvalCode: EndpointApprovalCode
+    public private(set) var preparedServerEndpointID: String?
 
     private enum Participant {
         case applicant(CloudflareRelayClient.Session)
@@ -314,6 +315,7 @@ extension CloudflareApprovalRendezvous {
         let account: EnrollmentAccountBinding
         let location: SignedAccountEnrollment
         let directoryChallenge: SignedAccountEnrollment
+        let serverEndpointID: String?
     }
 
     private struct HistoryPage: Codable, Sendable {
@@ -346,6 +348,13 @@ extension CloudflareApprovalRendezvous {
             guard !page.events.isEmpty, page.events.count <= 128 else { throw RemoteError.invalidMessage }
             try await membership.apply(page.events)
         }
+        if let serverEndpointID = bootstrap.serverEndpointID {
+            let enrolled = try await membership.servers()
+            guard try enrolled.contains(where: { server in
+                guard server.membership == .canonical, server.request.relayAccess else { return false }
+                return try server.request.server.id == serverEndpointID
+            }) else { throw RemoteError.wrongPeer }
+        }
         let clients = try await membership.approvedClients()
         guard clients.contains(secure.applicant), try await membership.directoryAgreementKeys().contains(where: {
             $0.endpoint == secure.applicant && $0.agreementKey == secure.applicantAgreementKey
@@ -374,20 +383,30 @@ extension CloudflareApprovalRendezvous {
         catch RemoteError.offline { receipt = try await action(finished) }
         catch RemoteError.timedOut { receipt = try await action(finished) }
         guard receipt.attempt == attempt else { throw RemoteError.invalidResponse }
+        preparedServerEndpointID = bootstrap.serverEndpointID
         return bootstrap.account
     }
 
     #if os(macOS)
     /// Register both signed applicant statements, transfer private history, then issue its scoped grant.
-    public func completeAsApprover(in authority: LocalEnrollmentAuthorityClient) async throws {
+    public func completeAsApprover(in authority: LocalEnrollmentAuthorityClient,
+                                   localServerDirectory: URL? = nil) async throws {
         guard !participant.applicant, let secure = tls?.binding else { throw RemoteError.authenticationRequired }
-        let pending = try await registerApplicant(in: authority)
         let accountBinding = try await authority.savedBinding(pinnedAnchor: secure.accountAnchor)
         guard let location = try await authority.relayLocation(binding: accountBinding, pinnedAnchor: secure.accountAnchor) else {
             throw AccountEnrollmentError.wrongAccount
         }
+        let serverEndpointID: String?
+        if let localServerDirectory {
+            serverEndpointID = try await authority.prepareLocalRelayPeer(at: localServerDirectory, binding: accountBinding,
+                                                                        location: location)
+        } else {
+            serverEndpointID = nil
+        }
+        let pending = try await registerApplicant(in: authority)
         try await sendPrivateRecord(JSONEncoder().encode(Bootstrap(account: accountBinding, location: location,
-                                                                  directoryChallenge: pending.challenge)))
+                                                                  directoryChallenge: pending.challenge,
+                                                                  serverEndpointID: serverEndpointID)))
         let response = try JSONDecoder().decode(SignedAccountEnrollment.self, from: await receivePrivateRecord())
         let applicant = try await pending.completeDirectoryRegistration(response, in: authority)
         var checkpoint = try JSONDecoder().decode(EnrollmentMembershipCheckpoint.self, from: await receivePrivateRecord())
@@ -422,6 +441,10 @@ extension CloudflareApprovalRendezvous {
                                                                    binding: accountBinding, authority: authority)
         guard projected == checkpoint, authorized.membershipSequence == checkpoint.sequence,
               authorized.membershipHead == checkpoint.digest else { throw AccountEnrollmentError.invalidCheckpoint }
+        if let localServerDirectory, let serverEndpointID {
+            try await authority.synchronizeRelayMembership(on: localServerDirectory, binding: accountBinding,
+                                                           checkpoint: checkpoint, serverEndpointID: serverEndpointID)
+        }
         try await sendPrivateRecord(encoder.encode(grant))
     }
     #endif

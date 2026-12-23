@@ -2,6 +2,7 @@ import MyTermCore
 import MyTermRemote
 import MyTermUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct CompanionSettingsView: View {
     private struct RelayDiscovery: Equatable {
@@ -13,6 +14,13 @@ struct CompanionSettingsView: View {
     @State private var customRelayAddress = ""
     @State private var setupLink = ""
     @State private var workerRequest = ""
+    @State private var nativeRequest = ""
+    @State private var nativeApprovalCode = ""
+    @State private var nativeApprovalMessage: String?
+    @State private var nativeApprovalFailed = false
+    @State private var nativeApprovalTask: Task<Void, Never>?
+    @State private var pickingServerDirectory = false
+    @State private var nativeServerDirectory: URL?
     @State private var detectedRelay: (choice: CompanionRelayChoice, address: String, worker: Bool)?
     @State private var relayChoice: CompanionRelayChoice?
     @State private var isEditingConnection = false
@@ -372,6 +380,34 @@ struct CompanionSettingsView: View {
 
     private var workerPairingCard: some View {
         SettingsCard("Pair a device") {
+            if companion.deploymentAccountReference != nil {
+                TextField("MyTerm server device request", text: $nativeRequest)
+                    .textFieldStyle(.roundedBorder)
+                    .modifier(SettingsFieldOutline())
+                    .disabled(nativeApprovalTask != nil)
+                SecureField("Eight-digit approval code", text: $nativeApprovalCode)
+                    .textFieldStyle(.roundedBorder)
+                    .modifier(SettingsFieldOutline())
+                    .disabled(nativeApprovalTask != nil)
+                Button(nativeServerDirectory?.lastPathComponent ?? "Choose enrolled server state folder…") {
+                    pickingServerDirectory = true
+                }
+                .disabled(nativeApprovalTask != nil)
+                HStack {
+                    Button(nativeApprovalTask == nil ? "Approve Companion" : "Approving…") { approveNativeDevice() }
+                        .disabled(nativeApprovalTask != nil || nativeRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || EndpointApprovalCode(nativeApprovalCode) == nil || nativeServerDirectory == nil)
+                    if nativeApprovalTask != nil {
+                        Button("Cancel") { nativeApprovalTask?.cancel() }
+                    }
+                }
+                if let nativeApprovalMessage {
+                    Text(nativeApprovalMessage)
+                        .font(Theme.Font.ui(12))
+                        .foregroundStyle(nativeApprovalFailed ? .red : Theme.textSecondary)
+                }
+                Divider()
+            }
             if companion.workerApproval != nil {
                 if let qr = companion.workerApprovalQRCode {
                     Image(nsImage: qr)
@@ -409,6 +445,38 @@ struct CompanionSettingsView: View {
                 if let error = companion.workerApprovalError {
                     Text(error).font(Theme.Font.ui(12)).foregroundStyle(.red)
                 }
+            }
+        }
+        .onDisappear { nativeApprovalTask?.cancel() }
+        .fileImporter(isPresented: $pickingServerDirectory, allowedContentTypes: [.folder]) { result in
+            do { nativeServerDirectory = try result.get() }
+            catch {
+                nativeApprovalFailed = true
+                nativeApprovalMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func approveNativeDevice() {
+        guard nativeApprovalTask == nil, let code = EndpointApprovalCode(nativeApprovalCode),
+              let directory = nativeServerDirectory else { return }
+        let request = nativeRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+        nativeApprovalMessage = nil
+        nativeApprovalCode = ""
+        nativeApprovalTask = Task {
+            defer { nativeApprovalTask = nil }
+            let accessing = directory.startAccessingSecurityScopedResource()
+            defer { if accessing { directory.stopAccessingSecurityScopedResource() } }
+            do {
+                try await companion.approveNativeDevice(requestID: request, code: code, serverDirectory: directory)
+                nativeRequest = ""
+                nativeApprovalFailed = false
+                nativeApprovalMessage = "Companion approved."
+            } catch is CancellationError {
+                return
+            } catch {
+                nativeApprovalFailed = true
+                nativeApprovalMessage = error.localizedDescription
             }
         }
     }

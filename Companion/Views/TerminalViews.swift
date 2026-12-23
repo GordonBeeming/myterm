@@ -134,6 +134,7 @@ struct TerminalScreen: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.self) private var environment
     @State private var focusedRouteID: TerminalSurfaceID?
+    private var isNative: Bool { scene.terminalStates[route.id]?.usesNativeRelay == true }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -162,7 +163,7 @@ struct TerminalScreen: View {
                 }
                 .accessibilityIdentifier("toggle-terminal-keys")
                 .accessibilityValue(showTerminalKeys ? "Shown" : "Hidden")
-                if horizontalSizeClass == .regular {
+                if horizontalSizeClass == .regular, !isNative {
                     Menu("Terminal layout", systemImage: "rectangle.split.2x1") {
                         Menu("Primary terminal") {
                             ForEach(primaryTerminalChoices) { value in
@@ -178,9 +179,11 @@ struct TerminalScreen: View {
                         }
                     }
                 }
-                Button("Terminal actions", systemImage: "ellipsis.circle") {
-                    let selected = environment.usesVerticalToolbar ? focusedRoute : route
-                    scene.sheet = .terminalActions(scene.terminalStates[selected.id]?.route ?? selected)
+                if !isNative {
+                    Button("Terminal actions", systemImage: "ellipsis.circle") {
+                        let selected = environment.usesVerticalToolbar ? focusedRoute : route
+                        scene.sheet = .terminalActions(scene.terminalStates[selected.id]?.route ?? selected)
+                    }
                 }
             }
         }
@@ -292,6 +295,7 @@ struct CompanionTerminalPane: View {
 
     var body: some View {
         if let state = scene.terminalStates[route.id] {
+            let allowsAutomaticControl = takesControlAutomatically && !state.usesNativeRelay
             let currentRoute = state.route
             let palette = TerminalAppearancePalette.palette(matchesDeviceAppearance: matchesDeviceAppearance,
                                                             colorScheme: colorScheme)
@@ -303,18 +307,18 @@ struct CompanionTerminalPane: View {
                                    requestsKeyboardFocus: requestsKeyboardFocus && scene.sheet == nil,
                                    fitsToScreen: fitsTerminalToScreen,
                                    palette: palette,
-                                   takesControlAutomatically: takesControlAutomatically,
+                                   takesControlAutomatically: allowsAutomaticControl,
                                    onToggleMaximise: onToggleMaximise,
                                    onFollowUpInput: { data in
                     Task {
                         await scene.sendTypedInput(data, route: currentRoute,
-                                                   takesControlAutomatically: takesControlAutomatically,
+                                                   takesControlAutomatically: allowsAutomaticControl,
                                                    asksForControl: false)
                     }
                 }) { data in
                     Task {
                         await scene.sendTypedInput(data, route: currentRoute,
-                                                   takesControlAutomatically: takesControlAutomatically)
+                                                   takesControlAutomatically: allowsAutomaticControl)
                     }
                 } onPasteImage: { data in
                     Task {
@@ -349,13 +353,13 @@ struct CompanionTerminalPane: View {
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    if takesControlAutomatically {
+                    if allowsAutomaticControl {
                         SizedByAnotherDeviceStatus(scene: scene, state: state)
                     }
                 }
                 // Opening or focusing the pane owes one request. A checkpoint reload does not, so
                 // a viewer stays a viewer after a resync.
-                .onChange(of: takesControlAutomatically && requestsKeyboardFocus && isFocusedPane,
+                .onChange(of: allowsAutomaticControl && requestsKeyboardFocus && isFocusedPane,
                           initial: true) { _, opened in
                     owesControlRequest = opened
                 }
@@ -380,11 +384,11 @@ struct CompanionTerminalPane: View {
                     TerminalAccessoryBar(state: state) { bytes in
                         Task {
                             await scene.sendTypedInput(bytes, route: currentRoute,
-                                                       takesControlAutomatically: takesControlAutomatically)
+                                                       takesControlAutomatically: allowsAutomaticControl)
                         }
                     }
                     // With Take control automatically on, a key here asks for control like typing does.
-                    .disabled(!state.ownsControl && !(takesControlAutomatically && !state.isAwaitingCheckpoint))
+                    .disabled(!state.ownsControl && !(allowsAutomaticControl && !state.isAwaitingCheckpoint))
                     .accessibilityIdentifier("terminal-keys")
                 }
             }
@@ -495,7 +499,7 @@ struct TerminalControlBar: View {
                             .tint(.primary)
                             .controlSize(.small)
                     } else if state.controllerConnectionID == nil {
-                        controlAction("Request control", action: .acquire)
+                        controlAction(state.usesNativeRelay ? "Take control" : "Request control", action: .acquire)
                     } else {
                         controlAction("Take control", action: .takeover)
                     }
@@ -515,7 +519,7 @@ struct TerminalControlBar: View {
                             request(.release)
                         }
                     } else if state.controllerConnectionID == nil {
-                        Button("Request control", systemImage: "keyboard") { request(.acquire) }
+                        Button(state.usesNativeRelay ? "Take control" : "Request control", systemImage: "keyboard") { request(.acquire) }
                     } else {
                         Button("Take control", systemImage: "keyboard") { request(.takeover) }
                     }
@@ -556,11 +560,13 @@ struct TerminalControlBar: View {
             scene.sheet = .terminalComposer(state.route)
         }
         .accessibilityIdentifier("compose-terminal-text")
-        Button("Upload image", systemImage: "photo.badge.plus") {
-            scene.sheet = .terminalImageUpload(state.route)
+        if !state.usesNativeRelay {
+            Button("Upload image", systemImage: "photo.badge.plus") {
+                scene.sheet = .terminalImageUpload(state.route)
+            }
+            .disabled(!state.ownsControl || state.isAwaitingCheckpoint || isStalled)
+            .accessibilityIdentifier("upload-terminal-image")
         }
-        .disabled(!state.ownsControl || state.isAwaitingCheckpoint || isStalled)
-        .accessibilityIdentifier("upload-terminal-image")
     }
 
     /// True when nothing is going to arrive without something being retried, which is when the bar
@@ -574,6 +580,11 @@ struct TerminalControlBar: View {
     private var statusIdentifier: String { "terminal-status-\(state.route.tabID)" }
 
     private var status: String {
+        if state.usesNativeRelay {
+            if let failure = state.restoreFailure { return "Paused. \(failure)" }
+            if scene.connectionPhase.isDown { return "Paused. Disconnected from the MyTerm server." }
+            if state.isAwaitingCheckpoint, state.checkpoint != nil { return "Paused. Restoring terminal…" }
+        }
         if scene.connectionPhase.isDown { return "Disconnected from the Mac" }
         if let failure = state.restoreFailure { return failure }
         if state.isAwaitingCheckpoint { return "Restoring terminal…" }

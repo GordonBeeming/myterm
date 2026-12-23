@@ -378,10 +378,9 @@ final class SceneStateTests: XCTestCase {
         XCTAssertEqual(state.renderUpdates, [.output(Data("accepted".utf8))])
     }
 
-    func testNewNativeContinuityBaselineAcceptsRestoredShellAndStartsCheckingItsSequence() throws {
+    func testNativeContinuityRequiresSameShellAndCurrentCheckpoint() throws {
         var continuity = NativeTerminalContinuity()
         try continuity.accept(shellPID: 123, checkpointSequence: 80, displayedSequence: 0)
-        continuity.prepareForAttachment(allowsReplacementShell: false)
         XCTAssertThrowsError(try continuity.accept(shellPID: 456, checkpointSequence: 8, displayedSequence: 80)) {
             XCTAssertEqual($0 as? RemoteError, .sessionUnavailable)
         }
@@ -389,19 +388,41 @@ final class SceneStateTests: XCTestCase {
             XCTAssertEqual($0 as? RemoteError, .invalidMessage)
         }
 
-        continuity.prepareForAttachment(allowsReplacementShell: true)
-        try continuity.accept(shellPID: 456, checkpointSequence: 8, displayedSequence: 80)
-        XCTAssertThrowsError(try continuity.accept(shellPID: 456, checkpointSequence: 7, displayedSequence: 8)) {
-            XCTAssertEqual($0 as? RemoteError, .invalidMessage)
-        }
-        try continuity.accept(shellPID: 456, checkpointSequence: 9, displayedSequence: 8)
+        try continuity.accept(shellPID: 123, checkpointSequence: 81, displayedSequence: 80)
+    }
+
+    func testNativeConnectionLossPreservesDisplayAndDisablesWritesUntilResynchronized() throws {
+        let state = TerminalSurfaceState(route: testTerminalRoute(connectionID: testConnection()))
+        state.usesNativeRelay = true
+        let client = UUID()
+        let controller = NativeTerminalWire.Controller(owner: client, revision: 7, ownerConnected: true)
+        let checkpoint = Data([1, 2, 3])
+        state.presentNativeCheckpoint(checkpoint, sequence: 30, generation: UUID())
+        state.applyNativeControl(controller, ownClient: client)
+        state.finishNativeCheckpoint(ownClient: client)
+        XCTAssertFalse(state.ownsControl, "A fresh selection starts as a viewer even if this device owned the last connection.")
+        state.beginNativeControlRequest(take: true)
+        XCTAssertFalse(state.ownsControl, "Input stays disabled until the server confirms.")
+        state.applyNativeControl(controller, ownClient: client)
+        try state.appendNativeOutput(Data([4]))
+        XCTAssertTrue(state.ownsControl)
+
+        state.nativeConnectionInterrupted()
+
+        XCTAssertTrue(state.isAwaitingCheckpoint)
+        XCTAssertFalse(state.ownsControl)
+        XCTAssertNil(state.nativeController)
+        XCTAssertEqual(state.checkpoint, checkpoint)
+        XCTAssertEqual(state.renderUpdates, [.output(Data([4]))])
     }
 
     func testNativeBacklogPreservesCachedDisplayWhileCheckpointFencesInput() throws {
         let state = TerminalSurfaceState(route: testTerminalRoute(connectionID: testConnection()))
+        state.usesNativeRelay = true
         let client = UUID()
         let owner = NativeTerminalWire.Controller(owner: client, revision: 7, ownerConnected: true)
         let original = Data([1, 2, 3])
+        state.beginNativeControlRequest(take: true)
         state.presentNativeCheckpoint(original, sequence: 30, generation: UUID())
         state.applyNativeControl(owner, ownClient: client)
         state.finishNativeCheckpoint(ownClient: client)

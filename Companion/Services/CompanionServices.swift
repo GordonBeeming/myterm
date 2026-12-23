@@ -339,6 +339,64 @@ struct WorkerEnrollmentAttempt: Sendable {
     fileprivate let signingKey: Curve25519.Signing.PrivateKey
 }
 
+struct NativeCompanionAccount: Codable, Hashable, Identifiable, Sendable {
+    let relay: RelayEndpoint
+    let accountID: UUID
+
+    var id: String { "\(relay.canonicalOrigin)/\(accountID.uuidString.lowercased())" }
+}
+
+struct NativeCompanionServer: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let transport: CloudflareRelayTerminal
+}
+
+struct NativeCompanionEnrollment: Sendable {
+    fileprivate let account: NativeCompanionAccount
+    fileprivate let rendezvous: CloudflareApprovalRendezvous
+    fileprivate let signingKey: Curve25519.Signing.PrivateKey
+    fileprivate let agreementKey: P256.KeyAgreement.PrivateKey
+
+    var requestID: String { rendezvous.rendezvousID }
+    var approvalCode: String { rendezvous.approvalCode.digits }
+}
+
+actor NativeCompanionAccountCatalog {
+    struct Record: Codable, Sendable {
+        let account: NativeCompanionAccount
+        let binding: EnrollmentAccountBinding
+        let endpointPrivateKey: Data
+        let directoryPrivateKey: Data
+        let serverEndpointID: String
+    }
+
+    private let secrets: any SecretStore
+    private let storageKey = "native-relay-accounts-v1"
+
+    init(secrets: any SecretStore) { self.secrets = secrets }
+
+    func records() throws -> [Record] {
+        guard let data = try secrets.read(account: storageKey) else { return [] }
+        return try JSONDecoder().decode([Record].self, from: data)
+    }
+
+    func save(_ record: Record) throws -> [NativeCompanionAccount] {
+        var records = try records()
+        records.removeAll { $0.account == record.account }
+        records.append(record)
+        try secrets.write(try JSONEncoder().encode(records), account: storageKey)
+        return records.map(\.account)
+    }
+
+    func remove(_ account: NativeCompanionAccount) throws -> [NativeCompanionAccount] {
+        let remaining = try records().filter { $0.account != account }
+        if remaining.isEmpty { try secrets.delete(account: storageKey) }
+        else { try secrets.write(try JSONEncoder().encode(remaining), account: storageKey) }
+        return remaining.map(\.account)
+    }
+}
+
 @MainActor
 @Observable
 final class CompanionServices {
@@ -356,6 +414,7 @@ final class CompanionServices {
     private let tokenStore: TokenStore
     private let credentialCatalog: CredentialCatalog
     private let hostCatalog: HostCatalog
+    private let nativeAccountCatalog: NativeCompanionAccountCatalog
     private let localIDStore: LocalDeviceIDStore
     private let agreementStore: DeviceIdentityStore
     private let signingStore: SigningIdentityStore
@@ -367,6 +426,7 @@ final class CompanionServices {
     private var workerHosts: Set<SavedConnectionID> = []
 
     private(set) var savedHosts: [SavedHostDescriptor] = []
+    private(set) var nativeAccounts: [NativeCompanionAccount] = []
     private(set) var hostStatuses: [SavedConnectionID: ConnectionPhase] = [:]
     private(set) var machinePreferences: [String: MachinePreference] = [:]
     private(set) var isLoading = true
@@ -385,6 +445,7 @@ final class CompanionServices {
         tokenStore = TokenStore(secrets: secrets)
         credentialCatalog = CredentialCatalog(secrets: secrets)
         hostCatalog = HostCatalog(secrets: secrets)
+        nativeAccountCatalog = NativeCompanionAccountCatalog(secrets: secrets)
         localIDStore = LocalDeviceIDStore(secrets: secrets)
         agreementStore = DeviceIdentityStore(secrets: secrets)
         signingStore = SigningIdentityStore(secrets: secrets)
@@ -457,6 +518,7 @@ final class CompanionServices {
         }
         do {
             try await reloadHosts()
+            nativeAccounts = try await nativeAccountCatalog.records().map(\.account)
             let sharedSecrets = KeychainSecretStore(
                 service: "\(AppConfiguration.bundleIdentifier).push",
                 accessGroup: AppConfiguration.sharedKeychainGroup,
@@ -509,6 +571,73 @@ final class CompanionServices {
     }
 
     func beginWorkerEnrollment(origin: String, deviceName: String = UIDevice.current.name) async throws -> WorkerEnrollmentAttempt {
+        let (client, session) = try await signInToWorker(origin: origin, deviceName: deviceName)
+        let signingKey = Curve25519.Signing.PrivateKey()
+        return WorkerEnrollmentAttempt(
+            relay: client.relay, accountID: session.accountId,
+            request: try RelayAdmissionRequest(relay: client.relay, accountID: session.accountId, signer: signingKey),
+            signingKey: signingKey
+        )
+    }
+
+    func beginNativeEnrollment(origin: String, deviceName: String = UIDevice.current.name) async throws -> NativeCompanionEnrollment {
+        let (client, session) = try await signInToWorker(origin: origin, deviceName: deviceName)
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let agreementKey = P256.KeyAgreement.PrivateKey()
+        let rendezvous = try CloudflareApprovalRendezvous(relay: client, applicant: session,
+            signingKey: signingKey, agreementKey: agreementKey)
+        try await rendezvous.publishApplicant()
+        return NativeCompanionEnrollment(
+            account: NativeCompanionAccount(relay: client.relay, accountID: session.accountId),
+            rendezvous: rendezvous, signingKey: signingKey, agreementKey: agreementKey
+        )
+    }
+
+    func finishNativeEnrollment(_ attempt: NativeCompanionEnrollment) async throws {
+        let approved = try await attempt.rendezvous.authenticate()
+        let binding = try await attempt.rendezvous.completeAsApplicant(secrets: secrets)
+        guard binding.anchor == approved.accountAnchor, let serverEndpointID = await attempt.rendezvous.preparedServerEndpointID
+        else { throw RemoteError.wrongPeer }
+        nativeAccounts = try await nativeAccountCatalog.save(.init(account: attempt.account, binding: binding,
+            endpointPrivateKey: attempt.signingKey.rawRepresentation,
+            directoryPrivateKey: attempt.agreementKey.rawRepresentation, serverEndpointID: serverEndpointID))
+    }
+
+    func removeNativeAccount(_ account: NativeCompanionAccount) async {
+        do { nativeAccounts = try await nativeAccountCatalog.remove(account) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    func discoverNativeServers(for account: NativeCompanionAccount) async throws -> [NativeCompanionServer] {
+        guard let record = try await nativeAccountCatalog.records().first(where: { $0.account == account }) else {
+            throw RemoteError.authenticationRequired
+        }
+        let routeAccount = try CloudflareRelayAccount(id: account.accountID, anchor: record.binding.anchor)
+        let membership = try EnrollmentMembershipStore(secrets: secrets, binding: record.binding,
+            pinnedAnchor: routeAccount.anchor)
+        let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: record.endpointPrivateKey)
+        guard try await membership.approvedClients().contains(EnrollmentSigningIdentity(signingKey.publicKey)) else {
+            throw RemoteError.wrongPeer
+        }
+        let localKey = try CloudflareRelayEndpointKey(rawRepresentation: record.endpointPrivateKey)
+        let client = CloudflareRelayClient(relay: account.relay)
+        do {
+            _ = try await client.connectTicket(account: routeAccount, key: localKey)
+        } catch RemoteError.server(let status) where status == 401 || status == 403 {
+            throw RemoteError.authenticationRevoked
+        }
+        let servers = try await membership.servers()
+        guard let server = try servers.first(where: { candidate in
+            guard candidate.membership == .canonical, candidate.request.relayAccess else { return false }
+            return try candidate.request.server.id == record.serverEndpointID
+        }) else { throw RemoteError.wrongPeer }
+        return [NativeCompanionServer(id: record.serverEndpointID, name: server.request.name,
+            transport: try CloudflareRelayTerminal(client: client, account: routeAccount, localKey: localKey,
+                membership: membership, serverEndpointID: record.serverEndpointID))]
+    }
+
+    private func signInToWorker(origin: String, deviceName: String) async throws
+        -> (CloudflareRelayClient, CloudflareRelayClient.Session) {
         guard let url = URL(string: origin.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw RemoteError.invalidEndpoint
         }
@@ -525,12 +654,7 @@ final class CompanionServices {
         )
         let session = try await client.exchange(attempt: attempt, callback: callback)
         try Task.checkCancellation()
-        let signingKey = Curve25519.Signing.PrivateKey()
-        return WorkerEnrollmentAttempt(
-            relay: relay, accountID: session.accountId,
-            request: try RelayAdmissionRequest(relay: relay, accountID: session.accountId, signer: signingKey),
-            signingKey: signingKey
-        )
+        return (client, session)
     }
 
     func finishWorkerEnrollment(_ attempt: WorkerEnrollmentAttempt, approvalCode: String) async throws -> SavedHostDescriptor {

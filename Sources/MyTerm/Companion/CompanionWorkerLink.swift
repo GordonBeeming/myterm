@@ -137,6 +137,28 @@ actor CompanionWorkerLinkStore {
                                                      agreement: key, operation: operation)
     }
 
+    func approveNativeDevice(
+        _ link: CompanionWorkerLink, client: CloudflareRelayClient, executable: URL,
+        requestID: String, code: EndpointApprovalCode, serverDirectory: URL
+    ) async throws {
+        guard link.relay == client.relay else { throw RemoteError.wrongPeer }
+        let partition = partition(relay: link.relay, accountID: link.accountID)
+        await waitForEnrollmentTurn(partition)
+        defer { finishEnrollmentTurn(partition) }
+        try Task.checkCancellation()
+        let account = try link.account
+        let authority = enrollmentAuthority(partition: partition, executable: executable)
+        let binding = try await authority.savedBinding(pinnedAnchor: account.anchor)
+        try await authority.requireReadyLocalRelayServer(at: serverDirectory, pinnedAnchor: account.anchor)
+        try await registerFounderDirectoryKey(link: link, authority: authority, binding: binding)
+        guard let saved = try load(relay: link.relay, accountID: link.accountID),
+              let agreement = try saved.directoryAgreementKey else { throw RemoteError.authenticationRequired }
+        let approval = try CloudflareApprovalRendezvous(relay: client, approver: account, rendezvousID: requestID,
+            code: code, signingKey: saved.approver, agreementKey: agreement)
+        _ = try await approval.authenticate()
+        try await approval.completeAsApprover(in: authority, localServerDirectory: serverDirectory)
+    }
+
     func publishRoutingRemovals(
         _ link: CompanionWorkerLink, client: CloudflareRelayClient, executable: URL
     ) async throws {
