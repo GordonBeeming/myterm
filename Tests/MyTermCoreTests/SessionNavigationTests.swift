@@ -70,6 +70,37 @@ final class SessionNavigationTests: XCTestCase {
         XCTAssertEqual(rows.count, 3, "Reading clears attention, not the session's inbox row")
     }
 
+    func testReadingAFinishedRowDoesNotMoveIt() {
+        let ids = (finished: TabID(), question: TabID(), working: TabID())
+        func rows(finishedCook: AgentActivity?) -> [TabID] {
+            let tabs = [
+                RemoteTabProjection(id: ids.working, title: "Working", kind: .terminal, terminalSessionID: nil,
+                    agentActivity: .working, agentActivityDate: Date(timeIntervalSince1970: 5), agentStatus: .working),
+                RemoteTabProjection(id: ids.question, title: "Question", kind: .terminal, terminalSessionID: nil,
+                    agentActivity: .awaitingInput, agentActivityDate: Date(timeIntervalSince1970: 10),
+                    agentStatus: .awaitingInput),
+                RemoteTabProjection(id: ids.finished, title: "Finished", kind: .terminal, terminalSessionID: nil,
+                    agentActivity: finishedCook, agentActivityDate: Date(timeIntervalSince1970: 20),
+                    agentStatus: .finished),
+            ]
+            return SessionNavigationItem.items(in: projection(tabs)).map(\.id)
+        }
+        let unread = rows(finishedCook: .finished)
+        XCTAssertEqual(unread, [ids.finished, ids.question, ids.working])
+        XCTAssertEqual(rows(finishedCook: AgentActivity.finished.afterReading), unread,
+                       "Reading clears the cook, not the agent's status, so the row stays put")
+    }
+
+    func testGroupingUsesStatusAndLayoutNamesEachGroup() {
+        let working = RemoteTabProjection(id: TabID(), title: "W", kind: .terminal, terminalSessionID: nil,
+            agentActivity: .working, agentStatus: .working)
+        let done = RemoteTabProjection(id: TabID(), title: "D", kind: .terminal, terminalSessionID: nil,
+            agentActivity: nil, agentStatus: .finished)
+        let items = SessionNavigationItem.items(in: projection([working, done]))
+        XCTAssertEqual(SessionInboxSection.layout(of: items, grouped: true), [[working.id], [done.id]])
+        XCTAssertEqual(SessionInboxSection.layout(of: items, grouped: false), [[done.id, working.id]])
+    }
+
     func testOlderHostProjectionWithoutDateStillDecodes() throws {
         let source = tab("Old host", activity: .awaitingInput)
         let data = try JSONEncoder().encode(source)
