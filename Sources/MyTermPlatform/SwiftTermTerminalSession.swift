@@ -155,6 +155,46 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private enum RustStartup { case restore, reattach, replace }
     private var rustStartupRetry: RustStartup?
     public private(set) var rustRecovery: LocalRustWorkspaceRecovery?
+    /// Waits for the server to answer again after an attach failed because it was not there, then
+    /// reattaches. At most one per pane, and every other start of the pane cancels it first.
+    private var autoReattachTask: ReattachWait?
+    /// Ends the wait when the pane is released without a detach or terminate, so a forgotten pane
+    /// does not keep a probe running against the server.
+    private final class ReattachWait {
+        let task: Task<Void, Never>
+        init(_ task: Task<Void, Never>) { self.task = task }
+        deinit { task.cancel() }
+    }
+    /// A launch that failed before anything reached the server. Reattaching would find no such
+    /// shell and replace it without the startup command, so the launch itself is repeated.
+    private struct LaunchAwaitingServer {
+        let selection: LocalRustWorkspaceBackend.Selection
+        let launch: LocalRustTerminalConnection.WorkspaceLaunch
+        let startupFailure: TerminalSessionFailure?
+        let runInitialCommand: Bool
+    }
+    private var launchAwaitingServer: LaunchAwaitingServer?
+    /// The wait a close interrupted, and the saved shell it was for.
+    private var suspendedWait: (selection: LocalRustWorkspaceBackend.Selection, toleratingMissingServer: Bool)? {
+        didSet { rustRecovery?.isHeldByClose = suspendedWait != nil }
+    }
+    private var waitToleratesMissingServer = false
+    /// Whether the current new shell's launch has been written to a server. Once it has, the shell
+    /// may exist whatever happens to the reply, so only attaches follow. It is set for the whole
+    /// operation, not per attempt, and so survives the move into the shared wait.
+    private var launchSubmitted = false
+    /// Panes woken by the same probe would otherwise all attach in the same instant.
+    var maximumReattachJitter: Duration = .milliseconds(250)
+    private var lastAutomaticReattach: ContinuousClock.Instant?
+    /// How long a pane keeps retrying in place before it falls back to waiting for the server.
+    var rustAttachmentWindows: (resuming: Duration, other: Duration) = (.seconds(30), .seconds(8))
+    /// The least time between two automatic reattaches, so a server that answers but cannot yet
+    /// serve the pane is not retried in a tight loop. It doubles with each consecutive automatic
+    /// reattach, up to the maximum, and starts over once the pane attaches or the person acts.
+    var automaticReattachInterval: Duration = .seconds(1)
+    var maximumAutomaticReattachInterval: Duration = .seconds(30)
+    private var consecutiveAutomaticReattaches = 0
+    private var reattachGapSleep: Task<Void, Error>?
     private var rustConnection: LocalRustTerminalConnection?
     private var rustShellPID: pid_t?
     private var rustController: LocalRustTerminalConnection.Controller?
@@ -341,6 +381,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private func startNewProcess(runInitialCommand: Bool,
                                  replacingLostRustSession: (sessionID: UUID, clientID: UUID)? = nil) throws {
         guard !isRunning, persistentStartTask == nil else { return }
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        cancelAutomaticReattach()
+        #endif
         pendingStartDisposition = .attach
 
         didTerminate = false
@@ -507,6 +550,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                                      environment: [String: String], arguments: [String],
                                      startupFailure: TerminalSessionFailure?, runInitialCommand: Bool) throws {
         let selection = try pane.backend.recordLaunch(paneID: pane.paneID, replacing: previous)
+        launchSubmitted = false
         let launchEnvironment = Self.processEnvironmentValues(overrides: environment)
         let size = SessionHostGeometry.fit(columns: terminal.getTerminal().cols, rows: terminal.getTerminal().rows)
         let useCheckpoint = selection.route != nil || LocalRustWorkspaceBackend.usesCheckpointProtocol
@@ -520,8 +564,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                             runInitialCommand: runInitialCommand)
     }
 
-    private func startRustWorkspace(_ startup: RustStartup) throws {
+    private func startRustWorkspace(_ startup: RustStartup, singleAttempt: Bool = false) throws {
         guard let rustWorkspace else { return }
+        cancelAutomaticReattach()
         rustStartupRetry = nil
         switch startup {
         case .restore:
@@ -538,7 +583,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 throw LocalRustTerminalError.missingSession
             }
             startRustAttachment(selection: selection, restoresLostShell: true, rejoinsAgentWhenLost: true,
-                resuming: selection == rustSelection && rustAppliedSequence != nil && isRunning)
+                resuming: selection == rustSelection && rustAppliedSequence != nil && isRunning,
+                singleAttempt: singleAttempt)
         case .replace:
             let runsRestoreCommand = prepareRestartAfterLostShell()
             try startNewProcess(runInitialCommand: runsRestoreCommand)
@@ -694,7 +740,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         do { try sendProcessInput(Data((command + "\n").utf8)) }
         catch TerminalRemoteSessionError.notRunning,
               TerminalRemoteSessionError.inputTemporarilyUnavailable,
-              LocalRustTerminalError.backpressure {
+              LocalRustTerminalError.backpressure,
+              LocalRustTerminalError.inputQueueFull {
             // These errors happen before the input is queued. A later transport failure cannot
             // establish whether the shell received the command.
             let failure = TerminalSessionFailure(message: "The terminal could not accept the saved resume command.")
@@ -703,6 +750,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     private func attachLegacyWorkspaceHost(identifier: UUID, directory: URL) {
+        cancelAutomaticReattach()
         pendingStartDisposition = .attach
         rustRecovery?.action = nil
         terminal.setConnectionPending(true)
@@ -787,10 +835,19 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     public func performRustRecoveryAction() {
-        guard rustWorkspace != nil, let action = rustRecovery?.action, persistentStartTask == nil else { return }
+        // A close that is under way owns the pane until it succeeds or fails.
+        guard let rustWorkspace, let action = rustRecovery?.action, persistentStartTask == nil,
+              suspendedWait == nil else { return }
+        resetAutomaticReattachBackoff()
         do {
             switch action {
             case .reattach:
+                if autoReattachTask != nil {
+                    // The pane is already waiting for the server. Asking again means "try now", and
+                    // a second attach would race the one that wakes up.
+                    rustWorkspace.backend.nudgeServerProbe()
+                    return
+                }
                 try startRustWorkspace(.reattach)
             case .startNewShell:
                 try startRustWorkspace(.replace)
@@ -809,7 +866,15 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     public func waitForPendingRustWorkspaceStart() async {
         guard rustWorkspace != nil else { return }
-        while let task = persistentStartTask { await task.value }
+        // This is the close path's first step, ahead of its first request to the server. A pane
+        // that is about to be stopped must not also be waiting to start itself.
+        suspendAutomaticReattach()
+        // An attach that is still running can run out of its window into a wait of its own, so
+        // nothing is live only once the last of them has been suspended too.
+        while let task = persistentStartTask {
+            await task.value
+            suspendAutomaticReattach()
+        }
     }
 
     public var usesPreviousLocalServer: Bool {
@@ -935,8 +1000,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                                      launch: LocalRustTerminalConnection.WorkspaceLaunch? = nil,
                                      startupFailure: TerminalSessionFailure? = nil, runInitialCommand: Bool = false,
                                      restoresLostShell: Bool = false, rejoinsAgentWhenLost: Bool = false,
-                                     resuming: Bool = false) {
+                                     resuming: Bool = false, singleAttempt: Bool = false) {
         guard let rustWorkspace else { return }
+        cancelAutomaticReattach()
         pendingStartDisposition = .attach
         rustRecovery?.action = nil
         showRustConnectionPending(resuming: resuming)
@@ -978,7 +1044,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             }
             do {
                 let attached = try await openRustAttachment(
-                    selection: selection, on: rustWorkspace.backend, launch: launch, resuming: resuming)
+                    selection: selection, on: rustWorkspace.backend, launch: launch, resuming: resuming,
+                    singleAttempt: singleAttempt)
                 guard pendingStartDisposition == .attach else {
                     attached.connection.disconnect()
                     return
@@ -992,6 +1059,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 rustSelection = selection
                 isRunning = true
                 automaticReattachAttempted = false
+                resetAutomaticReattachBackoff()
                 startedServerForLostShell = false
                 let runNow = deferredRestoreRun
                 deferredRestoreRun = nil
@@ -1025,11 +1093,26 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 }
             } catch {
                 guard pendingStartDisposition == .attach else { return }
+                // The launch was withdrawn because its pane is being closed.
+                if error is CancellationError {
+                    if let launch, !launchSubmitted, rustWorkspace.backend.isStopping(paneID: rustWorkspace.paneID) {
+                        // If that close fails the pane is still here, and so is the launch it owes.
+                        launchAwaitingServer = LaunchAwaitingServer(
+                            selection: selection, launch: launch, startupFailure: startupFailure,
+                            runInitialCommand: runInitialCommand)
+                        suspendedWait = (selection, false)
+                    } else {
+                        launchAwaitingServer = nil
+                    }
+                    return
+                }
                 // A server still missing after the whole window may only be a delayed owner that has
                 // yet to restore this pane, so the pane offers to reattach rather than a new shell.
                 if resuming && Self.canRetryRustAttachment(error, resuming: true) {
                     rustRecovery?.action = .reattach
-                    let unavailable = LocalRustTerminalError.frontendUnavailable.localizedDescription
+                    let waiting = waitForServerThenReattach(toleratingMissingServer: true)
+                    let unavailable = waiting ? LocalRustTerminalError.serverWaitingMessage
+                        : LocalRustTerminalError.frontendUnavailable.localizedDescription
                     // The input warning is given when the pane comes back, if the gap was long enough.
                     onEvent?(.transportInterrupted(unavailable))
                     return
@@ -1054,10 +1137,11 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                         startedServerForLostShell = true
                         retryAfterServerStart = true
                         return
-                    } catch LocalRustTerminalError.restorePending {
-                        // Started, but not reachable yet. A replacement now could duplicate a shell
-                        // the server just restored, so the pane waits and can be reattached.
-                        rustAttachmentFailed(LocalRustTerminalError.restorePending)
+                    } catch let notReady where Self.canRetryRustAttachment(notReady) {
+                        // Started, but not answering yet (still restoring, or slow to open its
+                        // socket). A replacement now could duplicate a shell the server is about to
+                        // restore, so the pane keeps its saved shell and waits for the server.
+                        rustAttachmentFailed(notReady)
                         return
                     } catch {
                         Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
@@ -1073,9 +1157,28 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                         return
                     }
                 }
-                if pendingStartDisposition == .attach && !lostSavedShell { rustAttachmentFailed(error) }
+                if pendingStartDisposition == .attach && !lostSavedShell {
+                    if let launch, !launchSubmitted {
+                        launchAwaitingServer = LaunchAwaitingServer(
+                            selection: selection, launch: launch, startupFailure: startupFailure,
+                            runInitialCommand: runInitialCommand)
+                    }
+                    rustAttachmentFailed(error)
+                    // Only a wait carries the launch forward. A failure that needs the person drops it.
+                    if rustRecovery?.isWaitingForServer != true { launchAwaitingServer = nil }
+                }
             }
         }
+    }
+
+    /// False only for a confirmed withdrawal: the pane is closing or its saved shell is gone or
+    /// replaced. A selection that cannot be read says nothing about that, so it is an error the
+    /// pane reports rather than a quiet cancellation.
+    private func launchIsStillWanted(_ selection: LocalRustWorkspaceBackend.Selection,
+                                     on backend: LocalRustWorkspaceBackend) throws -> Bool {
+        guard pendingStartDisposition == .attach, let workspace = rustWorkspace,
+              !backend.isStopping(paneID: workspace.paneID) else { return false }
+        return try backend.selection(paneID: workspace.paneID) == selection
     }
 
     private func isRestoreShellGone(_ selection: LocalRustWorkspaceBackend.Selection,
@@ -1106,11 +1209,17 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     private func openRustAttachment(selection: LocalRustWorkspaceBackend.Selection, on backend: LocalRustWorkspaceBackend,
                                     launch: LocalRustTerminalConnection.WorkspaceLaunch?,
-                                    resuming: Bool) async throws -> RustAttachment {
+                                    resuming: Bool, singleAttempt: Bool) async throws -> RustAttachment {
         let replay = selection.route != nil
         var checkpoint = replay || LocalRustWorkspaceBackend.usesCheckpointProtocol
         var triedLegacyFallback = false
-        let deadline = ContinuousClock.now.advanced(by: resuming ? .seconds(30) : .seconds(8))
+        // A pane woken by the shared probe makes one attempt. If the server is up but not ready, the
+        // pane's own backoff paces the next one, so thirty panes do not each retry on their own.
+        let window = resuming ? rustAttachmentWindows.resuming : rustAttachmentWindows.other
+        // The window decides whether a failed attempt is tried again. Finishing a replay that did
+        // start needs its full time either way.
+        let replayDeadline = ContinuousClock.now.advanced(by: window)
+        let retryDeadline = singleAttempt ? ContinuousClock.now : replayDeadline
         var delay: Duration = .milliseconds(50)
         var pendingLaunch = launch
         while pendingStartDisposition == .attach {
@@ -1125,6 +1234,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 let attemptedLaunch = pendingLaunch
                 let cursor = resuming ? rustAppliedSequence : nil
                 if resuming && cursor == nil { throw LocalRustTerminalError.replayGap }
+                if attemptedLaunch != nil {
+                    // The connection and negotiation above suspended, and a close can have removed the
+                    // saved shell meanwhile. Nothing may start a shell it can no longer find.
+                    guard try launchIsStillWanted(selection, on: backend) else { throw CancellationError() }
+                    launchSubmitted = true
+                }
                 try connection.beginWorkspace(sessionID: selection.sessionID, clientID: selection.clientID,
                     launch: attemptedLaunch, checkpoint: checkpoint, replay: replay, resumingAfter: cursor)
 
@@ -1134,7 +1249,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 let attachment = try await connection.workspaceAttachment(resuming: resuming)
                 if resuming {
                     guard attachment.shellPID == rustShellPID else { throw LocalRustTerminalError.replayGap }
-                    try await applyRustReplay(from: connection, before: deadline)
+                    try await applyRustReplay(from: connection, before: replayDeadline)
                 } else if replay && attachment.checkpoint == nil {
                     throw LocalRustTerminalError.incompatibleReplay
                 }
@@ -1147,7 +1262,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 checkpoint.toggle()
             } catch {
                 opened?.disconnect()
-                guard replay, pendingStartDisposition == .attach, ContinuousClock.now < deadline,
+                // A service that is only slow to open its socket was sent nothing, so even a launch
+                // can be repeated. Anything else is retried only where a saved shell can be rejoined.
+                guard replay || Self.isServiceNotListening(error), pendingStartDisposition == .attach,
+                      ContinuousClock.now < retryDeadline,
                       Self.canRetryRustAttachment(error, resuming: resuming) else { throw error }
                 try await Task.sleep(for: delay)
                 delay = min(.milliseconds(500), delay * 2)
@@ -1168,12 +1286,173 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     private static func canRetryRustAttachment(_ error: Error) -> Bool {
         switch error {
         case LocalRustTerminalError.disconnected, LocalRustTerminalError.frontendUnavailable,
-             LocalRustTerminalError.restorePending,
+             LocalRustTerminalError.restorePending, LocalRustTerminalError.serviceNotListening,
              SessionHostError.disconnected:
             return true
         default:
             return false
         }
+    }
+
+    private static func isServiceNotListening(_ error: Error) -> Bool {
+        if case LocalRustTerminalError.serviceNotListening = error { return true }
+        return false
+    }
+
+    /// Only a reattach to a shell this app already owns runs by itself. Replacing a shell, or taking
+    /// control from another client, stays a decision for the person.
+    /// Returns whether the pane is now waiting, so its notice can say so.
+    @discardableResult
+    private func waitForServerThenReattach(toleratingMissingServer: Bool) -> Bool {
+        guard let workspace = rustWorkspace, pendingStartDisposition == .attach else { return false }
+        if autoReattachTask != nil { return true }
+        let route: LocalRustWorkspaceBackend.HandoffRoute?
+        let waitedSelection: LocalRustWorkspaceBackend.Selection
+        do {
+            guard let selection = try workspace.backend.selection(paneID: workspace.paneID) else { return false }
+            route = selection.route
+            waitedSelection = selection
+        } catch {
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                .trace("The saved shell could not be read to wait for its server: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+        rustRecovery?.isWaitingForServer = true
+        waitToleratesMissingServer = toleratingMissingServer
+        let backend = workspace.backend
+        autoReattachTask = ReattachWait(Task { @MainActor [weak self] in
+            do {
+                try await backend.waitUntilServerReachable(route: route, toleratingMissingServer: toleratingMissingServer)
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.waitForServerEnded(with: error)
+                return
+            }
+            // The pause is slept without holding the pane, so releasing it during the pause ends it.
+            guard let pause = self?.pauseBeforeAutomaticReattach() else { return }
+            if pause > .zero {
+                let sleep = Task { try await Task.sleep(for: pause) }
+                self?.reattachGapSleep = sleep
+                _ = await withTaskCancellationHandler { await sleep.result } onCancel: { sleep.cancel() }
+            }
+            guard !Task.isCancelled else { return }
+            self?.reattachAfterServerReturned(expecting: waitedSelection)
+        })
+        return true
+    }
+
+    private func resetAutomaticReattachBackoff() {
+        consecutiveAutomaticReattaches = 0
+        lastAutomaticReattach = nil
+        // A person asking to reconnect now should not sit out a pause that was meant for a loop.
+        reattachGapSleep?.cancel()
+    }
+
+    /// Stops waiting for a close that is about to start, keeping what a failed close needs to carry on.
+    private func suspendAutomaticReattach() {
+        guard autoReattachTask != nil, let workspace = rustWorkspace else { return }
+        let selection: LocalRustWorkspaceBackend.Selection?
+        do { selection = try workspace.backend.selection(paneID: workspace.paneID) }
+        catch {
+            // Without the saved shell there is nothing a failed close could safely resume.
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                .trace("The saved shell could not be read to suspend waiting: \(error.localizedDescription, privacy: .public)")
+            cancelAutomaticReattach()
+            return
+        }
+        guard let selection else { cancelAutomaticReattach(); return }
+        let launch = launchAwaitingServer
+        autoReattachTask?.task.cancel()
+        autoReattachTask = nil
+        reattachGapSleep?.cancel()
+        rustRecovery?.isWaitingForServer = false
+        launchAwaitingServer = launch
+        suspendedWait = (selection, waitToleratesMissingServer)
+    }
+
+    /// The close failed and the pane is still there. If its saved shell is as it was, the wait the
+    /// close interrupted carries on, with the same pending launch.
+    public func resumeAutomaticRecoveryAfterFailedStop() {
+        guard let (selection, tolerates) = suspendedWait, let workspace = rustWorkspace else { return }
+        suspendedWait = nil
+        do {
+            guard try workspace.backend.selection(paneID: workspace.paneID) == selection else {
+                launchAwaitingServer = nil
+                return
+            }
+        } catch {
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                .trace("The saved shell could not be read to resume waiting: \(error.localizedDescription, privacy: .public)")
+            launchAwaitingServer = nil
+            return
+        }
+        waitForServerThenReattach(toleratingMissingServer: tolerates)
+    }
+
+    private func cancelAutomaticReattach() {
+        suspendedWait = nil
+        autoReattachTask?.task.cancel()
+        autoReattachTask = nil
+        reattachGapSleep?.cancel()
+        launchAwaitingServer = nil
+        rustRecovery?.isWaitingForServer = false
+    }
+
+    private func waitForServerEnded(with error: Error) {
+        guard !Task.isCancelled, pendingStartDisposition == .attach else { return }
+        autoReattachTask = nil
+        rustRecovery?.isWaitingForServer = false
+        rustAttachmentFailed(error)
+    }
+
+    /// How long to hold off after the server answers: a random spread so panes woken together do
+    /// not attach in the same instant, plus whatever is left of this pane's backoff.
+    private func pauseBeforeAutomaticReattach() -> Duration {
+        var pause = Duration.zero
+        if maximumReattachJitter > .zero {
+            let parts = maximumReattachJitter.components
+            let nanoseconds = parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000
+            pause += .nanoseconds(Int64.random(in: 0...nanoseconds))
+        }
+        if let last = lastAutomaticReattach {
+            var gap = automaticReattachInterval
+            for _ in 1..<max(1, consecutiveAutomaticReattaches) where gap < maximumAutomaticReattachInterval { gap *= 2 }
+            let remaining = min(gap, maximumAutomaticReattachInterval) - (ContinuousClock.now - last)
+            if remaining > .zero { pause += remaining }
+        }
+        return pause
+    }
+
+    /// `expecting` is the saved shell the wait began for. If the pane was closed or its shell
+    /// replaced while it waited, nothing is started on its behalf.
+    private func reattachAfterServerReturned(expecting waited: LocalRustWorkspaceBackend.Selection) {
+        autoReattachTask = nil
+        rustRecovery?.isWaitingForServer = false
+        guard pendingStartDisposition == .attach, persistentStartTask == nil, let workspace = rustWorkspace else {
+            launchAwaitingServer = nil
+            return
+        }
+        do {
+            guard try workspace.backend.selection(paneID: workspace.paneID) == waited else {
+                launchAwaitingServer = nil
+                return
+            }
+        } catch {
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                .trace("The saved shell could not be checked before reconnecting: \(error.localizedDescription, privacy: .public)")
+            launchAwaitingServer = nil
+            return
+        }
+        lastAutomaticReattach = ContinuousClock.now
+        consecutiveAutomaticReattaches += 1
+        if let pending = launchAwaitingServer {
+            startRustAttachment(selection: pending.selection, launch: pending.launch,
+                                startupFailure: pending.startupFailure, runInitialCommand: pending.runInitialCommand,
+                                singleAttempt: true)
+            return
+        }
+        do { try startRustWorkspace(.reattach, singleAttempt: true) } catch { rustAttachmentFailed(error) }
     }
 
     private func importRustAttachment(_ attachment: LocalRustTerminalConnection.WorkspaceAttachment,
@@ -1246,7 +1525,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         // The pane's own notice waits out a quick restart, so it is told once, as the outage
         // starts, and decides for itself whether the pane stays away long enough to show it.
         if rustReconnectGap.dropped() {
-            onEvent?(.transportInterrupted(LocalRustTerminalError.frontendUnavailable.localizedDescription))
+            // The attach that follows waits for the server on its own once its window passes.
+            onEvent?(.transportInterrupted(LocalRustTerminalError.serverWaitingMessage))
         }
         rustConnection = nil
         rustReadTask = nil
@@ -1364,6 +1644,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         let uncertainInput = rustInputDeliveryUncertain
             && rustReconnectGap.isNoticeable(grace: reconnectNoticeGrace, whenNeverDropped: true)
         closeRustAttachment()
+        var waiting = false
         switch error {
         case LocalRustTerminalError.missingServer, LocalRustTerminalError.missingSession:
             rustRecovery?.action = .startNewShell
@@ -1373,8 +1654,18 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             return
         default:
             rustRecovery?.action = .reattach
+            if Self.canRetryRustAttachment(error, resuming: false) {
+                waiting = waitForServerThenReattach(toleratingMissingServer: false)
+            }
         }
-        let message = uncertainInput ? error.localizedDescription + " " + Self.uncertainRustInputMessage : error.localizedDescription
+        let description = waiting ? LocalRustTerminalError.serverWaitingMessage : error.localizedDescription
+        let message = uncertainInput ? description + " " + Self.uncertainRustInputMessage : description
+        if waiting {
+            // The pane is not ended: reporting a failure would leave a banner that only a dismissal
+            // clears and tell Companion the session is over. An interruption clears on attach.
+            onEvent?(.transportInterrupted(message))
+            return
+        }
         onEvent?(.failed(TerminalSessionFailure(message: message)))
     }
 
@@ -1685,6 +1976,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     public func terminate() {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        cancelAutomaticReattach()
+        #endif
         if persistentStartTask != nil {
             pendingStartDisposition = .stop
             terminal.setConnectionPending(false)
@@ -1728,6 +2022,9 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     public func detach() {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        cancelAutomaticReattach()
+        #endif
         if persistentStartTask != nil {
             if pendingStartDisposition != .stop { pendingStartDisposition = .detach }
             terminal.setConnectionPending(false)
@@ -1788,7 +2085,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if rustWorkspace != nil {
             guard rustMaySendInput, let rustConnection else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
-            guard rustConnection.sendInput([UInt8](bytes)[...]) else { throw LocalRustTerminalError.backpressure }
+            guard rustConnection.sendInput([UInt8](bytes)[...]) else { throw LocalRustTerminalError.inputQueueFull }
             if let submissionTime { lastTerminalSubmission = (terminalInputRevision, submissionTime) }
             return
         }

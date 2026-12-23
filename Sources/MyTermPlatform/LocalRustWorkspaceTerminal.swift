@@ -84,13 +84,20 @@ public final class LocalRustWorkspaceRecovery {
     }
 
     public internal(set) var action: Action?
+
+    /// True while the pane is waiting for the server to answer again so it can reattach by itself.
+    public internal(set) var isWaitingForServer = false
+
+    /// True while a close that has not yet finished holds this pane's recovery, so asking to
+    /// reconnect would be refused.
+    public internal(set) var isHeldByClose = false
 }
 
 @MainActor
 final class LocalRustWorkspaceBackend {
     typealias Connect = @Sendable (_ starting: Bool) async throws -> LocalRustTerminalConnection
 
-    enum HandoffRoute: Codable, Equatable, Sendable {
+    enum HandoffRoute: Codable, Equatable, Hashable, Sendable {
         case bundled
         case selected(String)
     }
@@ -141,8 +148,155 @@ final class LocalRustWorkspaceBackend {
 
     func connect(_ selection: Selection, starting: Bool) async throws -> LocalRustTerminalConnection {
         let connection = try await connectToRoute(selection.route, starting)
+        serverAnswered(route: selection.route)
         drainPendingStopsSoon()
         return connection
+    }
+
+    // MARK: Waiting for the server
+
+    /// First pause between probes of a server that is not answering, doubling up to the maximum.
+    /// Settable so tests do not wait in real time.
+    var initialProbeDelay: Duration = .milliseconds(500)
+    var maximumProbeDelay: Duration = .seconds(10)
+
+    private struct Waiter {
+        let continuation: CheckedContinuation<Void, Error>
+        /// A pane that was connected sees a restarting server as briefly missing, not as never there.
+        let toleratesMissingServer: Bool
+    }
+
+    /// One per server route, however many panes wait on it: thirty panes must not mean thirty
+    /// launchd lookups a tick.
+    private final class Probe {
+        var waiters = [UUID: Waiter]()
+        var task: Task<Void, Never>?
+        var sleep: Task<Void, Error>?
+    }
+
+    private var probes = [HandoffRoute?: Probe]()
+
+    var waitingCallerCount: Int { probes.values.reduce(0) { $0 + $1.waiters.count } }
+
+    /// True once a probe has failed and is pausing before its next attempt, which is the moment a
+    /// nudge has something to cut short.
+    var isProbeSleeping: Bool { probes.values.contains { $0.sleep != nil } }
+
+    func waitUntilServerReachable(toleratingMissingServer: Bool = false) async throws {
+        try await waitUntilServerReachable(route: newRoute, toleratingMissingServer: toleratingMissingServer)
+    }
+
+    /// Returns once the server answers a connection, however long that takes. Cancelling the caller
+    /// stops its wait, and the last one out stops the probe. A server that refuses this app, or
+    /// cannot replay, will not change by waiting: that ends the wait and is thrown, so the pane
+    /// falls back to asking the person.
+    func waitUntilServerReachable(route: HandoffRoute?, toleratingMissingServer: Bool = false) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let probe = probes[route] ?? Probe()
+                probe.waiters[id] = Waiter(continuation: continuation, toleratesMissingServer: toleratingMissingServer)
+                if probes[route] == nil {
+                    probes[route] = probe
+                    probe.task = Task { @MainActor [self, probe] in await runProbe(route: route, probe: probe) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [self] in cancelWaiter(id, route: route) }
+        }
+    }
+
+    /// Makes the next probe attempt now instead of when the current pause ends.
+    func nudgeServerProbe() {
+        for probe in probes.values { probe.sleep?.cancel() }
+    }
+
+    /// `probe` is this run's own entry. A run that was cancelled while its connection was in flight
+    /// finishes later, and by then the route may belong to a newer probe it must not touch.
+    private func runProbe(route: HandoffRoute?, probe: Probe) async {
+        var delay = initialProbeDelay
+        while probes[route] === probe, !probe.waiters.isEmpty, !Task.isCancelled {
+            do {
+                let connection = try await connectToRoute(route, false)
+                connection.disconnect()
+                guard probes[route] === probe else { return }
+                serverAnswered(route: route)
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard probes[route] === probe else { return }
+                switch error {
+                case LocalRustTerminalError.server, LocalRustTerminalError.incompatibleReplay,
+                     SessionHostError.untrustedHost, SessionHostError.untrustedController,
+                     SessionHostError.insecureDirectory, SessionHostError.incompatibleVersion,
+                     SessionHostError.invalidPath:
+                    // Signing, ownership and protocol failures are permanent. Waiting would only
+                    // promise a reconnect that cannot happen, so the pane has to say why.
+                    endWait(route: route, throwing: error)
+                    return
+                case LocalRustTerminalError.missingServer:
+                    // No server is registered, which waiting will not change. The pane's own attach
+                    // already knows what to do about that (start the server, or replace a lost
+                    // shell), so it is woken to run it. A pane that was connected sees this as a
+                    // restart in progress and keeps waiting.
+                    wakeWaiters(route: route) { !$0.toleratesMissingServer }
+                default:
+                    break
+                }
+                Logger(subsystem: "com.gordonbeeming.myterm", category: "terminal-continuity")
+                    .trace("The terminal server is not answering yet: \(error.localizedDescription, privacy: .public)")
+            }
+            guard probes[route] === probe, !probe.waiters.isEmpty else { return }
+            // Nudging cancels only this pause. The attempt that follows is the answer to the nudge.
+            let pause = delay
+            let sleep = Task { try await Task.sleep(for: pause) }
+            probe.sleep = sleep
+            _ = await sleep.result
+            if probes[route] === probe { probe.sleep = nil }
+            delay = min(maximumProbeDelay, delay * 2)
+        }
+    }
+
+    /// A working connection settles every wait on that route, whether it was the probe's or a pane's.
+    private func serverAnswered(route: HandoffRoute?) {
+        guard let probe = probes.removeValue(forKey: route) else { return }
+        probe.task?.cancel()
+        probe.sleep?.cancel()
+        for waiter in probe.waiters.values { waiter.continuation.resume() }
+    }
+
+    private func endWait(route: HandoffRoute?, throwing error: Error) {
+        guard let probe = probes.removeValue(forKey: route) else { return }
+        probe.task?.cancel()
+        probe.sleep?.cancel()
+        for waiter in probe.waiters.values { waiter.continuation.resume(throwing: error) }
+    }
+
+    /// Resumes the waiters the filter picks, and stops the probe if nobody is left.
+    private func wakeWaiters(route: HandoffRoute?, where picked: (Waiter) -> Bool) {
+        guard let probe = probes[route] else { return }
+        for (id, waiter) in probe.waiters where picked(waiter) {
+            probe.waiters[id] = nil
+            waiter.continuation.resume()
+        }
+        if probe.waiters.isEmpty { stopProbe(route: route) }
+    }
+
+    private func cancelWaiter(_ id: UUID, route: HandoffRoute?) {
+        guard let probe = probes[route], let waiter = probe.waiters.removeValue(forKey: id) else { return }
+        waiter.continuation.resume(throwing: CancellationError())
+        if probe.waiters.isEmpty { stopProbe(route: route) }
+    }
+
+    private func stopProbe(route: HandoffRoute?) {
+        guard let probe = probes.removeValue(forKey: route) else { return }
+        probe.task?.cancel()
+        probe.sleep?.cancel()
     }
 
     /// Any working connection is a chance to finish a stop that had to wait for the server.
@@ -280,8 +434,16 @@ final class LocalRustWorkspaceBackend {
             runNow: runNow, revision: revision, rearm: rearm)
     }
 
+    /// Panes whose close or stop is under way. A launch that would otherwise begin for one of them
+    /// must not, since the stop may already have decided there is nothing to stop.
+    private var stoppingPaneIDs = Set<UUID>()
+
+    func isStopping(paneID: UUID) -> Bool { stoppingPaneIDs.contains(paneID) }
+
     func stopExisting(paneID: UUID, observed: LocalRustTerminalConnection.Controller? = nil,
                       beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
+        stoppingPaneIDs.insert(paneID)
+        defer { stoppingPaneIDs.remove(paneID) }
         guard let selection = try selection(paneID: paneID) else { return }
         do {
             do {

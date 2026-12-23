@@ -309,9 +309,11 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         )) as? SwiftTermTerminalSession)
         let failed = expectation(description: "frontend outage is presented as retryable")
         session.onEvent = { event in
-            if case .failed(let failure) = event,
-               failure.localizedDescription == LocalRustTerminalError.frontendUnavailable.localizedDescription {
+            if case .transportInterrupted(let message) = event, message == LocalRustTerminalError.serverWaitingMessage {
                 failed.fulfill()
+            }
+            if case .failed(let failure) = event, failure.localizedDescription == LocalRustTerminalError.serverWaitingMessage {
+                XCTFail("A pane that waits for its server is not a failed session")
             }
         }
 
@@ -507,11 +509,13 @@ final class PersistentTerminalRuntimeTests: XCTestCase {
         let unavailable = expectation(description: "the outage leaves the pane to reattach")
         let relaunched = expectation(description: "the lost shell is replaced without a click")
         session.onEvent = { event in
-            guard case .failed(let failure) = event else { return }
-            if failure.localizedDescription == LocalRustTerminalError.frontendUnavailable.localizedDescription {
+            switch event {
+            case .transportInterrupted(let message) where message == LocalRustTerminalError.serverWaitingMessage:
                 unavailable.fulfill()
-            } else if failure.localizedDescription == "Test reached the new-shell launch" {
+            case .failed(let failure) where failure.localizedDescription == "Test reached the new-shell launch":
                 relaunched.fulfill()
+            default:
+                break
             }
         }
         try session.start()
