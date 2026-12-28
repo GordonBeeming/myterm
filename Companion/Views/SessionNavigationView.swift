@@ -76,6 +76,8 @@ struct CompanionSessionNavigationView: View {
                 }
             }
         }
+        // Rows slide to their new place, so the user can see what moved.
+        .animation(.snappy, value: inbox ? SessionInboxSection.layout(of: items, grouped: groupsByStatus) : [])
         .accessibilityIdentifier(inbox ? "session-inbox" : "session-quick-jump")
     }
 

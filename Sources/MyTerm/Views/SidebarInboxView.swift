@@ -37,6 +37,8 @@ struct SidebarInboxView: View {
             }
         }
         .listStyle(.sidebar)
+        // Rows slide to their new place, so the user can see what moved.
+        .animation(.snappy, value: SessionInboxSection.layout(of: items, grouped: groupsByStatus))
         .accessibilityIdentifier("sidebar-session-inbox")
     }
 

@@ -114,6 +114,9 @@ final class AppModel {
     /// Tabs whose last state an OSC 7501 report filed before any hook said the same. The hook
     /// that follows still records its session, but files no second notification.
     var agentActivityFiledByStatus: Set<TabID> = []
+    /// The state each tab's agent last reported, which reading leaves alone. The inbox orders rows
+    /// by it. Runtime only.
+    var agentStatus: [TabID: AgentActivity] = [:]
     /// When each tab's agent last changed state. Runtime only.
     var agentLastChangeDates: [TabID: Date] = [:]
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
