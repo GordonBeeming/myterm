@@ -16,7 +16,7 @@ struct PermissionsSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             Group {
-                Text("Permissions apply to every pane. Accessibility, Screen recording and Automation are granted to the MyTerm server that runs your shells, and macOS prompts when you request access here or a program asks for it.")
+                Text("Permissions apply to every pane. Accessibility, Screen recording and Automation are granted to the MyTerm server that runs your shells. macOS may require you to approve access in System Settings.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
             }

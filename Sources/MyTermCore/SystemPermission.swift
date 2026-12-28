@@ -124,6 +124,14 @@ public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    // Only distribution builds ship the server as an app bundle. System Settings
+    // lists the standalone server by executable name in development and rehearsal.
+    #if MYTERM_PRODUCTION && !MYTERM_RUST_RELEASE_REHEARSAL
+    private static let serverName = "MyTerm Server"
+    #else
+    private static let serverName = "myterm-server"
+    #endif
+
     public var detail: String {
         switch self {
         case .microphone:
@@ -161,7 +169,13 @@ public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
         case .automation:
             "Scripts that control other apps with osascript. MyTerm checks System Events here; other apps ask on first use."
         case .accessibility:
-            "Tools that read or drive other apps' windows and controls."
+            if #available(macOS 27.3, *) {
+                "To control other apps’ windows, click + in System & App Protection Override and select \(Self.serverName) under Recently Requested."
+            } else if #available(macOS 27, *) {
+                "To control other apps’ windows, allow \(Self.serverName) under Device Control and Data Access."
+            } else {
+                "To control other apps’ windows, enable \(Self.serverName) under Accessibility in System Settings."
+            }
         case .screenRecording:
             "Screenshot and screen capture tools."
         case .inputMonitoring:

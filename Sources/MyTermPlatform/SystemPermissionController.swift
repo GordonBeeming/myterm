@@ -72,6 +72,12 @@ public final class SystemPermissionController {
             probeResults[permission] = result
         }
         statuses[permission] = result
+
+        // macOS can silently suppress the Accessibility alert. Ask as the server first
+        // so it appears in recent requests, then take the user to the actual grant.
+        if permission == .accessibility, result == .notGranted {
+            provider.openSystemSettings(for: permission)
+        }
     }
 
     public func openSystemSettings(for permission: SystemPermission) {
