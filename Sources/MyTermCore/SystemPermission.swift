@@ -124,6 +124,19 @@ public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// The owner may outlive the client that launched it. The status reply tells us
+    /// neither its bundle layout nor when macOS will list a pending request.
+    public func detail(for status: SystemPermissionStatus) -> String {
+        guard self == .accessibility, status == .notGranted else { return detail }
+        if #available(macOS 27.3, *) {
+            return "To control other apps’ windows, choose Request access. In System & App Protection Override, click + and check Recently Requested for MyTerm Server or myterm-server. If neither appears, retry the request."
+        }
+        if #available(macOS 27, *) {
+            return "To control other apps’ windows, allow MyTerm Server or myterm-server under Device Control and Data Access."
+        }
+        return "To control other apps’ windows, enable MyTerm Server or myterm-server under Accessibility in System Settings."
+    }
+
     public var detail: String {
         switch self {
         case .microphone:
@@ -161,7 +174,7 @@ public enum SystemPermission: String, CaseIterable, Identifiable, Sendable {
         case .automation:
             "Scripts that control other apps with osascript. MyTerm checks System Events here; other apps ask on first use."
         case .accessibility:
-            "Tools that read or drive other apps' windows and controls."
+            "Tools that read or control other apps’ windows."
         case .screenRecording:
             "Screenshot and screen capture tools."
         case .inputMonitoring:

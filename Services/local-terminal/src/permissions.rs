@@ -1,8 +1,8 @@
 //! Privacy grants as the session owner sees them.
 //!
 //! macOS attributes a shell's privacy requests to the signed bundle that launched the server,
-//! not to the MyTerm app a person clicks in. Answering from this process (and asking from a
-//! child of it) is the only way to report what a shell will actually get.
+//! not to the MyTerm app a person clicks in. Answering from this process (and requesting from
+//! it or its children) is the only way to report what a shell will actually get.
 
 use std::io;
 use std::process::{Child, Command, Stdio};
@@ -117,7 +117,7 @@ static CHECKS: Slots = Slots::new();
 static REQUESTS: Slots = Slots::new();
 
 /// How long a status check may take before it reports `Unknown`.
-pub(crate) const CHECK_DEADLINE: Duration = Duration::from_millis(750);
+const CHECK_DEADLINE: Duration = Duration::from_millis(750);
 
 /// A status check running off the owner's event loop. The loop starts it, keeps servicing
 /// terminals, and asks `poll` on each pass until the worker answers or the deadline passes.
@@ -129,12 +129,27 @@ pub(crate) struct PendingCheck {
 }
 
 impl PendingCheck {
-    /// Read the current state without ever prompting.
-    pub(crate) fn start(permission: u8, deadline: Duration) -> Self {
-        Self::start_with(permission, deadline, platform::check)
+    pub(crate) fn start(request: Request) -> io::Result<Self> {
+        // The Accessibility prompt is asynchronous. Submit it from the long-lived owner
+        // before replying so Settings cannot race a helper that has yet to start.
+        // Blocking prompts still need a separate process until the user answers.
+        if request.request && request.permission == ACCESSIBILITY {
+            return Ok(Self::accessibility_request(platform::prompt_accessibility));
+        }
+        if request.request {
+            begin_request(request.permission)?;
+        }
+        Ok(Self::start_with(&CHECKS, request.permission, CHECK_DEADLINE, platform::check))
+    }
+
+    fn accessibility_request(prompt: impl FnOnce() -> State + Send + 'static) -> Self {
+        // A refresh may already hold CHECKS. Give an explicit click its own slot
+        // and time to contact the system prompt service.
+        Self::start_with(&REQUESTS, ACCESSIBILITY, Duration::from_secs(2), move |_| prompt())
     }
 
     fn start_with(
+        slots: &'static Slots,
         permission: u8,
         deadline: Duration,
         read: impl FnOnce(u8) -> State + Send + 'static,
@@ -144,7 +159,7 @@ impl PendingCheck {
             deadline: Instant::now() + deadline,
             answer: None,
         };
-        let Some(slot) = CHECKS.claim(permission) else {
+        let Some(slot) = slots.claim(permission) else {
             return pending;
         };
         let (reply, answer) = mpsc::channel();
@@ -186,7 +201,7 @@ impl PendingCheck {
 /// serving terminals meanwhile. A child inherits the same responsible process, so macOS shows
 /// the same bundle identity a shell would get. A request already waiting on the person is not
 /// repeated.
-pub(crate) fn begin_request(permission: u8) -> io::Result<()> {
+fn begin_request(permission: u8) -> io::Result<()> {
     let name = flag(permission).ok_or_else(|| io::Error::other("Invalid permission request"))?;
     begin_request_with(permission, || {
         Command::new(std::env::current_exe()?)
@@ -319,7 +334,9 @@ mod platform {
 
     pub(super) fn request(permission: u8) {
         match permission {
-            ACCESSIBILITY => prompt_accessibility(),
+            ACCESSIBILITY => {
+                prompt_accessibility();
+            }
             SCREEN_RECORDING => {
                 // SAFETY: No arguments; macOS shows its own prompt.
                 let _ = unsafe { CGRequestScreenCaptureAccess() };
@@ -339,7 +356,7 @@ mod platform {
         }
     }
 
-    fn prompt_accessibility() {
+    pub(super) fn prompt_accessibility() -> State {
         // SAFETY: The key and value are immortal CoreFoundation constants and the standard type
         // callbacks retain them, so the dictionary stays valid until it is released below.
         unsafe {
@@ -354,10 +371,11 @@ mod platform {
                 &kCFTypeDictionaryValueCallBacks,
             );
             if options.is_null() {
-                return;
+                return State::Unknown;
             }
-            let _ = AXIsProcessTrustedWithOptions(options);
+            let trusted = AXIsProcessTrustedWithOptions(options);
             CFRelease(options);
+            boolean(trusted != 0)
         }
     }
 
@@ -410,6 +428,10 @@ mod platform {
     use super::State;
 
     pub(super) fn check(_: u8) -> State {
+        State::Unknown
+    }
+
+    pub(super) fn prompt_accessibility() -> State {
         State::Unknown
     }
 
@@ -481,7 +503,7 @@ mod tests {
     fn a_stalled_check_never_blocks_the_caller_and_reports_unknown_at_the_deadline() {
         let (release, wait) = mpsc::channel::<()>();
         let started = Instant::now();
-        let mut pending = PendingCheck::start_with(SCREEN_RECORDING, Duration::from_millis(80), move |_| {
+        let mut pending = PendingCheck::start_with(&CHECKS, SCREEN_RECORDING, Duration::from_millis(80), move |_| {
             let _ = wait.recv();
             State::Granted
         });
@@ -490,14 +512,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(pending.poll(), Some(State::Unknown));
         // The stalled worker still holds the slot, so a second check starts no further thread.
-        let mut second = PendingCheck::start_with(SCREEN_RECORDING, Duration::from_secs(1), |_| State::Granted);
+        let mut second = PendingCheck::start_with(&CHECKS, SCREEN_RECORDING, Duration::from_secs(1), |_| State::Granted);
         assert_eq!(second.poll(), Some(State::Unknown));
         drop(release);
     }
 
     #[test]
     fn a_check_that_answers_in_time_reports_its_state() {
-        let mut pending = PendingCheck::start_with(ACCESSIBILITY, Duration::from_secs(2), |_| State::Denied);
+        let mut pending = PendingCheck::start_with(&CHECKS, AUTOMATION, Duration::from_secs(2), |_| State::Denied);
         let deadline = Instant::now() + Duration::from_secs(2);
         let state = loop {
             if let Some(state) = pending.poll() {
@@ -510,14 +532,22 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_cannot_suppress_an_accessibility_request() {
+        let _refresh = CHECKS.claim(ACCESSIBILITY).unwrap();
+        let pending = PendingCheck::accessibility_request(|| State::NotGranted);
+        let answer = pending.answer.expect("the prompt must have its own slot");
+        assert_eq!(answer.recv_timeout(Duration::from_secs(2)), Ok(State::NotGranted));
+    }
+
+    #[test]
     fn a_child_that_cannot_start_leaves_no_waiter_and_releases_the_slot() {
-        let error = begin_request_with(ACCESSIBILITY, || Err(io::Error::other("no child")))
+        let error = begin_request_with(SCREEN_RECORDING, || Err(io::Error::other("no child")))
             .expect_err("the failure is reported");
         assert_eq!(error.to_string(), "no child");
         // The waiter sees the closed channel and drops its slot.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if let Some(slot) = REQUESTS.claim(ACCESSIBILITY) {
+            if let Some(slot) = REQUESTS.claim(SCREEN_RECORDING) {
                 drop(slot);
                 break;
             }

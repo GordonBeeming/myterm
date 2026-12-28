@@ -1344,13 +1344,7 @@ impl Server {
         if client.pending_permission.is_some() {
             return Err(io::Error::other("A permission request is already pending"));
         }
-        if request.request {
-            permissions::begin_request(request.permission)?;
-        }
-        client.pending_permission = Some(permissions::PendingCheck::start(
-            request.permission,
-            permissions::CHECK_DEADLINE,
-        ));
+        client.pending_permission = Some(permissions::PendingCheck::start(request)?);
         Ok(())
     }
 

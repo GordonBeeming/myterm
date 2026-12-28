@@ -16,7 +16,7 @@ struct PermissionsSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             Group {
-                Text("Permissions apply to every pane. Accessibility, Screen recording and Automation are granted to the MyTerm server that runs your shells, and macOS prompts when you request access here or a program asks for it.")
+                Text("Permissions apply to every pane. Accessibility, Screen recording and Automation are granted to the MyTerm server that runs your shells. macOS may require you to approve access in System Settings.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
             }
@@ -53,7 +53,7 @@ private struct PermissionRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(permission.title)
-                Text(permission.detail)
+                Text(permission.detail(for: status))
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)

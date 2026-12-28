@@ -16,6 +16,43 @@ final class SystemPermissionControllerTests: XCTestCase {
         XCTAssertEqual(controller.status(of: .removableVolumes), .informational)
     }
 
+    func testAccessibilityOpensSettingsWhenTheServerStillReportsOff() async {
+        let provider = FakePermissionProvider()
+        provider.currentStatuses[.accessibility] = .notGranted
+        provider.requestResults[.accessibility] = .notGranted
+        let controller = SystemPermissionController(provider: provider)
+        await controller.refresh()
+        XCTAssertTrue(provider.opened.isEmpty)
+
+        await controller.request(.accessibility)
+
+        XCTAssertEqual(provider.requested, [.accessibility])
+        XCTAssertEqual(provider.opened, [.accessibility])
+        XCTAssertEqual(controller.status(of: .accessibility), .notGranted)
+        XCTAssertTrue(controller.pending.isEmpty)
+
+        provider.currentStatuses[.accessibility] = .granted
+        await controller.refresh()
+        XCTAssertEqual(controller.status(of: .accessibility), .granted)
+        XCTAssertEqual(provider.opened, [.accessibility])
+    }
+
+    func testSettingsHandoffIsLimitedToUnapprovedAccessibilityRequests() async {
+        for (permission, result) in [(SystemPermission.accessibility, SystemPermissionStatus.granted),
+                                     (.accessibility, .unknown), (.accessibility, .restartRequired),
+                                     (.screenRecording, .notGranted)] {
+            let provider = FakePermissionProvider()
+            provider.currentStatuses[permission] = .notGranted
+            provider.requestResults[permission] = result
+            let controller = SystemPermissionController(provider: provider)
+            await controller.refresh()
+            await controller.request(permission)
+            XCTAssertEqual(provider.requested, [permission])
+            XCTAssertTrue(provider.opened.isEmpty)
+            XCTAssertEqual(controller.status(of: permission), result)
+        }
+    }
+
     func testRequestStoresTheAnswerMacOSGave() async {
         let provider = FakePermissionProvider()
         provider.requestResults[.microphone] = .granted
@@ -141,5 +178,9 @@ private final class FakePermissionProvider: SystemPermissionProviding {
         return requestResults[permission] ?? .notDetermined
     }
 
-    func openSystemSettings(for permission: SystemPermission) {}
+    private(set) var opened: [SystemPermission] = []
+
+    func openSystemSettings(for permission: SystemPermission) {
+        opened.append(permission)
+    }
 }

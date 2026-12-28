@@ -72,6 +72,12 @@ public final class SystemPermissionController {
             probeResults[permission] = result
         }
         statuses[permission] = result
+
+        // Off is a reason to show the grant controls, not confirmation of a prompt.
+        // Older owners may still be submitting the request when Settings opens.
+        if permission == .accessibility, result == .notGranted {
+            provider.openSystemSettings(for: permission)
+        }
     }
 
     public func openSystemSettings(for permission: SystemPermission) {
