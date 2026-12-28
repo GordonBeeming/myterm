@@ -3,6 +3,17 @@ import MyTermCore
 import XCTest
 
 final class SystemPermissionTests: XCTestCase {
+    func testAccessibilityGuidanceRequiresAnOffAnswerAndCoversRetainedOwners() {
+        let permission = SystemPermission.accessibility
+        let off = permission.detail(for: .notGranted)
+        XCTAssertTrue(off.contains("MyTerm Server"))
+        XCTAssertTrue(off.contains("myterm-server"))
+        for status in [SystemPermissionStatus.unknown, .restartRequired, .granted] {
+            XCTAssertEqual(permission.detail(for: status), permission.detail)
+        }
+        XCTAssertEqual(SystemPermission.camera.detail(for: .notGranted), SystemPermission.camera.detail)
+    }
+
     func testEveryPermissionDescribesItselfAndLinksToSystemSettings() {
         for permission in SystemPermission.allCases {
             XCTAssertFalse(permission.title.isEmpty, "\(permission) has no title")

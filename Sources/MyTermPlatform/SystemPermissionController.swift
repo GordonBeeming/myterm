@@ -73,8 +73,8 @@ public final class SystemPermissionController {
         }
         statuses[permission] = result
 
-        // macOS can silently suppress the Accessibility alert. Ask as the server first
-        // so it appears in recent requests, then take the user to the actual grant.
+        // Off is a reason to show the grant controls, not confirmation of a prompt.
+        // Older owners may still be submitting the request when Settings opens.
         if permission == .accessibility, result == .notGranted {
             provider.openSystemSettings(for: permission)
         }

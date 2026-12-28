@@ -53,7 +53,7 @@ private struct PermissionRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(permission.title)
-                Text(permission.detail)
+                Text(permission.detail(for: status))
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
