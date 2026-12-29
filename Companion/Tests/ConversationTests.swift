@@ -106,6 +106,17 @@ final class ConversationTests: XCTestCase {
     }
 
     func testAHeldMessageSurvivesAServerSwitchAsTheDraft() async throws {
+        try await assertAHeldMessageIsKept { _ in }
+    }
+
+    /// The send has not run again when the server is left, so it finds the session stopped.
+    func testAMessageReleasedAsTheServerIsLeftIsKeptAsTheDraft() async throws {
+        try await assertAHeldMessageIsKept { $0.sendAsTyped() }
+    }
+
+    private func assertAHeldMessageIsKept(
+        beforeClosing: (ConversationViewModel) -> Void
+    ) async throws {
         let drafts = ConversationDrafts()
         let server = CompanionConversationServer(serverID: "held-server", name: "Server", drafts: drafts)
         let summary = ConversationSummary(
@@ -126,6 +137,7 @@ final class ConversationTests: XCTestCase {
         let sending = Task { await model.send() }
         try await eventually { model.heldMessage == "/ping" }
 
+        beforeClosing(model)
         await server.close()
         await sending.value
 

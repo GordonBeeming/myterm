@@ -2748,13 +2748,20 @@ struct Listed {
     starts: AtomicUsize,
     interrupts: AtomicUsize,
     declines: AtomicUsize,
-    /// How long a running agent takes to say what it lists, in milliseconds.
-    slow: AtomicUsize,
+    /// While set, no agent, probed or running, says what it lists.
+    held: AtomicBool,
+}
+
+impl Listed {
+    fn wait(&self) {
+        while self.held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 struct Lister {
     listed: Arc<Listed>,
-    delay: Duration,
     entries: usize,
 }
 
@@ -2796,7 +2803,7 @@ impl AgentFactory for Lister {
             .unwrap()
             .push((profile, folder.to_owned()));
         let probe = self.listed.probes.fetch_add(1, Ordering::SeqCst);
-        thread::sleep(self.delay);
+        self.listed.wait();
         let entries = (0..self.entries)
             .map(|index| CatalogueEntry {
                 name: format!("command-{index:04}"),
@@ -2819,8 +2826,7 @@ impl AgentFactory for Lister {
 impl Agent for ListerAgent {
     fn catalogue(&self, refresh: bool) -> Catalogue {
         self.listed.refreshes.lock().unwrap().push(refresh);
-        let slow = self.listed.slow.load(Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(slow as u64));
+        self.listed.wait();
         Catalogue::ready(BTreeMap::new(), BTreeMap::new(), Vec::new())
     }
     fn stop(&mut self) -> Result<(), Failure> {
@@ -2903,14 +2909,13 @@ impl Agent for ListerAgent {
     }
 }
 
-fn lister(delay: Duration, wait: Duration, entries: usize) -> (Server, Arc<Listed>) {
+fn lister(wait: Duration, entries: usize) -> (Server, Arc<Listed>) {
     let listed = Arc::new(Listed::default());
     let kept = Arc::clone(&listed);
     let server = Server::with(move |config| {
         config.catalogue_wait = wait;
         config.agents.push(Arc::new(Lister {
             listed: kept,
-            delay,
             entries,
         }));
     });
@@ -2978,7 +2983,7 @@ fn a_conversation_lists_its_commands_before_and_after_its_agent_starts() {
 
 #[test]
 fn a_catalogue_is_capped_cached_and_refreshed() {
-    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1005);
+    let (server, listed) = lister(Duration::from_secs(5), 1005);
     let mut client = server.client("Studio Mac", "mac");
     let mut request = json!({"agent": "lister", "baseFolder": server.project()});
     let first = client.ok(kind::CATALOGUE, request.clone());
@@ -3007,7 +3012,8 @@ fn a_catalogue_is_capped_cached_and_refreshed() {
 
 #[test]
 fn a_slow_agent_is_loading_and_then_ready_from_one_probe() {
-    let (server, listed) = lister(Duration::from_millis(600), Duration::from_millis(100), 1);
+    let (server, listed) = lister(Duration::from_millis(100), 1);
+    listed.held.store(true, Ordering::SeqCst);
     let mut client = server.client("Studio Mac", "mac");
     let request = json!({"agent": "lister", "baseFolder": server.project()});
     assert_eq!(
@@ -3018,8 +3024,8 @@ fn a_slow_agent_is_loading_and_then_ready_from_one_probe() {
         client.ok(kind::CATALOGUE, request.clone())["state"],
         "loading"
     );
-    thread::sleep(Duration::from_millis(700));
-    assert_eq!(client.ok(kind::CATALOGUE, request)["state"], "ready");
+    listed.held.store(false, Ordering::SeqCst);
+    until_ready(&mut client, &request);
     assert_eq!(listed.probes.load(Ordering::SeqCst), 1);
 }
 
@@ -3038,7 +3044,7 @@ fn an_agent_that_cannot_list_says_so_without_an_error() {
 
 #[test]
 fn grouped_questions_keep_their_place_and_take_notes() {
-    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let (server, listed) = lister(Duration::from_secs(5), 1);
     let folder = server.project();
     let mut client = server.client("Studio Mac", "mac");
     let id = client.ok(
@@ -3098,7 +3104,7 @@ fn create_lister(client: &mut Client, folder: &str) -> String {
 
 #[test]
 fn a_draft_is_asked_about_the_project_and_profile_it_would_use() {
-    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let (server, listed) = lister(Duration::from_secs(5), 1);
     let folder = server.project();
     let project = server.path("project").join("inner");
     std::fs::create_dir(&project).unwrap();
@@ -3143,7 +3149,7 @@ fn a_draft_is_asked_about_the_project_and_profile_it_would_use() {
 
 #[test]
 fn old_catalogues_make_way_for_new_ones() {
-    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let (server, listed) = lister(Duration::from_secs(5), 1);
     let mut client = server.client("Studio Mac", "mac");
     let mut ask = |index: usize| {
         let folder = server.path("project").join(index.to_string());
@@ -3170,7 +3176,6 @@ fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever
         config.catalogue_wait = Duration::from_secs(600);
         config.agents.push(Arc::new(Lister {
             listed: kept,
-            delay: Duration::ZERO,
             entries: 1,
         }));
     });
@@ -3183,13 +3188,14 @@ fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever
     );
     assert_eq!(*listed.refreshes.lock().unwrap(), [false, true]);
 
-    listed.slow.store(3000, Ordering::SeqCst);
-    // Waited for, the agent would have answered and this would be ready.
+    // Held until after the reply, so only giving up on the agent can produce one.
+    listed.held.store(true, Ordering::SeqCst);
     let answer = client.ok(
         kind::CATALOGUE,
         json!({"conversation": id, "refresh": true}),
     );
     assert_eq!(answer["state"], "loading");
+    listed.held.store(false, Ordering::SeqCst);
 }
 
 #[test]
@@ -3201,7 +3207,6 @@ fn archive_waits_for_the_agent_to_be_gone_and_no_other_starts_meanwhile() {
         config.idle_timeout = Duration::from_millis(100);
         config.agents.push(Arc::new(Lister {
             listed: kept,
-            delay: Duration::ZERO,
             entries: 1,
         }));
     });
@@ -3242,7 +3247,7 @@ fn archive_waits_for_the_agent_to_be_gone_and_no_other_starts_meanwhile() {
 
 #[test]
 fn a_group_is_shown_whole_or_not_at_all() {
-    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let (server, listed) = lister(Duration::from_secs(5), 1);
     let folder = server.project();
     let mut client = server.client("Studio Mac", "mac");
     for (text, declines) in [("too many", 1), ("half", 0)] {
@@ -3322,7 +3327,7 @@ fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
 
 #[test]
 fn the_same_folder_reached_from_another_base_is_asked_about_again() {
-    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let (server, listed) = lister(Duration::from_secs(5), 1);
     let base = server.project();
     std::fs::create_dir_all(format!("{base}/b/c")).unwrap();
     let mut client = server.client("Studio Mac", "mac");
@@ -3335,9 +3340,17 @@ fn the_same_folder_reached_from_another_base_is_asked_about_again() {
     assert_eq!(listed.probes.load(Ordering::SeqCst), 2);
 }
 
+/// Asks until the list is there. The deadline only stops a test that would hang.
+fn until_ready(client: &mut Client, request: &Value) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while client.ok(kind::CATALOGUE, request.clone())["state"] != "ready" {
+        assert!(Instant::now() < deadline, "never ready: {request}");
+    }
+}
+
 #[test]
 fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
-    let (server, listed) = lister(Duration::from_secs(1), Duration::from_millis(50), 1);
+    let (server, listed) = lister(Duration::from_millis(50), 1);
     let folder = server.project();
     let mut client = server.client("Studio Mac", "mac");
     let request = |name: &str| {
@@ -3346,19 +3359,28 @@ fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
         json!({"agent": "lister", "baseFolder": folder})
     };
     let kept = request("kept");
-    client.ok(kind::CATALOGUE, kept.clone());
-    thread::sleep(Duration::from_millis(1500));
-    assert_eq!(client.ok(kind::CATALOGUE, kept.clone())["state"], "ready");
-    for index in 0..8 {
-        client.ok(kind::CATALOGUE, request(&index.to_string()));
+    until_ready(&mut client, &kept);
+    // Every place a probe can have is taken, and stays taken.
+    listed.held.store(true, Ordering::SeqCst);
+    let others: Vec<Value> = (0..8).map(|index| request(&index.to_string())).collect();
+    for other in &others {
+        assert_eq!(
+            client.ok(kind::CATALOGUE, other.clone())["state"],
+            "loading"
+        );
     }
     let mut refresh = kept.clone();
     refresh["refresh"] = json!(true);
     assert_eq!(client.ok(kind::CATALOGUE, refresh)["state"], "loading");
-    thread::sleep(Duration::from_millis(1500));
+    listed.held.store(false, Ordering::SeqCst);
+    for other in &others {
+        until_ready(&mut client, other);
+    }
     // The poll that follows says nothing of a refresh.
-    assert_eq!(client.ok(kind::CATALOGUE, kept)["state"], "loading");
-    thread::sleep(Duration::from_millis(1500));
+    listed.held.store(true, Ordering::SeqCst);
+    assert_eq!(client.ok(kind::CATALOGUE, kept.clone())["state"], "loading");
+    listed.held.store(false, Ordering::SeqCst);
+    until_ready(&mut client, &kept);
     assert_eq!(listed.probes.load(Ordering::SeqCst), 10);
 }
 
@@ -3371,7 +3393,6 @@ fn an_agent_that_will_not_stop_is_not_asked_to_make_room_again() {
         config.idle_timeout = Duration::from_secs(600);
         config.agents.push(Arc::new(Lister {
             listed: kept,
-            delay: Duration::ZERO,
             entries: 1,
         }));
     });
@@ -3399,25 +3420,25 @@ fn an_agent_that_will_not_stop_is_not_asked_to_make_room_again() {
 fn a_replaced_agent_is_asked_what_it_lists() {
     let listed = Arc::new(Listed::default());
     let kept = Arc::clone(&listed);
+    // One slot, so that each conversation's agent ends the other's.
     let server = Server::with(move |config| {
-        config.idle_timeout = Duration::from_secs(1);
+        config.max_live_agents = 1;
         config.agents.push(Arc::new(Lister {
             listed: kept,
-            delay: Duration::ZERO,
             entries: 1,
         }));
     });
     let mut client = server.client("Studio Mac", "mac");
-    let conversation = create_lister(&mut client, &server.project());
+    let folder = server.project();
+    let conversation = create_lister(&mut client, &folder);
     let asked = json!({"conversation": conversation});
     client.ok(kind::CATALOGUE, asked.clone());
     assert_eq!(listed.refreshes.lock().unwrap().len(), 1);
-    // Ended for being idle, then started again by the next message.
-    thread::sleep(Duration::from_secs(2));
+    create_lister(&mut client, &folder);
     let mut log = client.subscribe(&conversation);
     client.send(&conversation, "plain");
     turns_completed(&mut client, &mut log, 1);
-    assert_eq!(listed.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(listed.starts.load(Ordering::SeqCst), 3);
     client.ok(kind::CATALOGUE, asked);
     assert_eq!(listed.refreshes.lock().unwrap().len(), 2);
 }

@@ -350,8 +350,11 @@ final class CompanionConversationServer {
             let replaced = newConversation
             newConversation = (route, model)
             if let replaced {
-                // Nothing leads back to it, so a message it is holding can no longer be answered.
-                if shown[ObjectIdentifier(replaced.model)] == nil { replaced.model.shutDown() }
+                // Nothing leads back to it, so a message it is holding can no longer be answered. A
+                // created one is reached from the list, and shutting it down would stop it sending.
+                if replaced.model.conversationID == nil, shown[ObjectIdentifier(replaced.model)] == nil {
+                    replaced.model.shutDown()
+                }
                 releaseIfDone(replaced.model)
             }
         }

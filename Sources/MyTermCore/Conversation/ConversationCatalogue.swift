@@ -358,6 +358,13 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
                     continue
                 }
             }
+            // A heading is one line, and its backticks pair only with each other.
+            if line.column - base < 4, line.isHeading {
+                endParagraph()
+                paragraph = start..<end
+                endParagraph()
+                continue
+            }
             if line.isBlank {
                 endParagraph()
             } else {
@@ -381,6 +388,11 @@ private struct MarkdownLine {
     }
 
     var isBlank: Bool { rest.allSatisfy(\.properties.isWhitespace) }
+
+    var isHeading: Bool {
+        let level = rest.prefix { $0 == "#" }.count
+        return (1...6).contains(level) && rest.dropFirst(level).first?.properties.isWhitespace != false
+    }
 
     private mutating func skipSpace() {
         while let first = rest.first, first == " " || first == "\t" {

@@ -1634,3 +1634,26 @@ fn only_the_bash_tool_is_marked_as_running_a_shell() {
         ]
     );
 }
+
+#[test]
+fn a_note_on_one_of_two_choices_says_which_it_is_about() {
+    let mut replay = fed(&[
+        json!({"type": "control_request", "request_id": "r", "request": {
+        "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "t",
+        "input": {"questions": [{"question": "Where?", "multiSelect": true,
+            "options": [{"label": "A"}, {"label": "B"}]}]}}}),
+    ]);
+    let decision = Decision {
+        choices: Some(vec!["0".into(), "1".into()]),
+        notes: Some(BTreeMap::from([(
+            "1".to_owned(),
+            "staging only".to_owned(),
+        )])),
+        ..Decision::default()
+    };
+    let output = replay.protocol.answer("r#0", &decision).unwrap();
+    assert_eq!(
+        output.writes[0]["response"]["response"]["updatedInput"]["annotations"]["Where?"]["notes"],
+        "B: staging only"
+    );
+}

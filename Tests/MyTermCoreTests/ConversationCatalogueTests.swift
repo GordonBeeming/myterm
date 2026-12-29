@@ -240,6 +240,15 @@ final class ConversationUnifiedTriggerTests: XCTestCase {
         XCTAssertEqual(sent("- > ~~~\n- /ping"), "- > ~~~\n- $ping")
     }
 
+    func testAHeadingsBackticksPairOnlyWithEachOther() {
+        for text in ["`literal\n# `x /ping`", "> `literal\n> ## `x /ping`", "- `literal\n  # `x /ping`"] {
+            XCTAssertEqual(sent(text), text)
+        }
+        XCTAssertEqual(sent("# a `\n/ping `"), "# a `\n$ping `")
+        // Neither of these is a heading, so the span runs on across the line break.
+        XCTAssertEqual(sent("`a\n#b /ping`"), "`a\n#b /ping`")
+    }
+
     func testAnEscapedBacktickOpensNothing() {
         XCTAssertEqual(sent(#"\` ` /ping `"#), #"\` ` /ping `"#)
         XCTAssertEqual(sent(#"\`` /ping `"#), #"\`` /ping `"#)

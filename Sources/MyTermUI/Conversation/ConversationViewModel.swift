@@ -148,6 +148,9 @@ public final class ConversationViewModel {
     /// The send waiting on a held message, until the list arrives or the person decides.
     @ObservationIgnored var heldRelease: CheckedContinuation<ConversationHeldOutcome, Never>?
 
+    /// The host has let go of this model, so nothing more can be delivered through it.
+    @ObservationIgnored var isShutDown = false
+
     public var draft = "" {
         didSet { if draft != oldValue { composerTextMoved() } }
     }
@@ -687,7 +690,7 @@ public final class ConversationViewModel {
     // MARK: Sending
 
     public func send() async {
-        guard canSend else { return }
+        guard canSend, !isShutDown else { return }
         let text = draft
         let isFirst = choicesAreOpen
         if isFirst, let problem = Self.sizeProblem(text) {
@@ -705,7 +708,7 @@ public final class ConversationViewModel {
         let creation = target == nil || isFirst && createdPicks != picks ? creationRequest() : nil
         let chosen = picks
         // A refusal gives back what was typed, not this.
-        guard let outgoing = await translated(text), conversationID == target else {
+        guard let outgoing = await translated(text), conversationID == target, !isShutDown else {
             isSending = false
             restoreDraft(text)
             return
@@ -736,7 +739,8 @@ public final class ConversationViewModel {
             let wasRefused = unlogged(in: conversation).contains { $0.request == request && $0.delivery == .undelivered }
             if isFirst { firstSendWasRefused = wasRefused }
             // Otherwise the message stays in the transcript with its delivery state.
-            if isFirst && wasRefused || error as? ConversationSessionError == .messageTooLarge {
+            // A model on its way out keeps a certainly undelivered message: its transcript goes with it.
+            if (isFirst || isShutDown) && wasRefused || error as? ConversationSessionError == .messageTooLarge {
                 restoreDraft(text)
             }
         }

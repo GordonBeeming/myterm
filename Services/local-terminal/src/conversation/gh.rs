@@ -61,9 +61,35 @@ enum Join {
     Pipe,
 }
 
+/// The line, or a `( … )` or `$( … )` in it: each is a shell of its own.
+#[derive(Default)]
+struct Scope {
+    parent: Option<usize>,
+    depth: usize,
+    joined: Join,
+    captured: bool,
+    units: Vec<Unit>,
+}
+
+#[derive(Clone, Copy)]
+enum Unit {
+    Segment(usize),
+    Scope(usize),
+}
+
+/// A command line taken apart.
+struct Script {
+    segments: Vec<Segment>,
+    /// The line itself is the first.
+    scopes: Vec<Scope>,
+    /// An `||` somewhere, so the line can succeed without its last command.
+    either: bool,
+}
+
 #[derive(Default)]
 struct Segment {
     joined: Join,
+    scope: usize,
     words: Vec<String>,
     /// Inside `$(…)`, so what it prints goes into the command and not into the output.
     captured: bool,
@@ -86,14 +112,36 @@ pub fn looked_up(
     if command.len() > COMMAND_LIMIT {
         return Vec::new();
     }
-    let (segments, either) = Lexer::new(command).segments();
+    let Script {
+        segments,
+        scopes,
+        either,
+    } = Lexer::new(command).script();
     let (mut named, mut guessed) = (Vec::new(), Vec::new());
     let (mut ran, mut printers, mut elsewhere) = (false, 0, false);
     // What `gh` reads that decides which repository and host a number is on.
-    let mut exported = environment.get("GH_REPO").map(String::as_str);
-    let mut host = environment.get("GH_HOST").map(String::as_str);
-    let mut unknown_repository = false;
-    for (segment, unsure) in segments.iter().zip(unsure(&segments)) {
+    let mut shell = Shell {
+        repository: environment.get("GH_REPO").map(String::as_str),
+        host: environment.get("GH_HOST").map(String::as_str),
+        unknown_repository: false,
+    };
+    // What the shell held on the way into each subshell, outermost first.
+    let mut outer: Vec<(usize, Shell)> = Vec::new();
+    for (segment, unsure) in segments.iter().zip(unsure(&segments, &scopes)) {
+        let within_scopes =
+            std::iter::successors(Some(segment.scope), |&scope| scopes[scope].parent);
+        let mut chain: Vec<usize> = within_scopes.filter(|&scope| scope > 0).collect();
+        chain.reverse();
+        let shared = outer
+            .iter()
+            .zip(&chain)
+            .take_while(|((was, _), is)| was == *is)
+            .count();
+        if let Some(&(_, before)) = outer.get(shared) {
+            shell = before;
+            outer.truncate(shared);
+        }
+        outer.extend(chain[shared..].iter().map(|&scope| (scope, shell)));
         let mut words = segment.words.iter().map(String::as_str).peekable();
         let (mut repository, mut inline_host) = (None, None);
         while let Some(&word) = words.peek() {
@@ -109,8 +157,8 @@ pub fn looked_up(
         }
         let Some(program) = words.next() else {
             // A shell variable, which reaches `gh` only if the name was already exported.
-            unknown_repository |= repository.is_some();
-            host = inline_host.map(|_| "").or(host);
+            shell.unknown_repository |= repository.is_some();
+            shell.host = inline_host.map(|_| "").or(shell.host);
             continue;
         };
         // What can have written some of the output.
@@ -120,7 +168,9 @@ pub fn looked_up(
         if ["cd", "pushd"].contains(&program) {
             elsewhere |= !arguments.first().is_some_and(|to| within(to, folder));
         }
-        if ["export", "unset"].contains(&program) {
+        // A part of a pipeline and a command left running have shells of their own.
+        let own_shell = segment.detached || segment.joined == Join::Pipe;
+        if ["export", "unset"].contains(&program) && !own_shell {
             for argument in &arguments {
                 let (name, value) = match assignment(argument) {
                     Some((name, value)) => (name, Some(value)),
@@ -131,10 +181,10 @@ pub fn looked_up(
                 let value = value.filter(|_| known && program == "export");
                 match name {
                     "GH_REPO" => {
-                        exported = value;
-                        unknown_repository = !known;
+                        shell.repository = value;
+                        shell.unknown_repository = !known;
                     }
-                    "GH_HOST" => host = if known { value } else { Some("") },
+                    "GH_HOST" => shell.host = if known { value } else { Some("") },
                     _ => {}
                 }
             }
@@ -161,15 +211,15 @@ pub fn looked_up(
                 urls_in(argument, &mut named);
             }
             let foreign = inline_host
-                .or(host)
+                .or(shell.host)
                 .is_some_and(|host| !host.eq_ignore_ascii_case("github.com"));
-            let repository = match call.repository.or(repository).or(exported) {
+            let repository = match call.repository.or(repository).or(shell.repository) {
                 // `owner/repo` alone is on whatever host `gh` was pointed at.
                 Some(spelled) if foreign && artifacts::is_repository(spelled) => None,
                 // Another host's repository is not one on GitHub, nor is it the origin.
                 Some(spelled) => repository_of(spelled),
                 None => match origin {
-                    Some(Origin::GitHub(repository)) if !foreign && !unknown_repository => {
+                    Some(Origin::GitHub(repository)) if !foreign && !shell.unknown_repository => {
                         Some(repository.clone())
                     }
                     _ => None,
@@ -203,30 +253,67 @@ pub fn looked_up(
     named
 }
 
-/// Whether each segment may have been skipped although the line succeeded.
-fn unsure(segments: &[Segment]) -> Vec<bool> {
-    let mut unsure: Vec<bool> = segments.iter().map(|s| s.joined == Join::Or).collect();
-    // The and-or lists of the line, leaving out what substitutions ran.
-    let mut lists: Vec<Vec<usize>> = Vec::new();
-    for (at, segment) in segments.iter().enumerate() {
-        if segment.captured {
-            continue;
-        }
-        match lists.last_mut().filter(|_| segment.joined != Join::Then) {
-            Some(list) => list.push(at),
-            None => lists.push(vec![at]),
+/// What `gh` takes from the shell it runs in.
+#[derive(Clone, Copy)]
+struct Shell<'a> {
+    repository: Option<&'a str>,
+    host: Option<&'a str>,
+    /// `GH_REPO` may hold something this cannot tell.
+    unknown_repository: bool,
+}
+
+/// Marks in `unsure` what a scope holds that may have been skipped although the line
+/// succeeded. `runs` says the scope certainly ran, and `proven` that it also succeeded.
+fn visit(
+    scope: usize,
+    runs: bool,
+    proven: bool,
+    segments: &[Segment],
+    scopes: &[Scope],
+    unsure: &mut [bool],
+) {
+    let joined = |unit: &Unit| match *unit {
+        Unit::Segment(at) => segments[at].joined,
+        Unit::Scope(inner) => scopes[inner].joined,
+    };
+    // The and-or lists in the scope.
+    let mut lists: Vec<Vec<Unit>> = Vec::new();
+    for &unit in &scopes[scope].units {
+        match lists.last_mut().filter(|_| joined(&unit) != Join::Then) {
+            Some(list) => list.push(unit),
+            None => lists.push(vec![unit]),
         }
     }
     let count = lists.len();
     for (index, list) in lists.iter().enumerate() {
-        let either = list.iter().any(|&at| segments[at].joined == Join::Or);
+        let either = list.iter().any(|unit| joined(unit) == Join::Or);
+        // The last list of what succeeded ran every `&&` in it, and each of them succeeded.
+        let holds = proven && !either && index + 1 == count;
         let mut skippable = false;
-        for &at in list {
-            // The last list of a line that succeeded ran every `&&` in it, others may not have.
-            skippable |= segments[at].joined == Join::And && (either || index + 1 < count);
-            unsure[at] |= skippable;
+        for unit in list {
+            let join = joined(unit);
+            skippable |= join == Join::Or || (join == Join::And && !holds);
+            let ran = runs && !skippable;
+            match *unit {
+                Unit::Segment(at) => unsure[at] = !ran,
+                // What a substitution says of itself is not what the line says.
+                Unit::Scope(inner) => visit(
+                    inner,
+                    ran,
+                    ran && holds && !scopes[inner].captured,
+                    segments,
+                    scopes,
+                    unsure,
+                ),
+            }
         }
     }
+}
+
+/// Whether each segment may have been skipped although the line succeeded.
+fn unsure(segments: &[Segment], scopes: &[Scope]) -> Vec<bool> {
+    let mut unsure = vec![false; segments.len()];
+    visit(0, true, true, segments, scopes, &mut unsure);
     // Loops and branches run their bodies some number of times, which may be none.
     let mut blocks = Vec::new();
     for (at, segment) in segments.iter().enumerate() {
@@ -482,8 +569,9 @@ struct Lexer {
     either: bool,
     /// What joins the next command to the one before it.
     join: Join,
-    /// For each open group, whether it may be skipped as a whole.
-    groups: Vec<bool>,
+    scopes: Vec<Scope>,
+    /// The scope being read.
+    scope: usize,
 }
 
 impl Lexer {
@@ -494,14 +582,36 @@ impl Lexer {
             done: Vec::new(),
             either: false,
             join: Join::Then,
-            groups: Vec::new(),
+            scopes: vec![Scope::default()],
+            scope: 0,
         }
     }
 
-    /// The commands, and whether any of them runs only if another fails.
-    fn segments(mut self) -> (Vec<Segment>, bool) {
+    fn script(mut self) -> Script {
         self.list(0);
-        (self.done, self.either)
+        Script {
+            segments: self.done,
+            scopes: self.scopes,
+            either: self.either,
+        }
+    }
+
+    /// Starts a shell inside the one being read. Past the limit, what follows stays where it is.
+    fn enter(&mut self, captured: bool) {
+        let depth = self.scopes[self.scope].depth;
+        if depth >= DEPTH_LIMIT {
+            return;
+        }
+        let inner = self.scopes.len();
+        self.scopes[self.scope].units.push(Unit::Scope(inner));
+        self.scopes.push(Scope {
+            parent: Some(self.scope),
+            depth: depth + 1,
+            joined: self.join,
+            captured,
+            units: Vec::new(),
+        });
+        self.scope = inner;
     }
 
     fn next(&mut self) -> Option<char> {
@@ -518,7 +628,8 @@ impl Lexer {
     fn list(&mut self, depth: usize) {
         let mut command = Command::default();
         let mut word: Option<String> = None;
-        let mut open = 0usize;
+        // The scope each open parenthesis was read in.
+        let mut open: Vec<usize> = Vec::new();
         while let Some(c) = self.next() {
             match c {
                 '\'' => {
@@ -592,17 +703,20 @@ impl Lexer {
                 }
                 '(' => {
                     self.end(&mut command, &mut word, depth);
-                    open += 1;
-                    self.groups.push(self.join != Join::Then);
+                    open.push(self.scope);
+                    self.enter(false);
+                    // What joins the group is the group's, not its first command's.
+                    self.join = Join::Then;
                 }
                 ')' => {
                     self.end(&mut command, &mut word, depth);
-                    if open == 0 && depth > 0 {
-                        return;
-                    }
-                    if open > 0 {
-                        open -= 1;
-                        self.groups.pop();
+                    match open.pop() {
+                        Some(outer) => {
+                            self.scope = outer;
+                            self.join = Join::Then;
+                        }
+                        None if depth > 0 => return,
+                        None => {}
                     }
                 }
                 c => word.get_or_insert_default().push(c),
@@ -617,12 +731,12 @@ impl Lexer {
         let words = std::mem::take(&mut command.words);
         if !words.is_empty() {
             let join = std::mem::replace(&mut self.join, Join::Then);
+            self.scopes[self.scope]
+                .units
+                .push(Unit::Segment(self.done.len()));
             self.done.push(Segment {
-                joined: if self.groups.contains(&true) {
-                    Join::Or
-                } else {
-                    join
-                },
+                joined: join,
+                scope: self.scope,
                 words,
                 captured: depth > 0,
                 redirected,
@@ -658,10 +772,11 @@ impl Lexer {
             self.at = self.text.len();
         } else {
             // The command around it is still waiting for its own join.
-            let join = std::mem::replace(&mut self.join, Join::Then);
-            self.groups.push(matches!(join, Join::And | Join::Or));
+            let (join, outer) = (self.join, self.scope);
+            self.enter(true);
+            self.join = Join::Then;
             self.list(depth + 1);
-            self.groups.pop();
+            self.scope = outer;
             self.join = join;
         }
         word.extend(&self.text[from..self.at]);
@@ -742,6 +857,50 @@ mod tests {
             format!("if true; then echo; fi; {NAMED}"),
         ] {
             assert_eq!(found(&command, ""), [ISSUE], "{command}");
+        }
+    }
+
+    #[test]
+    fn what_a_subshell_exports_stays_in_it() {
+        let origin = origin();
+        let asked = |command: &str| found_in(command, "", Some(&origin));
+        const OTHER: &str = "https://github.com/client-b/app/issues/317";
+        for command in [
+            "(export GH_REPO=client-b/app); gh issue view 317",
+            "echo $(export GH_REPO=client-b/app); gh issue view 317",
+            "echo \"$(export GH_HOST=ghe.client-b.test)\"; gh issue view 317",
+            "(export GH_HOST=ghe.client-b.test)\n(gh issue view 317)",
+            "export GH_REPO=client-b/app | cat; gh issue view 317",
+        ] {
+            assert_eq!(asked(command), [ISSUE], "{command}");
+        }
+        for command in [
+            "export GH_REPO=client-b/app; (gh issue view 317)",
+            "(export GH_REPO=client-b/app; gh issue view 317)",
+            "export GH_REPO=client-b/app; (unset GH_REPO); gh issue view 317",
+        ] {
+            assert_eq!(asked(command), [OTHER], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_group_runs_as_what_joins_it() {
+        for command in [
+            format!("true && ({NAMED})"),
+            format!("cd /work && (echo; {NAMED})"),
+            format!("true && (true && ({NAMED}))"),
+            format!("({NAMED}) || true"),
+        ] {
+            assert_eq!(found(&command, ""), [ISSUE], "{command}");
+        }
+        for command in [
+            format!("false && ({NAMED}); true"),
+            format!("false && (echo; {NAMED}); true"),
+            format!("(false && {NAMED}); true"),
+            format!("true || (true && ({NAMED}))"),
+            format!("true && (false && {NAMED}; true)"),
+        ] {
+            assert!(found(&command, "").is_empty(), "{command}");
         }
     }
 

@@ -239,7 +239,7 @@ impl Protocol {
                 return Err(Failure::invalid("Choose an answer first."));
             }
             *answer = Some(chosen.join(", "));
-            // The CLI takes one note a question, so several are told apart by their option.
+            // The CLI takes one note a question, so with several answers each note names its own.
             let notes: Vec<_> = decision
                 .notes
                 .iter()
@@ -256,17 +256,20 @@ impl Protocol {
                     Some((label, note))
                 })
                 .collect();
-            let note = match notes.as_slice() {
-                [] => None,
-                [(_, note)] => Some((*note).clone()),
-                several => Some(
-                    several
-                        .iter()
-                        .map(|(label, note)| format!("{label}: {note}"))
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                ),
-            };
+            let labelled = chosen.len() > 1;
+            let note = (!notes.is_empty()).then(|| {
+                notes
+                    .iter()
+                    .map(|(label, note)| {
+                        if labelled {
+                            format!("{label}: {note}")
+                        } else {
+                            (*note).clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
             match note {
                 Some(note) => questions
                     .annotations
