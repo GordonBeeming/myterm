@@ -1145,10 +1145,11 @@ fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> 
     drop(owner);
     let conversation = phone.create(&bridge.folder())?;
     phone.subscribe(&conversation)?;
+    // The turn waits for the answer, so it cannot end before the client is back to give it.
     phone.ok(
         kind::SEND,
         "send",
-        json!({"conversation": conversation, "text": "slow please"}),
+        json!({"conversation": conversation, "text": "ask question"}),
     )?;
     let mut last = loop {
         let push = phone.push()?;
@@ -1174,6 +1175,7 @@ fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> 
             .all(|line| line["event"]["type"] != "turn.completed"),
         "the turn was over before the client was back"
     );
+    let mut answered = false;
     loop {
         let line = match events.pop_front() {
             Some(line) => line,
@@ -1184,7 +1186,17 @@ fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> 
             assert_eq!(seq, last + 1, "an event is missing or came twice");
             last = seq;
         }
+        if line["event"]["type"] == "prompt.requested" {
+            phone.ok(
+                kind::ANSWER,
+                "answer",
+                json!({"conversation": conversation, "prompt": line["event"]["prompt"],
+                    "decision": {"choices": ["green"]}}),
+            )?;
+            answered = true;
+        }
         if line["event"]["type"] == "turn.completed" {
+            assert!(answered, "the turn ended without its answer");
             assert_eq!(line["event"]["status"], "completed");
             return Ok(());
         }
