@@ -2684,3 +2684,36 @@ fn starting_choices_reach_the_options_script_as_given() {
     }
     assert!(!seen.exists(), "a refused request runs no script");
 }
+
+#[test]
+fn partial_or_unusable_script_defaults_still_name_the_agent() {
+    let server = Server::start();
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let mut defaults = |answer: &str, asked: Option<&str>| {
+        script(&server, &format!("echo '{answer}'"));
+        let mut request = json!({"baseFolder": folder});
+        if let Some(asked) = asked {
+            request["agent"] = json!(asked);
+        }
+        client.ok(kind::OPTIONS, request)["defaults"].clone()
+    };
+    for asked in [None, Some("scripted")] {
+        let partial = defaults(r#"{"defaults":{"worktree":true}}"#, asked);
+        assert_eq!(partial["worktree"], true);
+        assert!(partial["agent"].is_string(), "{partial}");
+        if let Some(asked) = asked {
+            assert_eq!(partial["agent"], asked);
+        }
+        for unusable in ["null", "[]", r#""yes""#] {
+            let replaced = defaults(&format!(r#"{{"defaults":{unusable}}}"#), asked);
+            assert!(replaced["agent"].is_string(), "{replaced}");
+            assert_eq!(replaced.as_object().unwrap().len(), 1);
+        }
+    }
+    let named = defaults(r#"{"defaults":{"agent":"scripted"}}"#, None);
+    assert_eq!(named["agent"], "scripted");
+    let unknown = defaults(r#"{"defaults":{"agent":"nobody","worktree":true}}"#, None);
+    assert_ne!(unknown["agent"], "nobody");
+    assert_eq!(unknown["worktree"], true);
+}

@@ -784,7 +784,7 @@ impl Host {
         }
         let chosen = request
             .agent
-            .or(scripted_default)
+            .or(scripted_default.filter(|name| self.agent(name).is_some()))
             .or_else(|| {
                 agents
                     .iter()
@@ -798,13 +798,23 @@ impl Host {
         }
         // What this server allows is not for a setup script to say.
         answer_fields.insert("permissions".into(), json!(levels));
+        // Clients need the agent in the defaults, and a script may well set only the rest.
+        // Only the agent is the host's to add: anything else would read as the script's choice
+        // and override the person's own setting.
+        let defaults = answer_fields.entry("defaults").or_insert(Value::Null);
+        match defaults.as_object_mut() {
+            Some(fields) => {
+                let named = fields.get("agent").and_then(Value::as_str);
+                if !named.is_some_and(|name| self.agent(name).is_some()) {
+                    fields.insert("agent".into(), Value::from(chosen.as_str()));
+                }
+            }
+            None => *defaults = json!({"agent": chosen}),
+        }
         let factory = self.agent(&chosen);
         for (key, value) in [
             ("agents", json!(agents)),
             ("profiles", json!([])),
-            // Only the agent is the host's to say. Anything else here would read as the
-            // script's choice and override the person's own setting.
-            ("defaults", json!({"agent": chosen})),
             (
                 "models",
                 json!(factory.map(|factory| factory.models()).unwrap_or_default()),
