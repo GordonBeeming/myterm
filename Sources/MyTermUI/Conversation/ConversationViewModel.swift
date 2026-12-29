@@ -151,6 +151,9 @@ public final class ConversationViewModel {
     /// The host has let go of this model, so nothing more can be delivered through it.
     @ObservationIgnored var isShutDown = false
 
+    /// Which list the held message was waiting for, fixed when it was sent.
+    @ObservationIgnored var heldKey: ConversationCatalogueKey?
+
     public var draft = "" {
         didSet { if draft != oldValue { composerTextMoved() } }
     }

@@ -323,6 +323,12 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
                 continue
             }
             var base = line.column >= listColumn ? listColumn : 0
+            // Before the list markers, since `* * *` also reads as one.
+            if line.isRule, line.column - base < 4 || paragraph != nil {
+                endParagraph()
+                if line.column == 0 { listColumn = 0 }
+                continue
+            }
             var startsItem = false
             // Lists and quotes can hold each other on one line, in either order.
             while line.column - base < 4, let column = line.takeListMarker() {
@@ -340,16 +346,17 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
             if startsItem {
                 endParagraph()
                 listColumn = base
+            } else if line.column == 0, listColumn > 0 {
+                // The renderer carries an item on to indented lines only.
+                endParagraph()
+                listColumn = 0
             } else if base == 0, paragraph == nil {
                 listColumn = 0
             }
 
-            // An indented line carries a paragraph on rather than starting a block of code.
-            if line.column - base >= 4, paragraph == nil {
-                for position in start..<end { code[position] = true }
-                continue
-            }
-            if line.column - base < 4, let mark = line.rest.first, mark == "`" || mark == "~" {
+            // In a paragraph, the renderer starts a block however far in its line is indented.
+            let continuing = paragraph != nil
+            if let mark = line.rest.first, mark == "`" || mark == "~" {
                 let length = line.rest.prefix { $0 == mark }.count
                 if length >= 3, mark == "~" || !line.rest.dropFirst(length).contains("`") {
                     endParagraph()
@@ -359,11 +366,19 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
                 }
             }
             // A heading is one line, and its backticks pair only with each other.
-            if line.column - base < 4, line.isHeading {
+            if line.isHeading, line.column - base < 4 || continuing {
                 endParagraph()
                 paragraph = start..<end
                 endParagraph()
                 continue
+            }
+            if line.column - base >= 4 {
+                // An indented line otherwise carries a paragraph on rather than starting code.
+                if !continuing {
+                    for position in start..<end { code[position] = true }
+                    continue
+                }
+                if line.isQuote || line.isListItem { endParagraph() }
             }
             if line.isBlank {
                 endParagraph()
@@ -389,9 +404,27 @@ private struct MarkdownLine {
 
     var isBlank: Bool { rest.allSatisfy(\.properties.isWhitespace) }
 
+    // The next four match what `ConversationMarkdown` takes to start a block.
+
     var isHeading: Bool {
         let level = rest.prefix { $0 == "#" }.count
-        return (1...6).contains(level) && rest.dropFirst(level).first?.properties.isWhitespace != false
+        let after = rest.dropFirst(level)
+        return (1...6).contains(level) && after.first == " " && !after.allSatisfy(\.properties.isWhitespace)
+    }
+
+    /// A thematic break: three or more of one of `-`, `*` or `_`, and nothing else but space.
+    var isRule: Bool {
+        let marks = rest.filter { !$0.properties.isWhitespace }
+        guard marks.count >= 3, let first = marks.first, first == "-" || first == "*" || first == "_"
+        else { return false }
+        return marks.allSatisfy { $0 == first }
+    }
+
+    var isQuote: Bool { rest.first == ">" }
+
+    var isListItem: Bool {
+        var line = self
+        return line.takeListMarker() != nil
     }
 
     private mutating func skipSpace() {

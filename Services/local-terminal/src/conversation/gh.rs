@@ -68,6 +68,10 @@ struct Scope {
     depth: usize,
     joined: Join,
     captured: bool,
+    /// Negated with `!`, or a function's body.
+    skipped: bool,
+    /// Left running with `&`.
+    background: bool,
     units: Vec<Unit>,
 }
 
@@ -84,12 +88,16 @@ struct Script {
     scopes: Vec<Scope>,
     /// An `||` somewhere, so the line can succeed without its last command.
     either: bool,
+    /// Nested further than is followed.
+    too_deep: bool,
 }
 
 #[derive(Default)]
 struct Segment {
     joined: Join,
     scope: usize,
+    skipped: bool,
+    background: bool,
     words: Vec<String>,
     /// Inside `$(…)`, so what it prints goes into the command and not into the output.
     captured: bool,
@@ -116,6 +124,7 @@ pub fn looked_up(
         segments,
         scopes,
         either,
+        too_deep,
     } = Lexer::new(command).script();
     let (mut named, mut guessed) = (Vec::new(), Vec::new());
     let (mut ran, mut printers, mut elsewhere) = (false, 0, false);
@@ -127,7 +136,12 @@ pub fn looked_up(
     };
     // What the shell held on the way into each subshell, outermost first.
     let mut outer: Vec<(usize, Shell)> = Vec::new();
-    for (segment, unsure) in segments.iter().zip(unsure(&segments, &scopes)) {
+    let mut unsure = unsure(&segments, &scopes);
+    // Past the limit the shape of the line is not known, so nothing in it is certain.
+    if too_deep {
+        unsure.fill(true);
+    }
+    for (segment, &unsure) in segments.iter().zip(&unsure) {
         let within_scopes =
             std::iter::successors(Some(segment.scope), |&scope| scopes[scope].parent);
         let mut chain: Vec<usize> = within_scopes.filter(|&scope| scope > 0).collect();
@@ -244,7 +258,7 @@ pub fn looked_up(
     if let Some(cli) = ours.filter(|_| printers == 1) {
         read(&text, cli, &mut named);
     } else if !either {
-        named.extend(created_last(&segments, &text));
+        named.extend(created_last(&segments, &unsure, &text));
     }
     // A real address says which of the two a number is, so it goes first.
     guessed.retain(|guess| named.iter().all(|found: &Found| found.key() != guess.key()));
@@ -262,8 +276,8 @@ struct Shell<'a> {
     unknown_repository: bool,
 }
 
-/// Marks in `unsure` what a scope holds that may have been skipped although the line
-/// succeeded. `runs` says the scope certainly ran, and `proven` that it also succeeded.
+/// Marks in `unsure` what a scope holds that may not have run although the line succeeded.
+/// `runs` says the scope certainly ran, and `proven` that it also succeeded.
 fn visit(
     scope: usize,
     runs: bool,
@@ -276,70 +290,103 @@ fn visit(
         Unit::Segment(at) => segments[at].joined,
         Unit::Scope(inner) => scopes[inner].joined,
     };
-    // The and-or lists in the scope.
-    let mut lists: Vec<Vec<Unit>> = Vec::new();
+    let ends = |unit: &Unit| match *unit {
+        Unit::Segment(at) => (segments[at].skipped, segments[at].background),
+        Unit::Scope(inner) => (scopes[inner].skipped, scopes[inner].background),
+    };
+    // The and-or lists in the scope, each a row of pipelines.
+    let mut lists: Vec<Vec<Vec<Unit>>> = Vec::new();
     for &unit in &scopes[scope].units {
-        match lists.last_mut().filter(|_| joined(&unit) != Join::Then) {
-            Some(list) => list.push(unit),
-            None => lists.push(vec![unit]),
+        let join = joined(&unit);
+        match lists.last_mut().filter(|_| join != Join::Then) {
+            Some(list) => match list.last_mut().filter(|_| join == Join::Pipe) {
+                Some(pipeline) => pipeline.push(unit),
+                None => list.push(vec![unit]),
+            },
+            None => lists.push(vec![vec![unit]]),
         }
     }
     let count = lists.len();
     for (index, list) in lists.iter().enumerate() {
-        let either = list.iter().any(|unit| joined(unit) == Join::Or);
+        let either = list.iter().any(|pipeline| joined(&pipeline[0]) == Join::Or);
+        // Nothing waits for a list left running, so the line says nothing of how it went.
+        let background = list
+            .iter()
+            .flatten()
+            .last()
+            .is_some_and(|unit| ends(unit).1);
         // The last list of what succeeded ran every `&&` in it, and each of them succeeded.
-        let holds = proven && !either && index + 1 == count;
+        let holds = proven && !either && !background && index + 1 == count;
         let mut skippable = false;
-        for unit in list {
-            let join = joined(unit);
+        for pipeline in list {
+            let join = joined(&pipeline[0]);
             skippable |= join == Join::Or || (join == Join::And && !holds);
-            let ran = runs && !skippable;
-            match *unit {
-                Unit::Segment(at) => unsure[at] = !ran,
-                // What a substitution says of itself is not what the line says.
-                Unit::Scope(inner) => visit(
-                    inner,
-                    ran,
-                    ran && holds && !scopes[inner].captured,
-                    segments,
-                    scopes,
-                    unsure,
-                ),
+            // `!` turns a pipeline's failure into success.
+            let negated = ends(&pipeline[0]).0;
+            for (member, unit) in pipeline.iter().enumerate() {
+                let ran = runs && !skippable && !negated && !ends(unit).0;
+                match *unit {
+                    Unit::Segment(at) => unsure[at] = !ran,
+                    // Only the last of a pipeline decides how it went, and what a
+                    // substitution says of itself is not what the line says.
+                    Unit::Scope(inner) => visit(
+                        inner,
+                        ran,
+                        ran && holds && member + 1 == pipeline.len() && !scopes[inner].captured,
+                        segments,
+                        scopes,
+                        unsure,
+                    ),
+                }
             }
         }
     }
 }
 
-/// Whether each segment may have been skipped although the line succeeded.
+/// Whether each segment may not have run although the line succeeded.
 fn unsure(segments: &[Segment], scopes: &[Scope]) -> Vec<bool> {
     let mut unsure = vec![false; segments.len()];
     visit(0, true, true, segments, scopes, &mut unsure);
-    // Loops and branches run their bodies some number of times, which may be none.
+    // Loops and branches run their bodies some number of times, which may be none, and a
+    // function's body runs only if something calls it.
     let mut blocks = Vec::new();
+    let (mut defining, mut left) = (false, false);
     for (at, segment) in segments.iter().enumerate() {
-        let first = segment
-            .words
-            .first()
-            .map(String::as_str)
-            .unwrap_or_default();
+        let words: Vec<&str> = segment.words.iter().map(String::as_str).collect();
+        let first = words.first().copied().unwrap_or_default();
+        defining |= first == "function" || words.contains(&"()");
         match first {
             "if" | "while" | "until" | "for" | "case" => blocks.push(true),
-            "{" => blocks.push(unsure[at]),
             "}" | "fi" | "done" | "esac" => {
                 blocks.pop();
             }
             _ => {}
         }
-        unsure[at] |= blocks.contains(&true);
+        if first == "{" || (defining && words.contains(&"{")) {
+            blocks.push(defining || unsure[at]);
+            defining = false;
+        }
+        unsure[at] |= left || blocks.contains(&true);
+        // The line can end here and still succeed.
+        left |= match (first, words.get(1).copied()) {
+            ("exit", None) => segment.joined != Join::Or,
+            ("exit", Some(status)) => status == "0",
+            ("exec", Some(_)) => true,
+            _ => false,
+        };
     }
     unsure
 }
 
 /// What a create that ends the line made. The line succeeded, so the create did, and the last
 /// thing printed is the address it gives.
-fn created_last(segments: &[Segment], texts: &[&str]) -> Option<Found> {
-    let last = segments.iter().rev().find(|segment| !segment.captured)?;
-    if last.redirected || last.detached {
+fn created_last(segments: &[Segment], unsure: &[bool], texts: &[&str]) -> Option<Found> {
+    let (last, &unsure) = segments
+        .iter()
+        .zip(unsure)
+        .rev()
+        .find(|(segment, _)| !segment.captured)?;
+    if unsure || last.redirected || last.detached {
         return None;
     }
     let (cli, kind) = create_in(&last.words)?;
@@ -572,6 +619,9 @@ struct Lexer {
     scopes: Vec<Scope>,
     /// The scope being read.
     scope: usize,
+    /// The next command or group is not to be counted on to have run.
+    skipped: bool,
+    too_deep: bool,
 }
 
 impl Lexer {
@@ -584,6 +634,8 @@ impl Lexer {
             join: Join::Then,
             scopes: vec![Scope::default()],
             scope: 0,
+            skipped: false,
+            too_deep: false,
         }
     }
 
@@ -593,14 +645,17 @@ impl Lexer {
             segments: self.done,
             scopes: self.scopes,
             either: self.either,
+            too_deep: self.too_deep,
         }
     }
 
-    /// Starts a shell inside the one being read. Past the limit, what follows stays where it is.
-    fn enter(&mut self, captured: bool) {
+    /// Starts a shell inside the one being read, and says whether it did. Past the limit,
+    /// what follows stays where it is.
+    fn enter(&mut self, captured: bool) -> bool {
         let depth = self.scopes[self.scope].depth;
         if depth >= DEPTH_LIMIT {
-            return;
+            self.too_deep = true;
+            return false;
         }
         let inner = self.scopes.len();
         self.scopes[self.scope].units.push(Unit::Scope(inner));
@@ -609,9 +664,21 @@ impl Lexer {
             depth: depth + 1,
             joined: self.join,
             captured,
+            skipped: std::mem::take(&mut self.skipped),
+            background: false,
             units: Vec::new(),
         });
         self.scope = inner;
+        true
+    }
+
+    /// Marks what `&` leaves running.
+    fn leave_running(&mut self) {
+        match self.scopes[self.scope].units.last() {
+            Some(&Unit::Segment(at)) => self.done[at].background = true,
+            Some(&Unit::Scope(inner)) => self.scopes[inner].background = true,
+            None => {}
+        }
     }
 
     fn next(&mut self) -> Option<char> {
@@ -622,6 +689,14 @@ impl Lexer {
 
     fn peek(&self) -> Option<char> {
         self.text.get(self.at).copied()
+    }
+
+    /// Whether only blanks come before the next `)`.
+    fn closes_at_once(&self) -> bool {
+        self.text[self.at..]
+            .iter()
+            .find(|c| !matches!(c, ' ' | '\t'))
+            == Some(&')')
     }
 
     /// Reads commands to the end, or to the `)` that closes the substitution being read.
@@ -698,15 +773,36 @@ impl Lexer {
                             last.detached = true;
                         }
                         // A pipeline runs or not as one; `&` ends the list.
-                        self.join = if c == '|' { Join::Pipe } else { Join::Then };
+                        self.join = if c == '|' {
+                            // `|&` takes both streams into the pipe.
+                            self.at += usize::from(self.peek() == Some('&'));
+                            Join::Pipe
+                        } else {
+                            self.leave_running();
+                            Join::Then
+                        };
                     }
                 }
+                // `name()` starts a function; `name=()` is an empty array.
+                '(' if self.closes_at_once()
+                    && word
+                        .as_ref()
+                        .or(command.words.last())
+                        .is_some_and(|name| !name.contains('=')) =>
+                {
+                    while self.next().is_some_and(|c| c != ')') {}
+                    command.take(&mut word);
+                    command.words.push("()".into());
+                }
                 '(' => {
+                    let body = command.words.last().is_some_and(|word| word == "()");
                     self.end(&mut command, &mut word, depth);
                     open.push(self.scope);
-                    self.enter(false);
+                    self.skipped |= body;
                     // What joins the group is the group's, not its first command's.
-                    self.join = Join::Then;
+                    if self.enter(false) {
+                        self.join = Join::Then;
+                    }
                 }
                 ')' => {
                     self.end(&mut command, &mut word, depth);
@@ -728,7 +824,10 @@ impl Lexer {
     fn end(&mut self, command: &mut Command, word: &mut Option<String>, depth: usize) {
         command.take(word);
         let redirected = std::mem::take(&mut command.redirected);
-        let words = std::mem::take(&mut command.words);
+        let mut words = std::mem::take(&mut command.words);
+        let negations = words.iter().take_while(|word| *word == "!").count();
+        words.drain(..negations);
+        self.skipped ^= negations % 2 == 1;
         if !words.is_empty() {
             let join = std::mem::replace(&mut self.join, Join::Then);
             self.scopes[self.scope]
@@ -737,6 +836,8 @@ impl Lexer {
             self.done.push(Segment {
                 joined: join,
                 scope: self.scope,
+                skipped: std::mem::take(&mut self.skipped),
+                background: false,
                 words,
                 captured: depth > 0,
                 redirected,
@@ -846,6 +947,31 @@ mod tests {
             format!("true || {{ :; {NAMED}; }}"),
             format!("if false\nthen\n {NAMED}\nfi"),
             format!("for x in; do\n {NAMED}\ndone"),
+            format!("false && {}{NAMED}{}; true", "(".repeat(16), ")".repeat(16)),
+            format!(
+                "{}false && (echo; {NAMED}){}",
+                "(".repeat(16),
+                ")".repeat(16)
+            ),
+            format!("true | (false && {NAMED}) | cat"),
+            format!("(false && {NAMED}) | cat"),
+            format!("false && ({NAMED}) &"),
+            format!("(false && {NAMED}) &"),
+            format!("false && echo |& cat && {NAMED}; true"),
+            format!("! {NAMED}"),
+            format!("! ({NAMED})"),
+            format!("! echo | {NAMED}"),
+            format!("(false && {NAMED}) || true"),
+            format!("{{ false && {NAMED}; }} || true"),
+            format!("false && {{ echo; {NAMED}; }}; true"),
+            format!("f() {{ echo; {NAMED}; }}"),
+            format!("function f\n{{\n {NAMED}\n}}"),
+            format!("f () ({NAMED})"),
+            format!("false && echo $({NAMED}); true"),
+            format!("echo $(false && {NAMED})"),
+            format!("exit 0; {NAMED}"),
+            format!("test -f x && exit; {NAMED}"),
+            format!("exec true; {NAMED}"),
         ] {
             assert!(found(&command, "").is_empty(), "{command}");
         }
@@ -855,6 +981,17 @@ mod tests {
             format!("echo; cd /work && {NAMED} | head"),
             format!("a || b; {NAMED}"),
             format!("if true; then echo; fi; {NAMED}"),
+            format!("true | (true && {NAMED})"),
+            format!("echo | {NAMED} | cat"),
+            format!("({NAMED}) | cat"),
+            format!("{NAMED} &"),
+            format!("({NAMED}) &"),
+            format!("! false && {NAMED}"),
+            format!("cd /work || exit; {NAMED}"),
+            format!("test -d . || exit 1; {NAMED}"),
+            format!("exec 2>&1; {NAMED}"),
+            format!("f() {{ echo; }}; {NAMED}"),
+            format!("a=(); {NAMED}"),
         ] {
             assert_eq!(found(&command, ""), [ISSUE], "{command}");
         }

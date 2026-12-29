@@ -381,6 +381,61 @@ final class ConversationViewModelTests: XCTestCase {
         try await until { model.originFolder == "/tmp/projects/demo" }
     }
 
+    private nonisolated static func codexOptions(profile: String) -> ConversationOptionsResult {
+        ConversationOptionsResult(
+            agents: [ConversationAgentInfo(agent: .codex, available: true)],
+            profiles: [ConversationChoice(id: "a", label: "A"), ConversationChoice(id: "b", label: "B")],
+            defaults: .init(agent: .codex, profile: profile, permissions: .ask),
+            models: [], reasonings: [])
+    }
+
+    /// A new conversation's first message, held for profile a's list.
+    private func heldFirstMessage(backoff: Duration) async throws
+        -> (ConversationViewModel, RefusingTransport, Task<Void, Never>) {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, options: { _ in Self.codexOptions(profile: "a") })
+        await transport.setCatalogue(ConversationCatalogue(agent: .codex, state: .loading))
+        let model = ConversationViewModel(
+            session: ConversationSession(transport: transport, client: .init(name: "Test Mac", kind: .mac)),
+            baseFolder: "/tmp/projects", openURL: { _, _ in }, pickFolderElsewhere: { nil })
+        model.catalogueBackoff = backoff
+        model.unifiedSkillTrigger = true
+        await model.activate()
+        model.draft = "/ping"
+        let sending = Task { await model.send() }
+        try await until { model.heldMessage == "/ping" }
+        return (model, transport, sending)
+    }
+
+    private func assertTakenBack(_ model: ConversationViewModel, _ transport: RefusingTransport) async {
+        XCTAssertEqual(model.draft, "/ping")
+        XCTAssertNil(model.heldMessage)
+        XCTAssertFalse(model.isSending)
+        let creates = await transport.count(.create)
+        let sends = await transport.count(.send)
+        XCTAssertEqual(creates, 0)
+        XCTAssertEqual(sends, 0)
+    }
+
+    func testAHeldMessageIsTakenBackWhenItsListIsNoLongerWanted() async throws {
+        let (model, transport, sending) = try await heldFirstMessage(backoff: .milliseconds(100))
+        await transport.answerOptions(with: Self.codexOptions(profile: "b"))
+        await model.refreshOptions()
+        await sending.value
+        await assertTakenBack(model, transport)
+    }
+
+    func testAnotherChoicesListDoesNotSendAHeldMessage() async throws {
+        let (model, transport, sending) = try await heldFirstMessage(backoff: .milliseconds(1))
+        try await until { model.heldProblem != nil }
+        await transport.answerOptions(with: Self.codexOptions(profile: "b"))
+        await model.refreshOptions()
+        await transport.setCatalogue(ConversationCatalogue(agent: .codex, state: .ready))
+        await model.loadCatalogue()
+        await sending.value
+        await assertTakenBack(model, transport)
+    }
+
     func testARefusedFirstMessageLeavesTheChoicesOpen() async throws {
         let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 })
         let model = ConversationViewModel(
@@ -1521,6 +1576,8 @@ private actor RefusingTransport: ConversationTransport {
     }
 
     func answerOptions(with result: ConversationOptionsResult) { nextOptions = result }
+
+    func setCatalogue(_ catalogue: ConversationCatalogue) async { await scripted.setCatalogue(catalogue) }
 
     /// The next options request gets `result`, but not until it is released.
     func holdNextOptions(answeringWith result: ConversationOptionsResult) {

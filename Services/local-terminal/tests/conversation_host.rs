@@ -2752,7 +2752,23 @@ struct Listed {
     held: AtomicBool,
 }
 
+/// Lets the held agents go when it is dropped, so that a failed assertion does not leave
+/// the server waiting on them. Declared after the server, so that it goes first.
+struct Held<'a>(&'a AtomicBool);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl Listed {
+    #[must_use]
+    fn hold(&self) -> Held<'_> {
+        self.held.store(true, Ordering::SeqCst);
+        Held(&self.held)
+    }
+
     fn wait(&self) {
         while self.held.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
@@ -3013,7 +3029,7 @@ fn a_catalogue_is_capped_cached_and_refreshed() {
 #[test]
 fn a_slow_agent_is_loading_and_then_ready_from_one_probe() {
     let (server, listed) = lister(Duration::from_millis(100), 1);
-    listed.held.store(true, Ordering::SeqCst);
+    let held = listed.hold();
     let mut client = server.client("Studio Mac", "mac");
     let request = json!({"agent": "lister", "baseFolder": server.project()});
     assert_eq!(
@@ -3024,7 +3040,7 @@ fn a_slow_agent_is_loading_and_then_ready_from_one_probe() {
         client.ok(kind::CATALOGUE, request.clone())["state"],
         "loading"
     );
-    listed.held.store(false, Ordering::SeqCst);
+    drop(held);
     until_ready(&mut client, &request);
     assert_eq!(listed.probes.load(Ordering::SeqCst), 1);
 }
@@ -3189,13 +3205,13 @@ fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever
     assert_eq!(*listed.refreshes.lock().unwrap(), [false, true]);
 
     // Held until after the reply, so only giving up on the agent can produce one.
-    listed.held.store(true, Ordering::SeqCst);
+    let held = listed.hold();
     let answer = client.ok(
         kind::CATALOGUE,
         json!({"conversation": id, "refresh": true}),
     );
     assert_eq!(answer["state"], "loading");
-    listed.held.store(false, Ordering::SeqCst);
+    drop(held);
 }
 
 #[test]
@@ -3361,7 +3377,7 @@ fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
     let kept = request("kept");
     until_ready(&mut client, &kept);
     // Every place a probe can have is taken, and stays taken.
-    listed.held.store(true, Ordering::SeqCst);
+    let held = listed.hold();
     let others: Vec<Value> = (0..8).map(|index| request(&index.to_string())).collect();
     for other in &others {
         assert_eq!(
@@ -3372,14 +3388,14 @@ fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
     let mut refresh = kept.clone();
     refresh["refresh"] = json!(true);
     assert_eq!(client.ok(kind::CATALOGUE, refresh)["state"], "loading");
-    listed.held.store(false, Ordering::SeqCst);
+    drop(held);
     for other in &others {
         until_ready(&mut client, other);
     }
     // The poll that follows says nothing of a refresh.
-    listed.held.store(true, Ordering::SeqCst);
+    let held = listed.hold();
     assert_eq!(client.ok(kind::CATALOGUE, kept.clone())["state"], "loading");
-    listed.held.store(false, Ordering::SeqCst);
+    drop(held);
     until_ready(&mut client, &kept);
     assert_eq!(listed.probes.load(Ordering::SeqCst), 10);
 }

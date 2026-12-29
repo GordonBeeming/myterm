@@ -249,6 +249,89 @@ final class ConversationUnifiedTriggerTests: XCTestCase {
         XCTAssertEqual(sent("`a\n#b /ping`"), "`a\n#b /ping`")
     }
 
+    func testAnInlineSpanStopsAtABlankLine() {
+        for text in ["`a\n\n`x /ping `",
+                     "`a\n  \n`x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanStopsAtAThematicBreak() {
+        for text in ["`a\n***\n`x /ping `",
+                     "`a\n---\n`x /ping `",
+                     "`a\n___\n`x /ping `",
+                     "`a\n* * *\n`x /ping `",
+                     "`a\n- - -\n`x /ping `",
+                     "`a\n    ***\n`x /ping `",
+                     "> `a\n> ***\n> `x /ping `",
+                     "- `a\n  ***\n  `x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanStopsAtAHeading() {
+        for text in ["`a\n# h\n`x /ping `",
+                     "`a\n    # h\n`x /ping `",
+                     "> `a\n> # h\n> `x /ping `",
+                     "- `a\n  # h\n  `x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanStopsAtAFence() {
+        for text in ["`a\n```\n```\n`x /ping `",
+                     "`a\n~~~\n~~~\n`x /ping `",
+                     "> `a\n> ```\n> ```\n> `x /ping `",
+                     "- `a\n  ```\n  ```\n  `x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanStopsAtAListItemStarting() {
+        for text in ["`a\n- `x /ping `",
+                     "`a\n1. `x /ping `",
+                     "`a\n    - `x /ping `",
+                     "- `a\n- `x /ping `",
+                     "> `a\n> - `x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanStopsAtAListEnding() {
+        for text in ["- `a\n`x /ping `",
+                     "1. `a\n`x /ping `",
+                     "> - `a\n> `x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanStopsAtAQuoteStarting() {
+        for text in ["`a\n> `x /ping `",
+                     "`a\n    > `x /ping `",
+                     "- `a\n  > `x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanStopsAtAQuoteEnding() {
+        for text in ["> `a\n`x /ping `",
+                     "> > `a\n> `x /ping `"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnInlineSpanRunsOnWhereTheRendererKeepsOneBlock() {
+        for text in ["`a\n/ping`", "`a\n    /ping`", "`a\n--\n/ping`", "`a\n#\n/ping`", "- `a\n  /ping`",
+                     "> `a\n> /ping`"] {
+            XCTAssertEqual(sent(text), text)
+        }
+    }
+
+    func testAnIndentedFenceInAParagraphIsStillAFence() {
+        XCTAssertEqual(sent("a\n    ```\n/ping"), "a\n    ```\n/ping")
+        XCTAssertEqual(sent("    ```\n/ping"), "    ```\n/ping")
+    }
+
     func testAnEscapedBacktickOpensNothing() {
         XCTAssertEqual(sent(#"\` ` /ping `"#), #"\` ` /ping `"#)
         XCTAssertEqual(sent(#"\`` /ping `"#), #"\`` /ping `"#)

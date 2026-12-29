@@ -120,7 +120,7 @@ extension ConversationViewModel {
         agentsOwnTrigger(entry).map { "sent to \(agentName) as \($0)\(entry.name)" }
     }
 
-    /// The text the agent is to get, or nil when the person took the message back. A list that has
+    /// The text the agent is to get, or nil when the message is to go back to the composer. A list that has
     /// not arrived holds the message until it does, or the person says what to do; what was typed
     /// is never sent untranslated on its own.
     func translated(_ text: String) async -> String? {
@@ -133,14 +133,20 @@ extension ConversationViewModel {
             return list.translatingForAgent(text, unifiedTrigger: unifiedSkillTrigger)
         }
         heldMessage = text
-        defer { heldMessage = nil }
+        heldKey = key
+        defer {
+            heldMessage = nil
+            heldKey = nil
+        }
         let outcome = await withCheckedContinuation { continuation in
             heldRelease = continuation
             Task { await loadCatalogue() }
         }
         switch outcome {
         case .listed:
-            return settledCatalogue(for: key)?.translatingForAgent(text, unifiedTrigger: unifiedSkillTrigger) ?? text
+            // Another list may have arrived, for choices this message was not sent with.
+            guard catalogueKey == key, let list = settledCatalogue(for: key) else { return nil }
+            return list.translatingForAgent(text, unifiedTrigger: unifiedSkillTrigger)
         case .asTyped: return text
         case .takenBack: return nil
         }
@@ -305,6 +311,11 @@ extension ConversationViewModel {
     }
 
     private func runCatalogueLoad(_ key: ConversationCatalogueKey, refresh: Bool) async {
+        // The host's defaults can move the choices while a message waits, and the list it was
+        // waiting for is then dropped, so nothing else would end the wait.
+        defer {
+            if let heldKey, heldKey != catalogueKey { releaseHeld(.takenBack) }
+        }
         if refresh || catalogueOwner != key { catalogue = nil }
         catalogueOwner = key
         catalogueFailure = nil
