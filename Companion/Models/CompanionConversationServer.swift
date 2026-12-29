@@ -295,7 +295,8 @@ final class CompanionConversationServer {
     /// is none, and a fresh one can be started.
     func resumedNewConversation() -> ConversationRoute? {
         if let newConversation {
-            if holdsUnsentWork(newConversation.model) {
+            // Once it has been created it is reached from the list, and this entry starts another.
+            if newConversation.model.conversationID == nil, holdsUnsentWork(newConversation.model) {
                 models[newConversation.route.id] = newConversation.model
                 return newConversation.route
             }
@@ -357,9 +358,8 @@ final class CompanionConversationServer {
             await Task.yield()
         }
         for model in models.values where !model.draft.isEmpty {
-            let isNew = newConversation?.model === model
             drafts.keep(ConversationDrafts.Draft(text: model.draft, picks: model.picks, baseFolder: model.baseFolder),
-                        serverID: serverID, conversationID: isNew ? nil : model.conversationID)
+                        serverID: serverID, conversationID: model.conversationID)
         }
     }
 

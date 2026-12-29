@@ -215,6 +215,41 @@ final class ConversationTests: XCTestCase {
         await link.close()
     }
 
+    func testAFollowUpTypedAfterCreatingBelongsToTheCreatedConversation() async throws {
+        let drafts = ConversationDrafts()
+        let stream = HostLosingStream()
+        let link = RelayServerLink(open: { use in try await use(stream) })
+        let server = CompanionConversationServer(serverID: "created", name: "Server", drafts: drafts)
+        await server.follow(RelayConversationTransport(link: link))
+        await link.startConversations()
+        try await eventually { server.listStatus == .live }
+        let route = ConversationRoute.new(serverID: server.serverID, baseFolder: "/demo")
+        let model = try XCTUnwrap(server.model(for: route))
+        server.appeared(model, for: route)
+        await model.activate()
+        model.draft = "please fix the build"
+        let sending = Task { await model.send() }
+        try await eventually { stream.unansweredCreate != nil }
+        try stream.acceptCreate(summary(id: "c1", waitingFor: .message))
+        await sending.value
+        XCTAssertEqual(model.conversationID, "c1")
+        XCTAssertEqual(model.draft, "")
+
+        model.draft = "and the tests"
+        XCTAssertNil(server.resumedNewConversation())
+        await server.close()
+        await link.close()
+
+        let again = CompanionConversationServer(serverID: "created", name: "Server", drafts: drafts)
+        await again.follow(ControlledTransport())
+        XCTAssertNil(again.resumedNewConversation())
+        let fresh = ConversationRoute.new(serverID: again.serverID, baseFolder: "/demo")
+        XCTAssertEqual(again.model(for: fresh)?.draft, "")
+        let created = ConversationRoute(serverID: again.serverID, conversationID: "c1", baseFolder: "/tmp/a")
+        XCTAssertEqual(again.model(for: created)?.draft, "and the tests")
+        await again.close()
+    }
+
     func testUnsentTextComesBackWhenTheServerIsSelectedAgain() async throws {
         let drafts = ConversationDrafts()
         let first = CompanionConversationServer(serverID: "kept", name: "Server", drafts: drafts)
@@ -400,6 +435,12 @@ private final class HostLosingStream: RelayServerByteStream, Sendable {
     private let creating = OSAllocatedUnfairLock<String?>(initialState: nil)
     var unansweredCreate: String? { creating.withLock { $0 } }
 
+    func acceptCreate(_ summary: ConversationSummary) throws {
+        guard let id = unansweredCreate else { return }
+        let json = String(decoding: try JSONEncoder().encode(summary), as: UTF8.self)
+        reply(.ok, #"{"id":"\#(id)","result":{"summary":\#(json)}}"#)
+    }
+
     func refuseCreate() {
         guard let id = unansweredCreate else { return }
         reply(.error, #"{"id":"\#(id)","code":"invalid","message":"No room."}"#)
@@ -428,6 +469,8 @@ private final class HostLosingStream: RelayServerByteStream, Sendable {
             reply(.ok, #"{"id":"\#(id)","result":{"agents":[],"profiles":[],"defaults":{"agent":"claude"},"models":[],"reasonings":[]}}"#)
         } else if bytes.first == ConversationRequestKind.create.rawValue {
             creating.withLock { $0 = id }
+        } else if bytes.first == ConversationRequestKind.send.rawValue {
+            reply(.ok, #"{"id":"\#(id)","result":{"messageId":"m1"}}"#)
         } else if bytes.first == ConversationRequestKind.folders.rawValue {
             folders.withLock { $0 = id }
         } else {
