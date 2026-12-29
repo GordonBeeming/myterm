@@ -27,6 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::AtomicI32;
 use std::sync::mpsc::SyncSender;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 const CLIENT: [u8; 16] = [0xab; 16];
@@ -49,11 +50,17 @@ pub(super) fn idle_wait() -> i32 {
     })
 }
 
+/// Darwin cannot accept or pair a socket and mark it as not to be inherited in one step. A host
+/// that another test starts in between holds a copy, and closing the socket then goes unnoticed.
+static TURN: Mutex<()> = Mutex::new(());
+
 struct Bridge {
     directory: TestDirectory,
     owners: UnixListener,
     frontend: Option<Frontend>,
     host: Option<Child>,
+    // Last, so that the next test starts after this one has let go of everything.
+    _turn: MutexGuard<'static, ()>,
 }
 
 struct Frontend {
@@ -117,6 +124,14 @@ impl Frontend {
         if self.idle_wait.swap(POLL_TIMEOUT, Ordering::AcqRel) == ASLEEP {
             let _ = UnixStream::connect(&self.public);
         }
+        let deadline = Instant::now() + WAIT;
+        while !self.thread.is_finished() {
+            if Instant::now() >= deadline {
+                assert!(thread::panicking(), "the frontend did not leave");
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         let result = self.thread.join();
         if !thread::panicking() {
             assert!(matches!(result, Ok(Ok(Exit::Finished))));
@@ -130,6 +145,7 @@ fn paths(directory: &Path) -> Paths {
 
 impl Bridge {
     fn new() -> io::Result<Self> {
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let directory = TestDirectory::new()?;
         let owners = UnixListener::bind(directory.0.join("o"))?;
         owners.set_nonblocking(true)?;
@@ -138,6 +154,7 @@ impl Bridge {
             directory,
             owners,
             host: None,
+            _turn: turn,
         })
     }
 
@@ -766,6 +783,7 @@ fn a_host_that_does_not_accept_the_client_in_time_fails_its_requests() -> io::Re
 fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
+    let _owner = bridge.owner()?;
     phone.hello()?;
     let conversation = phone.create(&bridge.folder())?;
     phone.subscribe(&conversation)?;
@@ -1219,6 +1237,7 @@ fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> 
     assert!(phone.is_closed());
 
     let mut phone = bridge.client()?;
+    let _owner = bridge.owner()?;
     phone.hello()?;
     let page = phone.ok(
         kind::SUBSCRIBE,
