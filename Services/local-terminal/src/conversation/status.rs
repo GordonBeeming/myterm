@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use super::artifacts::github_repository;
+use super::artifacts::{self, Origin};
 use super::events::Status;
 use super::process;
 
@@ -56,9 +56,9 @@ pub fn folder(folder: &Path, environment: &BTreeMap<String, String>) -> Status {
     }
 }
 
-/// The GitHub `owner/repo` behind the folder's `origin`.
-pub fn origin(folder: &Path, environment: &BTreeMap<String, String>) -> Option<String> {
+/// Read with the rest of the folder's state, so that collecting artifacts never has to.
+pub fn origin(folder: &Path, environment: &BTreeMap<String, String>) -> Option<Origin> {
     git(folder, environment, &["remote", "get-url", "origin"])
         .as_deref()
-        .and_then(github_repository)
+        .and_then(artifacts::remote_origin)
 }

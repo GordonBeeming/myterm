@@ -7,6 +7,7 @@ import os
 /// Carries conversation frames over the conversation host's Unix socket, reconnecting with backoff
 /// for as long as it lives. It never replays a frame: what was not written is reported to the caller.
 public final class ConversationSocketTransport: ConversationTransport, @unchecked Sendable {
+    public let isRelayed = false
     public typealias Authenticate = @Sendable (Int32) throws -> Void
 
     public let events: AsyncStream<ConversationTransportEvent>

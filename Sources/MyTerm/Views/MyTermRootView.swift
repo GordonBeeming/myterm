@@ -1,7 +1,6 @@
 import AppKit
 import MyTermCore
 import MyTermUI
-import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -362,7 +361,6 @@ private struct WorkspaceContentView: View {
         .overlay {
             if model.isJumpPalettePresented { JumpPaletteView(model: model) }
         }
-        .quickLookPreview($model.previewedConversationFile)
         .alert(
             "MyTerm does not open this kind of link",
             isPresented: Binding(
@@ -380,9 +378,6 @@ private struct WorkspaceContentView: View {
         }
         .sheet(isPresented: $model.isSessionInboxPresented) {
             SessionNavigationView(model: model)
-        }
-        .sheet(isPresented: $model.isConversationPickerPresented) {
-            ConversationPickerView(model: model)
         }
         .sheet(isPresented: $model.isTerminalSnippetsPresented) {
             TerminalSnippetsView(model: model)

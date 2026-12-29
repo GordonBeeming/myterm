@@ -16,12 +16,70 @@ pub struct Output {
 }
 
 const STDERR_LIMIT: usize = 16 * 1024;
+/// How long a killed group gets to empty. It takes milliseconds; this is for a loaded machine.
+pub const GROUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Kills every process in a group. `ESRCH` means there is none left.
+pub fn signal_group(group: libc::pid_t) -> io::Result<()> {
+    // SAFETY: signalling a process group has no memory effects.
+    match unsafe { libc::killpg(group, libc::SIGKILL) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Signals until the group is empty. macOS answers `EPERM`, not `ESRCH`, while a group holds
+/// only processes that have exited and not been collected, which is what killed helpers are
+/// for a few milliseconds. A group that is still there at the end is a real failure.
+pub fn end_group(mut signal: impl FnMut() -> io::Result<()>, within: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + within;
+    loop {
+        let outcome = signal();
+        if matches!(&outcome, Err(error) if error.raw_os_error() == Some(libc::ESRCH)) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(outcome
+                .err()
+                .unwrap_or_else(|| io::Error::other("it is still running")));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 pub fn run(
     command: &mut Command,
     input: Option<Vec<u8>>,
     timeout: Duration,
     stdout_limit: usize,
+) -> io::Result<Output> {
+    run_in_group(command, input, timeout, stdout_limit, &mut None)
+}
+
+/// As `run`, for a helper that has no business leaving anything behind: its whole group is
+/// ended however it finished.
+pub fn run_and_sweep(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    stdout_limit: usize,
+) -> io::Result<Output> {
+    let mut group = None;
+    let output = run_in_group(command, input, timeout, stdout_limit, &mut group);
+    if let Some(group) = group {
+        if let Err(error) = end_group(|| signal_group(group), GROUP_TIMEOUT) {
+            eprintln!("Could not stop everything a helper started: {error}");
+        }
+    }
+    output
+}
+
+fn run_in_group(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    stdout_limit: usize,
+    started: &mut Option<libc::pid_t>,
 ) -> io::Result<Output> {
     // A group of its own, so that a timeout also stops whatever the helper started.
     command
@@ -44,6 +102,7 @@ pub fn run(
     let stderr = drain(child.stderr.take(), STDERR_LIMIT);
     let deadline = Instant::now() + timeout;
     let group = child.id() as libc::pid_t;
+    *started = Some(group);
     let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "The command took too long");
     let status = loop {
         if let Some(status) = child.try_wait()? {

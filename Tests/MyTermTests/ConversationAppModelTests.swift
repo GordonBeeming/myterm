@@ -2,6 +2,7 @@ import Darwin
 import MyTermCore
 import MyTermPlatform
 import MyTermUI
+import Observation
 import XCTest
 @testable import MyTerm
 
@@ -19,6 +20,7 @@ final class ConversationAppModelTests: XCTestCase {
 
     override func tearDown() async throws {
         server = nil
+        UserDefaults.standard.removeObject(forKey: AppModel.artifactsWidthKey)
         UserDefaults.standard.removePersistentDomain(forName: "MyTermTests.\(directory.lastPathComponent)")
         try FileManager.default.removeItem(at: directory)
     }
@@ -168,7 +170,7 @@ final class ConversationAppModelTests: XCTestCase {
         XCTAssertEqual(kinds.filter { $0 == ConversationRequestKind.send.rawValue }.count, 1)
     }
 
-    func testTurningTheSettingOffKeepsTheMarkerAndOpenConversationReachable() async throws {
+    func testTurningTheSettingOffKeepsTheServersConversationHost() async throws {
         server.next = try fixtureTransport()
         let model = try makeModel()
         await model.setUsesConversations(true)
@@ -176,7 +178,6 @@ final class ConversationAppModelTests: XCTestCase {
         try model.store.flush()
 
         XCTAssertTrue(server.files.isEnabled)
-        XCTAssertTrue(model.offersOpenConversation)
 
         // A restart of the Mac empties the server's runtime folder.
         try FileManager.default.removeItem(at: server.files.directory)
@@ -185,7 +186,6 @@ final class ConversationAppModelTests: XCTestCase {
         await relaunched.conversationStartup?.value
 
         XCTAssertTrue(server.files.isEnabled)
-        XCTAssertTrue(relaunched.offersOpenConversation)
         XCTAssertFalse(relaunched.offersConversations)
     }
 
@@ -194,7 +194,6 @@ final class ConversationAppModelTests: XCTestCase {
         let model = try makeModel()
         await model.setUsesConversations(true)
         await model.setUsesConversations(false)
-        XCTAssertFalse(model.offersOpenConversation)
         try model.store.flush()
 
         // Then a paired device starts one, and the Mac restarts.
@@ -204,7 +203,6 @@ final class ConversationAppModelTests: XCTestCase {
         await relaunched.conversationStartup?.value
 
         XCTAssertTrue(server.files.isEnabled)
-        XCTAssertTrue(relaunched.offersOpenConversation)
     }
 
     func testAServerThatAnswersLateClearsNothingItShouldNot() async throws {
@@ -292,21 +290,6 @@ final class ConversationAppModelTests: XCTestCase {
 
         XCTAssertNotNil(profiles[0])
         XCTAssertNotEqual(profiles[0], profiles[1])
-    }
-
-    func testThePickerOpensInThePaneThatAskedForIt() async throws {
-        server.next = try fixtureTransport()
-        let model = try makeModel()
-        await model.setUsesConversations(true)
-        let asked = model.store.selectedWorkspace.focusedTabGroupID
-        model.splitFocusedTerminal(orientation: .horizontal)
-        XCTAssertNotEqual(model.store.selectedWorkspace.focusedTabGroupID, asked)
-        let summary = try await XCTUnwrapAsync(try await model.conversations.session?.list().first)
-
-        model.presentConversationPicker(in: asked)
-        model.openExistingConversation(summary, into: model.conversationPickerDestination)
-
-        XCTAssertEqual(model.store.selectedWorkspace.group(id: asked)?.tabs.filter(\.isConversation).count, 1)
     }
 
     func testTheSidebarSlotShowsTheMostUrgentOfTerminalAndConversation() {
@@ -513,62 +496,109 @@ final class ConversationAppModelTests: XCTestCase {
         try await waitForMore(than: before)
     }
 
-    func testAConversationsFileIsRoutedByItsKind() async throws {
-        let model = try makeModel()
+    func testAConversationsFilesAndLinksAreRoutedAsATerminalsAre() async throws {
+        let engine = CapturingTerminalEngine()
+        var commands: [String] = []
+        var defaultApp: [String] = []
+        var webApps: [String] = []
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: engine,
+            startsTerminalProcesses: true,
+            browserLauncherURL: nil,
+            textFileOpenCommandRunner: { command, _, _, completion in
+                commands.append("\(command.script) <\(command.path)>")
+                completion(0)
+            },
+            externalFileOpener: { defaultApp.append($0.lastPathComponent); return true },
+            externalWebOpener: { url, _, _ in webApps.append(url.absoluteString); return true },
+            conversationServer: server
+        )
         await model.setUsesConversations(true)
+        model.updateGlobalSettings {
+            $0.textFileOpenCommand = "editor {file}"
+            $0.webLinkDestination = .myterm
+            $0.webLinkRules = [WebLinkRule(
+                domain: "external.example", destination: .application(bundleIdentifier: "com.apple.Safari"))]
+        }
         model.createConversationTab()
-        let pane = try XCTUnwrap(conversationTabs(model).first?.conversationSession)
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        let pane = try XCTUnwrap(tab.conversationSession)
         var revealed: [String] = []
-        var option = false
         model.conversationFiles = ConversationFileOpener(
-            reveal: { revealed.append($0.lastPathComponent) },
-            wantsReveal: { option },
+            reveal: { revealed.append($0.lastPathComponent) }, wantsReveal: { false },
             composeMail: { _ in XCTFail("No mail here") })
-        func file(_ name: String, mode: Int = 0o600) throws -> String {
-            let url = directory.appendingPathComponent(name)
+        let folder = URL(fileURLWithPath: pane.folder, isDirectory: true).resolvingSymlinksInPath()
+        let files = directory.appendingPathComponent("files").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        func file(_ name: String, mode: Int = 0o600) throws -> URL {
+            let url = files.appendingPathComponent(name)
             try Data("x".utf8).write(to: url)
             try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
-            return url.path
+            return url
         }
-        func open(_ path: String) -> String? {
-            model.previewedConversationFile = nil
-            model.openConversationFile(path, paneID: pane.paneID)
-            return model.previewedConversationFile?.lastPathComponent
+        var pages: [URL] {
+            model.store.selectedWorkspace.allTabs.compactMap { $0.browserSession?.url }
         }
-        var pages: [String] {
-            model.store.selectedWorkspace.allTabs.compactMap { $0.browserSession?.url.lastPathComponent }
+        func click(_ url: URL) {
+            model.openFromConversation(
+                url, fromAgent: false, workspaceID: model.store.selectedWorkspaceID,
+                tabID: tab.id, paneID: pane.paneID)
         }
-        let focused = model.store.selectedWorkspace.focusedTabGroupID
+        let plan = try file("plan.md")
+        let page = try file("index.html")
+        let image = try file("file-types.png")
 
-        for name in ["notes.txt", "README.md", "data.json", "rows.csv", "shot.png", "paper.pdf", "main.swift"] {
-            XCTAssertEqual(open(try file(name)), name)
-        }
+        model.openConversationFile(plan.path, paneID: pane.paneID)
+        model.openConversationFile(page.path, paneID: pane.paneID)
+        model.openConversationFile(image.path, paneID: pane.paneID)
+
+        XCTAssertEqual(commands, [#"exec editor "${1}" <"# + "\(plan.path)>"])
+        XCTAssertEqual(pages.map(\.lastPathComponent), ["index.html"])
+        XCTAssertEqual(defaultApp, ["file-types.png"])
+
+        click(try XCTUnwrap(URL(string: "https://external.example/issues/1")))
+        click(try XCTUnwrap(URL(string: "https://inside.example/pull/2")))
+
+        XCTAssertEqual(webApps, ["https://external.example/issues/1"])
+        XCTAssertEqual(pages.last?.host, "inside.example")
+
+        // The same inputs from a terminal reach the same three places.
+        model.createTerminalTab()
+        let terminal = try XCTUnwrap(engine.sessions.last)
+        terminal.onEvent?(.openURL(plan))
+        terminal.onEvent?(.openURL(image))
+        terminal.onEvent?(.openURL(page))
+        terminal.onEvent?(.openURL(try XCTUnwrap(URL(string: "https://external.example/issues/1"))))
+
+        XCTAssertEqual(commands, Array(repeating: #"exec editor "${1}" <"# + "\(plan.path)>", count: 2))
+        XCTAssertEqual(defaultApp, ["file-types.png", "file-types.png"])
+        XCTAssertEqual(pages.filter { $0.lastPathComponent == "index.html" }.count, 2)
+        XCTAssertEqual(webApps.count, 2)
+
+        // A relative path starts at the conversation's working folder.
+        let relative = folder.appendingPathComponent("relative-\(UUID().uuidString).md")
+        try Data("x".utf8).write(to: relative)
+        defer { try? FileManager.default.removeItem(at: relative) }
+        model.openConversationFile(relative.lastPathComponent, paneID: pane.paneID)
+        click(try XCTUnwrap(URL(string: relative.lastPathComponent)))
+
+        XCTAssertEqual(commands.suffix(2), Array(repeating: #"exec editor "${1}" <"# + "\(relative.path)>", count: 2)[...])
         XCTAssertTrue(revealed.isEmpty)
-        XCTAssertTrue(pages.isEmpty)
-
-        XCTAssertNil(open(try file("report.html")))
-        XCTAssertNil(open(try file("old.HTM")))
-        XCTAssertEqual(pages.sorted(), ["old.HTM", "report.html"])
-        XCTAssertEqual(model.store.selectedWorkspace.focusedTabGroupID, focused)
-
-        let app = directory.appendingPathComponent("Thing.app")
-        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
-        XCTAssertNil(open(app.path))
-        XCTAssertNil(open(try file("run.command")))
-        XCTAssertNil(open(try file("build.sh", mode: 0o700)))
-        XCTAssertNil(open(try file("setup.pkg")))
-        let link = directory.appendingPathComponent("innocent.txt")
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: app)
-        XCTAssertNil(open(link.path))
-        XCTAssertEqual(revealed, ["Thing.app", "run.command", "build.sh", "setup.pkg", "Thing.app"])
-
-        option = true
-        XCTAssertNil(open(try file("notes.txt")))
-        XCTAssertEqual(revealed.last, "notes.txt")
-        option = false
         XCTAssertNil(model.errorDescription)
 
-        XCTAssertNil(open(directory.path + "/gone.txt"))
+        // What would run by being opened is only shown.
+        let link = files.appendingPathComponent("innocent.md")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: try file("run.command"))
+        for url in [try file("setup.pkg"), try file("build", mode: 0o700), link] {
+            model.openConversationFile(url.path, paneID: pane.paneID)
+        }
+
+        XCTAssertEqual(revealed, ["setup.pkg", "build", "run.command"])
+        XCTAssertEqual(defaultApp.count, 2)
+
+        model.openConversationFile(files.path + "/gone.txt", paneID: pane.paneID)
         XCTAssertNotNil(model.errorDescription)
     }
 
@@ -642,6 +672,227 @@ final class ConversationAppModelTests: XCTestCase {
             XCTAssertEqual(request.allProfiles, true)
             XCTAssertEqual(options.profiles.map(\.id), ["auto"])
         }
+    }
+
+    func testTheCommandBrowserChordBelongsToConversationPanesOnly() {
+        let chord = MyTermCommandShortcuts.browseCommands
+        XCTAssertEqual(chord, KeyChord(key: "/", modifiers: [.command]))
+        // Unclaimed by any other command, and not taken from a web page.
+        XCTAssertFalse(MyTermCommandShortcuts.allReserved.contains(chord))
+    }
+
+    func testBrowsingCommandsOpensTheFocusedConversationsBrowser() async throws {
+        let (model, _, viewModel, tab) = try await openedConversation()
+        model.createTerminalTab()
+
+        XCTAssertFalse(model.canBrowseConversationCommands)
+        model.browseConversationCommands()
+        XCTAssertFalse(viewModel.isShowingCatalogueBrowser)
+
+        model.selectTab(tab.id, in: try XCTUnwrap(model.store.selectedWorkspace.focusedTabGroup).id)
+
+        XCTAssertTrue(model.canBrowseConversationCommands)
+        model.browseConversationCommands()
+        XCTAssertTrue(viewModel.isShowingCatalogueBrowser)
+    }
+
+    func testTheSharedSkillTriggerIsOffPersistedAndReachesOpenPanes() async throws {
+        let (model, _, viewModel, _) = try await openedConversation()
+        XCTAssertFalse(model.store.globalSettings.unifiesSkillTrigger)
+        XCTAssertFalse(viewModel.unifiedSkillTrigger)
+
+        model.setUnifiesSkillTrigger(true)
+
+        XCTAssertTrue(viewModel.unifiedSkillTrigger)
+        let saved = try JSONDecoder().decode(
+            TerminalPreferences.self, from: JSONEncoder().encode(model.store.globalSettings))
+        XCTAssertTrue(saved.unifiesSkillTrigger)
+
+        model.setUnifiesSkillTrigger(false)
+
+        XCTAssertFalse(viewModel.unifiedSkillTrigger)
+    }
+
+    func testTheBrowseMenuNoticesAPaneMakingItsViewModel() async throws {
+        server.next = try fixtureTransport()
+        let model = try makeModel(isActive: true)
+        await model.setUsesConversations(true)
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+        model.openExistingConversation(summary)
+        let pane = try XCTUnwrap(conversationTabs(model).first?.conversationSession)
+        let changed = expectation(description: "The menu is asked again")
+        withObservationTracking {
+            XCTAssertFalse(model.canBrowseConversationCommands)
+        } onChange: {
+            changed.fulfill()
+        }
+
+        let viewModel = model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID)
+
+        await fulfillment(of: [changed], timeout: 5)
+        await viewModel.activate()
+        try await waitUntil { model.canBrowseConversationCommands }
+    }
+
+    func testBrowsingIsNotOfferedWhileTheComposerIsDisabled() async throws {
+        let (model, transport, viewModel, _) = try await openedConversation()
+        try await waitUntil { model.canBrowseConversationCommands }
+
+        await transport.disconnect()
+        try await waitUntil { viewModel.composerDisabledReason != nil }
+
+        XCTAssertFalse(model.canBrowseConversationCommands)
+        model.browseConversationCommands()
+        XCTAssertFalse(viewModel.isShowingCatalogueBrowser)
+    }
+
+    func testAnAgentsExecutableNeverReachesTheDefaultApplication() async throws {
+        var defaultApp: [URL] = []
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: nil,
+            startsTerminalProcesses: false,
+            textFileOpenCommandRunner: { _, _, _, _ in XCTFail("No opener may be given these") },
+            textFileOpenCommandAvailabilityChecker: { _ in false },
+            externalFileOpener: { defaultApp.append($0); return true },
+            conversationServer: server
+        )
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let pane = try XCTUnwrap(conversationTabs(model).first?.conversationSession)
+        var revealed: [String] = []
+        model.conversationFiles = ConversationFileOpener(
+            reveal: { revealed.append($0.lastPathComponent) }, wantsReveal: { false }, composeMail: { _ in })
+        let script = directory.appendingPathComponent("run.sh")
+        try Data("#!/bin/sh\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        let command = directory.appendingPathComponent("run.command")
+        try Data("#!/bin/sh\n".utf8).write(to: command)
+
+        // No editor command, the default one with nothing to run it, and one that would launch.
+        for template in ["", TerminalPreferences.defaultTextFileOpenCommand, "/usr/bin/open {file}"] {
+            model.updateGlobalSettings {
+                $0.nativeTextFilePatterns = ["*.sh", "*.command"]
+                $0.textFileOpenCommand = template
+            }
+            model.openConversationFile(script.path, paneID: pane.paneID)
+            model.openConversationFile(command.path, paneID: pane.paneID)
+        }
+
+        XCTAssertEqual(revealed, Array(repeating: ["run.sh", "run.command"], count: 3).flatMap { $0 })
+        XCTAssertTrue(defaultApp.isEmpty)
+    }
+
+    func testALinkToAnotherComputersFileIsRefused() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        let pane = try XCTUnwrap(tab.conversationSession)
+        var revealed: [String] = []
+        model.conversationFiles = ConversationFileOpener(
+            reveal: { revealed.append($0.lastPathComponent) }, wantsReveal: { true }, composeMail: { _ in })
+        let file = directory.appendingPathComponent("x.md")
+        try Data("x".utf8).write(to: file)
+        func click(_ host: String) throws {
+            model.openFromConversation(
+                try XCTUnwrap(URL(string: "file://\(host)\(file.path)")), fromAgent: false,
+                workspaceID: model.store.selectedWorkspaceID, tabID: tab.id, paneID: pane.paneID)
+        }
+
+        try click("other-machine")
+
+        XCTAssertTrue(revealed.isEmpty)
+        XCTAssertNotNil(model.errorDescription)
+
+        try click("")
+        try click("localhost")
+
+        XCTAssertEqual(revealed, ["x.md", "x.md"])
+    }
+
+    /// Runs the real opener: the name reaches the program as one argument, however it is quoted.
+    func testAFilesNameIsNeverReadByTheShell() async throws {
+        let folder = directory.appendingPathComponent("names")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let output = folder.appendingPathComponent("out")
+        let name = "-it's $(touch ran) `touch ran`; touch ran \"q\"\n$HOME.md"
+        let path = folder.appendingPathComponent(name).path
+        let placeholders = [
+            "{file}", "'{file}'", "\"{file}\"", "",
+            // Inside a command substitution the quoting starts over.
+            "\"$(printf %s '{file}')\"", "\"$(printf %s \"{file}\")\"", "\"$(printf %s {file})\"",
+            "\"`printf %s '{file}'`\"", "\"$( (printf %s '{file}') )\"",
+        ]
+        for placeholder in placeholders {
+            let finished = expectation(description: placeholder)
+            let template = "/usr/bin/printf %s \(placeholder) > '\(output.path)'"
+            try AppModel.runTextFileOpenCommand(
+                TextFileOpenCommand(script: AppModel.textFileOpenScript(template), path: path),
+                environment: ProcessInfo.processInfo.environment,
+                currentDirectory: folder
+            ) { status in
+                XCTAssertEqual(status, 0, placeholder)
+                finished.fulfill()
+            }
+            await fulfillment(of: [finished], timeout: 20)
+
+            XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), path, placeholder)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("ran").path))
+        }
+    }
+
+    func testBrowsingIsNotOfferedByAServerWithoutTheCatalogue() async throws {
+        let transport = try fixtureTransport()
+        await transport.setFeatures([])
+        server.next = transport
+        let model = try makeModel(isActive: true)
+        await model.setUsesConversations(true)
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+
+        model.openExistingConversation(summary)
+
+        XCTAssertFalse(model.canBrowseConversationCommands)
+    }
+
+    func testTheReadingWidthSettingAndArtifactsWidthReachPanes() async throws {
+        let (model, _, viewModel, _) = try await openedConversation()
+        XCTAssertFalse(viewModel.usesReadingWidth)
+
+        model.setUsesConversationReadingWidth(true)
+        viewModel.artifactsWidth = 512
+
+        XCTAssertTrue(viewModel.usesReadingWidth)
+        XCTAssertEqual(UserDefaults.standard.double(forKey: AppModel.artifactsWidthKey), 512)
+        XCTAssertFalse(model.canFindInSelectedTab, "There is no panel to search")
+        viewModel.isShowingArtifacts = true
+        XCTAssertTrue(model.canFindInSelectedTab)
+    }
+
+    func testClosingAPaneEndsItsHeldMessagesSend() async throws {
+        let (model, transport, viewModel, tab) = try await openedConversation()
+        await transport.setCatalogue(ConversationCatalogue(agent: .scripted, state: .loading))
+        model.setUnifiesSkillTrigger(true)
+        viewModel.draft = "/ping"
+        var ended = false
+        let sending = Task {
+            await viewModel.send()
+            ended = true
+        }
+        try await waitUntil { viewModel.heldMessage == "/ping" }
+
+        model.closeTab(tab.id)
+
+        try await waitUntil { ended }
+        await sending.value
+        XCTAssertFalse(viewModel.isSending)
+        XCTAssertEqual(viewModel.draft, "/ping")
+        let sent = await transport.requests(of: .send)
+        XCTAssertTrue(sent.isEmpty)
     }
 
     private func openedConversation() async throws
@@ -780,12 +1031,14 @@ private final class FakeConversationServer: ConversationServer, @unchecked Senda
 }
 
 private struct SilentTransport: ConversationTransport {
+    let isRelayed = false
     var events: AsyncStream<ConversationTransportEvent> { AsyncStream { _ in } }
     func send(_ frame: ConversationFrame) async throws {}
 }
 
 /// A host that takes a while to answer, as one running login-shell probes does.
 private struct LateTransport: ConversationTransport {
+    let isRelayed = false
     let events: AsyncStream<ConversationTransportEvent>
     private let inner: ScriptedConversationTransport
 

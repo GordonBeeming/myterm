@@ -3,12 +3,16 @@ import Foundation
 /// A stand-in MyTerm server that replays a recorded conversation, for previews, screenshots and tests.
 public actor ScriptedConversationTransport: ConversationTransport {
     public nonisolated let events: AsyncStream<ConversationTransportEvent>
+    public nonisolated let isRelayed: Bool
     private nonisolated let continuation: AsyncStream<ConversationTransportEvent>.Continuation
 
     private let conversation: String
     private let pageSize: Int
     private var log: [ConversationSequencedEvent]
     private var details: [String: ConversationItemDetailResult]
+    private var features = [ConversationFeature.catalogue, ConversationFeature.promptGroups]
+    private var catalogue = ScriptedConversationTransport.sampleCatalogue
+    private var routeFeatures: [String]?
     private var isConnected = true
     private var isLive = false
     private var unanswered: Set<ConversationRequestKind> = []
@@ -20,7 +24,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
     public private(set) var received: [ConversationFrame] = []
 
     public init(events log: [ConversationSequencedEvent], pageSize: Int = ConversationProtocol.maximumHistoryLimit,
-                details: [String: ConversationItemDetailResult] = [:]) {
+                details: [String: ConversationItemDetailResult] = [:], isRelayed: Bool = false) {
+        self.isRelayed = isRelayed
         (events, continuation) = AsyncStream.makeStream(of: ConversationTransportEvent.self)
         self.log = log
         self.pageSize = max(1, pageSize)
@@ -33,12 +38,13 @@ public actor ScriptedConversationTransport: ConversationTransport {
     }
 
     /// Reads a fixture with one `{"seq", "event"}` object per line.
-    public init(jsonl: Data, pageSize: Int = ConversationProtocol.maximumHistoryLimit) throws {
+    public init(jsonl: Data, pageSize: Int = ConversationProtocol.maximumHistoryLimit,
+                isRelayed: Bool = false) throws {
         let decoder = JSONDecoder()
         let log = try jsonl.split(separator: UInt8(ascii: "\n")).map {
             try decoder.decode(ConversationSequencedEvent.self, from: Data($0))
         }
-        self.init(events: log, pageSize: pageSize)
+        self.init(events: log, pageSize: pageSize, isRelayed: isRelayed)
     }
 
     // MARK: Driving the script
@@ -102,6 +108,37 @@ public actor ScriptedConversationTransport: ConversationTransport {
         details[detail.item] = detail
     }
 
+    /// What later `catalogue` requests answer.
+    public func setCatalogue(_ catalogue: ConversationCatalogue) {
+        self.catalogue = catalogue
+    }
+
+    /// What later hellos list; empty behaves as an older server.
+    public func setFeatures(_ features: [String]) {
+        self.features = features
+    }
+
+    /// What later hellos say the relay route carries.
+    public func setRouteFeatures(_ features: [String]?) {
+        routeFeatures = features
+    }
+
+    public static let sampleCatalogue = ConversationCatalogue(
+        agent: .scripted, state: .ready, triggers: ["/": .list, "$": .list],
+        entries: [
+            ConversationCatalogueEntry(name: "compact", trigger: "/", kind: .command,
+                                       description: "Free up context by summarising the conversation",
+                                       argumentHint: "[instructions]", source: .builtin),
+            ConversationCatalogueEntry(name: "core:review", trigger: "/", kind: .skill,
+                                       description: "Review code at a chosen depth",
+                                       argumentHint: "[target] [--depth auto | quick | deep]",
+                                       source: .plugin, plugin: "core", aliases: ["review"]),
+            ConversationCatalogueEntry(name: "old-notes", trigger: "/", kind: .command,
+                                       description: "Turned off in settings", source: .user, enabled: false),
+            ConversationCatalogueEntry(name: "ping", trigger: "$", kind: .skill,
+                                       description: "Replies with a fixed code word", source: .project),
+        ])
+
     /// The next request of this kind is carried out but gets no reply.
     public func dropReply(to kind: ConversationRequestKind) {
         unanswered.insert(kind)
@@ -134,7 +171,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
             } else if answered {
                 try reply(.helloOk, ConversationHelloReply(
                     id: id, protocol: ConversationProtocol.version,
-                    agents: [ConversationAgentInfo(agent: .scripted, available: true)]))
+                    agents: [ConversationAgentInfo(agent: .scripted, available: true)], features: features,
+                    routeFeatures: routeFeatures))
             }
         case .list:
             try ok(id, ConversationListResult(conversations: [summary()].compactMap { $0 },
@@ -195,6 +233,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
                 .filter { filter.isEmpty || $0.localizedCaseInsensitiveContains(filter) }
                 .map { ConversationFoldersResult.Entry(name: $0, isRepository: true, branch: "main") }
             try ok(id, ConversationFoldersResult(path: request.path, entries: entries, truncated: false), answered)
+        case .catalogue:
+            try ok(id, catalogue, answered)
         case .watchList, .answer, .interrupt, .setModel, .setReasoning, .archive, .unsubscribe, .setPermissions:
             if kind == .unsubscribe { isLive = false }
             try ok(id, ConversationEmptyResult(), answered)

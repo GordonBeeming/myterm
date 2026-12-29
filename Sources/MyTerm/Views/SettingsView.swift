@@ -604,6 +604,26 @@ struct SettingsView: View {
                             }
                         }
                         .toggleStyle(SettingsSwitchToggleStyle())
+                        Toggle(isOn: Binding(
+                            get: { model.store.globalSettings.unifiesSkillTrigger },
+                            set: { model.setUnifiesSkillTrigger($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Use / for skills in every agent (beta)").font(Theme.Font.ui(13, weight: .medium))
+                                Text("Type / for skills in Codex as you do in Claude Code. MyTerm sends them to Codex as $skill.")
+                                    .font(Theme.Font.ui(12))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .toggleStyle(SettingsSwitchToggleStyle())
+                        Toggle(isOn: Binding(
+                            get: { model.store.globalSettings.usesConversationReadingWidth },
+                            set: { model.setUsesConversationReadingWidth($0) }
+                        )) {
+                            Text("Keep conversations to a reading width").font(Theme.Font.ui(13, weight: .medium))
+                        }
+                        .toggleStyle(SettingsSwitchToggleStyle())
                     }
                 }
             }

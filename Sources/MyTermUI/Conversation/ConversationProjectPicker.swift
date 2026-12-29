@@ -7,42 +7,32 @@ struct ConversationProjectPicker: View {
 
     var body: some View {
         VStack(spacing: Theme.Spacing.sm) {
-            HStack(spacing: Theme.Spacing.md) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Theme.textSecondary).accessibilityHidden(true)
-                TextField("Filter folders", text: $model.folderFilter)
-                    .textFieldStyle(.plain)
-                    .conversationFont()
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .focused($isFocused)
-                    .accessibilityLabel("Project")
-                    .onSubmit { Task { await model.chooseHighlighted() } }
-                    .onKeyPress(.downArrow) {
-                        model.moveHighlight(by: 1)
-                        return .handled
-                    }
-                    .onKeyPress(.upArrow) {
-                        model.moveHighlight(by: -1)
-                        return .handled
-                    }
-                Text("in \(model.baseFolder)")
-                    .conversationFont(ConversationMetrics.caption, mono: true)
-                    .foregroundStyle(Theme.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                    .frame(maxWidth: 160, alignment: .trailing)
+            Text(model.browsedFolder)
+                .conversationFont(ConversationMetrics.caption, mono: true)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Theme.Spacing.xs)
+                .accessibilityLabel("Current folder")
+                .accessibilityValue(model.browsedFolder)
+            HStack(spacing: Theme.Spacing.sm) {
+                parentButton
+                filterField
             }
-            .padding(.horizontal, Theme.Spacing.md)
-            .frame(minHeight: max(34, ConversationMetrics.target))
-            .conversationCard(radius: Theme.Radius.field, fill: Theme.paneGround, border: Theme.accent)
             if let error = model.foldersError {
                 Text(error).conversationFont(ConversationMetrics.small).foregroundStyle(Theme.danger)
             }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        if let empty = model.pickerEmptyText {
+                            Text(empty)
+                                .conversationFont(ConversationMetrics.small)
+                                .foregroundStyle(Theme.textTertiary)
+                                .padding(.horizontal, Theme.Spacing.md)
+                                .padding(.vertical, Theme.Spacing.sm)
+                        }
                         ForEach(Array(model.pickerRows.enumerated()), id: \.element.id) { index, row in
                             if let heading = heading(at: index) {
                                 Text(heading)
@@ -68,8 +58,58 @@ struct ConversationProjectPicker: View {
         }
         .padding(Theme.Spacing.md)
         .background(Theme.surfaceRaised)
-        .onAppear { isFocused = true }
+        // A popover is not yet the key window when it appears, so asking once there is not enough.
+        .defaultFocus($isFocused, true)
+        .task {
+            await Task.yield()
+            isFocused = true
+        }
+        .onChange(of: model.browsedFolder) { isFocused = true }
         .onChange(of: model.folderFilter) { model.folderFilterChanged() }
+        .onKeyPress(.escape) {
+            model.closeProjectPicker()
+            return .handled
+        }
+    }
+
+    private var parentButton: some View {
+        Button { Task { await model.browseUp() } } label: {
+            Image(systemName: "arrow.up")
+                .foregroundStyle(model.canBrowseUp ? Theme.textSecondary : Theme.textTertiary)
+                .frame(width: max(34, ConversationMetrics.target), height: max(34, ConversationMetrics.target))
+                .conversationCard(radius: Theme.Radius.field, fill: Theme.paneGround)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!model.canBrowseUp)
+        .keyboardShortcut(.upArrow, modifiers: .command)
+        .help("Parent folder (⌘↑)")
+        .accessibilityLabel("Parent folder")
+    }
+
+    private var filterField: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.textSecondary).accessibilityHidden(true)
+            TextField("Filter folders", text: $model.folderFilter)
+                .textFieldStyle(.plain)
+                .conversationFont()
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .focused($isFocused)
+                .accessibilityLabel("Filter folders")
+                .onSubmit { Task { await model.chooseHighlighted() } }
+                .onKeyPress(keys: [.downArrow, .upArrow]) { press in
+                    // Command-Up belongs to the parent button.
+                    guard !press.modifiers.contains(.command) else { return .ignored }
+                    model.moveHighlight(by: press.key == .downArrow ? 1 : -1)
+                    return .handled
+                }
+        }
+        .padding(.horizontal, Theme.Spacing.md)
+        .frame(minHeight: max(34, ConversationMetrics.target))
+        .conversationCard(radius: Theme.Radius.field, fill: Theme.paneGround, border: Theme.accent)
     }
 
     private func heading(at index: Int) -> String? {
@@ -105,7 +145,7 @@ struct ConversationProjectPicker: View {
                     Spacer(minLength: 0)
                 case .workspace:
                     icon("folder.badge.gearshape")
-                    Text("Stay in the workspace folder itself")
+                    Text("Back to the workspace folder")
                     Spacer(minLength: 0)
                 }
             }

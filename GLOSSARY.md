@@ -55,5 +55,8 @@ An agent conversation owned by a MyTerm server, shown as messages and prompts in
 **Conversation host**:
 The part of a MyTerm server that runs conversation sessions. It starts once conversations are turned on and serves every MyTerm client attached to that server.
 
+**Command catalogue**:
+The commands and skills a conversation's agent reports as loaded for its folder, with each one's description, arguments and source. The composer's suggestions and the browse view read it.
+
 **Artifacts bag**:
 The pages and files an agent produced during a conversation session, listed with it so they can be opened again.

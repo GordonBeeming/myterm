@@ -67,6 +67,8 @@ enum MyTermCommandShortcuts {
     // Pane
     static let togglePaneFullScreen = KeyChord(key: "\r", modifiers: [.command, .shift])
     static let splitRight = KeyChord(key: "d", modifiers: [.command])
+    /// Not reserved below: only a conversation pane takes it, and a terminal or page keeps it.
+    static let browseCommands = KeyChord(key: "/", modifiers: [.command])
     static let splitBelow = KeyChord(key: "d", modifiers: [.command, .shift])
     static let closeFocusedPaneOrTab = KeyChord(key: "w", modifiers: [.command])
     static let focusPaneLeft = KeyChord(key: KeyChord.leftArrow, modifiers: [.command, .option])
@@ -241,9 +243,6 @@ struct MyTermCommands: Commands {
             if startup.model?.offersConversations == true {
                 Button("New Conversation") { startup.model?.createConversationTab() }
             }
-            if startup.model?.offersOpenConversation == true {
-                Button("Open Conversation…") { startup.model?.presentConversationPicker() }
-            }
             Button("Rename Tab…") { startup.model?.beginRenamingSelectedTab() }
                 .shortcut(MyTermCommandShortcuts.renameTab)
             // Edit > Undo does the same while a terminal has focus; this is the route that still
@@ -271,6 +270,10 @@ struct MyTermCommands: Commands {
                 startup.model?.toggleFocusedPaneFullScreen()
             }
                 .shortcut(MyTermCommandShortcuts.togglePaneFullScreen)
+            Divider()
+            Button("Browse Commands and Skills") { startup.model?.browseConversationCommands() }
+                .shortcut(MyTermCommandShortcuts.browseCommands)
+                .disabled(startup.model?.canBrowseConversationCommands != true)
             Divider()
             Button("Split Right") { startup.model?.splitFocusedTerminal(orientation: .horizontal) }
                 .shortcut(MyTermCommandShortcuts.splitRight)

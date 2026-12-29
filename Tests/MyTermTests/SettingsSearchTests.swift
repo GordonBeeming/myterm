@@ -72,7 +72,7 @@ final class SettingsSearchTests: XCTestCase {
 
     func testConversationSettingsAreFoundInTheirOwnSection() {
         for query in ["use conversations", "agent for new conversations", "model", "reasoning",
-                      "permissions", "setup script"] {
+                      "permissions", "setup script", "for skills in every agent", "reading width"] {
             XCTAssertTrue(SettingsSearch.results(for: query).contains { $0.section == .conversations }, query)
         }
         for query in ["new workspace opens", "new pane opens"] {

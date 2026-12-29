@@ -20,6 +20,9 @@ use super::protocol::{self, kind, ErrorCode, Failure};
 use super::store::Request;
 use super::util::lock;
 
+/// What this server does beyond the first protocol. A client sends a new kind of request only
+/// when it is named here: an older server may close the stream on one it does not know.
+const FEATURES: [&str; 2] = ["catalogue", "promptGroups"];
 const MAX_CONNECTIONS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const NAME_LIMIT: usize = 200;
@@ -338,6 +341,7 @@ impl Connection {
             "id": request,
             "protocol": protocol::VERSION,
             "agents": self.host.agents(),
+            "features": FEATURES,
         });
         self.outbox.push(protocol::encode(kind::HELLO_OK, &reply)?);
         Ok(())
@@ -449,6 +453,10 @@ impl Connection {
             kind::OPTIONS => {
                 let options: protocol::Options = body(value)?;
                 self.in_background(request, move |host| host.options(options))?;
+            }
+            kind::CATALOGUE => {
+                let query: protocol::CatalogueRequest = body(value)?;
+                self.in_background(request, move |host| host.catalogue(query))?;
             }
             kind::FOLDERS => {
                 let folders: protocol::Folders = body(value)?;

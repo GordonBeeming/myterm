@@ -5,6 +5,8 @@ import MyTermRemote
 /// Conversations over the relay stream a server link owns, so they share it with the terminal.
 struct RelayConversationTransport: ConversationTransport {
     let events: AsyncStream<ConversationTransportEvent>
+    /// The route between can be older than the host, so only what it says it carries is used.
+    let isRelayed = true
     private let link: RelayServerLink
 
     init(link: RelayServerLink) {

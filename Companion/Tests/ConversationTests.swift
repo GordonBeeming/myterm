@@ -63,6 +63,87 @@ final class ConversationTests: XCTestCase {
         await server.close()
     }
 
+    func testWhatATapCanOpenOnThisDevice() throws {
+        let cases: [(String, Bool, CompanionConversationServer.Opening)] = [
+            ("https://example.com/issues/1", true, .web),
+            ("http://localhost:4000/review", false, .serverPage),
+            ("file:///tmp/report.html", false, .serverPage),
+            ("file:///tmp/REPORT.HTM", false, .serverPage),
+            ("file:///tmp/notes.txt", false, .serverFile),
+            ("file:///tmp/shot.png", false, .serverFile),
+            ("mailto:someone@example.com", true, .unsupported),
+        ]
+        for (address, isReachable, expected) in cases {
+            let url = try XCTUnwrap(URL(string: address))
+            XCTAssertEqual(CompanionConversationServer.Opening(url, isReachable: isReachable), expected, address)
+        }
+    }
+
+    func testEverySpellingOfTheServersOwnAddressStaysOffThisDevice() async throws {
+        let server = try await ConversationUITestFixture.makeServer()
+        let model = try XCTUnwrap(server.model(for: ConversationRoute(
+            serverID: server.serverID, conversationID: nil, baseFolder: "/tmp/projects")))
+
+        for host in ["localhost.", "0.0.0.0", "[::1]", "127.1.2.3", "x.localhost"] {
+            server.openProblem = nil
+            model.open("http://\(host):4000/review", fromAgent: false)
+            XCTAssertEqual(server.openProblem, CompanionConversationServer.Opening.serverPage.problem, host)
+            XCTAssertNil(server.presentedPage, host)
+        }
+        await server.close()
+    }
+
+    func testAFileSaysWhyItCannotBeOpenedHere() async throws {
+        let server = try await ConversationUITestFixture.makeServer()
+        let model = try XCTUnwrap(server.model(for: ConversationRoute(
+            serverID: server.serverID, conversationID: nil, baseFolder: "/tmp/projects")))
+
+        model.openFile?("/tmp/projects/notes.txt")
+
+        XCTAssertEqual(server.openProblem, CompanionConversationServer.Opening.serverFile.problem)
+        XCTAssertNil(server.presentedPage)
+        await server.close()
+    }
+
+    func testAHeldMessageSurvivesAServerSwitchAsTheDraft() async throws {
+        try await assertAHeldMessageIsKept { _ in }
+    }
+
+    /// The send has not run again when the server is left, so it finds the session stopped.
+    func testAMessageReleasedAsTheServerIsLeftIsKeptAsTheDraft() async throws {
+        try await assertAHeldMessageIsKept { $0.sendAsTyped() }
+    }
+
+    private func assertAHeldMessageIsKept(
+        beforeClosing: (ConversationViewModel) -> Void
+    ) async throws {
+        let drafts = ConversationDrafts()
+        let server = CompanionConversationServer(serverID: "held-server", name: "Server", drafts: drafts)
+        let summary = ConversationSummary(
+            id: "c1", title: "Held", agent: .codex, permissions: .ask, baseFolder: "/tmp/a",
+            folder: "/tmp/a", state: ConversationState(kind: .idle), updatedAt: "2026-12-28T00:00:00Z",
+            archived: false)
+        let transport = ScriptedConversationTransport(
+            events: [ConversationSequencedEvent(seq: 1, event: .created(summary))])
+        // A list still loading holds a message that has to be translated for it.
+        await transport.setCatalogue(ConversationCatalogue(agent: .codex, state: .loading))
+        await server.follow(transport)
+        let model = try XCTUnwrap(server.model(for: ConversationRoute(
+            serverID: "held-server", conversationID: "c1", baseFolder: "/tmp/a")))
+        await model.activate()
+        try await eventually { model.isLive }
+        model.unifiedSkillTrigger = true
+        model.draft = "/ping"
+        let sending = Task { await model.send() }
+        try await eventually { model.heldMessage == "/ping" }
+
+        beforeClosing(model)
+        await server.close()
+        await sending.value
+
+        XCTAssertEqual(drafts.draft(serverID: "held-server", conversationID: "c1")?.text, "/ping")
+    }
+
     func testLeavingAServerClosesItsConversationsAndRemembersThatOneWasWaiting() async throws {
         let scene = SceneModel()
         let server = CompanionConversationServer(serverID: "waiting-server", name: "Server")
@@ -269,6 +350,133 @@ final class ConversationTests: XCTestCase {
         await second.close()
     }
 
+    func testALargeCatalogueCrossesTheRelayInParts() async throws {
+        let entries = (0..<600).map {
+            ConversationCatalogueEntry(name: "skill-\($0)", trigger: "/", kind: .skill,
+                                       description: String(repeating: "d", count: 200), source: .user)
+        }
+        let stream = HostLosingStream(features: ["catalogue"],
+                                      catalogue: ConversationCatalogue(agent: .claude, state: .ready,
+                                                                       triggers: ["/": .list], entries: entries))
+        let (session, link) = try await relaySession(over: stream)
+
+        let catalogue = try await session.catalogue(agent: .claude, baseFolder: "/demo")
+
+        XCTAssertEqual(catalogue.entries.count, 600)
+        XCTAssertGreaterThan(stream.catalogueFrames, 1)
+        session.stop()
+        await link.close()
+    }
+
+    func testAServerWithoutTheCatalogueFeatureIsNeverAsked() async throws {
+        let stream = HostLosingStream()
+        let (session, link) = try await relaySession(over: stream)
+
+        let catalogue = try await session.catalogue(agent: .claude, baseFolder: "/demo")
+
+        XCTAssertEqual(catalogue.state, .unavailable)
+        XCTAssertFalse(stream.kinds.contains(ConversationRequestKind.catalogue.rawValue))
+        session.stop()
+        await link.close()
+    }
+
+    func testARouteThatDoesNotSayItCarriesTheCatalogueIsNeverSentOne() async throws {
+        let stream = HostLosingStream(features: ["catalogue"], routeCarriesFeatures: false)
+        let (session, link) = try await relaySession(over: stream)
+
+        let catalogue = try await session.catalogue(agent: .claude, baseFolder: "/demo")
+
+        XCTAssertEqual(catalogue.state, .unavailable)
+        XCTAssertFalse(stream.kinds.contains(ConversationRequestKind.catalogue.rawValue))
+        session.stop()
+        await link.close()
+    }
+
+    func testAGroupedAnswerWithNotesCrossesTheRelay() async throws {
+        let stream = HostLosingStream(features: ["promptGroups"])
+        let (session, link) = try await relaySession(over: stream)
+
+        try await session.answer("q-retry", in: "c1", decision: .question(
+            choices: ["backoff"], notes: ["backoff": "cap it at 5 tries"]))
+
+        let sent = try XCTUnwrap(stream.answers.first)
+        let answer = try JSONDecoder().decode(ConversationRequest.Answer.self, from: sent)
+        XCTAssertEqual(answer.prompt, "q-retry")
+        XCTAssertEqual(answer.decision, .question(choices: ["backoff"], notes: ["backoff": "cap it at 5 tries"]))
+        session.stop()
+        await link.close()
+    }
+
+    func testAHalfAnsweredGroupedQuestionIsKeptWhenLeft() async throws {
+        let server = try await ConversationUITestFixture.makeServer()
+        try await eventually { !server.conversations.isEmpty }
+        let summary = try XCTUnwrap(server.conversations.first)
+        let route = ConversationRoute(serverID: server.serverID, conversationID: summary.id,
+                                      baseFolder: summary.baseFolder)
+        let model = try XCTUnwrap(server.model(for: route))
+        server.appeared(model, for: route)
+        await model.activate()
+        try await eventually { model.timeline?.promptGroup("g-reconnect")?.prompts.count == 2 }
+        let group = try XCTUnwrap(model.timeline?.promptGroup("g-reconnect"))
+        model.select("relay", in: group.prompts[0].request)
+
+        server.disappeared(model, for: route)
+
+        XCTAssertTrue(try XCTUnwrap(server.model(for: route)) === model)
+        await server.close()
+    }
+
+    private func relaySession(over stream: HostLosingStream) async throws
+        -> (ConversationSession, RelayServerLink) {
+        let link = RelayServerLink(open: { use in try await use(stream) })
+        let session = ConversationSession(transport: RelayConversationTransport(link: link),
+                                          client: CompanionConversationServer.clientInfo)
+        session.start()
+        await link.startConversations()
+        try await eventually {
+            if case .ready = session.connection { true } else { false }
+        }
+        return (session, link)
+    }
+
+    func testTheUnifiedSkillTriggerIsOffByDefaultAndReachesOpenConversations() async throws {
+        let defaults = UserDefaults.standard
+        let key = CompanionConversationServer.unifiedSkillTriggerKey
+        let previous = defaults.object(forKey: key)
+        defaults.removeObject(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        XCTAssertFalse(defaults.bool(forKey: key))
+
+        let server = try await ConversationUITestFixture.makeServer()
+        let open = try XCTUnwrap(server.model(for: .new(serverID: server.serverID, baseFolder: "/demo")))
+        XCTAssertFalse(open.unifiedSkillTrigger)
+
+        defaults.set(true, forKey: key)
+
+        try await eventually { open.unifiedSkillTrigger }
+        // Kept for later: a conversation opened afterwards, or on another server, starts with it.
+        let later = ConversationRoute(serverID: server.serverID, conversationID: "later", baseFolder: "/demo")
+        XCTAssertTrue(try XCTUnwrap(server.model(for: later)).unifiedSkillTrigger)
+        await server.close()
+    }
+
+    func testTheReadingWidthSettingReachesOpenConversations() async throws {
+        let defaults = UserDefaults.standard
+        let key = CompanionConversationServer.readingWidthKey
+        let previous = defaults.object(forKey: key)
+        defaults.removeObject(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        let server = try await ConversationUITestFixture.makeServer()
+        let open = try XCTUnwrap(server.model(for: .new(serverID: server.serverID, baseFolder: "/demo")))
+        XCTAssertFalse(open.usesReadingWidth)
+
+        defaults.set(true, forKey: key)
+
+        try await eventually { open.usesReadingWidth }
+        await server.close()
+    }
+
     func testAFolderCanBeFilteredOrTypedInFull() async throws {
         let browser = ServerFolderBrowser()
         browser.filter(".config")
@@ -403,6 +611,7 @@ private struct ClosedStream: RelayServerByteStream {
 
 private final class ControlledTransport: ConversationTransport, Sendable {
     let events: AsyncStream<ConversationTransportEvent>
+    let isRelayed = false
     private let writer: AsyncStream<ConversationTransportEvent>.Continuation
 
     init() {
@@ -446,7 +655,23 @@ private final class HostLosingStream: RelayServerByteStream, Sendable {
         reply(.error, #"{"id":"\#(id)","code":"invalid","message":"No room."}"#)
     }
 
-    init(listIsTruncated: Bool = false, listFails: Bool = false) {
+    private let features: [String]
+    private let catalogue: ConversationCatalogue?
+    private let routeCarriesFeatures: Bool
+    private let received = OSAllocatedUnfairLock(initialState: [(kind: UInt8, payload: Data)]())
+    private let partsSent = OSAllocatedUnfairLock(initialState: 0)
+
+    var kinds: [UInt8] { received.withLock { $0.map(\.kind) } }
+    var answers: [Data] {
+        received.withLock { $0.filter { $0.kind == ConversationRequestKind.answer.rawValue }.map(\.payload) }
+    }
+    var catalogueFrames: Int { partsSent.withLock { $0 } }
+
+    init(listIsTruncated: Bool = false, listFails: Bool = false, features: [String] = [],
+         catalogue: ConversationCatalogue? = nil, routeCarriesFeatures: Bool = true) {
+        self.routeCarriesFeatures = routeCarriesFeatures
+        self.features = features
+        self.catalogue = catalogue
         self.listIsTruncated = listIsTruncated
         failing = OSAllocatedUnfairLock(initialState: listFails)
         (incoming, writer) = AsyncThrowingStream.makeStream(of: Data.self)
@@ -455,9 +680,16 @@ private final class HostLosingStream: RelayServerByteStream, Sendable {
     func send(_ bytes: Data) async throws {
         struct Request: Decodable { let id: String }
         let id = try JSONDecoder().decode(Request.self, from: bytes.dropFirst(5)).id
-        if bytes.first == ConversationRequestKind.hello.rawValue {
+        received.withLock { $0.append((bytes.first ?? 0, Data(bytes.dropFirst(5)))) }
+        if bytes.first == ConversationRequestKind.catalogue.rawValue, let catalogue {
+            let whole = try ConversationFrameCodec.frame(.ok, ConversationOkReply(id: id, result: catalogue))
+            let parts = try ConversationFrameCodec.split(whole, key: id)
+            partsSent.withLock { $0 = parts.count }
+            for part in parts { writer.yield(try ConversationFrameCodec.encode(part)) }
+        } else if bytes.first == ConversationRequestKind.hello.rawValue {
             count.withLock { $0 += 1 }
-            reply(.helloOk, #"{"id":"\#(id)","protocol":1,"agents":[]}"#)
+            let listed = String(decoding: try JSONEncoder().encode(features), as: UTF8.self)
+            reply(.helloOk, #"{"id":"\#(id)","protocol":1,"agents":[],"features":\#(listed)\#(routeCarriesFeatures ? #","routeFeatures":"# + listed : "")}"#)
         } else if bytes.first == ConversationRequestKind.list.rawValue {
             listCount.withLock { $0 += 1 }
             if listFails {

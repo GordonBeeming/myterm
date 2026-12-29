@@ -2,12 +2,20 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use crate::conversation::agent::{AgentEvent, ItemEnd, ItemStart, PromptAsk};
+use super::skills;
+
+use crate::conversation::agent::{
+    AgentEvent, Catalogue, CatalogueState, ItemEnd, ItemStart, PromptAsk, PromptGroup,
+};
 use crate::conversation::events::{Choice, ItemKind, ItemStatus, PromptKind, Status, TurnStatus};
 use crate::conversation::protocol::{Decision, Failure};
 use crate::conversation::util::prefix;
 
+const SKILLS: &str = "skills-";
+const OPTION_LIMIT: usize = 64;
+const OPTION_BYTES: usize = 32 * 1024;
 const COMMAND_HEADLINE: usize = 80;
 
 #[derive(Default)]
@@ -15,6 +23,8 @@ pub struct Output {
     pub events: Vec<AgentEvent>,
     /// Written back to Codex.
     pub replies: Vec<Value>,
+    /// A skill list still to have its files read, away from this thread.
+    pub skills: Option<(u64, Catalogue)>,
 }
 
 pub struct Answered {
@@ -44,8 +54,13 @@ enum Waiting {
     /// A question the model did not stop for, answered with an ordinary message.
     Aside {
         title: String,
+        /// The message it came in, when that asked several at once, and its place there.
+        group: Option<(String, usize)>,
     },
 }
+
+/// The lines gathered for a message that asked several questions, by their place in it.
+type Aside = Vec<Option<String>>;
 
 struct Batch {
     remaining: usize,
@@ -65,6 +80,7 @@ pub struct Translator {
     usage_limit: Option<Value>,
     waiting: HashMap<String, Waiting>,
     batches: HashMap<String, Batch>,
+    asides: HashMap<String, Aside>,
     /// The files of each change still open, to say what an approval is about.
     changes: HashMap<String, Vec<String>>,
     plans: u64,
@@ -73,6 +89,11 @@ pub struct Translator {
     efforts: HashMap<String, Vec<String>>,
     /// Progress notes still open, whose words are not part of the answer.
     notes: HashSet<String>,
+    /// Where the conversation works, once its skills have been asked for.
+    folder: PathBuf,
+    catalogue: Catalogue,
+    /// Which `skills/list` is the latest, so that an older answer is dropped.
+    listing: u64,
 }
 
 impl Translator {
@@ -93,11 +114,15 @@ impl Translator {
             usage_limit: None,
             waiting: HashMap::new(),
             batches: HashMap::new(),
+            asides: HashMap::new(),
             changes: HashMap::new(),
             plans: 0,
             error_reported: false,
             efforts,
             notes: HashSet::new(),
+            folder: PathBuf::new(),
+            catalogue: Catalogue::loading(),
+            listing: 0,
         }
     }
 
@@ -110,6 +135,41 @@ impl Translator {
             self.effort = text(&answer["reasoningEffort"]);
         }
         self.status()
+    }
+
+    /// The request for this folder's skills. Its answer is told apart by its id.
+    pub fn list_skills(&mut self, folder: &Path) -> Value {
+        folder.clone_into(&mut self.folder);
+        self.skills_request()
+    }
+
+    fn skills_request(&mut self) -> Value {
+        self.listing += 1;
+        json!({
+            "id": format!("{SKILLS}{}", self.listing),
+            "method": "skills/list",
+            "params": skills::params(&self.folder),
+        })
+    }
+
+    /// The catalogue of a listing whose files have been read.
+    pub fn listed(&mut self, listing: u64, catalogue: Catalogue) {
+        if listing == self.listing {
+            self.catalogue = catalogue;
+        }
+    }
+
+    /// What is known, and the request to write. A refresh is "loading" until Codex answers; a
+    /// failed listing is asked for again while its failure is reported.
+    pub fn catalogue(&mut self, refresh: bool) -> (Catalogue, Option<Value>) {
+        if refresh {
+            self.catalogue = Catalogue::loading();
+            let ask = self.skills_request();
+            return (self.catalogue.clone(), Some(ask));
+        }
+        let failed = self.catalogue.state == CatalogueState::Unavailable;
+        let again = failed.then(|| self.skills_request());
+        (self.catalogue.clone(), again)
     }
 
     pub fn settings(&self) -> (Option<String>, Option<String>) {
@@ -171,6 +231,17 @@ impl Translator {
         match (message["method"].as_str(), message.get("id")) {
             (Some(method), Some(id)) => self.request(method, id.clone(), params, &mut output),
             (Some(method), None) => self.notification(method, params, &mut output),
+            (None, Some(Value::String(id))) if id.starts_with(SKILLS) => {
+                if *id == format!("{SKILLS}{}", self.listing) {
+                    let catalogue = skills::catalogue(&message["result"]);
+                    // Not ready until the hints are in, or the host would keep it without them.
+                    if catalogue.entries.is_empty() {
+                        self.catalogue = catalogue;
+                    } else {
+                        output.skills = Some((self.listing, catalogue));
+                    }
+                }
+            }
             (None, _) => self.response(&message["result"], &mut output),
         }
         output
@@ -193,6 +264,10 @@ impl Translator {
             if ours != theirs {
                 return;
             }
+        }
+        if method == "skills/changed" {
+            output.replies.push(self.skills_request());
+            return;
         }
         let events = &mut output.events;
         match method {
@@ -302,6 +377,79 @@ impl Translator {
         events.push(AgentEvent::TurnCompleted { status });
     }
 
+    /// Sends no answer to the questions that would otherwise go on waiting after a stop.
+    pub fn decline_unblocking(&mut self) -> Output {
+        let mut output = Output::default();
+        let keys: Vec<_> = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| {
+                matches!(
+                    waiting,
+                    Waiting::Question {
+                        blocking: false,
+                        ..
+                    }
+                )
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let requests: Vec<_> = keys
+            .iter()
+            .filter_map(|key| self.waiting.get(key).and_then(Waiting::request).cloned())
+            .collect();
+        for request in requests {
+            self.decline_request(&request, &mut output);
+        }
+        output
+    }
+
+    /// Gives up on the request this question came in, and only that one.
+    pub fn decline(&mut self, key: &str) -> Output {
+        let mut output = Output::default();
+        match self.waiting.get(key) {
+            Some(Waiting::Aside {
+                group: Some((id, _)),
+                ..
+            }) => {
+                let id = id.clone();
+                self.asides.remove(&id);
+                let keys = self
+                    .waiting
+                    .iter()
+                    .filter(|(_, waiting)| {
+                        matches!(waiting, Waiting::Aside { group: Some((of, _)), .. } if *of == id)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                self.clear(keys, &mut output.events);
+            }
+            waiting => {
+                if let Some(request) = waiting.and_then(Waiting::request).cloned() {
+                    self.decline_request(&request, &mut output);
+                }
+            }
+        }
+        output
+    }
+
+    /// Answers with whatever of the request was answered already. Nothing to do the second time.
+    fn decline_request(&mut self, request: &Value, output: &mut Output) {
+        let Some(batch) = self.batches.remove(&request.to_string()) else {
+            return;
+        };
+        output
+            .replies
+            .push(json!({"id": request, "result": {"answers": batch.answers}}));
+        let keys = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| waiting.request() == Some(request))
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.clear(keys, &mut output.events);
+    }
+
     fn clear(&mut self, keys: Vec<String>, events: &mut Vec<AgentEvent>) {
         for key in keys {
             self.waiting.remove(&key);
@@ -333,6 +481,7 @@ impl Translator {
             headline: headline.clone(),
             tool: None,
             parent: None,
+            shell: false,
             input: None,
         }));
         events.push(AgentEvent::ItemCompleted(ItemEnd {
@@ -364,6 +513,7 @@ impl Translator {
             headline: described.headline,
             tool: described.tool,
             parent: None,
+            shell: item["type"] == "commandExecution",
             input: described.input,
         }));
     }
@@ -385,16 +535,34 @@ impl Translator {
             output: described.output,
             text: described.text,
         }));
-        for (index, question) in item["questions"]
+        self.asides(&key, item, events);
+    }
+
+    /// The questions a message asks without stopping for the answers. Several make one card.
+    fn asides(&mut self, item_id: &str, item: &Value, events: &mut Vec<AgentEvent>) {
+        let asked: Vec<_> = item["questions"]
             .as_array()
             .into_iter()
             .flatten()
-            .enumerate()
+            .filter_map(|question| Some((text(&question["title"])?, question)))
+            .collect();
+        if !asked
+            .iter()
+            .all(|(title, question)| shows_aside(title, question))
         {
-            let Some(title) = text(&question["title"]) else {
-                continue;
-            };
-            let prompt = format!("{key}:{index}");
+            events.push(AgentEvent::Error {
+                message: "Codex asked a question that cannot be shown here.".into(),
+                code: None,
+            });
+            return;
+        }
+        let count = u32::try_from(asked.len()).unwrap_or(u32::MAX);
+        if count > 1 {
+            self.asides
+                .insert(item_id.to_owned(), vec![None; asked.len()]);
+        }
+        for (index, (title, question)) in (0..).zip(asked) {
+            let prompt = format!("{item_id}:{index}");
             let options = question["options"]
                 .as_array()
                 .into_iter()
@@ -402,10 +570,18 @@ impl Translator {
                 .filter_map(|option| option.as_str())
                 .map(|label| choice(label, label, None))
                 .collect();
+            let group = (count > 1).then(|| PromptGroup {
+                id: item_id.to_owned(),
+                index,
+                count,
+            });
             self.waiting.insert(
                 prompt.clone(),
                 Waiting::Aside {
                     title: title.clone(),
+                    group: group
+                        .as_ref()
+                        .map(|group| (item_id.to_owned(), group.index as usize)),
                 },
             );
             events.push(AgentEvent::PromptRequested(PromptAsk {
@@ -417,6 +593,7 @@ impl Translator {
                 options,
                 multi: false,
                 blocking: false,
+                group,
             }));
         }
     }
@@ -518,7 +695,10 @@ impl Translator {
                 let filled = |name: &str| question[name].as_str().filter(|text| !text.is_empty());
                 filled("question").is_some() && filled("id").is_some_and(|id| ids.insert(id))
             });
-        if secret || !shown {
+        // The host shows a group whole or not at all, so one question it would refuse refuses
+        // them all.
+        let fits = questions.iter().all(|question| shows(question));
+        if secret || !shown || !fits {
             output
                 .replies
                 .push(json!({"id": request, "result": {"answers": {}}}));
@@ -535,7 +715,10 @@ impl Translator {
         }
         let blocking = params["isBlocking"].as_bool() != Some(false);
         let mut remaining = 0;
-        for question in questions {
+        let count = u32::try_from(questions.len()).unwrap_or(u32::MAX);
+        // The call's own id: request ids start again with every app server.
+        let group = text(&params["itemId"]).unwrap_or_else(|| format!("request-{request}"));
+        for (index, question) in (0..).zip(questions) {
             let (Some(id), Some(title)) = (text(&question["id"]), text(&question["question"]))
             else {
                 continue;
@@ -568,6 +751,11 @@ impl Translator {
                 options,
                 multi: false,
                 blocking,
+                group: (count > 1).then(|| PromptGroup {
+                    id: group.clone(),
+                    index,
+                    count,
+                }),
             }));
         }
         self.batches.insert(
@@ -647,9 +835,24 @@ impl Translator {
                     message: None,
                 }
             }
-            Waiting::Aside { title } => Answered {
+            Waiting::Aside { title, group: None } => Answered {
                 reply: None,
                 message: Some(format!("{title}\n{}", words.join(", "))),
+            },
+            // Nothing is sent until the last of the card is answered.
+            Waiting::Aside {
+                title,
+                group: Some((id, at)),
+            } => Answered {
+                reply: None,
+                message: self.asides.get(id).and_then(|lines| {
+                    let mut lines = lines.clone();
+                    *lines.get_mut(*at)? = Some(line(title, decision));
+                    lines
+                        .into_iter()
+                        .collect::<Option<Vec<_>>>()
+                        .map(|lines| lines.join("\n"))
+                }),
             },
         };
         Ok(answered)
@@ -657,11 +860,25 @@ impl Translator {
 
     /// The answer has been handed over.
     pub fn settle(&mut self, key: &str, decision: &Decision) {
-        let Some(Waiting::Question {
-            request, question, ..
-        }) = self.waiting.remove(key)
-        else {
-            return;
+        let (request, question) = match self.waiting.remove(key) {
+            Some(Waiting::Question {
+                request, question, ..
+            }) => (request, question),
+            Some(Waiting::Aside {
+                title,
+                group: Some((id, at)),
+            }) => {
+                if let Some(lines) = self.asides.get_mut(&id) {
+                    if let Some(slot) = lines.get_mut(at) {
+                        *slot = Some(line(&title, decision));
+                    }
+                    if lines.iter().all(Option::is_some) {
+                        self.asides.remove(&id);
+                    }
+                }
+                return;
+            }
+            _ => return,
         };
         let id = request.to_string();
         if let Some(batch) = self.batches.get_mut(&id) {
@@ -683,6 +900,12 @@ fn words(decision: &Decision) -> Vec<String> {
         .flatten()
         .cloned()
         .chain(decision.text.clone().filter(|text| !text.is_empty()))
+        // Codex has no field for a note, so each goes as an answer of its own. An option's id
+        // is its label.
+        .chain(decision.choices.iter().flatten().filter_map(|choice| {
+            let note = decision.notes.as_ref()?.get(choice)?;
+            Some(format!("{choice}: {note}"))
+        }))
         .collect()
 }
 
@@ -721,6 +944,7 @@ fn choice(id: &str, label: &str, description: Option<String>) -> Choice {
         id: id.into(),
         label: label.into(),
         description,
+        preview: None,
     }
 }
 
@@ -743,6 +967,7 @@ fn permission(
         ],
         multi: false,
         blocking: true,
+        group: None,
     })
 }
 
@@ -780,6 +1005,67 @@ fn paths(item: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|change| text(&change["path"]))
         .collect()
+}
+
+/// Within what the host will put on a card.
+fn shows(question: &Value) -> bool {
+    let length = |value: &Value| value.as_str().map_or(0, str::len);
+    let options = question["options"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let bytes: usize = options
+        .iter()
+        // A label is also the option's id.
+        .map(|option| 2 * length(&option["label"]) + length(&option["description"]))
+        .sum();
+    options.len() <= OPTION_LIMIT
+        && bytes <= OPTION_BYTES
+        && length(&question["question"]) + length(&question["header"]) <= OPTION_BYTES
+}
+
+/// The same limits for a question a message asks, whose options are bare labels.
+fn shows_aside(title: &str, question: &Value) -> bool {
+    let options = question["options"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let bytes: usize = options
+        .iter()
+        .map(|option| 2 * option.as_str().map_or(0, str::len))
+        .sum();
+    options.len() <= OPTION_LIMIT && bytes <= OPTION_BYTES && title.len() <= OPTION_BYTES
+}
+
+/// One answered question as a line of the message that answers a card.
+fn line(title: &str, decision: &Decision) -> String {
+    let chosen: Vec<_> = decision.choices.iter().flatten().cloned().collect();
+    let answer: Vec<_> = chosen
+        .iter()
+        .cloned()
+        .chain(decision.text.clone().filter(|text| !text.is_empty()))
+        .collect();
+    let mut notes: Vec<_> = chosen
+        .iter()
+        .filter_map(|choice| {
+            let note = decision.notes.as_ref()?.get(choice)?;
+            // Which answer a note is about only needs saying when there are several.
+            Some(if chosen.len() > 1 {
+                format!("{choice}: {note}")
+            } else {
+                note.clone()
+            })
+        })
+        .collect();
+    notes.extend(
+        decision
+            .message
+            .clone()
+            .filter(|message| !message.trim().is_empty()),
+    );
+    let mut line = format!("{title}: {}", answer.join(", "));
+    if !notes.is_empty() {
+        line.push_str(&format!(" (note: {})", notes.join("; ")));
+    }
+    line
 }
 
 /// What the model says along the way, as opposed to its answer.

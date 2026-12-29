@@ -49,6 +49,22 @@ public struct ConversationPromptEntry: Hashable, Sendable, Identifiable {
     public var isOpen: Bool { resolution == nil }
 }
 
+/// The questions one agent call asked, which it hears about only once all of them are answered.
+public struct ConversationPromptGroup: Hashable, Sendable, Identifiable {
+    public var id: String
+    /// In the order the agent asked them.
+    public var prompts: [ConversationPromptEntry]
+
+    /// How many the agent asked, which can be more than have arrived.
+    public var count: Int { max(prompts.count, prompts.compactMap(\.request.count).max() ?? 0) }
+
+    public var isAnswered: Bool {
+        prompts.count == count && prompts.allSatisfy { $0.resolution?.outcome == .answered }
+    }
+
+    public var isOpen: Bool { prompts.contains { $0.isOpen } }
+}
+
 public struct ConversationSettingsNote: Hashable, Sendable, Identifiable {
     public var id: Int
     public var change: ConversationSettingsChange
@@ -161,6 +177,15 @@ public struct ConversationTimeline: Sendable {
 
     public var entries: [ConversationEntry] {
         logged + local.map { .userMessage($0.entry) }
+    }
+
+    public func promptGroup(_ group: String) -> ConversationPromptGroup? {
+        let prompts = logged.compactMap { entry -> ConversationPromptEntry? in
+            if case .prompt(let prompt) = entry, prompt.request.group == group { prompt } else { nil }
+        }
+        guard !prompts.isEmpty else { return nil }
+        return ConversationPromptGroup(
+            id: group, prompts: prompts.sorted { ($0.request.index ?? .max) < ($1.request.index ?? .max) })
     }
 
     /// Applies one event. A sequence already applied changes nothing; one past the next

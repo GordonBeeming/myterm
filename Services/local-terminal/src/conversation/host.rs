@@ -3,6 +3,7 @@
 //! Each conversation has one actor thread, which is the only writer of its events and its state.
 
 mod actor;
+mod catalogue;
 mod peer;
 mod recovery;
 
@@ -68,6 +69,10 @@ pub struct Config {
     pub actor_linger: Duration,
     /// How long a hello waits for the agents to say whether they can run.
     pub probe_wait: Duration,
+    /// How long a request for what can be typed waits before answering "loading".
+    pub catalogue_wait: Duration,
+    /// How long one fetch waits for a busy conversation to answer for its agent.
+    pub catalogue_deadline: Duration,
     /// Whether an accepted peer is this server's frontend rather than a client.
     /// What told this program from another when it started, to notice that it has been replaced.
     pub build_line: Option<Vec<u8>>,
@@ -92,6 +97,8 @@ impl Config {
             max_background_per_client: 8,
             actor_linger: Duration::from_secs(60),
             probe_wait: Duration::from_secs(1),
+            catalogue_wait: Duration::from_secs(8),
+            catalogue_deadline: Duration::from_secs(20),
             build_line: std::env::current_exe()
                 .and_then(|program| supervisor::build_line(&program))
                 .map_err(|error| eprintln!("Could not identify this server's build: {error}."))
@@ -261,6 +268,7 @@ pub struct Host {
     claims: (Mutex<HashMap<RequestKey, String>>, Condvar),
     pub(crate) background: Arc<AtomicUsize>,
     /// What each agent last said about itself, and which are being asked now.
+    catalogues: catalogue::Catalogues,
     probes: (Mutex<Probes>, Condvar),
     pub(crate) shims: Shims,
 }
@@ -303,6 +311,7 @@ impl Host {
             live: Mutex::default(),
             claims: Default::default(),
             background: Arc::default(),
+            catalogues: Default::default(),
             probes: Default::default(),
             shims,
         });
@@ -446,6 +455,17 @@ impl Host {
                     })
             })
             .collect()
+    }
+
+    /// The environment a conversation's agent gets, without what only a running one needs.
+    pub(crate) fn agent_environment(&self, record: &Record) -> BTreeMap<String, String> {
+        let mut environment = self.config.environment.clone();
+        // A named profile is never satisfied by whichever login this server happens to carry.
+        if record.summary.agent == "claude" && record.summary.profile.is_some() {
+            environment.remove("CLAUDE_CONFIG_DIR");
+        }
+        environment.extend(record.environment.clone());
+        environment
     }
 
     fn actor(self: &Arc<Self>, record: Record) -> Result<Sender<Command>, Failure> {
@@ -795,6 +815,15 @@ impl Host {
         let mut levels = vec![Permissions::Ask, Permissions::Plan, Permissions::Skip];
         if self.full_access() {
             levels.push(Permissions::Full);
+        }
+        // A profile's environment is for the host alone, and can hold secrets.
+        if let Some(profiles) = answer_fields
+            .get_mut("profiles")
+            .and_then(Value::as_array_mut)
+        {
+            for profile in profiles.iter_mut().filter_map(Value::as_object_mut) {
+                profile.remove("environment");
+            }
         }
         // What this server allows is not for a setup script to say.
         answer_fields.insert("permissions".into(), json!(levels));

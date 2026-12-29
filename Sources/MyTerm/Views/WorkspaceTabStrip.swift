@@ -125,9 +125,6 @@ struct WorkspaceTabStrip: View {
                         if model.offersConversations {
                             Button("New Conversation") { model.createConversationTab(in: tabGroup.id) }
                         }
-                        if model.offersOpenConversation {
-                            Button("Open Conversation…") { model.presentConversationPicker(in: tabGroup.id) }
-                        }
                     } label: {
                         Image(systemName: "plus")
                     }

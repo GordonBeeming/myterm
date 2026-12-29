@@ -78,7 +78,7 @@ extension AppModel {
     }
 
     var canFindInSelectedTab: Bool {
-        hasSelectedBrowserTab || selectedTab?.terminalSession != nil
+        hasSelectedBrowserTab || selectedTab?.terminalSession != nil || canFindInFocusedConversation
     }
 
     /// Cmd+F: a browser tab gets its own find bar, a terminal tab gets the engine's scrollback find bar.
@@ -87,6 +87,8 @@ extension AppModel {
             requestSelectedBrowserFind()
         } else if let sessionID = selectedTab?.terminalSession?.id {
             terminalSessions[sessionID]?.showFind()
+        } else {
+            findInFocusedConversation()
         }
     }
 

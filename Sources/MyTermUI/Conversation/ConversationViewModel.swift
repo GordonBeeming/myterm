@@ -141,7 +141,57 @@ public final class ConversationViewModel {
     @ObservationIgnored private let openURLAction: @MainActor (URL, Bool) -> Void
     @ObservationIgnored private let pickFolderElsewhereAction: @MainActor () async -> String?
 
-    public var draft = ""
+    /// The person's setting: "/" also reaches the skills of an agent that names them another way.
+    public var unifiedSkillTrigger = false
+    /// A message waiting for the skill list it has to be translated with.
+    public internal(set) var heldMessage: String?
+    /// The send waiting on a held message, until the list arrives or the person decides.
+    @ObservationIgnored var heldRelease: CheckedContinuation<ConversationHeldOutcome, Never>?
+
+    /// The host has let go of this model, so nothing more can be delivered through it.
+    @ObservationIgnored var isShutDown = false
+
+    /// Which list the held message was waiting for, fixed when it was sent.
+    @ObservationIgnored var heldKey: ConversationCatalogueKey?
+
+    public var draft = "" {
+        didSet { if draft != oldValue { composerTextMoved() } }
+    }
+    /// Where the composer's cursor is, in UTF-16 units. Nil, from a field that cannot say, is the end.
+    public var caret: Int? {
+        didSet { if caret != oldValue { composerCaretMoved() } }
+    }
+    /// For a field that cannot say where its cursor is: after an edit, a position set by an earlier
+    /// insertion no longer means anything.
+    func forgetCaret() { caret = nil }
+    /// The cursor position the composer has to move to, after something was inserted.
+    public internal(set) var caretRequest: ConversationCaretRequest?
+
+    // The catalogue of commands and skills; see ConversationViewModel+Catalogue.
+    var catalogue: ConversationCatalogue?
+    var catalogueOwner: ConversationCatalogueKey?
+    var catalogueFailure: String?
+    @ObservationIgnored var runningCatalogue: (key: ConversationCatalogueKey, task: Task<Void, Never>)?
+    @ObservationIgnored var catalogueBackoff: Duration = .milliseconds(500)
+    var dismissedToken: Int?
+    public internal(set) var suggestionIndex = 0
+    public var isShowingCatalogueBrowser = false
+    public var catalogueSearch = "" {
+        didSet { browserSelection = nil }
+    }
+    public var catalogueKind: ConversationCatalogueEntryKind? {
+        didSet { browserSelection = nil }
+    }
+    public var catalogueSource: ConversationSourceFilter? {
+        didSet { browserSelection = nil }
+    }
+    public var browserSelection: String?
+
+    // Questions asked together; see ConversationViewModel+Questions.
+    var questionSteps: [String: Int] = [:]
+    var lastChosenOptions: [String: String] = [:]
+    /// What the person wants the agent to know about an option, by prompt and option.
+    public var promptNotes: [String: [String: String]] = [:]
     public private(set) var picks: ConversationPicks
     public private(set) var options: ConversationOptionsResult?
     public private(set) var optionsError: String?
@@ -158,13 +208,38 @@ public final class ConversationViewModel {
     public private(set) var rawItems: Set<String> = []
     public private(set) var expandedDetails: Set<String> = []
     public private(set) var isPinnedToBottom = true
-    public var isShowingArtifacts = false
+    /// Whether the settings summary is open for changing; kept for this pane's lifetime only.
+    public var isShowingSettings = false
+    public var isShowingArtifacts = false {
+        didSet { if !isShowingArtifacts { artifactSearch = "" } }
+    }
+    /// Keeps the transcript and composer to a column that is comfortable to read, instead of the
+    /// width of the pane. The host app's setting.
+    public var usesReadingWidth = false
+    /// The width the person gave the artifacts panel, before it is fitted to the pane.
+    public var artifactsWidth = Double(ConversationMetrics.sidePanel) {
+        didSet { if artifactsWidth != oldValue { onArtifactsWidthChanged?(artifactsWidth) } }
+    }
+    /// For the host app to remember the width on this device.
+    public var onArtifactsWidthChanged: ((Double) -> Void)?
+    public var artifactSearch = ""
+    /// Goes up each time the panel's search field is to take the cursor.
+    public private(set) var artifactSearchFocusRequest = 0
     public var isShowingProjectPicker = false
+    /// The kind of state line that was opened out, so it folds again when the state changes.
+    var expandedStateKind: String?
+    /// The state line's text as last measured too long for its place.
+    private(set) var truncatedStateText: String?
     public private(set) var folders: ConversationFoldersResult?
     public private(set) var foldersError: String?
     public var folderFilter = ""
+    /// The folder the picker is showing, which closing it chooses. Only a folder that listed gets here,
+    /// except the choice the picker opened on.
+    public private(set) var browsedFolder = ""
     public private(set) var highlightedRow = 0
     public private(set) var answeringPrompts: Set<String> = []
+    /// Questions whose answers are on their way together, which nothing may change.
+    var submittingPrompts: Set<String> = []
     public private(set) var promptErrors: [String: String] = [:]
     public private(set) var selectedOptions: [String: Set<String>] = [:]
     public var promptText: [String: String] = [:]
@@ -181,6 +256,7 @@ public final class ConversationViewModel {
     /// The choices the conversation was made from, while its first message is still to be accepted.
     @ObservationIgnored private var createdPicks: ConversationPicks?
     @ObservationIgnored private var foldersRequest = 0
+    @ObservationIgnored private var requestedFolderFilter = ""
     @ObservationIgnored private var pendingFolderFilter: Task<Void, Never>?
 
     public init(
@@ -203,7 +279,7 @@ public final class ConversationViewModel {
         pickFolderElsewhereAction = pickFolderElsewhere
         canOpen = { url in
             #if os(iOS)
-            !Self.isLoopback(url)
+            !url.pointsAtThisMachine
             #else
             true
             #endif
@@ -346,12 +422,129 @@ public final class ConversationViewModel {
 
     public var artifactCount: Int { timeline?.artifacts.all.count ?? 0 }
 
+    /// The groups with what the search finds. Every typed word has to be in a row's title, address,
+    /// file name or kind.
+    public var filteredArtifacts: [ConversationArtifactGroup] {
+        let words = Self.folded(artifactSearch).split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return artifacts }
+        return artifacts.compactMap { group in
+            let found = group.artifacts.filter { artifact in
+                let text = Self.folded([
+                    artifact.title, artifact.url, artifact.path, artifact.name, artifact.kind.value, group.title,
+                ].compactMap { $0 }.joined(separator: " "))
+                return words.allSatisfy { text.contains($0) }
+            }
+            return found.isEmpty ? nil : ConversationArtifactGroup(title: group.title, artifacts: found)
+        }
+    }
+
+    public var isSearchingArtifacts: Bool { !artifactSearch.allSatisfy(\.isWhitespace) }
+
+    public var artifactCountText: String {
+        guard isSearchingArtifacts else { return "\(artifactCount)" }
+        return "\(filteredArtifacts.reduce(0) { $0 + $1.artifacts.count }) of \(artifactCount)"
+    }
+
+    private static func folded(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
+    /// For Find. False when there is no panel to search, so the command can mean something else.
+    @discardableResult
+    public func focusArtifactSearch() -> Bool {
+        guard isShowingArtifacts else { return false }
+        artifactSearchFocusRequest += 1
+        return true
+    }
+
+    /// Escape in the panel: the search goes first, then the panel.
+    @discardableResult
+    public func escapeArtifacts() -> Bool {
+        if !artifactSearch.isEmpty {
+            artifactSearch = ""
+        } else if isShowingArtifacts {
+            isShowingArtifacts = false
+        } else {
+            return false
+        }
+        return true
+    }
+
+    // MARK: Widths
+
+    /// nil is the whole pane.
+    var readingColumn: CGFloat? { usesReadingWidth ? ConversationMetrics.column : nil }
+
+    var columnWidth: CGFloat { readingColumn ?? .infinity }
+
+    /// How wide a message of the person's can be in a column this wide.
+    func bubbleWidth(pane: CGFloat) -> CGFloat {
+        max(0, (min(pane, columnWidth) * ConversationMetrics.bubbleShare).rounded())
+    }
+
+    /// At most 60% of the pane and never so wide that the conversation gets less than its minimum,
+    /// which wins over the panel's own minimum in a pane too narrow for both.
+    func artifactsPanelWidth(pane: CGFloat) -> CGFloat { Self.fitted(CGFloat(artifactsWidth), pane: pane) }
+
+    /// Takes what the handle was dragged to, kept within what the pane allows.
+    func resizeArtifacts(to width: CGFloat, pane: CGFloat) {
+        artifactsWidth = Double(Self.fitted(width, pane: pane))
+    }
+
+    private static func fitted(_ width: CGFloat, pane: CGFloat) -> CGFloat {
+        let widest = max(0, min(pane * 0.6, pane - ConversationMetrics.narrowestColumn - 1)).rounded(.down)
+        return min(max(width.rounded(), ConversationMetrics.narrowestSidePanel), widest)
+    }
+
     /// The permission or question the given turn is stopped on.
     public func openPrompt(inTurn turn: String) -> ConversationPrompt? {
         for case .prompt(let entry) in entries where entry.isOpen && entry.request.turn == turn {
             return entry.request
         }
         return nil
+    }
+
+    /// The state line in two parts: the label, which is never cut, and the detail, which is.
+    var stateLineParts: (title: String?, detail: String?)? {
+        switch stateLine {
+        case .connection(let text): (nil, text)
+        case .state(let state):
+            (ConversationWording.stateTitle(state), ConversationWording.stateDetail(state))
+        case nil: nil
+        }
+    }
+
+    var stateLineText: String? {
+        stateLineParts.map { [$0.title, $0.detail].compactMap { $0 }.joined(separator: " · ") }
+    }
+
+    /// What has to change for an opened state line to fold again.
+    var stateLineKind: String? {
+        switch stateLine {
+        case .connection: "connection"
+        case .state(let state): "\(ConversationWording.shownKind(state))"
+        case nil: nil
+        }
+    }
+
+    var isStateLineExpanded: Bool { expandedStateKind != nil && expandedStateKind == stateLineKind }
+
+    /// Only a line that is cut, or has been opened out, does anything when clicked.
+    var canToggleStateLine: Bool {
+        isStateLineExpanded || (stateLineText != nil && truncatedStateText == stateLineText)
+    }
+
+    func stateLineMeasured(_ text: String, isTruncated: Bool) {
+        if isTruncated {
+            truncatedStateText = text
+        } else if truncatedStateText == text {
+            truncatedStateText = nil
+        }
+    }
+
+    func toggleStateLine() {
+        guard canToggleStateLine else { return }
+        expandedStateKind = isStateLineExpanded ? nil : stateLineKind
     }
 
     public var stateLine: ConversationStateLine? {
@@ -386,11 +579,6 @@ public final class ConversationViewModel {
 
     // MARK: Opening links
 
-    nonisolated static func isLoopback(_ url: URL) -> Bool {
-        guard let host = url.host()?.lowercased() else { return false }
-        return host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host.hasPrefix("127.")
-    }
-
     /// Links come from agent output, so only web and file addresses are ever handed to the host app.
     nonisolated static func isOpenable(_ url: URL) -> Bool {
         ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "")
@@ -407,6 +595,11 @@ public final class ConversationViewModel {
     public func open(_ url: URL, fromAgent: Bool) {
         guard Self.isOpenable(url) || handlesAnyLink && !fromAgent else {
             actionError = "Only web and file links can be opened from a conversation."
+            return
+        }
+        // Only the path is handed on, so a file named on another machine would open this one's.
+        if url.isFileURL, !["", "localhost"].contains(url.host()?.lowercased() ?? "") {
+            actionError = "That link is to a file on another machine, which can't be opened from here."
             return
         }
         // A file the person asked for is the host's to show; a page the agent opened is not.
@@ -500,7 +693,7 @@ public final class ConversationViewModel {
     // MARK: Sending
 
     public func send() async {
-        guard canSend else { return }
+        guard canSend, !isShutDown else { return }
         let text = draft
         let isFirst = choicesAreOpen
         if isFirst, let problem = Self.sizeProblem(text) {
@@ -508,16 +701,28 @@ public final class ConversationViewModel {
             return
         }
         isSending = true
+        isShowingSettings = false
         draft = ""
         actionError = nil
         isPinnedToBottom = true
+        // Where this message is going is settled now: waiting for the skill list takes a while,
+        // and what is translated for one agent and folder must not be created in another.
+        let target = conversationID
+        let creation = target == nil || isFirst && createdPicks != picks ? creationRequest() : nil
+        let chosen = picks
+        // A refusal gives back what was typed, not this.
+        guard let outgoing = await translated(text), conversationID == target, !isShutDown else {
+            isSending = false
+            restoreDraft(text)
+            return
+        }
         var replaced: String?
         let conversation: String
-        if let conversationID, !isFirst || createdPicks == picks {
-            conversation = conversationID
+        if let target, creation == nil {
+            conversation = target
         } else {
-            replaced = conversationID
-            guard let created = await create() else {
+            replaced = target
+            guard let creation, let created = await create(creation, from: chosen) else {
                 isSending = false
                 restoreDraft(text)
                 return
@@ -526,7 +731,7 @@ public final class ConversationViewModel {
         }
         let request = UUID().uuidString
         do {
-            try await session.send(text, to: conversation, id: request)
+            try await session.send(outgoing, to: conversation, id: request)
             firstSendWasRefused = false
             createdPicks = nil
         } catch {
@@ -537,7 +742,8 @@ public final class ConversationViewModel {
             let wasRefused = unlogged(in: conversation).contains { $0.request == request && $0.delivery == .undelivered }
             if isFirst { firstSendWasRefused = wasRefused }
             // Otherwise the message stays in the transcript with its delivery state.
-            if isFirst && wasRefused || error as? ConversationSessionError == .messageTooLarge {
+            // A model on its way out keeps a certainly undelivered message: its transcript goes with it.
+            if (isFirst || isShutDown) && wasRefused || error as? ConversationSessionError == .messageTooLarge {
                 restoreDraft(text)
             }
         }
@@ -568,6 +774,7 @@ public final class ConversationViewModel {
     }
 
     private func restoreDraft(_ text: String) {
+        caret = nil
         draft = draft.isEmpty ? text : "\(text)\n\(draft)"
     }
 
@@ -576,12 +783,9 @@ public final class ConversationViewModel {
         restoreDraft(text)
     }
 
-    private func create() async -> String? {
-        isCreating = true
-        defer { isCreating = false }
-        let chosen = picks
+    private func creationRequest() -> ConversationRequest.Create {
         let starting = startingChoices
-        let request = ConversationRequest.Create(
+        return ConversationRequest.Create(
             agent: agent,
             baseFolder: baseFolder,
             folder: picks.project ?? baseFolder,
@@ -590,6 +794,11 @@ public final class ConversationViewModel {
             permissions: starting.permissions,
             profile: starting.profile,
             worktree: usesWorktree)
+    }
+
+    private func create(_ request: ConversationRequest.Create, from chosen: ConversationPicks) async -> String? {
+        isCreating = true
+        defer { isCreating = false }
         do {
             let summary = try await session.create(request, id: createRequestID)
             conversationID = summary.id
@@ -623,6 +832,7 @@ public final class ConversationViewModel {
     // MARK: Prompts
 
     public func select(_ option: String, in prompt: ConversationPrompt) {
+        guard !submittingPrompts.contains(prompt.prompt) else { return }
         var selection = selectedOptions[prompt.prompt] ?? []
         if prompt.multi == true {
             if selection.remove(option) == nil { selection.insert(option) }
@@ -630,10 +840,11 @@ public final class ConversationViewModel {
             selection = [option]
         }
         selectedOptions[prompt.prompt] = selection
+        lastChosenOptions[prompt.prompt] = option
     }
 
     public func canAnswer(_ prompt: ConversationPrompt) -> Bool {
-        isLive && !answeringPrompts.contains(prompt.prompt)
+        isLive && !answeringPrompts.contains(prompt.prompt) && !submittingPrompts.contains(prompt.prompt)
             && (!(selectedOptions[prompt.prompt] ?? []).isEmpty || !trimmedText(prompt).isEmpty)
     }
 
@@ -642,11 +853,19 @@ public final class ConversationViewModel {
     }
 
     public func answer(_ prompt: ConversationPrompt) async {
-        guard canAnswer(prompt) else { return }
+        guard canAnswer(prompt), !hasNoteProblem(prompt) else { return }
+        await answer(prompt, decision: questionDecision(prompt))
+    }
+
+    /// The answer as it stands on the card.
+    func questionDecision(_ prompt: ConversationPrompt) -> ConversationDecision {
         let selection = selectedOptions[prompt.prompt] ?? []
         let choices = prompt.options.map(\.id).filter(selection.contains)
         let text = trimmedText(prompt)
-        await answer(prompt, decision: .question(choices: choices, text: text.isEmpty ? nil : text))
+        let written = (canSendNotes ? promptNotes[prompt.prompt] ?? [:] : [:])
+            .mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { choices.contains($0.key) && !$0.value.isEmpty }
+        return .question(choices: choices, text: text.isEmpty ? nil : text, notes: written.isEmpty ? nil : written)
     }
 
     public func answer(_ prompt: ConversationPrompt, decision: ConversationDecision) async {
@@ -669,9 +888,9 @@ public final class ConversationViewModel {
         var chips: [ConversationChip] = []
         let options = matchingOptions
         let isOpen = choicesAreOpen
-        let profileID = isOpen ? startingChoices.profile : summary?.profile
+        let profileID = currentProfile
         let profiles = options?.profiles ?? []
-        let profileLabel = profileID.map { id in profiles.first { $0.id == id }?.label ?? id }
+        let profileLabel = self.profileLabel
         if isOpen {
             let agents = self.options?.agents ?? []
             chips.append(ConversationChip(
@@ -695,7 +914,7 @@ public final class ConversationViewModel {
         let model = currentModel
         if model != nil || !models.isEmpty {
             chips.append(ConversationChip(
-                kind: .model, value: model.map { id in models.first { $0.id == id }?.label ?? id } ?? "default model",
+                kind: .model, value: model.map { modelLabel($0) } ?? "default model",
                 choices: models, selected: model))
         }
         let reasonings = options?.reasonings ?? []
@@ -715,8 +934,17 @@ public final class ConversationViewModel {
         return chips
     }
 
+    var currentProfile: String? {
+        choicesAreOpen ? startingChoices.profile : summary?.profile
+    }
+
+    var profileLabel: String? {
+        let profiles = matchingOptions?.profiles ?? []
+        return currentProfile.map { id in profiles.first { $0.id == id }?.label ?? id }
+    }
+
     /// The levels the server offers for these choices, the one with no sandbox last.
-    private var offeredPermissions: [ConversationPermissions] {
+    var offeredPermissions: [ConversationPermissions] {
         let offered = matchingOptions?.offeredPermissions ?? [.ask, .plan, .skip]
         return offered.filter { $0 != .full } + offered.filter { $0 == .full }
     }
@@ -795,7 +1023,7 @@ public final class ConversationViewModel {
 
     private func updatePicks(_ change: (inout ConversationPicks) -> Void) {
         // The conversation being created is made from the choices as they were when it was asked for.
-        guard !isCreating else { return }
+        guard !isCreating, heldMessage == nil else { return }
         change(&picks)
         // A repeated create with the old id would return the conversation made from the old choices.
         createRequestID = UUID().uuidString
@@ -815,7 +1043,7 @@ public final class ConversationViewModel {
 
     /// `options` as far as it applies to what is chosen now. The server may answer with another
     /// agent's catalogs, which must not be offered or defaulted to for this one.
-    private var matchingOptions: ConversationOptionsResult? {
+    var matchingOptions: ConversationOptionsResult? {
         let key = optionsKey
         guard var result = options, loadedOptionsKey == key else { return nil }
         if let agent = key.agent, result.defaults.agent != agent {
@@ -955,16 +1183,62 @@ public final class ConversationViewModel {
     }
 
     public func showProjectPicker() async {
+        browsedFolder = picks.project ?? baseFolder
+        folders = nil
+        foldersError = nil
         folderFilter = ""
+        requestedFolderFilter = ""
         highlightedRow = 0
         isShowingProjectPicker = true
-        await loadFolders()
+        await browse(to: browsedFolder)
+    }
+
+    /// Closing is choosing: the folder shown becomes the project. The choice is made before this
+    /// returns; the task is the reload of what the new folder offers.
+    @discardableResult
+    public func closeProjectPicker() -> Task<Void, Never>? {
+        guard isShowingProjectPicker else { return nil }
+        isShowingProjectPicker = false
+        pendingFolderFilter?.cancel()
+        // A listing still on its way must not move the folder after it has been chosen.
+        foldersRequest += 1
+        let isWorkspace = Self.trimmedFolder(browsedFolder) == Self.trimmedFolder(baseFolder)
+        guard setProject(isWorkspace ? nil : browsedFolder) else { return nil }
+        return Task { await loadOptions() }
+    }
+
+    public var canBrowseUp: Bool { Self.trimmedFolder(browsedFolder) != "/" }
+
+    public func browseUp() async {
+        guard canBrowseUp else { return }
+        await browse(to: (browsedFolder as NSString).deletingLastPathComponent)
+    }
+
+    /// Goes into `folder`, or stays put with the reason when it cannot be listed.
+    private func browse(to folder: String) async {
+        pendingFolderFilter?.cancel()
+        foldersRequest += 1
+        let request = foldersRequest
+        do {
+            let result = try await session.folders(in: folder, filter: nil)
+            guard request == foldersRequest else { return }
+            browsedFolder = folder
+            folders = result
+            foldersError = nil
+            folderFilter = ""
+            requestedFolderFilter = ""
+            highlightedRow = 0
+        } catch {
+            guard request == foldersRequest else { return }
+            foldersError = error.localizedDescription
+        }
     }
 
     /// Searches once typing pauses: the server takes only a few requests at a time.
     public func folderFilterChanged() {
         highlightedRow = 0
         pendingFolderFilter?.cancel()
+        guard folderFilter != requestedFolderFilter else { return }
         pendingFolderFilter = Task {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             await loadFolders()
@@ -975,65 +1249,99 @@ public final class ConversationViewModel {
         foldersRequest += 1
         let request = foldersRequest
         highlightedRow = 0
+        requestedFolderFilter = folderFilter
+        let folder = browsedFolder.isEmpty ? baseFolder : browsedFolder
         do {
-            let result = try await session.folders(in: baseFolder, filter: folderFilter.isEmpty ? nil : folderFilter)
+            let result = try await session.folders(in: folder, filter: folderFilter.isEmpty ? nil : folderFilter)
             guard request == foldersRequest else { return }
             folders = result
             foldersError = nil
         } catch {
             guard request == foldersRequest else { return }
-            folders = nil
             foldersError = error.localizedDescription
         }
     }
 
     public var pickerRows: [ConversationPickerRow] {
-        let base = baseFolder.hasSuffix("/") ? String(baseFolder.dropLast()) : baseFolder
-        // Narrowed here too, so Return cannot pick a folder the typed filter has already ruled out.
+        let current = Self.trimmedFolder(browsedFolder.isEmpty ? baseFolder : browsedFolder)
+        let isWorkspace = current == Self.trimmedFolder(baseFolder)
+        let prefix = current == "/" ? current : current + "/"
+        // Narrowed here too, so Return cannot enter a folder the typed filter has already ruled out.
         let matching = (folders?.entries ?? []).filter {
             folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter)
         }
         var rows = matching.map {
-            ConversationPickerRow.folder(path: "\(base)/\($0.name)", name: $0.name,
+            ConversationPickerRow.folder(path: prefix + $0.name, name: $0.name,
                                          isRepository: $0.isRepository, branch: $0.branch)
         }
-        let listed = Set((folders?.entries ?? []).map { "\(base)/\($0.name)" })
-        rows += usedFolders
-            .filter { !listed.contains($0.path) }
-            .filter { folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter) }
-            .map(ConversationPickerRow.used)
-        return rows + [.elsewhere, .workspace]
+        if isWorkspace {
+            let listed = Set((folders?.entries ?? []).map { prefix + $0.name })
+            rows += usedFolders
+                .filter { !listed.contains($0.path) }
+                .filter { folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter) }
+                .map(ConversationPickerRow.used)
+        }
+        return rows + (isWorkspace ? [.elsewhere] : [.elsewhere, .workspace])
+    }
+
+    /// What the list says when there is no folder in it to go into.
+    public var pickerEmptyText: String? {
+        guard let folders else { return nil }
+        if folderFilter.isEmpty { return folders.entries.isEmpty ? "No folders inside" : nil }
+        return enterableRowCount == 0 ? "No folders match" : nil
+    }
+
+    /// The folders lead the list. The rows after them take a click, never the arrows or Return.
+    private var enterableRowCount: Int {
+        pickerRows.prefix {
+            switch $0 {
+            case .folder, .used: true
+            case .elsewhere, .workspace: false
+            }
+        }.count
     }
 
     public func moveHighlight(by step: Int) {
-        let count = pickerRows.count
+        let count = enterableRowCount
+        guard count > 0 else { return }
         highlightedRow = ((highlightedRow + step) % count + count) % count
     }
 
     public func chooseHighlighted() async {
-        let rows = pickerRows
-        guard rows.indices.contains(highlightedRow) else { return }
-        await choose(rows[highlightedRow])
+        guard highlightedRow < enterableRowCount else { return }
+        await choose(pickerRows[highlightedRow])
     }
 
     public func choose(_ row: ConversationPickerRow) async {
-        let project: String?
         switch row {
-        case .folder(let path, _, _, _): project = path
-        case .used(let folder): project = folder.path
-        case .workspace: project = nil
+        case .folder(let path, _, _, _): await browse(to: path)
+        case .used(let folder): await browse(to: folder.path)
+        case .workspace: await browse(to: baseFolder)
         case .elsewhere:
-            isShowingProjectPicker = false
-            guard let path = await pickFolderElsewhereAction() else { return }
-            project = path
+            let reload = closeProjectPicker()
+            if let path = await pickFolderElsewhereAction(), setProject(path) {
+                await loadOptions()
+            } else {
+                await reload?.value
+            }
         }
-        isShowingProjectPicker = false
-        // The setup script's suggestions depend on the folder.
+    }
+
+    private static func trimmedFolder(_ path: String) -> String {
+        var path = path
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
+
+    /// Whether the project changed.
+    private func setProject(_ project: String?) -> Bool {
+        let before = picks.project
+        guard project != before else { return false }
         updatePicks {
             // Skipping permissions was agreed to for the folder it was picked in.
-            if project != $0.project, $0.permissions == .skip || $0.permissions == .full { $0.permissions = nil }
+            if $0.permissions == .skip || $0.permissions == .full { $0.permissions = nil }
             $0.project = project
         }
-        await loadOptions()
+        return picks.project != before
     }
 }

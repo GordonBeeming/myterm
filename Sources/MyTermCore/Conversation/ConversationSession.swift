@@ -36,6 +36,8 @@ public enum ConversationConnectionState: Equatable, Sendable {
 @Observable
 public final class ConversationSession {
     public private(set) var connection: ConversationConnectionState = .connecting
+    /// What can be used on this connection: what the server has, less what a relay route cannot carry.
+    public private(set) var serverFeatures: Set<String> = []
     public private(set) var conversations: [ConversationSummary] = []
     /// True when the last list left older conversations out.
     public private(set) var conversationsTruncated = false
@@ -266,6 +268,37 @@ public final class ConversationSession {
                           as: ConversationOptionsResult.self)
     }
 
+    public func supports(_ feature: String) -> Bool {
+        serverFeatures.contains(feature)
+    }
+
+    /// What can be typed after `/` or `$` in a started conversation.
+    public func catalogue(conversation: String, refresh: Bool = false) async throws -> ConversationCatalogue {
+        let agent = timelines[conversation]?.summary?.agent
+            ?? conversations.first { $0.id == conversation }?.agent
+        return try await catalogue(ConversationRequest.Catalogue(conversation: conversation, refresh: refresh),
+                                   agent: agent ?? .other(""))
+    }
+
+    /// The same for a conversation that has not been sent yet.
+    public func catalogue(agent: ConversationAgent, baseFolder: String, project: String? = nil,
+                          profile: String? = nil, refresh: Bool = false) async throws -> ConversationCatalogue {
+        try await catalogue(ConversationRequest.Catalogue(agent: agent, baseFolder: baseFolder, project: project,
+                                                          profile: profile, refresh: refresh), agent: agent)
+    }
+
+    /// An older server may close the stream on a kind it does not know, so it is never asked.
+    private func catalogue(_ body: ConversationRequest.Catalogue,
+                           agent: ConversationAgent) async throws -> ConversationCatalogue {
+        guard isReady else { throw ConversationSessionError.notConnected }
+        guard supports(ConversationFeature.catalogue) else {
+            return ConversationCatalogue(
+                agent: agent, state: .unavailable,
+                message: "This MyTerm server needs updating to list commands and skills.")
+        }
+        return try await request(body, as: ConversationCatalogue.self)
+    }
+
     public func folders(in path: String, filter: String? = nil) async throws -> ConversationFoldersResult {
         try await request(ConversationRequest.Folders(path: path, filter: filter),
                           as: ConversationFoldersResult.self)
@@ -378,6 +411,7 @@ public final class ConversationSession {
         isConnected = false
         connectionNumber += 1
         connection = .disconnected
+        serverFeatures = []
         assembler = ConversationPartAssembler()
         liveConversations = []
         for sync in syncs.values { sync.task.cancel() }
@@ -397,6 +431,7 @@ public final class ConversationSession {
                     self.connection = .failed("This MyTerm server speaks a different conversation protocol.")
                     return
                 }
+                self.serverFeatures = self.usableFeatures(reply)
                 self.connection = .ready(agents: reply.agents)
                 for conversation in self.opened { self.synchronize(conversation) }
                 if self.watchingList { try await self.watchList(true) }
@@ -409,6 +444,12 @@ public final class ConversationSession {
                 }
             }
         }
+    }
+
+    private func usableFeatures(_ reply: ConversationHelloReply) -> Set<String> {
+        let server = Set(reply.features)
+        guard let route = reply.routeFeatures else { return transport.isRelayed ? [] : server }
+        return server.intersection(route)
     }
 
     /// A server whose conversation host is restarting answers `unsupported`, as one too old for

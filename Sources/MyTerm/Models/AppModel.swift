@@ -23,8 +23,15 @@ struct ActiveProcessClosePrompt: Equatable {
     var hasUnverifiedTerminals = false
 }
 
+/// The configured opener as a shell script, and the file it reads as `$1`. A file's name can come
+/// from an agent, so it is never part of the script's text.
+struct TextFileOpenCommand: Equatable, Sendable {
+    var script: String
+    var path: String
+}
+
 typealias TextFileOpenCommandRunner = @MainActor (
-    _ command: String,
+    _ command: TextFileOpenCommand,
     _ environment: [String: String],
     _ currentDirectory: URL,
     _ completion: @escaping @Sendable (_ terminationStatus: Int32) -> Void
@@ -78,7 +85,6 @@ final class AppModel {
     /// How a conversation's files leave the app. Tests replace it.
     @ObservationIgnored var conversationFiles = ConversationFileOpener.system
     /// The conversation file Quick Look is showing.
-    var previewedConversationFile: URL?
     /// A clicked link MyTerm will not follow, offered for copying.
     var refusedConversationLink: URL?
     @ObservationIgnored private let makeCompanionHost: CompanionHostFactory
@@ -198,8 +204,6 @@ final class AppModel {
     var isSessionInboxPresented = false
     /// The sidebar shows the inbox in place of the workspace list.
     var isSidebarInboxShown = false
-    var isConversationPickerPresented = false
-    @ObservationIgnored var conversationPickerDestination: (workspaceID: WorkspaceID, groupID: TabGroupID)?
     var isTerminalSnippetsPresented = false {
         didSet {
             if isTerminalSnippetsPresented && !oldValue {
@@ -1381,11 +1385,13 @@ final class AppModel {
         }
     }
 
-    private func open(
+    /// The one place a clicked file or web link is routed, for terminals and conversations alike.
+    func open(
         _ url: URL,
         in workspaceID: WorkspaceID? = nil,
         besideTabID: TabID? = nil,
-        paneID: PaneID? = nil
+        paneID: PaneID? = nil,
+        isAgentNamed: Bool = false
     ) {
         let hasExactOrigin = workspaceID.flatMap { workspaceID in
             store.workspaces.first(where: { $0.id == workspaceID })
@@ -1426,11 +1432,12 @@ final class AppModel {
                 url,
                 in: workspaceID ?? store.selectedWorkspaceID,
                 tabID: hasExactOrigin ? besideTabID : nil,
-                paneID: hasExactOrigin ? paneID : nil
+                paneID: hasExactOrigin ? paneID : nil,
+                isAgentNamed: isAgentNamed
             ) {
                 return
             } else if workspaceID != nil {
-                openExternally(url)
+                openExternally(url, isAgentNamed: isAgentNamed)
             } else if Self.isExecutableOrScript(url) {
                 createTerminalTab(
                     workingDirectory: url.deletingLastPathComponent(),
@@ -1478,9 +1485,14 @@ final class AppModel {
             createBrowserPane(url: url, in: workspaceID, tabID: tabID, beside: paneID, takesFocus: false)
             return
         }
-        // The text of a link is the agent's, so a file is never handed to its default app.
-        if url.isFileURL {
-            openConversationFile(url.path, paneID: paneID)
+        // Only the path is used below, which would open this Mac's file for another computer's name.
+        if url.isFileURL, let host = url.host(), !host.isEmpty, host.lowercased() != "localhost" {
+            errorDescription = "MyTerm cannot open a file on another computer: \(url.absoluteString)"
+            return
+        }
+        // A link with no scheme is a path from the conversation's working folder.
+        if url.isFileURL || (url.scheme == nil && !url.path.isEmpty) {
+            openConversationFile(url.path(percentEncoded: false), paneID: paneID)
             return
         }
         // Another scheme can start any app with any instruction, so macOS is not given it.
@@ -1628,27 +1640,30 @@ final class AppModel {
         _ url: URL,
         in workspaceID: WorkspaceID,
         tabID: TabID?,
-        paneID: PaneID?
+        paneID: PaneID?,
+        isAgentNamed: Bool
     ) -> Bool {
         guard let settings = try? store.resolvedSettings(for: workspaceID),
               settings.matchesNativeTextFile(url) else { return false }
+        // Before the configured opener, which may itself launch what it is given.
+        if isAgentNamed, Self.runsWhenOpened(url) {
+            conversationFiles.reveal(url)
+            return true
+        }
 
         do {
             let template = settings.textFileOpenCommand.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !template.isEmpty else {
-                openExternally(url)
+                openExternally(url, isAgentNamed: isAgentNamed)
                 return true
             }
             if template == TerminalPreferences.defaultTextFileOpenCommand,
                !textFileOpenCommandAvailabilityChecker("ide") {
-                openExternally(url)
+                openExternally(url, isAgentNamed: isAgentNamed)
                 return true
             }
 
-            let quotedPath = Self.shellQuote(url.path)
-            let command = template.contains("{file}")
-                ? template.replacingOccurrences(of: "{file}", with: quotedPath)
-                : "\(template) \(quotedPath)"
+            let command = Self.textFileOpenScript(template)
             var environment = ProcessInfo.processInfo.environment
             environment.merge(
                 try MyTermBrowserLauncher.preparedEnvironment(
@@ -1669,18 +1684,18 @@ final class AppModel {
             }
 
             try textFileOpenCommandRunner(
-                "\(pathPrefix)exec \(command)",
+                TextFileOpenCommand(script: "\(pathPrefix)exec \(command)", path: url.path),
                 environment,
                 url.deletingLastPathComponent()
             ) { [weak self] terminationStatus in
                 guard terminationStatus != 0 else { return }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.openExternally(url, failureDescription: "The text-file opener exited with status \(terminationStatus).")
+                    self.openExternally(url, isAgentNamed: isAgentNamed, failureDescription: "The text-file opener exited with status \(terminationStatus).")
                 }
             }
         } catch {
-            openExternally(url, failureDescription: "The text-file opener could not start: \(error.localizedDescription)")
+            openExternally(url, isAgentNamed: isAgentNamed, failureDescription: "The text-file opener could not start: \(error.localizedDescription)")
             return true
         }
         return true
@@ -1728,21 +1743,77 @@ final class AppModel {
         }
     }
 
-    private func openExternally(_ url: URL, failureDescription: String? = nil) {
-        if !externalFileOpener(url) {
+    /// Where a route ends at the default application: an agent's choice of name never runs there.
+    private func openExternally(_ url: URL, isAgentNamed: Bool = false, failureDescription: String? = nil) {
+        if isAgentNamed, Self.runsWhenOpened(url) {
+            conversationFiles.reveal(url)
+            if let failureDescription { errorDescription = failureDescription }
+        } else if !externalFileOpener(url) {
             errorDescription = failureDescription ?? "MyTerm could not open \(url.path) in the default macOS application."
         }
     }
 
-    private static func runTextFileOpenCommand(
-        _ command: String,
+    /// The template with each `{file}` replaced by `$1`, quoted for wherever it stands, or with
+    /// `$1` appended when it has none. zsh never re-reads or splits what a parameter expands to.
+    static func textFileOpenScript(_ template: String) -> String {
+        // A command substitution is quoted on its own terms, whatever surrounds it, so the
+        // contexts nest. `plain` is unquoted shell, remembering what ends it.
+        enum Context { case plain(closer: Character?), single, double }
+        var contexts = [Context.plain(closer: nil)]
+        var script = ""
+        var placed = false
+        var rest = Substring(template)
+        while let character = rest.first {
+            let context = contexts[contexts.count - 1]
+            if rest.hasPrefix("{file}") {
+                rest.removeFirst("{file}".count)
+                placed = true
+                switch context {
+                case .plain: script += "\"${1}\""
+                case .single: script += "'\"${1}\"'"
+                case .double: script += "${1}"
+                }
+                continue
+            }
+            rest.removeFirst()
+            script.append(character)
+            switch context {
+            case .single:
+                if character == "'" { contexts.removeLast() }
+                continue
+            case .plain(let closer):
+                if character == closer { contexts.removeLast(); continue }
+                switch character {
+                case "'": contexts.append(.single)
+                case "\"": contexts.append(.double)
+                case "(": contexts.append(.plain(closer: ")"))
+                default: break
+                }
+            case .double:
+                if character == "\"" { contexts.removeLast(); continue }
+                if character == "$", rest.first == "(" {
+                    script.append(rest.removeFirst())
+                    contexts.append(.plain(closer: ")"))
+                }
+            }
+            if character == "`" {
+                contexts.append(.plain(closer: "`"))
+            } else if character == "\\", let escaped = rest.popFirst() {
+                script.append(escaped)
+            }
+        }
+        return placed ? script : "\(script) \"${1}\""
+    }
+
+    static func runTextFileOpenCommand(
+        _ command: TextFileOpenCommand,
         environment: [String: String],
         currentDirectory: URL,
         completion: @escaping @Sendable (Int32) -> Void
     ) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", command]
+        process.arguments = ["-lc", command.script, "zsh", command.path]
         process.environment = environment
         process.currentDirectoryURL = currentDirectory
         process.standardOutput = FileHandle.nullDevice

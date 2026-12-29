@@ -168,6 +168,9 @@ pub struct Choice {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// What picking it would look like.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +263,13 @@ pub enum EventBody {
         #[serde(skip_serializing_if = "Option::is_none")]
         multi: Option<bool>,
         blocking: bool,
+        /// The same for every question asked together, with where this one stands.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
     },
     #[serde(rename = "prompt.resolved")]
     PromptResolved {

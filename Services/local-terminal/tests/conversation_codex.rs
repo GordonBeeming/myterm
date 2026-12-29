@@ -1,7 +1,9 @@
 //! Replays recorded `codex app-server` sessions through the adapter, and can run a real one.
 
+use base64::Engine;
 use myterm_server::conversation::agent::{
-    Agent, AgentEvent, AgentFactory, ItemEnd, ItemStart, PromptAsk, StartOptions,
+    Agent, AgentEvent, AgentFactory, CatalogueState, EntryKind, EntrySource, ItemEnd, ItemStart,
+    Listing, PromptAsk, StartOptions,
 };
 use myterm_server::conversation::codex::{CodexFactory, CodexProgram};
 use myterm_server::conversation::environment::login_shell;
@@ -395,6 +397,198 @@ fn a_question_left_open_is_answered_after_its_turn_has_ended() {
     );
 }
 
+/// The recorded async question, with a second asked by the same message.
+fn two_asides(folder: &Path) -> PathBuf {
+    let recording = folder.join("asides.jsonl");
+    let lines: Vec<_> = std::fs::read_to_string(fixtures().join("question-async.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: Value = serde_json::from_str(line).unwrap();
+            if let Some(questions) = entry["msg"]["params"]["item"]["questions"].as_array_mut() {
+                questions.push(json!({"title": "Which size?", "options": ["Small", "Large"]}));
+            }
+            entry.to_string()
+        })
+        .collect();
+    std::fs::write(&recording, lines.join("\n")).unwrap();
+    recording
+}
+
+fn chosen(option: &str) -> Decision {
+    Decision {
+        choices: Some(vec![option.into()]),
+        ..Decision::default()
+    }
+}
+
+#[test]
+fn several_questions_in_one_message_are_one_group_answered_in_one_message() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::of(&two_asides(folder.path()), None, Permissions::Ask, &[]);
+    session.agent.send("go").unwrap();
+    let asked: Vec<_> = (0..2)
+        .map(
+            |_| match session.until(|event| matches!(event, AgentEvent::PromptRequested(_))) {
+                AgentEvent::PromptRequested(ask) => {
+                    let group = ask.group.as_ref().expect("no group");
+                    assert!(!ask.blocking);
+                    (ask.key.clone(), group.id.clone(), group.index, group.count)
+                }
+                _ => unreachable!(),
+            },
+        )
+        .collect();
+    assert_eq!(asked[0].1, asked[1].1);
+    assert_eq!((asked[0].2, asked[0].3), (0, 2));
+    assert_eq!((asked[1].2, asked[1].3), (1, 2));
+    session.finish();
+
+    // Answered out of order: the message keeps the order they were asked in.
+    let mut size = chosen("Small");
+    size.notes = Some([("Small".to_owned(), "it must fit".to_owned())].into());
+    session.agent.answer(&asked[1].0, &size).unwrap();
+    assert!(session.agent.answer(&asked[1].0, &size).is_err());
+    session.agent.answer(&asked[0].0, &chosen("Blue")).unwrap();
+    let turn = session.request("turn/start", 5);
+    assert_eq!(
+        turn["params"]["input"][0]["text"],
+        "Which colour do you want?: Blue\nWhich size?: Small (note: it must fit)"
+    );
+    // The turn that began the session and the one with both answers: nothing in between.
+    let turns = session
+        .sent(5)
+        .iter()
+        .filter(|message| message["method"] == "turn/start")
+        .count();
+    assert_eq!(turns, 2);
+}
+
+/// Both questions through the host, as a card is answered: one answer per prompt.
+fn answer_a_group_over_the_host(recording: &Path) -> Vec<Value> {
+    let root = tempfile::Builder::new().prefix("cx").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let log = root.path().join("sent.jsonl");
+    let mut replaying = environment(&[]);
+    replaying.insert("REPLAY_FIXTURE".into(), recording.display().to_string());
+    replaying.insert("REPLAY_LOG".into(), log.display().to_string());
+    let mut config = Config::new(root.path().join("state"), replaying);
+    config.is_frontend = Box::new(|_| false);
+    config.agents = vec![Arc::new(CodexProgram::new(
+        fixtures().join("replay.py"),
+        environment(&[]),
+    ))];
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            serve(host, listener, |_| Ok(()), || stop.load(Ordering::SeqCst)).unwrap();
+        })
+    };
+    let mut client = Watcher::connect(&socket, "client-a");
+    let create =
+        json!({"id": "create", "agent": "codex", "baseFolder": project, "folder": project});
+    let created = client.request(kind::CREATE, &create);
+    let conversation = created["result"]["summary"]["id"].clone();
+    let subscribe = json!({"id": "subscribe", "conversation": conversation, "after": 0});
+    client.request(kind::SUBSCRIBE, &subscribe);
+    client.request(
+        kind::SEND,
+        &json!({"id": "send", "conversation": conversation, "text": "go"}),
+    );
+    client.wait(|watcher| watcher.of("prompt.requested").len() == 2);
+    let asked = client.of("prompt.requested");
+    assert_eq!(asked[0]["group"], asked[1]["group"], "{asked:?}");
+    assert!(asked[0]["group"].is_string(), "{asked:?}");
+    let read = || -> Vec<Value> {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let before = read().len();
+    for (index, prompt) in asked.iter().enumerate() {
+        let answered = client.request(
+            kind::ANSWER,
+            &json!({
+                "id": format!("answer-{index}"), "conversation": conversation,
+                "prompt": prompt["prompt"],
+                "decision": {"choices": [prompt["options"][0]["id"]]},
+            }),
+        );
+        assert!(answered.get("error").is_none(), "{answered}");
+    }
+    client.wait(|watcher| watcher.of("prompt.resolved").len() == 2);
+    for event in client.of("prompt.resolved") {
+        assert_eq!(event["outcome"], "answered", "{event}");
+    }
+    let deadline = Instant::now() + LIMIT;
+    while read().len() == before {
+        assert!(Instant::now() < deadline, "nothing was sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sent = read().split_off(before);
+    stop.store(true, Ordering::SeqCst);
+    drop(client);
+    server.join().unwrap();
+    sent
+}
+
+#[test]
+fn a_grouped_message_is_answered_through_the_host() {
+    let folder = tempfile::tempdir().unwrap();
+    let sent = answer_a_group_over_the_host(&two_asides(folder.path()));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["params"]["input"][0]["text"],
+        "Which colour do you want?: Red\nWhich size?: Small"
+    );
+}
+
+#[test]
+fn a_grouped_request_is_answered_through_the_host() {
+    let folder = tempfile::tempdir().unwrap();
+    let recording = folder.path().join("two.jsonl");
+    let lines: Vec<_> = std::fs::read_to_string(fixtures().join("question.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: Value = serde_json::from_str(line).unwrap();
+            if let Some(questions) = entry["msg"]["params"]["questions"].as_array_mut() {
+                let mut size = questions[0].clone();
+                size["id"] = json!("size");
+                questions.push(size);
+            }
+            entry.to_string()
+        })
+        .collect();
+    std::fs::write(&recording, lines.join("\n")).unwrap();
+    let sent = answer_a_group_over_the_host(&recording);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let answers = &sent[0]["result"]["answers"];
+    assert!(
+        answers["colour"].is_object() && answers["size"].is_object(),
+        "{answers}"
+    );
+}
+
+#[test]
+fn declining_one_of_a_grouped_message_clears_the_group() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = Session::of(&two_asides(folder.path()), None, Permissions::Ask, &[]);
+    session.agent.send("go").unwrap();
+    let (first, ..) = session.prompt();
+    let (second, ..) = session.prompt();
+    session.agent.decline_question(&first).unwrap();
+    session.until(|event| matches!(event, AgentEvent::PromptCleared { key } if *key == second));
+    assert!(session.agent.answer(&second, &chosen("Small")).is_err());
+}
+
 #[test]
 fn a_late_answer_that_fails_can_be_given_again() {
     let mut session = Session::with(
@@ -415,10 +609,13 @@ fn a_late_answer_that_fails_can_be_given_again() {
     assert!(session.agent.answer(&key, &answer).is_err());
 }
 
-#[test]
-fn a_requested_question_the_model_did_not_wait_on_survives_its_turn() {
-    let folder = tempfile::tempdir().unwrap();
-    let recording = folder.path().join("unblocking.jsonl");
+fn unblocking_question(folder: &Path) -> PathBuf {
+    unblocking_questions(folder, false)
+}
+
+/// With `twice`, the same questions are asked again as a second request.
+fn unblocking_questions(folder: &Path, twice: bool) -> PathBuf {
+    let recording = folder.join("unblocking.jsonl");
     // The recording, with the turn ending before anyone answers.
     let mut lines = Vec::new();
     for line in std::fs::read_to_string(fixtures().join("question.jsonl"))
@@ -430,6 +627,12 @@ fn a_requested_question_the_model_did_not_wait_on_survives_its_turn() {
             entry["msg"]["params"]["isBlocking"] = json!(false);
             let params = entry["msg"]["params"].clone();
             lines.push(entry.to_string());
+            if twice {
+                let mut second = entry.clone();
+                second["msg"]["id"] = json!(77);
+                second["msg"]["params"]["itemId"] = json!("second");
+                lines.push(second.to_string());
+            }
             lines.push(
                 json!({"dir": "in", "msg": {"method": "turn/completed", "params": {
                     "threadId": params["threadId"],
@@ -443,6 +646,99 @@ fn a_requested_question_the_model_did_not_wait_on_survives_its_turn() {
     }
     std::fs::write(&recording, lines.join("\n")).unwrap();
 
+    recording
+}
+
+#[test]
+fn stopping_closes_a_question_the_model_did_not_wait_on() {
+    let folder = tempfile::tempdir().unwrap();
+    let recording = unblocking_question(folder.path());
+    let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
+    session.agent.send("go").unwrap();
+    let (key, ..) = session.prompt();
+    session.finish();
+    session.agent.interrupt().unwrap();
+    session.until(|event| matches!(event, AgentEvent::PromptCleared { .. }));
+    assert_eq!(session.sent(5)[4]["result"], json!({"answers": {}}));
+    assert!(session.agent.answer(&key, &Decision::default()).is_err());
+}
+
+#[test]
+fn only_a_command_execution_is_marked_as_a_shell() {
+    let folder = tempfile::tempdir().unwrap();
+    let recording = folder.path().join("tools.jsonl");
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(fixtures().join("plain.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        let completes = entry["msg"]["method"] == "turn/completed";
+        if completes {
+            let params = entry["msg"]["params"].clone();
+            let arguments = json!({"command": "gh issue view 42"});
+            for item in [
+                json!({"type": "commandExecution", "id": "a", "command": "ls"}),
+                json!({"type": "mcpToolCall", "id": "b", "arguments": arguments}),
+                json!({"type": "dynamicToolCall", "id": "c", "arguments": arguments}),
+            ] {
+                lines.push(
+                    json!({"dir": "in", "msg": {"method": "item/started", "params": {
+                        "threadId": params["threadId"], "turnId": params["turn"]["id"],
+                        "item": item,
+                    }}})
+                    .to_string(),
+                );
+            }
+        }
+        lines.push(entry.to_string());
+    }
+    std::fs::write(&recording, lines.join("\n")).unwrap();
+    let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
+    session.agent.send("go").unwrap();
+    session.finish();
+    let shells: Vec<_> = session
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ItemStarted(item) if ["a", "b", "c"].contains(&item.key.as_str()) => {
+                Some((item.key.as_str(), item.shell))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shells, [("a", true), ("b", false), ("c", false)]);
+}
+
+#[test]
+fn declining_one_question_leaves_another_request_waiting() {
+    let folder = tempfile::tempdir().unwrap();
+    let recording = unblocking_questions(folder.path(), true);
+    let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
+    session.agent.send("go").unwrap();
+    let (first, ..) = session.prompt();
+    let (second, ..) = session.prompt();
+    session.finish();
+    session.agent.decline_question(&second).unwrap();
+    session.until(|event| matches!(event, AgentEvent::PromptCleared { key } if *key == second));
+    assert!(session.agent.answer(&second, &Decision::default()).is_err());
+    let answer = Decision {
+        choices: Some(vec!["Blue".into()]),
+        ..Decision::default()
+    };
+    session.agent.answer(&first, &answer).unwrap();
+    let sent = session.sent(6);
+    assert_eq!(sent[4], json!({"id": 77, "result": {"answers": {}}}));
+    assert_eq!(
+        sent[5]["result"],
+        json!({"answers": {"colour": {"answers": ["Blue"]}}})
+    );
+}
+
+#[test]
+fn a_requested_question_the_model_did_not_wait_on_survives_its_turn() {
+    let folder = tempfile::tempdir().unwrap();
+    let recording = unblocking_question(folder.path());
     let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
     session.agent.send("go").unwrap();
     let (key, ..) = session.prompt();
@@ -507,6 +803,11 @@ fn a_question_that_cannot_be_shown_is_refused_rather_than_left_waiting() {
         json!([{"id": "a", "prompt": "Unfamiliar shape"}]),
         json!([{"id": "a", "question": "One?"}, {"id": "a", "question": "Again?"}]),
         json!([{"id": "a", "question": "One?"}, {"question": "No id"}]),
+        // One of a group that could not be shown takes the other with it.
+        json!([{"id": "a", "question": "One?"}, {"id": "b", "question": "Two?",
+            "options": vec![json!({"label": "x"}); 65]}]),
+        json!([{"id": "a", "question": "One?"}, {"id": "b", "question": "Two?",
+            "options": [{"label": "x", "description": "y".repeat(40_000)}]}]),
     ] {
         let folder = tempfile::tempdir().unwrap();
         let recording = folder.path().join("odd.jsonl");
@@ -662,6 +963,231 @@ fn a_conversation_can_move_into_and_out_of_full_access() {
         json!({"type": "workspaceWrite"})
     );
     assert_eq!(turn["params"]["approvalPolicy"], "on-request");
+}
+
+/// One `skills/list` answer with a skill of each kind, and the files the paths point at.
+fn skills_answer(folder: &Path) -> PathBuf {
+    let skill = |directory: &str, file: &str, contents: &[u8]| {
+        let directory = folder.join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(file), contents).unwrap();
+        directory.join(file).display().to_string()
+    };
+    let hinted = skill(
+        "repo",
+        "SKILL.md",
+        b"---\nname: r\nargument-hint: \"<pr> [--deep]\"\n---\n",
+    );
+    let misnamed = skill("user", "notes.md", b"---\nargument-hint: secret\n---\n");
+    let mut late = b"---\ndescription: ".to_vec();
+    late.extend(std::iter::repeat_n(b'x', 5000));
+    late.extend(b"\nargument-hint: beyond\n---\n");
+    let oversize = skill("system", "SKILL.md", &late);
+    let body = skill(
+        "plugin",
+        "SKILL.md",
+        b"---\nname: p\n---\nargument-hint: body\n",
+    );
+    let missing = folder.join("gone/SKILL.md").display().to_string();
+    let entry = |name: &str, scope: &str, path: &str| {
+        json!({"name": name, "description": format!("About {name}"), "path": path,
+               "scope": scope, "enabled": true})
+    };
+    let mut plugin = entry("p:plugged", "user", &body);
+    plugin["pluginId"] = json!("p@market");
+    let mut off = entry("off", "repo", &missing);
+    off["enabled"] = json!(false);
+    let answer = json!({"data": [{"cwd": folder, "skills": [
+        entry("hinted", "repo", &hinted),
+        entry("mine", "user", &misnamed),
+        entry("built", "system", &oversize),
+        plugin,
+        off,
+    ]}]});
+    let file = folder.join("skills.json");
+    std::fs::write(&file, answer.to_string()).unwrap();
+    file
+}
+
+#[test]
+fn skills_become_a_catalogue_for_an_unsent_conversation() {
+    let folder = tempfile::tempdir().unwrap();
+    let answer = skills_answer(&folder.path().canonicalize().unwrap());
+    let environment = environment(&[("REPLAY_SKILLS", answer.to_str().unwrap())]);
+    let codex = CodexProgram::new(fixtures().join("replay.py"), environment.clone());
+    let catalogue = codex.probe_catalogue(&environment, folder.path());
+
+    assert_eq!(catalogue.state, CatalogueState::Ready);
+    assert_eq!(catalogue.triggers["$"], Listing::List);
+    assert_eq!(catalogue.triggers["/"], Listing::None);
+    assert!(catalogue.notes["/"].contains("Type $"));
+    let entry = |name: &str| {
+        catalogue
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+    };
+    assert!(catalogue
+        .entries
+        .iter()
+        .all(|entry| entry.trigger == "$" && entry.kind == EntryKind::Skill));
+    assert_eq!(entry("hinted").source, Some(EntrySource::Project));
+    assert_eq!(
+        entry("hinted").argument_hint.as_deref(),
+        Some("<pr> [--deep]")
+    );
+    assert_eq!(entry("hinted").description.as_deref(), Some("About hinted"));
+    assert_eq!(entry("mine").source, Some(EntrySource::User));
+    assert_eq!(entry("built").source, Some(EntrySource::Builtin));
+    assert_eq!(entry("p:plugged").source, Some(EntrySource::Plugin));
+    assert_eq!(entry("p:plugged").plugin.as_deref(), Some("p"));
+    assert!(entry("p:plugged").path.is_some());
+    assert!(!entry("off").enabled && entry("hinted").enabled);
+    // Not a SKILL.md, past the first 4096 bytes, outside the frontmatter, and missing.
+    for name in ["mine", "built", "p:plugged", "off"] {
+        assert_eq!(entry(name).argument_hint, None, "{name}");
+    }
+}
+
+#[test]
+fn a_running_conversation_keeps_its_skills_and_asks_again_when_they_change() {
+    let folder = tempfile::tempdir().unwrap();
+    let answer = skills_answer(folder.path());
+    let asked = folder.path().join("asked.jsonl");
+    let recording = folder.path().join("changed.jsonl");
+    let mut plain = std::fs::read_to_string(fixtures().join("plain.jsonl")).unwrap();
+    plain.push_str(
+        &json!({"dir": "in", "msg": {"method": "skills/changed", "params": {}}}).to_string(),
+    );
+    std::fs::write(&recording, plain).unwrap();
+    let mut session = Session::of(
+        &recording,
+        None,
+        Permissions::Ask,
+        &[
+            ("REPLAY_SKILLS", answer.to_str().unwrap()),
+            ("REPLAY_SKILLS_LOG", asked.to_str().unwrap()),
+        ],
+    );
+    session.agent.send("go").unwrap();
+    session.finish();
+    let deadline = Instant::now() + LIMIT;
+    while session.agent.catalogue(false).state != CatalogueState::Ready
+        || std::fs::read_to_string(&asked).unwrap().lines().count() < 2
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the skills were not asked for again"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(session.agent.catalogue(false).entries.len(), 5);
+}
+
+#[test]
+fn a_refresh_lists_the_skills_again_rather_than_repeating_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let answer = skills_answer(folder.path());
+    let mut session = Session::with(
+        "plain",
+        None,
+        Permissions::Ask,
+        &[("REPLAY_SKILLS", answer.to_str().unwrap())],
+    );
+    session.agent.send("go").unwrap();
+    session.finish();
+    let ready = |session: &Session, count: usize| {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let catalogue = session.agent.catalogue(false);
+            if catalogue.state == CatalogueState::Ready && catalogue.entries.len() == count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never listed {count}: {catalogue:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    ready(&session, 5);
+    std::fs::write(
+        &answer,
+        json!({"data": [{"skills": [{"name": "new", "scope": "repo"}]}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(session.agent.catalogue(true).state, CatalogueState::Loading);
+    ready(&session, 1);
+}
+
+#[test]
+fn questions_asked_together_share_a_group_and_a_note_goes_with_its_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let recording = folder.path().join("two.jsonl");
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(fixtures().join("question.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        if entry["msg"]["method"] == "item/tool/requestUserInput" {
+            let mut second = entry["msg"]["params"]["questions"][0].clone();
+            second["id"] = json!("shade");
+            entry["msg"]["params"]["questions"]
+                .as_array_mut()
+                .unwrap()
+                .push(second);
+        }
+        lines.push(entry.to_string());
+    }
+    std::fs::write(&recording, lines.join("\n")).unwrap();
+    let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
+    session.agent.send("go").unwrap();
+    let (first, _, _, options) = session.prompt();
+    let (second, ..) = session.prompt();
+    let groups: Vec<_> = session
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::PromptRequested(ask) => ask.group.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].id, groups[1].id);
+    assert_eq!((groups[0].index, groups[1].index), (0, 1));
+    assert!(groups.iter().all(|group| group.count == 2));
+
+    let noted = Decision {
+        choices: Some(vec![options[1].clone()]),
+        notes: Some(BTreeMap::from([(options[1].clone(), "navy".to_owned())])),
+        ..Decision::default()
+    };
+    session.agent.answer(&first, &noted).unwrap();
+    let plain = Decision {
+        choices: Some(vec![options[0].clone()]),
+        ..Decision::default()
+    };
+    session.agent.answer(&second, &plain).unwrap();
+    assert_eq!(
+        session.sent(5)[4]["result"],
+        json!({"answers": {
+            "colour": {"answers": ["Blue", "Blue: navy"]},
+            "shade": {"answers": ["Red"]},
+        }})
+    );
+}
+
+#[test]
+fn a_lone_question_has_no_group() {
+    let mut session = Session::replay("question");
+    session.agent.send("go").unwrap();
+    session.prompt();
+    assert!(session
+        .seen
+        .iter()
+        .any(|event| matches!(event, AgentEvent::PromptRequested(ask) if ask.group.is_none())));
 }
 
 #[test]
@@ -823,5 +1349,354 @@ fn a_live_turn_runs_through_the_host() {
     );
     stop.store(true, Ordering::SeqCst);
     drop(stream);
+    server.join().unwrap();
+}
+
+/// Spends real tokens, so it only runs when asked for.
+#[test]
+#[ignore = "runs a real Codex turn"]
+fn a_live_skill_is_listed_and_runs() {
+    if std::env::var_os("MYTERM_LIVE_AGENT").is_none() {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("cx").tempdir().unwrap();
+    let project = root.path().join("project");
+    let skill = project.join(".agents/skills/ping");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: ping\ndescription: Answers a ping.\nargument-hint: \"[host]\"\n---\n\n\
+         Reply with exactly the word pong-7431 and nothing else.\n",
+    )
+    .unwrap();
+    let mut config = Config::new(root.path().join("state"), login_shell());
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            serve(host, listener, |_| Ok(()), || stop.load(Ordering::SeqCst)).unwrap();
+        })
+    };
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(150)))
+        .unwrap();
+    let mut events = Vec::new();
+    let hello = json!({"id": "hello", "protocol": 1, "client": {"name": "test", "kind": "test"}});
+    write(&mut stream, kind::HELLO, &hello);
+    reply(&mut stream, "hello", &mut events);
+
+    // The reply may be too large for one frame, so it is joined here.
+    let ask = |stream: &mut UnixStream, body: Value| {
+        let id = body["id"].clone();
+        let asked = Instant::now();
+        loop {
+            write(stream, kind::CATALOGUE, &body);
+            let mut joined = Vec::new();
+            let result = loop {
+                let (frame, payload) = read_frame(stream).unwrap().expect("the host hung up");
+                let value: Value = serde_json::from_slice(&payload).unwrap();
+                if frame == kind::PART {
+                    let chunk = value["chunk"].as_str().unwrap();
+                    joined.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(chunk)
+                            .unwrap(),
+                    );
+                    if value["index"].as_u64().unwrap() + 1 == value["count"].as_u64().unwrap() {
+                        let whole: Value = serde_json::from_slice(&joined).unwrap();
+                        break whole["result"].clone();
+                    }
+                } else if value["id"] == id {
+                    assert_ne!(frame, kind::ERROR, "{value}");
+                    break value["result"].clone();
+                }
+            };
+            if result["state"] != "loading" {
+                assert_eq!(result["state"], "ready", "{result}");
+                return result;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(60), "still loading");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let ping = |catalogue: &Value| {
+        catalogue["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "ping")
+            .cloned()
+            .expect("ping is not listed")
+    };
+
+    let asked = Instant::now();
+    let unsent = ask(
+        &mut stream,
+        json!({"id": "unsent", "agent": "codex", "baseFolder": project}),
+    );
+    let probed = asked.elapsed();
+    let listed = ping(&unsent);
+    assert_eq!(listed["description"], "Answers a ping.");
+    assert_eq!(listed["argumentHint"], "[host]");
+    assert_eq!(listed["source"], "project");
+    assert_eq!(listed["trigger"], "$");
+    let plugin = unsent["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["source"] == "plugin")
+        .map(|entry| (entry["name"].clone(), entry["plugin"].clone()));
+
+    let create = json!({
+        "id": "create", "agent": "codex", "baseFolder": project, "folder": project,
+        "reasoning": "low",
+    });
+    write(&mut stream, kind::CREATE, &create);
+    let created = reply(&mut stream, "create", &mut events);
+    let conversation = created["result"]["summary"]["id"].clone();
+    let running = ask(
+        &mut stream,
+        json!({"id": "running", "conversation": conversation}),
+    );
+    ping(&running);
+    let subscribe = json!({"id": "subscribe", "conversation": conversation, "after": 0});
+    write(&mut stream, kind::SUBSCRIBE, &subscribe);
+    reply(&mut stream, "subscribe", &mut events);
+    let send = json!({"id": "send", "conversation": conversation, "text": "$ping"});
+    write(&mut stream, kind::SEND, &send);
+    reply(&mut stream, "send", &mut events);
+    while !events
+        .iter()
+        .any(|event| event["event"]["type"] == "turn.completed")
+    {
+        let (frame, payload) = read_frame(&mut stream).unwrap().expect("the host hung up");
+        if frame == kind::EVENT {
+            events.push(serde_json::from_slice(&payload).unwrap());
+        }
+    }
+    let answer = events
+        .iter()
+        .filter(|event| event["event"]["type"] == "item.completed")
+        .filter_map(|event| event["event"]["text"].as_str())
+        .next_back()
+        .unwrap_or_default()
+        .to_owned();
+    let tools = events
+        .iter()
+        .find(|event| event["event"]["type"] == "turn.completed")
+        .map(|event| event["event"]["toolCalls"].clone());
+    println!(
+        "live codex skills: {} entries in {}ms, running {}, ping {listed}, a plugin {plugin:?}; \
+         $ping answered {answer:?} with {tools:?} tool call(s)",
+        unsent["total"],
+        probed.as_millis(),
+        running["total"],
+    );
+    assert!(answer.contains("pong-7431"), "{events:?}");
+    stop.store(true, Ordering::SeqCst);
+    drop(stream);
+    server.join().unwrap();
+}
+
+/// A second client of the live host: what it is told is kept, whatever it was waiting for.
+struct Watcher {
+    stream: UnixStream,
+    events: Vec<Value>,
+}
+
+impl Watcher {
+    fn connect(socket: &Path, name: &str) -> Self {
+        let stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(150)))
+            .unwrap();
+        let mut watcher = Self {
+            stream,
+            events: Vec::new(),
+        };
+        let hello = json!({"id": "hello", "protocol": 1, "client": {"name": name, "kind": "test"}});
+        watcher.request(kind::HELLO, &hello);
+        watcher
+    }
+
+    fn request(&mut self, frame: u8, body: &Value) -> Value {
+        write(&mut self.stream, frame, body);
+        reply(
+            &mut self.stream,
+            body["id"].as_str().unwrap(),
+            &mut self.events,
+        )
+    }
+
+    fn of(&self, name: &str) -> Vec<Value> {
+        self.events
+            .iter()
+            .map(|event| &event["event"])
+            .filter(|event| event["type"] == name)
+            .cloned()
+            .collect()
+    }
+
+    /// Reads on until `done`, however many turns that takes.
+    fn wait(&mut self, done: impl Fn(&Self) -> bool) {
+        while !done(self) {
+            let (frame, payload) = read_frame(&mut self.stream)
+                .unwrap()
+                .expect("the host hung up");
+            if frame == kind::EVENT {
+                self.events.push(serde_json::from_slice(&payload).unwrap());
+            }
+        }
+    }
+
+    /// Reads until there are `count` events of a type.
+    fn until(&mut self, name: &str, count: usize) -> Vec<Value> {
+        while self.of(name).len() < count {
+            // A turn that ends first will never send what is waited for.
+            assert!(
+                name == "turn.completed" || self.of("turn.completed").is_empty(),
+                "the turn ended without {count} {name}: {:?}",
+                self.events
+            );
+            let (frame, payload) = read_frame(&mut self.stream)
+                .unwrap()
+                .expect("the host hung up");
+            if frame == kind::EVENT {
+                self.events.push(serde_json::from_slice(&payload).unwrap());
+            }
+        }
+        self.of(name)
+    }
+}
+
+/// Spends real tokens, so it only runs when asked for.
+#[test]
+#[ignore = "runs a real Codex turn"]
+fn a_live_grouped_question_is_answered_from_a_second_client() {
+    if std::env::var_os("MYTERM_LIVE_AGENT").is_none() {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("cx").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(root.path().join("state"), login_shell());
+    config.is_frontend = Box::new(|_| false);
+    let model = CodexFactory
+        .models()
+        .into_iter()
+        .find(|model| model.id.ends_with("luna"));
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            serve(host, listener, |_| Ok(()), || stop.load(Ordering::SeqCst)).unwrap();
+        })
+    };
+    let mut sender = Watcher::connect(&socket, "client-a");
+    let mut answerer = Watcher::connect(&socket, "client-b");
+    let mut create = json!({
+        "id": "create", "agent": "codex", "baseFolder": project, "folder": project,
+        "reasoning": "low",
+    });
+    if let Some(model) = &model {
+        create["model"] = json!(model.id);
+    }
+    let created = sender.request(kind::CREATE, &create);
+    let conversation = created["result"]["summary"]["id"].clone();
+    let subscribe = json!({"id": "subscribe", "conversation": conversation, "after": 0});
+    sender.request(kind::SUBSCRIBE, &subscribe);
+    answerer.request(kind::SUBSCRIBE, &subscribe);
+    sender.request(
+        kind::SEND,
+        &json!({
+            "id": "send", "conversation": conversation,
+            "text": "Call the request_user_input tool exactly once, with exactly two questions in \
+                     that one call (the blocking tool, not any async message tool). Question one \
+                     has id colour: which colour, with options Red and Blue. Question two has id \
+                     size: which size, with options Small and Large. When the answers come back, \
+                     reply by repeating every string of every answer verbatim, including any note.",
+        }),
+    );
+
+    let asked = sender.until("prompt.requested", 2);
+    let seen = answerer.until("prompt.requested", 2);
+    assert_eq!(asked, seen);
+    let group = asked[0]["group"].clone();
+    assert!(group.is_string(), "{asked:?}");
+    for (index, prompt) in asked.iter().enumerate() {
+        assert_eq!(prompt["group"], group);
+        assert_eq!(prompt["index"], index);
+        assert_eq!(prompt["count"], 2);
+        assert_eq!(prompt["options"].as_array().unwrap().len(), 2, "{prompt}");
+    }
+    // Which of the two ways of asking the model took. A message that asks lists its options as
+    // its own text, just ahead of the prompts; either way can leave them non-blocking.
+    let by_message = sender.of("item.completed").iter().any(|item| {
+        item["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("- Large"))
+    });
+    let route = if by_message {
+        "an async message"
+    } else {
+        "request_user_input"
+    };
+    let blocking = asked[0]["blocking"].clone();
+    let option =
+        |prompt: &Value, at: usize| prompt["options"][at]["id"].as_str().unwrap().to_owned();
+    let chosen = [option(&asked[0], 1), option(&asked[1], 0)];
+    let note = "navy-4417 please";
+    for (index, prompt) in asked.iter().enumerate() {
+        let mut decision = json!({"choices": [chosen[index]]});
+        if index == 0 {
+            decision["notes"] = json!({ chosen[0].clone(): note });
+        }
+        answerer.request(
+            kind::ANSWER,
+            &json!({
+                "id": format!("answer-{index}"), "conversation": conversation,
+                "prompt": prompt["prompt"], "decision": decision,
+            }),
+        );
+    }
+
+    sender.wait(|watcher| watcher.of("prompt.resolved").len() == 2);
+    answerer.wait(|watcher| watcher.of("prompt.resolved").len() == 2);
+    let resolved = sender.of("prompt.resolved");
+    assert_eq!(resolved, answerer.of("prompt.resolved"));
+    for event in &resolved {
+        assert_eq!(event["outcome"], "answered", "{event}");
+        assert_eq!(event["by"]["name"], "client-b", "{event}");
+    }
+    // By either way the model has the answers once it says all of them back.
+    let expected = [chosen[0].as_str(), chosen[1].as_str(), note];
+    let repeated = |watcher: &Watcher| {
+        watcher
+            .of("item.completed")
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .find(|text| expected.iter().all(|part| text.contains(part)))
+            .map(str::to_owned)
+    };
+    sender.wait(|watcher| repeated(watcher).is_some());
+    let answer = repeated(&sender).unwrap_or_default();
+    println!(
+        "live codex grouped question by {route} (blocking {blocking}): group {group}, {} questions {:?} / {:?}, answered by {} \
+         with {chosen:?} and note {note:?}; codex replied {answer:?}",
+        asked.len(),
+        asked[0]["title"],
+        asked[1]["title"],
+        resolved[0]["by"]["name"],
+    );
+    stop.store(true, Ordering::SeqCst);
+    drop((sender, answerer));
     server.join().unwrap();
 }

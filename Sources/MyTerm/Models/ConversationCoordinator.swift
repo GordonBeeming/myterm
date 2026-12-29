@@ -13,11 +13,12 @@ final class ConversationCoordinator {
     private(set) var session: ConversationSession?
     /// The server is running but never answered as a conversation host.
     private(set) var serverNeedsUpdate = false
-    private(set) var serverHasConversations: Bool
     /// The setting is being turned on and the server has not answered yet.
     var isEnabling = false
     /// Finished conversations already seen, keyed by ID with the summary's `updatedAt`.
     private(set) var readConversations: [String: String]
+    /// Counts panes that have made their view model, for what must notice one arriving.
+    private(set) var modelsGeneration = 0
     /// Entries saved by an earlier run, whose `updatedAt` has yet to be checked against the server.
     @ObservationIgnored private var unverifiedReads: Set<String>
 
@@ -31,7 +32,6 @@ final class ConversationCoordinator {
     init(server: (any ConversationServer)?, memory: ConversationMemoryStore) {
         self.server = server
         self.memory = memory
-        serverHasConversations = memory.hasUsedConversations
         let read = memory.readConversations()
         readConversations = read
         unverifiedReads = Set(read.keys)
@@ -77,14 +77,6 @@ final class ConversationCoordinator {
         } catch {
             Self.log("Could not remember which conversations were read: \(error.localizedDescription)")
         }
-    }
-
-    /// What the server was last seen to hold. Until it is asked, a Mac that has used
-    /// conversations assumes there are some.
-    func setServerHasConversations(_ hasConversations: Bool) {
-        guard !usesFixture else { return }
-        serverHasConversations = hasConversations
-        if hasConversations { recordUsed() }
     }
 
     func recordUsed() {
@@ -142,6 +134,7 @@ final class ConversationCoordinator {
     }
 
     func stop() {
+        for model in models.values { model.shutDown() }
         session?.stop()
         (transport as? ConversationSocketTransport)?.close()
         session = nil
@@ -190,6 +183,14 @@ final class ConversationCoordinator {
         }
     }
 
+    func setUnifiedSkillTrigger(_ isOn: Bool) {
+        for model in models.values { model.unifiedSkillTrigger = isOn }
+    }
+
+    func setUsesReadingWidth(_ isOn: Bool) {
+        for model in models.values { model.usesReadingWidth = isOn }
+    }
+
     func model(for paneID: PaneID) -> ConversationViewModel? {
         models[paneID]
     }
@@ -197,11 +198,15 @@ final class ConversationCoordinator {
     func keep(_ model: ConversationViewModel, for paneID: PaneID) {
         model.serverNeedsUpdate = serverNeedsUpdate
         models[paneID] = model
+        // Later, because a pane makes its model while SwiftUI is drawing it.
+        Task { [weak self] in self?.modelsGeneration &+= 1 }
     }
 
     func release(_ paneID: PaneID) {
-        guard let model = models.removeValue(forKey: paneID), let id = model.conversationID,
-              let session, !models.values.contains(where: { $0.conversationID == id }) else { return }
+        guard let model = models.removeValue(forKey: paneID) else { return }
+        // A send still waiting on the person would otherwise keep the model alive for ever.
+        model.shutDown()
+        guard let id = model.conversationID, let session, !models.values.contains(where: { $0.conversationID == id }) else { return }
         Task { await session.close(id) }
     }
 
@@ -226,6 +231,7 @@ final class ConversationCoordinator {
 
 /// For a build with no MyTerm server to talk to: it never connects.
 private struct UnavailableConversationTransport: ConversationTransport {
+    let isRelayed = false
     var events: AsyncStream<ConversationTransportEvent> {
         AsyncStream { $0.finish() }
     }

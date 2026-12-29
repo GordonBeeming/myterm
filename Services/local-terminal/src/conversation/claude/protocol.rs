@@ -6,18 +6,24 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
+use super::catalogue::catalogue;
 use super::headline::headline;
-use crate::conversation::agent::{AgentEvent, ItemEnd, ItemStart, Model, PromptAsk};
+use crate::conversation::agent::{
+    AgentEvent, Catalogue, ItemEnd, ItemStart, Model, PromptAsk, PromptGroup,
+};
 use crate::conversation::events::{
     Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status, TurnStatus,
 };
 use crate::conversation::protocol::{Decision, ErrorCode, Failure};
+use crate::conversation::util::prefix;
 
 /// The subagent's way of handing its report to its caller; not something the person asked about.
 const HANDBACK: &str = "SubagentHandback";
 const QUESTION: &str = "AskUserQuestion";
 const DENIED: &str = "The person said no.";
+const PREVIEW_LIMIT: usize = 8 * 1024;
 
 #[derive(Default)]
 pub struct Output {
@@ -56,6 +62,8 @@ struct Questions {
     input: Value,
     /// Each question's text and option labels, and its answer once given.
     asked: Vec<(String, Vec<String>, Option<String>)>,
+    /// What the person added to an answer, in the shape the CLI takes it back.
+    annotations: Map<String, Value>,
 }
 
 #[derive(Default)]
@@ -84,6 +92,9 @@ pub struct Protocol {
     context_window: Option<u64>,
     usage_limit: Option<Value>,
     models: Vec<Model>,
+    catalogue: Option<Catalogue>,
+    /// The request whose answer will replace the catalogue, and how long it is waited for.
+    refreshing: Option<(String, Instant)>,
     skipped: u64,
 }
 
@@ -135,6 +146,42 @@ impl Protocol {
         &self.models
     }
 
+    /// What can be typed after a trigger, once the CLI has answered `initialize`.
+    pub fn catalogue(&self) -> Option<&Catalogue> {
+        self.catalogue
+            .as_ref()
+            // An answer that never comes leaves the list there was.
+            .filter(|_| !self.awaiting_catalogue())
+    }
+
+    /// The first request to a process. Its answer carries the commands.
+    pub fn initialize(&mut self, within: Duration) -> Value {
+        let (id, line) = self.control(json!({"subtype": "initialize"}));
+        self.refreshing = Some((id, Instant::now() + within));
+        line
+    }
+
+    /// Whether a list is on its way and not yet overdue.
+    pub fn awaiting_catalogue(&self) -> bool {
+        self.refreshing
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    /// Asks for the commands as they are now. A second `initialize` alone repeats the list
+    /// from the start of the session, so the skills are reloaded first.
+    pub fn refresh_catalogue(&mut self, within: Duration) -> Vec<Value> {
+        let (_, reload) = self.control(json!({"subtype": "reload_skills"}));
+        let (id, list) = self.control(json!({"subtype": "initialize"}));
+        self.refreshing = Some((id, Instant::now() + within));
+        vec![reload, list]
+    }
+
+    /// Nothing more will come: the lines were not sent, or the process has ended.
+    pub fn abandon_refresh(&mut self) {
+        self.refreshing = None;
+    }
+
     /// A request from the host to the CLI, and the id its answer will carry.
     pub fn control(&mut self, request: Value) -> (String, Value) {
         if text_of(&request, "subtype") == "set_permission_mode" {
@@ -179,7 +226,7 @@ impl Protocol {
         if let Some((request, index)) = key.split_once('#') {
             let index: usize = index.parse().map_err(|_| gone())?;
             let questions = self.questions.get_mut(request).ok_or_else(gone)?;
-            let (_, labels, answer) = questions.asked.get_mut(index).ok_or_else(gone)?;
+            let (question, labels, answer) = questions.asked.get_mut(index).ok_or_else(gone)?;
             let mut chosen: Vec<String> = decision
                 .choices
                 .iter()
@@ -192,6 +239,43 @@ impl Protocol {
                 return Err(Failure::invalid("Choose an answer first."));
             }
             *answer = Some(chosen.join(", "));
+            // The CLI takes one note a question, so with several answers each note names its own.
+            let notes: Vec<_> = decision
+                .notes
+                .iter()
+                .flatten()
+                .filter(|(option, note)| {
+                    !note.is_empty()
+                        && decision
+                            .choices
+                            .as_ref()
+                            .is_some_and(|choices| choices.contains(option))
+                })
+                .filter_map(|(option, note)| {
+                    let label = labels.get(option.parse::<usize>().ok()?)?;
+                    Some((label, note))
+                })
+                .collect();
+            let labelled = chosen.len() > 1;
+            let note = (!notes.is_empty()).then(|| {
+                notes
+                    .iter()
+                    .map(|(label, note)| {
+                        if labelled {
+                            format!("{label}: {note}")
+                        } else {
+                            (*note).clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+            match note {
+                Some(note) => questions
+                    .annotations
+                    .insert(question.clone(), json!({"notes": note})),
+                None => questions.annotations.remove(question),
+            };
             if questions
                 .asked
                 .iter()
@@ -207,6 +291,9 @@ impl Protocol {
                 .collect();
             let mut input = questions.input;
             input["answers"] = Value::Object(answers);
+            if !questions.annotations.is_empty() {
+                input["annotations"] = Value::Object(questions.annotations);
+            }
             return Ok(Output {
                 writes: vec![control_reply(
                     request,
@@ -569,6 +656,7 @@ impl Protocol {
             headline: headline(name, &input, false),
             tool: Some(name.to_owned()),
             parent,
+            shell: name == "Bash",
             input: Some(input.clone()),
         }));
         self.tools.insert(
@@ -775,6 +863,7 @@ impl Protocol {
             id: id.into(),
             label: label.into(),
             description: None,
+            preview: None,
         })
         .collect();
         output.events.push(AgentEvent::PromptRequested(PromptAsk {
@@ -786,6 +875,7 @@ impl Protocol {
             options,
             multi: false,
             blocking: true,
+            group: None,
         }));
     }
 
@@ -812,6 +902,11 @@ impl Protocol {
                         .get("description")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    preview: option
+                        .get("preview")
+                        .and_then(Value::as_str)
+                        .filter(|preview| !preview.is_empty())
+                        .map(|preview| prefix(preview, PREVIEW_LIMIT).to_owned()),
                 })
                 .collect();
             asked.push((
@@ -831,6 +926,11 @@ impl Protocol {
                 options,
                 multi: question["multiSelect"].as_bool() == Some(true),
                 blocking: true,
+                group: (questions.len() > 1).then(|| PromptGroup {
+                    id: request.to_owned(),
+                    index: index as u32,
+                    count: questions.len() as u32,
+                }),
             }));
         }
         self.questions.insert(
@@ -838,6 +938,7 @@ impl Protocol {
             Questions {
                 input: input.clone(),
                 asked,
+                annotations: Map::new(),
             },
         );
         true
@@ -866,7 +967,18 @@ impl Protocol {
             self.skipped += 1;
             return;
         }
+        // Refused or not, the wait is over; a refusal leaves the list as it was.
+        if self
+            .refreshing
+            .as_ref()
+            .is_some_and(|(asked, _)| asked == id)
+        {
+            self.refreshing = None;
+        }
         let body = &response["response"];
+        if let Some(commands) = body["commands"].as_array() {
+            self.catalogue = Some(catalogue(commands));
+        }
         if let Some(models) = body["models"].as_array() {
             self.models = models
                 .iter()
@@ -913,6 +1025,7 @@ fn said(key: &str, kind: ItemKind, parent: Option<String>) -> ItemStart {
         .into(),
         tool: None,
         parent,
+        shell: false,
         input: None,
     }
 }

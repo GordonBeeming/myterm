@@ -13,11 +13,28 @@ def send(message):
     sys.stdout.flush()
 
 
+def skills(identifier):
+    """Answers `skills/list` from a file, outside the recording."""
+    path = os.environ.get("REPLAY_SKILLS")
+    result = {"data": []}
+    if path:
+        with open(path, encoding="utf-8") as file:
+            result = json.load(file)
+    send({"id": identifier, "result": result})
+
+
 def receive():
     line = sys.stdin.readline()
     if not line:
         sys.exit(0)
     message = json.loads(line)
+    if message.get("method") == "skills/list":
+        skills(message["id"])
+        asked = os.environ.get("REPLAY_SKILLS_LOG")
+        if asked:
+            with open(asked, "a", encoding="utf-8") as file:
+                file.write(line)
+        return receive()
     log = os.environ.get("REPLAY_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as file:

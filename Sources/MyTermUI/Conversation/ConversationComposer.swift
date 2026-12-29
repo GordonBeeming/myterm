@@ -7,27 +7,19 @@ struct ConversationComposer: View {
     let onFocus: () -> Void
     @Environment(\.conversationIsCompact) private var isCompact
     @FocusState private var isFocused: Bool
+    @State private var summaryRowWidth: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                field
-                HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
-                    ConversationFlowLayout {
-                        ForEach(model.chips) { chip in
-                            ConversationChipView(model: model, chip: chip)
-                        }
-                        .disabled(model.isCreating)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    actions
-                }
-            }
-            .padding(.horizontal, Theme.Spacing.lg)
-            .padding(.vertical, Theme.Spacing.md)
-            .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
-            .disabled(!model.isConnected || model.summary?.archived == true)
-            if model.choicesAreOpen { projectRow.disabled(model.isCreating) }
+            ForEach(model.composerRows, id: \.self) { row(for: $0) }
+        }
+        .onChange(of: model.stateLineKind) { model.expandedStateKind = nil }
+        .onKeyPress(.escape) { model.collapseSettings() ? .handled : .ignored }
+        .onChange(of: model.wantedCatalogue, initial: true) { _, key in
+            if key != nil { Task { await model.loadCatalogue() } }
+        }
+        .sheet(isPresented: $model.isShowingCatalogueBrowser) {
+            ConversationCatalogueBrowser(model: model, isCompact: isCompact)
         }
         #if os(macOS)
         .onAppear { isFocused = isPaneFocused }
@@ -36,6 +28,98 @@ struct ConversationComposer: View {
         .onChange(of: isFocused) { _, focused in
             if focused { onFocus() }
         }
+    }
+
+    @ViewBuilder private func row(for row: ConversationComposerRow) -> some View {
+        switch row {
+        case .stateLine:
+            ConversationStateLineView(model: model, isExpanded: true)
+        case .heldMessage:
+            if let held = model.heldMessage { heldRow(held) }
+        case .suggestions:
+            if let suggestions = model.suggestions {
+                ConversationSuggestionsMenu(model: model, suggestions: suggestions)
+            }
+        case .argumentHint:
+            if let hint = model.argumentHint { hintRow(hint) }
+        case .summary:
+            HStack(spacing: Theme.Spacing.lg) {
+                if model.stateLine != nil, !model.isStateLineExpanded {
+                    ConversationStateLineView(model: model, isExpanded: false)
+                }
+                Spacer(minLength: 0)
+                // Offered the room first, so the state line is what gets cut.
+                Group {
+                    if model.isShowingSettings {
+                        ConversationSettingsEditor(model: model)
+                    } else {
+                        let reserved = model.stateLine != nil && !model.isStateLineExpanded
+                            ? ConversationMetrics.stateLineReserve : 0
+                        ConversationSettingsButton(model: model, available: summaryRowWidth - reserved)
+                    }
+                }
+                .layoutPriority(1)
+            }
+            .onGeometryChange(for: CGFloat.self, of: \.size.width) { summaryRowWidth = $0 }
+        case .warning:
+            if let warning = model.settingsSummary.warning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .conversationFont(ConversationMetrics.small)
+                    .foregroundStyle(Theme.danger)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        case .box:
+            box
+        case .project:
+            projectRow.disabled(model.isCreating || model.heldMessage != nil)
+        }
+    }
+
+    private func heldRow(_ held: String) -> some View {
+        HStack(spacing: Theme.Spacing.md) {
+            ProgressView().controlSize(.small)
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                Text(model.heldProblem ?? "Waiting for \(model.agentName)'s skill list")
+                Text(held).foregroundStyle(Theme.textSecondary).lineLimit(1)
+            }
+            .conversationFont(ConversationMetrics.small)
+            Spacer(minLength: 0)
+            Button("Don't send") { model.takeBackHeld() }
+                .buttonStyle(ConversationButtonStyle())
+            Button("Send as typed") { model.sendAsTyped() }
+                .buttonStyle(ConversationButtonStyle())
+        }
+        .padding(Theme.Spacing.md)
+        .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
+    }
+
+    private func hintRow(_ hint: ConversationArgumentHint) -> some View {
+        (Text(hint.command + "  ") + Text(hint.hint).foregroundStyle(Theme.textSecondary))
+            .conversationFont(ConversationMetrics.small, mono: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Spacing.md)
+            .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
+    }
+
+    private var box: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            field
+            HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
+                if model.canBrowseCatalogue {
+                    Button { model.openCatalogueBrowser() } label: {
+                        ConversationChipLabel(caption: nil, value: "/ Browse")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Browse commands and skills")
+                }
+                Spacer(minLength: 0)
+                actions
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.md)
+        .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
+        .disabled(!model.isConnected || model.summary?.archived == true)
     }
 
     private var placeholder: String {
@@ -69,30 +153,62 @@ struct ConversationComposer: View {
             }
         }
         .overlay {
-            TextEditor(text: $model.draft)
+            editor
                 .conversationFont()
                 .scrollContentBackground(.hidden)
                 .focused($isFocused)
                 .accessibilityLabel(placeholder)
                 .onKeyPress(keys: [.return]) { press in
                     guard press.modifiers.isDisjoint(with: [.shift, .option]) else { return .ignored }
+                    if model.insertSelected() { return .handled }
                     Task { await model.send() }
                     return .handled
                 }
+                .modifier(ConversationMenuKeys(model: model))
                 .onKeyPress(.escape) {
+                    if model.suggestions != nil {
+                        model.dismissMenu()
+                        return .handled
+                    }
+                    if model.collapseSettings() { return .handled }
                     guard model.canInterrupt else { return .ignored }
                     Task { await model.interrupt() }
                     return .handled
                 }
         }
         #else
-        TextField(placeholder, text: $model.draft, axis: .vertical)
+        ConversationCaretField(model: model) { selection in
+            TextField(placeholder, text: $model.draft, selection: selection, axis: .vertical)
+        }
+            .onKeyPress(keys: [.return]) { press in
+                press.modifiers.isDisjoint(with: [.shift, .option]) && model.insertSelected() ? .handled : .ignored
+            }
+            .onKeyPress(.escape) {
+                guard model.suggestions != nil else { return model.collapseSettings() ? .handled : .ignored }
+                model.dismissMenu()
+                return .handled
+            }
+            .modifier(ConversationMenuKeys(model: model))
             .lineLimit(3...6)
             .conversationFont()
             .focused($isFocused)
             .frame(minHeight: ConversationMetrics.target)
         #endif
     }
+
+    #if os(macOS)
+    /// Only macOS 15 says where the cursor is; before that a command is completed at the end.
+    @ViewBuilder private var editor: some View {
+        if #available(macOS 15.0, *) {
+            ConversationCaretField(model: model) { selection in
+                TextEditor(text: $model.draft, selection: selection)
+            }
+        } else {
+            TextEditor(text: $model.draft)
+                .onChange(of: model.draft) { model.forgetCaret() }
+        }
+    }
+    #endif
 
     private var actions: some View {
         HStack(spacing: Theme.Spacing.sm) {
@@ -124,7 +240,7 @@ struct ConversationComposer: View {
     private var projectRow: some View {
         ConversationFlowLayout(spacing: Theme.Spacing.lg) {
             Button { Task { await model.showProjectPicker() } } label: {
-                ConversationChipLabel(symbol: "folder", caption: "Project", value: model.projectName,
+                ConversationChipLabel(symbol: "folder", caption: "Project:", value: model.projectName,
                                       showsChevron: true, filled: false)
             }
             .buttonStyle(.plain)
@@ -161,12 +277,12 @@ struct ConversationComposer: View {
 
     private var regularPicker: Binding<Bool> {
         Binding(get: { !isCompact && model.isShowingProjectPicker },
-                set: { model.isShowingProjectPicker = $0 })
+                set: { if !$0, !isCompact { model.closeProjectPicker() } })
     }
 
     private var compactPicker: Binding<Bool> {
         Binding(get: { isCompact && model.isShowingProjectPicker },
-                set: { model.isShowingProjectPicker = $0 })
+                set: { if !$0, isCompact { model.closeProjectPicker() } })
     }
 }
 
@@ -193,7 +309,7 @@ private struct ConversationChipView: View {
                     }
                 }
             } label: {
-                ConversationChipLabel(caption: chip.caption, value: chip.value, showsChevron: true,
+                ConversationChipLabel(symbol: symbol, caption: chip.caption, value: chip.value, showsChevron: true,
                                       tint: chip.isWarning ? Theme.danger : nil)
             }
             .menuStyle(.button)
@@ -207,7 +323,206 @@ private struct ConversationChipView: View {
             .simultaneousGesture(TapGesture().onEnded { Task { await model.loadOptions() } })
             .accessibilityLabel(chip.accessibilityLabel)
         } else {
-            ConversationChipLabel(caption: chip.caption, value: chip.value, filled: false)
+            ConversationChipLabel(symbol: symbol, caption: chip.caption, value: chip.value, filled: false,
+                                  tint: chip.isWarning ? Theme.danger : nil)
+        }
+    }
+
+    /// The glyph the folded summary gives this piece.
+    private var symbol: String? {
+        switch chip.kind {
+        case .model: "cpu"
+        case .permissions: "shield"
+        case .identity, .agent, .profile, .reasoning: nil
+        }
+    }
+}
+
+/// Keeps the view model's cursor and the field's in step.
+@available(macOS 15.0, *)
+private struct ConversationCaretField<Field: View>: View {
+    let model: ConversationViewModel
+    @ViewBuilder let field: (Binding<TextSelection?>) -> Field
+    @State var selection: TextSelection?
+
+    var body: some View {
+        field($selection)
+            .onChange(of: selection) { _, selection in
+                // The selection can lag the text by an update, so its index is checked first.
+                guard let selection, case .selection(let range) = selection.indices,
+                      range.upperBound <= model.draft.endIndex else { return }
+                model.caret = range.upperBound.utf16Offset(in: model.draft)
+            }
+            .onChange(of: model.caretRequest) { _, request in
+                guard let request else { return }
+                selection = TextSelection(
+                    insertionPoint: String.Index(utf16Offset: request.offset, in: model.draft))
+            }
+    }
+}
+
+/// The keys that move through and take from the suggestions, left alone while there are none.
+private struct ConversationMenuKeys: ViewModifier {
+    let model: ConversationViewModel
+
+    func body(content: Content) -> some View {
+        content
+            .onKeyPress(.upArrow) { move(-1) }
+            .onKeyPress(.downArrow) { move(1) }
+            .onKeyPress(.tab) { model.insertSelected() ? .handled : .ignored }
+    }
+
+    private func move(_ step: Int) -> KeyPress.Result {
+        guard model.selectedSuggestion != nil else { return .ignored }
+        model.moveSelection(step)
+        return .handled
+    }
+}
+
+/// The choices read as one label; pressing it opens them for changing where they are.
+private struct ConversationSettingsButton: View {
+    let model: ConversationViewModel
+    /// The room on the row for this label.
+    let available: CGFloat
+    @State private var widths: [ConversationSettingsSummary.Detail: CGFloat] = [:]
+
+    var body: some View {
+        let summary = model.settingsSummary
+        Button { model.toggleSettings() } label: {
+            label(summary, detail: ConversationSettingsSummary.detail(fitting: available, widths: widths))
+                .frame(minHeight: ConversationMetrics.target)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background {
+            // Each length of the label at its own width, to choose between them.
+            ZStack {
+                ForEach(ConversationSettingsSummary.Detail.allCases, id: \.self) { detail in
+                    label(summary, detail: detail)
+                        .fixedSize()
+                        .onGeometryChange(for: CGFloat.self, of: \.size.width) { widths[detail] = $0 }
+                }
+            }
+            .hidden()
+            .accessibilityHidden(true)
+        }
+        .accessibilityLabel(summary.accessibilityLabel)
+        .accessibilityValue("collapsed")
+    }
+
+    private func label(_ summary: ConversationSettingsSummary,
+                       detail: ConversationSettingsSummary.Detail) -> some View {
+        HStack(spacing: Theme.Spacing.xs) {
+            if summary.warning != nil {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
+            }
+            ConversationAgentGlyph(agent: model.agent)
+            if detail != .glyphForAgent { Text(summary.agent) }
+            if detail == .all, let name = summary.profile {
+                separator
+                Image(systemName: "person")
+                Text(name)
+            }
+            if let name = summary.model {
+                separator
+                Image(systemName: "cpu")
+                Text(name)
+                    .truncationMode(.middle)
+                    // A small ideal width lets the line count as fitting while this name is cut.
+                    .frame(minWidth: 0, idealWidth: 72)
+                    .layoutPriority(-1)
+            }
+            if let level = summary.reasoning {
+                separator
+                Text(level).fixedSize()
+            }
+            separator
+            HStack(spacing: Theme.Spacing.xs) {
+                Image(systemName: "shield")
+                Text(summary.permissions)
+            }
+            .foregroundStyle(summary.isFullAccess ? Theme.danger : Theme.textSecondary)
+            Image(systemName: "chevron.down")
+                .imageScale(.small)
+                .foregroundStyle(Theme.textTertiary)
+        }
+        .conversationFont(ConversationMetrics.small)
+        .foregroundStyle(Theme.textSecondary)
+        .lineLimit(1)
+    }
+
+    private var separator: some View {
+        Text("·").foregroundStyle(Theme.textTertiary)
+    }
+}
+
+/// The summary opened: what can change is a picker where it sat, the rest reads as before.
+private struct ConversationSettingsEditor: View {
+    let model: ConversationViewModel
+
+    var body: some View {
+        // Wraps only where the pickers cannot share a line, as on a phone.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Spacing.sm) { pieces }
+            ConversationFlowLayout { pieces }
+        }
+    }
+
+    @ViewBuilder private var pieces: some View {
+        let summary = model.settingsSummary
+        let chips = model.chips
+        if summary.warning != nil {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Theme.danger)
+                .help(summary.warning ?? "")
+                .accessibilityLabel(summary.warning ?? "")
+        }
+        if let agent = chips.first(where: { $0.kind == .agent && $0.isPicker }) {
+            picker(agent)
+        } else {
+            fixed { ConversationAgentGlyph(agent: model.agent); Text(summary.agent) }
+        }
+        if let profile = chips.first(where: { $0.kind == .profile && $0.isPicker }) {
+            picker(profile)
+        } else if let name = summary.profile {
+            fixed { Image(systemName: "person"); Text(name) }
+        }
+        ForEach(chips.filter { [.model, .reasoning, .permissions].contains($0.kind) }) { picker($0) }
+        Button { model.toggleSettings() } label: {
+            Image(systemName: "chevron.up")
+                .imageScale(.small)
+                .foregroundStyle(Theme.textTertiary)
+                .frame(minWidth: ConversationMetrics.target, minHeight: ConversationMetrics.target)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close conversation settings")
+        .accessibilityValue("expanded")
+    }
+
+    private func picker(_ chip: ConversationChip) -> some View {
+        ConversationChipView(model: model, chip: chip)
+            .disabled(model.isCreating || model.heldMessage != nil
+                || !model.isConnected || model.summary?.archived == true)
+    }
+
+    private func fixed(@ViewBuilder _ content: () -> some View) -> some View {
+        HStack(spacing: Theme.Spacing.xs) { content() }
+            .conversationFont(ConversationMetrics.small)
+            .foregroundStyle(Theme.textSecondary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+private struct ConversationAgentGlyph: View {
+    let agent: ConversationAgent
+
+    var body: some View {
+        switch agent {
+        case .claude: AgentIdentityIcon(identity: .claude).frame(width: 14, height: 14)
+        case .codex: AgentIdentityIcon(identity: .codex).frame(width: 14, height: 14)
+        case .scripted, .other: Image(systemName: "bubble.left")
         }
     }
 }

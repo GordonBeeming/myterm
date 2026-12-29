@@ -56,6 +56,9 @@ final class ConversationDrafts {
 @Observable
 final class CompanionConversationServer {
     static let settingKey = "usesConversations"
+    /// This device's own choice; the Mac's is not synced here.
+    static let unifiedSkillTriggerKey = "usesUnifiedSkillTrigger"
+    static let readingWidthKey = "usesConversationReadingWidth"
     static let needsUpdateMessage = "This server needs updating"
 
     enum Availability: Equatable {
@@ -89,6 +92,7 @@ final class CompanionConversationServer {
     /// The one new conversation being written, kept until it is sent or its text is cleared.
     @ObservationIgnored private var newConversation: (route: ConversationRoute, model: ConversationViewModel)?
     @ObservationIgnored private let drafts: ConversationDrafts
+    @ObservationIgnored private var settingChanges: Task<Void, Never>?
     private var listState = ListStatus.connecting
     @ObservationIgnored private var preparation: Task<Void, Never>?
     @ObservationIgnored private var closed = false
@@ -99,6 +103,31 @@ final class CompanionConversationServer {
         self.drafts = drafts
         self.serverID = serverID
         self.name = name
+        let changes = NotificationCenter.default.notifications(named: UserDefaults.didChangeNotification)
+            .map { _ in () }
+        settingChanges = Task { [weak self] in
+            for await _ in changes {
+                self?.applySettings()
+            }
+        }
+    }
+
+    deinit {
+        settingChanges?.cancel()
+    }
+
+    /// Settings can change while conversations are open, so they are pushed to the ones kept.
+    private func applySettings() {
+        for model in models.values {
+            Self.applySettings(to: model)
+        }
+    }
+
+    private static func applySettings(to model: ConversationViewModel) {
+        let unified = UserDefaults.standard.bool(forKey: unifiedSkillTriggerKey)
+        if model.unifiedSkillTrigger != unified { model.unifiedSkillTrigger = unified }
+        let reading = UserDefaults.standard.bool(forKey: readingWidthKey)
+        if model.usesReadingWidth != reading { model.usesReadingWidth = reading }
     }
 
     static var clientInfo: ConversationClientInfo {
@@ -261,6 +290,35 @@ final class CompanionConversationServer {
         }
     }
 
+    /// What a tap on an address or file from a conversation can do on this device.
+    enum Opening: Equatable {
+        /// A web page this device can load by itself.
+        case web
+        /// Only the server can render it: its own loopback pages, and files a browser shows.
+        case serverPage
+        /// A file that would have to be copied here to be opened.
+        case serverFile
+        case unsupported
+
+        init(_ url: URL, isReachable: Bool) {
+            switch url.scheme?.lowercased() {
+            case "http", "https": self = isReachable ? .web : .serverPage
+            // The server's own patterns are not sent to clients, so the defaults stand in.
+            case "file": self = TerminalPreferences().matchesBrowserFile(url) ? .serverPage : .serverFile
+            default: self = .unsupported
+            }
+        }
+
+        var problem: String? {
+            switch self {
+            case .web: nil
+            case .serverPage: "Opening pages from the server is not available yet."
+            case .serverFile: "Downloading files to this device is not available yet."
+            case .unsupported: "That link can't be opened on this device."
+            }
+        }
+    }
+
     /// The pane state for a conversation, kept while this server is selected.
     func model(for route: ConversationRoute) -> ConversationViewModel? {
         if let model = models[route.id] { return model }
@@ -275,6 +333,10 @@ final class CompanionConversationServer {
             openURL: { url, _ in opener.open(url) },
             pickFolderElsewhere: { await opener.server?.pickFolder() })
         opener.canOpen = model.canOpen
+        // Without this the file rows are disabled and give no reason.
+        model.openFile = { [weak self] path in
+            self?.openProblem = Opening(URL(fileURLWithPath: path), isReachable: false).problem
+        }
         model.onConversationCreated = { [weak self, weak model] summary in
             guard let self, let model else { return }
             let created = ConversationRoute(serverID: serverID, conversationID: summary.id,
@@ -282,11 +344,19 @@ final class CompanionConversationServer {
             models[created.id] = model
         }
         model.draft = saved?.text ?? ""
+        Self.applySettings(to: model)
         models[route.id] = model
         if isNew {
             let replaced = newConversation
             newConversation = (route, model)
-            if let replaced { releaseIfDone(replaced.model) }
+            if let replaced {
+                // Nothing leads back to it, so a message it is holding can no longer be answered. A
+                // created one is reached from the list, and shutting it down would stop it sending.
+                if replaced.model.conversationID == nil, shown[ObjectIdentifier(replaced.model)] == nil {
+                    replaced.model.shutDown()
+                }
+                releaseIfDone(replaced.model)
+            }
         }
         return model
     }
@@ -340,7 +410,7 @@ final class CompanionConversationServer {
             }
             return
         }
-        guard model.draft.isEmpty else { return }
+        guard model.draft.isEmpty, !holdsUnsentAnswers(model) else { return }
         if newConversation?.model === model { newConversation = nil }
         models = models.filter { $0.value !== model }
         guard let conversation = model.conversationID, let session else { return }
@@ -351,13 +421,25 @@ final class CompanionConversationServer {
         }
     }
 
+    /// Choices, words or notes for a question that is still waiting and has not been sent.
+    private func holdsUnsentAnswers(_ model: ConversationViewModel) -> Bool {
+        model.entries.contains {
+            guard case .prompt(let entry) = $0, entry.isOpen else { return false }
+            return model.hasAnswer(entry.request)
+                || model.promptNotes[entry.request.prompt]?.values.contains { !$0.isEmpty } == true
+        }
+    }
+
     /// Keeps what was typed for the next time this server is selected. A send cut off by closing
     /// gets to put its text back first.
     private func keepDrafts() async {
         for _ in 0..<100 where models.values.contains(where: { $0.isSending }) {
             await Task.yield()
         }
-        for model in models.values where !model.draft.isEmpty {
+        // Two new conversations share one saved draft, so the one still being written goes last.
+        let last = newConversation?.model
+        let ordered = models.values.filter { $0 !== last } + [last].compactMap(\.self)
+        for model in ordered where !model.draft.isEmpty {
             drafts.keep(ConversationDrafts.Draft(text: model.draft, picks: model.picks, baseFolder: model.baseFolder),
                         serverID: serverID, conversationID: model.conversationID)
         }
@@ -396,9 +478,12 @@ final class CompanionConversationServer {
 
     func close() async {
         closed = true
+        settingChanges?.cancel()
         finishPickingFolder(nil)
         preparation?.cancel()
         await preparation?.value
+        // A held message waits on the person, and stopping the session does not end that send.
+        for model in models.values { model.shutDown() }
         session?.stop()
         await keepDrafts()
         newConversation = nil
@@ -417,16 +502,12 @@ final class CompanionConversationServer {
 
         func open(_ url: URL) {
             guard let server else { return }
-            guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-                server.openProblem = "That file is on \(server.name), so it can't be opened here."
-                return
+            let opening = Opening(url, isReachable: canOpen?(url) == true)
+            if let problem = opening.problem {
+                server.openProblem = problem
+            } else {
+                server.presentedPage = PresentedPage(url: url)
             }
-            guard canOpen?(url) == true else {
-                server.openProblem = "That page is served by \(server.name) to itself. "
-                    + "Open it there; this device can't reach it."
-                return
-            }
-            server.presentedPage = PresentedPage(url: url)
         }
     }
 }

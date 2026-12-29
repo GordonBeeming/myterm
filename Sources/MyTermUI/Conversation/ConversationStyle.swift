@@ -20,6 +20,22 @@ enum ConversationMetrics {
     static let column: CGFloat = 720
     static let compactWidth: CGFloat = 500
     static let sidePanel: CGFloat = 300
+    static let narrowestSidePanel: CGFloat = 220
+    static let narrowestColumn: CGFloat = 320
+    static let sidePanelStep: CGFloat = 20
+    static let bubbleShare: CGFloat = 0.7
+    /// What the state line keeps of the shared row: its label and timer.
+    static let stateLineReserve: CGFloat = 140
+    #if os(iOS)
+    static let resizeHandle: CGFloat = 24
+    #else
+    static let resizeHandle: CGFloat = 8
+    #endif
+}
+
+extension EnvironmentValues {
+    /// The widest the person's own messages go; nil lets them take the row.
+    @Entry var conversationBubbleWidth: CGFloat?
 }
 
 /// The Theme font at a size that follows Dynamic Type.

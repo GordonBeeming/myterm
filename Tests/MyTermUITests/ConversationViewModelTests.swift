@@ -365,11 +365,12 @@ final class ConversationViewModelTests: XCTestCase {
             summary("elsewhere", startedIn: "/srv/other"),
         ])
         XCTAssertEqual(model.openableConversations.map(\.id), ["here"])
-        await model.choose(.folder(path: "/tmp/projects/demo", name: "demo", isRepository: true, branch: nil))
+        await pick("/tmp/projects/demo", in: model)
         XCTAssertEqual(model.openableConversations.map(\.id), ["demo"])
-        await model.choose(.folder(path: "/tmp/projects/empty", name: "empty", isRepository: false, branch: nil))
+        await pick("/tmp/projects/empty", in: model)
         XCTAssertEqual(model.openableConversations, [])
-        await model.choose(.workspace)
+        await pick("/tmp/projects", in: model)
+        XCTAssertNil(model.picks.project)
         XCTAssertEqual(model.openableConversations.map(\.id), ["here"])
     }
 
@@ -378,6 +379,61 @@ final class ConversationViewModelTests: XCTestCase {
         let (model, _) = try await make(startFolder: "/tmp/projects/demo")
         XCTAssertNil(model.picks.project)
         try await until { model.originFolder == "/tmp/projects/demo" }
+    }
+
+    private nonisolated static func codexOptions(profile: String) -> ConversationOptionsResult {
+        ConversationOptionsResult(
+            agents: [ConversationAgentInfo(agent: .codex, available: true)],
+            profiles: [ConversationChoice(id: "a", label: "A"), ConversationChoice(id: "b", label: "B")],
+            defaults: .init(agent: .codex, profile: profile, permissions: .ask),
+            models: [], reasonings: [])
+    }
+
+    /// A new conversation's first message, held for profile a's list.
+    private func heldFirstMessage(backoff: Duration) async throws
+        -> (ConversationViewModel, RefusingTransport, Task<Void, Never>) {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, options: { _ in Self.codexOptions(profile: "a") })
+        await transport.setCatalogue(ConversationCatalogue(agent: .codex, state: .loading))
+        let model = ConversationViewModel(
+            session: ConversationSession(transport: transport, client: .init(name: "Test Mac", kind: .mac)),
+            baseFolder: "/tmp/projects", openURL: { _, _ in }, pickFolderElsewhere: { nil })
+        model.catalogueBackoff = backoff
+        model.unifiedSkillTrigger = true
+        await model.activate()
+        model.draft = "/ping"
+        let sending = Task { await model.send() }
+        try await until { model.heldMessage == "/ping" }
+        return (model, transport, sending)
+    }
+
+    private func assertTakenBack(_ model: ConversationViewModel, _ transport: RefusingTransport) async {
+        XCTAssertEqual(model.draft, "/ping")
+        XCTAssertNil(model.heldMessage)
+        XCTAssertFalse(model.isSending)
+        let creates = await transport.count(.create)
+        let sends = await transport.count(.send)
+        XCTAssertEqual(creates, 0)
+        XCTAssertEqual(sends, 0)
+    }
+
+    func testAHeldMessageIsTakenBackWhenItsListIsNoLongerWanted() async throws {
+        let (model, transport, sending) = try await heldFirstMessage(backoff: .milliseconds(100))
+        await transport.answerOptions(with: Self.codexOptions(profile: "b"))
+        await model.refreshOptions()
+        await sending.value
+        await assertTakenBack(model, transport)
+    }
+
+    func testAnotherChoicesListDoesNotSendAHeldMessage() async throws {
+        let (model, transport, sending) = try await heldFirstMessage(backoff: .milliseconds(1))
+        try await until { model.heldProblem != nil }
+        await transport.answerOptions(with: Self.codexOptions(profile: "b"))
+        await model.refreshOptions()
+        await transport.setCatalogue(ConversationCatalogue(agent: .codex, state: .ready))
+        await model.loadCatalogue()
+        await sending.value
+        await assertTakenBack(model, transport)
     }
 
     func testARefusedFirstMessageLeavesTheChoicesOpen() async throws {
@@ -553,11 +609,125 @@ final class ConversationViewModelTests: XCTestCase {
         }
     }
 
+    func testTheStripLeavesTheModelToTheSummaryAndSaysWhatEachItemIs() {
+        let status = ConversationStatus(contextUsed: 34, contextWindow: 100, worktree: "w", branch: "b",
+                                        model: "m", reasoning: "high")
+        let items = ConversationStatusStrip.items(status, origin: "/tmp/demo", folder: "/tmp/w")
+        XCTAssertEqual(items.map(\.text), ["34%", "demo", "w", "b"])
+        XCTAssertEqual(items.map(\.help), [
+            "Context used: 34% of the model's window", "Where this conversation started: /tmp/demo",
+            "Where the agent is working: /tmp/w", "Branch: b",
+        ])
+        XCTAssertEqual(ConversationStatusStrip.artifactsHelp, "Artifacts in this conversation")
+    }
+
+    func testTheColumnFillsThePaneUnlessAReadingWidthIsAskedFor() async throws {
+        let (model, _) = try await make()
+        XCTAssertEqual(model.columnWidth, .infinity)
+        XCTAssertEqual(model.bubbleWidth(pane: 1000), 700)
+        model.usesReadingWidth = true
+        XCTAssertEqual(model.columnWidth, 720)
+        XCTAssertEqual(model.bubbleWidth(pane: 1000), 504, accuracy: 0.001)
+    }
+
+    func testTheArtifactsPanelStaysWithinThePane() async throws {
+        let (model, _) = try await make()
+        var remembered: [Double] = []
+        model.onArtifactsWidthChanged = { remembered.append($0) }
+        XCTAssertEqual(model.artifactsPanelWidth(pane: 1000), 300)
+        model.resizeArtifacts(to: 100, pane: 1000)
+        XCTAssertEqual(model.artifactsWidth, 220)
+        model.resizeArtifacts(to: 900, pane: 1000)
+        XCTAssertEqual(model.artifactsWidth, 600)
+        // A narrower pane shows less without forgetting the width, and the conversation keeps 320.
+        XCTAssertEqual(model.artifactsPanelWidth(pane: 600), 279)
+        XCTAssertEqual(model.artifactsPanelWidth(pane: 500), 179)
+        XCTAssertEqual(model.artifactsWidth, 600)
+        XCTAssertEqual(remembered.last, 600)
+    }
+
+    func testArtifactSearchMatchesEveryWordAndCounts() async throws {
+        let (model, transport) = try await make()
+        try await transport.append(.artifactAdded(.init(
+            artifact: "f1", kind: .file, url: "file:///tmp/out/R%C3%A9sum%C3%A9.html",
+            path: "/tmp/out/R\u{e9}sum\u{e9}.html")))
+        try await until { model.artifactCount == 3 }
+        XCTAssertEqual(model.artifactCountText, "3")
+        model.artifactSearch = "resume FILE"
+        XCTAssertEqual(model.filteredArtifacts.map(\.title), ["Files"])
+        XCTAssertEqual(model.artifactCountText, "1 of 3")
+        model.artifactSearch = "resume nothing"
+        XCTAssertTrue(model.filteredArtifacts.isEmpty)
+        XCTAssertEqual(model.artifactCountText, "0 of 3")
+    }
+
+    func testEscapeClearsTheSearchThenClosesThePanel() async throws {
+        let (model, _) = try await make()
+        XCTAssertFalse(model.focusArtifactSearch())
+        XCTAssertFalse(model.escapeArtifacts())
+        model.isShowingArtifacts = true
+        XCTAssertTrue(model.focusArtifactSearch())
+        model.artifactSearch = "pull"
+        XCTAssertTrue(model.escapeArtifacts())
+        XCTAssertEqual(model.artifactSearch, "")
+        XCTAssertTrue(model.isShowingArtifacts)
+        XCTAssertTrue(model.escapeArtifacts())
+        XCTAssertFalse(model.isShowingArtifacts)
+    }
+
+    func testAGroupsAnswersAreTakenBeforeTheFirstIsSent() async throws {
+        let transport = try RefusingTransport(log: fixture())
+        let model = ConversationViewModel(
+            session: ConversationSession(transport: transport, client: .init(name: "Test Mac", kind: .mac)),
+            conversationID: "conv-1", baseFolder: "/tmp/projects", openURL: { _, _ in },
+            pickFolderElsewhere: { nil })
+        await model.activate()
+        try await until { model.isLive }
+        for (index, id) in ["g1", "g2"].enumerated() {
+            try await transport.append(.promptRequested(ConversationPrompt(
+                prompt: id, turn: "t2", kind: .question, title: id,
+                options: [.init(id: "a", label: "A"), .init(id: "b", label: "B")],
+                blocking: true, group: "g", index: index, count: 2)))
+        }
+        try await until { model.timeline?.promptGroup("g")?.prompts.count == 2 }
+        let group = try XCTUnwrap(model.timeline?.promptGroup("g"))
+        model.select("a", in: group.prompts[0].request)
+        model.select("a", in: group.prompts[1].request)
+        model.promptNotes["g2"] = ["a": "as checked"]
+        await transport.holdNextAnswer()
+        let submitting = Task { await model.submit(group) }
+        for _ in 0..<400 {
+            if await transport.isHoldingAnswer { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(model.isSubmitting(group))
+        model.select("b", in: group.prompts[1].request)
+        model.promptNotes["g2"] = ["a": String(repeating: "x", count: 2001)]
+        await transport.releaseAnswer()
+        await submitting.value
+        let sent = try await transport.sentAnswers()
+        XCTAssertEqual(sent.map(\.prompt), ["g1", "g2"])
+        XCTAssertEqual(sent.last?.decision, .question(choices: ["a"], text: nil, notes: ["a": "as checked"]))
+        XCTAssertFalse(model.isSubmitting(group))
+    }
+
+    func testAFileOnAnotherMachineIsNotOpened() async throws {
+        let (model, _) = try await make()
+        var files: [String] = []
+        model.openFile = { files.append($0) }
+        model.open("file://other-machine/tmp/report.md", fromAgent: false)
+        XCTAssertEqual(files, [])
+        XCTAssertNotNil(model.actionError)
+        model.open("file:///tmp/report.md", fromAgent: false)
+        model.open("file://localhost/tmp/report.md", fromAgent: false)
+        XCTAssertEqual(files, ["/tmp/report.md", "/tmp/report.md"])
+    }
+
     func testBothFoldersReachTheTerminalHookAfterSetupMovesTheAgent() async throws {
         let (model, transport) = try await make(conversation: nil, startFolder: "/tmp/projects/demo")
         var asked: [String] = []
         model.openTerminalInFolder = { asked.append($0) }
-        await model.choose(.folder(path: "/tmp/projects/demo", name: "demo", isRepository: true, branch: nil))
+        await pick("/tmp/projects/demo", in: model)
         model.draft = "Start"
         await model.send()
         try await until { model.isLive }
@@ -612,18 +782,103 @@ final class ConversationViewModelTests: XCTestCase {
         await model.showProjectPicker()
         XCTAssertEqual(model.pickerRows.map(\.id), [
             "folder:/tmp/projects/demo", "folder:/tmp/projects/website", "used:/tmp/projects/older",
-            "elsewhere", "workspace",
+            "elsewhere",
         ])
         model.moveHighlight(by: -1)
-        XCTAssertEqual(model.highlightedRow, 4)
+        XCTAssertEqual(model.highlightedRow, 2)
         model.moveHighlight(by: 1)
+        XCTAssertEqual(model.highlightedRow, 0)
         model.folderFilter = "web"
         await model.loadFolders()
         await model.chooseHighlighted()
-        XCTAssertEqual(model.picks.project, "/tmp/projects/website")
-        XCTAssertFalse(model.isShowingProjectPicker)
+        XCTAssertEqual(model.browsedFolder, "/tmp/projects/website")
+        XCTAssertEqual(model.folderFilter, "")
+        XCTAssertTrue(model.isShowingProjectPicker)
+        XCTAssertNil(model.picks.project)
         await model.choose(.elsewhere)
+        XCTAssertFalse(model.isShowingProjectPicker)
         XCTAssertEqual(model.picks.project, "/srv/other")
+    }
+
+    /// A small tree: a folder's subfolders by path. A path that is not in it cannot be listed.
+    private func browsing() async throws -> (ConversationViewModel, RefusingTransport) {
+        let tree = [
+            "/": ["tmp"], "/tmp": ["projects"], "/tmp/projects": ["demo", "locked"],
+            "/tmp/projects/demo": ["src"], "/tmp/projects/demo/src": [String](),
+        ]
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, folders: { tree[$0] })
+        return (await model(over: transport), transport)
+    }
+
+    func testClickingAndReturnBothGoIntoAFolder() async throws {
+        let (model, _) = try await browsing()
+        await model.showProjectPicker()
+        await model.choose(model.pickerRows[0])
+        XCTAssertEqual(model.browsedFolder, "/tmp/projects/demo")
+        model.folderFilter = "sr"
+        await model.chooseHighlighted()
+        XCTAssertEqual(model.browsedFolder, "/tmp/projects/demo/src")
+        XCTAssertEqual(model.folderFilter, "")
+        XCTAssertEqual(model.pickerEmptyText, "No folders inside")
+        // Return with nothing to take does nothing, and never closes.
+        await model.chooseHighlighted()
+        XCTAssertTrue(model.isShowingProjectPicker)
+        XCTAssertNil(model.picks.project)
+    }
+
+    func testClosingChoosesTheShownFolderAndReopeningStartsThere() async throws {
+        let (model, transport) = try await browsing()
+        await model.showProjectPicker()
+        await model.choose(model.pickerRows[0])
+        await model.choose(model.pickerRows[0])
+        await model.closeProjectPicker()?.value
+        XCTAssertFalse(model.isShowingProjectPicker)
+        XCTAssertEqual(model.picks.project, "/tmp/projects/demo/src")
+        model.draft = "Start"
+        await model.send()
+        let body = try await transport.lastCreate()
+        XCTAssertEqual(body.folder, "/tmp/projects/demo/src")
+        XCTAssertEqual(body.baseFolder, "/tmp/projects")
+    }
+
+    func testReopeningStartsFromTheChosenFolderAndTheWorkspaceIsNoProject() async throws {
+        let (model, _) = try await browsing()
+        await pick("/tmp/projects/demo", in: model)
+        await model.showProjectPicker()
+        XCTAssertEqual(model.browsedFolder, "/tmp/projects/demo")
+        await model.browseUp()
+        await model.closeProjectPicker()?.value
+        XCTAssertNil(model.picks.project)
+    }
+
+    func testUpGoesToTheParentAndStopsAtTheRoot() async throws {
+        let (model, _) = try await browsing()
+        await model.showProjectPicker()
+        for parent in ["/tmp", "/"] {
+            await model.browseUp()
+            XCTAssertEqual(model.browsedFolder, parent)
+        }
+        XCTAssertFalse(model.canBrowseUp)
+        await model.browseUp()
+        XCTAssertEqual(model.browsedFolder, "/")
+        XCTAssertEqual(model.pickerRows.first?.id, "folder:/tmp")
+    }
+
+    func testAFolderThatFailsToListKeepsTheLastGoodOne() async throws {
+        let (model, _) = try await browsing()
+        await model.showProjectPicker()
+        model.folderFilter = "lock"
+        await model.chooseHighlighted()
+        XCTAssertNotNil(model.foldersError)
+        XCTAssertEqual(model.browsedFolder, "/tmp/projects")
+        await model.closeProjectPicker()?.value
+        XCTAssertNil(model.picks.project)
+    }
+
+    private func pick(_ folder: String, in model: ConversationViewModel) async {
+        await model.showProjectPicker()
+        await model.choose(.folder(path: folder, name: "", isRepository: false, branch: nil))
+        await model.closeProjectPicker()?.value
     }
 
     private func model(over transport: RefusingTransport) async -> ConversationViewModel {
@@ -729,7 +984,7 @@ final class ConversationViewModelTests: XCTestCase {
         await model.choose(.profile, "home")
         await model.choose(.model, "m1")
         await model.choose(.permissions, "skip")
-        await model.choose(.folder(path: "/tmp/projects/other", name: "other", isRepository: true, branch: nil))
+        await pick("/tmp/projects/other", in: model)
         XCTAssertNil(model.picks.profile)
         XCTAssertNil(model.picks.model)
         XCTAssertNil(model.picks.permissions)
@@ -878,7 +1133,7 @@ final class ConversationViewModelTests: XCTestCase {
         model.usesSetupScript = { true }
         XCTAssertTrue(model.usesWorktree)
         model.setWorktree(false)
-        await model.choose(.folder(path: "/tmp/projects/demo", name: "demo", isRepository: true, branch: nil))
+        await pick("/tmp/projects/demo", in: model)
         XCTAssertFalse(model.usesWorktree)
     }
 
@@ -935,7 +1190,7 @@ final class ConversationViewModelTests: XCTestCase {
         await model.choose(.permissions, "ask")
         await model.choose(.profile, "home")
         model.setWorktree(true)
-        await model.choose(.folder(path: "/tmp/projects/demo", name: "demo", isRepository: true, branch: nil))
+        await pick("/tmp/projects/demo", in: model)
         await model.choose(.permissions, "ask")
 
         await model.choose(.agent, "codex")
@@ -1052,6 +1307,140 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertNil(request.starting)
     }
 
+    func testTheSettingsStartFoldedAndToggle() async throws {
+        let (model, _) = try await make()
+        XCTAssertFalse(model.isShowingSettings)
+        XCTAssertFalse(model.collapseSettings())
+        model.toggleSettings()
+        XCTAssertTrue(model.isShowingSettings)
+        XCTAssertTrue(model.collapseSettings())
+        XCTAssertFalse(model.isShowingSettings)
+        let (new, _) = try await make(conversation: nil)
+        XCTAssertFalse(new.isShowingSettings)
+    }
+
+    func testTheSummaryNamesEveryChoiceAndFollowsAPick() async throws {
+        let (model, _) = try await offering([.ask, .plan, .skip, .full])
+        XCTAssertEqual(model.settingsSummary.text, "\(model.agentName) · auto · m1 · ask")
+        await model.choose(.permissions, "full")
+        let summary = model.settingsSummary
+        XCTAssertEqual(summary.text, "\(model.agentName) · auto · m1 · full access")
+        XCTAssertTrue(summary.isFullAccess)
+        XCTAssertNil(summary.warning)
+        XCTAssertEqual(summary.accessibilityLabel,
+                       "Conversation settings: \(model.agentName), profile auto, m1, full access permissions")
+    }
+
+    func testAWideRowShowsAllFivePiecesAndANarrowOneDropsTheProfileThenTheAgentsName() {
+        let summary = ConversationSettingsSummary(
+            agent: "Claude", profile: "work", model: "Opus (1M)", reasoning: "medium", permissions: "full access",
+            isFullAccess: true, warning: nil)
+        let widths: [ConversationSettingsSummary.Detail: CGFloat] = [.all: 400, .noProfile: 340, .glyphForAgent: 300]
+        func pieces(_ available: CGFloat) -> [String] {
+            summary.pieces(ConversationSettingsSummary.detail(fitting: available, widths: widths))
+        }
+        XCTAssertEqual(pieces(1000), ["Claude", "work", "Opus (1M)", "medium", "full access"])
+        XCTAssertEqual(pieces(399), ["Claude", "Opus (1M)", "medium", "full access"])
+        XCTAssertEqual(pieces(339), ["Opus (1M)", "medium", "full access"])
+        XCTAssertEqual(pieces(10), ["Opus (1M)", "medium", "full access"])
+    }
+
+    func testSendingFoldsTheSettingsAndPickingDoesNot() async throws {
+        let (model, _) = try await make(conversation: nil)
+        model.toggleSettings()
+        await model.choose(.model, "script-2")
+        XCTAssertTrue(model.isShowingSettings)
+        model.draft = "Start"
+        await model.send()
+        XCTAssertFalse(model.isShowingSettings)
+    }
+
+    func testTheSummaryLeavesOutWhatIsNotThere() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { _ in
+            ConversationOptionsResult(
+                agents: [], profiles: [], defaults: .init(agent: .claude, model: "m1", reasoning: "medium"),
+                models: [ConversationChoice(id: "m1", label: "Opus (1M)")], reasonings: ["medium"])
+        })
+        let model = await model(over: transport)
+        XCTAssertEqual(model.settingsSummary.text, "Claude · Opus (1M) · medium · ask")
+        XCTAssertNil(model.settingsSummary.profile)
+    }
+
+    func testTheSummarySitsAboveTheBoxAndIdleReservesNothing() async throws {
+        let (new, _) = try await make(conversation: nil)
+        XCTAssertEqual(new.composerRows, [.summary, .box, .project])
+        new.toggleSettings()
+        XCTAssertEqual(new.composerRows, [.summary, .box, .project], "the pickers open in the summary's row")
+        let (working, _) = try await make(upTo: 12)
+        XCTAssertEqual(working.composerRows, [.summary, .box])
+        working.toggleSettings()
+        XCTAssertEqual(working.composerRows, [.summary, .box])
+    }
+
+    func testOnlyACutStateLineOpensAndItFoldsAgain() async throws {
+        let (model, transport) = try await make(upTo: 12)
+        let text = try XCTUnwrap(model.stateLineText)
+        XCTAssertFalse(model.canToggleStateLine)
+        model.toggleStateLine()
+        XCTAssertFalse(model.isStateLineExpanded)
+
+        model.stateLineMeasured(text, isTruncated: true)
+        XCTAssertTrue(model.canToggleStateLine)
+        model.toggleStateLine()
+        XCTAssertTrue(model.isStateLineExpanded)
+        XCTAssertEqual(model.composerRows, [.stateLine, .summary, .box])
+        model.toggleStateLine()
+        XCTAssertFalse(model.isStateLineExpanded)
+
+        model.stateLineMeasured(text, isTruncated: false)
+        XCTAssertFalse(model.canToggleStateLine)
+
+        model.stateLineMeasured(text, isTruncated: true)
+        model.toggleStateLine()
+        try await transport.append(.statusChanged(.init()))
+        XCTAssertTrue(model.isStateLineExpanded, "the same kind of state stays open")
+        try await transport.append(.stateChanged(.init(kind: .idle)))
+        try await until { !model.isStateLineExpanded }
+    }
+
+    func testAResolvedModelKeepsTheLabelOfThePickItCameFrom() {
+        let models = [ConversationChoice(id: "opus[1m]", label: "Opus (1M)")]
+        func label(_ id: String, picked: String?) -> String {
+            ConversationViewModel.modelLabel(id, picked: picked, in: models)
+        }
+        XCTAssertEqual(label("opus[1m]", picked: nil), "Opus (1M)")
+        XCTAssertEqual(label("claude-opus-5-6", picked: "opus[1m]"), "Opus (1M)")
+        XCTAssertEqual(label("claude-sonnet-5-6", picked: "opus[1m]"), "claude-sonnet-5-6")
+        XCTAssertEqual(label("claude-opus-5-6", picked: nil), "claude-opus-5-6")
+    }
+
+    func testAStartedConversationHasASummaryOfItsOwnChoices() async throws {
+        let (model, _) = try await make()
+        XCTAssertFalse(model.choicesAreOpen)
+        let summary = model.settingsSummary
+        XCTAssertTrue(summary.text.hasPrefix(model.agentName))
+        XCTAssertTrue(summary.text.hasSuffix(ConversationWording.permissionsName(model.currentPermissions)))
+        XCTAssertNil(summary.warning)
+    }
+
+    func testAFullAccessDefaultThatIsNotOfferedIsMarked() async throws {
+        let (model, _) = try await offering([.ask, .plan, .skip])
+        XCTAssertNil(model.settingsSummary.warning)
+        model.settingsDefaults = { _ in .init(permissions: .full) }
+        XCTAssertNotNil(model.settingsSummary.warning)
+        XCTAssertFalse(model.isShowingSettings)
+    }
+
+    func testAPickedProfileThatDisappearsIsMarked() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 },
+                                              options: { _ in Self.options(profile: "home") })
+        let model = await model(over: transport)
+        await model.choose(.profile, "home")
+        await transport.answerOptions(with: Self.options(profile: "work"))
+        await model.refreshOptions()
+        XCTAssertNotNil(model.settingsSummary.warning)
+    }
+
     private func offering(_ permissions: [ConversationPermissions]?) async throws
         -> (ConversationViewModel, RefusingTransport) {
         let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { _ in
@@ -1141,6 +1530,7 @@ final class ConversationViewModelTests: XCTestCase {
 /// answer for the choices itself.
 private actor RefusingTransport: ConversationTransport {
     nonisolated let events: AsyncStream<ConversationTransportEvent>
+    nonisolated let isRelayed = false
     private nonisolated let continuation: AsyncStream<ConversationTransportEvent>.Continuation
     private let scripted: ScriptedConversationTransport
     private let sendError: ConversationErrorCode
@@ -1153,11 +1543,17 @@ private actor RefusingTransport: ConversationTransport {
     private var holdsNextOptions = false
     private var held: ConversationFrame?
     private var holdsNextSend = false
+    private var holdsNextAnswer = false
+    private var answerGate: CheckedContinuation<Void, Never>?
+    private var answers: [Data] = []
     private let list: [ConversationSummary]?
+    private let folders: (@Sendable (_ path: String) -> [String]?)?
 
     init(log: [ConversationSequencedEvent], sendError: ConversationErrorCode = .invalid,
          options: (@Sendable (String?) -> ConversationOptionsResult)? = nil, list: [ConversationSummary]? = nil,
-         optionsForAgent: (@Sendable (ConversationAgent?) -> ConversationOptionsResult)? = nil) {
+         optionsForAgent: (@Sendable (ConversationAgent?) -> ConversationOptionsResult)? = nil,
+         folders: (@Sendable (String) -> [String]?)? = nil) {
+        self.folders = folders
         self.list = list
         self.optionsForAgent = optionsForAgent
         (events, continuation) = AsyncStream.makeStream(of: ConversationTransportEvent.self)
@@ -1181,6 +1577,8 @@ private actor RefusingTransport: ConversationTransport {
 
     func answerOptions(with result: ConversationOptionsResult) { nextOptions = result }
 
+    func setCatalogue(_ catalogue: ConversationCatalogue) async { await scripted.setCatalogue(catalogue) }
+
     /// The next options request gets `result`, but not until it is released.
     func holdNextOptions(answeringWith result: ConversationOptionsResult) {
         nextOptions = result
@@ -1189,6 +1587,22 @@ private actor RefusingTransport: ConversationTransport {
 
     /// The next message gets its answer only when released.
     func holdNextSend() { holdsNextSend = true }
+
+    /// The next answer is not carried out until released.
+    func holdNextAnswer() { holdsNextAnswer = true }
+
+    var isHoldingAnswer: Bool { answerGate != nil }
+
+    func releaseAnswer() {
+        answerGate?.resume()
+        answerGate = nil
+    }
+
+    func sentAnswers() throws -> [ConversationRequest.Answer] {
+        try answers.map { try JSONDecoder().decode(ConversationRequest.Answer.self, from: $0) }
+    }
+
+    func append(_ event: ConversationEvent) async throws { try await scripted.append(event) }
 
     func releaseHeld() throws {
         if let held { continuation.yield(.frame(held)) }
@@ -1200,6 +1614,13 @@ private actor RefusingTransport: ConversationTransport {
         kinds.append(frame.kind)
         let id = try JSONDecoder().decode(RequestID.self, from: frame.payload).id
         switch ConversationRequestKind(rawValue: frame.kind) {
+        case .answer:
+            answers.append(frame.payload)
+            if holdsNextAnswer {
+                holdsNextAnswer = false
+                await withCheckedContinuation { answerGate = $0 }
+            }
+            try await scripted.send(frame)
         case .send:
             let reply = try ConversationFrameCodec.frame(
                 .error, ConversationErrorReply(id: id, code: sendError, message: "The setup script failed."))
@@ -1219,6 +1640,18 @@ private actor RefusingTransport: ConversationTransport {
         case .list where list != nil:
             continuation.yield(.frame(try ConversationFrameCodec.frame(
                 .ok, ConversationOkReply(id: id, result: ConversationListResult(conversations: list ?? [])))))
+        case .folders where folders != nil:
+            let asked = try JSONDecoder().decode(ConversationRequest.Folders.self, from: frame.payload)
+            guard let names = folders?(asked.path) else {
+                continuation.yield(.frame(try ConversationFrameCodec.frame(
+                    .error, ConversationErrorReply(id: id, code: .invalid, message: "Could not open the folder."))))
+                return
+            }
+            let entries = names
+                .filter { name in asked.filter.map { name.localizedCaseInsensitiveContains($0) } ?? true }
+                .map { ConversationFoldersResult.Entry(name: $0, isRepository: false, branch: nil) }
+            continuation.yield(.frame(try ConversationFrameCodec.frame(.ok, ConversationOkReply(
+                id: id, result: ConversationFoldersResult(path: asked.path, entries: entries, truncated: false)))))
         case .options:
             self.asked.append(frame.payload)
             let asked = try JSONDecoder().decode(ConversationRequest.Options.self, from: frame.payload)

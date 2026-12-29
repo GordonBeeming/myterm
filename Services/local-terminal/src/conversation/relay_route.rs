@@ -9,7 +9,7 @@ use base64::Engine;
 use myterm_server::conversation::protocol::{frame, kind, ErrorCode, Failure, MAX_PAYLOAD};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -44,7 +44,7 @@ pub struct HostEndpoint {
 /// Whether a client frame of this kind is for the conversation host. Kind 64, which names the
 /// client, is not among them: only the frontend may say who a client is.
 pub fn is_request(kind: u8) -> bool {
-    (kind::HELLO..=kind::SET_PERMISSIONS).contains(&kind)
+    (kind::HELLO..=kind::CATALOGUE).contains(&kind)
 }
 
 pub struct HostRoute {
@@ -355,8 +355,11 @@ impl Leg {
                 self.vouching = None;
                 self.outgoing.append(&mut self.held);
             } else {
-                let whole = whole.to_vec();
+                let mut whole = whole.to_vec();
                 self.settle(reply, &whole[HEADER..]);
+                if reply == kind::HELLO_OK {
+                    whole = stamped(whole);
+                }
                 received.push(whole);
             }
             consumed = end;
@@ -404,6 +407,25 @@ impl Leg {
             "the host did not accept the client",
         ))
     }
+}
+
+/// What this route carries beyond the first protocol. The host can outlive the frontend and be
+/// newer than it, so its own list does not say what gets through: an older frontend closes the
+/// stream, and its terminals, on a kind it does not know. Only the route itself can add this.
+const ROUTE_FEATURES: [&str; 2] = ["catalogue", "promptGroups"];
+
+/// The hello answer with the route's features on it, or as it came if it cannot take them: a
+/// client then uses nothing new.
+fn stamped(answer: Vec<u8>) -> Vec<u8> {
+    let Ok(Value::Object(mut fields)) = serde_json::from_slice(&answer[HEADER..]) else {
+        return answer;
+    };
+    fields.insert("routeFeatures".into(), json!(ROUTE_FEATURES));
+    let payload = Value::Object(fields).to_string();
+    if payload.len() > MAX_PAYLOAD {
+        return answer;
+    }
+    frame(kind::HELLO_OK, payload.as_bytes())
 }
 
 fn lost() -> Failure {

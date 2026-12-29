@@ -3,6 +3,7 @@
 
 pub mod agent;
 mod artifacts;
+mod az;
 pub mod claude;
 pub mod codex;
 mod connection;
@@ -10,6 +11,7 @@ pub mod environment;
 pub mod events;
 mod fanout;
 mod folders;
+mod gh;
 mod host;
 mod open;
 mod process;
