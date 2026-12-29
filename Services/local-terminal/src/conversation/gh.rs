@@ -1,10 +1,11 @@
-//! What a shell command did with GitHub issues and pull requests, read from the command and
-//! what it printed. Nothing is ever run.
+//! What a shell command did with issues, work items and pull requests, read from the command
+//! and what it printed. Nothing is ever run.
 
 use serde_json::Value;
 use std::path::Path;
 
 use super::artifacts::{self, Found, LIMIT};
+use super::az;
 use super::events::ArtifactKind;
 
 /// The longest command read. Longer ones are scripts, not a lookup.
@@ -52,7 +53,7 @@ struct Segment {
     captured: bool,
 }
 
-/// The issues and pull requests `command` looked up or made. `origin` is the `owner/repo` of
+/// What `command` looked up or made with `gh` or `az`. `origin` is the `owner/repo` of
 /// `folder`, which is what a bare number means to the CLI when no repository is named.
 pub fn looked_up(
     command: &str,
@@ -65,7 +66,7 @@ pub fn looked_up(
     }
     let segments = Lexer::new(command).segments();
     let (mut named, mut guessed) = (Vec::new(), Vec::new());
-    let (mut ran, mut others, mut elsewhere) = (false, false, false);
+    let (mut ran, mut azure, mut others, mut elsewhere) = (false, false, false, false);
     for segment in &segments {
         let mut words = segment.words.iter().map(String::as_str).peekable();
         let mut repository = None;
@@ -82,6 +83,14 @@ pub fn looked_up(
             continue;
         };
         let arguments: Vec<&str> = words.collect();
+        if let Some(call) = az::invocation(program, &arguments) {
+            azure = true;
+            for argument in &arguments {
+                urls_in(argument, &mut named);
+            }
+            guessed.extend(call);
+            continue;
+        }
         match invocation(program, &arguments) {
             Some(call) => {
                 ran = true;
@@ -95,7 +104,7 @@ pub fn looked_up(
                 };
                 if let (Some(number), Some(repository)) = (call.number, repository) {
                     let found = artifacts::numbered(&repository, call.kind, number, false);
-                    guessed.extend(artifacts::github_item(&found.url).map(|_| found));
+                    guessed.extend(artifacts::item(&found.url).map(|_| found));
                 }
             }
             None if program == "cd" => {
@@ -107,23 +116,36 @@ pub fn looked_up(
             }
         }
     }
-    if !ran {
+    if !ran && !azure {
         return Vec::new();
     }
-    for line in printed(output).iter().flat_map(|text| text.lines()) {
-        if named.len() >= LIMIT {
-            break;
-        }
-        if others {
-            // Something else printed here too, so only a line that is nothing but the address
-            // is taken for the CLI's.
-            let line = line.trim();
-            let line = line.strip_prefix("url:").unwrap_or(line).trim();
-            if artifacts::url_in(line) == Some(line) {
-                named.extend(artifacts::github_item(line));
+    // `az` answers in JSON, which is only its own when nothing else printed beside it.
+    let mixed = others || (ran && azure);
+    for text in printed(output) {
+        if azure && !mixed {
+            if let Ok(answer) = serde_json::from_str::<Value>(text) {
+                az::answered(&answer, &mut named);
+                continue;
             }
-        } else {
-            urls_in(line, &mut named);
+        }
+        for line in text.lines() {
+            if named.len() >= LIMIT {
+                break;
+            }
+            if azure || others {
+                // Only a line that is nothing but the address is surely the command's.
+                let line = line.trim();
+                let line = line.strip_prefix("url:").unwrap_or(line).trim();
+                if artifacts::url_in(line) == Some(line) {
+                    named.extend(if azure {
+                        az::address(line, None)
+                    } else {
+                        artifacts::item(line)
+                    });
+                }
+            } else {
+                urls_in(line, &mut named);
+            }
         }
     }
     // A real address says which of the two a number is, so it goes first.
@@ -138,7 +160,7 @@ fn urls_in(text: &str, found: &mut Vec<Found>) {
         if found.len() >= LIMIT {
             return;
         }
-        found.extend(artifacts::url_in(token).and_then(artifacts::github_item));
+        found.extend(artifacts::url_in(token).and_then(artifacts::item));
     }
 }
 

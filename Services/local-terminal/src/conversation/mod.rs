@@ -3,6 +3,7 @@
 
 pub mod agent;
 mod artifacts;
+mod az;
 pub mod claude;
 pub mod codex;
 mod connection;

@@ -21,7 +21,14 @@ impl Found {
     /// What makes two finds the same artifact.
     pub fn key(&self) -> String {
         match &self.title {
-            Some(title) => format!("github:{}", title.to_lowercase()),
+            Some(title) => {
+                let host = if self.url.starts_with("https://github.com/") {
+                    "github"
+                } else {
+                    "azure-devops"
+                };
+                format!("{host}:{}", title.to_lowercase())
+            }
             None => self.url.clone(),
         }
     }
@@ -43,7 +50,7 @@ pub fn scan(text: &str, found: &mut Vec<Found>) {
         if found.len() >= LIMIT {
             return;
         }
-        found.extend(url_in(token).and_then(github_item));
+        found.extend(url_in(token).and_then(item));
     }
     let said = outside_code(text);
     for token in said.split(|c: char| c.is_whitespace() || "\"'<>|".contains(c)) {
@@ -51,15 +58,22 @@ pub fn scan(text: &str, found: &mut Vec<Found>) {
             return;
         }
         if let Some(url) = url_in(token) {
-            if github_path(url).is_none() && !is_local(url) {
+            if github_path(url).is_none() && azure_path(url).is_none() && !is_local(url) {
                 found.push(link(url));
             }
         }
     }
 }
 
-/// The issue or pull request `url` points at, or into, under its own address.
-pub fn github_item(url: &str) -> Option<Found> {
+/// The issue, work item or pull request `url` points at, or into, under its own address.
+pub fn item(url: &str) -> Option<Found> {
+    github_item(url).or_else(|| {
+        let at = azure_path(url)?;
+        azure_numbered(at.organization, at.project, at.repository, at.number)
+    })
+}
+
+fn github_item(url: &str) -> Option<Found> {
     let (owner, repo, kind, number) = github_path(url)?;
     let repository = format!("{owner}/{repo}");
     (is_repository(&repository) && !is_placeholder(&repository))
@@ -93,6 +107,112 @@ pub fn numbered(repository: &str, kind: ArtifactKind, number: u64, definitive: b
         definitive,
         path: None,
     }
+}
+
+/// An Azure Boards work item, or with a repository a pull request. `project` and `repository`
+/// are spelled as in a URL.
+pub fn azure_numbered(
+    organization: &str,
+    project: &str,
+    repository: Option<&str>,
+    number: u64,
+) -> Option<Found> {
+    let placeholders = ["myorg", "contoso", "fabrikam", "{organization}", "example"];
+    if organization.is_empty()
+        || placeholders.contains(&organization.to_ascii_lowercase().as_str())
+        || !organization
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        || number == 0
+    {
+        return None;
+    }
+    let base = format!("https://dev.azure.com/{organization}/{project}");
+    let name = format!("{organization}/{}", azure_name(project)?);
+    let (kind, url, title) = match repository {
+        Some(repository) => (
+            ArtifactKind::PullRequest,
+            format!("{base}/_git/{repository}/pullrequest/{number}"),
+            format!("{name}/{}!{number}", azure_name(repository)?),
+        ),
+        None => (
+            ArtifactKind::Issue,
+            format!("{base}/_workitems/edit/{number}"),
+            format!("{name}#{number}"),
+        ),
+    };
+    (url.len() <= URL_LIMIT).then_some(Found {
+        kind,
+        url,
+        title: Some(title),
+        definitive: true,
+        path: None,
+    })
+}
+
+/// A project or repository as people write it, from how a URL spells it.
+fn azure_name(spelled: &str) -> Option<String> {
+    let name = percent_decoded(spelled)?;
+    let usable = !name.is_empty()
+        && !spelled.contains(['/', '?', '#', ' '])
+        && !name.contains(|c: char| c.is_control() || "/\\{}".contains(c));
+    usable.then_some(name)
+}
+
+struct AzurePath<'a> {
+    organization: &'a str,
+    project: &'a str,
+    repository: Option<&'a str>,
+    number: u64,
+}
+
+fn azure_path(url: &str) -> Option<AzurePath<'_>> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, after) = rest.split_at(end);
+    let query = after
+        .strip_prefix('?')
+        .map_or("", |query| query.split('#').next().unwrap_or(query));
+    let mut parts = path.split('/');
+    let host = parts.next()?;
+    let organization = if host.eq_ignore_ascii_case("dev.azure.com") {
+        parts.next()?
+    } else {
+        host.strip_suffix(".visualstudio.com")?
+    };
+    let mut project = parts.next()?;
+    if host != "dev.azure.com" && project.eq_ignore_ascii_case("DefaultCollection") {
+        project = parts.next()?;
+    }
+    let parameter = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| value.parse().ok())
+    };
+    let section = parts.next()?;
+    let (repository, number) = match section {
+        "_workitems" => match parts.next() {
+            Some("edit") => (None, parts.next()?.parse().ok()?),
+            _ => (None, parameter("id")?),
+        },
+        "_boards" | "_backlogs" | "_sprints" => (None, parameter("workitem")?),
+        "_git" => {
+            let repository = parts.next()?;
+            if parts.next()? != "pullrequest" {
+                return None;
+            }
+            (Some(repository), parts.next()?.parse().ok()?)
+        }
+        _ => return None,
+    };
+    Some(AzurePath {
+        organization,
+        project,
+        repository,
+        number,
+    })
 }
 
 fn link(url: &str) -> Found {
@@ -506,5 +626,53 @@ mod tests {
             github_repository("git@github.com:o/r.git\n").as_deref(),
             Some("o/r")
         );
+    }
+
+    #[test]
+    fn azure_devops_work_items_and_pull_requests() {
+        let base = "https://dev.azure.com/client-a/App%20Project";
+        let items = |text: &str| {
+            let mut found = Vec::new();
+            scan(text, &mut found);
+            found
+                .into_iter()
+                .map(|found| (found.url.clone(), found.title.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        let work = (
+            format!("{base}/_workitems/edit/5"),
+            "client-a/App Project#5".to_owned(),
+        );
+        for spelled in [
+            format!("{base}/_workitems/edit/5/"),
+            format!("`{base}/_workitems?id=5&_a=edit`"),
+            format!("{base}/_boards/board/t/Team/Stories?workitem=5"),
+            "https://client-a.visualstudio.com/App%20Project/_workitems/edit/5".to_owned(),
+            "https://client-a.visualstudio.com/DefaultCollection/App%20Project/_workitems/edit/5"
+                .to_owned(),
+        ] {
+            assert_eq!(items(&spelled), std::slice::from_ref(&work), "{spelled}");
+        }
+        assert_eq!(
+            items(&format!(
+                "```\n{base}/_git/app/pullrequest/7?_a=files#x\n```"
+            )),
+            [(
+                format!("{base}/_git/app/pullrequest/7"),
+                "client-a/App Project/app!7".to_owned()
+            )]
+        );
+        for placeholder in [
+            "myorg",
+            "Contoso",
+            "fabrikam",
+            "%7Borganization%7D",
+            "example",
+        ] {
+            let url = format!("https://dev.azure.com/{placeholder}/app/_workitems/edit/5");
+            assert!(items(&url).is_empty(), "{url}");
+        }
+        // Other pages there are ordinary links.
+        assert_eq!(items(&format!("{base}/_git/app")).len(), 1);
     }
 }

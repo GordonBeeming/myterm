@@ -1611,15 +1611,16 @@ impl Running {
         self.update_state();
     }
 
-    /// The issues and pull requests a shell command looked up or made with the GitHub CLI.
+    /// The issues, work items and pull requests a shell command looked up or made with `gh`
+    /// or `az`.
     fn add_lookups(&mut self, input: Option<&Value>, output: Option<&Value>, item: &str) {
         let Some(command) = input
             .and_then(|input| input["command"].as_str())
-            .filter(|command| command.contains("gh "))
+            .filter(|command| command.contains("gh ") || command.contains("az "))
         else {
             return;
         };
-        if self.origin.is_none() && !self.record.needs_setup {
+        if command.contains("gh ") && self.origin.is_none() && !self.record.needs_setup {
             self.origin = Some(status::origin(
                 Path::new(&self.record.summary.folder),
                 &self.host.config.environment,
