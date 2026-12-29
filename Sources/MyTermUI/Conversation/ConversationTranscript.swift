@@ -164,7 +164,7 @@ private struct ConversationOpenedPageCard: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if !reachable {
-                    Text("It's on \(model.serverName), which this device can't reach. Open it from your Mac.")
+                    Text("It's on \(model.serverName). Opening pages from the server isn't available on this device yet.")
                         .conversationFont(ConversationMetrics.small)
                         .foregroundStyle(Theme.textSecondary)
                 }

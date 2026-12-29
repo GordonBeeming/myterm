@@ -290,6 +290,35 @@ final class CompanionConversationServer {
         }
     }
 
+    /// What a tap on an address or file from a conversation can do on this device.
+    enum Opening: Equatable {
+        /// A web page this device can load by itself.
+        case web
+        /// Only the server can render it: its own loopback pages, and files a browser shows.
+        case serverPage
+        /// A file that would have to be copied here to be opened.
+        case serverFile
+        case unsupported
+
+        init(_ url: URL, isReachable: Bool) {
+            switch url.scheme?.lowercased() {
+            case "http", "https": self = isReachable ? .web : .serverPage
+            // The server's own patterns are not sent to clients, so the defaults stand in.
+            case "file": self = TerminalPreferences().matchesBrowserFile(url) ? .serverPage : .serverFile
+            default: self = .unsupported
+            }
+        }
+
+        var problem: String? {
+            switch self {
+            case .web: nil
+            case .serverPage: "Opening pages from the server is not available yet."
+            case .serverFile: "Downloading files to this device is not available yet."
+            case .unsupported: "That link can't be opened on this device."
+            }
+        }
+    }
+
     /// The pane state for a conversation, kept while this server is selected.
     func model(for route: ConversationRoute) -> ConversationViewModel? {
         if let model = models[route.id] { return model }
@@ -304,6 +333,10 @@ final class CompanionConversationServer {
             openURL: { url, _ in opener.open(url) },
             pickFolderElsewhere: { await opener.server?.pickFolder() })
         opener.canOpen = model.canOpen
+        // Without this the file rows are disabled and give no reason.
+        model.openFile = { [weak self] path in
+            self?.openProblem = Opening(URL(fileURLWithPath: path), isReachable: false).problem
+        }
         model.onConversationCreated = { [weak self, weak model] summary in
             guard let self, let model else { return }
             let created = ConversationRoute(serverID: serverID, conversationID: summary.id,
@@ -457,16 +490,12 @@ final class CompanionConversationServer {
 
         func open(_ url: URL) {
             guard let server else { return }
-            guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-                server.openProblem = "That file is on \(server.name), so it can't be opened here."
-                return
+            let opening = Opening(url, isReachable: canOpen?(url) == true)
+            if let problem = opening.problem {
+                server.openProblem = problem
+            } else {
+                server.presentedPage = PresentedPage(url: url)
             }
-            guard canOpen?(url) == true else {
-                server.openProblem = "That page is served by \(server.name) to itself. "
-                    + "Open it there; this device can't reach it."
-                return
-            }
-            server.presentedPage = PresentedPage(url: url)
         }
     }
 }

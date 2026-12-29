@@ -187,7 +187,7 @@ struct ConversationArtifactsPanel: View {
                     .conversationFont()
                     .foregroundStyle(reachable ? Theme.textPrimary : Theme.textSecondary)
                     .lineLimit(2)
-                Text(reachable ? artifact.url : "\(artifact.url) · only reachable from your Mac")
+                Text(reachable ? artifact.url : "\(artifact.url) · on the server, not reachable from this device yet")
                     .conversationFont(ConversationMetrics.caption, mono: true)
                     .foregroundStyle(Theme.textTertiary)
                     .lineLimit(reachable ? 1 : 2)

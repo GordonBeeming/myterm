@@ -63,6 +63,34 @@ final class ConversationTests: XCTestCase {
         await server.close()
     }
 
+    func testWhatATapCanOpenOnThisDevice() throws {
+        let cases: [(String, Bool, CompanionConversationServer.Opening)] = [
+            ("https://example.com/issues/1", true, .web),
+            ("http://localhost:4000/review", false, .serverPage),
+            ("file:///tmp/report.html", false, .serverPage),
+            ("file:///tmp/REPORT.HTM", false, .serverPage),
+            ("file:///tmp/notes.txt", false, .serverFile),
+            ("file:///tmp/shot.png", false, .serverFile),
+            ("mailto:someone@example.com", true, .unsupported),
+        ]
+        for (address, isReachable, expected) in cases {
+            let url = try XCTUnwrap(URL(string: address))
+            XCTAssertEqual(CompanionConversationServer.Opening(url, isReachable: isReachable), expected, address)
+        }
+    }
+
+    func testAFileSaysWhyItCannotBeOpenedHere() async throws {
+        let server = try await ConversationUITestFixture.makeServer()
+        let model = try XCTUnwrap(server.model(for: ConversationRoute(
+            serverID: server.serverID, conversationID: nil, baseFolder: "/tmp/projects")))
+
+        model.openFile?("/tmp/projects/notes.txt")
+
+        XCTAssertEqual(server.openProblem, CompanionConversationServer.Opening.serverFile.problem)
+        XCTAssertNil(server.presentedPage)
+        await server.close()
+    }
+
     func testLeavingAServerClosesItsConversationsAndRemembersThatOneWasWaiting() async throws {
         let scene = SceneModel()
         let server = CompanionConversationServer(serverID: "waiting-server", name: "Server")
