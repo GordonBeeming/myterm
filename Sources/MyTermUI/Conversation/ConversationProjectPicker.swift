@@ -83,7 +83,7 @@ struct ConversationProjectPicker: View {
         .buttonStyle(.plain)
         .disabled(!model.canBrowseUp)
         .keyboardShortcut(.upArrow, modifiers: .command)
-        .help("Parent folder")
+        .help("Parent folder (⌘↑)")
         .accessibilityLabel("Parent folder")
     }
 

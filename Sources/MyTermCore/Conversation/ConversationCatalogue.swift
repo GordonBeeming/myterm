@@ -117,6 +117,10 @@ public struct ConversationCatalogueEntry: Codable, Hashable, Sendable, Identifia
     /// The name as it is typed.
     public var invocation: String { trigger + name }
 
+    /// Agents send these with HTML entities escaped. They are shown as plain text, never as markup.
+    public var displayDescription: String { description.decodingHTMLEntities }
+    public var displayArgumentHint: String? { argumentHint?.decodingHTMLEntities }
+
     public init(name: String, trigger: String, kind: ConversationCatalogueEntryKind, description: String = "",
                 argumentHint: String? = nil, source: ConversationCatalogueSource, plugin: String? = nil,
                 aliases: [String] = [], path: String? = nil, enabled: Bool = true) {
@@ -214,7 +218,7 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
 
     /// What the command the message starts with takes, to show while its arguments are typed.
     public func argumentHint(for text: String, unifiedTrigger: Bool = false) -> String? {
-        entry(startingMessage: text, unifiedTrigger: unifiedTrigger)?.argumentHint
+        entry(startingMessage: text, unifiedTrigger: unifiedTrigger)?.displayArgumentHint
     }
 
     /// What to send for what was typed: a `/name` standing in for another trigger gets the agent's
@@ -390,6 +394,54 @@ private struct MarkdownLine {
     }
 }
 
+// MARK: - Entities
+
+public extension String {
+    /// The text with the basic HTML entities turned back into characters, in one pass: what that
+    /// pass produces is not read again, and anything unrecognised stays as written.
+    var decodingHTMLEntities: String {
+        guard contains("&") else { return self }
+        var result = ""
+        var rest = self[...]
+        while let ampersand = rest.firstIndex(of: "&") {
+            result += rest[..<ampersand]
+            rest = rest[ampersand...].dropFirst()
+            // The longest one understood is `#x10FFFF`.
+            if let semicolon = rest.prefix(9).firstIndex(of: ";"),
+               let decoded = Self.character(forEntity: rest[..<semicolon]) {
+                result.append(decoded)
+                rest = rest[rest.index(after: semicolon)...]
+            } else {
+                result += "&"
+            }
+        }
+        result += rest
+        return result
+    }
+
+    private static func character(forEntity name: Substring) -> Character? {
+        switch name {
+        case "lt": return "<"
+        case "gt": return ">"
+        case "amp": return "&"
+        case "quot": return "\""
+        case "apos": return "'"
+        default: break
+        }
+        guard name.first == "#" else { return nil }
+        var digits = name.dropFirst()
+        var radix = 10
+        if digits.first == "x" || digits.first == "X" {
+            digits = digits.dropFirst()
+            radix = 16
+        }
+        // `UInt32` would also take a leading sign.
+        guard digits.allSatisfy(\.isHexDigit), let value = UInt32(digits, radix: radix), value != 0
+        else { return nil }
+        return Unicode.Scalar(value).map(Character.init)
+    }
+}
+
 // MARK: - Completion
 
 /// The command or skill being typed at the caret. All offsets count UTF-16 units, as text views do.
@@ -466,7 +518,7 @@ public struct ConversationCommandQuery: Hashable, Sendable {
             }
         }) { return 1 }
         if names.contains(where: { $0.contains(wanted) }) { return 2 }
-        return entry.description.lowercased().contains(wanted) ? 3 : nil
+        return entry.displayDescription.lowercased().contains(wanted) ? 3 : nil
     }
 
     /// The text with the token replaced by this entry and one space after it, and where the caret goes.

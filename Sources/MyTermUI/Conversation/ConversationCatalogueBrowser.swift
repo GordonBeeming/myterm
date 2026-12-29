@@ -222,15 +222,14 @@ struct ConversationCatalogueBrowser: View {
             .background(isOn ? Theme.selectedFill : .clear,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.control))
             .contentShape(Rectangle())
+            .opacity(count == 0 ? 0.45 : 1)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 
     private var footer: some View {
-        let entries = model.currentCatalogue?.entries ?? []
-        let off = entries.filter { !$0.enabled }.count
-        return HStack(spacing: Theme.Spacing.lg) {
+        HStack(spacing: Theme.Spacing.lg) {
             if !isCompact {
                 Text("↑ ↓ move")
                 Text("↵ or Tab insert")
@@ -240,7 +239,7 @@ struct ConversationCatalogueBrowser: View {
             if let sent = model.selectedBrowserEntry.flatMap({ model.sentAs($0) }) {
                 Text(sent).lineLimit(1)
             }
-            Text("\(entries.count) loaded" + (off > 0 ? " · \(off) off" : ""))
+            Text(model.catalogueFooter)
         }
         .conversationFont(ConversationMetrics.caption)
         .foregroundStyle(Theme.textTertiary)

@@ -683,6 +683,34 @@ final class ConversationAppModelTests: XCTestCase {
         XCTAssertFalse(viewModel.unifiedSkillTrigger)
     }
 
+    func testBrowsingIsOfferedBeforeThePaneHasMadeItsViewModel() async throws {
+        server.next = try fixtureTransport()
+        let model = try makeModel(isActive: true)
+        await model.setUsesConversations(true)
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+
+        model.openExistingConversation(summary)
+
+        let pane = try XCTUnwrap(conversationTabs(model).first?.conversationSession)
+        XCTAssertNil(model.conversations.model(for: pane.paneID))
+        try await waitUntil { model.canBrowseConversationCommands }
+    }
+
+    func testBrowsingIsNotOfferedByAServerWithoutTheCatalogue() async throws {
+        let transport = try fixtureTransport()
+        await transport.setFeatures([])
+        server.next = transport
+        let model = try makeModel(isActive: true)
+        await model.setUsesConversations(true)
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+
+        model.openExistingConversation(summary)
+
+        XCTAssertFalse(model.canBrowseConversationCommands)
+    }
+
     private func openedConversation() async throws
         -> (AppModel, ScriptedConversationTransport, ConversationViewModel, MyTermCore.Tab) {
         let transport = try fixtureTransport()

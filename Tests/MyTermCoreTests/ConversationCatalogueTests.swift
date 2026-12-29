@@ -141,6 +141,31 @@ final class ConversationCommandQueryTests: XCTestCase {
     }
 }
 
+final class ConversationEntityTests: XCTestCase {
+    func testEntitiesAreDecodedInOnePass() {
+        XCTAssertEqual("&lt;a&gt; &amp; &quot;b&quot; &apos;c&#39; &#233; &#x1F600;".decodingHTMLEntities,
+                       "<a> & \"b\" 'c' \u{E9} \u{1F600}")
+        XCTAssertEqual("&amp;lt;".decodingHTMLEntities, "&lt;")
+        for text in ["a & b", "&", "&;", "&nbsp;", "&#;", "&#x;", "&#+65;", "&#0;", "&#xD800;", "&lt"] {
+            XCTAssertEqual(text.decodingHTMLEntities, text)
+        }
+        XCTAssertEqual("&&lt;".decodingHTMLEntities, "&<")
+    }
+
+    func testEntriesShowAndMatchTheDecodedText() throws {
+        let entry = ConversationCatalogueEntry(name: "x", trigger: "/", kind: .command,
+                                               description: "Read &quot;this&quot;", argumentHint: "&lt;file&gt;",
+                                               source: .user)
+        XCTAssertEqual(entry.displayDescription, "Read \"this\"")
+        XCTAssertEqual(entry.displayArgumentHint, "<file>")
+        XCTAssertEqual(entry.description, "Read &quot;this&quot;")
+        let catalogue = ConversationCatalogue(agent: .claude, state: .ready, triggers: ["/": .list],
+                                              entries: [entry])
+        let query = try XCTUnwrap(ConversationCommandQuery(text: "/\"th", caret: 4, catalogue: catalogue))
+        XCTAssertEqual(query.matches(in: catalogue).map(\.name), ["x"])
+    }
+}
+
 final class ConversationUnifiedTriggerTests: XCTestCase {
     private let codex = ConversationCatalogue(
         agent: .codex, state: .ready, triggers: ["/": .unlisted, "$": .list], notes: ["/": "Type $ for skills."],

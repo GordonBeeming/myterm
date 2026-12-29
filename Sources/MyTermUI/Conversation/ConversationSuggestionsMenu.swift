@@ -180,7 +180,7 @@ struct ConversationCatalogueRow: View {
         .opacity(entry.enabled ? 1 : 0.45)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
-            [invocation, entry.description, ConversationWording.catalogueSource(entry)]
+            [invocation, entry.displayDescription, ConversationWording.catalogueSource(entry)]
                 .filter { !$0.isEmpty }.joined(separator: ", "))
     }
 
@@ -195,7 +195,7 @@ struct ConversationCatalogueRow: View {
     }
 
     private var summary: some View {
-        Text(entry.description)
+        Text(entry.displayDescription)
             .conversationFont(ConversationMetrics.small)
             .foregroundStyle(Theme.textSecondary)
             .lineLimit(1)
@@ -226,12 +226,12 @@ struct ConversationCatalogueDetail: View {
                     .conversationFont(ConversationMetrics.caption)
                     .foregroundStyle(Theme.textTertiary)
             }
-            if !entry.description.isEmpty {
-                Text(entry.description)
+            if !entry.displayDescription.isEmpty {
+                Text(entry.displayDescription)
                     .conversationFont(ConversationMetrics.small)
                     .foregroundStyle(Theme.textSecondary)
             }
-            if let hint = entry.argumentHint {
+            if let hint = entry.displayArgumentHint {
                 Text("Arguments")
                     .conversationFont(ConversationMetrics.caption, weight: .medium)
                     .foregroundStyle(Theme.textTertiary)

@@ -177,6 +177,76 @@ final class ConversationCommandMenuTests: XCTestCase {
         XCTAssertFalse(model.isShowingCatalogueBrowser)
     }
 
+    private func faceted() async throws -> ConversationViewModel {
+        let (model, transport) = try await make()
+        func entry(_ name: String, _ kind: ConversationCatalogueEntryKind, _ source: ConversationCatalogueSource,
+                   plugin: String? = nil, description: String = "") -> ConversationCatalogueEntry {
+            ConversationCatalogueEntry(name: name, trigger: "/", kind: kind, description: description,
+                                       source: source, plugin: plugin)
+        }
+        await transport.setCatalogue(ConversationCatalogue(
+            agent: .scripted, state: .ready, triggers: ["/": .list],
+            entries: [
+                entry("compact", .command, .builtin),
+                entry("work", .command, .plugin, plugin: "core"),
+                entry("worka", .skill, .plugin, plugin: "core"),
+                entry("workf", .skill, .project, description: "`/workf &lt;source&gt;`"),
+                entry("notes", .skill, .user),
+            ]))
+        model.openCatalogueBrowser()
+        await model.loadCatalogue()
+        return model
+    }
+
+    private func sources(_ model: ConversationViewModel) -> [ConversationSourceFilter: Int] {
+        Dictionary(uniqueKeysWithValues: model.catalogueSources.map { ($0.source, $0.count) })
+    }
+
+    func testTheFilterCountsFollowTheSearch() async throws {
+        let model = try await faceted()
+        model.catalogueSearch = "work"
+        XCTAssertEqual(model.catalogueCount(kind: nil), 3)
+        XCTAssertEqual(model.catalogueCount(kind: .command), 1)
+        XCTAssertEqual(model.catalogueCount(kind: .skill), 2)
+        XCTAssertEqual(sources(model), [.project: 1, .plugin("core"): 2])
+        XCTAssertEqual(model.catalogueFooter, "3 of 5")
+
+        // Each facet ignores only its own selection.
+        model.catalogueKind = .skill
+        XCTAssertEqual(sources(model), [.project: 1, .plugin("core"): 1])
+        XCTAssertEqual(model.catalogueCount(kind: .command), 1)
+        model.catalogueSource = .project
+        XCTAssertEqual(model.catalogueCount(kind: nil), 1)
+        XCTAssertEqual(model.catalogueCount(kind: .command), 0)
+        XCTAssertEqual(sources(model), [.project: 1, .plugin("core"): 1])
+        XCTAssertEqual(model.catalogueFooter, "1 of 5")
+    }
+
+    func testTheChosenSourceStaysAtNoneAndAnEmptySearchStillCrossesTheFacets() async throws {
+        let model = try await faceted()
+        model.catalogueSource = .user
+        model.catalogueSearch = "work"
+        XCTAssertEqual(sources(model), [.user: 0, .project: 1, .plugin("core"): 2])
+        model.catalogueSearch = "  "
+        XCTAssertEqual(model.catalogueCount(kind: nil), 1)
+        XCTAssertEqual(model.catalogueCount(kind: .command), 0)
+        XCTAssertEqual(model.catalogueCount(kind: .skill), 1)
+        // Without a search a source with none of the chosen kind still shows.
+        model.catalogueSource = nil
+        model.catalogueKind = .command
+        XCTAssertEqual(sources(model), [.builtin: 1, .project: 0, .user: 0, .plugin("core"): 1])
+        model.catalogueKind = nil
+        XCTAssertEqual(sources(model), [.builtin: 1, .project: 1, .user: 1, .plugin("core"): 2])
+        XCTAssertEqual(model.catalogueCount(kind: nil), 5)
+        XCTAssertEqual(model.catalogueFooter, "5 loaded")
+    }
+
+    func testTheSearchReadsDescriptionsAsTheyAreShown() async throws {
+        let model = try await faceted()
+        model.catalogueSearch = "<source>"
+        XCTAssertEqual(model.browserEntries.map(\.name), ["workf"])
+    }
+
     // MARK: One trigger for every agent
 
     private func codexCatalogue() -> ConversationCatalogue {

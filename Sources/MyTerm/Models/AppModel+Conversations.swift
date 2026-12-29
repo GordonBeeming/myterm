@@ -483,16 +483,21 @@ extension AppModel {
         }
     }
 
-    private var focusedConversation: ConversationViewModel? {
+    private var focusedConversationPane: ConversationPaneSession? {
         _ = stateVersion
-        guard let pane = store.selectedWorkspace.focusedTabGroup?.selectedTab.conversationSession else { return nil }
-        return conversations.model(for: pane.paneID)
+        return store.selectedWorkspace.focusedTabGroup?.selectedTab.conversationSession
     }
 
-    var canBrowseConversationCommands: Bool { focusedConversation?.canBrowseCatalogue == true }
+    /// Asked of the shared session, not the pane's view model: the menu can read this before the pane
+    /// has made its model, and the models are not observed, so it would stay disabled.
+    var canBrowseConversationCommands: Bool {
+        focusedConversationPane != nil
+            && conversations.session?.supports(ConversationFeature.catalogue) == true
+    }
 
     func browseConversationCommands() {
-        focusedConversation?.openCatalogueBrowser()
+        guard let pane = focusedConversationPane else { return }
+        conversations.model(for: pane.paneID)?.openCatalogueBrowser()
     }
 
     // MARK: - Labels and state

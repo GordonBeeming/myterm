@@ -246,7 +246,7 @@ extension ConversationViewModel {
     public var argumentHint: ConversationArgumentHint? {
         guard suggestions == nil, let catalogue = currentCatalogue,
               let entry = catalogue.entry(startingMessage: draft, unifiedTrigger: unifiedSkillTrigger),
-              let hint = entry.argumentHint,
+              let hint = entry.displayArgumentHint,
               draft.dropFirst().contains(where: \.isWhitespace) else { return nil }
         return ConversationArgumentHint(command: shownInvocation(entry), hint: hint)
     }
@@ -304,26 +304,24 @@ extension ConversationViewModel {
     }
 
     public var browserEntries: [ConversationCatalogueEntry] {
-        let wanted = catalogueSearch.trimmingCharacters(in: .whitespaces).lowercased()
-        return (currentCatalogue?.entries ?? []).filter { entry in
-            if let catalogueKind, entry.kind != catalogueKind { return false }
-            if let catalogueSource, ConversationSourceFilter(entry) != catalogueSource { return false }
-            return wanted.isEmpty || entry.description.lowercased().contains(wanted)
-                || ([entry.name] + entry.aliases).contains { $0.lowercased().contains(wanted) }
-        }
+        searchedEntries.filter { isOfKind($0, catalogueKind) && isFrom($0, catalogueSource) }
     }
 
+    /// What clicking this kind would list: the search and the chosen source apply, not the chosen kind.
     public func catalogueCount(kind: ConversationCatalogueEntryKind?) -> Int {
-        let entries = currentCatalogue?.entries ?? []
-        guard let kind else { return entries.count }
-        return entries.filter { $0.kind == kind }.count
+        searchedEntries.filter { isOfKind($0, kind) && isFrom($0, catalogueSource) }.count
     }
 
-    /// Where the entries come from: built in, project and yours, then the plugins by name.
+    /// Where the entries come from: built in, project and yours, then the plugins by name. Each count
+    /// applies the search and the chosen kind. A search leaves out the sources it finds nothing in,
+    /// except the chosen one, which must stay clearable.
     public var catalogueSources: [(source: ConversationSourceFilter, count: Int)] {
-        let counts = (currentCatalogue?.entries ?? []).reduce(into: [ConversationSourceFilter: Int]()) {
-            $0[ConversationSourceFilter($1), default: 0] += 1
+        let listed = isSearchingCatalogue ? [] : currentCatalogue?.entries ?? []
+        var counts = listed.reduce(into: [ConversationSourceFilter: Int]()) { $0[ConversationSourceFilter($1)] = 0 }
+        for entry in searchedEntries where isOfKind(entry, catalogueKind) {
+            counts[ConversationSourceFilter(entry), default: 0] += 1
         }
+        if let catalogueSource, counts[catalogueSource] == nil { counts[catalogueSource] = 0 }
         func order(_ source: ConversationSourceFilter) -> (Int, String) {
             switch source {
             case .builtin: (0, "")
@@ -334,6 +332,36 @@ extension ConversationViewModel {
             }
         }
         return counts.map { (source: $0.key, count: $0.value) }.sorted { order($0.source) < order($1.source) }
+    }
+
+    /// The catalogue's size, with how much of it is listed while a search is on.
+    public var catalogueFooter: String {
+        let entries = currentCatalogue?.entries ?? []
+        let off = entries.filter { !$0.enabled }.count
+        let total = isSearchingCatalogue ? "\(browserEntries.count) of \(entries.count)" : "\(entries.count) loaded"
+        return total + (off > 0 ? " · \(off) off" : "")
+    }
+
+    private var wantedSearch: String { catalogueSearch.trimmingCharacters(in: .whitespaces).lowercased() }
+
+    private var isSearchingCatalogue: Bool { !wantedSearch.isEmpty }
+
+    private var searchedEntries: [ConversationCatalogueEntry] {
+        let entries = currentCatalogue?.entries ?? []
+        let wanted = wantedSearch
+        guard !wanted.isEmpty else { return entries }
+        return entries.filter { entry in
+            entry.displayDescription.lowercased().contains(wanted)
+                || ([entry.name] + entry.aliases).contains { $0.lowercased().contains(wanted) }
+        }
+    }
+
+    private func isOfKind(_ entry: ConversationCatalogueEntry, _ kind: ConversationCatalogueEntryKind?) -> Bool {
+        kind == nil || entry.kind == kind
+    }
+
+    private func isFrom(_ entry: ConversationCatalogueEntry, _ source: ConversationSourceFilter?) -> Bool {
+        source == nil || ConversationSourceFilter(entry) == source
     }
 
     public var selectedBrowserEntry: ConversationCatalogueEntry? {
