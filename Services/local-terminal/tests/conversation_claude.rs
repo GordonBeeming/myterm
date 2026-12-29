@@ -2,12 +2,12 @@
 //! process, and on request runs one real turn through the host.
 
 use myterm_server::conversation::agent::{
-    Agent, AgentEvent, AgentFactory, AgentSink, ItemStart, StartOptions,
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, ItemStart, Model, StartOptions,
 };
 use myterm_server::conversation::claude::protocol::Protocol;
 use myterm_server::conversation::claude::ClaudeFactory;
 use myterm_server::conversation::events::{ItemStatus, Permissions, TurnStatus};
-use myterm_server::conversation::protocol::{kind, read_frame, Decision, ErrorCode};
+use myterm_server::conversation::protocol::{kind, read_frame, Decision, ErrorCode, Failure};
 use myterm_server::conversation::{serve, Config, Host};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -805,6 +805,37 @@ fn every_shell_command_is_never_granted_for_a_conversation() {
     }
 }
 
+/// The real adapter, reported as installed. Whether the CLI is installed is read from the
+/// machine's login shell, and this test is about which login a conversation runs under.
+struct Installed;
+
+impl AgentFactory for Installed {
+    fn name(&self) -> &'static str {
+        ClaudeFactory.name()
+    }
+
+    fn info(&self) -> AgentInfo {
+        AgentInfo {
+            agent: ClaudeFactory.name().into(),
+            available: true,
+            version: None,
+            problem: None,
+        }
+    }
+
+    fn models(&self) -> Vec<Model> {
+        ClaudeFactory.models()
+    }
+
+    fn reasonings(&self) -> Vec<String> {
+        ClaudeFactory.reasonings()
+    }
+
+    fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
+        ClaudeFactory.start(options, events)
+    }
+}
+
 #[test]
 fn a_named_profile_never_runs_under_the_hosts_own_login() {
     let root = tempfile::Builder::new().prefix("prof").tempdir().unwrap();
@@ -843,6 +874,7 @@ fn a_named_profile_never_runs_under_the_hosts_own_login() {
         ]),
     );
     config.setup_script = Some(script);
+    config.agents = vec![Arc::new(Installed)];
     config.is_frontend = Box::new(|_| false);
     let host = Host::new(config).unwrap();
     let socket = root.path().join("s");
