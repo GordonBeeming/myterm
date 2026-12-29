@@ -352,6 +352,18 @@ final class ConversationCommandMenuTests: XCTestCase {
         XCTAssertEqual(sent, "/ping")
     }
 
+    func testShuttingDownPutsAHeldMessageBackAndEndsTheSend() async throws {
+        let (model, transport) = try await make()
+        let sending = try await holding(model, transport)
+        model.shutDown()
+        await sending.value
+        XCTAssertEqual(model.draft, "/ping")
+        XCTAssertNil(model.heldMessage)
+        XCTAssertFalse(model.isSending)
+        let sent = try await sentText(transport)
+        XCTAssertNil(sent)
+    }
+
     func testARetryThatGetsTheListSendsTheHeldMessage() async throws {
         let (model, transport) = try await make()
         let sending = try await holding(model, transport, backoff: .milliseconds(1))

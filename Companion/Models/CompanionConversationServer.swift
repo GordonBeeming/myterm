@@ -349,7 +349,11 @@ final class CompanionConversationServer {
         if isNew {
             let replaced = newConversation
             newConversation = (route, model)
-            if let replaced { releaseIfDone(replaced.model) }
+            if let replaced {
+                // Nothing leads back to it, so a message it is holding can no longer be answered.
+                if shown[ObjectIdentifier(replaced.model)] == nil { replaced.model.shutDown() }
+                releaseIfDone(replaced.model)
+            }
         }
         return model
     }
@@ -429,7 +433,10 @@ final class CompanionConversationServer {
         for _ in 0..<100 where models.values.contains(where: { $0.isSending }) {
             await Task.yield()
         }
-        for model in models.values where !model.draft.isEmpty {
+        // Two new conversations share one saved draft, so the one still being written goes last.
+        let last = newConversation?.model
+        let ordered = models.values.filter { $0 !== last } + [last].compactMap(\.self)
+        for model in ordered where !model.draft.isEmpty {
             drafts.keep(ConversationDrafts.Draft(text: model.draft, picks: model.picks, baseFolder: model.baseFolder),
                         serverID: serverID, conversationID: model.conversationID)
         }
@@ -472,6 +479,8 @@ final class CompanionConversationServer {
         finishPickingFolder(nil)
         preparation?.cancel()
         await preparation?.value
+        // A held message waits on the person, and stopping the session does not end that send.
+        for model in models.values { model.shutDown() }
         session?.stop()
         await keepDrafts()
         newConversation = nil

@@ -873,6 +873,28 @@ final class ConversationAppModelTests: XCTestCase {
         XCTAssertTrue(model.canFindInSelectedTab)
     }
 
+    func testClosingAPaneEndsItsHeldMessagesSend() async throws {
+        let (model, transport, viewModel, tab) = try await openedConversation()
+        await transport.setCatalogue(ConversationCatalogue(agent: .scripted, state: .loading))
+        model.setUnifiesSkillTrigger(true)
+        viewModel.draft = "/ping"
+        var ended = false
+        let sending = Task {
+            await viewModel.send()
+            ended = true
+        }
+        try await waitUntil { viewModel.heldMessage == "/ping" }
+
+        model.closeTab(tab.id)
+
+        try await waitUntil { ended }
+        await sending.value
+        XCTAssertFalse(viewModel.isSending)
+        XCTAssertEqual(viewModel.draft, "/ping")
+        let sent = await transport.requests(of: .send)
+        XCTAssertTrue(sent.isEmpty)
+    }
+
     private func openedConversation() async throws
         -> (AppModel, ScriptedConversationTransport, ConversationViewModel, MyTermCore.Tab) {
         let transport = try fixtureTransport()

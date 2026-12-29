@@ -105,6 +105,33 @@ final class ConversationTests: XCTestCase {
         await server.close()
     }
 
+    func testAHeldMessageSurvivesAServerSwitchAsTheDraft() async throws {
+        let drafts = ConversationDrafts()
+        let server = CompanionConversationServer(serverID: "held-server", name: "Server", drafts: drafts)
+        let summary = ConversationSummary(
+            id: "c1", title: "Held", agent: .codex, permissions: .ask, baseFolder: "/tmp/a",
+            folder: "/tmp/a", state: ConversationState(kind: .idle), updatedAt: "2026-12-28T00:00:00Z",
+            archived: false)
+        let transport = ScriptedConversationTransport(
+            events: [ConversationSequencedEvent(seq: 1, event: .created(summary))])
+        // A list still loading holds a message that has to be translated for it.
+        await transport.setCatalogue(ConversationCatalogue(agent: .codex, state: .loading))
+        await server.follow(transport)
+        let model = try XCTUnwrap(server.model(for: ConversationRoute(
+            serverID: "held-server", conversationID: "c1", baseFolder: "/tmp/a")))
+        await model.activate()
+        try await eventually { model.isLive }
+        model.unifiedSkillTrigger = true
+        model.draft = "/ping"
+        let sending = Task { await model.send() }
+        try await eventually { model.heldMessage == "/ping" }
+
+        await server.close()
+        await sending.value
+
+        XCTAssertEqual(drafts.draft(serverID: "held-server", conversationID: "c1")?.text, "/ping")
+    }
+
     func testLeavingAServerClosesItsConversationsAndRemembersThatOneWasWaiting() async throws {
         let scene = SceneModel()
         let server = CompanionConversationServer(serverID: "waiting-server", name: "Server")

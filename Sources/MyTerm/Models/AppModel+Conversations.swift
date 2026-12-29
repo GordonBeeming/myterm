@@ -268,6 +268,8 @@ extension AppModel {
         conversations.recordUsed()
         guard let source, source.pane.conversationID == nil,
               conversations.model(for: source.pane.paneID)?.draft.isEmpty != false,
+              // A message being sent or held has left the draft, and the pane is still its only home.
+              conversations.model(for: source.pane.paneID)?.isSending != true,
               store.workspaces.first(where: { $0.id == source.workspaceID })?.tab(id: source.tab.id) != nil,
               conversationTabs.contains(where: { $0.pane.conversationID == summary.id }) else { return }
         perform {

@@ -134,6 +134,7 @@ final class ConversationCoordinator {
     }
 
     func stop() {
+        for model in models.values { model.shutDown() }
         session?.stop()
         (transport as? ConversationSocketTransport)?.close()
         session = nil
@@ -202,8 +203,10 @@ final class ConversationCoordinator {
     }
 
     func release(_ paneID: PaneID) {
-        guard let model = models.removeValue(forKey: paneID), let id = model.conversationID,
-              let session, !models.values.contains(where: { $0.conversationID == id }) else { return }
+        guard let model = models.removeValue(forKey: paneID) else { return }
+        // A send still waiting on the person would otherwise keep the model alive for ever.
+        model.shutDown()
+        guard let id = model.conversationID, let session, !models.values.contains(where: { $0.conversationID == id }) else { return }
         Task { await session.close(id) }
     }
 

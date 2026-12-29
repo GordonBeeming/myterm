@@ -168,6 +168,13 @@ extension ConversationViewModel {
         releaseHeld(.takenBack)
     }
 
+    /// For the host to call before it lets go of this model or stops its session. A held message
+    /// waits on the person, who can no longer answer: it goes back into the draft, unsent, and the
+    /// send ends. The draft is restored once that send has run, so `isSending` says when.
+    public func shutDown() {
+        takeBackHeld()
+    }
+
     /// Why a held message is still waiting, once the list has stopped being asked for.
     public var heldProblem: String? {
         heldMessage != nil && catalogueOwner == catalogueKey ? catalogueFailure : nil
