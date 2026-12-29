@@ -24,9 +24,10 @@ extension ConversationViewModel {
         entry.request.group.flatMap { timeline?.promptGroup($0) }
     }
 
-    /// The step on screen: the person's choice, else the first question still waiting.
+    /// The step on screen: the person's choice, else the first question still open. Answering it
+    /// does not move on, or the card would change under someone still typing.
     public func questionStep(in group: ConversationPromptGroup) -> Int {
-        let step = questionSteps[group.id] ?? group.prompts.firstIndex { !isDone($0) }
+        let step = questionSteps[group.id] ?? group.prompts.firstIndex(where: \.isOpen)
             ?? group.prompts.count - 1
         return max(0, min(step, group.prompts.count - 1))
     }

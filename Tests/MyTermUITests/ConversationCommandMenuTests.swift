@@ -352,6 +352,45 @@ final class ConversationCommandMenuTests: XCTestCase {
         XCTAssertEqual(sent, "/ping")
     }
 
+    func testARetryThatGetsTheListSendsTheHeldMessage() async throws {
+        let (model, transport) = try await make()
+        let sending = try await holding(model, transport, backoff: .milliseconds(1))
+        try await until { model.heldProblem != nil }
+        await transport.setCatalogue(codexCatalogue())
+        await model.loadCatalogue(refresh: true)
+        await sending.value
+        let sent = try await sentText(transport)
+        XCTAssertEqual(sent, "$ping")
+        XCTAssertNil(model.heldMessage)
+    }
+
+    func testAnInsertAfterEditingWithoutACursorGoesAtTheEnd() async throws {
+        let (model, _) = try await make()
+        model.openCatalogueBrowser()
+        await model.loadCatalogue()
+        model.catalogueSearch = "compact"
+        model.insertBrowserSelection()
+        model.draft += "hello "
+        model.forgetCaret()
+        model.openCatalogueBrowser()
+        model.catalogueSearch = "review"
+        model.insertBrowserSelection()
+        XCTAssertEqual(model.draft, "/compact hello /core:review ")
+    }
+
+    func testTheBrowsersArrowsStartFromTheFirstAndWrap() async throws {
+        let (model, _) = try await make()
+        model.openCatalogueBrowser()
+        await model.loadCatalogue()
+        let ids = model.browserEntries.map(\.id)
+        XCTAssertNil(model.browserSelection)
+        model.moveBrowserSelection(1)
+        XCTAssertEqual(model.browserSelection, ids[1])
+        model.browserSelection = "gone"
+        model.moveBrowserSelection(-1)
+        XCTAssertEqual(model.browserSelection, ids.last)
+    }
+
     func testCancellingTheSendNeverSendsWhatWasTyped() async throws {
         let (model, transport) = try await make()
         let sending = try await holding(model, transport, backoff: .milliseconds(1))
@@ -426,7 +465,10 @@ final class ConversationCommandMenuTests: XCTestCase {
         model.promptNotes["g1"] = ["a": " only here ", "b": "not chosen"]
         XCTAssertEqual(model.previewedOption(of: first)?.preview, "a preview")
         XCTAssertFalse(model.canSubmit(group))
-        XCTAssertEqual(model.questionStep(in: group), 1)
+        XCTAssertEqual(model.questionStep(in: group), 0, "answering does not move on")
+        model.promptText["g1"] = "typing"
+        XCTAssertEqual(model.questionStep(in: group), 0)
+        model.promptText["g1"] = nil
         model.showQuestion(0, in: group)
         XCTAssertEqual(model.questionStep(in: group), 0)
         model.select("b", in: second)

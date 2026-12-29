@@ -493,13 +493,19 @@ extension AppModel {
 
     var canBrowseConversationCommands: Bool { browsableConversation != nil }
 
-    /// Searches the focused conversation's artifacts panel, when it is showing.
-    func findInFocusedConversation() {
-        guard let pane = focusedConversationPane else { return }
-        conversations.model(for: pane.paneID)?.focusArtifactSearch()
+    /// Find searches the artifacts panel, so there is nothing to find while it is hidden.
+    private var searchableConversation: ConversationViewModel? {
+        guard let pane = focusedConversationPane else { return nil }
+        _ = conversations.modelsGeneration
+        guard let model = conversations.model(for: pane.paneID), model.isShowingArtifacts else { return nil }
+        return model
     }
 
-    var hasFocusedConversation: Bool { focusedConversationPane != nil }
+    var canFindInFocusedConversation: Bool { searchableConversation != nil }
+
+    func findInFocusedConversation() {
+        searchableConversation?.focusArtifactSearch()
+    }
 
     func browseConversationCommands() {
         browsableConversation?.openCatalogueBrowser()

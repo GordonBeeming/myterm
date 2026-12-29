@@ -43,16 +43,38 @@ const CANDIDATE_LIMIT: usize = 1000;
 pub const FILE_LIMIT: usize = 200;
 /// What the key of a file starts with, and no other artifact's does.
 pub const FILE_KEY: &str = "file:";
+/// The longest link target looked at. Longer ones are no path, and reading each of many nested
+/// inside one another would cost the square of the line.
+const TARGET_LIMIT: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes given to the steps that read text more closely than splitting it, so that
+    /// tests can hold them to a bound.
+    static WORKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn worked(_bytes: usize) {
+    #[cfg(test)]
+    WORKED.with(|worked| worked.set(worked.get() + _bytes));
+}
 
 /// Adds what a participant said to `found`, up to [`LIMIT`]. An issue or pull request counts
 /// only as its whole URL, quoted or not: `#12` is as often a colour, an anchor or a heading.
 /// Other links written as code are part of an example, so they are left out.
 pub fn scan(text: &str, found: &mut Vec<Found>) {
-    for token in text.split(|c: char| c.is_whitespace() || "\"'<>|`[]()".contains(c)) {
+    // Parentheses stay: an Azure project can have them, and `url_in` drops any it did not open.
+    let mut addressed = false;
+    for token in text.split(|c: char| c.is_whitespace() || "\"'<>|`[]".contains(c)) {
         if found.len() >= LIMIT {
             return;
         }
+        addressed |= token.len() <= URL_LIMIT + 64 && token.contains("://");
         found.extend(url_in(token).and_then(item));
+    }
+    // With no address short enough to keep, there is nothing to tell apart from code.
+    if !addressed {
+        return;
     }
     let said = outside_code(text);
     for token in said.split(|c: char| c.is_whitespace() || "\"'<>|".contains(c)) {
@@ -235,6 +257,7 @@ fn link(url: &str) -> Found {
 
 /// `text` without its code spans and code blocks.
 fn outside_code(text: &str) -> String {
+    worked(text.len());
     let mut prose = String::with_capacity(text.len());
     let mut fence: Option<(char, usize)> = None;
     // An indented block starts after a blank line, outside a list.
@@ -249,13 +272,14 @@ fn outside_code(text: &str) -> String {
             }
             continue;
         }
-        if let Some(mark) =
-            mark.filter(|mark| run >= 3 && (*mark == '~' || !quoted[run..].contains('`')))
-        {
+        let deep = line.starts_with("    ") || line.starts_with('\t');
+        // Outside a list, a line indented that far is code or more of a paragraph, never a fence.
+        if let Some(mark) = mark.filter(|mark| {
+            (!deep || listed) && run >= 3 && (*mark == '~' || !quoted[run..].contains('`'))
+        }) {
             fence = Some((mark, run));
             continue;
         }
-        let deep = line.starts_with("    ") || line.starts_with('\t');
         indented = deep && (indented || (blank && !listed));
         blank = line.trim().is_empty();
         if !blank && !deep {
@@ -277,34 +301,45 @@ fn outside_code(text: &str) -> String {
 /// paragraph. A run that never closes is only text.
 fn without_spans(prose: &str) -> String {
     let mut said = String::with_capacity(prose.len());
-    for paragraph in prose.split("\n\n") {
-        let mut rest = paragraph;
-        while let Some(at) = rest.find('`') {
-            let run = rest[at..].bytes().take_while(|byte| *byte == b'`').count();
-            let after = &rest[at + run..];
-            said.push_str(&rest[..at]);
-            said.push(' ');
-            let mut from = 0;
-            let close = loop {
-                let Some(next) = after[from..].find('`') else {
-                    break None;
-                };
-                let start = from + next;
-                let length = after[start..]
-                    .bytes()
-                    .take_while(|byte| *byte == b'`')
-                    .count();
-                if length == run {
-                    break Some(start + length);
-                }
-                from = start + length;
-            };
-            rest = close.map_or(after, |end| &after[end..]);
+    let (mut from, mut at) = (0, 0);
+    // A line with only spaces on it ends a paragraph as much as an empty one.
+    for line in prose.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            spans_out(&prose[from..at], &mut said);
+            said.push_str(line);
+            from = at + line.len();
         }
-        said.push_str(rest);
-        said.push_str("\n\n");
+        at += line.len();
     }
+    spans_out(&prose[from..], &mut said);
     said
+}
+
+fn spans_out(paragraph: &str, said: &mut String) {
+    let mut rest = paragraph;
+    while let Some(at) = rest.find('`') {
+        let run = rest[at..].bytes().take_while(|byte| *byte == b'`').count();
+        let after = &rest[at + run..];
+        said.push_str(&rest[..at]);
+        said.push(' ');
+        let mut from = 0;
+        let close = loop {
+            let Some(next) = after[from..].find('`') else {
+                break None;
+            };
+            let start = from + next;
+            let length = after[start..]
+                .bytes()
+                .take_while(|byte| *byte == b'`')
+                .count();
+            if length == run {
+                break Some(start + length);
+            }
+            from = start + length;
+        };
+        rest = close.map_or(after, |end| &after[end..]);
+    }
+    said.push_str(rest);
 }
 
 /// Names that stand for "some repository" in instructions and examples.
@@ -343,19 +378,21 @@ pub fn url_in(token: &str) -> Option<&str> {
     if url.len() > URL_LIMIT + 64 {
         return None;
     }
-    // A closing bracket belongs to the URL only if the URL opened it.
-    let opened = url.matches('(').count();
-    let mut closed = url.matches(')').count();
-    loop {
-        url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', ']', '}']);
-        match url.strip_suffix(')') {
-            Some(rest) if opened < closed => {
-                url = rest;
-                closed -= 1;
+    worked(url.len());
+    // A closing bracket belongs to the URL only if the URL opened it, and ends it otherwise.
+    let mut open = 0usize;
+    for (at, c) in url.char_indices() {
+        match c {
+            '(' => open += 1,
+            ')' if open == 0 => {
+                url = &url[..at];
+                break;
             }
-            _ => break,
+            ')' => open -= 1,
+            _ => {}
         }
     }
+    url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', ']', '}']);
     let host = url.split_once("://")?.1;
     (!host.is_empty() && !host.starts_with('/') && url.len() <= URL_LIMIT).then_some(url)
 }
@@ -438,7 +475,9 @@ fn link_targets(line: &str) -> Vec<&str> {
                 }
             }
             ')' => {
-                if let Some((from, true)) = open.pop() {
+                if let Some((from, true)) = open.pop().filter(|(from, _)| at - from <= TARGET_LIMIT)
+                {
+                    worked(at - from);
                     let target = line[from..at].trim();
                     // `path "title"`
                     targets.push(match target.split_once(" \"") {
@@ -664,12 +703,52 @@ mod tests {
         found.into_iter().map(|found| found.url).collect()
     }
 
+    fn collected(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        scan(text, &mut found);
+        found.into_iter().map(|found| found.url).collect()
+    }
+
+    #[test]
+    fn parentheses_a_url_opened_stay_in_it() {
+        let item = "https://dev.azure.com/client-a/App(Project)/_workitems/edit/5";
+        for text in [
+            item.to_owned(),
+            format!("[five]({item})"),
+            format!("(see {item})."),
+            format!("({item})and more"),
+        ] {
+            assert_eq!(collected(&text), [item], "{text}");
+        }
+    }
+
+    #[test]
+    fn an_indented_line_is_not_a_fence() {
+        let link = "https://client-a.test/page";
+        for text in [
+            format!("Example:\n\n    ```\n    code\n\n{link}"),
+            format!("More of this\n    ```\n{link}"),
+        ] {
+            assert_eq!(collected(&text), [link], "{text}");
+        }
+        let fenced = format!("- step\n\n    ```\n    {link}\n    ```");
+        assert!(collected(&fenced).is_empty());
+    }
+
+    #[test]
+    fn a_blank_line_with_spaces_ends_a_paragraph() {
+        let link = "https://client-a.test/page";
+        let text = format!("an odd ` mark\n  \t\n{link}\n\nand ` another");
+        assert_eq!(collected(&text), [link]);
+    }
+
     #[test]
     fn a_very_long_token_is_dropped_without_being_worked_over() {
         let token = format!("https://a.test/{}", ")".repeat(4 * 1024 * 1024));
-        let started = std::time::Instant::now();
+        WORKED.set(0);
         assert!(urls(&token).is_empty());
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Its end is found and its length is seen; nothing reads it again.
+        assert_eq!(WORKED.get(), 0);
         assert_eq!(urls("(https://a.test/b))."), ["https://a.test/b"]);
     }
 
@@ -798,13 +877,16 @@ mod tests {
 
     #[test]
     fn links_left_open_are_read_once() {
-        let started = std::time::Instant::now();
         let mut found = Vec::new();
-        for piece in ["](", "](<", "](a)"] {
-            linked_files(&piece.repeat(300_000), Path::new("/nowhere"), &mut found);
+        let nested = format!("{}{}", "](".repeat(300_000), ")".repeat(300_000));
+        let lines = ["](", "](<", "](a)"].map(|piece| piece.repeat(300_000));
+        for line in lines.iter().chain([&nested]) {
+            WORKED.set(0);
+            linked_files(line, Path::new("/nowhere"), &mut found);
+            // Targets are read at most once each, apart from the few short ones nested.
+            assert!(WORKED.get() <= line.len().max(TARGET_LIMIT * TARGET_LIMIT));
         }
         assert!(found.is_empty());
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

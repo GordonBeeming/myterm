@@ -550,6 +550,7 @@ impl Running {
             .ok_or_else(|| Failure::new(ErrorCode::AgentUnavailable, "That agent is not here."))?;
         self.generation += 1;
         let generation = self.generation;
+        self.host.forget_catalogue(self.id());
         let commands = self.commands.clone();
         let sink: AgentSink = Arc::new(move |event| {
             // A conversation that has ended no longer needs what its agent says.
@@ -589,8 +590,11 @@ impl Running {
             self.stale = Some(agent);
             self.outdated = Status::default();
             self.generation += 1;
+            self.host.forget_catalogue(self.id());
         }
         self.idle_since = None;
+        // Its slot stays taken, but it is no longer one that can be asked to make room.
+        self.host.agent_idle(self.id(), None);
         self.confirm_stopped()
     }
 
@@ -1637,10 +1641,7 @@ impl Running {
     /// The issues, work items and pull requests a shell command looked up or made with `gh`
     /// or `az`.
     fn add_lookups(&self, input: Option<&Value>, output: Option<&Value>, item: &str) {
-        let Some(command) = input
-            .and_then(|input| input["command"].as_str())
-            .filter(|command| command.contains("gh ") || command.contains("az "))
-        else {
+        let Some(command) = input.and_then(|input| input["command"].as_str()) else {
             return;
         };
         let folder = &self.record.summary.folder;
@@ -1649,7 +1650,8 @@ impl Running {
             .as_ref()
             .filter(|facts| facts.folder == *folder)
             .and_then(|facts| facts.origin.as_ref());
-        let found = gh::looked_up(command, output, Path::new(folder), origin);
+        let environment = self.host.agent_environment(&self.record);
+        let found = gh::looked_up(command, output, Path::new(folder), origin, &environment);
         self.add_artifacts(found, Some(item), None);
     }
 

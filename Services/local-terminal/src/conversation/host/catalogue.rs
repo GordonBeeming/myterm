@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -57,6 +58,8 @@ struct Slot {
     running: bool,
     /// A refresh that found no room, so the next request for this has to make it.
     owed: bool,
+    /// Which fetch may fill it, as a forgotten one can still be at work.
+    fetch: u64,
 }
 
 impl Slot {
@@ -76,19 +79,24 @@ impl Slot {
 pub(crate) struct Catalogues {
     slots: Mutex<HashMap<Key, Slot>>,
     done: Condvar,
+    fetches: AtomicU64,
 }
 
 /// Ends a fetch, also when an adapter panics, so that its key can be asked again.
 struct Fetch {
     host: Arc<Host>,
     key: Key,
+    number: u64,
     result: Option<Catalogue>,
 }
 
 impl Drop for Fetch {
     fn drop(&mut self) {
         let mut slots = lock(&self.host.catalogues.slots);
-        if let Some(slot) = slots.get_mut(&self.key) {
+        if let Some(slot) = slots
+            .get_mut(&self.key)
+            .filter(|slot| slot.fetch == self.number)
+        {
             slot.running = false;
             slot.bytes = self.result.as_ref().map_or(0, size);
             slot.value = self.result.take().map(|result| (Instant::now(), result));
@@ -136,6 +144,12 @@ struct Subject {
 }
 
 impl Host {
+    /// What one agent listed says nothing about the one that replaces it.
+    pub(super) fn forget_catalogue(&self, conversation: &str) {
+        lock(&self.catalogues.slots).remove(&Key::Running(conversation.to_owned()));
+        self.catalogues.done.notify_all();
+    }
+
     pub(crate) fn catalogue(
         self: &Arc<Self>,
         request: protocol::CatalogueRequest,
@@ -313,9 +327,11 @@ impl Host {
                 }
                 return Ok(None);
             }
+            let number = self.catalogues.fetches.fetch_add(1, Ordering::Relaxed);
             slots.insert(
                 key.clone(),
                 Slot {
+                    fetch: number,
                     running: true,
                     ..Slot::default()
                 },
@@ -323,6 +339,7 @@ impl Host {
             let fetch = Fetch {
                 host: Arc::clone(self),
                 key: key.clone(),
+                number,
                 result: None,
             };
             // Dropping the guard of a thread that never started needs the lock.

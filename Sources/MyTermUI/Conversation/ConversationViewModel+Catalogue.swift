@@ -136,10 +136,7 @@ extension ConversationViewModel {
         defer { heldMessage = nil }
         let outcome = await withCheckedContinuation { continuation in
             heldRelease = continuation
-            Task {
-                await loadCatalogue()
-                if settledCatalogue(for: key) != nil { releaseHeld(.listed) }
-            }
+            Task { await loadCatalogue() }
         }
         switch outcome {
         case .listed:
@@ -309,7 +306,8 @@ extension ConversationViewModel {
                 let result = try await fetchCatalogue(key, refresh: refresh && attempt == 1)
                 guard key == catalogueKey else { return }
                 catalogue = result
-                guard result.state == .loading else { return }
+                // Whoever asked, a held message goes once there is an answer.
+                guard result.state == .loading else { return releaseHeld(.listed) }
                 if attempt < Self.catalogueAttempts {
                     try await Task.sleep(for: wait)
                     wait *= 2
@@ -412,7 +410,7 @@ extension ConversationViewModel {
     public func moveBrowserSelection(_ step: Int) {
         let entries = browserEntries
         guard !entries.isEmpty else { return }
-        let index = entries.firstIndex { $0.id == selectedBrowserEntry?.id } ?? 0
+        let index = entries.firstIndex { $0.id == browserSelection } ?? 0
         browserSelection = entries[(index + step + entries.count) % entries.count].id
     }
 

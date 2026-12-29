@@ -249,11 +249,13 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
     /// keeps no positions, so it cannot answer this.
     private static func codePositions(_ text: [Unicode.Scalar]) -> [Bool] {
         var code = [Bool](repeating: false, count: text.count)
-        var fence: (mark: Unicode.Scalar, length: Int, quotes: Int, column: Int)?
+        var fence: (mark: Unicode.Scalar, length: Int, quotes: Int, column: Int, indent: Int)?
         var paragraph: Range<Int>?
         var paragraphQuotes = 0
         /// Where the enclosing list item's text starts; code inside it is indented from there.
         var listColumn = 0
+        /// The list indent a quote sits at when it is inside an item, so its later lines are found.
+        var quoteIndent = 0
 
         func endParagraph() {
             defer { paragraph = nil }
@@ -292,7 +294,8 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
             defer { start = end }
             var line = MarkdownLine(text[start..<end])
             var quotes = 0
-            while quotes < (fence?.quotes ?? .max), line.takeQuoteMarker() { quotes += 1 }
+            let indent = fence?.indent ?? max(quoteIndent, listColumn)
+            while quotes < (fence?.quotes ?? .max), line.takeQuoteMarker(within: indent) { quotes += 1 }
 
             if let open = fence {
                 // Leaving the quote ends the fence with it.
@@ -306,8 +309,9 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
                     continue
                 }
                 fence = nil
-                while line.takeQuoteMarker() { quotes += 1 }
+                while line.takeQuoteMarker(within: indent) { quotes += 1 }
             }
+            if quotes == 0, !line.isBlank, line.column < quoteIndent { quoteIndent = 0 }
 
             if quotes != paragraphQuotes {
                 endParagraph()
@@ -320,9 +324,18 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
             }
             var base = line.column >= listColumn ? listColumn : 0
             var startsItem = false
+            // Lists and quotes can hold each other on one line, in either order.
             while line.column - base < 4, let column = line.takeListMarker() {
                 base = column
                 startsItem = true
+                guard line.takeQuoteMarker(within: base) else { continue }
+                endParagraph()
+                quoteIndent = base
+                repeat { quotes += 1 } while line.takeQuoteMarker(within: 0)
+                paragraphQuotes = quotes
+                listColumn = 0
+                base = 0
+                startsItem = false
             }
             if startsItem {
                 endParagraph()
@@ -340,7 +353,7 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
                 let length = line.rest.prefix { $0 == mark }.count
                 if length >= 3, mark == "~" || !line.rest.dropFirst(length).contains("`") {
                     endParagraph()
-                    fence = (mark, length, quotes, line.column)
+                    fence = (mark, length, quotes, line.column, quoteIndent)
                     for position in start..<end { code[position] = true }
                     continue
                 }
@@ -376,8 +389,9 @@ private struct MarkdownLine {
         }
     }
 
-    mutating func takeQuoteMarker() -> Bool {
-        guard rest.first == ">", column < 4 else { return false }
+    /// `indent` is where the enclosing list item's text starts; four past it is code.
+    mutating func takeQuoteMarker(within indent: Int) -> Bool {
+        guard rest.first == ">", column < indent + 4 else { return false }
         rest = rest.dropFirst()
         // One space belongs to the marker; indentation inside the quote is counted from after it.
         if rest.first == " " { rest = rest.dropFirst() }

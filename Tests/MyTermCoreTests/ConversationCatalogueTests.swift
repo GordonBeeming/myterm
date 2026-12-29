@@ -231,6 +231,15 @@ final class ConversationUnifiedTriggerTests: XCTestCase {
         XCTAssertEqual(sent("- item\n\n    /ping"), "- item\n\n    $ping")
     }
 
+    func testAQuoteInsideAListItemKeepsItsFence() {
+        for text in ["- > ~~~\n  > /ping\n  > ~~~", "1. > ```\n   > /ping", "- a\n  - > ~~~\n    > /ping",
+                     "> - > ~~~\n>   > /ping", "- > ~~~\n\n  > ~~~\n  > /ping", "- >     /ping"] {
+            XCTAssertEqual(sent(text), text)
+        }
+        XCTAssertEqual(sent("- > ~~~\n  > x\n  > ~~~\n  > /ping"), "- > ~~~\n  > x\n  > ~~~\n  > $ping")
+        XCTAssertEqual(sent("- > ~~~\n- /ping"), "- > ~~~\n- $ping")
+    }
+
     func testAnEscapedBacktickOpensNothing() {
         XCTAssertEqual(sent(#"\` ` /ping `"#), #"\` ` /ping `"#)
         XCTAssertEqual(sent(#"\`` /ping `"#), #"\`` /ping `"#)

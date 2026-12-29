@@ -151,11 +151,21 @@ impl Protocol {
         self.catalogue
             .as_ref()
             // An answer that never comes leaves the list there was.
-            .filter(|_| {
-                self.refreshing
-                    .as_ref()
-                    .is_none_or(|(_, until)| Instant::now() >= *until)
-            })
+            .filter(|_| !self.awaiting_catalogue())
+    }
+
+    /// The first request to a process. Its answer carries the commands.
+    pub fn initialize(&mut self, within: Duration) -> Value {
+        let (id, line) = self.control(json!({"subtype": "initialize"}));
+        self.refreshing = Some((id, Instant::now() + within));
+        line
+    }
+
+    /// Whether a list is on its way and not yet overdue.
+    pub fn awaiting_catalogue(&self) -> bool {
+        self.refreshing
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() < *until)
     }
 
     /// Asks for the commands as they are now. A second `initialize` alone repeats the list

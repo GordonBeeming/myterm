@@ -205,6 +205,7 @@ struct ConversationComposer: View {
             }
         } else {
             TextEditor(text: $model.draft)
+                .onChange(of: model.draft) { model.forgetCaret() }
         }
     }
     #endif

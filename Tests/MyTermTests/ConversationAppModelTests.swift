@@ -754,7 +754,7 @@ final class ConversationAppModelTests: XCTestCase {
             applicationSupportDirectory: directory,
             terminalEngine: nil,
             startsTerminalProcesses: false,
-            textFileOpenCommandRunner: { _, _, _, _ in XCTFail("There is no editor to run") },
+            textFileOpenCommandRunner: { _, _, _, _ in XCTFail("No opener may be given these") },
             textFileOpenCommandAvailabilityChecker: { _ in false },
             externalFileOpener: { defaultApp.append($0); return true },
             conversationServer: server
@@ -769,16 +769,20 @@ final class ConversationAppModelTests: XCTestCase {
         try Data("#!/bin/sh\n".utf8).write(to: script)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
 
-        // No editor command at all, then the default one with nothing to run it.
-        for template in ["", TerminalPreferences.defaultTextFileOpenCommand] {
+        let command = directory.appendingPathComponent("run.command")
+        try Data("#!/bin/sh\n".utf8).write(to: command)
+
+        // No editor command, the default one with nothing to run it, and one that would launch.
+        for template in ["", TerminalPreferences.defaultTextFileOpenCommand, "/usr/bin/open {file}"] {
             model.updateGlobalSettings {
-                $0.nativeTextFilePatterns = ["*.sh"]
+                $0.nativeTextFilePatterns = ["*.sh", "*.command"]
                 $0.textFileOpenCommand = template
             }
             model.openConversationFile(script.path, paneID: pane.paneID)
+            model.openConversationFile(command.path, paneID: pane.paneID)
         }
 
-        XCTAssertEqual(revealed, ["run.sh", "run.sh"])
+        XCTAssertEqual(revealed, Array(repeating: ["run.sh", "run.command"], count: 3).flatMap { $0 })
         XCTAssertTrue(defaultApp.isEmpty)
     }
 
@@ -817,7 +821,13 @@ final class ConversationAppModelTests: XCTestCase {
         let output = folder.appendingPathComponent("out")
         let name = "-it's $(touch ran) `touch ran`; touch ran \"q\"\n$HOME.md"
         let path = folder.appendingPathComponent(name).path
-        for placeholder in ["{file}", "'{file}'", "\"{file}\"", ""] {
+        let placeholders = [
+            "{file}", "'{file}'", "\"{file}\"", "",
+            // Inside a command substitution the quoting starts over.
+            "\"$(printf %s '{file}')\"", "\"$(printf %s \"{file}\")\"", "\"$(printf %s {file})\"",
+            "\"`printf %s '{file}'`\"", "\"$( (printf %s '{file}') )\"",
+        ]
+        for placeholder in placeholders {
             let finished = expectation(description: placeholder)
             let template = "/usr/bin/printf %s \(placeholder) > '\(output.path)'"
             try AppModel.runTextFileOpenCommand(
@@ -850,7 +860,7 @@ final class ConversationAppModelTests: XCTestCase {
     }
 
     func testTheReadingWidthSettingAndArtifactsWidthReachPanes() async throws {
-        let (model, _, viewModel, tab) = try await openedConversation()
+        let (model, _, viewModel, _) = try await openedConversation()
         XCTAssertFalse(viewModel.usesReadingWidth)
 
         model.setUsesConversationReadingWidth(true)
@@ -858,7 +868,9 @@ final class ConversationAppModelTests: XCTestCase {
 
         XCTAssertTrue(viewModel.usesReadingWidth)
         XCTAssertEqual(UserDefaults.standard.double(forKey: AppModel.artifactsWidthKey), 512)
-        XCTAssertTrue(model.canFindInSelectedTab, "Find must reach \(tab.id)")
+        XCTAssertFalse(model.canFindInSelectedTab, "There is no panel to search")
+        viewModel.isShowingArtifacts = true
+        XCTAssertTrue(model.canFindInSelectedTab)
     }
 
     private func openedConversation() async throws

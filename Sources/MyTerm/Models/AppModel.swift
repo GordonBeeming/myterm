@@ -1645,6 +1645,11 @@ final class AppModel {
     ) -> Bool {
         guard let settings = try? store.resolvedSettings(for: workspaceID),
               settings.matchesNativeTextFile(url) else { return false }
+        // Before the configured opener, which may itself launch what it is given.
+        if isAgentNamed, Self.runsWhenOpened(url) {
+            conversationFiles.reveal(url)
+            return true
+        }
 
         do {
             let template = settings.textFileOpenCommand.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1751,17 +1756,20 @@ final class AppModel {
     /// The template with each `{file}` replaced by `$1`, quoted for wherever it stands, or with
     /// `$1` appended when it has none. zsh never re-reads or splits what a parameter expands to.
     static func textFileOpenScript(_ template: String) -> String {
-        enum Quoting { case none, single, double }
-        var quoting = Quoting.none
+        // A command substitution is quoted on its own terms, whatever surrounds it, so the
+        // contexts nest. `plain` is unquoted shell, remembering what ends it.
+        enum Context { case plain(closer: Character?), single, double }
+        var contexts = [Context.plain(closer: nil)]
         var script = ""
         var placed = false
         var rest = Substring(template)
         while let character = rest.first {
+            let context = contexts[contexts.count - 1]
             if rest.hasPrefix("{file}") {
                 rest.removeFirst("{file}".count)
                 placed = true
-                switch quoting {
-                case .none: script += "\"${1}\""
+                switch context {
+                case .plain: script += "\"${1}\""
                 case .single: script += "'\"${1}\"'"
                 case .double: script += "${1}"
                 }
@@ -1769,13 +1777,29 @@ final class AppModel {
             }
             rest.removeFirst()
             script.append(character)
-            switch (quoting, character) {
-            case (.none, "\\"), (.double, "\\"):
-                if let escaped = rest.popFirst() { script.append(escaped) }
-            case (.none, "'"): quoting = .single
-            case (.none, "\""): quoting = .double
-            case (.single, "'"), (.double, "\""): quoting = .none
-            default: break
+            switch context {
+            case .single:
+                if character == "'" { contexts.removeLast() }
+                continue
+            case .plain(let closer):
+                if character == closer { contexts.removeLast(); continue }
+                switch character {
+                case "'": contexts.append(.single)
+                case "\"": contexts.append(.double)
+                case "(": contexts.append(.plain(closer: ")"))
+                default: break
+                }
+            case .double:
+                if character == "\"" { contexts.removeLast(); continue }
+                if character == "$", rest.first == "(" {
+                    script.append(rest.removeFirst())
+                    contexts.append(.plain(closer: ")"))
+                }
+            }
+            if character == "`" {
+                contexts.append(.plain(closer: "`"))
+            } else if character == "\\", let escaped = rest.popFirst() {
+                script.append(escaped)
             }
         }
         return placed ? script : "\(script) \"${1}\""

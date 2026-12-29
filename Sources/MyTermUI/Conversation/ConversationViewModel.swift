@@ -155,6 +155,9 @@ public final class ConversationViewModel {
     public var caret: Int? {
         didSet { if caret != oldValue { composerCaretMoved() } }
     }
+    /// For a field that cannot say where its cursor is: after an edit, a position set by an earlier
+    /// insertion no longer means anything.
+    func forgetCaret() { caret = nil }
     /// The cursor position the composer has to move to, after something was inserted.
     public internal(set) var caretRequest: ConversationCaretRequest?
 

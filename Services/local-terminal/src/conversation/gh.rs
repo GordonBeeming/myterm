@@ -2,6 +2,7 @@
 //! and what it printed. Nothing is ever run.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::artifacts::{self, Found, Origin, LIMIT};
@@ -49,8 +50,20 @@ const VALUE_FLAGS: &[&str] = &[
     "--author-email",
 ];
 
+/// What a command follows: the line itself, `&&`, `||` or a `|`, which changes nothing about
+/// whether it runs.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Join {
+    #[default]
+    Then,
+    And,
+    Or,
+    Pipe,
+}
+
 #[derive(Default)]
 struct Segment {
+    joined: Join,
     words: Vec<String>,
     /// Inside `$(…)`, so what it prints goes into the command and not into the output.
     captured: bool,
@@ -68,6 +81,7 @@ pub fn looked_up(
     output: Option<&Value>,
     folder: &Path,
     origin: Option<&Origin>,
+    environment: &BTreeMap<String, String>,
 ) -> Vec<Found> {
     if command.len() > COMMAND_LIMIT {
         return Vec::new();
@@ -75,19 +89,28 @@ pub fn looked_up(
     let (segments, either) = Lexer::new(command).segments();
     let (mut named, mut guessed) = (Vec::new(), Vec::new());
     let (mut ran, mut printers, mut elsewhere) = (false, 0, false);
-    for segment in &segments {
+    // What `gh` reads that decides which repository and host a number is on.
+    let mut exported = environment.get("GH_REPO").map(String::as_str);
+    let mut host = environment.get("GH_HOST").map(String::as_str);
+    let mut unknown_repository = false;
+    for (segment, unsure) in segments.iter().zip(unsure(&segments)) {
         let mut words = segment.words.iter().map(String::as_str).peekable();
-        let mut repository = None;
+        let (mut repository, mut inline_host) = (None, None);
         while let Some(&word) = words.peek() {
             let Some((name, value)) = assignment(word) else {
                 break;
             };
-            if name == "GH_REPO" {
-                repository = Some(value);
+            match name {
+                "GH_REPO" => repository = Some(value),
+                "GH_HOST" => inline_host = Some(value),
+                _ => {}
             }
             words.next();
         }
         let Some(program) = words.next() else {
+            // A shell variable, which reaches `gh` only if the name was already exported.
+            unknown_repository |= repository.is_some();
+            host = inline_host.map(|_| "").or(host);
             continue;
         };
         // What can have written some of the output.
@@ -97,9 +120,31 @@ pub fn looked_up(
         if ["cd", "pushd"].contains(&program) {
             elsewhere |= !arguments.first().is_some_and(|to| within(to, folder));
         }
+        if ["export", "unset"].contains(&program) {
+            for argument in &arguments {
+                let (name, value) = match assignment(argument) {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (*argument, None),
+                };
+                // Only a certain `export NAME=value` or `unset NAME` says what it holds now.
+                let known = !unsure && (program == "unset" || value.is_some());
+                let value = value.filter(|_| known && program == "export");
+                match name {
+                    "GH_REPO" => {
+                        exported = value;
+                        unknown_repository = !known;
+                    }
+                    "GH_HOST" => host = if known { value } else { Some("") },
+                    _ => {}
+                }
+            }
+        }
         let origin = origin.filter(|_| !elsewhere);
         if let Some(call) = az::invocation(program, &arguments, origin) {
             ran = true;
+            if unsure {
+                continue;
+            }
             for argument in &arguments {
                 urls_in(argument, &mut named);
             }
@@ -108,14 +153,25 @@ pub fn looked_up(
         }
         if let Some(call) = invocation(program, &arguments) {
             ran = true;
+            // It may not have run at all, so it says nothing about what was looked up.
+            if unsure {
+                continue;
+            }
             for argument in &arguments {
                 urls_in(argument, &mut named);
             }
-            let repository = match call.repository.or(repository) {
+            let foreign = inline_host
+                .or(host)
+                .is_some_and(|host| !host.eq_ignore_ascii_case("github.com"));
+            let repository = match call.repository.or(repository).or(exported) {
+                // `owner/repo` alone is on whatever host `gh` was pointed at.
+                Some(spelled) if foreign && artifacts::is_repository(spelled) => None,
                 // Another host's repository is not one on GitHub, nor is it the origin.
                 Some(spelled) => repository_of(spelled),
                 None => match origin {
-                    Some(Origin::GitHub(repository)) => Some(repository.clone()),
+                    Some(Origin::GitHub(repository)) if !foreign && !unknown_repository => {
+                        Some(repository.clone())
+                    }
                     _ => None,
                 },
             };
@@ -145,6 +201,51 @@ pub fn looked_up(
     named.append(&mut guessed);
     named.truncate(LIMIT);
     named
+}
+
+/// Whether each segment may have been skipped although the line succeeded.
+fn unsure(segments: &[Segment]) -> Vec<bool> {
+    let mut unsure: Vec<bool> = segments.iter().map(|s| s.joined == Join::Or).collect();
+    // The and-or lists of the line, leaving out what substitutions ran.
+    let mut lists: Vec<Vec<usize>> = Vec::new();
+    for (at, segment) in segments.iter().enumerate() {
+        if segment.captured {
+            continue;
+        }
+        match lists.last_mut().filter(|_| segment.joined != Join::Then) {
+            Some(list) => list.push(at),
+            None => lists.push(vec![at]),
+        }
+    }
+    let count = lists.len();
+    for (index, list) in lists.iter().enumerate() {
+        let either = list.iter().any(|&at| segments[at].joined == Join::Or);
+        let mut skippable = false;
+        for &at in list {
+            // The last list of a line that succeeded ran every `&&` in it, others may not have.
+            skippable |= segments[at].joined == Join::And && (either || index + 1 < count);
+            unsure[at] |= skippable;
+        }
+    }
+    // Loops and branches run their bodies some number of times, which may be none.
+    let mut blocks = Vec::new();
+    for (at, segment) in segments.iter().enumerate() {
+        let first = segment
+            .words
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default();
+        match first {
+            "if" | "while" | "until" | "for" | "case" => blocks.push(true),
+            "{" => blocks.push(unsure[at]),
+            "}" | "fi" | "done" | "esac" => {
+                blocks.pop();
+            }
+            _ => {}
+        }
+        unsure[at] |= blocks.contains(&true);
+    }
+    unsure
 }
 
 /// What a create that ends the line made. The line succeeded, so the create did, and the last
@@ -237,7 +338,7 @@ fn call_in(words: &[String]) -> Option<Cli> {
 }
 
 fn urls_in(text: &str, found: &mut Vec<Found>) {
-    for token in text.split(|c: char| c.is_whitespace() || "\"'<>|`[]()".contains(c)) {
+    for token in text.split(|c: char| c.is_whitespace() || "\"'<>|`[]".contains(c)) {
         if found.len() >= LIMIT {
             return;
         }
@@ -379,6 +480,10 @@ struct Lexer {
     done: Vec<Segment>,
     /// An `||` somewhere, so the line can succeed without its last command.
     either: bool,
+    /// What joins the next command to the one before it.
+    join: Join,
+    /// For each open group, whether it may be skipped as a whole.
+    groups: Vec<bool>,
 }
 
 impl Lexer {
@@ -388,6 +493,8 @@ impl Lexer {
             at: 0,
             done: Vec::new(),
             either: false,
+            join: Join::Then,
+            groups: Vec::new(),
         }
     }
 
@@ -474,20 +581,29 @@ impl Lexer {
                     if self.peek() == Some(c) {
                         self.at += 1;
                         self.either |= c == '|';
-                    } else if let Some(last) = self.done.last_mut() {
-                        last.detached = true;
+                        self.join = if c == '|' { Join::Or } else { Join::And };
+                    } else {
+                        if let Some(last) = self.done.last_mut() {
+                            last.detached = true;
+                        }
+                        // A pipeline runs or not as one; `&` ends the list.
+                        self.join = if c == '|' { Join::Pipe } else { Join::Then };
                     }
                 }
                 '(' => {
                     self.end(&mut command, &mut word, depth);
                     open += 1;
+                    self.groups.push(self.join != Join::Then);
                 }
                 ')' => {
                     self.end(&mut command, &mut word, depth);
                     if open == 0 && depth > 0 {
                         return;
                     }
-                    open = open.saturating_sub(1);
+                    if open > 0 {
+                        open -= 1;
+                        self.groups.pop();
+                    }
                 }
                 c => word.get_or_insert_default().push(c),
             }
@@ -500,7 +616,13 @@ impl Lexer {
         let redirected = std::mem::take(&mut command.redirected);
         let words = std::mem::take(&mut command.words);
         if !words.is_empty() {
+            let join = std::mem::replace(&mut self.join, Join::Then);
             self.done.push(Segment {
+                joined: if self.groups.contains(&true) {
+                    Join::Or
+                } else {
+                    join
+                },
                 words,
                 captured: depth > 0,
                 redirected,
@@ -535,7 +657,12 @@ impl Lexer {
         if depth >= DEPTH_LIMIT {
             self.at = self.text.len();
         } else {
+            // The command around it is still waiting for its own join.
+            let join = std::mem::replace(&mut self.join, Join::Then);
+            self.groups.push(matches!(join, Join::And | Join::Or));
             self.list(depth + 1);
+            self.groups.pop();
+            self.join = join;
         }
         word.extend(&self.text[from..self.at]);
     }
@@ -572,15 +699,84 @@ mod tests {
 
     fn found_in(command: &str, output: &str, origin: Option<&Origin>) -> Vec<String> {
         let folder = Path::new("/work/client-a/app");
-        looked_up(command, Some(&output.into()), folder, origin)
-            .into_iter()
-            .map(|found| found.url)
-            .collect()
+        looked_up(
+            command,
+            Some(&output.into()),
+            folder,
+            origin,
+            &BTreeMap::new(),
+        )
+        .into_iter()
+        .map(|found| found.url)
+        .collect()
     }
 
     const ISSUE: &str = "https://github.com/client-a/app/issues/317";
     const PULL: &str = "https://github.com/client-a/app/pull/7";
     const NAMED: &str = "gh issue view 317 -R client-a/app";
+
+    fn origin() -> Origin {
+        Origin::GitHub("client-a/app".into())
+    }
+
+    #[test]
+    fn what_may_have_been_skipped_is_not_a_lookup() {
+        for command in [
+            format!("true || {NAMED}"),
+            format!("true || (echo; {NAMED})"),
+            format!("true || echo $({NAMED})"),
+            format!("test -f x || true && {NAMED}"),
+            format!("false && {NAMED}; true"),
+            format!("false && echo | {NAMED}\ntrue"),
+            format!("true || {{ :; {NAMED}; }}"),
+            format!("if false\nthen\n {NAMED}\nfi"),
+            format!("for x in; do\n {NAMED}\ndone"),
+        ] {
+            assert!(found(&command, "").is_empty(), "{command}");
+        }
+        for command in [
+            format!("{NAMED} || true"),
+            format!("cd /work && {NAMED}"),
+            format!("echo; cd /work && {NAMED} | head"),
+            format!("a || b; {NAMED}"),
+            format!("if true; then echo; fi; {NAMED}"),
+        ] {
+            assert_eq!(found(&command, ""), [ISSUE], "{command}");
+        }
+    }
+
+    #[test]
+    fn an_exported_repository_or_host_decides_what_a_number_means() {
+        let origin = origin();
+        let asked = |command: &str| found_in(command, "", Some(&origin));
+        const OTHER: &str = "https://github.com/client-b/app/issues/317";
+        for command in [
+            "export GH_REPO=client-b/app; gh issue view 317",
+            "export GH_REPO=client-b/app\necho; gh issue view 317",
+        ] {
+            assert_eq!(asked(command), [OTHER], "{command}");
+        }
+        for command in [
+            "export GH_REPO=client-b/app; unset GH_REPO; gh issue view 317",
+            "GH_HOST=github.com gh issue view 317",
+            "gh issue view 317 -R github.com/client-a/app",
+        ] {
+            assert_eq!(asked(command), [ISSUE], "{command}");
+        }
+        for command in [
+            "GH_REPO=client-b/app; gh issue view 317",
+            "export GH_REPO; gh issue view 317",
+            "true || export GH_REPO=client-b/app; gh issue view 317",
+            "GH_HOST=ghe.client-a.test gh issue view 317 -R client-a/app",
+            "GH_HOST=ghe.client-a.test gh issue view 317",
+            "export GH_HOST=ghe.client-a.test; gh issue view 317 -R client-a/app",
+        ] {
+            assert!(asked(command).is_empty(), "{command}");
+        }
+        let environment = BTreeMap::from([("GH_HOST".into(), "ghe.client-a.test".into())]);
+        let folder = Path::new("/work/client-a/app");
+        assert!(looked_up(NAMED, None, folder, Some(&origin), &environment).is_empty());
+    }
 
     #[test]
     fn a_number_means_the_named_repository() {

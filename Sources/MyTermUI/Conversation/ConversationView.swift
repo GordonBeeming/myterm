@@ -198,6 +198,15 @@ struct ConversationStateLineView: View {
     @State private var fullWidth: CGFloat = 0
 
     var body: some View {
+        HStack(alignment: isExpanded ? .firstTextBaseline : .center, spacing: Theme.Spacing.sm) {
+            words
+            // Outside the words, whose spoken label stands for everything inside them.
+            timer
+            if isExpanded { Spacer(minLength: 0) }
+        }
+    }
+
+    @ViewBuilder private var words: some View {
         if model.canToggleStateLine {
             Button { model.toggleStateLine() } label: { row.contentShape(Rectangle()) }
                 .buttonStyle(.plain)
@@ -210,6 +219,16 @@ struct ConversationStateLineView: View {
             row
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(model.stateLineText ?? "")
+        }
+    }
+
+    @ViewBuilder private var timer: some View {
+        if case .state(let state) = model.stateLine, state.kind == .working, let workingSince = model.workingSince {
+            Text(workingSince, style: .timer)
+                .conversationFont(ConversationMetrics.small, mono: true)
+                .foregroundStyle(Theme.textTertiary)
+                .lineLimit(1)
+                .fixedSize()
         }
     }
 
@@ -226,15 +245,7 @@ struct ConversationStateLineView: View {
                 if let detail = parts.detail {
                     detailText(parts.title == nil ? detail : "· \(detail)", color: color(line))
                 }
-                if case .state(let state) = line, state.kind == .working, let workingSince = model.workingSince {
-                    Text(workingSince, style: .timer)
-                        .conversationFont(ConversationMetrics.small, mono: true)
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
             }
-            if isExpanded { Spacer(minLength: 0) }
         }
         .conversationFont(ConversationMetrics.small)
         .frame(minHeight: ConversationMetrics.target)

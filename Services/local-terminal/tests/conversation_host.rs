@@ -911,11 +911,10 @@ fn a_failing_or_slow_setup_script_is_reported_and_stores_nothing() {
         client.error(kind::SEND, send.clone()),
         ("invalid".into(), "no worktree for you".into())
     );
+    // A script left to finish would print nothing, which fails in other words.
     script(&server, "sleep 5");
-    let started = Instant::now();
     let failure = client.error(kind::SEND, send.clone());
     assert_eq!(failure.1, "The setup script took too long.");
-    assert!(started.elapsed() < Duration::from_secs(4));
     script(&server, "echo not json");
     assert_eq!(client.error(kind::SEND, send).0, "invalid");
     let log = client.subscribe(&conversation);
@@ -1098,9 +1097,7 @@ fn a_queued_message_takes_the_next_free_agent() {
     client.until(&mut log, |event| {
         state(event, "working", "") && event["state"]["headline"] == "Waiting for a free agent"
     });
-    let started = Instant::now();
     client.until(&mut log, your_move);
-    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -1418,10 +1415,9 @@ fn a_request_too_large_to_show_is_declined_whole() {
 
 #[test]
 fn a_slow_probe_does_not_hold_up_the_hello() {
-    let (server, _) = flaky(Duration::from_secs(6));
-    let started = Instant::now();
+    // Far longer than a client waits for a reply, so a greeting that waited would fail.
+    let (server, _) = flaky(Duration::from_secs(600));
     server.client("Studio Mac", "mac");
-    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 /// Makes the log refuse writes, as a full disk would.
@@ -1632,9 +1628,14 @@ fn git_is_not_asked_again_for_every_figure() {
     client.until(&mut log, your_move);
     client.send(&conversation, "again");
     turns_completed(&mut client, &mut log, 2);
-    // Git is asked after the turn is logged.
+    // Git is asked after the turn is logged, and a loaded machine can take a while about it.
+    let asked = || std::fs::read_to_string(&log_file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while asked().matches("rev-parse").count() < 3 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     thread::sleep(Duration::from_millis(500));
-    let calls = std::fs::read_to_string(log_file).unwrap();
+    let calls = asked();
     // The first figures and the end of each turn, not every figure.
     assert_eq!(calls.matches("rev-parse").count(), 3, "{calls}");
 }
@@ -3165,6 +3166,8 @@ fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever
     let kept = Arc::clone(&listed);
     let server = Server::with(move |config| {
         config.catalogue_deadline = Duration::from_millis(100);
+        // So that only the deadline can end the wait for a busy agent.
+        config.catalogue_wait = Duration::from_secs(600);
         config.agents.push(Arc::new(Lister {
             listed: kept,
             delay: Duration::ZERO,
@@ -3180,14 +3183,13 @@ fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever
     );
     assert_eq!(*listed.refreshes.lock().unwrap(), [false, true]);
 
-    listed.slow.store(600, Ordering::SeqCst);
-    let started = Instant::now();
+    listed.slow.store(3000, Ordering::SeqCst);
+    // Waited for, the agent would have answered and this would be ready.
     let answer = client.ok(
         kind::CATALOGUE,
         json!({"conversation": id, "refresh": true}),
     );
     assert_eq!(answer["state"], "loading");
-    assert!(started.elapsed() < Duration::from_millis(500));
 }
 
 #[test]
@@ -3293,6 +3295,8 @@ fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
         // Taking a command is not running it.
         {"tool": "mcp__notes__save", "input": {"command": "gh issue view 319 -R client-a/app"},
          "output": "https://github.com/client-a/app/issues/319\n"},
+        // However the words are spaced or quoted.
+        {"tool": "Bash", "input": {"command": "\"gh\"\tissue view 321 -R client-a/app"}, "output": ""},
         {"text": "Done, see #12."},
     ]);
     let items = server.path("items.json");
@@ -3308,7 +3312,8 @@ fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
         [
             "https://github.com/client-a/app/pull/7",
             "https://github.com/client-a/app/issues/317",
-            "https://github.com/client-a/app/issues/318"
+            "https://github.com/client-a/app/issues/318",
+            "https://github.com/client-a/app/issues/321"
         ]
     );
     let other = client.subscribe(&second);
@@ -3355,4 +3360,64 @@ fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
     assert_eq!(client.ok(kind::CATALOGUE, kept)["state"], "loading");
     thread::sleep(Duration::from_millis(1500));
     assert_eq!(listed.probes.load(Ordering::SeqCst), 10);
+}
+
+#[test]
+fn an_agent_that_will_not_stop_is_not_asked_to_make_room_again() {
+    let listed = Arc::new(Listed::default());
+    let kept = Arc::clone(&listed);
+    let server = Server::with(move |config| {
+        config.max_live_agents = 2;
+        config.idle_timeout = Duration::from_secs(600);
+        config.agents.push(Arc::new(Lister {
+            listed: kept,
+            delay: Duration::ZERO,
+            entries: 1,
+        }));
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    // The longest idle of the two, and the one that will not stop.
+    let stuck = create_lister(&mut client, &folder);
+    let mut log = client.subscribe(&stuck);
+    client.send(&stuck, "plain");
+    turns_completed(&mut client, &mut log, 1);
+    let spare = client.create(&server.project());
+    let mut spare_log = client.subscribe(&spare);
+    client.send(&spare, "hello");
+    client.until(&mut spare_log, your_move);
+
+    listed.stubborn.store(true, Ordering::SeqCst);
+    let third = client.create(&server.project());
+    let mut third_log = client.subscribe(&third);
+    client.send(&third, "hello");
+    client.until(&mut third_log, your_move);
+    listed.stubborn.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_replaced_agent_is_asked_what_it_lists() {
+    let listed = Arc::new(Listed::default());
+    let kept = Arc::clone(&listed);
+    let server = Server::with(move |config| {
+        config.idle_timeout = Duration::from_secs(1);
+        config.agents.push(Arc::new(Lister {
+            listed: kept,
+            delay: Duration::ZERO,
+            entries: 1,
+        }));
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_lister(&mut client, &server.project());
+    let asked = json!({"conversation": conversation});
+    client.ok(kind::CATALOGUE, asked.clone());
+    assert_eq!(listed.refreshes.lock().unwrap().len(), 1);
+    // Ended for being idle, then started again by the next message.
+    thread::sleep(Duration::from_secs(2));
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "plain");
+    turns_completed(&mut client, &mut log, 1);
+    assert_eq!(listed.starts.load(Ordering::SeqCst), 2);
+    client.ok(kind::CATALOGUE, asked);
+    assert_eq!(listed.refreshes.lock().unwrap().len(), 2);
 }

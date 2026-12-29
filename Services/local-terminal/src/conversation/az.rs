@@ -155,10 +155,16 @@ mod tests {
 
     fn found(command: &str, output: &str) -> Vec<String> {
         let folder = Path::new("/work");
-        looked_up(command, Some(&output.into()), folder, None)
-            .into_iter()
-            .map(|found| found.url)
-            .collect()
+        looked_up(
+            command,
+            Some(&output.into()),
+            folder,
+            None,
+            &Default::default(),
+        )
+        .into_iter()
+        .map(|found| found.url)
+        .collect()
     }
 
     #[test]
@@ -194,10 +200,16 @@ mod tests {
         let origin =
             artifacts::remote_origin("git@ssh.dev.azure.com:v3/client-a/App%20Project/app");
         let urls = |command: &str| {
-            looked_up(command, None, Path::new("/work"), origin.as_ref())
-                .into_iter()
-                .map(|found| found.url)
-                .collect::<Vec<_>>()
+            looked_up(
+                command,
+                None,
+                Path::new("/work"),
+                origin.as_ref(),
+                &Default::default(),
+            )
+            .into_iter()
+            .map(|found| found.url)
+            .collect::<Vec<_>>()
         };
         assert_eq!(urls("az boards work-item show --id 5"), [WORK]);
         assert_eq!(urls("az repos pr show --id 7"), [PULL]);

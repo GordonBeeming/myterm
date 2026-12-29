@@ -509,7 +509,7 @@ impl Claude {
         .map_err(|error| Failure::internal(format!("Claude could not be watched: {error}")))?;
         lock(&process.shared.protocol).launched(mode(self.options.permissions));
         // Asks what this account offers. The answer is read whenever it comes.
-        let (_, hello) = lock(&process.shared.protocol).control(json!({"subtype": "initialize"}));
+        let hello = lock(&process.shared.protocol).initialize(process.ending.reply);
         // Kept before the write, so that a failure leaves it where it can still be stopped.
         self.process.insert(process).write(&[hello])?;
         self.restart = false;
@@ -536,18 +536,20 @@ impl Agent for Claude {
             return Catalogue::unavailable(NO_CATALOGUE);
         };
         let mut protocol = lock(&process.shared.protocol);
-        // Not while the list is still on its way, which would only ask twice.
-        if refresh && protocol.catalogue().is_some() {
+        // Not while a list is on its way, which would only ask twice. With none stored and
+        // none coming, asking again is the only way out.
+        if refresh && !protocol.awaiting_catalogue() {
             let lines = protocol.refresh_catalogue(process.ending.reply);
             if let Err(failure) = process.write(&lines) {
                 protocol.abandon_refresh();
                 return Catalogue::unavailable(failure.message);
             }
         }
-        protocol
-            .catalogue()
-            .cloned()
-            .unwrap_or_else(Catalogue::loading)
+        match protocol.catalogue() {
+            Some(catalogue) => catalogue.clone(),
+            None if protocol.awaiting_catalogue() => Catalogue::loading(),
+            None => Catalogue::unavailable(NO_CATALOGUE),
+        }
     }
 
     fn send(&mut self, text: &str) -> Result<(), Failure> {
@@ -789,8 +791,19 @@ mod tests {
             .unwrap();
     }
 
+    /// Longer than the host gives, so that a loaded machine is not read as a failure.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
     fn end(group: libc::pid_t) -> io::Result<()> {
-        end_group(|| signal_group(group), GROUP_TIMEOUT)
+        end_group(|| signal_group(group), PATIENCE)
+    }
+
+    fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !holds() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn errno(outcome: io::Result<()>) -> Option<i32> {
@@ -804,8 +817,9 @@ mod tests {
         let group = child.id() as libc::pid_t;
         settled(&mut child);
         // The output closes a moment before the process has finished exiting.
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(errno(signal_group(group)), Some(libc::EPERM));
+        eventually("the group never refused", || {
+            errno(signal_group(group)) == Some(libc::EPERM)
+        });
         let collector = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
             child.wait().unwrap();
@@ -835,7 +849,10 @@ mod tests {
         end(child.id() as libc::pid_t).unwrap();
         let pid: libc::pid_t = pid.trim().parse().unwrap();
         // SAFETY: signal 0 only asks whether the process exists.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        eventually(
+            "it was left running",
+            || unsafe { libc::kill(pid, 0) } == -1,
+        );
     }
 
     /// The host's own order: the running group is killed, its leader collected, and the
@@ -1023,39 +1040,59 @@ mod tests {
         assert!(claude.process.is_none());
     }
 
-    #[test]
-    fn a_refresh_that_is_never_answered_gives_way_to_the_next() {
-        let root = tempfile::tempdir().unwrap();
-        let mut claude = sleeping(root.path(), signal_group);
+    /// A stand-in that answers its first request with `first` and only records the rest.
+    fn answering_once(root: &Path, first: &str, reply: Duration) -> Claude {
+        let mut claude = sleeping(root, signal_group);
+        claude.ending.reply = reply;
         std::fs::write(
-            root.path().join("claude"),
-            "#!/bin/sh\nread line\necho '{\"type\":\"control_response\",\"response\":\
-             {\"subtype\":\"success\",\"request_id\":\"myterm-1\",\"response\":\
-             {\"commands\":[{\"name\":\"ping\"}]}}}'\nexec cat > said\n",
+            root.join("claude"),
+            format!("#!/bin/sh\nread line\necho '{first}'\nexec cat > said\n"),
         )
         .unwrap();
         claude.launch().unwrap();
-        let listed = |claude: &Claude, refresh| claude.catalogue(refresh).entries.len();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while listed(&claude, false) == 0 {
-            assert!(Instant::now() < deadline, "no list");
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(listed(&claude, true), 0);
+        claude
+    }
+
+    fn asked_again(root: &Path, times: usize) {
+        eventually("it was not asked", || {
+            let said = std::fs::read_to_string(root.join("said")).unwrap_or_default();
+            said.matches("reload_skills").count() >= times
+        });
+    }
+
+    #[test]
+    fn a_refresh_that_is_never_answered_gives_way_to_the_next() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = answering_once(
+            root.path(),
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"myterm-1","response":{"commands":[{"name":"ping"}]}}}"#,
+            Duration::from_secs(1),
+        );
+        eventually("no list", || claude.catalogue(false).entries.len() == 1);
+        assert!(claude.catalogue(true).entries.is_empty());
+        asked_again(root.path(), 1);
         // What was listed before comes back once the answer is overdue.
-        thread::sleep(Duration::from_millis(150));
-        assert_eq!(listed(&claude, false), 1);
-        // And it can be asked for again.
-        assert_eq!(listed(&claude, true), 0);
-        let asked = || {
-            let said = std::fs::read_to_string(root.path().join("said")).unwrap_or_default();
-            said.matches("reload_skills").count()
-        };
-        while asked() < 2 {
-            assert!(Instant::now() < deadline, "it was not asked twice");
-            thread::sleep(Duration::from_millis(10));
-        }
-        claude.stop().unwrap();
+        eventually("the list never came back", || {
+            claude.catalogue(false).entries.len() == 1
+        });
+        claude.catalogue(true);
+        asked_again(root.path(), 2);
+    }
+
+    #[test]
+    fn a_first_list_that_was_refused_can_be_asked_for_again() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = answering_once(
+            root.path(),
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"myterm-1","error":"no"}}"#,
+            Duration::from_secs(30),
+        );
+        // Not left loading: it says there is none, so that asking again is offered.
+        eventually("still loading", || {
+            claude.catalogue(false).message.as_deref() == Some(NO_CATALOGUE)
+        });
+        assert_eq!(claude.catalogue(true).message, None);
+        asked_again(root.path(), 1);
     }
 
     #[test]
@@ -1068,6 +1105,9 @@ mod tests {
             .parse()
             .unwrap();
         // SAFETY: signal 0 only asks whether the process exists.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        eventually(
+            "it was left running",
+            || unsafe { libc::kill(pid, 0) } == -1,
+        );
     }
 }
