@@ -1,5 +1,5 @@
 use crate::direct::DirectListener;
-use crate::frontend;
+use crate::frontend::{self, Conversations};
 use crate::relay_ingress::RelayIngress;
 use crate::restart::{self, Exit, FrontendRestart, PreviousOwner, ServiceRestarter};
 use crate::server::Server;
@@ -319,6 +319,7 @@ pub fn run_frontend(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_frontend_with_relay(
     path: &Path,
@@ -327,6 +328,31 @@ pub fn run_frontend_with_relay(
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
     direct: Option<DirectListener>,
     relay: Option<RelayIngress>,
+    restart: FrontendRestart,
+    stopping: impl Fn() -> bool,
+) -> io::Result<Exit> {
+    run_frontend_with_conversations(
+        path,
+        start_owner,
+        authenticate_owner,
+        authenticate_client,
+        direct,
+        relay,
+        None,
+        restart,
+        stopping,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_frontend_with_conversations(
+    path: &Path,
+    start_owner: Option<impl FnOnce() -> io::Result<()>>,
+    authenticate_owner: impl FnMut(&UnixStream) -> io::Result<()>,
+    authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
+    direct: Option<DirectListener>,
+    relay: Option<RelayIngress>,
+    conversations: Option<Conversations>,
     restart: FrontendRestart,
     stopping: impl Fn() -> bool,
 ) -> io::Result<Exit> {
@@ -361,6 +387,7 @@ pub fn run_frontend_with_relay(
         authenticate_client,
         direct,
         relay,
+        conversations,
         || restart.owner_restarted(&owner_path, owner_pid),
         stopping,
     )

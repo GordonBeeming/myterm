@@ -1,0 +1,530 @@
+//! The socket clients talk to.
+
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::{self, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::events::Author;
+use super::fanout::Outbox;
+use super::folders;
+use super::host::{Change, Command, Host, Reply};
+use super::protocol::{self, kind, ErrorCode, Failure};
+use super::store::Request;
+use super::util::lock;
+
+const MAX_CONNECTIONS: usize = 256;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const NAME_LIMIT: usize = 200;
+
+/// Who is on the other end of an accepted socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerKind {
+    /// A program speaking for itself, such as the app on this computer.
+    LocalClient,
+    /// This server's frontend, forwarding a client it has authenticated.
+    Frontend,
+}
+
+/// The client a frontend says it is forwarding.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Vouched {
+    #[serde(default)]
+    id: String,
+    client_id: String,
+    name: Option<String>,
+    kind: Option<String>,
+}
+
+fn vouched_client(payload: &[u8]) -> Option<Vouched> {
+    let vouched: Vouched = serde_json::from_slice(payload).ok()?;
+    let id = &vouched.client_id;
+    (id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(vouched)
+}
+
+/// Serves `listener` until `stopping` is true or nothing needs the host, then stops every agent. A peer that is not this
+/// server's frontend must pass `authenticate`.
+pub fn serve(
+    host: Arc<Host>,
+    listener: UnixListener,
+    authenticate: impl Fn(&UnixStream) -> io::Result<()>,
+    stopping: impl Fn() -> bool,
+) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut checked = Instant::now();
+    while !stopping() {
+        if checked.elapsed() >= host.config.retire_interval {
+            checked = Instant::now();
+            if open.load(Ordering::Relaxed) == 0 && host.may_retire() {
+                break;
+            }
+            // Clients reconnect to the new build, so this does not wait for them to leave.
+            if host.leave_for_new_build() {
+                break;
+            }
+        }
+        let mut waiting = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialised descriptor, matching the count.
+        if unsafe { libc::poll(&mut waiting, 1, 100) } <= 0 {
+            continue;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
+                eprintln!("Could not accept a conversation client: {error}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+            eprintln!("Refused a conversation client: too many are connected.");
+            continue;
+        }
+        let peer = if (host.config.is_frontend)(&stream) {
+            PeerKind::Frontend
+        } else if let Err(error) = authenticate(&stream) {
+            eprintln!("Rejected a conversation client: {error}");
+            continue;
+        } else {
+            PeerKind::LocalClient
+        };
+        if let Err(error) = start(&host, stream, peer, &open) {
+            eprintln!("Could not serve a conversation client: {error}");
+        }
+    }
+    host.shutdown();
+    Ok(())
+}
+
+fn start(
+    host: &Arc<Host>,
+    stream: UnixStream,
+    peer: PeerKind,
+    open: &Arc<AtomicUsize>,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let outbox = Arc::new(Outbox::default());
+    // Dropped on every way out, including a thread that never starts.
+    let slot = Slot::new(Arc::clone(open), Arc::clone(&outbox));
+    let mut writer = stream.try_clone()?;
+    let queued = Arc::clone(&outbox);
+    thread::Builder::new()
+        .name("conversation-write".into())
+        .spawn(move || {
+            while let Some(frames) = queued.next() {
+                if writer.write_all(&frames).is_err() {
+                    break;
+                }
+            }
+            // Ends the reader too. A peer that has already gone makes this fail harmlessly.
+            let _ = writer.shutdown(Shutdown::Both);
+        })?;
+    let host = Arc::clone(host);
+    thread::Builder::new()
+        .name("conversation-read".into())
+        .spawn(move || {
+            let _slot = slot;
+            let id = lock(&host.core).hub.join(Arc::clone(&outbox));
+            let mut connection = Connection {
+                host,
+                outbox,
+                peer,
+                id,
+                vouched: None,
+                client: None,
+                background: Arc::default(),
+            };
+            if let Err(error) = connection.read(stream) {
+                eprintln!("Closed a conversation client: {error}");
+            }
+            lock(&connection.host.core).hub.leave(connection.id);
+        })?;
+    Ok(())
+}
+
+/// The identity of a request: who sent it, under what id, asking exactly what.
+fn accepted(author: &Author, frame: u8, id: &str, body: &Value) -> Request {
+    let mut asked = body.clone();
+    if let Some(fields) = asked.as_object_mut() {
+        fields.remove("id");
+    }
+    let digest = Sha256::digest(format!("{frame}\0{asked}").as_bytes());
+    Request {
+        client: author.client_id.clone(),
+        id: id.to_owned(),
+        fingerprint: hex::encode(digest),
+    }
+}
+
+struct Connection {
+    host: Arc<Host>,
+    outbox: Arc<Outbox>,
+    peer: PeerKind,
+    id: u64,
+    vouched: Option<Vouched>,
+    client: Option<Author>,
+    /// Requests of this client still being worked on.
+    background: Arc<AtomicUsize>,
+}
+
+/// One open connection's place in the count, and its writer's reason to keep going.
+struct Slot {
+    open: Arc<AtomicUsize>,
+    outbox: Arc<Outbox>,
+}
+
+impl Slot {
+    fn new(open: Arc<AtomicUsize>, outbox: Arc<Outbox>) -> Self {
+        open.fetch_add(1, Ordering::Relaxed);
+        Self { open, outbox }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.outbox.close();
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A place among the requests being worked on, given back when dropped.
+pub(crate) struct Work(Arc<AtomicUsize>);
+
+impl Work {
+    pub(crate) fn admit(running: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        running
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(running)))
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn body<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
+    serde_json::from_value(value).map_err(|_| Failure::invalid("The request is incomplete."))
+}
+
+impl Connection {
+    fn read(&mut self, mut stream: UnixStream) -> io::Result<()> {
+        let refused = |reason| io::Error::new(io::ErrorKind::PermissionDenied, reason);
+        let mut first = true;
+        while let Some((frame, payload)) = protocol::read_frame(&mut stream)? {
+            let first = std::mem::take(&mut first);
+            if first && self.peer == PeerKind::Frontend {
+                let vouched = (frame == kind::VOUCH)
+                    .then(|| vouched_client(&payload))
+                    .flatten()
+                    .ok_or_else(|| refused("The frontend did not say which client it forwards"))?;
+                self.outbox.reply(&vouched.id, Ok(json!({})));
+                self.vouched = Some(vouched);
+                continue;
+            }
+            if frame == kind::VOUCH {
+                return Err(refused("Only a frontend may name a client, and only first"));
+            }
+            let value: Value = serde_json::from_slice(&payload).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "A request was not JSON")
+            })?;
+            let Some(request) = value["id"].as_str().map(str::to_owned) else {
+                self.refuse("", Failure::invalid("The request has no id."));
+                continue;
+            };
+            if let Err(failure) = self.handle(frame, &request, value) {
+                self.refuse(&request, failure);
+            }
+        }
+        Ok(())
+    }
+
+    fn refuse(&self, request: &str, failure: Failure) {
+        match protocol::encode(kind::ERROR, &failure.body(request)) {
+            Ok(frames) => self.outbox.push(frames),
+            Err(failure) => eprintln!("Could not refuse a request: {}", failure.message),
+        }
+    }
+
+    fn responder(&self, request: &str) -> Reply {
+        let outbox = Arc::clone(&self.outbox);
+        let request = request.to_owned();
+        Box::new(move |result| outbox.reply(&request, result))
+    }
+
+    /// For requests that can take as long as a script or an agent start.
+    fn in_background(
+        &self,
+        request: &str,
+        work: impl FnOnce(&Arc<Host>) -> Result<Value, Failure> + Send + 'static,
+    ) -> Result<(), Failure> {
+        let busy = || {
+            Failure::new(
+                ErrorCode::Busy,
+                "The server is still working on earlier requests. Try again shortly.",
+            )
+        };
+        let config = &self.host.config;
+        let mine = Work::admit(&self.background, config.max_background_per_client);
+        let mine = mine.ok_or_else(busy)?;
+        let everyone = Work::admit(&self.host.background, config.max_background);
+        let everyone = everyone.ok_or_else(busy)?;
+        let reply = self.responder(request);
+        let host = Arc::clone(&self.host);
+        thread::Builder::new()
+            .name("conversation-request".into())
+            .spawn(move || {
+                let result = work(&host);
+                // Given back before the reply, so a client can send its next one at once.
+                drop((mine, everyone));
+                reply(result);
+            })
+            .map(|_| ())
+            .map_err(|_| busy())
+    }
+
+    fn hello(&mut self, request: &str, value: Value) -> Result<(), Failure> {
+        let hello: protocol::Hello = body(value)?;
+        if hello.protocol != protocol::VERSION {
+            return Err(Failure::new(
+                ErrorCode::Unsupported,
+                "This server speaks a different conversation protocol. Update MyTerm.",
+            ));
+        }
+        // What the frontend vouches for outranks what the client says about itself.
+        let vouched = self.vouched.as_ref();
+        let name = vouched
+            .and_then(|vouched| vouched.name.as_ref())
+            .unwrap_or(&hello.client.name);
+        let name = super::util::prefix(name, NAME_LIMIT).to_owned();
+        let client_kind = vouched
+            .and_then(|vouched| vouched.kind.clone())
+            .unwrap_or(hello.client.kind);
+        if !["mac", "iphone", "ipad", "test"].contains(&client_kind.as_str()) {
+            return Err(Failure::invalid("That kind of client is not known."));
+        }
+        let client_id = vouched
+            .map(|vouched| vouched.client_id.clone())
+            .unwrap_or_else(|| {
+                let digest = Sha256::digest(format!("{client_kind}\0{name}").as_bytes());
+                format!("local-{}", hex::encode(&digest[..8]))
+            });
+        self.client = Some(Author {
+            client_id,
+            name,
+            kind: client_kind,
+            account: None,
+        });
+        let reply = json!({
+            "id": request,
+            "protocol": protocol::VERSION,
+            "agents": self.host.agents(),
+        });
+        self.outbox.push(protocol::encode(kind::HELLO_OK, &reply)?);
+        Ok(())
+    }
+
+    fn handle(&mut self, frame: u8, request: &str, value: Value) -> Result<(), Failure> {
+        if frame == kind::HELLO {
+            return self.hello(request, value);
+        }
+        let Some(author) = self.client.clone() else {
+            return Err(Failure::invalid("Say hello first."));
+        };
+        let reply = |result| self.outbox.reply(request, result);
+        let accepted = accepted(&author, frame, request, &value);
+        match frame {
+            kind::LIST => reply(self.host.list()),
+            kind::WATCH_LIST => {
+                let watch: protocol::Watch = body(value)?;
+                lock(&self.host.core).hub.watch_list(self.id, watch.on);
+                reply(Ok(json!({})));
+            }
+            kind::CREATE => {
+                let create: protocol::Create = body(value)?;
+                self.in_background(request, move |host| host.create(accepted, create))?;
+            }
+            kind::SUBSCRIBE => self.subscribe(request, body(value)?)?,
+            kind::UNSUBSCRIBE => {
+                let target: protocol::Target = body(value)?;
+                lock(&self.host.core)
+                    .hub
+                    .subscribe(self.id, &target.conversation, false);
+                reply(Ok(json!({})));
+            }
+            kind::HISTORY => {
+                let history: protocol::History = body(value)?;
+                let page = {
+                    let core = lock(&self.host.core);
+                    core.store.record(&history.conversation)?;
+                    let events =
+                        core.store
+                            .before(&history.conversation, history.before, history.limit)?;
+                    json!({
+                        "events": events,
+                        "head": core.store.head(&history.conversation)?,
+                        "live": false,
+                    })
+                };
+                reply(Ok(page));
+            }
+            kind::ITEM_DETAIL => reply(self.host.item_detail(body(value)?)),
+            kind::SEND => {
+                let send: protocol::Send = body(value)?;
+                self.host.command(
+                    &send.conversation,
+                    Command::Send {
+                        request: accepted,
+                        background: Arc::clone(&self.background),
+                        text: send.text,
+                        author,
+                        reply: self.responder(request),
+                    },
+                )?;
+            }
+            kind::ANSWER => {
+                let answer: protocol::Answer = body(value)?;
+                self.host.command(
+                    &answer.conversation,
+                    Command::Answer {
+                        request: accepted,
+                        prompt: answer.prompt,
+                        decision: answer.decision,
+                        author,
+                        reply: self.responder(request),
+                    },
+                )?;
+            }
+            kind::INTERRUPT => {
+                let target: protocol::Target = body(value)?;
+                self.host.command(
+                    &target.conversation,
+                    Command::Interrupt {
+                        reply: self.responder(request),
+                    },
+                )?;
+            }
+            kind::SET_MODEL => {
+                let set: protocol::SetModel = body(value)?;
+                self.set(request, &set.conversation, Change::Model(set.model), author)?;
+            }
+            kind::SET_REASONING => {
+                let set: protocol::SetReasoning = body(value)?;
+                let change = Change::Reasoning(set.reasoning);
+                self.set(request, &set.conversation, change, author)?;
+            }
+            kind::SET_PERMISSIONS => {
+                let set: protocol::SetPermissions = body(value)?;
+                let change = Change::Permissions(set.permissions);
+                self.set(request, &set.conversation, change, author)?;
+            }
+            kind::ARCHIVE => {
+                let target: protocol::Target = body(value)?;
+                self.host.command(
+                    &target.conversation,
+                    Command::Archive {
+                        reply: self.responder(request),
+                    },
+                )?;
+            }
+            kind::OPTIONS => {
+                let options: protocol::Options = body(value)?;
+                self.in_background(request, move |host| host.options(options))?;
+            }
+            kind::FOLDERS => {
+                let folders: protocol::Folders = body(value)?;
+                self.in_background(request, move |_| {
+                    folders::list(&folders.path, folders.filter.as_deref())
+                        .map(|listing| json!(listing))
+                })?;
+            }
+            _ => {
+                return Err(Failure::new(
+                    ErrorCode::Unsupported,
+                    "This server does not know that request.",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn set(
+        &self,
+        request: &str,
+        conversation: &str,
+        change: Change,
+        author: Author,
+    ) -> Result<(), Failure> {
+        self.host.command(
+            conversation,
+            Command::Set {
+                change,
+                author,
+                reply: self.responder(request),
+            },
+        )
+    }
+
+    /// Answers one page. The reply is queued and the client made live under the lock that appends
+    /// events, so the first pushed event is the one after the page.
+    fn subscribe(&self, request: &str, subscribe: protocol::Subscribe) -> Result<(), Failure> {
+        let mut core = lock(&self.host.core);
+        let conversation = &subscribe.conversation;
+        core.store.record(conversation)?;
+        let events = core.store.after(conversation, subscribe.after)?;
+        let head = core.store.head(conversation)?;
+        let reached = events.last().map_or(subscribe.after, |line| line.seq);
+        let live = reached >= head;
+        core.hub.subscribe(self.id, conversation, false);
+        self.outbox.reply(
+            request,
+            Ok(json!({"events": events, "head": head, "live": live})),
+        );
+        core.hub.subscribe(self.id, conversation, live);
+        if live {
+            // Under the same lock, so the next delta follows on from these.
+            for frames in core.answers_so_far(conversation)? {
+                self.outbox.push(frames);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_that_never_gets_a_reader_gives_everything_back() {
+        let open = Arc::new(AtomicUsize::new(0));
+        let outbox = Arc::new(Outbox::default());
+        let slot = Slot::new(Arc::clone(&open), Arc::clone(&outbox));
+        assert_eq!(open.load(Ordering::Relaxed), 1);
+        // What a failed spawn does with the closure that owns the slot.
+        let reader = move || drop(slot);
+        drop(reader);
+        assert_eq!(open.load(Ordering::Relaxed), 0);
+        // A closed outbox ends the writer instead of blocking it.
+        assert!(outbox.next().is_none());
+    }
+}

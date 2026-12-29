@@ -1,0 +1,1650 @@
+//! One conversation: its agent, its turn and everything waiting on a person.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::{Core, Host, DELTA_LIMIT};
+use crate::conversation::agent::AgentFactory;
+use crate::conversation::agent::{
+    Agent, AgentEvent, AgentSink, ItemEnd, ItemStart, PromptAsk, StartOptions,
+};
+use crate::conversation::artifacts::{self, Found};
+use crate::conversation::connection::Work;
+use crate::conversation::events::{
+    ArtifactKind, Author, Choice, Delivery, EventBody, ItemKind, ItemStatus, Permissions,
+    PromptKind, PromptOutcome, State, StateKind, Status, TurnStatus, WaitingFor,
+};
+use crate::conversation::protocol::{Decision, ErrorCode, Failure};
+use crate::conversation::setup;
+use crate::conversation::status;
+use crate::conversation::store::{Detail, Message, Record, Request, MAX_EVENT};
+use crate::conversation::util::{self, lock};
+
+/// How often a conversation waiting for a free agent asks again.
+const TICK: Duration = Duration::from_millis(200);
+/// How long a new conversation waits for an idle agent to stop and make room.
+const ROOM_WAIT: Duration = Duration::from_secs(2);
+const HEADLINE_LIMIT: usize = 200;
+const PROMPT_LIMIT: usize = 32 * 1024;
+const OPTION_LIMIT: usize = 64;
+const OPTION_BYTES: usize = 32 * 1024;
+
+pub type Reply = Box<dyn FnOnce(Result<Value, Failure>) + Send>;
+
+pub enum Change {
+    Model(String),
+    Reasoning(String),
+    Permissions(Permissions),
+}
+
+pub enum Command {
+    Start {
+        request: Request,
+        reply: Reply,
+    },
+    Send {
+        request: Request,
+        /// The sending client's requests in progress, which a setup script counts against.
+        background: Arc<AtomicUsize>,
+        text: String,
+        author: Author,
+        reply: Reply,
+    },
+    Answer {
+        request: Request,
+        prompt: String,
+        decision: Decision,
+        author: Author,
+        reply: Reply,
+    },
+    Interrupt {
+        reply: Reply,
+    },
+    Set {
+        change: Change,
+        author: Author,
+        reply: Reply,
+    },
+    Archive {
+        reply: Reply,
+    },
+    Agent {
+        generation: u64,
+        event: AgentEvent,
+    },
+    Open {
+        url: String,
+    },
+    Evict,
+    Stop,
+}
+
+struct Turn {
+    id: String,
+    started: Instant,
+    tool_calls: u64,
+}
+
+struct Item {
+    key: String,
+    id: String,
+    kind: ItemKind,
+    headline: String,
+    started: Instant,
+    input: Option<Value>,
+    tool: Option<String>,
+    answer_bytes: u64,
+}
+
+struct Prompt {
+    key: String,
+    id: String,
+    kind: PromptKind,
+    title: String,
+    options: Vec<Choice>,
+    multi: bool,
+    blocking: bool,
+}
+
+enum Owed {
+    Event(Box<EventBody>),
+    Delivery(String, Delivery),
+    Answered(Box<EventBody>, Request),
+}
+
+enum Wake {
+    Command,
+    After(Duration),
+    /// Nothing is left to hold in memory once this passes quietly.
+    Retire(Duration),
+}
+
+pub struct Running {
+    host: Arc<Host>,
+    record: Record,
+    commands: Sender<Command>,
+    agent: Option<Box<dyn Agent>>,
+    /// Tells a stopped agent's late events apart from the current one's.
+    generation: u64,
+    turn: Option<Turn>,
+    /// A message is with the agent and its turn has not started yet.
+    awaiting_turn: bool,
+    items: Vec<Item>,
+    prompts: Vec<Prompt>,
+    review: bool,
+    spoken: bool,
+    waiting_for_room: bool,
+    /// False once the queue has been read and found empty.
+    may_queue: bool,
+    /// The message handed to the agent that it has not yet shown it received.
+    sending: Option<String>,
+    retry_at: Option<Instant>,
+    /// Writes the log refused about things that have already happened.
+    owed: Vec<Owed>,
+    owed_at: Option<Instant>,
+    /// The folder last asked about, and what git said of it.
+    /// Set after an answer between turns. No turn may follow it, so it lapses; while it
+    /// stands nothing is delivered and neither eviction nor a new build takes the agent.
+    late_answer: Option<(Instant, Work)>,
+    /// What the agent last reported before the person chose another, still being repeated.
+    outdated: Status,
+    folder_facts: Option<(String, Status)>,
+    idle_since: Option<Instant>,
+    origin: Option<Option<String>>,
+    /// What the agent has reported about itself.
+    figures: Status,
+    status: Status,
+}
+
+impl Running {
+    pub fn new(host: Arc<Host>, record: Record, commands: Sender<Command>) -> Self {
+        let spoken = record.summary.state.kind != StateKind::Idle;
+        Self {
+            host,
+            record,
+            commands,
+            agent: None,
+            generation: 0,
+            turn: None,
+            awaiting_turn: false,
+            items: Vec::new(),
+            prompts: Vec::new(),
+            review: false,
+            spoken,
+            waiting_for_room: false,
+            may_queue: true,
+            sending: None,
+            retry_at: None,
+            owed: Vec::new(),
+            owed_at: None,
+            late_answer: None,
+            outdated: Status::default(),
+            folder_facts: None,
+            idle_since: None,
+            origin: None,
+            figures: Status::default(),
+            status: Status::default(),
+        }
+    }
+
+    pub fn run(mut self, inbox: Receiver<Command>) {
+        let mut next = None;
+        loop {
+            let (command, retiring) = match next.take() {
+                Some(command) => (Some(command), false),
+                None => match self.next_wake() {
+                    Wake::Command => match inbox.recv() {
+                        Ok(command) => (Some(command), false),
+                        Err(_) => break,
+                    },
+                    Wake::After(wait) | Wake::Retire(wait) => {
+                        let retiring = matches!(self.next_wake(), Wake::Retire(_));
+                        match inbox.recv_timeout(wait) {
+                            Ok(command) => (Some(command), false),
+                            Err(RecvTimeoutError::Timeout) => (None, retiring),
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                },
+            };
+            match command {
+                Some(Command::Stop) => break,
+                Some(command) => self.handle(command),
+                None => {}
+            }
+            self.retry_owed();
+            self.late_answer
+                .take_if(|(until, _)| *until <= Instant::now());
+            self.deliver();
+            self.check_idle();
+            if retiring && matches!(self.next_wake(), Wake::Retire(_)) {
+                next = self.host.retire_actor(self.id(), &inbox);
+                if next.is_none() {
+                    return;
+                }
+            }
+        }
+        self.stop_agent();
+    }
+
+    /// When there is next something to do without being told. Most conversations have nothing.
+    fn next_wake(&self) -> Wake {
+        if self.waiting_for_room {
+            return Wake::After(TICK);
+        }
+        if let Some((until, _)) = &self.late_answer {
+            return Wake::After(until.saturating_duration_since(Instant::now()));
+        }
+        if let Some(at) = self.retry_at.into_iter().chain(self.owed_at).min() {
+            return Wake::After(at.saturating_duration_since(Instant::now()));
+        }
+        if !self.is_quiet() || (self.may_queue && self.spoken && !self.record.summary.archived) {
+            return Wake::Command;
+        }
+        match (&self.agent, self.idle_since) {
+            // Kept for a question still open, however long that takes.
+            (Some(_), Some(_)) if !self.prompts.is_empty() => Wake::Command,
+            (Some(_), Some(since)) => Wake::After(
+                self.host
+                    .config
+                    .idle_timeout
+                    .saturating_sub(since.elapsed()),
+            ),
+            (Some(_), None) => Wake::After(TICK),
+            // An open review is only remembered here.
+            (None, _) if self.review => Wake::Command,
+            (None, _) => Wake::Retire(self.host.config.actor_linger),
+        }
+    }
+
+    fn id(&self) -> &str {
+        &self.record.summary.id
+    }
+
+    fn report(&self, result: Result<(), Failure>) {
+        if let Err(failure) = result {
+            eprintln!("Conversation {}: {}", self.id(), failure.message);
+        }
+    }
+
+    fn append(&self, body: EventBody) {
+        let result = lock(&self.host.core).append(&self.record.summary.id, body);
+        self.report(result.map(|_| ()));
+    }
+
+    fn live(&self, body: EventBody) {
+        let result = lock(&self.host.core).live(&self.record.summary.id, body);
+        self.report(result);
+    }
+
+    fn save(&mut self) -> Result<(), Failure> {
+        self.record.summary.updated_at = util::now_iso();
+        lock(&self.host.core).save(&self.record)
+    }
+
+    fn replay(&self, request: &Request) -> Result<Option<Value>, Failure> {
+        lock(&self.host.core).store.replay(request)
+    }
+
+    fn state(&self) -> State {
+        if self.record.summary.archived {
+            return State::idle();
+        }
+        if let Some(prompt) = self.prompts.iter().find(|prompt| prompt.blocking) {
+            let waiting = match prompt.kind {
+                PromptKind::Permission => WaitingFor::Permission,
+                PromptKind::Question => WaitingFor::Question,
+            };
+            return State::waiting(waiting, Some(prompt.title.clone()));
+        }
+        if self.review {
+            return State::waiting(WaitingFor::Review, Some("Review opened".into()));
+        }
+        if self.turn.is_some() || self.awaiting_turn {
+            return State::working(self.items.last().map(|item| item.headline.clone()));
+        }
+        if self.waiting_for_room {
+            return State::working(Some("Waiting for a free agent".into()));
+        }
+        if self.spoken {
+            State::waiting(WaitingFor::Message, None)
+        } else {
+            State::idle()
+        }
+    }
+
+    fn update_state(&mut self) {
+        let state = self.state();
+        if state == self.record.summary.state {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.record.summary.state, state.clone());
+        self.record.summary.updated_at = util::now_iso();
+        let result = lock(&self.host.core).atomically(|core| {
+            core.append(&self.record.summary.id, EventBody::StateChanged { state })?;
+            core.save(&self.record)
+        });
+        if result.is_err() {
+            // Still to be said. A finished agent may give no other reason to try again.
+            self.record.summary.state = previous;
+            self.owe_later();
+        }
+        self.report(result);
+    }
+
+    fn owe_later(&mut self) {
+        self.owed_at = Some(Instant::now() + self.host.config.retry_after);
+    }
+
+    fn retry_owed(&mut self) {
+        if self.owed_at.is_none_or(|at| at > Instant::now()) {
+            return;
+        }
+        self.owed_at = None;
+        for owed in std::mem::take(&mut self.owed) {
+            match owed {
+                Owed::Event(body) => self.record_event(*body),
+                Owed::Delivery(message, delivery) => self.record_delivery(message, delivery),
+                Owed::Answered(body, request) => self.record_answer(*body, request),
+            }
+        }
+        self.update_state();
+    }
+
+    /// Appends something that has happened whether or not the log will take it now.
+    fn record_event(&mut self, body: EventBody) {
+        let result = lock(&self.host.core).append(&self.record.summary.id, body.clone());
+        if let Err(failure) = result {
+            self.report(Err(failure));
+            self.owed.push(Owed::Event(Box::new(body)));
+            self.owe_later();
+        }
+    }
+
+    /// The request's result and the prompt's end are written together, or both are owed.
+    fn record_answer(&mut self, body: EventBody, request: Request) {
+        let result = lock(&self.host.core).atomically(|core| {
+            core.append(&self.record.summary.id, body.clone())?;
+            core.store.confirm(&request, &json!({}))
+        });
+        if let Err(failure) = result {
+            self.report(Err(failure));
+            self.owed.push(Owed::Answered(Box::new(body), request));
+            self.owe_later();
+        }
+    }
+
+    fn record_delivery(&mut self, message: String, delivery: Delivery) {
+        if let Err(failure) = self.set_delivery(&message, delivery) {
+            self.report(Err(failure));
+            self.owed.push(Owed::Delivery(message, delivery));
+            self.owe_later();
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Start { request, reply } => {
+                let result = self.create(&request);
+                reply(result);
+            }
+            Command::Send {
+                request,
+                background,
+                text,
+                author,
+                reply,
+            } => {
+                let result = self.accept(&request, &background, text, author);
+                reply(result);
+            }
+            Command::Answer {
+                request,
+                prompt,
+                decision,
+                author,
+                reply,
+            } => {
+                let result = self.answer(&request, &prompt, decision, author);
+                reply(result);
+            }
+            Command::Interrupt { reply } => {
+                let result = match &mut self.agent {
+                    Some(agent) if self.turn.is_some() || self.awaiting_turn => agent.interrupt(),
+                    _ => Ok(()),
+                };
+                reply(result.map(|()| json!({})));
+            }
+            Command::Set {
+                change,
+                author,
+                reply,
+            } => {
+                let result = self.set(change, author);
+                reply(result);
+            }
+            Command::Archive { reply } => {
+                let result = self.archive();
+                reply(result);
+            }
+            Command::Agent { generation, event } => {
+                if generation == self.generation {
+                    self.agent_event(event);
+                }
+            }
+            Command::Open { url } => self.open(url),
+            Command::Evict => {
+                if self.is_quiet() {
+                    self.stop_agent();
+                }
+            }
+            Command::Stop => {}
+        }
+    }
+
+    fn create(&mut self, request: &Request) -> Result<Value, Failure> {
+        // With a setup script the folder and environment are not known until the first message.
+        if !self.record.needs_setup {
+            self.make_room()?;
+            self.start_agent()?;
+        }
+        let summary = self.record.summary.clone();
+        let result = json!({"summary": summary});
+        let stored = lock(&self.host.core).atomically(|core| {
+            core.staying()?;
+            core.save(&self.record)?;
+            core.append(
+                &summary.id,
+                EventBody::ConversationCreated {
+                    summary: summary.clone(),
+                },
+            )?;
+            core.store.accept(request, &result)
+        });
+        if let Err(failure) = stored {
+            self.stop_agent();
+            return Err(failure);
+        }
+        Ok(result)
+    }
+
+    /// Takes an agent slot, stopping an idle agent for it if they are all taken.
+    fn make_room(&self) -> Result<(), Failure> {
+        let deadline = Instant::now() + ROOM_WAIT;
+        let mut asked: Option<Instant> = None;
+        while !self.host.acquire_agent(self.id()) {
+            if Instant::now() >= deadline {
+                return Err(Failure::new(
+                    ErrorCode::Busy,
+                    "Too many agents are busy. Try again when one finishes.",
+                ));
+            }
+            if asked.is_none_or(|at| at.elapsed() >= TICK) {
+                self.host.evict_idle_agent();
+                asked = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    /// The slot must already be held. It is given back if the agent does not start.
+    fn start_agent(&mut self) -> Result<(), Failure> {
+        let result = self.spawn_agent();
+        if result.is_err() {
+            self.host.release_agent(self.id());
+        }
+        result
+    }
+
+    fn spawn_agent(&mut self) -> Result<(), Failure> {
+        // A queued message or a resume must not outlast the setting either.
+        self.host.permit(self.record.summary.permissions)?;
+        let factory = self
+            .host
+            .agent(&self.record.summary.agent)
+            .ok_or_else(|| Failure::new(ErrorCode::AgentUnavailable, "That agent is not here."))?;
+        self.generation += 1;
+        let generation = self.generation;
+        let commands = self.commands.clone();
+        let sink: AgentSink = Arc::new(move |event| {
+            // A conversation that has ended no longer needs what its agent says.
+            let _ = commands.send(Command::Agent { generation, event });
+        });
+        let summary = &self.record.summary;
+        self.agent = Some(factory.start(
+            StartOptions {
+                folder: summary.folder.clone().into(),
+                environment: self.environment(),
+                model: summary.model.clone(),
+                reasoning: summary.reasoning.clone(),
+                permissions: summary.permissions,
+                profile: summary.profile.clone(),
+                session_id: self.record.session_id.clone(),
+            },
+            sink,
+        )?);
+        Ok(())
+    }
+
+    fn environment(&self) -> BTreeMap<String, String> {
+        let mut environment = self.host.config.environment.clone();
+        // A named profile is never satisfied by whichever login this server happens to carry.
+        if self.record.summary.agent == "claude" && self.record.summary.profile.is_some() {
+            environment.remove("CLAUDE_CONFIG_DIR");
+        }
+        environment.extend(self.record.environment.clone());
+        self.host.shims.apply(self.id(), &mut environment);
+        environment
+    }
+
+    fn stop_agent(&mut self) {
+        // Nothing can take an answer once the agent has gone.
+        for prompt in std::mem::take(&mut self.prompts) {
+            self.clear_prompt(prompt.id);
+        }
+        self.late_answer = None;
+        if self.agent.take().is_some() {
+            self.outdated = Status::default();
+            self.generation += 1;
+            self.host.release_agent(self.id());
+        }
+        self.idle_since = None;
+    }
+
+    fn accept(
+        &mut self,
+        request: &Request,
+        background: &Arc<AtomicUsize>,
+        text: String,
+        author: Author,
+    ) -> Result<Value, Failure> {
+        let _claim = self.host.claim(request)?;
+        if let Some(result) = self.replay(request)? {
+            return Ok(result);
+        }
+        if self.record.summary.archived {
+            return Err(Failure::invalid("This conversation is archived."));
+        }
+        if text.trim().is_empty() {
+            return Err(Failure::invalid("The message is empty."));
+        }
+        // Asked of every send, so that turning the setting off stops the next one.
+        self.host.permit(self.record.summary.permissions)?;
+        // Held until the message is stored: a replaced server waits for a setup script at work.
+        let _setting_up = match self.record.needs_setup {
+            true => {
+                let admitted = self.admit_setup(background)?;
+                self.prepare(&text)?;
+                Some(admitted)
+            }
+            false => None,
+        };
+        let found = self.scan(&text);
+        let before = self.record.clone();
+        if self.record.untitled {
+            let line = text.trim().lines().next().unwrap_or_default();
+            self.record.summary.title = util::prefix(line, 80).to_owned();
+            self.record.untitled = false;
+        }
+        self.record.summary.updated_at = util::now_iso();
+        let message = util::uuid();
+        let result = json!({"messageId": message});
+        let id = self.record.summary.id.clone();
+        let stored = lock(&self.host.core).atomically(|core| {
+            core.staying()?;
+            core.store.add_message(&id, &message, &text)?;
+            core.append(
+                &id,
+                EventBody::MessageUser {
+                    message: message.clone(),
+                    request: Some(request.id.clone()),
+                    text: text.clone(),
+                    author,
+                    delivery: Delivery::Queued,
+                },
+            )?;
+            core.add_artifacts(&id, found, None, Some(&message))?;
+            core.save(&self.record)?;
+            core.store.accept(request, &result)
+        });
+        if let Err(failure) = stored {
+            self.record = before;
+            return Err(failure);
+        }
+        self.spoken = true;
+        self.may_queue = true;
+        Ok(result)
+    }
+
+    /// A setup script is a slow request like any other, and none starts on a server that has
+    /// decided to leave.
+    fn admit_setup(&self, background: &Arc<AtomicUsize>) -> Result<(Work, Work), Failure> {
+        let config = &self.host.config;
+        let core = lock(&self.host.core);
+        core.staying()?;
+        Work::admit(background, config.max_background_per_client)
+            .zip(Work::admit(&self.host.background, config.max_background))
+            .ok_or_else(|| {
+                Failure::new(
+                    ErrorCode::Busy,
+                    "The server is still working on earlier requests. Try again shortly.",
+                )
+            })
+    }
+
+    fn prepare(&mut self, message: &str) -> Result<(), Failure> {
+        let config = &self.host.config;
+        let script = setup::configured(config)?;
+        if let Some(script) = script {
+            let summary = &self.record.summary;
+            let answer = script.run(
+                "prepare",
+                &json!({
+                    "agent": summary.agent,
+                    "baseFolder": summary.base_folder,
+                    "folder": summary.folder,
+                    "title": summary.title,
+                    "model": summary.model,
+                    "reasoning": summary.reasoning,
+                    "permissions": summary.permissions,
+                    "profile": summary.profile,
+                    "worktree": self.record.worktree,
+                    "message": message,
+                }),
+                &config.environment,
+            )?;
+            let prepared: setup::Prepared = serde_json::from_value(answer).map_err(|_| {
+                Failure::invalid("The setup script did not say which folder to use.")
+            })?;
+            if !Path::new(&prepared.folder).is_absolute() || !Path::new(&prepared.folder).is_dir() {
+                return Err(Failure::invalid(
+                    "The setup script's folder does not exist.",
+                ));
+            }
+            // Adopted only once it is stored, so a failed send leaves no half of it behind.
+            let mut record = self.record.clone();
+            let summary = &mut record.summary;
+            summary.folder = prepared.folder;
+            summary.profile = prepared
+                .profile
+                .filter(|profile| !profile.is_empty())
+                .or_else(|| summary.profile.take());
+            summary.model = prepared.model.or_else(|| summary.model.take());
+            summary.reasoning = prepared.reasoning.or_else(|| summary.reasoning.take());
+            summary.permissions = prepared.permissions.unwrap_or(summary.permissions);
+            summary.updated_at = util::now_iso();
+            self.host.permit(record.summary.permissions)?;
+            record.environment = prepared.environment;
+            record.needs_setup = false;
+            lock(&self.host.core).save(&record)?;
+            self.record = record;
+        } else {
+            // Going ahead in the original folder would drop the worktree or environment chosen.
+            return Err(Failure::invalid(
+                "The setup script this conversation was created with is no longer set. \
+                 Restore it, or start a new conversation.",
+            ));
+        }
+        self.folder_facts = None;
+        self.update_status();
+        Ok(())
+    }
+
+    /// Records where a message has got to. The caller acts only if this succeeded.
+    fn set_delivery(&self, message: &str, delivery: Delivery) -> Result<(), Failure> {
+        lock(&self.host.core).atomically(|core| {
+            core.store.set_delivery(self.id(), message, delivery)?;
+            core.append(
+                self.id(),
+                EventBody::MessageDelivery {
+                    message: message.to_owned(),
+                    delivery,
+                },
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Says what became of the message the agent was handed, if that is still open. It is never
+    /// sent again, however long recording this takes.
+    fn settle(&mut self, delivery: Delivery) {
+        if let Some(message) = self.sending.take() {
+            self.record_delivery(message, delivery);
+        }
+    }
+
+    fn next_queued(&self) -> Result<Option<Message>, Failure> {
+        lock(&self.host.core)
+            .store
+            .oldest_message(self.id(), Delivery::Queued)
+    }
+
+    /// Hands the oldest queued message to the agent once it is free.
+    fn deliver(&mut self) {
+        if self.turn.is_some() || self.awaiting_turn || self.late_answer.is_some() {
+            return;
+        }
+        if self.record.summary.archived {
+            return;
+        }
+        // Only a conversation that has been spoken to can have anything queued.
+        if !self.spoken || !self.may_queue {
+            return;
+        }
+        if self.retry_at.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        self.retry_at = None;
+        let message = match self.next_queued() {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                self.may_queue = false;
+                self.waiting_for_room = false;
+                return;
+            }
+            Err(failure) => return self.back_off(failure),
+        };
+        if self.agent.is_none() {
+            if !self.host.acquire_agent(self.id()) {
+                // Asked on every wake: an agent busy a moment ago may be idle now.
+                self.host.evict_idle_agent();
+                self.waiting_for_room = true;
+                self.update_state();
+                return;
+            }
+            self.waiting_for_room = false;
+            if let Err(failure) = self.start_agent() {
+                // Nothing was handed over, so this one is certain.
+                match self.set_delivery(&message.message, Delivery::Undelivered) {
+                    Ok(()) => self.agent_failed(failure),
+                    Err(failure) => self.back_off(failure),
+                }
+                return;
+            }
+        }
+        self.idle_since = None;
+        self.host.agent_idle(self.id(), None);
+        // Claimed before the agent sees it, so it can never be picked up twice.
+        if let Err(failure) = self.set_delivery(&message.message, Delivery::Sending) {
+            return self.back_off(failure);
+        }
+        self.sending = Some(message.message);
+        self.awaiting_turn = true;
+        self.update_state();
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        if let Err(failure) = agent.send(&message.text) {
+            // The agent may have received it before failing to say so.
+            self.awaiting_turn = false;
+            self.stop_agent();
+            self.settle(Delivery::Uncertain);
+            self.agent_failed(failure);
+        }
+    }
+
+    fn back_off(&mut self, failure: Failure) {
+        self.report(Err(failure));
+        self.retry_at = Some(Instant::now() + self.host.config.retry_after);
+    }
+
+    fn agent_failed(&mut self, failure: Failure) {
+        self.append(EventBody::Error {
+            message: failure.message,
+            code: None,
+        });
+        // What is queued behind still has to be tried, and nothing else may wake this actor.
+        self.retry_at = Some(Instant::now() + TICK);
+        self.update_state();
+    }
+
+    fn answer(
+        &mut self,
+        request: &Request,
+        prompt: &str,
+        decision: Decision,
+        author: Author,
+    ) -> Result<Value, Failure> {
+        let _claim = self.host.claim(request)?;
+        // The agent has it, though the log has yet to take that.
+        let owed = self.owed.iter().any(|owed| {
+            matches!(owed, Owed::Answered(_, given)
+                if given.client == request.client && given.id == request.id
+                    && given.fingerprint == request.fingerprint)
+        });
+        if owed {
+            return Ok(json!({}));
+        }
+        match self.replay(request)? {
+            Some(Value::Null) => return Err(unknown_answer()),
+            Some(result) => return Ok(result),
+            None => {}
+        }
+        let Some(index) = self.prompts.iter().position(|open| open.id == prompt) else {
+            return Err(
+                if lock(&self.host.core).store.has_prompt(self.id(), prompt)? {
+                    Failure::new(ErrorCode::Resolved, "That was already answered.")
+                } else {
+                    Failure::not_found("That question does not exist.")
+                },
+            );
+        };
+        let open = &self.prompts[index];
+        let choices = match open.kind {
+            PromptKind::Permission => decision
+                .choice
+                .clone()
+                .filter(|choice| ["allow", "allowSession", "deny"].contains(&choice.as_str()))
+                .map(|choice| vec![choice]),
+            PromptKind::Question => decision.choices.clone().filter(|choices| {
+                choices
+                    .iter()
+                    .all(|choice| open.options.iter().any(|option| &option.id == choice))
+                    && (!choices.is_empty() || decision.text.is_some())
+            }),
+        }
+        .ok_or_else(|| Failure::invalid("That is not one of the answers."))?;
+        let repeated = choices
+            .iter()
+            .enumerate()
+            .any(|(at, choice)| choices[..at].contains(choice));
+        let blank = decision
+            .text
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty());
+        if repeated || blank || (!open.multi && choices.len() > 1) {
+            return Err(Failure::invalid("That is not one of the answers."));
+        }
+        let labels: Vec<_> = choices
+            .iter()
+            .filter_map(|choice| open.options.iter().find(|option| &option.id == choice))
+            .map(|option| option.label.as_str())
+            .collect();
+        let label = match (&decision.text, labels.is_empty()) {
+            (Some(text), true) => util::prefix(text, HEADLINE_LIMIT).to_owned(),
+            _ => labels.join(", "),
+        };
+        let agent = self
+            .agent
+            .as_mut()
+            .ok_or_else(|| Failure::internal("The agent is no longer running."))?;
+        // Claimed before the agent hears it, with no result yet: what cannot be recorded is
+        // not acted on, and a crash from here on leaves a retry told the truth.
+        lock(&self.host.core).store.accept(request, &Value::Null)?;
+        let answered = agent.answer(&open.key, &decision);
+        if let Err(failure) = &answered {
+            // These say the agent did not act. Anything else may have failed after it did.
+            if matches!(
+                failure.code,
+                ErrorCode::Invalid
+                    | ErrorCode::Resolved
+                    | ErrorCode::Unsupported
+                    | ErrorCode::AgentUnavailable
+            ) {
+                let forgotten = lock(&self.host.core).store.forget(request);
+                self.report(forgotten);
+                return answered.map(|()| Value::Null);
+            }
+        }
+        let open = self.prompts.remove(index);
+        self.idle_since = None;
+        self.host.agent_idle(self.id(), None);
+        if !open.blocking && self.turn.is_none() {
+            let held = Work::admit(&self.host.background, usize::MAX);
+            let until = Instant::now() + self.host.config.turn_start_grace;
+            self.late_answer = held.map(|held| (until, held));
+        }
+        if let Err(failure) = answered {
+            // Not offered again, as that could say the same thing to the agent twice.
+            self.report(Err(failure));
+            self.record_event(EventBody::PromptResolved {
+                prompt: open.id,
+                outcome: PromptOutcome::Cleared,
+                by: None,
+                choices: None,
+                label: None,
+            });
+            self.record_event(EventBody::Error {
+                message: unknown_answer().message,
+                code: None,
+            });
+            self.update_state();
+            return Err(unknown_answer());
+        }
+        let resolved = EventBody::PromptResolved {
+            prompt: open.id,
+            outcome: PromptOutcome::Answered,
+            by: Some(author),
+            choices: Some(choices),
+            label: Some(label),
+        };
+        self.record_answer(resolved, request.clone());
+        self.update_state();
+        Ok(json!({}))
+    }
+
+    fn set(&mut self, change: Change, author: Author) -> Result<Value, Failure> {
+        let (mut model, mut reasoning, mut permissions) = (None, None, None);
+        match change {
+            Change::Model(value) => {
+                self.check_offered(&value, |factory| {
+                    factory.models().into_iter().map(|model| model.id).collect()
+                })?;
+                if let Some(agent) = &mut self.agent {
+                    agent.set_model(&value)?;
+                }
+                self.record.summary.model = Some(value.clone());
+                // Until the agent says otherwise, the choice is what is in effect.
+                self.outdated.model = self.figures.model.take().or(self.outdated.model.take());
+                model = Some(value);
+            }
+            Change::Reasoning(value) => {
+                self.check_offered(&value, |factory| factory.reasonings())?;
+                if let Some(agent) = &mut self.agent {
+                    agent.set_reasoning(&value)?;
+                }
+                self.record.summary.reasoning = Some(value.clone());
+                self.outdated.reasoning = self
+                    .figures
+                    .reasoning
+                    .take()
+                    .or(self.outdated.reasoning.take());
+                reasoning = Some(value);
+            }
+            Change::Permissions(value) => {
+                self.host.permit(value)?;
+                if let Some(agent) = &mut self.agent {
+                    agent.set_permissions(value)?;
+                }
+                self.record.summary.permissions = value;
+                permissions = Some(value);
+            }
+        }
+        self.append(EventBody::SettingsChanged {
+            model,
+            reasoning,
+            permissions,
+            by: author,
+        });
+        self.save()?;
+        self.update_status();
+        Ok(json!({}))
+    }
+
+    /// With no agent running to refuse a setting, it is held to what the agent offers. A setup
+    /// script may offer others of its own, and then its word is taken.
+    fn check_offered(
+        &self,
+        value: &str,
+        offered: impl Fn(&dyn AgentFactory) -> Vec<String>,
+    ) -> Result<(), Failure> {
+        if self.agent.is_some() || setup::configured(&self.host.config)?.is_some() {
+            return Ok(());
+        }
+        let offered = self
+            .host
+            .agent(&self.record.summary.agent)
+            .map(|factory| offered(factory.as_ref()))
+            .unwrap_or_default();
+        if offered.is_empty() || offered.iter().any(|known| known == value) {
+            return Ok(());
+        }
+        Err(Failure::invalid("That agent does not offer this setting."))
+    }
+
+    fn agent_changed_permissions(&mut self, permissions: Permissions) {
+        if self.record.summary.permissions == permissions {
+            return;
+        }
+        self.record.summary.permissions = permissions;
+        let name = match self.record.summary.agent.as_str() {
+            "claude" => "Claude",
+            "codex" => "Codex",
+            "scripted" => "Scripted",
+            other => other,
+        };
+        self.append(EventBody::SettingsChanged {
+            model: None,
+            reasoning: None,
+            permissions: Some(permissions),
+            by: Author {
+                client_id: "agent".into(),
+                name: name.to_owned(),
+                kind: "agent".into(),
+                account: None,
+            },
+        });
+        let saved = self.save();
+        self.report(saved);
+        self.update_status();
+    }
+
+    fn archive(&mut self) -> Result<Value, Failure> {
+        // Decided in the log first: if it cannot be, the turn and the queue stay as they were.
+        let mut record = self.record.clone();
+        record.summary.archived = true;
+        record.summary.updated_at = util::now_iso();
+        let id = record.summary.id.clone();
+        lock(&self.host.core).atomically(|core| {
+            for message in core.store.messages(&id, Delivery::Queued)? {
+                core.store
+                    .set_delivery(&id, &message.message, Delivery::Undelivered)?;
+                core.append(
+                    &id,
+                    EventBody::MessageDelivery {
+                        message: message.message,
+                        delivery: Delivery::Undelivered,
+                    },
+                )?;
+            }
+            core.save(&record)
+        })?;
+        self.record = record;
+        if self.turn.is_some() || self.awaiting_turn {
+            self.finish_turn(TurnStatus::Interrupted);
+        }
+        self.stop_agent();
+        self.review = false;
+        self.waiting_for_room = false;
+        self.may_queue = false;
+        self.retry_at = None;
+        self.update_state();
+        Ok(json!({}))
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.turn.is_none()
+            && !self.awaiting_turn
+            && self.late_answer.is_none()
+            && !self.prompts.iter().any(|prompt| prompt.blocking)
+    }
+
+    fn check_idle(&mut self) {
+        if self.agent.is_none() {
+            return;
+        }
+        if !self.is_quiet() {
+            if self.idle_since.take().is_some() {
+                self.host.agent_idle(self.id(), None);
+            }
+            return;
+        }
+        let since = *self.idle_since.get_or_insert_with(Instant::now);
+        self.host.agent_idle(self.id(), Some(since));
+        if self.prompts.is_empty() && since.elapsed() >= self.host.config.idle_timeout {
+            self.stop_agent();
+        }
+    }
+
+    fn begin_turn(&mut self) -> String {
+        self.awaiting_turn = false;
+        self.late_answer = None;
+        if let Some(turn) = &self.turn {
+            return turn.id.clone();
+        }
+        let id = util::uuid();
+        self.spoken = true;
+        self.turn = Some(Turn {
+            id: id.clone(),
+            started: Instant::now(),
+            tool_calls: 0,
+        });
+        self.append(EventBody::TurnStarted { turn: id.clone() });
+        id
+    }
+
+    fn agent_event(&mut self, event: AgentEvent) {
+        // Only the agent doing something with the message shows it arrived. A turn starting
+        // does not: an adapter can say that as soon as the message is queued to be written.
+        if matches!(
+            event,
+            AgentEvent::ItemStarted(_)
+                | AgentEvent::ItemDelta { .. }
+                | AgentEvent::ItemCompleted(_)
+                | AgentEvent::PromptRequested(_)
+                | AgentEvent::OpenUrl { .. }
+                | AgentEvent::TurnCompleted {
+                    status: TurnStatus::Completed
+                }
+        ) {
+            self.settle(Delivery::Delivered);
+        }
+        if !matches!(
+            event,
+            AgentEvent::OpenUrl { .. } | AgentEvent::Status(_) | AgentEvent::Session { .. }
+        ) {
+            self.review = false;
+        }
+        match event {
+            AgentEvent::Session { session_id } => {
+                if self.record.session_id.as_ref() != Some(&session_id) {
+                    self.record.session_id = Some(session_id.clone());
+                    self.append(EventBody::AgentSession { session_id });
+                    let saved = self.save();
+                    self.report(saved);
+                }
+            }
+            AgentEvent::TurnStarted => {
+                self.begin_turn();
+            }
+            AgentEvent::TurnCompleted { status } => self.finish_turn(status),
+            AgentEvent::ItemStarted(start) => self.start_item(start),
+            AgentEvent::ItemDelta { key, text } => self.delta(&key, &text),
+            AgentEvent::ItemHeadline { key, headline } => {
+                if let Some(item) = self.items.iter_mut().find(|item| item.key == key) {
+                    item.headline = util::prefix(&headline, HEADLINE_LIMIT).to_owned();
+                    let body = EventBody::ItemHeadline {
+                        item: item.id.clone(),
+                        headline: item.headline.clone(),
+                    };
+                    self.live(body);
+                }
+            }
+            AgentEvent::ItemCompleted(end) => self.complete_item(end),
+            AgentEvent::PromptRequested(ask) => self.ask(ask),
+            AgentEvent::PromptCleared { key } => {
+                if let Some(index) = self.prompts.iter().position(|prompt| prompt.key == key) {
+                    let prompt = self.prompts.remove(index);
+                    self.clear_prompt(prompt.id);
+                }
+            }
+            AgentEvent::Status(mut figures) => {
+                unless_outdated(&mut figures.model, &mut self.outdated.model);
+                unless_outdated(&mut figures.reasoning, &mut self.outdated.reasoning);
+                self.figures = figures;
+                self.update_status();
+            }
+            AgentEvent::Permissions(permissions) => self.agent_changed_permissions(permissions),
+            AgentEvent::OpenUrl { url } => {
+                self.open(url);
+                return;
+            }
+            AgentEvent::Error { message, code } => self.append(EventBody::Error {
+                message: util::prefix(&message, PROMPT_LIMIT).to_owned(),
+                code,
+            }),
+            AgentEvent::Exited => {
+                if self.turn.is_some() || self.awaiting_turn {
+                    self.append(EventBody::Error {
+                        message: "The agent stopped unexpectedly.".into(),
+                        code: None,
+                    });
+                    self.finish_turn(TurnStatus::Failed);
+                }
+                self.stop_agent();
+            }
+        }
+        self.update_state();
+    }
+
+    fn start_item(&mut self, start: ItemStart) {
+        let turn = self.begin_turn();
+        let id = util::uuid();
+        let headline = util::prefix(&start.headline, HEADLINE_LIMIT).to_owned();
+        if start.kind == ItemKind::Tool {
+            if let Some(turn) = &mut self.turn {
+                turn.tool_calls += 1;
+            }
+        }
+        let parent = start.parent.and_then(|key| {
+            self.items
+                .iter()
+                .find(|item| item.key == key)
+                .map(|item| item.id.clone())
+        });
+        self.save_detail(&id, start.input.as_ref(), None, None);
+        self.append(EventBody::ItemStarted {
+            item: id.clone(),
+            turn,
+            kind: start.kind,
+            headline: headline.clone(),
+            tool: start.tool.clone(),
+            parent,
+        });
+        if let Some(input) = &start.input {
+            self.scan_item(&id, input);
+        }
+        self.items.push(Item {
+            key: start.key,
+            id,
+            kind: start.kind,
+            headline,
+            started: Instant::now(),
+            input: start.input,
+            tool: start.tool,
+            answer_bytes: 0,
+        });
+    }
+
+    fn delta(&mut self, key: &str, mut text: &str) {
+        let Some(index) = self.items.iter().position(|item| item.key == key) else {
+            return;
+        };
+        while !text.is_empty() {
+            let piece = util::prefix(text, DELTA_LIMIT);
+            text = &text[piece.len()..];
+            let item = &mut self.items[index];
+            let body = EventBody::ItemDelta {
+                item: item.id.clone(),
+                offset: item.answer_bytes,
+                text: piece.to_owned(),
+            };
+            item.answer_bytes += piece.len() as u64;
+            if item.kind == ItemKind::Text {
+                let sent = lock(&self.host.core).stream(&self.record.summary.id, body);
+                self.report(sent);
+            } else {
+                self.live(body);
+            }
+        }
+    }
+
+    fn complete_item(&mut self, end: ItemEnd) {
+        let Some(index) = self.items.iter().position(|item| item.key == end.key) else {
+            return;
+        };
+        let item = self.items.remove(index);
+        let input = end.input.or(item.input);
+        let is_text = item.kind == ItemKind::Text;
+        let mut files = Vec::new();
+        let folder = Path::new(&self.record.summary.folder);
+        if let Some(tool) = item.tool.as_deref() {
+            if end.status == ItemStatus::Ok {
+                artifacts::created_files(
+                    tool,
+                    input.as_ref(),
+                    end.output.as_ref(),
+                    folder,
+                    &mut files,
+                );
+            }
+        }
+        if let Some(answer) = end.text.as_deref().filter(|_| is_text) {
+            artifacts::linked_files(answer, folder, &mut files);
+        }
+        self.save_detail(
+            &item.id,
+            input.as_ref(),
+            end.output.as_ref(),
+            end.text.as_deref(),
+        );
+        // Thinking is only in the detail, and can name things worth keeping.
+        let thought = end.text.clone().filter(|_| !is_text);
+        let answer = end.text.filter(|_| is_text);
+        let headline = util::prefix(&end.headline, HEADLINE_LIMIT).to_owned();
+        let duration_ms = item.started.elapsed().as_millis() as u64;
+        let mut kept = answer.as_deref().map(str::to_owned);
+        let mut truncated = None;
+        let body = loop {
+            let body = EventBody::ItemCompleted {
+                item: item.id.clone(),
+                status: end.status,
+                headline: headline.clone(),
+                duration_ms,
+                text: kept.clone(),
+                truncated,
+            };
+            let length = serde_json::to_vec(&body).map_or(0, |bytes| bytes.len());
+            match &mut kept {
+                Some(text) if length > MAX_EVENT => {
+                    let keep = util::prefix(text, text.len() / 8 * 7).len();
+                    text.truncate(keep);
+                    truncated = Some(true);
+                }
+                _ => break body,
+            }
+        };
+        self.append(body);
+        if let Some(input) = &input {
+            self.scan_item(&item.id, input);
+        }
+        if let Some(output) = &end.output {
+            self.scan_item(&item.id, output);
+        }
+        if let Some(said) = answer.as_ref().or(thought.as_ref()) {
+            let found = self.scan(said);
+            self.add_artifacts(found, Some(&item.id), None);
+        }
+        self.add_artifacts(files, Some(&item.id), None);
+    }
+
+    fn save_detail(
+        &self,
+        item: &str,
+        input: Option<&Value>,
+        output: Option<&Value>,
+        text: Option<&str>,
+    ) {
+        let stored = |value: &Value| match value.as_str() {
+            Some(text) => text.to_owned(),
+            None => value.to_string(),
+        };
+        let detail = Detail {
+            input: input.map(stored),
+            output: output.map(stored),
+            text: text.map(str::to_owned),
+            truncated: false,
+        };
+        let result = lock(&self.host.core)
+            .store
+            .save_detail(self.id(), item, detail);
+        self.report(result);
+    }
+
+    fn ask(&mut self, ask: PromptAsk) {
+        let turn = self.begin_turn();
+        let id = util::uuid();
+        // What a person approves is shown whole or not at all.
+        let body = EventBody::PromptRequested {
+            prompt: id.clone(),
+            turn,
+            kind: ask.kind,
+            title: ask.title.clone(),
+            detail: ask.detail,
+            command: ask.command,
+            options: ask.options.clone(),
+            multi: ask.multi.then_some(true),
+            blocking: ask.blocking,
+        };
+        let option_bytes: usize = ask
+            .options
+            .iter()
+            .map(|option| {
+                option.id.len()
+                    + option.label.len()
+                    + option.description.as_ref().map_or(0, String::len)
+            })
+            .sum();
+        let published = if ask.options.len() > OPTION_LIMIT || option_bytes > OPTION_BYTES {
+            Err(Failure::new(
+                ErrorCode::TooLarge,
+                "Too many answers to show.",
+            ))
+        } else {
+            lock(&self.host.core).atomically(|core| {
+                core.store.add_prompt(&self.record.summary.id, &id)?;
+                core.append(&self.record.summary.id, body).map(|_| ())
+            })
+        };
+        if let Err(failure) = published {
+            self.report(Err(failure));
+            return self.refuse(&ask.key, ask.kind);
+        }
+        self.prompts.push(Prompt {
+            key: ask.key,
+            id,
+            kind: ask.kind,
+            title: util::prefix(&ask.title, HEADLINE_LIMIT).to_owned(),
+            options: ask.options,
+            multi: ask.multi,
+            blocking: ask.blocking,
+        });
+    }
+
+    /// Tells the agent no, for a request a person cannot be shown.
+    fn refuse(&mut self, key: &str, kind: PromptKind) {
+        self.append(EventBody::Error {
+            message: "The agent asked for something too large to show, so it was declined.".into(),
+            code: None,
+        });
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        let declined = match kind {
+            PromptKind::Permission => agent.answer(
+                key,
+                &Decision {
+                    choice: Some("deny".into()),
+                    message: Some("The request was too large to show for approval.".into()),
+                    ..Decision::default()
+                },
+            ),
+            // There is no way to say no to a question, so the turn stops instead.
+            PromptKind::Question => agent.interrupt(),
+        };
+        if let Err(failure) = declined {
+            self.report(Err(failure));
+            let stopped = self.agent.as_mut().map(|agent| agent.interrupt());
+            if let Some(Err(failure)) = stopped {
+                self.report(Err(failure));
+            }
+        }
+    }
+
+    fn clear_prompt(&mut self, prompt: String) {
+        self.record_event(EventBody::PromptResolved {
+            prompt,
+            outcome: PromptOutcome::Cleared,
+            by: None,
+            choices: None,
+            label: None,
+        });
+    }
+
+    fn finish_turn(&mut self, status: TurnStatus) {
+        // A turn that ended without the agent showing anything may never have had the message.
+        self.settle(match status {
+            TurnStatus::Completed => Delivery::Delivered,
+            _ => Delivery::Uncertain,
+        });
+        // An agent can fail before it ever said the turn had started.
+        if self.turn.is_none() {
+            if !self.awaiting_turn {
+                return;
+            }
+            self.begin_turn();
+        }
+        // A question the agent did not wait on can still be answered after the turn.
+        let (waited, open): (Vec<_>, Vec<_>) = std::mem::take(&mut self.prompts)
+            .into_iter()
+            .partition(|prompt| prompt.blocking);
+        self.prompts = open;
+        for prompt in waited {
+            self.clear_prompt(prompt.id);
+        }
+        let unfinished: Vec<_> = self.items.iter().map(|item| item.key.clone()).collect();
+        for key in unfinished {
+            let headline = self
+                .items
+                .iter()
+                .find(|item| item.key == key)
+                .map(|item| item.headline.clone())
+                .unwrap_or_default();
+            self.complete_item(ItemEnd {
+                key,
+                status: ItemStatus::Error,
+                headline,
+                input: None,
+                output: None,
+                text: None,
+            });
+        }
+        self.review = false;
+        if let Some(turn) = self.turn.take() {
+            self.append(EventBody::TurnCompleted {
+                turn: turn.id,
+                status,
+                duration_ms: turn.started.elapsed().as_millis() as u64,
+                tool_calls: turn.tool_calls,
+            });
+        }
+        self.folder_facts = None;
+        self.update_status();
+    }
+
+    fn update_status(&mut self) {
+        let summary = &self.record.summary;
+        let mut current = if self.record.needs_setup {
+            Status::default()
+        } else {
+            // Git is asked after a turn or a move, not for every figure the agent reports.
+            match &self.folder_facts {
+                Some((folder, facts)) if *folder == summary.folder => facts.clone(),
+                _ => {
+                    let facts =
+                        status::folder(Path::new(&summary.folder), &self.host.config.environment);
+                    self.folder_facts = Some((summary.folder.clone(), facts.clone()));
+                    facts
+                }
+            }
+        };
+        let figures = self.figures.clone();
+        current.folder = Some(summary.folder.clone());
+        current.context_used = figures.context_used;
+        current.context_window = figures.context_window;
+        current.usage_limit = figures.usage_limit;
+        current.model = figures.model.or_else(|| summary.model.clone());
+        current.reasoning = figures.reasoning.or_else(|| summary.reasoning.clone());
+        current.permissions = Some(summary.permissions);
+        if current != self.status {
+            self.status = current.clone();
+            self.append(EventBody::StatusChanged { status: current });
+        }
+    }
+
+    fn open(&mut self, url: String) {
+        if self.record.summary.archived {
+            return;
+        }
+        self.append(EventBody::OpenRequested {
+            open: util::uuid(),
+            url: url.clone(),
+            turn: self.turn.as_ref().map(|turn| turn.id.clone()),
+        });
+        let item = self.items.last().map(|item| item.id.clone());
+        self.add_artifacts(
+            vec![Found {
+                kind: ArtifactKind::Opened,
+                url,
+                title: None,
+                definitive: true,
+                path: None,
+            }],
+            item.as_deref(),
+            None,
+        );
+        self.review = true;
+        self.update_state();
+    }
+
+    fn origin(&mut self, mentions_reference: bool) -> Option<String> {
+        if !mentions_reference {
+            return None;
+        }
+        if self.origin.is_none() && !self.record.needs_setup {
+            self.origin = Some(status::origin(
+                Path::new(&self.record.summary.folder),
+                &self.host.config.environment,
+            ));
+        }
+        self.origin.clone().flatten()
+    }
+
+    fn scan(&mut self, text: &str) -> Vec<Found> {
+        let origin = self.origin(text.contains('#'));
+        let mut found = Vec::new();
+        artifacts::scan(text, origin.as_deref(), &mut found);
+        found
+    }
+
+    fn scan_item(&mut self, item: &str, value: &Value) {
+        let origin = self.origin(value.to_string().contains('#'));
+        let mut found = Vec::new();
+        artifacts::scan_value(value, origin.as_deref(), &mut found);
+        self.add_artifacts(found, Some(item), None);
+    }
+
+    fn add_artifacts(&self, found: Vec<Found>, item: Option<&str>, message: Option<&str>) {
+        if found.is_empty() {
+            return;
+        }
+        let result = lock(&self.host.core)
+            .atomically(|core| core.add_artifacts(self.id(), found, item, message));
+        self.report(result);
+    }
+}
+
+/// Drops a report that only repeats what held before the person's choice. A different one
+/// is news, and ends the wait.
+fn unless_outdated(reported: &mut Option<String>, outdated: &mut Option<String>) {
+    if reported.is_some() && reported == outdated {
+        *reported = None;
+    } else if reported.is_some() {
+        *outdated = None;
+    }
+}
+
+/// What a person is told when nobody can say whether the agent got their answer.
+fn unknown_answer() -> Failure {
+    Failure::new(
+        ErrorCode::Resolved,
+        "The answer may not have reached the agent. Check its reply before saying it again.",
+    )
+}
+
+impl Core {
+    fn staying(&self) -> Result<(), Failure> {
+        if self.leaving {
+            return Err(Failure::new(
+                ErrorCode::Busy,
+                "The server is restarting after an update. Try again shortly.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lists what is new to the conversation. A guess made from `#123` is replaced, under the
+    /// same artifact id, once the real URL turns up.
+    fn add_artifacts(
+        &mut self,
+        conversation: &str,
+        found: Vec<Found>,
+        item: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<(), Failure> {
+        for artifact in found {
+            let key = artifact.key();
+            let id = match self.store.artifact(conversation, &key)? {
+                None => util::uuid(),
+                Some((id, false)) if artifact.definitive => id,
+                Some(_) => continue,
+            };
+            if artifact.kind == ArtifactKind::File
+                && self
+                    .store
+                    .artifacts_under(conversation, artifacts::FILE_KEY)?
+                    >= artifacts::FILE_LIMIT
+            {
+                continue;
+            }
+            let name = artifact
+                .path
+                .as_deref()
+                .and_then(|path| Path::new(path).file_name())
+                .and_then(|name| name.to_str())
+                .map(String::from);
+            self.store
+                .save_artifact(conversation, &key, &id, artifact.definitive)?;
+            self.append(
+                conversation,
+                EventBody::ArtifactAdded {
+                    artifact: id,
+                    kind: artifact.kind,
+                    url: artifact.url,
+                    title: artifact.title,
+                    source_item: item.map(String::from),
+                    source_message: message.map(String::from),
+                    path: artifact.path,
+                    name,
+                },
+            )?;
+        }
+        Ok(())
+    }
+}

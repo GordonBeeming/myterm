@@ -1,0 +1,971 @@
+//! What Codex says, turned into what the host understands. No input or output of its own.
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+use crate::conversation::agent::{AgentEvent, ItemEnd, ItemStart, PromptAsk};
+use crate::conversation::events::{Choice, ItemKind, ItemStatus, PromptKind, Status, TurnStatus};
+use crate::conversation::protocol::{Decision, Failure};
+use crate::conversation::util::prefix;
+
+const COMMAND_HEADLINE: usize = 80;
+
+#[derive(Default)]
+pub struct Output {
+    pub events: Vec<AgentEvent>,
+    /// Written back to Codex.
+    pub replies: Vec<Value>,
+}
+
+pub struct Answered {
+    pub reply: Option<Value>,
+    /// Words for the model that no reply can carry.
+    pub message: Option<String>,
+}
+
+enum Waiting {
+    /// A command or a file change.
+    Approval {
+        request: Value,
+    },
+    Grant {
+        request: Value,
+        permissions: Value,
+    },
+    Elicitation {
+        request: Value,
+    },
+    /// One of the questions of a request that is answered once all of them are.
+    Question {
+        request: Value,
+        question: String,
+        blocking: bool,
+    },
+    /// A question the model did not stop for, answered with an ordinary message.
+    Aside {
+        title: String,
+    },
+}
+
+struct Batch {
+    remaining: usize,
+    answers: serde_json::Map<String, Value>,
+}
+
+pub struct Translator {
+    thread: Option<String>,
+    turn: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    /// Whether the person chose them, so that they are sent with the next turn.
+    chosen_model: Option<String>,
+    chosen_effort: Option<String>,
+    context_used: Option<u64>,
+    context_window: Option<u64>,
+    usage_limit: Option<Value>,
+    waiting: HashMap<String, Waiting>,
+    batches: HashMap<String, Batch>,
+    /// The files of each change still open, to say what an approval is about.
+    changes: HashMap<String, Vec<String>>,
+    plans: u64,
+    error_reported: bool,
+    /// The reasoning levels each model offers, by id. A model that is not listed is not checked.
+    efforts: HashMap<String, Vec<String>>,
+    /// Progress notes still open, whose words are not part of the answer.
+    notes: HashSet<String>,
+}
+
+impl Translator {
+    pub fn new(
+        model: Option<String>,
+        effort: Option<String>,
+        efforts: HashMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            thread: None,
+            turn: None,
+            model: model.clone(),
+            effort: effort.clone(),
+            chosen_model: model,
+            chosen_effort: effort,
+            context_used: None,
+            context_window: None,
+            usage_limit: None,
+            waiting: HashMap::new(),
+            batches: HashMap::new(),
+            changes: HashMap::new(),
+            plans: 0,
+            error_reported: false,
+            efforts,
+            notes: HashSet::new(),
+        }
+    }
+
+    pub fn opened(&mut self, thread: &str, answer: &Value) -> AgentEvent {
+        self.thread = Some(thread.to_owned());
+        if self.chosen_model.is_none() {
+            self.model = text(&answer["model"]);
+        }
+        if self.chosen_effort.is_none() {
+            self.effort = text(&answer["reasoningEffort"]);
+        }
+        self.status()
+    }
+
+    pub fn settings(&self) -> (Option<String>, Option<String>) {
+        (self.chosen_model.clone(), self.chosen_effort.clone())
+    }
+
+    pub fn turn(&self) -> Option<String> {
+        self.turn.clone()
+    }
+
+    pub fn set_model(&mut self, model: &str) -> Result<(), Failure> {
+        self.offers(Some(model), self.chosen_effort.as_deref())?;
+        self.model = Some(model.to_owned());
+        self.chosen_model = self.model.clone();
+        Ok(())
+    }
+
+    pub fn set_effort(&mut self, effort: &str) -> Result<(), Failure> {
+        self.offers(self.model.as_deref(), Some(effort))?;
+        self.effort = Some(effort.to_owned());
+        self.chosen_effort = self.effort.clone();
+        Ok(())
+    }
+
+    /// Whether what the conversation was opened with can be sent.
+    pub fn check_settings(&self) -> Result<(), Failure> {
+        self.offers(self.model.as_deref(), self.chosen_effort.as_deref())
+    }
+
+    fn offers(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), Failure> {
+        let (Some(model), Some(effort)) = (model, effort) else {
+            return Ok(());
+        };
+        match self.efforts.get(model) {
+            Some(offered) if !offered.iter().any(|known| known == effort) => {
+                Err(Failure::invalid(format!(
+                    "{model} does not offer {effort} reasoning. It offers {}.",
+                    offered.join(", ")
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn status(&self) -> AgentEvent {
+        AgentEvent::Status(Status {
+            context_used: self.context_used,
+            context_window: self.context_window,
+            model: self.model.clone(),
+            reasoning: self.effort.clone(),
+            usage_limit: self.usage_limit.clone(),
+            ..Status::default()
+        })
+    }
+
+    pub fn message(&mut self, message: &Value) -> Output {
+        let mut output = Output::default();
+        let params = &message["params"];
+        match (message["method"].as_str(), message.get("id")) {
+            (Some(method), Some(id)) => self.request(method, id.clone(), params, &mut output),
+            (Some(method), None) => self.notification(method, params, &mut output),
+            (None, _) => self.response(&message["result"], &mut output),
+        }
+        output
+    }
+
+    fn response(&mut self, result: &Value, output: &mut Output) {
+        // Only a started turn has this shape. The session is reported now rather than when the
+        // thread opens, because Codex cannot resume a thread that never had a turn.
+        if let (Some(turn), Some(thread)) = (text(&result["turn"]["id"]), self.thread.clone()) {
+            self.turn = Some(turn);
+            output
+                .events
+                .push(AgentEvent::Session { session_id: thread });
+        }
+    }
+
+    fn notification(&mut self, method: &str, params: &Value, output: &mut Output) {
+        // Subagents have threads of their own, whose turns are not this conversation's.
+        if let (Some(ours), Some(theirs)) = (&self.thread, params["threadId"].as_str()) {
+            if ours != theirs {
+                return;
+            }
+        }
+        let events = &mut output.events;
+        match method {
+            "turn/started" => {
+                self.turn = text(&params["turn"]["id"]);
+                self.error_reported = false;
+                events.push(AgentEvent::TurnStarted);
+            }
+            "turn/completed" => self.completed(&params["turn"], events),
+            "item/started" => self.item_started(&params["item"], events),
+            "item/completed" => self.item_completed(&params["item"], events),
+            "item/agentMessage/delta" => {
+                if let (Some(key), Some(piece)) = (text(&params["itemId"]), text(&params["delta"]))
+                {
+                    if !self.notes.contains(&key) {
+                        events.push(AgentEvent::ItemDelta { key, text: piece });
+                    }
+                }
+            }
+            "turn/plan/updated" => self.plan(params, events),
+            "thread/tokenUsage/updated" => {
+                let usage = &params["tokenUsage"];
+                // The last request's total is what now fills the context.
+                self.context_used = usage["last"]["totalTokens"].as_u64();
+                self.context_window = usage["modelContextWindow"].as_u64();
+                events.push(self.status());
+            }
+            "account/rateLimits/updated" => {
+                let limit = &params["rateLimits"]["primary"];
+                if limit.is_object() {
+                    self.usage_limit = Some(limit.clone());
+                    events.push(self.status());
+                }
+            }
+            "model/rerouted" => {
+                if let Some(model) = text(&params["toModel"]) {
+                    self.model = Some(model);
+                    events.push(self.status());
+                }
+            }
+            "serverRequest/resolved" => {
+                let request = &params["requestId"];
+                let keys: Vec<_> = self
+                    .waiting
+                    .iter()
+                    .filter(|(_, waiting)| waiting.request() == Some(request))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                self.clear(keys, events);
+                self.batches.remove(&request.to_string());
+            }
+            "error" => {
+                if params["willRetry"].as_bool() != Some(true) {
+                    self.error(&params["error"], events);
+                }
+            }
+            // Made by our own connection for a request nobody was waiting on.
+            "warning/refused" => {
+                if let Some(message) = text(&params["message"]) {
+                    events.push(AgentEvent::Error {
+                        message,
+                        code: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn error(&mut self, error: &Value, events: &mut Vec<AgentEvent>) {
+        let code = text(&error["codexErrorInfo"]);
+        let message = if code.as_deref() == Some("unauthorized") {
+            "Codex is not signed in on the server. Run `codex login` in a terminal there.".into()
+        } else {
+            text(&error["message"]).unwrap_or_else(|| "Codex reported an error.".into())
+        };
+        self.error_reported = true;
+        events.push(AgentEvent::Error { message, code });
+    }
+
+    fn completed(&mut self, turn: &Value, events: &mut Vec<AgentEvent>) {
+        let status = match turn["status"].as_str() {
+            Some("interrupted") => TurnStatus::Interrupted,
+            Some("failed") => TurnStatus::Failed,
+            _ => TurnStatus::Completed,
+        };
+        if status == TurnStatus::Failed && !self.error_reported {
+            self.error(&turn["error"], events);
+        }
+        // A question the model did not stop for can still be answered after its turn.
+        let keys = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| waiting.ends_with_turn())
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.clear(keys, events);
+        self.notes.clear();
+        let open: HashSet<_> = self
+            .waiting
+            .values()
+            .filter_map(|waiting| waiting.request().map(Value::to_string))
+            .collect();
+        self.batches.retain(|request, _| open.contains(request));
+        self.changes.clear();
+        self.turn = None;
+        events.push(AgentEvent::TurnCompleted { status });
+    }
+
+    fn clear(&mut self, keys: Vec<String>, events: &mut Vec<AgentEvent>) {
+        for key in keys {
+            self.waiting.remove(&key);
+            events.push(AgentEvent::PromptCleared { key });
+        }
+    }
+
+    fn plan(&mut self, params: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(steps) = params["plan"].as_array() else {
+            return;
+        };
+        let lines: Vec<_> = steps
+            .iter()
+            .filter_map(|step| {
+                let mark = match step["status"].as_str() {
+                    Some("completed") => "[x]",
+                    Some("inProgress") => "[~]",
+                    _ => "[ ]",
+                };
+                Some(format!("{mark} {}", step["step"].as_str()?))
+            })
+            .collect();
+        self.plans += 1;
+        let key = format!("plan-update-{}", self.plans);
+        let headline = "Updated the plan".to_owned();
+        events.push(AgentEvent::ItemStarted(ItemStart {
+            key: key.clone(),
+            kind: ItemKind::Plan,
+            headline: headline.clone(),
+            tool: None,
+            parent: None,
+            input: None,
+        }));
+        events.push(AgentEvent::ItemCompleted(ItemEnd {
+            key,
+            status: ItemStatus::Ok,
+            headline,
+            input: None,
+            output: Some(json!(lines.join("\n"))),
+            text: None,
+        }));
+    }
+
+    fn item_started(&mut self, item: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(key) = text(&item["id"]) else {
+            return;
+        };
+        let Some(described) = describe(item, false) else {
+            return;
+        };
+        if is_note(item) {
+            self.notes.insert(key.clone());
+        }
+        if item["type"] == "fileChange" {
+            self.changes.insert(key.clone(), paths(item));
+        }
+        events.push(AgentEvent::ItemStarted(ItemStart {
+            key,
+            kind: described.kind,
+            headline: described.headline,
+            tool: described.tool,
+            parent: None,
+            input: described.input,
+        }));
+    }
+
+    fn item_completed(&mut self, item: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(key) = text(&item["id"]) else {
+            return;
+        };
+        let Some(described) = describe(item, true) else {
+            return;
+        };
+        self.changes.remove(&key);
+        self.notes.remove(&key);
+        events.push(AgentEvent::ItemCompleted(ItemEnd {
+            key: key.clone(),
+            status: described.status,
+            headline: described.headline,
+            input: described.input,
+            output: described.output,
+            text: described.text,
+        }));
+        for (index, question) in item["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(title) = text(&question["title"]) else {
+                continue;
+            };
+            let prompt = format!("{key}:{index}");
+            let options = question["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| option.as_str())
+                .map(|label| choice(label, label, None))
+                .collect();
+            self.waiting.insert(
+                prompt.clone(),
+                Waiting::Aside {
+                    title: title.clone(),
+                },
+            );
+            events.push(AgentEvent::PromptRequested(PromptAsk {
+                key: prompt,
+                kind: PromptKind::Question,
+                title,
+                detail: None,
+                command: None,
+                options,
+                multi: false,
+                blocking: false,
+            }));
+        }
+    }
+
+    fn request(&mut self, method: &str, request: Value, params: &Value, output: &mut Output) {
+        let key = format!("request-{request}");
+        let reason = text(&params["reason"]);
+        match method {
+            "item/commandExecution/requestApproval" => {
+                let command = params["command"].as_str().map(unwrap_shell);
+                let network = params["networkApprovalContext"]["host"]
+                    .as_str()
+                    .map(|host| format!("Network access to {host}"));
+                self.waiting
+                    .insert(key.clone(), Waiting::Approval { request });
+                output.events.push(permission(
+                    key,
+                    "Run a command?",
+                    reason.or(network),
+                    command,
+                ));
+            }
+            "item/fileChange/requestApproval" => {
+                let files = params["itemId"]
+                    .as_str()
+                    .and_then(|item| self.changes.get(item))
+                    .map(|paths| paths.join("\n"));
+                let root = params["grantRoot"]
+                    .as_str()
+                    .map(|root| format!("Write access to {root}"));
+                let detail = join([reason, root, files]);
+                self.waiting
+                    .insert(key.clone(), Waiting::Approval { request });
+                output
+                    .events
+                    .push(permission(key, "Change files?", detail, None));
+            }
+            "item/permissions/requestApproval" => {
+                let permissions = params["permissions"].clone();
+                let detail = join([reason, Some(permissions.to_string())]);
+                self.waiting.insert(
+                    key.clone(),
+                    Waiting::Grant {
+                        request,
+                        permissions,
+                    },
+                );
+                output
+                    .events
+                    .push(permission(key, "Give Codex more access?", detail, None));
+            }
+            "item/tool/requestUserInput" => self.questions(request, params, output),
+            "mcpServer/elicitation/request" => {
+                let asks_for_fields = params["requestedSchema"]["properties"]
+                    .as_object()
+                    .is_some_and(|fields| !fields.is_empty());
+                let message = text(&params["message"]);
+                let server = text(&params["serverName"]).unwrap_or_else(|| "A tool server".into());
+                if asks_for_fields || params["mode"] == "url" {
+                    output
+                        .replies
+                        .push(json!({"id": request, "result": {"action": "decline"}}));
+                    output.events.push(AgentEvent::Error {
+                        message: format!(
+                            "{server} asked for something that can only be given in a terminal."
+                        ),
+                        code: None,
+                    });
+                } else {
+                    self.waiting
+                        .insert(key.clone(), Waiting::Elicitation { request });
+                    output.events.push(permission(
+                        key,
+                        &format!("Let {server} continue?"),
+                        message,
+                        None,
+                    ));
+                }
+            }
+            _ => output.replies.push(json!({
+                "id": request,
+                "error": {"code": -32601, "message": "MyTerm does not support this request."},
+            })),
+        }
+    }
+
+    fn questions(&mut self, request: Value, params: &Value, output: &mut Output) {
+        let questions: Vec<_> = params["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        // An answer is kept in the conversation's log, which is no place for a secret.
+        let secret = questions.iter().any(|q| q["isSecret"] == true);
+        // One that cannot be shown would leave the request waiting for ever, so all must be.
+        let mut ids = HashSet::new();
+        let shown = !questions.is_empty()
+            && questions.iter().all(|question| {
+                let filled = |name: &str| question[name].as_str().filter(|text| !text.is_empty());
+                filled("question").is_some() && filled("id").is_some_and(|id| ids.insert(id))
+            });
+        if secret || !shown {
+            output
+                .replies
+                .push(json!({"id": request, "result": {"answers": {}}}));
+            let message = if secret {
+                "Codex asked for a secret, which can only be given in a terminal."
+            } else {
+                "Codex asked a question that cannot be shown here. It was sent no answer."
+            };
+            output.events.push(AgentEvent::Error {
+                message: message.into(),
+                code: None,
+            });
+            return;
+        }
+        let blocking = params["isBlocking"].as_bool() != Some(false);
+        let mut remaining = 0;
+        for question in questions {
+            let (Some(id), Some(title)) = (text(&question["id"]), text(&question["question"]))
+            else {
+                continue;
+            };
+            let key = format!("request-{request}:{id}");
+            let options = question["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    let label = option["label"].as_str()?;
+                    Some(choice(label, label, text(&option["description"])))
+                })
+                .collect();
+            remaining += 1;
+            self.waiting.insert(
+                key.clone(),
+                Waiting::Question {
+                    request: request.clone(),
+                    question: id,
+                    blocking,
+                },
+            );
+            output.events.push(AgentEvent::PromptRequested(PromptAsk {
+                key,
+                kind: PromptKind::Question,
+                title,
+                detail: text(&question["header"]),
+                command: None,
+                options,
+                multi: false,
+                blocking,
+            }));
+        }
+        self.batches.insert(
+            request.to_string(),
+            Batch {
+                remaining,
+                answers: serde_json::Map::new(),
+            },
+        );
+    }
+
+    /// What to hand Codex for an answer. Nothing changes until `settle`.
+    pub fn answer(&self, key: &str, decision: &Decision) -> Result<Answered, Failure> {
+        let waiting = self
+            .waiting
+            .get(key)
+            .ok_or_else(|| Failure::invalid("Codex is no longer waiting for that answer."))?;
+        let choice = decision.choice.as_deref();
+        let note = decision
+            .message
+            .clone()
+            .filter(|message| !message.trim().is_empty());
+        let words = words(decision);
+        let answered = match waiting {
+            Waiting::Approval { request } => {
+                let decision = match choice {
+                    Some("allow") => "accept",
+                    Some("allowSession") => "acceptForSession",
+                    _ => "decline",
+                };
+                Answered {
+                    reply: Some(json!({"id": request, "result": {"decision": decision}})),
+                    message: note,
+                }
+            }
+            Waiting::Grant {
+                request,
+                permissions,
+            } => {
+                let (permissions, scope) = match choice {
+                    Some("allow") => (permissions.clone(), "turn"),
+                    Some("allowSession") => (permissions.clone(), "session"),
+                    _ => (json!({}), "turn"),
+                };
+                Answered {
+                    reply: Some(json!({
+                        "id": request,
+                        "result": {"permissions": permissions, "scope": scope},
+                    })),
+                    message: note,
+                }
+            }
+            Waiting::Elicitation { request } => {
+                let result = match choice {
+                    Some("allow" | "allowSession") => json!({"action": "accept", "content": {}}),
+                    _ => json!({"action": "decline"}),
+                };
+                Answered {
+                    reply: Some(json!({"id": request, "result": result})),
+                    message: note,
+                }
+            }
+            Waiting::Question {
+                request, question, ..
+            } => {
+                let reply = self
+                    .batches
+                    .get(&request.to_string())
+                    .filter(|batch| batch.remaining <= 1)
+                    .map(|batch| {
+                        let mut answers = batch.answers.clone();
+                        answers.insert(question.clone(), json!({"answers": words}));
+                        json!({"id": request, "result": {"answers": answers}})
+                    });
+                Answered {
+                    reply,
+                    message: None,
+                }
+            }
+            Waiting::Aside { title } => Answered {
+                reply: None,
+                message: Some(format!("{title}\n{}", words.join(", "))),
+            },
+        };
+        Ok(answered)
+    }
+
+    /// The answer has been handed over.
+    pub fn settle(&mut self, key: &str, decision: &Decision) {
+        let Some(Waiting::Question {
+            request, question, ..
+        }) = self.waiting.remove(key)
+        else {
+            return;
+        };
+        let id = request.to_string();
+        if let Some(batch) = self.batches.get_mut(&id) {
+            batch
+                .answers
+                .insert(question, json!({"answers": words(decision)}));
+            batch.remaining = batch.remaining.saturating_sub(1);
+            if batch.remaining == 0 {
+                self.batches.remove(&id);
+            }
+        }
+    }
+}
+
+fn words(decision: &Decision) -> Vec<String> {
+    decision
+        .choices
+        .iter()
+        .flatten()
+        .cloned()
+        .chain(decision.text.clone().filter(|text| !text.is_empty()))
+        .collect()
+}
+
+impl Waiting {
+    /// Whether the turn's end leaves nothing to answer.
+    fn ends_with_turn(&self) -> bool {
+        match self {
+            Self::Question { blocking, .. } => *blocking,
+            Self::Aside { .. } => false,
+            _ => true,
+        }
+    }
+
+    fn request(&self) -> Option<&Value> {
+        match self {
+            Self::Approval { request }
+            | Self::Grant { request, .. }
+            | Self::Elicitation { request }
+            | Self::Question { request, .. } => Some(request),
+            Self::Aside { .. } => None,
+        }
+    }
+}
+
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+fn join<const N: usize>(parts: [Option<String>; N]) -> Option<String> {
+    let parts: Vec<_> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn choice(id: &str, label: &str, description: Option<String>) -> Choice {
+    Choice {
+        id: id.into(),
+        label: label.into(),
+        description,
+    }
+}
+
+fn permission(
+    key: String,
+    title: &str,
+    detail: Option<String>,
+    command: Option<String>,
+) -> AgentEvent {
+    AgentEvent::PromptRequested(PromptAsk {
+        key,
+        kind: PromptKind::Permission,
+        title: title.into(),
+        detail,
+        command,
+        options: vec![
+            choice("allow", "Allow once", None),
+            choice("allowSession", "Allow for this conversation", None),
+            choice("deny", "Deny", None),
+        ],
+        multi: false,
+        blocking: true,
+    })
+}
+
+/// Codex runs commands through a login shell; a person wants the command itself.
+fn unwrap_shell(command: &str) -> String {
+    let Some((shell, script)) = command.split_once(" -lc ") else {
+        return command.to_owned();
+    };
+    if !shell.ends_with("sh") || shell.contains(' ') {
+        return command.to_owned();
+    }
+    let script = script.trim();
+    let inside = |quote: char| {
+        script
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+    };
+    if let Some(script) = inside('\'') {
+        script.replace("'\\''", "'")
+    } else if let Some(script) = inside('"') {
+        script.replace("\\\"", "\"")
+    } else {
+        script.to_owned()
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn paths(item: &Value) -> Vec<String> {
+    item["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|change| text(&change["path"]))
+        .collect()
+}
+
+/// What the model says along the way, as opposed to its answer.
+fn is_note(item: &Value) -> bool {
+    item["type"] == "agentMessage" && item["phase"] == "commentary"
+}
+
+struct Described {
+    kind: ItemKind,
+    headline: String,
+    tool: Option<String>,
+    status: ItemStatus,
+    input: Option<Value>,
+    output: Option<Value>,
+    text: Option<String>,
+}
+
+/// `None` for items a conversation does not show, including kinds this build does not know.
+fn describe(item: &Value, done: bool) -> Option<Described> {
+    let tense = |doing: &str, did: &str| if done { did } else { doing }.to_owned();
+    let mut described = Described {
+        kind: ItemKind::Tool,
+        headline: String::new(),
+        tool: None,
+        status: match item["status"].as_str() {
+            Some("failed") => ItemStatus::Error,
+            Some("declined") => ItemStatus::Denied,
+            _ => ItemStatus::Ok,
+        },
+        input: None,
+        output: None,
+        text: None,
+    };
+    let field = |name: &str| item.get(name).filter(|value| !value.is_null()).cloned();
+    let mut tool = |name: &str, headline: String| {
+        described.tool = Some(name.to_owned());
+        described.headline = headline;
+    };
+    match item["type"].as_str()? {
+        "agentMessage" if is_note(item) => {
+            described.kind = ItemKind::Thinking;
+            described.text = done.then(|| text(&item["text"])).flatten();
+            described.headline = described
+                .text
+                .as_deref()
+                .and_then(|note| note.trim().lines().next())
+                .map_or_else(
+                    || "Progress note".into(),
+                    |line| prefix(line, COMMAND_HEADLINE).to_owned(),
+                );
+        }
+        "agentMessage" => {
+            described.kind = ItemKind::Text;
+            described.headline = "Answer".into();
+            described.text = done.then(|| text(&item["text"])).flatten();
+        }
+        "reasoning" => {
+            described.kind = ItemKind::Thinking;
+            described.headline = tense("Thinking", "Thought for a moment");
+            let thoughts: Vec<_> = ["summary", "content"]
+                .iter()
+                .flat_map(|name| item[*name].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .collect();
+            described.text = (!thoughts.is_empty()).then(|| thoughts.join("\n\n"));
+        }
+        "plan" => {
+            described.kind = ItemKind::Plan;
+            described.headline = tense("Planning", "Made a plan");
+            described.output = done.then(|| field("text")).flatten();
+        }
+        "commandExecution" => {
+            let command = unwrap_shell(item["command"].as_str().unwrap_or_default());
+            let actions = item["commandActions"].as_array();
+            let action = actions
+                .filter(|actions| actions.len() == 1)
+                .and_then(|actions| actions.first());
+            let headline = match action.and_then(|action| action["type"].as_str()) {
+                Some("read") => format!(
+                    "{} {}",
+                    tense("Reading", "Read"),
+                    action
+                        .and_then(|action| action["name"].as_str())
+                        .unwrap_or("a file")
+                ),
+                Some("search") => match action.and_then(|action| action["query"].as_str()) {
+                    Some(query) => format!("{} for {query}", tense("Searching", "Searched")),
+                    None => tense("Searching", "Searched"),
+                },
+                Some("listFiles") => tense("Listing files", "Listed files"),
+                _ => {
+                    let line = command.lines().next().unwrap_or_default();
+                    format!(
+                        "{} {}",
+                        tense("Running", "Ran"),
+                        prefix(line, COMMAND_HEADLINE)
+                    )
+                }
+            };
+            tool("shell", headline);
+            described.input = Some(json!({"command": command}));
+            described.output = field("aggregatedOutput");
+        }
+        "fileChange" => {
+            let paths = paths(item);
+            let what = match paths.as_slice() {
+                [path] => file_name(path).to_owned(),
+                _ => format!("{} files", paths.len()),
+            };
+            let headline = if described.status == ItemStatus::Denied {
+                format!("Did not edit {what}")
+            } else {
+                format!("{} {what}", tense("Editing", "Edited"))
+            };
+            described.tool = Some("apply_patch".into());
+            described.headline = headline;
+            described.input = field("changes");
+        }
+        "mcpToolCall" => {
+            let server = item["server"].as_str().unwrap_or("a server");
+            let name = item["tool"].as_str().unwrap_or("a tool");
+            tool(name, format!("{} {server}: {name}", tense("Using", "Used")));
+            described.input = field("arguments");
+            described.output = field("error").or_else(|| field("result"));
+        }
+        "dynamicToolCall" => {
+            let name = item["tool"].as_str().unwrap_or("a tool");
+            tool(name, format!("{} {name}", tense("Using", "Used")));
+            described.input = field("arguments");
+            described.output = field("contentItems");
+        }
+        "webSearch" => {
+            let query = item["query"].as_str().unwrap_or_default();
+            let headline = tense("Searching the web", "Searched the web");
+            tool(
+                "web_search",
+                if query.is_empty() {
+                    headline
+                } else {
+                    format!("{headline} for {query}")
+                },
+            );
+            described.output = field("results");
+        }
+        "imageView" => {
+            let path = item["path"].as_str().unwrap_or_default();
+            tool(
+                "view_image",
+                format!("{} {}", tense("Looking at", "Looked at"), file_name(path)),
+            );
+        }
+        "imageGeneration" => {
+            tool(
+                "image_generation",
+                tense("Making an image", "Made an image"),
+            );
+            described.output = field("savedPath");
+        }
+        "collabAgentToolCall" => {
+            tool(
+                "agent",
+                tense("Working with a helper", "Worked with a helper"),
+            );
+            described.input = field("prompt");
+        }
+        "contextCompaction" => {
+            tool(
+                "compact",
+                tense("Compacting the context", "Compacted the context"),
+            );
+        }
+        "sleep" => tool("sleep", tense("Waiting", "Waited")),
+        _ => return None,
+    }
+    Some(described)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unwrap_shell;
+
+    #[test]
+    fn a_login_shell_wrapper_is_removed() {
+        assert_eq!(unwrap_shell("/bin/zsh -lc 'cargo test'"), "cargo test");
+        assert_eq!(unwrap_shell(r"/bin/zsh -lc 'echo '\''a'\'''"), "echo 'a'");
+        assert_eq!(unwrap_shell(r#"bash -lc "echo \"a\"""#), r#"echo "a""#);
+        assert_eq!(unwrap_shell("ls -la"), "ls -la");
+    }
+}

@@ -1,9 +1,11 @@
+use crate::conversation_route::{self, HostEndpoint, HostRoute};
+use crate::conversation_supervisor::Supervisor;
 use crate::direct::{self, DirectListener, DirectStream, PendingDirect};
 use crate::relay_ingress::{RelayCandidate, RelayIngress, MAX_RELAY_PEERS};
 use crate::restart::Exit;
 use crate::server::{
-    descriptor_budget, flush, send_rejection, valid_relay_request, HEADER_SIZE, MAX_CONNECTIONS,
-    MAX_FRAME,
+    descriptor_budget, flush, queue_frame, send_rejection, valid_relay_request, HEADER_SIZE,
+    MAX_CONNECTIONS, MAX_FRAME,
 };
 use crate::session::check;
 use crate::socket::{PeerEvents, Socket};
@@ -28,7 +30,31 @@ const RETIRE_DRAIN: Duration = Duration::from_secs(3);
 const RETIRE_QUIET: Duration = Duration::from_millis(200);
 /// How long, in all, the replies an owner left behind get to reach their clients.
 const OWNER_REPLY_DRAIN: Duration = Duration::from_secs(1);
+/// Descriptors kept for relay clients beside the two that every connection has: the far end of the
+/// carrier and both ends of a handshake that has not finished.
+const RELAY_RESERVE: usize = 3 * MAX_RELAY_PEERS + 4;
 const FAILURE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
+// The terminal frames the bridge needs to recognise when a relay client also has conversations.
+const VIEW_ATTACH: u8 = 6;
+const DETACH: u8 = 10;
+const CHECKPOINT_ATTACH: u8 = 12;
+const QUERY_CONTROL: u8 = 15;
+const CAPABILITIES: u8 = 16;
+const REPLAY_ATTACH: u8 = 18;
+const RESUME: u8 = 19;
+const LIST_SESSIONS: u8 = 20;
+const RESTART_SERVER: u8 = 23;
+const READY: u8 = 0x81;
+const END: u8 = 0x83;
+const OUTPUT_BEHIND: u8 = 0x91;
+
+/// What the frontend does for conversations: keep their host running, and connect relay clients
+/// to it. Local clients talk to the host themselves.
+pub struct Conversations {
+    pub supervisor: Supervisor,
+    pub host: HostEndpoint,
+}
 
 pub fn preflight() -> io::Result<()> {
     PeerEvents::queue()?;
@@ -48,6 +74,7 @@ pub fn run(
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
     mut direct: Option<DirectListener>,
     relay: Option<RelayIngress>,
+    mut conversations: Option<Conversations>,
     owner_restarted: impl Fn() -> Option<Exit>,
     stopping: impl Fn() -> bool,
 ) -> io::Result<Exit> {
@@ -58,13 +85,15 @@ pub fn run(
     } else {
         0
     };
-    let relay = relay.filter(|_| budget.saturating_sub(pending_limit) > 3 * MAX_RELAY_PEERS + 4);
-    let relay_reserve = if relay.is_some() {
-        3 * MAX_RELAY_PEERS + 4
-    } else {
-        0
-    };
-    let limit = MAX_CONNECTIONS.min((budget - pending_limit - relay_reserve) / 2);
+    let relay = relay.filter(|_| relay_fits(budget, pending_limit));
+    let limit = connection_limit(budget, pending_limit, relay.is_some());
+    let host_endpoint = conversations
+        .as_ref()
+        .map(|conversations| conversations.host.clone())
+        .filter(|_| conversations_fit(budget, pending_limit, limit));
+    if relay.is_some() && conversations.is_some() && host_endpoint.is_none() {
+        eprintln!("The open-file limit leaves no room for conversations over the relay.");
+    }
     let mut connections = BTreeMap::<RawFd, Forwarder>::new();
     let mut accept_retry: Option<Instant> = None;
     let mut direct_retry: Option<Instant> = None;
@@ -80,6 +109,9 @@ pub fn run(
             return Ok(Exit::Finished);
         }
         let retiring = retire_at.is_some();
+        if let Some(conversations) = conversations.as_mut().filter(|_| !retiring) {
+            conversations.supervisor.tick(now);
+        }
         if let Some(relay) = relay.as_ref().filter(|_| !retiring) {
             while relay_pending.len() < MAX_RELAY_PEERS {
                 let Some(candidate) = relay.take_candidate() else {
@@ -123,13 +155,17 @@ pub fn run(
             )
         }));
         let first_connection = readiness.len();
-        let timeout = if connections.values_mut().any(Forwarder::has_buffered_input) {
+        let ready =
+            |proxy: &mut Forwarder| proxy.has_buffered_input() || proxy.can_queue_host_reply();
+        let timeout = if connections.values_mut().any(ready) {
             0
         } else {
             POLL_TIMEOUT
         };
         let keys: Vec<_> = connections.keys().copied().collect();
         readiness.extend(connections.values().flat_map(Forwarder::poll_entries));
+        let first_host = readiness.len();
+        readiness.extend(connections.values().map(Forwarder::host_poll_entry));
         if let Err(error) = check(unsafe {
             libc::poll(
                 readiness.as_mut_ptr(),
@@ -166,18 +202,37 @@ pub fn run(
                 hangups.insert(fd);
             }
         }
-        let (connection_events, _) = readiness[first_connection..].as_chunks::<2>();
-        for (key, events) in keys.into_iter().zip(connection_events) {
+        let (connection_events, _) = readiness[first_connection..first_host].as_chunks::<2>();
+        let events = connection_events.iter().zip(&readiness[first_host..]);
+        for (key, (events, host)) in keys.into_iter().zip(events) {
             if let Some(proxy) = connections.get_mut(&key) {
                 let mut client = events[0].revents;
                 let mut owner = events[1].revents;
                 if hangups.contains(&key) {
                     client |= libc::POLLHUP;
                 }
-                if hangups.contains(&proxy.owner.as_raw_fd()) {
+                if proxy
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| hangups.contains(&owner.as_raw_fd()))
+                {
                     owner |= libc::POLLHUP;
                 }
+                // Before anything moves, so that nothing a revoked client asked still goes out.
+                if !proxy.client.is_authorized() {
+                    connections.remove(&key);
+                    continue;
+                }
+                proxy.advance_host(host.revents, now);
                 match proxy.step_at(client, owner, now, retiring) {
+                    Ok(true) if proxy.wants_owner() => match open_owner(&connect_owner, &peers) {
+                        Ok(owner) => proxy.attach_owner(owner),
+                        Err(error) => {
+                            // Only the terminal failed. The client hears so and may ask again.
+                            eprintln!("Could not open a relay terminal owner stream: {error}");
+                            proxy.release_owner();
+                        }
+                    },
                     Ok(true) => {}
                     Ok(false) => {
                         connections.remove(&key);
@@ -250,7 +305,13 @@ pub fn run(
                         authorized: candidate.authorized,
                     };
                     match connect_client(client, &connect_owner, &peers) {
-                        Ok(proxy) => {
+                        Ok(mut proxy) => {
+                            if conversations.is_some() {
+                                proxy.route_conversations(HostRoute::new(
+                                    host_endpoint.clone(),
+                                    &candidate.client_id,
+                                ));
+                            }
                             connections.insert(proxy.client.as_raw_fd(), proxy);
                         }
                         Err(error) => {
@@ -336,11 +397,35 @@ fn connect_client(
     connect_owner: &impl Fn() -> io::Result<UnixStream>,
     peers: &PeerEvents,
 ) -> io::Result<Forwarder> {
+    let owner = open_owner(connect_owner, peers)?;
+    peers.watch(&client)?;
+    Ok(Forwarder::new(client, owner))
+}
+
+fn open_owner(
+    connect_owner: &impl Fn() -> io::Result<UnixStream>,
+    peers: &PeerEvents,
+) -> io::Result<UnixStream> {
     let owner = connect_owner()?;
     owner.set_nonblocking(true)?;
-    peers.watch(&client)?;
     peers.watch(&owner)?;
-    Ok(Forwarder::new(client, owner))
+    Ok(owner)
+}
+
+fn relay_fits(budget: usize, pending: usize) -> bool {
+    budget.saturating_sub(pending) > RELAY_RESERVE
+}
+
+/// Whether each relay client can have a connection to the conversation host as well, out of what
+/// the terminals leave. Conversations never lower the number of terminals.
+fn conversations_fit(budget: usize, pending: usize, limit: usize) -> bool {
+    budget.saturating_sub(pending + RELAY_RESERVE + 2 * limit) >= MAX_RELAY_PEERS
+}
+
+/// How many clients fit when each needs a descriptor for itself and one for its owner.
+fn connection_limit(budget: usize, pending: usize, relay: bool) -> usize {
+    let reserve = if relay { RELAY_RESERVE } else { 0 };
+    MAX_CONNECTIONS.min((budget - pending - reserve) / 2)
 }
 
 enum ClientStream {
@@ -394,10 +479,24 @@ impl ClientStream {
     fn has_buffered_input(&mut self) -> bool {
         match self {
             Self::Relay { stream, frames, .. } => {
-                frames.has_output() || stream.has_buffered_input()
+                !frames.waits_for_owner() && (frames.has_output() || stream.has_buffered_input())
             }
             Self::Direct(stream) => stream.has_buffered_input(),
             Self::Local(_) => false,
+        }
+    }
+
+    fn frames(&self) -> Option<&RelayOwnerFrames> {
+        match self {
+            Self::Relay { frames, .. } => Some(frames),
+            _ => None,
+        }
+    }
+
+    fn frames_mut(&mut self) -> Option<&mut RelayOwnerFrames> {
+        match self {
+            Self::Relay { frames, .. } => Some(frames),
+            _ => None,
         }
     }
 
@@ -439,11 +538,31 @@ impl Write for ClientStream {
     }
 }
 
+/// Which owner connection the next terminal frame of a relay client belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerStage {
+    /// The open one.
+    Serving,
+    /// None yet: the open one has finished and is about to close, and would lose the frame.
+    Finishing,
+    /// A new one, which only a request that can come first may open.
+    Absent,
+}
+
 struct RelayOwnerFrames {
     client_id: [u8; 16],
     bytes: Vec<u8>,
     read_offset: usize,
     permitted: bool,
+    /// Whether conversation requests are accepted, rather than refused as unknown.
+    conversations: bool,
+    /// A whole conversation request, to be taken before the next read.
+    request: Option<(u8, Vec<u8>)>,
+    /// Whether the client outlives its owner connection.
+    outlives_owner: bool,
+    stage: OwnerStage,
+    /// Whether the owner connection was asked anything.
+    asked: bool,
 }
 
 impl RelayOwnerFrames {
@@ -453,7 +572,36 @@ impl RelayOwnerFrames {
             bytes: Vec::new(),
             read_offset: 0,
             permitted: false,
+            conversations: false,
+            request: None,
+            outlives_owner: false,
+            stage: OwnerStage::Serving,
+            asked: false,
         }
+    }
+
+    /// Whether a whole terminal frame is held until the finished owner connection has closed.
+    fn waits_for_owner(&self) -> bool {
+        self.stage == OwnerStage::Finishing && !self.permitted && self.has_whole_frame()
+    }
+
+    fn has_whole_frame(&self) -> bool {
+        self.bytes
+            .first_chunk::<HEADER_SIZE>()
+            .is_some_and(|[_, a, b, c, d]| {
+                self.bytes.len() == HEADER_SIZE + u32::from_be_bytes([*a, *b, *c, *d]) as usize
+            })
+    }
+
+    /// Forgets the owner connection that closed, with what is left of a frame meant for it.
+    fn release_owner(&mut self) {
+        if self.permitted {
+            self.bytes.clear();
+            self.read_offset = 0;
+            self.permitted = false;
+        }
+        self.stage = OwnerStage::Absent;
+        self.asked = false;
     }
 
     fn has_output(&self) -> bool {
@@ -477,9 +625,29 @@ impl RelayOwnerFrames {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             self.fill(stream, HEADER_SIZE + payload)?;
+            if self.conversations && conversation_route::is_request(self.bytes[0]) {
+                let payload = self.bytes.split_off(HEADER_SIZE);
+                self.request = Some((self.bytes[0], payload));
+                self.bytes.clear();
+                // Nothing for the owner, but more may follow at once.
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             if !valid_relay_request(self.bytes[0], &self.bytes[HEADER_SIZE..], &self.client_id) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
+            match self.stage {
+                OwnerStage::Serving => {}
+                OwnerStage::Finishing => return Err(io::ErrorKind::WouldBlock.into()),
+                OwnerStage::Absent if opens_owner(self.bytes[0]) => {
+                    self.stage = OwnerStage::Serving;
+                }
+                OwnerStage::Absent => {
+                    // It was meant for the terminal that ended while the frame was on its way.
+                    self.bytes.clear();
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            self.asked = true;
             self.permitted = true;
         }
         let available = &self.bytes[self.read_offset..];
@@ -487,6 +655,10 @@ impl RelayOwnerFrames {
         output[..count].copy_from_slice(&available[..count]);
         self.read_offset += count;
         if self.read_offset == self.bytes.len() {
+            // The owner always closes after these, so whatever follows is for the next one.
+            if matches!(self.bytes[0], DETACH | QUERY_CONTROL) && self.outlives_owner {
+                self.stage = OwnerStage::Finishing;
+            }
             self.bytes.clear();
             self.read_offset = 0;
             self.permitted = false;
@@ -511,9 +683,25 @@ impl RelayOwnerFrames {
     }
 }
 
+/// Whether a session owner accepts this as the first thing a connection says.
+fn opens_owner(kind: u8) -> bool {
+    matches!(
+        kind,
+        VIEW_ATTACH
+            | CHECKPOINT_ATTACH
+            | QUERY_CONTROL
+            | CAPABILITIES
+            | REPLAY_ATTACH
+            | RESUME
+            | LIST_SESSIONS
+            | RESTART_SERVER
+    )
+}
+
 struct Forwarder {
     client: ClientStream,
-    owner: UnixStream,
+    /// Absent only for a relay client whose terminal ended while it still has conversations.
+    owner: Option<UnixStream>,
     to_client: VecDeque<u8>,
     to_owner: VecDeque<u8>,
     client_read_finished: bool,
@@ -526,13 +714,18 @@ struct Forwarder {
     owner_write_finished: bool,
     client_frame: FrameBoundary,
     client_quiet_since: Option<Instant>,
+    /// Set for relay clients of a server that offers conversations.
+    host: Option<HostRoute>,
+    owner_frame: FrameBoundary,
+    /// How much of `to_client` goes out before the last conversation frame in it has.
+    host_queued: usize,
 }
 
 impl Forwarder {
     fn new(client: ClientStream, owner: UnixStream) -> Self {
         Self {
             client,
-            owner,
+            owner: Some(owner),
             to_client: VecDeque::new(),
             to_owner: VecDeque::new(),
             client_read_finished: false,
@@ -545,6 +738,135 @@ impl Forwarder {
             owner_write_finished: false,
             client_frame: FrameBoundary::default(),
             client_quiet_since: None,
+            host: None,
+            owner_frame: FrameBoundary::default(),
+            host_queued: 0,
+        }
+    }
+
+    fn route_conversations(&mut self, host: HostRoute) {
+        if let Some(frames) = self.client.frames_mut() {
+            frames.conversations = true;
+            self.host = Some(host);
+        }
+    }
+
+    fn host_poll_entry(&self) -> libc::pollfd {
+        self.host
+            .as_ref()
+            .map_or(poll_entry(-1, 0), HostRoute::poll_entry)
+    }
+
+    fn advance_host(&mut self, events: i16, now: Instant) {
+        if let Some(host) = &mut self.host {
+            host.advance(events, now);
+        }
+    }
+
+    fn has_conversations(&self) -> bool {
+        self.host.as_ref().is_some_and(HostRoute::is_in_use)
+    }
+
+    fn submit_conversation_request(&mut self, now: Instant) {
+        let request = self
+            .client
+            .frames_mut()
+            .and_then(|frames| frames.request.take());
+        if let (Some(host), Some((kind, payload))) = (&mut self.host, request) {
+            host.submit(kind, &payload, now);
+        }
+    }
+
+    /// Whether the client asked for a terminal and has no owner connection to ask.
+    fn wants_owner(&self) -> bool {
+        self.owner.is_none() && !self.owner_read_finished && !self.to_owner.is_empty()
+    }
+
+    fn attach_owner(&mut self, owner: UnixStream) {
+        self.owner = Some(owner);
+        self.owner_frame = FrameBoundary::default();
+    }
+
+    /// Whether the client stays when its owner connection has closed. It must have been told that
+    /// its terminal ended, or have had none. A terminal that ends without a word is one the client
+    /// recovers by connecting again, so there the connection closes. An attach the owner never
+    /// answered gave the client no terminal: it met a connection that was already timing out.
+    fn outlives_owner(&self, retiring: bool) -> bool {
+        self.has_conversations()
+            && !retiring
+            && !self.client_read_finished
+            && !self.client_write_finished
+            && !self.client_hangup
+            && self.owner_frame.is_at_boundary()
+            && (self.owner_said_goodbye() || !self.owner_frame.ready)
+    }
+
+    fn owner_said_goodbye(&self) -> bool {
+        matches!(self.owner_frame.last, Some(END | OUTPUT_BEHIND))
+    }
+
+    fn release_owner(&mut self) {
+        if self.client.frames().is_some_and(|frames| frames.asked) && !self.owner_said_goodbye() {
+            // The owner drops a connection that does not attach in time. What the client learned
+            // or asked on it is gone, and only the end of the connection would have said so.
+            let message = b"Local terminal request ended. Ask again to continue.";
+            queue_frame(&mut self.to_client, END, message);
+        }
+        if let Some(frames) = self.client.frames_mut() {
+            frames.release_owner();
+        }
+        self.owner = None;
+        self.owner_hangup = false;
+        self.owner_read_finished = false;
+        self.owner_write_finished = false;
+        self.response_drain_since = None;
+        self.to_owner.clear();
+        self.client_frame = FrameBoundary::default();
+        self.client_quiet_since = None;
+        self.owner_frame = FrameBoundary::default();
+    }
+
+    /// Reads the owner. While a conversation frame waits its turn, reads no further than the end
+    /// of the terminal frame it has to follow.
+    fn read_owner(&mut self) -> io::Result<()> {
+        let Some(owner) = &self.owner else {
+            return Ok(());
+        };
+        let turn = self.host_queued == 0 && self.host.as_ref().is_some_and(HostRoute::has_reply);
+        let limit = match self.owner_frame.until_boundary() {
+            0 if turn => return Ok(()),
+            rest if turn => rest,
+            _ => BUFFER,
+        };
+        let observed = self.host.is_some().then_some(&mut self.owner_frame);
+        let progress = read_up_to(&mut &*owner, &mut self.to_client, limit, |bytes| {
+            if let Some(frame) = observed {
+                frame.observe(bytes);
+            }
+        })?;
+        self.owner_read_finished = progress == ReadProgress::Closed;
+        Ok(())
+    }
+
+    /// Nothing in poll stands for a reply that waits here, so the loop must not wait while this is
+    /// true.
+    fn can_queue_host_reply(&self) -> bool {
+        self.host_queued == 0
+            && !self.owner_read_finished
+            && !self.client_write_finished
+            && self.owner_frame.is_at_boundary()
+            && self.host.as_ref().is_some_and(HostRoute::has_reply)
+    }
+
+    /// Queues the next conversation frame once the last one is out and no terminal frame is open,
+    /// so neither side splits a frame of the other or holds it up for longer than one frame.
+    fn queue_host_reply(&mut self) {
+        if !self.can_queue_host_reply() {
+            return;
+        }
+        if let Some(reply) = self.host.as_mut().and_then(HostRoute::next_reply) {
+            self.to_client.extend(reply);
+            self.host_queued = self.to_client.len();
         }
     }
 
@@ -555,7 +877,11 @@ impl Forwarder {
             return true;
         }
         if !self.owner_read_finished {
-            match read_into(&mut &self.owner, &mut self.to_client, |_| {}) {
+            let progress = match &self.owner {
+                Some(owner) => read_into(&mut &*owner, &mut self.to_client, |_| {}),
+                None => Ok(ReadProgress::Closed),
+            };
+            match progress {
                 Ok(ReadProgress::Pending) => {}
                 Ok(ReadProgress::Drained | ReadProgress::Closed) => self.owner_read_finished = true,
                 Err(error) => {
@@ -584,7 +910,12 @@ impl Forwarder {
     }
 
     fn poll_entries(&self) -> [libc::pollfd; 2] {
+        let held = self
+            .client
+            .frames()
+            .is_some_and(RelayOwnerFrames::waits_for_owner);
         let client_read = !self.client_read_finished
+            && !(held && !self.owner_read_finished)
             && ((!self.owner_write_finished && self.to_owner.len() < BUFFER)
                 || (self.owner_read_finished && self.client.is_tls()));
         let owner_read = !self.owner_read_finished && self.to_client.len() < BUFFER;
@@ -595,7 +926,9 @@ impl Forwarder {
                 !self.client_write_finished
                     && (!self.to_client.is_empty() || self.client.wants_write()),
             ),
-            io_events(&self.owner, owner_read, !self.to_owner.is_empty()),
+            self.owner.as_ref().map_or(poll_entry(-1, 0), |owner| {
+                io_events(owner, owner_read, !self.to_owner.is_empty())
+            }),
         ]
     }
 
@@ -633,6 +966,10 @@ impl Forwarder {
             // Once an existing client has no more bytes ready, half-close its
             // owner stream after flushing. Keep the lease while the owner reads
             // those requests, so it cannot fence them out during replacement.
+            let outlives_owner = self.has_conversations();
+            if let Some(frames) = self.client.frames_mut() {
+                frames.outlives_owner = outlives_owner;
+            }
             let progress = read_into(&mut self.client, &mut self.to_owner, |bytes| {
                 self.client_frame.observe(bytes)
             })?;
@@ -652,11 +989,20 @@ impl Forwarder {
                 }
             };
         }
+        self.submit_conversation_request(now);
         let queued_before_write = self.to_owner.len();
         if !self.owner_read_finished && (self.owner_hangup || owner_events & libc::POLLIN != 0) {
-            self.owner_read_finished =
-                read_into(&mut &self.owner, &mut self.to_client, |_| {})? == ReadProgress::Closed;
+            self.read_owner()?;
         }
+        if self.has_conversations() && self.owner_said_goodbye() {
+            if let Some(frames) = self.client.frames_mut() {
+                frames.stage = OwnerStage::Finishing;
+            }
+        }
+        if self.owner_read_finished && self.owner.is_some() && self.outlives_owner(retiring) {
+            self.release_owner();
+        }
+        self.queue_host_reply();
 
         if self.owner_read_finished {
             self.owner_write_finished = true;
@@ -672,7 +1018,11 @@ impl Forwarder {
             }
         }
         if !self.client_write_finished {
+            let queued = self.to_client.len();
             self.client_write_finished = !flush_to_peer(&mut self.to_client, &mut self.client)?;
+            self.host_queued = self
+                .host_queued
+                .saturating_sub(queued - self.to_client.len());
             if self.owner_read_finished && self.to_client.is_empty() && !self.client_write_finished
             {
                 if let Some(stream) = self.client.tls_mut() {
@@ -684,16 +1034,23 @@ impl Forwarder {
         if self.client_write_finished {
             self.to_client.clear();
         }
-        if !self.owner_write_finished {
-            if !flush_to_peer(&mut self.to_owner, &mut &self.owner)? {
+        if let Some(owner) = self.owner.as_ref().filter(|_| !self.owner_write_finished) {
+            if !flush_to_peer(&mut self.to_owner, &mut &*owner)? {
                 self.owner_write_finished = true;
             } else if self.client_read_finished && self.to_owner.is_empty() {
                 // Signal EOF only after all residual client bytes reached the owner.
                 // Leave the read side open while the owner dispatches those frames.
-                self.owner.shutdown(Shutdown::Write)?;
+                owner.shutdown(Shutdown::Write)?;
                 self.owner_write_finished = true;
             }
+        } else if self.owner.is_none() && self.client_read_finished && self.to_owner.is_empty() {
+            // With no owner left to end the connection, the client's last byte does.
+            self.owner_read_finished = true;
         }
+        let held = self
+            .client
+            .frames()
+            .is_some_and(RelayOwnerFrames::waits_for_owner);
         let client_draining =
             self.client_hangup || self.client_read_finished || self.client_write_finished;
         let owner_draining = self.owner_write_finished || self.owner_hangup;
@@ -701,7 +1058,9 @@ impl Forwarder {
         if !retiring
             && !client_draining
             && !owner_draining
-            && self.client.expired(self.to_owner.len() == BUFFER, now)
+            && self
+                .client
+                .expired(self.to_owner.len() == BUFFER || held, now)
         {
             return Ok(false);
         }
@@ -729,6 +1088,10 @@ impl Forwarder {
         }
         Ok(!self.owner_read_finished
             || !self.to_client.is_empty()
+            || self
+                .host
+                .as_ref()
+                .is_some_and(HostRoute::has_unsent_requests)
             || (direct && (!self.client_read_finished || !self.client_write_finished)))
     }
 }
@@ -761,6 +1124,10 @@ struct FrameBoundary {
     header: [u8; HEADER_SIZE],
     header_len: usize,
     remaining: usize,
+    /// The kind of the last whole frame.
+    last: Option<u8>,
+    /// Whether one of the frames gave the client a terminal.
+    ready: bool,
 }
 
 impl FrameBoundary {
@@ -770,6 +1137,9 @@ impl FrameBoundary {
                 let consumed = bytes.len().min(self.remaining);
                 self.remaining -= consumed;
                 bytes = &bytes[consumed..];
+                if self.remaining == 0 {
+                    self.finish_frame();
+                }
                 continue;
             }
             let consumed = bytes.len().min(self.header.len() - self.header_len);
@@ -780,7 +1150,25 @@ impl FrameBoundary {
             if self.header_len == self.header.len() {
                 self.remaining = u32::from_be_bytes(self.header[1..].try_into().unwrap()) as usize;
                 self.header_len = 0;
+                if self.remaining == 0 {
+                    self.finish_frame();
+                }
             }
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        self.last = Some(self.header[0]);
+        self.ready |= self.header[0] == READY;
+    }
+
+    /// The bytes known to be missing from the frame that is open. A header has to arrive before
+    /// its payload can be counted.
+    fn until_boundary(&self) -> usize {
+        match (self.remaining, self.header_len) {
+            (0, 0) => 0,
+            (0, received) => HEADER_SIZE - received,
+            (remaining, _) => remaining,
         }
     }
 
@@ -794,7 +1182,17 @@ fn read_into(
     queue: &mut VecDeque<u8>,
     observe: impl FnOnce(&[u8]),
 ) -> io::Result<ReadProgress> {
-    let limit = BUFFER - queue.len();
+    read_up_to(stream, queue, BUFFER, observe)
+}
+
+fn read_up_to(
+    stream: &mut impl Read,
+    queue: &mut VecDeque<u8>,
+    limit: usize,
+    observe: impl FnOnce(&[u8]),
+) -> io::Result<ReadProgress> {
+    // A conversation frame can take the queue past its usual size.
+    let limit = limit.min(BUFFER.saturating_sub(queue.len()));
     if limit == 0 {
         return Ok(ReadProgress::Pending);
     }
@@ -835,6 +1233,10 @@ fn retryable(error: &io::Error) -> bool {
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     )
 }
+
+#[cfg(test)]
+#[path = "conversation/relay_route_tests.rs"]
+mod conversation_tests;
 
 #[cfg(test)]
 mod tests {
