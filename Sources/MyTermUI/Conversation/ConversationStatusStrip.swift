@@ -1,8 +1,8 @@
 import MyTermCore
 import SwiftUI
 
-/// Context, folders, worktree, branch, model and reasoning on one line. What does not fit moves
-/// into a menu at the end, the working folder last of all.
+/// Context, folders, worktree and branch on one line. What does not fit moves into a menu at the
+/// end, the working folder last of all.
 struct ConversationStatusStrip: View {
     let status: ConversationStatus
     /// Where the conversation was started from.
@@ -18,8 +18,6 @@ struct ConversationStatusStrip: View {
         case folder(String, isWorktree: Bool)
         case worktree(String)
         case branch(String)
-        case model(String)
-        case reasoning(String)
 
         var symbol: String {
             switch self {
@@ -28,29 +26,25 @@ struct ConversationStatusStrip: View {
             case .folder(_, let isWorktree): isWorktree ? "square.stack.3d.up" : "folder"
             case .worktree: "square.stack.3d.up"
             case .branch: "arrow.triangle.branch"
-            case .model: "cpu"
-            case .reasoning: "brain"
             }
         }
 
         var text: String {
             switch self {
-            case .context(let percent): "\(percent)% context"
+            case .context(let percent): "\(percent)%"
             case .origin(let path), .folder(let path, _): ConversationWording.folderName(path)
-            case .worktree(let text), .branch(let text), .model(let text), .reasoning(let text): text
+            case .worktree(let text), .branch(let text): text
             }
         }
 
-        /// The full value, for a tooltip.
+        /// The full value: the tooltip, and what VoiceOver reads.
         var help: String {
             switch self {
-            case .context(let percent): "Context \(percent)% full"
+            case .context(let percent): "Context used: \(percent)% of the model's window"
             case .origin(let path): "Where this conversation started: \(path)"
             case .folder(let path, _): "Where the agent is working: \(path)"
             case .worktree(let name): "Worktree: \(name)"
             case .branch(let name): "Branch: \(name)"
-            case .model(let name): "Model: \(name)"
-            case .reasoning(let level): "Reasoning: \(level)"
             }
         }
 
@@ -63,6 +57,8 @@ struct ConversationStatusStrip: View {
     }
 
     /// In the order they are shown.
+    static let artifactsHelp = "Artifacts in this conversation"
+
     static func items(_ status: ConversationStatus, origin: String?, folder: String?) -> [Item] {
         var items: [Item] = []
         if let percent = contextPercent(status) { items.append(.context(percent)) }
@@ -75,8 +71,6 @@ struct ConversationStatusStrip: View {
         }
         if let worktree, worktree != folderName { items.append(.worktree(worktree)) }
         if let branch = status.branch { items.append(.branch(branch)) }
-        if let model = status.model { items.append(.model(model)) }
-        if let reasoning = status.reasoning { items.append(.reasoning(reasoning)) }
         return items
     }
 
@@ -91,12 +85,10 @@ struct ConversationStatusStrip: View {
         func priority(_ item: Item) -> Int {
             switch item {
             case .origin: 0
-            case .reasoning: 1
-            case .model: 2
-            case .branch: 3
-            case .worktree: 4
-            case .context: 5
-            case .folder: 6
+            case .branch: 1
+            case .worktree: 2
+            case .context: 3
+            case .folder: 4
             }
         }
         let dropped = items.sorted { priority($0) < priority($1) }
@@ -127,7 +119,7 @@ struct ConversationStatusStrip: View {
     }
 
     private func row(_ layout: (shown: [Item], omitted: [Item]), fixed: Bool) -> some View {
-        HStack(spacing: Theme.Spacing.lg) {
+        HStack(spacing: Theme.Spacing.sm) {
             ForEach(layout.shown, id: \.self) { item in
                 view(item)
             }
@@ -143,10 +135,14 @@ struct ConversationStatusStrip: View {
             Button { openTerminal(path) } label: { label(item) }
                 .buttonStyle(ConversationFolderButtonStyle())
                 .help(item.help)
-                .accessibilityLabel("Open a terminal in \(item.text)")
-                .accessibilityHint(item.help)
+                .accessibilityLabel(item.help)
+                .accessibilityHint("Opens a terminal there")
         } else {
             label(item)
+                // The whole item answers the pointer, not only its glyphs.
+                .padding(.horizontal, Theme.Spacing.xs)
+                .frame(minHeight: ConversationMetrics.target)
+                .contentShape(Rectangle())
                 .help(item.help)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(item.help)

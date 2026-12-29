@@ -379,6 +379,23 @@ final class ConversationTests: XCTestCase {
         await server.close()
     }
 
+    func testTheReadingWidthSettingReachesOpenConversations() async throws {
+        let defaults = UserDefaults.standard
+        let key = CompanionConversationServer.readingWidthKey
+        let previous = defaults.object(forKey: key)
+        defaults.removeObject(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        let server = try await ConversationUITestFixture.makeServer()
+        let open = try XCTUnwrap(server.model(for: .new(serverID: server.serverID, baseFolder: "/demo")))
+        XCTAssertFalse(open.usesReadingWidth)
+
+        defaults.set(true, forKey: key)
+
+        try await eventually { open.usesReadingWidth }
+        await server.close()
+    }
+
     func testAFolderCanBeFilteredOrTypedInFull() async throws {
         let browser = ServerFolderBrowser()
         browser.filter(".config")

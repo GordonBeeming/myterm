@@ -761,7 +761,8 @@ fn links_and_references_are_collected_once() {
     let mut log = client.subscribe(&conversation);
     client.send(
         &conversation,
-        "See https://example.com/page, o/r#1 and #1. Again https://example.com/page #1",
+        "See https://example.com/page, #166534, fixes #12, \
+         https://github.com/client-a/app/issues/1. Again https://example.com/page",
     );
     client.until(&mut log, your_move);
     let artifacts = of_type(&log, "artifact.added");
@@ -772,13 +773,12 @@ fn links_and_references_are_collected_once() {
     assert_eq!(
         urls,
         [
+            "https://github.com/client-a/app/issues/1",
             "https://example.com/page",
-            "https://github.com/o/r/issues/1",
-            "https://github.com/me/demo/issues/1",
         ]
     );
-    assert_eq!(artifacts[0]["kind"], "link");
-    assert_eq!(artifacts[1]["title"], "o/r#1");
+    assert_eq!(artifacts[0]["title"], "client-a/app#1");
+    assert_eq!(artifacts[1]["kind"], "link");
     assert!(artifacts
         .iter()
         .all(|event| event.get("sourceMessage").is_some()));
@@ -1681,36 +1681,35 @@ fn slow_requests_are_refused_once_too_many_are_running() {
 }
 
 #[test]
-fn a_reference_becomes_the_pull_request_it_turns_out_to_be() {
-    let server = Server::start();
+fn a_looked_up_number_becomes_the_pull_request_it_turns_out_to_be() {
+    let (server, ..) = breakable();
     let mut client = server.client("Studio Mac", "mac");
-    let conversation = client.create(&server.project());
+    let conversation = create_flaky(&mut client, &server.project());
     let mut log = client.subscribe(&conversation);
-    client.send(&conversation, "look at o/r#7");
-    client.until(&mut log, your_move);
+    let report = json!([{"tool": "Bash", "input": {"command": "gh issue view 7 -R o/r"},
+                         "output": ""}]);
+    client.send(&conversation, &format!("report {report}"));
+    turns_completed(&mut client, &mut log, 1);
     client.send(
         &conversation,
         "https://github.com/o/r/pull/7/files and https://github.com/O/R/pull/7#top",
     );
     turns_completed(&mut client, &mut log, 2);
     let artifacts = of_type(&log, "artifact.added");
-    assert_eq!(artifacts.len(), 2);
+    assert_eq!(artifacts.len(), 2, "{log:?}");
     assert_eq!(artifacts[0]["artifact"], artifacts[1]["artifact"]);
     assert_eq!(artifacts[1]["kind"], "pullRequest");
 }
 
 #[test]
-fn links_in_thinking_are_collected() {
+fn links_in_thinking_are_not_collected() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
     let conversation = client.create(&server.project());
     let mut log = client.subscribe(&conversation);
     client.send(&conversation, "ponder");
     client.until(&mut log, your_move);
-    assert_eq!(
-        of_type(&log, "artifact.added")[0]["url"],
-        "https://example.com/thought"
-    );
+    assert!(of_type(&log, "artifact.added").is_empty(), "{log:?}");
 }
 
 #[test]
@@ -2459,7 +2458,12 @@ impl Flaky {
     /// A turn holding the items `said` lists, each `{tool?, input?, output?, text?}`.
     fn report(&self, said: &str) {
         (self.events)(AgentEvent::TurnStarted);
-        let items: Vec<Value> = serde_json::from_str(said).unwrap();
+        // A file keeps the items out of the message, which a test may not want read.
+        let said = match said.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).unwrap(),
+            None => said.to_owned(),
+        };
+        let items: Vec<Value> = serde_json::from_str(&said).unwrap();
         for (index, item) in items.into_iter().enumerate() {
             let key = format!("report-{index}");
             let text = item["text"].as_str().map(String::from);
@@ -3230,4 +3234,51 @@ fn a_group_is_shown_whole_or_not_at_all() {
             interrupts
         );
     }
+}
+
+#[test]
+fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
+    let (server, ..) = breakable();
+    let folder = server.project();
+    let git = |arguments: &[&str]| {
+        assert!(Command::new("git")
+            .args(arguments)
+            .current_dir(&folder)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@github.com:client-a/app.git"]);
+    let mut client = server.client("Studio Mac", "mac");
+    let first = create_flaky(&mut client, &folder);
+    let second = create_flaky(&mut client, &folder);
+    let mut log = client.subscribe(&first);
+    let read = "org/repo#123 #166534 http://localhost:17877/browse?path= \
+                https://client-a.test/read #5";
+    let report = json!([
+        {"tool": "Read", "input": {"file_path": "#4 https://client-a.test/in"}, "output": read},
+        {"tool": "Bash", "input": {"command": "gh pr create --fill"},
+         "output": "https://github.com/client-a/app/pull/7\n"},
+        {"tool": "Bash", "input": {"command": "cd . && gh issue view 317"}, "output": "title: x\n"},
+        {"text": "Done, see #12."},
+    ]);
+    let items = server.path("items.json");
+    std::fs::write(&items, report.to_string()).unwrap();
+    client.send(&first, &format!("report @{}", items.display()));
+    turns_completed(&mut client, &mut log, 1);
+    let urls: Vec<_> = of_type(&log, "artifact.added")
+        .iter()
+        .map(|event| event["url"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "https://github.com/client-a/app/pull/7",
+            "https://github.com/client-a/app/issues/317"
+        ]
+    );
+    let other = client.subscribe(&second);
+    assert!(of_type(&other, "artifact.added").is_empty(), "{other:?}");
 }

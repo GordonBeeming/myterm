@@ -58,6 +58,7 @@ final class CompanionConversationServer {
     static let settingKey = "usesConversations"
     /// This device's own choice; the Mac's is not synced here.
     static let unifiedSkillTriggerKey = "usesUnifiedSkillTrigger"
+    static let readingWidthKey = "usesConversationReadingWidth"
     static let needsUpdateMessage = "This server needs updating"
 
     enum Availability: Equatable {
@@ -115,16 +116,18 @@ final class CompanionConversationServer {
         settingChanges?.cancel()
     }
 
-    private static var usesUnifiedSkillTrigger: Bool {
-        UserDefaults.standard.bool(forKey: unifiedSkillTriggerKey)
-    }
-
     /// Settings can change while conversations are open, so they are pushed to the ones kept.
     private func applySettings() {
-        let unified = Self.usesUnifiedSkillTrigger
-        for model in models.values where model.unifiedSkillTrigger != unified {
-            model.unifiedSkillTrigger = unified
+        for model in models.values {
+            Self.applySettings(to: model)
         }
+    }
+
+    private static func applySettings(to model: ConversationViewModel) {
+        let unified = UserDefaults.standard.bool(forKey: unifiedSkillTriggerKey)
+        if model.unifiedSkillTrigger != unified { model.unifiedSkillTrigger = unified }
+        let reading = UserDefaults.standard.bool(forKey: readingWidthKey)
+        if model.usesReadingWidth != reading { model.usesReadingWidth = reading }
     }
 
     static var clientInfo: ConversationClientInfo {
@@ -308,7 +311,7 @@ final class CompanionConversationServer {
             models[created.id] = model
         }
         model.draft = saved?.text ?? ""
-        model.unifiedSkillTrigger = Self.usesUnifiedSkillTrigger
+        Self.applySettings(to: model)
         models[route.id] = model
         if isNew {
             let replaced = newConversation

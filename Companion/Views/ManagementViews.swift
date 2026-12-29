@@ -334,6 +334,7 @@ struct CompanionSettingsView: View {
     @AppStorage(AutomaticRemoteControl.settingKey) private var takesControlAutomatically = false
     @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
     @AppStorage(CompanionConversationServer.unifiedSkillTriggerKey) private var usesUnifiedSkillTrigger = false
+    @AppStorage(CompanionConversationServer.readingWidthKey) private var usesConversationReadingWidth = false
 
     var body: some View {
         Form {
@@ -376,6 +377,11 @@ struct CompanionSettingsView: View {
                     Text("Type / for skills in Codex as you do in Claude Code. MyTerm sends them to Codex as $skill.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+                // A phone's pane is narrower than the reading width, so there is nothing to choose.
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    Toggle("Keep conversations to a reading width", isOn: $usesConversationReadingWidth)
+                        .accessibilityIdentifier("conversation-reading-width")
                 }
             }
             Section("Inbox") {

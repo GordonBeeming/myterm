@@ -195,6 +195,8 @@ enum SettingsSearch {
               keywords: ["sandbox", "codex", "permissions", "danger"], isGlobalOnly: true),
         .init(section: .conversations, card: "Conversations", title: "Use / for skills in every agent (beta)",
               keywords: ["slash", "dollar", "codex", "skill", "command"], isGlobalOnly: true),
+        .init(section: .conversations, card: "Conversations", title: "Keep conversations to a reading width",
+              keywords: ["column", "wide", "narrow"], isGlobalOnly: true),
         .init(section: .conversations, card: nil, title: "Agent for new conversations",
               keywords: ["claude", "codex", "default"]),
         .init(section: .conversations, card: nil, title: "Profile", keywords: ["conversation", "claude", "account"]),

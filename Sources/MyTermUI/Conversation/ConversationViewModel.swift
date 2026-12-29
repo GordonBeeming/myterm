@@ -198,10 +198,28 @@ public final class ConversationViewModel {
     public private(set) var rawItems: Set<String> = []
     public private(set) var expandedDetails: Set<String> = []
     public private(set) var isPinnedToBottom = true
-    /// Whether the pickers are unfolded under the message box; kept for this pane's lifetime only.
+    /// Whether the settings summary is open for changing; kept for this pane's lifetime only.
     public var isShowingSettings = false
-    public var isShowingArtifacts = false
+    public var isShowingArtifacts = false {
+        didSet { if !isShowingArtifacts { artifactSearch = "" } }
+    }
+    /// Keeps the transcript and composer to a column that is comfortable to read, instead of the
+    /// width of the pane. The host app's setting.
+    public var usesReadingWidth = false
+    /// The width the person gave the artifacts panel, before it is fitted to the pane.
+    public var artifactsWidth = Double(ConversationMetrics.sidePanel) {
+        didSet { if artifactsWidth != oldValue { onArtifactsWidthChanged?(artifactsWidth) } }
+    }
+    /// For the host app to remember the width on this device.
+    public var onArtifactsWidthChanged: ((Double) -> Void)?
+    public var artifactSearch = ""
+    /// Goes up each time the panel's search field is to take the cursor.
+    public private(set) var artifactSearchFocusRequest = 0
     public var isShowingProjectPicker = false
+    /// The kind of state line that was opened out, so it folds again when the state changes.
+    var expandedStateKind: String?
+    /// The state line's text as last measured too long for its place.
+    private(set) var truncatedStateText: String?
     public private(set) var folders: ConversationFoldersResult?
     public private(set) var foldersError: String?
     public var folderFilter = ""
@@ -392,12 +410,129 @@ public final class ConversationViewModel {
 
     public var artifactCount: Int { timeline?.artifacts.all.count ?? 0 }
 
+    /// The groups with what the search finds. Every typed word has to be in a row's title, address,
+    /// file name or kind.
+    public var filteredArtifacts: [ConversationArtifactGroup] {
+        let words = Self.folded(artifactSearch).split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return artifacts }
+        return artifacts.compactMap { group in
+            let found = group.artifacts.filter { artifact in
+                let text = Self.folded([
+                    artifact.title, artifact.url, artifact.path, artifact.name, artifact.kind.value, group.title,
+                ].compactMap { $0 }.joined(separator: " "))
+                return words.allSatisfy { text.contains($0) }
+            }
+            return found.isEmpty ? nil : ConversationArtifactGroup(title: group.title, artifacts: found)
+        }
+    }
+
+    public var isSearchingArtifacts: Bool { !artifactSearch.allSatisfy(\.isWhitespace) }
+
+    public var artifactCountText: String {
+        guard isSearchingArtifacts else { return "\(artifactCount)" }
+        return "\(filteredArtifacts.reduce(0) { $0 + $1.artifacts.count }) of \(artifactCount)"
+    }
+
+    private static func folded(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
+    /// For Find. False when there is no panel to search, so the command can mean something else.
+    @discardableResult
+    public func focusArtifactSearch() -> Bool {
+        guard isShowingArtifacts else { return false }
+        artifactSearchFocusRequest += 1
+        return true
+    }
+
+    /// Escape in the panel: the search goes first, then the panel.
+    @discardableResult
+    public func escapeArtifacts() -> Bool {
+        if !artifactSearch.isEmpty {
+            artifactSearch = ""
+        } else if isShowingArtifacts {
+            isShowingArtifacts = false
+        } else {
+            return false
+        }
+        return true
+    }
+
+    // MARK: Widths
+
+    /// nil is the whole pane.
+    var readingColumn: CGFloat? { usesReadingWidth ? ConversationMetrics.column : nil }
+
+    var columnWidth: CGFloat { readingColumn ?? .infinity }
+
+    /// How wide a message of the person's can be in a column this wide.
+    func bubbleWidth(pane: CGFloat) -> CGFloat {
+        max(0, (min(pane, columnWidth) * ConversationMetrics.bubbleShare).rounded())
+    }
+
+    /// At most 60% of the pane and never so wide that the conversation gets less than its minimum,
+    /// which wins over the panel's own minimum in a pane too narrow for both.
+    func artifactsPanelWidth(pane: CGFloat) -> CGFloat { Self.fitted(CGFloat(artifactsWidth), pane: pane) }
+
+    /// Takes what the handle was dragged to, kept within what the pane allows.
+    func resizeArtifacts(to width: CGFloat, pane: CGFloat) {
+        artifactsWidth = Double(Self.fitted(width, pane: pane))
+    }
+
+    private static func fitted(_ width: CGFloat, pane: CGFloat) -> CGFloat {
+        let widest = max(0, min(pane * 0.6, pane - ConversationMetrics.narrowestColumn - 1)).rounded(.down)
+        return min(max(width.rounded(), ConversationMetrics.narrowestSidePanel), widest)
+    }
+
     /// The permission or question the given turn is stopped on.
     public func openPrompt(inTurn turn: String) -> ConversationPrompt? {
         for case .prompt(let entry) in entries where entry.isOpen && entry.request.turn == turn {
             return entry.request
         }
         return nil
+    }
+
+    /// The state line in two parts: the label, which is never cut, and the detail, which is.
+    var stateLineParts: (title: String?, detail: String?)? {
+        switch stateLine {
+        case .connection(let text): (nil, text)
+        case .state(let state):
+            (ConversationWording.stateTitle(state), ConversationWording.stateDetail(state))
+        case nil: nil
+        }
+    }
+
+    var stateLineText: String? {
+        stateLineParts.map { [$0.title, $0.detail].compactMap { $0 }.joined(separator: " · ") }
+    }
+
+    /// What has to change for an opened state line to fold again.
+    var stateLineKind: String? {
+        switch stateLine {
+        case .connection: "connection"
+        case .state(let state): "\(ConversationWording.shownKind(state))"
+        case nil: nil
+        }
+    }
+
+    var isStateLineExpanded: Bool { expandedStateKind != nil && expandedStateKind == stateLineKind }
+
+    /// Only a line that is cut, or has been opened out, does anything when clicked.
+    var canToggleStateLine: Bool {
+        isStateLineExpanded || (stateLineText != nil && truncatedStateText == stateLineText)
+    }
+
+    func stateLineMeasured(_ text: String, isTruncated: Bool) {
+        if isTruncated {
+            truncatedStateText = text
+        } else if truncatedStateText == text {
+            truncatedStateText = nil
+        }
+    }
+
+    func toggleStateLine() {
+        guard canToggleStateLine else { return }
+        expandedStateKind = isStateLineExpanded ? nil : stateLineKind
     }
 
     public var stateLine: ConversationStateLine? {
@@ -554,6 +689,7 @@ public final class ConversationViewModel {
             return
         }
         isSending = true
+        isShowingSettings = false
         draft = ""
         actionError = nil
         isPinnedToBottom = true
@@ -762,7 +898,7 @@ public final class ConversationViewModel {
         let model = currentModel
         if model != nil || !models.isEmpty {
             chips.append(ConversationChip(
-                kind: .model, value: model.map { id in models.first { $0.id == id }?.label ?? id } ?? "default model",
+                kind: .model, value: model.map { modelLabel($0) } ?? "default model",
                 choices: models, selected: model))
         }
         let reasonings = options?.reasonings ?? []

@@ -78,7 +78,6 @@ final class AppModel {
     /// How a conversation's files leave the app. Tests replace it.
     @ObservationIgnored var conversationFiles = ConversationFileOpener.system
     /// The conversation file Quick Look is showing.
-    var previewedConversationFile: URL?
     /// A clicked link MyTerm will not follow, offered for copying.
     var refusedConversationLink: URL?
     @ObservationIgnored private let makeCompanionHost: CompanionHostFactory
@@ -198,8 +197,6 @@ final class AppModel {
     var isSessionInboxPresented = false
     /// The sidebar shows the inbox in place of the workspace list.
     var isSidebarInboxShown = false
-    var isConversationPickerPresented = false
-    @ObservationIgnored var conversationPickerDestination: (workspaceID: WorkspaceID, groupID: TabGroupID)?
     var isTerminalSnippetsPresented = false {
         didSet {
             if isTerminalSnippetsPresented && !oldValue {
@@ -1381,7 +1378,8 @@ final class AppModel {
         }
     }
 
-    private func open(
+    /// The one place a clicked file or web link is routed, for terminals and conversations alike.
+    func open(
         _ url: URL,
         in workspaceID: WorkspaceID? = nil,
         besideTabID: TabID? = nil,
@@ -1478,9 +1476,9 @@ final class AppModel {
             createBrowserPane(url: url, in: workspaceID, tabID: tabID, beside: paneID, takesFocus: false)
             return
         }
-        // The text of a link is the agent's, so a file is never handed to its default app.
-        if url.isFileURL {
-            openConversationFile(url.path, paneID: paneID)
+        // A link with no scheme is a path from the conversation's working folder.
+        if url.isFileURL || (url.scheme == nil && !url.path.isEmpty) {
+            openConversationFile(url.path(percentEncoded: false), paneID: paneID)
             return
         }
         // Another scheme can start any app with any instruction, so macOS is not given it.

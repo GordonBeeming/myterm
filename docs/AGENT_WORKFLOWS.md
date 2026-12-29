@@ -198,7 +198,7 @@ MyTerm keeps project names, launch arguments and sign-in details out of the reco
 
 A conversation pane shows Claude Code or Codex as messages, work and prompts rather than a terminal screen. The MyTerm server runs it, so quitting the app does not end it.
 
-Turn on **Use conversations (beta)** in Settings, under Conversations. MyTerm starts the server's conversation host and keeps the setting on only if the host answers. Then use **New Conversation** in a pane's add menu, the Tabs menu or **Jump to…**, or **Open Conversation…** to return to one the server already has. Turning the setting off hides the commands that start a new one. Conversations already open keep working, and **Open Conversation…** stays while the server has any that are not archived.
+Turn on **Use conversations (beta)** in Settings, under Conversations. MyTerm starts the server's conversation host and keeps the setting on only if the host answers. Then use **New Conversation** in a pane's add menu, the Tabs menu or **Jump to…**. A new conversation lists the ones the server already has for the folder under **Project:**, so pick another folder there to reach its conversations. Turning the setting off hides the commands that start a new one. Conversations already open keep working.
 
 Under **Conversations** you can also choose the agent for new conversations and each agent's model, reasoning and permissions, for everything, a folder or one workspace. A session setup script, if set there, runs on the server before a conversation's first message. Whether a new workspace or a new pane starts as a terminal, a browser or a conversation is under **General**, in the Workspaces card.
 

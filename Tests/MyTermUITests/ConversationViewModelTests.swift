@@ -554,6 +554,72 @@ final class ConversationViewModelTests: XCTestCase {
         }
     }
 
+    func testTheStripLeavesTheModelToTheSummaryAndSaysWhatEachItemIs() {
+        let status = ConversationStatus(contextUsed: 34, contextWindow: 100, worktree: "w", branch: "b",
+                                        model: "m", reasoning: "high")
+        let items = ConversationStatusStrip.items(status, origin: "/tmp/demo", folder: "/tmp/w")
+        XCTAssertEqual(items.map(\.text), ["34%", "demo", "w", "b"])
+        XCTAssertEqual(items.map(\.help), [
+            "Context used: 34% of the model's window", "Where this conversation started: /tmp/demo",
+            "Where the agent is working: /tmp/w", "Branch: b",
+        ])
+        XCTAssertEqual(ConversationStatusStrip.artifactsHelp, "Artifacts in this conversation")
+    }
+
+    func testTheColumnFillsThePaneUnlessAReadingWidthIsAskedFor() async throws {
+        let (model, _) = try await make()
+        XCTAssertEqual(model.columnWidth, .infinity)
+        XCTAssertEqual(model.bubbleWidth(pane: 1000), 700)
+        model.usesReadingWidth = true
+        XCTAssertEqual(model.columnWidth, 720)
+        XCTAssertEqual(model.bubbleWidth(pane: 1000), 504, accuracy: 0.001)
+    }
+
+    func testTheArtifactsPanelStaysWithinThePane() async throws {
+        let (model, _) = try await make()
+        var remembered: [Double] = []
+        model.onArtifactsWidthChanged = { remembered.append($0) }
+        XCTAssertEqual(model.artifactsPanelWidth(pane: 1000), 300)
+        model.resizeArtifacts(to: 100, pane: 1000)
+        XCTAssertEqual(model.artifactsWidth, 220)
+        model.resizeArtifacts(to: 900, pane: 1000)
+        XCTAssertEqual(model.artifactsWidth, 600)
+        // A narrower pane shows less without forgetting the width, and the conversation keeps 320.
+        XCTAssertEqual(model.artifactsPanelWidth(pane: 600), 279)
+        XCTAssertEqual(model.artifactsPanelWidth(pane: 500), 179)
+        XCTAssertEqual(model.artifactsWidth, 600)
+        XCTAssertEqual(remembered.last, 600)
+    }
+
+    func testArtifactSearchMatchesEveryWordAndCounts() async throws {
+        let (model, transport) = try await make()
+        try await transport.append(.artifactAdded(.init(
+            artifact: "f1", kind: .file, url: "file:///tmp/out/R%C3%A9sum%C3%A9.html",
+            path: "/tmp/out/R\u{e9}sum\u{e9}.html")))
+        try await until { model.artifactCount == 3 }
+        XCTAssertEqual(model.artifactCountText, "3")
+        model.artifactSearch = "resume FILE"
+        XCTAssertEqual(model.filteredArtifacts.map(\.title), ["Files"])
+        XCTAssertEqual(model.artifactCountText, "1 of 3")
+        model.artifactSearch = "resume nothing"
+        XCTAssertTrue(model.filteredArtifacts.isEmpty)
+        XCTAssertEqual(model.artifactCountText, "0 of 3")
+    }
+
+    func testEscapeClearsTheSearchThenClosesThePanel() async throws {
+        let (model, _) = try await make()
+        XCTAssertFalse(model.focusArtifactSearch())
+        XCTAssertFalse(model.escapeArtifacts())
+        model.isShowingArtifacts = true
+        XCTAssertTrue(model.focusArtifactSearch())
+        model.artifactSearch = "pull"
+        XCTAssertTrue(model.escapeArtifacts())
+        XCTAssertEqual(model.artifactSearch, "")
+        XCTAssertTrue(model.isShowingArtifacts)
+        XCTAssertTrue(model.escapeArtifacts())
+        XCTAssertFalse(model.isShowingArtifacts)
+    }
+
     func testBothFoldersReachTheTerminalHookAfterSetupMovesTheAgent() async throws {
         let (model, transport) = try await make(conversation: nil, startFolder: "/tmp/projects/demo")
         var asked: [String] = []
@@ -1162,6 +1228,30 @@ final class ConversationViewModelTests: XCTestCase {
                        "Conversation settings: \(model.agentName), profile auto, m1, full access permissions")
     }
 
+    func testAWideRowShowsAllFivePiecesAndANarrowOneDropsTheProfileThenTheAgentsName() {
+        let summary = ConversationSettingsSummary(
+            agent: "Claude", profile: "work", model: "Opus (1M)", reasoning: "medium", permissions: "full access",
+            isFullAccess: true, warning: nil)
+        let widths: [ConversationSettingsSummary.Detail: CGFloat] = [.all: 400, .noProfile: 340, .glyphForAgent: 300]
+        func pieces(_ available: CGFloat) -> [String] {
+            summary.pieces(ConversationSettingsSummary.detail(fitting: available, widths: widths))
+        }
+        XCTAssertEqual(pieces(1000), ["Claude", "work", "Opus (1M)", "medium", "full access"])
+        XCTAssertEqual(pieces(399), ["Claude", "Opus (1M)", "medium", "full access"])
+        XCTAssertEqual(pieces(339), ["Opus (1M)", "medium", "full access"])
+        XCTAssertEqual(pieces(10), ["Opus (1M)", "medium", "full access"])
+    }
+
+    func testSendingFoldsTheSettingsAndPickingDoesNot() async throws {
+        let (model, _) = try await make(conversation: nil)
+        model.toggleSettings()
+        await model.choose(.model, "script-2")
+        XCTAssertTrue(model.isShowingSettings)
+        model.draft = "Start"
+        await model.send()
+        XCTAssertFalse(model.isShowingSettings)
+    }
+
     func testTheSummaryLeavesOutWhatIsNotThere() async throws {
         let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { _ in
             ConversationOptionsResult(
@@ -1171,6 +1261,54 @@ final class ConversationViewModelTests: XCTestCase {
         let model = await model(over: transport)
         XCTAssertEqual(model.settingsSummary.text, "Claude · Opus (1M) · medium · ask")
         XCTAssertNil(model.settingsSummary.profile)
+    }
+
+    func testTheSummarySitsAboveTheBoxAndIdleReservesNothing() async throws {
+        let (new, _) = try await make(conversation: nil)
+        XCTAssertEqual(new.composerRows, [.summary, .box, .project])
+        new.toggleSettings()
+        XCTAssertEqual(new.composerRows, [.summary, .box, .project], "the pickers open in the summary's row")
+        let (working, _) = try await make(upTo: 12)
+        XCTAssertEqual(working.composerRows, [.summary, .box])
+        working.toggleSettings()
+        XCTAssertEqual(working.composerRows, [.summary, .box])
+    }
+
+    func testOnlyACutStateLineOpensAndItFoldsAgain() async throws {
+        let (model, transport) = try await make(upTo: 12)
+        let text = try XCTUnwrap(model.stateLineText)
+        XCTAssertFalse(model.canToggleStateLine)
+        model.toggleStateLine()
+        XCTAssertFalse(model.isStateLineExpanded)
+
+        model.stateLineMeasured(text, isTruncated: true)
+        XCTAssertTrue(model.canToggleStateLine)
+        model.toggleStateLine()
+        XCTAssertTrue(model.isStateLineExpanded)
+        XCTAssertEqual(model.composerRows, [.stateLine, .summary, .box])
+        model.toggleStateLine()
+        XCTAssertFalse(model.isStateLineExpanded)
+
+        model.stateLineMeasured(text, isTruncated: false)
+        XCTAssertFalse(model.canToggleStateLine)
+
+        model.stateLineMeasured(text, isTruncated: true)
+        model.toggleStateLine()
+        try await transport.append(.statusChanged(.init()))
+        XCTAssertTrue(model.isStateLineExpanded, "the same kind of state stays open")
+        try await transport.append(.stateChanged(.init(kind: .idle)))
+        try await until { !model.isStateLineExpanded }
+    }
+
+    func testAResolvedModelKeepsTheLabelOfThePickItCameFrom() {
+        let models = [ConversationChoice(id: "opus[1m]", label: "Opus (1M)")]
+        func label(_ id: String, picked: String?) -> String {
+            ConversationViewModel.modelLabel(id, picked: picked, in: models)
+        }
+        XCTAssertEqual(label("opus[1m]", picked: nil), "Opus (1M)")
+        XCTAssertEqual(label("claude-opus-5-6", picked: "opus[1m]"), "Opus (1M)")
+        XCTAssertEqual(label("claude-sonnet-5-6", picked: "opus[1m]"), "claude-sonnet-5-6")
+        XCTAssertEqual(label("claude-opus-5-6", picked: nil), "claude-opus-5-6")
     }
 
     func testAStartedConversationHasASummaryOfItsOwnChoices() async throws {

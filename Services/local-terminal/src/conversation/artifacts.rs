@@ -1,4 +1,4 @@
-//! Links, issue references and files that appear in a conversation.
+//! Links, issues, pull requests and files that appear in a conversation.
 
 use serde_json::Value;
 use std::path::Path;
@@ -10,7 +10,8 @@ pub struct Found {
     pub kind: ArtifactKind,
     pub url: String,
     pub title: Option<String>,
-    /// False for a `#123` reference, which may turn out to be a pull request.
+    /// False when built from a bare number given to a command, which may turn out to be the
+    /// other of an issue and a pull request.
     pub definitive: bool,
     /// The absolute path, for a file.
     pub path: Option<String>,
@@ -34,46 +35,177 @@ pub const FILE_LIMIT: usize = 200;
 /// What the key of a file starts with, and no other artifact's does.
 pub const FILE_KEY: &str = "file:";
 
-/// Adds what `text` mentions to `found`, up to [`LIMIT`]. `origin` is the `owner/repo` that a
-/// bare `#123` refers to.
-pub fn scan(text: &str, origin: Option<&str>, found: &mut Vec<Found>) {
-    for token in text.split(|c: char| c.is_whitespace() || "\"'<>`|".contains(c)) {
+/// Adds what a participant said to `found`, up to [`LIMIT`]. An issue or pull request counts
+/// only as its whole URL, quoted or not: `#12` is as often a colour, an anchor or a heading.
+/// Other links written as code are part of an example, so they are left out.
+pub fn scan(text: &str, found: &mut Vec<Found>) {
+    for token in text.split(|c: char| c.is_whitespace() || "\"'<>|`[]()".contains(c)) {
+        if found.len() >= LIMIT {
+            return;
+        }
+        found.extend(url_in(token).and_then(github_item));
+    }
+    let said = outside_code(text);
+    for token in said.split(|c: char| c.is_whitespace() || "\"'<>|".contains(c)) {
         if found.len() >= LIMIT {
             return;
         }
         if let Some(url) = url_in(token) {
-            found.push(classify(url));
-        } else {
-            references(token, origin, found);
+            if github_path(url).is_none() && !is_local(url) {
+                found.push(link(url));
+            }
         }
     }
 }
 
-/// Scans every string inside a tool's input or output.
-pub fn scan_value(value: &Value, origin: Option<&str>, found: &mut Vec<Found>) {
-    match value {
-        Value::String(text) => scan(text, origin, found),
-        Value::Array(values) => {
-            for value in values {
-                if found.len() >= LIMIT {
-                    return;
-                }
-                scan_value(value, origin, found);
-            }
-        }
-        Value::Object(map) => {
-            for value in map.values() {
-                if found.len() >= LIMIT {
-                    return;
-                }
-                scan_value(value, origin, found);
-            }
-        }
-        _ => {}
+/// The issue or pull request `url` points at, or into, under its own address.
+pub fn github_item(url: &str) -> Option<Found> {
+    let (owner, repo, kind, number) = github_path(url)?;
+    let repository = format!("{owner}/{repo}");
+    (is_repository(&repository) && !is_placeholder(&repository))
+        .then(|| numbered(&repository, kind, number, true))
+}
+
+fn github_path(url: &str) -> Option<(&str, &str, ArtifactKind, u64)> {
+    let mut parts = url
+        .strip_prefix("https://github.com/")?
+        .split(['/', '?', '#']);
+    let (owner, repo, section, number) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind = match section {
+        "pull" => ArtifactKind::PullRequest,
+        "issues" => ArtifactKind::Issue,
+        _ => return None,
+    };
+    Some((owner, repo, kind, number.parse().ok()?))
+}
+
+pub fn numbered(repository: &str, kind: ArtifactKind, number: u64, definitive: bool) -> Found {
+    let section = if kind == ArtifactKind::PullRequest {
+        "pull"
+    } else {
+        "issues"
+    };
+    Found {
+        kind,
+        url: format!("https://github.com/{repository}/{section}/{number}"),
+        title: Some(format!("{repository}#{number}")),
+        definitive,
+        path: None,
     }
 }
 
-fn url_in(token: &str) -> Option<&str> {
+fn link(url: &str) -> Found {
+    Found {
+        kind: ArtifactKind::Link,
+        url: url.to_owned(),
+        title: None,
+        definitive: true,
+        path: None,
+    }
+}
+
+/// `text` without its code spans and code blocks.
+fn outside_code(text: &str) -> String {
+    let mut prose = String::with_capacity(text.len());
+    let mut fence: Option<(char, usize)> = None;
+    // An indented block starts after a blank line, outside a list.
+    let (mut blank, mut listed, mut indented) = (true, false, false);
+    for line in text.lines() {
+        let quoted = line.trim_start_matches(['>', ' ']);
+        let mark = quoted.chars().next().filter(|c| *c == '`' || *c == '~');
+        let run = mark.map_or(0, |mark| quoted.chars().take_while(|c| *c == mark).count());
+        if let Some((open, length)) = fence {
+            if mark == Some(open) && run >= length && quoted[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(mark) =
+            mark.filter(|mark| run >= 3 && (*mark == '~' || !quoted[run..].contains('`')))
+        {
+            fence = Some((mark, run));
+            continue;
+        }
+        let deep = line.starts_with("    ") || line.starts_with('\t');
+        indented = deep && (indented || (blank && !listed));
+        blank = line.trim().is_empty();
+        if !blank && !deep {
+            let item = line.trim_start();
+            listed = item.starts_with(['-', '*', '+'])
+                || item
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with(['.', ')']);
+        }
+        if !indented {
+            prose.push_str(line);
+        }
+        prose.push('\n');
+    }
+    without_spans(&prose)
+}
+
+/// A span opens with a run of backticks and closes with one of the same length, in the same
+/// paragraph. A run that never closes is only text.
+fn without_spans(prose: &str) -> String {
+    let mut said = String::with_capacity(prose.len());
+    for paragraph in prose.split("\n\n") {
+        let mut rest = paragraph;
+        while let Some(at) = rest.find('`') {
+            let run = rest[at..].bytes().take_while(|byte| *byte == b'`').count();
+            let after = &rest[at + run..];
+            said.push_str(&rest[..at]);
+            said.push(' ');
+            let mut from = 0;
+            let close = loop {
+                let Some(next) = after[from..].find('`') else {
+                    break None;
+                };
+                let start = from + next;
+                let length = after[start..]
+                    .bytes()
+                    .take_while(|byte| *byte == b'`')
+                    .count();
+                if length == run {
+                    break Some(start + length);
+                }
+                from = start + length;
+            };
+            rest = close.map_or(after, |end| &after[end..]);
+        }
+        said.push_str(rest);
+        said.push_str("\n\n");
+    }
+    said
+}
+
+/// Names that stand for "some repository" in instructions and examples.
+fn is_placeholder(repository: &str) -> bool {
+    let repository = repository.to_ascii_lowercase();
+    ["org/repo", "owner/repo", "user/repo"].contains(&repository.as_str())
+        || repository.starts_with("example/")
+}
+
+/// An address that means something only on the machine it was written on.
+fn is_local(url: &str) -> bool {
+    let after = url.split_once("://").map_or(url, |(_, after)| after);
+    let authority = after.split(['/', '?', '#']).next().unwrap_or(after);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn url_in(token: &str) -> Option<&str> {
     let start = ["https://", "http://"]
         .iter()
         .filter_map(|scheme| token.find(scheme))
@@ -100,65 +232,7 @@ fn url_in(token: &str) -> Option<&str> {
     (!host.is_empty() && !host.starts_with('/') && url.len() <= URL_LIMIT).then_some(url)
 }
 
-fn classify(url: &str) -> Found {
-    let github = url.strip_prefix("https://github.com/").and_then(|rest| {
-        let mut parts = rest.split(['/', '?', '#']);
-        let (owner, repo, section, number) =
-            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        let kind = match section {
-            "pull" => ArtifactKind::PullRequest,
-            "issues" => ArtifactKind::Issue,
-            _ => return None,
-        };
-        number
-            .parse::<u64>()
-            .ok()
-            .map(|number| (kind, format!("{owner}/{repo}#{number}")))
-    });
-    let (kind, title) = match github {
-        Some((kind, title)) => (kind, Some(title)),
-        None => (ArtifactKind::Link, None),
-    };
-    Found {
-        kind,
-        url: url.to_owned(),
-        title,
-        definitive: true,
-        path: None,
-    }
-}
-
-fn references(token: &str, origin: Option<&str>, found: &mut Vec<Found>) {
-    let token = token.trim_start_matches(['(', '[', '{', '*']);
-    let Some((before, after)) = token.split_once('#') else {
-        return;
-    };
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    let rest = &after[digits.len()..];
-    if digits.is_empty()
-        || digits.len() > 9
-        || digits.starts_with('0')
-        || rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-')
-    {
-        return;
-    }
-    let repository = if before.is_empty() {
-        origin
-    } else {
-        is_repository(before).then_some(before)
-    };
-    if let Some(repository) = repository {
-        found.push(Found {
-            kind: ArtifactKind::Issue,
-            url: format!("https://github.com/{repository}/issues/{digits}"),
-            title: Some(format!("{repository}#{digits}")),
-            definitive: false,
-            path: None,
-        });
-    }
-}
-
-fn is_repository(text: &str) -> bool {
+pub fn is_repository(text: &str) -> bool {
     let Some((owner, name)) = text.split_once('/') else {
         return false;
     };
@@ -371,9 +445,9 @@ pub fn github_repository(remote: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn urls(text: &str, origin: Option<&str>) -> Vec<String> {
+    fn urls(text: &str) -> Vec<String> {
         let mut found = Vec::new();
-        scan(text, origin, &mut found);
+        scan(text, &mut found);
         found.into_iter().map(|found| found.url).collect()
     }
 
@@ -381,36 +455,52 @@ mod tests {
     fn a_very_long_token_is_dropped_without_being_worked_over() {
         let token = format!("https://a.test/{}", ")".repeat(4 * 1024 * 1024));
         let started = std::time::Instant::now();
-        assert!(urls(&token, None).is_empty());
+        assert!(urls(&token).is_empty());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        assert_eq!(urls("(https://a.test/b)).", None), ["https://a.test/b"]);
+        assert_eq!(urls("(https://a.test/b))."), ["https://a.test/b"]);
     }
 
     #[test]
     fn stops_collecting_at_the_limit() {
-        let mut found = Vec::new();
-        let value = serde_json::json!(vec!["https://example.com/a ".repeat(LIMIT); 3]);
-        scan_value(&value, None, &mut found);
-        assert_eq!(found.len(), LIMIT);
+        let text = "https://client-a.test/a ".repeat(LIMIT * 3);
+        assert_eq!(urls(&text).len(), LIMIT);
     }
 
     #[test]
-    fn finds_links_and_references() {
+    fn a_number_alone_is_never_an_issue() {
+        let text = "Green #166534, fixes #12, see client-a/app#3 and docs/page.md#4.";
+        assert!(urls(text).is_empty());
+    }
+
+    #[test]
+    fn leaves_out_code_local_addresses_and_placeholders() {
+        let text = "``x ` y`` `https://client-a.test/no`\n\
+            ```\nhttps://client-a.test/fenced\n```\n\
+            \n    https://client-a.test/indented\n\n\
+            http://localhost:17877/browse http://127.0.0.1/a http://[::1]:8/ \
+            http://app.localhost/ file:///tmp/a \
+            https://github.com/org/repo/issues/9 https://github.com/example/thing/pull/4";
+        assert!(urls(text).is_empty(), "{:?}", urls(text));
+        // A backtick that never closes hides nothing.
+        assert_eq!(urls("a ` then https://client-a.test/a").len(), 1);
+    }
+
+    #[test]
+    fn issues_and_pull_requests_are_named_by_their_own_address() {
+        let text = "`https://github.com/client-a/app/issues/3#issuecomment-9` and \
+            [this](https://github.com/client-a/app/pull/7/files?w=1).\n\
+            ```\ngh pr view https://github.com/client-a/app/pull/8\n```";
         assert_eq!(
-            urls(
-                "See (https://example.com/a_(b)). `o/r#1` then #2, not a#3 or #4th.",
-                Some("me/here")
-            ),
+            urls(text),
             [
-                "https://example.com/a_(b)",
-                "https://github.com/o/r/issues/1",
-                "https://github.com/me/here/issues/2"
+                "https://github.com/client-a/app/issues/3",
+                "https://github.com/client-a/app/pull/7",
+                "https://github.com/client-a/app/pull/8"
             ]
         );
-        assert_eq!(urls("#2 and https://", None), Vec::<String>::new());
         assert_eq!(
-            classify("https://github.com/o/r/pull/7").kind,
-            ArtifactKind::PullRequest
+            urls("See (https://example.com/a_(b))."),
+            ["https://example.com/a_(b)"]
         );
         assert_eq!(
             github_repository("git@github.com:o/r.git\n").as_deref(),

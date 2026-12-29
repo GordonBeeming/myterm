@@ -4364,7 +4364,7 @@ private final class FailingTerminalEngine: TerminalEngine {
 }
 
 @MainActor
-private final class CapturingTerminalEngine: TerminalEngine {
+final class CapturingTerminalEngine: TerminalEngine {
     private(set) var configurations: [TerminalSessionConfiguration] = []
     private(set) var sessions: [CapturingTerminalSession] = []
 
@@ -4377,7 +4377,7 @@ private final class CapturingTerminalEngine: TerminalEngine {
 }
 
 @MainActor
-private final class CapturingTerminalSession: TerminalProcessSession {
+final class CapturingTerminalSession: TerminalProcessSession {
     var isRunning = false
     var activeForegroundProcessName: String?
     var onEvent: (@MainActor (TerminalSessionEvent) -> Void)?

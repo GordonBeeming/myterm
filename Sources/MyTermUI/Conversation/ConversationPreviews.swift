@@ -46,10 +46,20 @@ private enum ConversationPreview {
 #Preview("Reconnecting") {
     ConversationView(model: ConversationPreview.model(upTo: 12, disconnected: true)).frame(width: 760, height: 700)
 }
-#Preview("Settings unfolded") {
+#Preview("Settings open") {
     let model = ConversationPreview.model()
     model.isShowingSettings = true
     return ConversationView(model: model).frame(width: 760, height: 700)
+}
+#Preview("New conversation, settings open") {
+    let model = ConversationPreview.model(upTo: nil)
+    model.isShowingSettings = true
+    return ConversationView(model: model).frame(width: 560, height: 700)
+}
+#Preview("Artifacts beside a wide pane") {
+    let model = ConversationPreview.model()
+    model.isShowingArtifacts = true
+    return ConversationView(model: model).frame(width: 1100, height: 700)
 }
 #Preview("Compact") { ConversationView(model: ConversationPreview.model()).frame(width: 390, height: 780) }
 #Preview("Server needs updating") {

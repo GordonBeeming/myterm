@@ -2,9 +2,54 @@ import MyTermCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct ConversationArtifactsPanel: View {
+/// The panel's leading edge, dragged to resize it.
+struct ConversationResizeHandle: View {
     let model: ConversationViewModel
+    let pane: CGFloat
+    let width: CGFloat
+    @State private var startWidth: CGFloat?
+    @State private var isHovered = false
+
+    var body: some View {
+        Rectangle().fill(Theme.hairline)
+            .frame(width: 1)
+            .overlay {
+                Color.clear
+                    .frame(width: ConversationMetrics.resizeHandle)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { drag in
+                            let start = startWidth ?? width
+                            startWidth = start
+                            model.resizeArtifacts(to: start - drag.translation.width, pane: pane)
+                        }
+                        .onEnded { _ in startWidth = nil })
+                    #if os(macOS)
+                    .onHover { isOver in
+                        guard isOver != isHovered else { return }
+                        isHovered = isOver
+                        if isOver { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .onDisappear { if isHovered { NSCursor.pop() } }
+                    #endif
+                    .accessibilityElement()
+                    .accessibilityLabel("Artifacts panel width")
+                    .accessibilityValue("\(Int(width)) points")
+                    .accessibilityAdjustableAction { direction in
+                        let step = direction == .increment
+                            ? ConversationMetrics.sidePanelStep : -ConversationMetrics.sidePanelStep
+                        model.resizeArtifacts(to: width + step, pane: pane)
+                    }
+            }
+    }
+}
+
+struct ConversationArtifactsPanel: View {
+    @Bindable var model: ConversationViewModel
+    /// Command-F belongs to this panel only while its pane has the focus.
+    let isPaneFocused: Bool
     @Environment(\.conversationIsCompact) private var isCompact
+    @FocusState private var isSearching: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
@@ -13,7 +58,7 @@ struct ConversationArtifactsPanel: View {
                     .conversationFont(weight: .semibold)
                     .foregroundStyle(Theme.textStrong)
                     .accessibilityAddTraits(.isHeader)
-                Text("\(model.artifactCount)")
+                Text(model.artifactCountText)
                     .conversationFont(ConversationMetrics.small, mono: true)
                     .foregroundStyle(Theme.textTertiary)
                 Spacer()
@@ -26,6 +71,7 @@ struct ConversationArtifactsPanel: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close artifacts")
             }
+            searchField
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                     if model.artifacts.isEmpty {
@@ -33,8 +79,15 @@ struct ConversationArtifactsPanel: View {
                             .conversationFont(ConversationMetrics.small)
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    ForEach(model.artifacts) { group in
-                        Text(group.title)
+                    if !model.artifacts.isEmpty, model.filteredArtifacts.isEmpty {
+                        Text("No artifacts match")
+                            .conversationFont(ConversationMetrics.small)
+                            .foregroundStyle(Theme.textSecondary)
+                        Button("Clear search") { model.artifactSearch = "" }
+                            .buttonStyle(ConversationButtonStyle())
+                    }
+                    ForEach(model.filteredArtifacts) { group in
+                        Text(model.isSearchingArtifacts ? "\(group.title) · \(group.artifacts.count)" : group.title)
                             .conversationFont(ConversationMetrics.caption, weight: .medium)
                             .foregroundStyle(Theme.textTertiary)
                             .padding(.top, Theme.Spacing.lg)
@@ -53,6 +106,39 @@ struct ConversationArtifactsPanel: View {
         .padding(Theme.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(isCompact ? Theme.surface : Theme.windowGround)
+        .onChange(of: model.artifactSearchFocusRequest) { isSearching = true }
+        .onKeyPress(.escape) { model.escapeArtifacts() ? .handled : .ignored }
+        #if os(macOS)
+        // Ahead of the pane's own Escape, which interrupts the agent.
+        .onExitCommand { model.escapeArtifacts() }
+        #endif
+    }
+
+    private var searchField: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.textSecondary).accessibilityHidden(true)
+            TextField("Search artifacts", text: $model.artifactSearch)
+                .textFieldStyle(.plain)
+                .conversationFont()
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .focused($isSearching)
+                .accessibilityLabel("Search artifacts")
+                .onKeyPress(.escape) { model.escapeArtifacts() ? .handled : .ignored }
+        }
+        .padding(.horizontal, Theme.Spacing.md)
+        .frame(minHeight: max(28, ConversationMetrics.target))
+        .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
+        .background {
+            if isPaneFocused {
+                Button("Search artifacts") { model.focusArtifactSearch() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     private func fileRow(_ artifact: ConversationArtifact) -> some View {

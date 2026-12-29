@@ -21,16 +21,21 @@ public struct ConversationView: View {
     public var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < ConversationMetrics.compactWidth
+            let showsPanel = !compact && model.isShowingArtifacts
+            let panelWidth = model.artifactsPanelWidth(pane: geometry.size.width)
             HStack(spacing: 0) {
                 column
-                if !compact, model.isShowingArtifacts {
-                    Rectangle().fill(Theme.hairline).frame(width: 1)
-                    ConversationArtifactsPanel(model: model)
-                        .frame(width: ConversationMetrics.sidePanel)
+                    .environment(\.conversationBubbleWidth, compact ? nil : model.bubbleWidth(
+                        pane: geometry.size.width - (showsPanel ? panelWidth + 1 : 0)))
+                if showsPanel {
+                    ConversationResizeHandle(model: model, pane: geometry.size.width, width: panelWidth)
+                        .zIndex(1)
+                    ConversationArtifactsPanel(model: model, isPaneFocused: isPaneFocused)
+                        .frame(width: panelWidth)
                 }
             }
             .sheet(isPresented: compactArtifacts(compact)) {
-                ConversationArtifactsPanel(model: model)
+                ConversationArtifactsPanel(model: model, isPaneFocused: isPaneFocused)
                     .environment(\.conversationIsCompact, true)
                     .presentationDetents([.medium, .large])
                     #if os(macOS)
@@ -96,7 +101,9 @@ public struct ConversationView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Artifacts, \(model.artifactCount)")
+                .help(ConversationStatusStrip.artifactsHelp)
+                .accessibilityLabel(ConversationStatusStrip.artifactsHelp)
+                .accessibilityValue("\(model.artifactCount)")
             }
         }
     }
@@ -123,15 +130,12 @@ public struct ConversationView: View {
                 if let error = model.actionError {
                     ConversationErrorBanner(message: error, dismiss: { model.dismissError() })
                 }
-                if let line = model.stateLine {
-                    ConversationStateLineView(line: line, workingSince: model.workingSince)
-                }
                 ConversationComposer(model: model, isPaneFocused: isPaneFocused, onFocus: onFocus)
                 if model.status != nil || model.artifactCount > 0 {
                     bottomRow
                 }
             }
-            .frame(maxWidth: ConversationMetrics.column)
+            .frame(maxWidth: model.columnWidth)
             .padding(.horizontal, Theme.Spacing.lg)
             .padding(.vertical, Theme.Spacing.lg)
         }
@@ -186,22 +190,43 @@ public struct ConversationView: View {
     }
 }
 
-private struct ConversationStateLineView: View {
-    let line: ConversationStateLine
-    let workingSince: Date?
+/// Beside the settings summary its detail is cut to fit; clicked, it moves to its own row in full.
+struct ConversationStateLineView: View {
+    let model: ConversationViewModel
+    let isExpanded: Bool
+    @State private var shownWidth: CGFloat = 0
+    @State private var fullWidth: CGFloat = 0
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.md) {
-            switch line {
-            case .connection(let text):
-                ConversationStateDot(kind: .idle)
-                Text(text)
-                    .conversationFont(ConversationMetrics.small)
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
-            case .state(let state):
-                ConversationStateBadge(state: state)
-                if state.kind == .working, let workingSince {
+        if model.canToggleStateLine {
+            Button { model.toggleStateLine() } label: { row.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .help(model.stateLineText ?? "")
+                .modifier(ConversationLinkPointer())
+                .accessibilityLabel(model.stateLineText ?? "")
+                .accessibilityHint("Show full status")
+                .accessibilityValue(isExpanded ? "expanded" : "collapsed")
+        } else {
+            row
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(model.stateLineText ?? "")
+        }
+    }
+
+    private var row: some View {
+        HStack(alignment: isExpanded ? .firstTextBaseline : .center, spacing: Theme.Spacing.sm) {
+            if let line = model.stateLine, let parts = model.stateLineParts {
+                switch line {
+                case .connection: ConversationStateDot(kind: .idle)
+                case .state(let state): ConversationStateDot(kind: ConversationWording.shownKind(state))
+                }
+                if let title = parts.title {
+                    Text(title).foregroundStyle(color(line)).lineLimit(1).fixedSize()
+                }
+                if let detail = parts.detail {
+                    detailText(parts.title == nil ? detail : "· \(detail)", color: color(line))
+                }
+                if case .state(let state) = line, state.kind == .working, let workingSince = model.workingSince {
                     Text(workingSince, style: .timer)
                         .conversationFont(ConversationMetrics.small, mono: true)
                         .foregroundStyle(Theme.textTertiary)
@@ -209,8 +234,61 @@ private struct ConversationStateLineView: View {
                         .fixedSize()
                 }
             }
-            Spacer(minLength: 0)
+            if isExpanded { Spacer(minLength: 0) }
         }
+        .conversationFont(ConversationMetrics.small)
+        .frame(minHeight: ConversationMetrics.target)
+    }
+
+    @ViewBuilder private func detailText(_ detail: String, color: Color) -> some View {
+        if isExpanded {
+            Text(detail).foregroundStyle(color).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text(detail)
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .onGeometryChange(for: CGFloat.self, of: \.size.width) { shownWidth = $0 }
+                // The same words at their own width, to tell whether these were cut.
+                .background(alignment: .leading) {
+                    Text(detail)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .hidden()
+                        .accessibilityHidden(true)
+                        .onGeometryChange(for: CGFloat.self, of: \.size.width) { fullWidth = $0 }
+                }
+                .onChange(of: Measure(text: model.stateLineText, shown: shownWidth, full: fullWidth),
+                          initial: true) { _, measure in
+                    guard let text = measure.text, measure.shown > 0, measure.full > 0 else { return }
+                    model.stateLineMeasured(text, isTruncated: measure.full > measure.shown + 0.5)
+                }
+        }
+    }
+
+    private struct Measure: Equatable {
+        var text: String?
+        var shown: CGFloat
+        var full: CGFloat
+    }
+
+    private func color(_ line: ConversationStateLine) -> Color {
+        if case .state(let state) = line, state.needsPerson { return Theme.accent }
+        return Theme.textSecondary
+    }
+}
+
+private struct ConversationLinkPointer: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        if #available(macOS 15.0, *) {
+            content.pointerStyle(.link)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }
 
@@ -275,7 +353,7 @@ private struct ConversationNewContent: View {
         let running = model.openableConversations
         ConversationNotice(
             title: "What should \(model.agentName) work on?",
-            message: "Change the choices under the message like any other. "
+            message: "Choose the agent, model and permissions from the label above the message box. "
                 + "The agent and profile are fixed once you send."
         ) {
             if let error = model.optionsError {

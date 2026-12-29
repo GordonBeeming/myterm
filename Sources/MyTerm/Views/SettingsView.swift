@@ -617,6 +617,13 @@ struct SettingsView: View {
                             }
                         }
                         .toggleStyle(SettingsSwitchToggleStyle())
+                        Toggle(isOn: Binding(
+                            get: { model.store.globalSettings.usesConversationReadingWidth },
+                            set: { model.setUsesConversationReadingWidth($0) }
+                        )) {
+                            Text("Keep conversations to a reading width").font(Theme.Font.ui(13, weight: .medium))
+                        }
+                        .toggleStyle(SettingsSwitchToggleStyle())
                     }
                 }
             }

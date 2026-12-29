@@ -19,6 +19,7 @@ use crate::conversation::events::{
     ArtifactKind, Author, Choice, Delivery, EventBody, ItemKind, ItemStatus, Permissions,
     PromptKind, PromptOutcome, State, StateKind, Status, TurnStatus, WaitingFor,
 };
+use crate::conversation::gh;
 use crate::conversation::protocol::{Decision, ErrorCode, Failure};
 use crate::conversation::setup;
 use crate::conversation::status;
@@ -107,6 +108,8 @@ struct Item {
     started: Instant,
     input: Option<Value>,
     tool: Option<String>,
+    /// A subagent's words are not said to the person.
+    subagent: bool,
     answer_bytes: u64,
 }
 
@@ -639,7 +642,7 @@ impl Running {
             }
             false => None,
         };
-        let found = self.scan(&text);
+        let found = scan(&text);
         let before = self.record.clone();
         if self.record.untitled {
             let line = text.trim().lines().next().unwrap_or_default();
@@ -1264,6 +1267,7 @@ impl Running {
                 turn.tool_calls += 1;
             }
         }
+        let subagent = start.parent.is_some();
         let parent = start.parent.and_then(|key| {
             self.items
                 .iter()
@@ -1279,9 +1283,6 @@ impl Running {
             tool: start.tool.clone(),
             parent,
         });
-        if let Some(input) = &start.input {
-            self.scan_item(&id, input);
-        }
         self.items.push(Item {
             key: start.key,
             id,
@@ -1290,6 +1291,7 @@ impl Running {
             started: Instant::now(),
             input: start.input,
             tool: start.tool,
+            subagent,
             answer_bytes: 0,
         });
     }
@@ -1346,8 +1348,6 @@ impl Running {
             end.output.as_ref(),
             end.text.as_deref(),
         );
-        // Thinking is only in the detail, and can name things worth keeping.
-        let thought = end.text.clone().filter(|_| !is_text);
         let answer = end.text.filter(|_| is_text);
         let headline = util::prefix(&end.headline, HEADLINE_LIMIT).to_owned();
         let duration_ms = item.started.elapsed().as_millis() as u64;
@@ -1373,15 +1373,14 @@ impl Running {
             }
         };
         self.append(body);
-        if let Some(input) = &input {
-            self.scan_item(&item.id, input);
-        }
-        if let Some(output) = &end.output {
-            self.scan_item(&item.id, output);
-        }
-        if let Some(said) = answer.as_ref().or(thought.as_ref()) {
-            let found = self.scan(said);
+        // Only what was said is read for links: a tool's input and output are what the agent
+        // was looking at, not what it pointed to.
+        if let Some(said) = answer.as_ref().filter(|_| !item.subagent) {
+            let found = scan(said);
             self.add_artifacts(found, Some(&item.id), None);
+        }
+        if end.status == ItemStatus::Ok && item.kind == ItemKind::Tool {
+            self.add_lookups(input.as_ref(), end.output.as_ref(), &item.id);
         }
         self.add_artifacts(files, Some(&item.id), None);
     }
@@ -1612,30 +1611,26 @@ impl Running {
         self.update_state();
     }
 
-    fn origin(&mut self, mentions_reference: bool) -> Option<String> {
-        if !mentions_reference {
-            return None;
-        }
+    /// The issues and pull requests a shell command looked up or made with the GitHub CLI.
+    fn add_lookups(&mut self, input: Option<&Value>, output: Option<&Value>, item: &str) {
+        let Some(command) = input
+            .and_then(|input| input["command"].as_str())
+            .filter(|command| command.contains("gh "))
+        else {
+            return;
+        };
         if self.origin.is_none() && !self.record.needs_setup {
             self.origin = Some(status::origin(
                 Path::new(&self.record.summary.folder),
                 &self.host.config.environment,
             ));
         }
-        self.origin.clone().flatten()
-    }
-
-    fn scan(&mut self, text: &str) -> Vec<Found> {
-        let origin = self.origin(text.contains('#'));
-        let mut found = Vec::new();
-        artifacts::scan(text, origin.as_deref(), &mut found);
-        found
-    }
-
-    fn scan_item(&mut self, item: &str, value: &Value) {
-        let origin = self.origin(value.to_string().contains('#'));
-        let mut found = Vec::new();
-        artifacts::scan_value(value, origin.as_deref(), &mut found);
+        let found = gh::looked_up(
+            command,
+            output,
+            Path::new(&self.record.summary.folder),
+            self.origin.as_ref().and_then(Option::as_deref),
+        );
         self.add_artifacts(found, Some(item), None);
     }
 
@@ -1647,6 +1642,12 @@ impl Running {
             .atomically(|core| core.add_artifacts(self.id(), found, item, message));
         self.report(result);
     }
+}
+
+fn scan(text: &str) -> Vec<Found> {
+    let mut found = Vec::new();
+    artifacts::scan(text, &mut found);
+    found
 }
 
 /// Drops a report that only repeats what held before the person's choice. A different one
@@ -1678,8 +1679,8 @@ impl Core {
         Ok(())
     }
 
-    /// Lists what is new to the conversation. A guess made from `#123` is replaced, under the
-    /// same artifact id, once the real URL turns up.
+    /// Lists what is new to the conversation. A guess made from a command's number is replaced,
+    /// under the same artifact id, once the real URL turns up.
     fn add_artifacts(
         &mut self,
         conversation: &str,

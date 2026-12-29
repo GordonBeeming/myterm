@@ -10,6 +10,7 @@ pub mod environment;
 pub mod events;
 mod fanout;
 mod folders;
+mod gh;
 mod host;
 mod open;
 mod process;

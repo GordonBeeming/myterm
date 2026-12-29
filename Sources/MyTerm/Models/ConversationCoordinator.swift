@@ -13,7 +13,6 @@ final class ConversationCoordinator {
     private(set) var session: ConversationSession?
     /// The server is running but never answered as a conversation host.
     private(set) var serverNeedsUpdate = false
-    private(set) var serverHasConversations: Bool
     /// The setting is being turned on and the server has not answered yet.
     var isEnabling = false
     /// Finished conversations already seen, keyed by ID with the summary's `updatedAt`.
@@ -31,7 +30,6 @@ final class ConversationCoordinator {
     init(server: (any ConversationServer)?, memory: ConversationMemoryStore) {
         self.server = server
         self.memory = memory
-        serverHasConversations = memory.hasUsedConversations
         let read = memory.readConversations()
         readConversations = read
         unverifiedReads = Set(read.keys)
@@ -77,14 +75,6 @@ final class ConversationCoordinator {
         } catch {
             Self.log("Could not remember which conversations were read: \(error.localizedDescription)")
         }
-    }
-
-    /// What the server was last seen to hold. Until it is asked, a Mac that has used
-    /// conversations assumes there are some.
-    func setServerHasConversations(_ hasConversations: Bool) {
-        guard !usesFixture else { return }
-        serverHasConversations = hasConversations
-        if hasConversations { recordUsed() }
     }
 
     func recordUsed() {
@@ -192,6 +182,10 @@ final class ConversationCoordinator {
 
     func setUnifiedSkillTrigger(_ isOn: Bool) {
         for model in models.values { model.unifiedSkillTrigger = isOn }
+    }
+
+    func setUsesReadingWidth(_ isOn: Bool) {
+        for model in models.values { model.usesReadingWidth = isOn }
     }
 
     func model(for paneID: PaneID) -> ConversationViewModel? {

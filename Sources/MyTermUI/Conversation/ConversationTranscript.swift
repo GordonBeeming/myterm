@@ -16,7 +16,7 @@ struct ConversationTranscript: View {
                                 ConversationEntryView(model: model, entry: entry)
                             }
                         }
-                        .frame(maxWidth: ConversationMetrics.column)
+                        .frame(maxWidth: model.columnWidth)
                         .padding(Theme.Spacing.xl)
                         .frame(maxWidth: .infinity)
                         Color.clear.frame(height: 1).id(Self.bottom)
@@ -99,6 +99,7 @@ private struct ConversationMessageView: View {
     let model: ConversationViewModel
     let message: ConversationMessageEntry
     @State private var isHovered = false
+    @Environment(\.conversationBubbleWidth) private var bubbleWidth
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
 
     var body: some View {
@@ -133,6 +134,7 @@ private struct ConversationMessageView: View {
             }
         }
         .onHover { isHovered = $0 }
+        .frame(maxWidth: bubbleWidth ?? .infinity, alignment: .trailing)
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, Theme.Spacing.section)
     }
