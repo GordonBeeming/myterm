@@ -205,6 +205,9 @@ public final class ConversationViewModel {
     public private(set) var folders: ConversationFoldersResult?
     public private(set) var foldersError: String?
     public var folderFilter = ""
+    /// The folder the picker is showing, which closing it chooses. Only a folder that listed gets here,
+    /// except the choice the picker opened on.
+    public private(set) var browsedFolder = ""
     public private(set) var highlightedRow = 0
     public private(set) var answeringPrompts: Set<String> = []
     public private(set) var promptErrors: [String: String] = [:]
@@ -223,6 +226,7 @@ public final class ConversationViewModel {
     /// The choices the conversation was made from, while its first message is still to be accepted.
     @ObservationIgnored private var createdPicks: ConversationPicks?
     @ObservationIgnored private var foldersRequest = 0
+    @ObservationIgnored private var requestedFolderFilter = ""
     @ObservationIgnored private var pendingFolderFilter: Task<Void, Never>?
 
     public init(
@@ -1027,16 +1031,62 @@ public final class ConversationViewModel {
     }
 
     public func showProjectPicker() async {
+        browsedFolder = picks.project ?? baseFolder
+        folders = nil
+        foldersError = nil
         folderFilter = ""
+        requestedFolderFilter = ""
         highlightedRow = 0
         isShowingProjectPicker = true
-        await loadFolders()
+        await browse(to: browsedFolder)
+    }
+
+    /// Closing is choosing: the folder shown becomes the project. The choice is made before this
+    /// returns; the task is the reload of what the new folder offers.
+    @discardableResult
+    public func closeProjectPicker() -> Task<Void, Never>? {
+        guard isShowingProjectPicker else { return nil }
+        isShowingProjectPicker = false
+        pendingFolderFilter?.cancel()
+        // A listing still on its way must not move the folder after it has been chosen.
+        foldersRequest += 1
+        let isWorkspace = Self.trimmedFolder(browsedFolder) == Self.trimmedFolder(baseFolder)
+        guard setProject(isWorkspace ? nil : browsedFolder) else { return nil }
+        return Task { await loadOptions() }
+    }
+
+    public var canBrowseUp: Bool { Self.trimmedFolder(browsedFolder) != "/" }
+
+    public func browseUp() async {
+        guard canBrowseUp else { return }
+        await browse(to: (browsedFolder as NSString).deletingLastPathComponent)
+    }
+
+    /// Goes into `folder`, or stays put with the reason when it cannot be listed.
+    private func browse(to folder: String) async {
+        pendingFolderFilter?.cancel()
+        foldersRequest += 1
+        let request = foldersRequest
+        do {
+            let result = try await session.folders(in: folder, filter: nil)
+            guard request == foldersRequest else { return }
+            browsedFolder = folder
+            folders = result
+            foldersError = nil
+            folderFilter = ""
+            requestedFolderFilter = ""
+            highlightedRow = 0
+        } catch {
+            guard request == foldersRequest else { return }
+            foldersError = error.localizedDescription
+        }
     }
 
     /// Searches once typing pauses: the server takes only a few requests at a time.
     public func folderFilterChanged() {
         highlightedRow = 0
         pendingFolderFilter?.cancel()
+        guard folderFilter != requestedFolderFilter else { return }
         pendingFolderFilter = Task {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             await loadFolders()
@@ -1047,65 +1097,99 @@ public final class ConversationViewModel {
         foldersRequest += 1
         let request = foldersRequest
         highlightedRow = 0
+        requestedFolderFilter = folderFilter
+        let folder = browsedFolder.isEmpty ? baseFolder : browsedFolder
         do {
-            let result = try await session.folders(in: baseFolder, filter: folderFilter.isEmpty ? nil : folderFilter)
+            let result = try await session.folders(in: folder, filter: folderFilter.isEmpty ? nil : folderFilter)
             guard request == foldersRequest else { return }
             folders = result
             foldersError = nil
         } catch {
             guard request == foldersRequest else { return }
-            folders = nil
             foldersError = error.localizedDescription
         }
     }
 
     public var pickerRows: [ConversationPickerRow] {
-        let base = baseFolder.hasSuffix("/") ? String(baseFolder.dropLast()) : baseFolder
-        // Narrowed here too, so Return cannot pick a folder the typed filter has already ruled out.
+        let current = Self.trimmedFolder(browsedFolder.isEmpty ? baseFolder : browsedFolder)
+        let isWorkspace = current == Self.trimmedFolder(baseFolder)
+        let prefix = current == "/" ? current : current + "/"
+        // Narrowed here too, so Return cannot enter a folder the typed filter has already ruled out.
         let matching = (folders?.entries ?? []).filter {
             folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter)
         }
         var rows = matching.map {
-            ConversationPickerRow.folder(path: "\(base)/\($0.name)", name: $0.name,
+            ConversationPickerRow.folder(path: prefix + $0.name, name: $0.name,
                                          isRepository: $0.isRepository, branch: $0.branch)
         }
-        let listed = Set((folders?.entries ?? []).map { "\(base)/\($0.name)" })
-        rows += usedFolders
-            .filter { !listed.contains($0.path) }
-            .filter { folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter) }
-            .map(ConversationPickerRow.used)
-        return rows + [.elsewhere, .workspace]
+        if isWorkspace {
+            let listed = Set((folders?.entries ?? []).map { prefix + $0.name })
+            rows += usedFolders
+                .filter { !listed.contains($0.path) }
+                .filter { folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter) }
+                .map(ConversationPickerRow.used)
+        }
+        return rows + (isWorkspace ? [.elsewhere] : [.elsewhere, .workspace])
+    }
+
+    /// What the list says when there is no folder in it to go into.
+    public var pickerEmptyText: String? {
+        guard let folders else { return nil }
+        if folderFilter.isEmpty { return folders.entries.isEmpty ? "No folders inside" : nil }
+        return enterableRowCount == 0 ? "No folders match" : nil
+    }
+
+    /// The folders lead the list. The rows after them take a click, never the arrows or Return.
+    private var enterableRowCount: Int {
+        pickerRows.prefix {
+            switch $0 {
+            case .folder, .used: true
+            case .elsewhere, .workspace: false
+            }
+        }.count
     }
 
     public func moveHighlight(by step: Int) {
-        let count = pickerRows.count
+        let count = enterableRowCount
+        guard count > 0 else { return }
         highlightedRow = ((highlightedRow + step) % count + count) % count
     }
 
     public func chooseHighlighted() async {
-        let rows = pickerRows
-        guard rows.indices.contains(highlightedRow) else { return }
-        await choose(rows[highlightedRow])
+        guard highlightedRow < enterableRowCount else { return }
+        await choose(pickerRows[highlightedRow])
     }
 
     public func choose(_ row: ConversationPickerRow) async {
-        let project: String?
         switch row {
-        case .folder(let path, _, _, _): project = path
-        case .used(let folder): project = folder.path
-        case .workspace: project = nil
+        case .folder(let path, _, _, _): await browse(to: path)
+        case .used(let folder): await browse(to: folder.path)
+        case .workspace: await browse(to: baseFolder)
         case .elsewhere:
-            isShowingProjectPicker = false
-            guard let path = await pickFolderElsewhereAction() else { return }
-            project = path
+            let reload = closeProjectPicker()
+            if let path = await pickFolderElsewhereAction(), setProject(path) {
+                await loadOptions()
+            } else {
+                await reload?.value
+            }
         }
-        isShowingProjectPicker = false
-        // The setup script's suggestions depend on the folder.
+    }
+
+    private static func trimmedFolder(_ path: String) -> String {
+        var path = path
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
+
+    /// Whether the project changed.
+    private func setProject(_ project: String?) -> Bool {
+        let before = picks.project
+        guard project != before else { return false }
         updatePicks {
             // Skipping permissions was agreed to for the folder it was picked in.
-            if project != $0.project, $0.permissions == .skip || $0.permissions == .full { $0.permissions = nil }
+            if $0.permissions == .skip || $0.permissions == .full { $0.permissions = nil }
             $0.project = project
         }
-        await loadOptions()
+        return picks.project != before
     }
 }

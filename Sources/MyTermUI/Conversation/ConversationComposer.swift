@@ -234,7 +234,7 @@ struct ConversationComposer: View {
     private var projectRow: some View {
         ConversationFlowLayout(spacing: Theme.Spacing.lg) {
             Button { Task { await model.showProjectPicker() } } label: {
-                ConversationChipLabel(symbol: "folder", caption: "Project", value: model.projectName,
+                ConversationChipLabel(symbol: "folder", caption: "Project:", value: model.projectName,
                                       showsChevron: true, filled: false)
             }
             .buttonStyle(.plain)
@@ -271,12 +271,12 @@ struct ConversationComposer: View {
 
     private var regularPicker: Binding<Bool> {
         Binding(get: { !isCompact && model.isShowingProjectPicker },
-                set: { model.isShowingProjectPicker = $0 })
+                set: { if !$0, !isCompact { model.closeProjectPicker() } })
     }
 
     private var compactPicker: Binding<Bool> {
         Binding(get: { isCompact && model.isShowingProjectPicker },
-                set: { model.isShowingProjectPicker = $0 })
+                set: { if !$0, isCompact { model.closeProjectPicker() } })
     }
 }
 
