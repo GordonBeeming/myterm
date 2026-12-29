@@ -268,6 +268,20 @@ final class ConversationTimelineTests: XCTestCase {
         XCTAssertEqual(work.toolCalls, 1)
     }
 
+    func testDetailAskedForBeforeAnItemCompletedIsMarkedStale() {
+        var timeline = ConversationTimeline()
+        timeline.apply(.turnStarted(turn: "t"), seq: 1)
+        for (seq, item) in [(2, "a"), (3, "b"), (4, "c")] {
+            timeline.apply(.itemStarted(.init(item: item, turn: "t", kind: .tool, headline: "Run")), seq: seq)
+        }
+        timeline.details["a"] = .loading
+        timeline.details["b"] = .loaded(.init(item: "b", text: "partial"), raw: false)
+        for (seq, item) in [(5, "a"), (6, "b"), (7, "c")] {
+            timeline.apply(.itemCompleted(.init(item: item, status: .ok, headline: "Ran")), seq: seq)
+        }
+        XCTAssertEqual(timeline.staleDetails, ["a", "b"])
+    }
+
     func testEachStatusReplacesTheLast() {
         var timeline = ConversationTimeline()
         timeline.apply(.statusChanged(.init(worktree: "w", branch: "a")), seq: 1)

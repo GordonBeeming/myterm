@@ -57,6 +57,7 @@ public struct ConversationView: View {
             if focused { Task { await model.loadOptions() } }
         }
         .onChange(of: model.openRequestIDs) { model.syncAgentPages() }
+        .onChange(of: model.staleOpenItems) { Task { await model.refetchStaleDetails() } }
         .onChange(of: model.isLive, initial: true) { model.syncAgentPages() }
         .onChange(of: model.isWorking, initial: true) { model.noteWorking() }
         .onChange(of: announcement) { _, text in

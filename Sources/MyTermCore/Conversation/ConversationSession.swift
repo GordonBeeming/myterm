@@ -133,6 +133,7 @@ public final class ConversationSession {
     /// Only the latest few are kept. A message the server has not logged outlives its transcript.
     private func retire(_ conversation: String) {
         timelines[conversation]?.details = [:]
+        timelines[conversation]?.staleDetails = []
         closed.removeAll { $0 == conversation }
         closed.append(conversation)
         var excess = closed.count - Self.keptClosedTimelines
@@ -241,7 +242,11 @@ public final class ConversationSession {
 
     /// Fetches what a work row hides. The outcome lands in the timeline's `details`.
     public func loadDetail(_ item: String, in conversation: String, raw: Bool) async {
-        timelines[conversation]?.details[item] = .loading
+        timelines[conversation]?.staleDetails.remove(item)
+        // What is already shown stays until its replacement arrives.
+        if case .loaded = timelines[conversation]?.details[item] {} else {
+            timelines[conversation]?.details[item] = .loading
+        }
         do {
             let result = try await request(
                 ConversationRequest.ItemDetail(conversation: conversation, item: item, raw: raw),

@@ -97,6 +97,11 @@ public actor ScriptedConversationTransport: ConversationTransport {
         errors[kind] = code
     }
 
+    /// What later `itemDetail` requests for this item answer.
+    public func setDetail(_ detail: ConversationItemDetailResult) {
+        details[detail.item] = detail
+    }
+
     /// The next request of this kind is carried out but gets no reply.
     public func dropReply(to kind: ConversationRequestKind) {
         unanswered.insert(kind)

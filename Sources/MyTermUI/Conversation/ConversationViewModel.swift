@@ -448,13 +448,23 @@ public final class ConversationViewModel {
         openItems.insert(item)
         switch detail(for: item) {
         case nil, .failed: await loadDetail(item)
-        case .loading, .loaded: break
+        case .loading, .loaded: if isStale(item) { await loadDetail(item) }
         }
+    }
+
+    /// The item completed after its detail was fetched, so the output may be missing from it.
+    private func isStale(_ item: String) -> Bool { timeline?.staleDetails.contains(item) ?? false }
+
+    /// Open rows whose detail has to be asked for again; closed ones wait to be opened.
+    public var staleOpenItems: Set<String> { openItems.intersection(timeline?.staleDetails ?? []) }
+
+    public func refetchStaleDetails() async {
+        for item in staleOpenItems.sorted() { await loadDetail(item) }
     }
 
     public func setRaw(_ raw: Bool, item: String) async {
         if raw { rawItems.insert(item) } else { rawItems.remove(item) }
-        if case .loaded(_, let loadedRaw) = detail(for: item), loadedRaw == raw { return }
+        if case .loaded(_, let loadedRaw) = detail(for: item), loadedRaw == raw, !isStale(item) { return }
         await loadDetail(item)
     }
 

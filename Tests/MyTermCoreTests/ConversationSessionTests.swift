@@ -336,6 +336,25 @@ final class ConversationSessionTests: XCTestCase {
         XCTAssertTrue(written.isEmpty)
     }
 
+    func testRefreshingDetailKeepsTheOldUntilTheNewArrives() async throws {
+        let (session, transport) = try await start(pageSize: 256)
+        session.open("conv-1")
+        try await wait { session.liveConversations.contains("conv-1") }
+        await session.loadDetail("i3", in: "conv-1", raw: false)
+        let old = session.timeline(for: "conv-1").details["i3"]
+        try await transport.append(.itemCompleted(.init(item: "i3", status: .ok, headline: "Ran")))
+        try await wait { session.timeline(for: "conv-1").staleDetails == ["i3"] }
+
+        await transport.dropReply(to: .itemDetail)
+        let refresh = Task { await session.loadDetail("i3", in: "conv-1", raw: false) }
+        _ = try await withheld(.itemDetail, number: 2, from: transport)
+        XCTAssertEqual(session.timeline(for: "conv-1").details["i3"], old)
+        XCTAssertTrue(session.timeline(for: "conv-1").staleDetails.isEmpty)
+        await transport.disconnect()
+        await refresh.value
+        guard case .failed = session.timeline(for: "conv-1").details["i3"] else { return XCTFail() }
+    }
+
     func testClosedTranscriptsAreBoundedAndDropTheirDetail() async throws {
         let (session, _) = try await start(pageSize: 256)
         session.open("conv-1")

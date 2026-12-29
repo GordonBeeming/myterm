@@ -68,6 +68,56 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(requests.count, 2)
     }
 
+    private func output(_ model: ConversationViewModel, _ item: String) -> ConversationJSON? {
+        if case .loaded(let result, _) = model.detail(for: item) { result.output } else { nil }
+    }
+
+    private let inputOnly = ConversationItemDetailResult(item: "i3", input: .string("cargo test"))
+    private let finished = ConversationItemDetailResult(
+        item: "i3", input: .string("cargo test"), output: .string("3 passed"))
+    private let completion = ConversationEvent.itemCompleted(
+        .init(item: "i3", status: .ok, headline: "Ran cargo test"))
+
+    func testAnOpenRowIsFetchedAgainWhenItsToolCompletes() async throws {
+        let (model, transport) = try await make(upTo: 16)
+        await transport.setDetail(inputOnly)
+        await model.toggleItem("i3")
+        XCTAssertNil(output(model, "i3"))
+        await transport.setDetail(finished)
+        try await transport.append(completion)
+        try await until { model.staleOpenItems == ["i3"] }
+        await model.refetchStaleDetails()
+        XCTAssertEqual(output(model, "i3"), .string("3 passed"))
+        XCTAssertTrue(model.staleOpenItems.isEmpty)
+        let requests = await transport.requests(of: .itemDetail)
+        XCTAssertEqual(requests.count, 2)
+    }
+
+    func testAClosedRowIsFetchedAgainWhenReopenedAfterItsToolCompletes() async throws {
+        let (model, transport) = try await make(upTo: 16)
+        await transport.setDetail(inputOnly)
+        await model.toggleItem("i3")
+        await model.toggleItem("i3")
+        await transport.setDetail(finished)
+        try await transport.append(completion)
+        try await until { model.timeline?.staleDetails.contains("i3") == true }
+        XCTAssertTrue(model.staleOpenItems.isEmpty)
+        await model.toggleItem("i3")
+        XCTAssertEqual(output(model, "i3"), .string("3 passed"))
+        let requests = await transport.requests(of: .itemDetail)
+        XCTAssertEqual(requests.count, 2)
+    }
+
+    func testADetailFetchedAfterCompletionIsNotFetchedAgain() async throws {
+        let (model, transport) = try await make()
+        await model.toggleItem("i3")
+        await model.toggleItem("i3")
+        await model.toggleItem("i3")
+        XCTAssertTrue(model.staleOpenItems.isEmpty)
+        let requests = await transport.requests(of: .itemDetail)
+        XCTAssertEqual(requests.count, 1)
+    }
+
     func testADetailThatCannotBeFetchedSaysSoAndCanBeRetried() async throws {
         let (model, transport) = try await make()
         await transport.disconnect()

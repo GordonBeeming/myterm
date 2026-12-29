@@ -137,6 +137,8 @@ public struct ConversationTimeline: Sendable {
     /// Set to the last applied sequence when an event arrives from beyond it.
     public private(set) var needsCatchUp: Int?
     public var details: [String: ConversationItemDetail] = [:]
+    /// Items that completed after their detail was asked for, so what is held may be only part of it.
+    public internal(set) var staleDetails: Set<String> = []
 
     private var logged: [ConversationEntry] = []
     var local: [LocalMessage] = []
@@ -396,6 +398,7 @@ public struct ConversationTimeline: Sendable {
     }
 
     private mutating func completeItem(_ completion: ConversationItemCompletion) {
+        if details[completion.item] != nil { staleDetails.insert(completion.item) }
         if let index = index(of: "answer:\(completion.item)"), case .answer(var answer) = logged[index] {
             if let text = completion.text { answer.text = text }
             answer.isStreaming = false
