@@ -48,3 +48,12 @@ A MyTerm server's explicitly enabled participation in its personal account throu
 
 **Connection path**:
 The same-machine local, explicitly configured direct, or relay route a MyTerm client uses to reach one MyTerm server. Changing the path preserves the server's identity and ownership of its sessions.
+
+**Conversation session**:
+An agent conversation owned by a MyTerm server, shown as messages and prompts instead of a terminal screen. It sits beside the terminal session as something a pane can hold.
+
+**Conversation host**:
+The part of a MyTerm server that runs conversation sessions. It starts once conversations are turned on and serves every MyTerm client attached to that server.
+
+**Artifacts bag**:
+The pages and files an agent produced during a conversation session, listed with it so they can be opened again.
