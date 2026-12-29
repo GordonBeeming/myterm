@@ -3,6 +3,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 use super::events::{Permissions, Summary};
@@ -33,6 +34,7 @@ pub mod kind {
     pub const FOLDERS: u8 = 38;
     pub const UNSUBSCRIBE: u8 = 39;
     pub const SET_PERMISSIONS: u8 = 40;
+    pub const CATALOGUE: u8 = 41;
     /// Only a frontend sends this, as its first frame, to say which client it is forwarding.
     pub const VOUCH: u8 = 64;
 
@@ -165,6 +167,8 @@ pub struct Decision {
     pub choices: Option<Vec<String>>,
     pub message: Option<String>,
     pub text: Option<String>,
+    /// What the person added to a chosen option, by its id.
+    pub notes: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +206,20 @@ pub struct Options {
     pub starting: Option<Value>,
     /// Asks the setup script for every profile it knows, whatever the folder.
     pub all_profiles: Option<bool>,
+}
+
+/// Either a conversation, or an agent and a folder for one not yet sent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogueRequest {
+    pub conversation: Option<String>,
+    pub agent: Option<String>,
+    pub base_folder: Option<String>,
+    /// The folder picked under the base folder, which is where the conversation would work.
+    pub project: Option<String>,
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Debug, Deserialize)]

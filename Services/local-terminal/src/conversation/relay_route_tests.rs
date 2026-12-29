@@ -518,6 +518,36 @@ fn interleaved_frames_reach_their_own_side_unchanged() -> io::Result<()> {
     round_trip(&mut phone, &mut owner, b"still here")
 }
 
+/// The host can be newer than the frontend that carries it, so what a relay client may use is
+/// only what the route says of itself. A frontend without this passes the hello on untouched.
+#[test]
+fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
+    let bridge = Bridge::with_host()?;
+    let mut phone = bridge.client()?;
+    let mut owner = bridge.owner()?;
+    open_terminal(&mut phone, &mut owner)?;
+    phone.send(kind::HELLO, hello("h").to_string().as_bytes())?;
+    let (reply, answer) = phone.reply("h")?;
+    assert_eq!(reply, kind::HELLO_OK);
+    assert_eq!(answer["features"], json!(["catalogue", "promptGroups"]));
+    assert_eq!(answer["routeFeatures"], json!(["catalogue", "promptGroups"]));
+    let ask = json!({"id": "c", "agent": "scripted", "baseFolder": "/"});
+    phone.send(kind::CATALOGUE, ask.to_string().as_bytes())?;
+    assert_eq!(phone.reply("c")?.0, kind::OK);
+    round_trip(&mut phone, &mut owner, b"still here")?;
+
+    let mut local = UnixStream::connect(bridge.host_socket())?;
+    local.set_read_timeout(Some(WAIT))?;
+    let vouch = json!({"id": "v", "clientId": "cd".repeat(16)});
+    send(&mut local, kind::VOUCH, vouch.to_string().as_bytes())?;
+    send(&mut local, kind::HELLO, hello("l").to_string().as_bytes())?;
+    receive(&mut local)?;
+    let (reply, answer) = receive(&mut local)?;
+    assert_eq!(reply, kind::HELLO_OK);
+    assert!(!String::from_utf8_lossy(&answer).contains("routeFeatures"));
+    Ok(())
+}
+
 #[test]
 fn replies_from_both_sides_never_split_a_frame() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
@@ -1159,6 +1189,15 @@ fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> 
             return Ok(());
         }
     }
+}
+
+#[test]
+fn a_relay_client_may_ask_what_can_be_typed() {
+    use crate::conversation_route::is_request;
+
+    assert!(is_request(kind::CATALOGUE));
+    assert!(!is_request(kind::CATALOGUE + 1));
+    assert!(!is_request(kind::VOUCH));
 }
 
 #[test]

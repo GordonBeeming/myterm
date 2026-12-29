@@ -1,8 +1,10 @@
 //! Replays sessions recorded from the Claude CLI through the adapter, runs it against a stand-in
 //! process, and on request runs one real turn through the host.
 
+use base64::Engine;
 use myterm_server::conversation::agent::{
-    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, ItemStart, Model, StartOptions,
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, EntryKind, EntrySource, ItemStart,
+    Listing, Model, PromptAsk, StartOptions,
 };
 use myterm_server::conversation::claude::protocol::Protocol;
 use myterm_server::conversation::claude::ClaudeFactory;
@@ -124,25 +126,44 @@ fn replay(fixture: &str) -> Replay {
                 let response = &sent["response"];
                 let request = response["request_id"].as_str().unwrap();
                 let answer = &response["response"];
-                let mut decision = Decision::default();
-                let key = if let Some(answers) = answer["updatedInput"]["answers"].as_object() {
-                    let chosen = answers.values().next().unwrap().as_str().unwrap();
-                    let options = &answer["updatedInput"]["questions"][0]["options"];
-                    let index = options
-                        .as_array()
-                        .unwrap()
+                let decisions = if let Some(answers) = answer["updatedInput"]["answers"].as_object()
+                {
+                    let questions = answer["updatedInput"]["questions"].as_array().unwrap();
+                    questions
                         .iter()
-                        .position(|option| option["label"] == chosen)
-                        .unwrap();
-                    decision.choices = Some(vec![index.to_string()]);
-                    format!("{request}#0")
+                        .enumerate()
+                        .map(|(number, question)| {
+                            let text = question["question"].as_str().unwrap();
+                            let index = question["options"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .position(|option| option["label"] == answers[text])
+                                .unwrap()
+                                .to_string();
+                            let notes = answer["updatedInput"]["annotations"][text]["notes"]
+                                .as_str()
+                                .map(|note| BTreeMap::from([(index.clone(), note.to_owned())]));
+                            let decision = Decision {
+                                choices: Some(vec![index]),
+                                notes,
+                                ..Decision::default()
+                            };
+                            (format!("{request}#{number}"), decision)
+                        })
+                        .collect()
                 } else {
-                    decision.choice = answer["behavior"].as_str().map(String::from);
-                    decision.message = answer["message"].as_str().map(String::from);
-                    request.to_owned()
+                    let decision = Decision {
+                        choice: answer["behavior"].as_str().map(String::from),
+                        message: answer["message"].as_str().map(String::from),
+                        ..Decision::default()
+                    };
+                    vec![(request.to_owned(), decision)]
                 };
-                let output = replay.protocol.answer(&key, &decision).unwrap();
-                replay.take(output);
+                for (key, decision) in decisions {
+                    let output = replay.protocol.answer(&key, &decision).unwrap();
+                    replay.take(output);
+                }
                 replay.recorded.push(sent);
             }
             _ => {}
@@ -450,9 +471,22 @@ fn until(
     events: &mut Vec<Value>,
     wanted: impl Fn(u8, &Value) -> bool,
 ) -> Value {
+    // A large reply arrives as parts, one after another.
+    let mut joined = Vec::new();
     loop {
-        let (kind, payload) = read_frame(stream).unwrap().expect("the host closed");
-        let body: Value = serde_json::from_slice(&payload).unwrap();
+        let (mut kind, payload) = read_frame(stream).unwrap().expect("the host closed");
+        let mut body: Value = serde_json::from_slice(&payload).unwrap();
+        if kind == kind::PART {
+            let slice = base64::engine::general_purpose::STANDARD
+                .decode(body["chunk"].as_str().unwrap())
+                .unwrap();
+            joined.extend(slice);
+            if body["index"].as_u64().unwrap() + 1 < body["count"].as_u64().unwrap() {
+                continue;
+            }
+            kind = u8::try_from(body["kind"].as_u64().unwrap()).unwrap();
+            body = serde_json::from_slice(&std::mem::take(&mut joined)).unwrap();
+        }
         assert_ne!(kind, kind::ERROR, "{body}");
         if kind == kind::EVENT {
             events.push(body["event"].clone());
@@ -1044,4 +1078,523 @@ fn each_reported_mode_is_the_permission_level_that_launches_it() {
             replay.lines
         );
     }
+}
+
+#[test]
+fn the_commands_the_cli_lists_become_the_catalogue() {
+    let replay = replay("catalogue");
+    let catalogue = replay.protocol.catalogue().unwrap();
+    assert_eq!(catalogue.triggers["/"], Listing::List);
+    assert_eq!(catalogue.triggers["$"], Listing::None);
+    assert!(catalogue.notes.is_empty());
+    let entry = |name: &str| {
+        catalogue
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
+
+    let ping = entry("ping");
+    assert_eq!(ping.kind, EntryKind::Skill);
+    assert_eq!(ping.source, Some(EntrySource::Project));
+    assert_eq!(
+        ping.description.as_deref(),
+        Some("Reply with the word pong.")
+    );
+    assert_eq!(ping.argument_hint.as_deref(), Some("[times]"));
+    assert_eq!(entry("hello").argument_hint, None);
+
+    let pong = entry("plug:pong");
+    assert_eq!(pong.source, Some(EntrySource::Plugin));
+    assert_eq!(pong.plugin.as_deref(), Some("plug"));
+    assert_eq!(pong.aliases, ["pong"]);
+    assert_eq!(
+        pong.description.as_deref(),
+        Some("A plugin skill for the recording.")
+    );
+
+    let clear = entry("clear");
+    assert_eq!(clear.kind, EntryKind::Command);
+    assert_eq!(clear.source, Some(EntrySource::Builtin));
+    assert_eq!(clear.aliases, ["reset", "new"]);
+    assert!(catalogue.entries.iter().all(|entry| entry.trigger == "/"));
+}
+
+#[test]
+fn a_probe_asks_in_the_given_folder_and_login_and_says_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("claude");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR\" > login\ncat > said\n\
+         echo '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\
+         \"request_id\":\"myterm-1\",\"response\":{\"commands\":[{\"name\":\"ping\"}]}}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let catalogue = ClaudeFactory.probe_catalogue(
+        &BTreeMap::from([
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", root.path().display()),
+            ),
+            ("CLAUDE_CONFIG_DIR".into(), "/work/profile".into()),
+        ]),
+        root.path(),
+    );
+    assert_eq!(catalogue.entries.len(), 1, "{:?}", catalogue.message);
+    let read = |name: &str| std::fs::read_to_string(root.path().join(name)).unwrap();
+    assert_eq!(read("login"), "/work/profile\n");
+    let said = read("said");
+    assert_eq!(said.lines().count(), 1);
+    assert!(said.contains("\"initialize\""), "{said}");
+}
+
+fn asked(replay: &Replay) -> Vec<&PromptAsk> {
+    replay
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::PromptRequested(ask) => Some(ask),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn questions_asked_together_are_grouped_and_keep_their_previews() {
+    let replay = replay("notes");
+    let asks = asked(&replay);
+    let places: Vec<_> = asks
+        .iter()
+        .map(|ask| {
+            let group = ask.group.as_ref().unwrap();
+            (group.id.clone(), group.index, group.count)
+        })
+        .collect();
+    let id = places[0].0.clone();
+    assert_eq!(places, [(id.clone(), 0, 2), (id, 1, 2)]);
+    assert!(asks[0].options[1]
+        .preview
+        .as_deref()
+        .unwrap()
+        .contains("#00FF00"));
+    assert_eq!(asks[1].options[0].preview, None);
+    // The note went back the way the CLI was recorded taking it.
+    assert_wrote_the_recording(&replay);
+    assert!(replay
+        .written
+        .iter()
+        .any(
+            |line| line["response"]["response"]["updatedInput"]["annotations"]
+                ["Which colour do you want?"]["notes"]
+                == "make it a dark shade"
+        ));
+}
+
+#[test]
+fn a_long_preview_is_cut_and_a_lone_question_has_no_group() {
+    let replay = fed(&[
+        json!({"type": "control_request", "request_id": "r", "request": {
+        "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "t",
+        "input": {"questions": [{"question": "Which?", "multiSelect": true, "options": [
+            {"label": "A", "preview": "é".repeat(5000)}, {"label": "B"}]}]}}}),
+    ]);
+    let asks = asked(&replay);
+    assert_eq!(asks[0].group, None);
+    assert_eq!(asks[0].options[0].preview.as_ref().unwrap().len(), 8192);
+    let mut replay = replay;
+    let decision = Decision {
+        choices: Some(vec!["0".into(), "1".into()]),
+        notes: Some(BTreeMap::from([
+            ("0".to_owned(), "first".to_owned()),
+            ("1".to_owned(), "second".to_owned()),
+        ])),
+        ..Decision::default()
+    };
+    let output = replay.protocol.answer("r#0", &decision).unwrap();
+    assert_eq!(
+        output.writes[0]["response"]["response"]["updatedInput"]["annotations"]["Which?"]["notes"],
+        "A: first; B: second"
+    );
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_catalogue_and_command_through_the_host() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("menu").tempdir().unwrap();
+    let project = root.path().join("project");
+    let skill = project.join(".claude/skills/ping");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: ping\ndescription: Reply with the word pong.\n---\nReply with exactly: pong\n",
+    )
+    .unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    let mut number = 0;
+    let mut ask = |stream: &mut UnixStream, events: &mut Vec<Value>, sort: u8, body: Value| {
+        number += 1;
+        let id = number.to_string();
+        request(stream, sort, body, &id);
+        until(stream, events, |_, reply: &Value| {
+            reply["id"] == id.as_str()
+        })
+    };
+    ask(
+        &mut stream,
+        &mut events,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+    );
+    let folder = project.to_string_lossy();
+    let ping = |reply: &Value| {
+        reply["result"]["entries"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["name"] == "ping"))
+            .cloned()
+    };
+    let unsent = loop {
+        let reply = ask(
+            &mut stream,
+            &mut events,
+            kind::CATALOGUE,
+            json!({"agent": "claude", "baseFolder": folder}),
+        );
+        if reply["result"]["state"] != "loading" {
+            break reply;
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    let entry = ping(&unsent).unwrap_or_else(|| panic!("{unsent}"));
+    assert_eq!(entry["description"], "Reply with the word pong.");
+    let created = ask(
+        &mut stream,
+        &mut events,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder,
+               "model": "haiku", "permissions": "plan"}),
+    );
+    let conversation = created["result"]["summary"]["id"].clone();
+    ask(
+        &mut stream,
+        &mut events,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+    );
+    ask(
+        &mut stream,
+        &mut events,
+        kind::SEND,
+        json!({"conversation": conversation, "text": "/ping"}),
+    );
+    if !events.iter().any(|event| event["type"] == "turn.completed") {
+        until(&mut stream, &mut events, |sort, body: &Value| {
+            sort == kind::EVENT && body["event"]["type"] == "turn.completed"
+        });
+    }
+    let running = ask(
+        &mut stream,
+        &mut events,
+        kind::CATALOGUE,
+        json!({"conversation": conversation}),
+    );
+    let later = project.join(".claude/skills/later");
+    std::fs::create_dir_all(&later).unwrap();
+    std::fs::write(
+        later.join("SKILL.md"),
+        "---\nname: later\ndescription: Added while running.\n---\nSay later.\n",
+    )
+    .unwrap();
+    let listed = |reply: &Value| {
+        reply["result"]["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "later"))
+    };
+    let mut refreshed = ask(
+        &mut stream,
+        &mut events,
+        kind::CATALOGUE,
+        json!({"conversation": conversation, "refresh": true}),
+    );
+    for _ in 0..40 {
+        if listed(&refreshed) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+        refreshed = ask(
+            &mut stream,
+            &mut events,
+            kind::CATALOGUE,
+            json!({"conversation": conversation}),
+        );
+    }
+    assert!(listed(&refreshed), "{refreshed}");
+    println!(
+        "live menu refreshed: total={}",
+        refreshed["result"]["total"]
+    );
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    let answer: String = events
+        .iter()
+        .filter(|event| event["type"] == "item.completed")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert!(answer.contains("pong"), "{events:#?}");
+    assert_eq!(running["result"]["state"], "ready");
+    assert!(ping(&running).is_some());
+    println!(
+        "live menu: total={} running={} entry={entry} answer={answer:?}",
+        unsent["result"]["total"], running["result"]["total"]
+    );
+}
+
+/// One connected client and every event it has been sent.
+struct Person {
+    stream: UnixStream,
+    log: Vec<Value>,
+    number: u32,
+}
+
+impl Person {
+    fn connect(socket: &std::path::Path, name: &str, sort: &str) -> Self {
+        let stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let mut person = Self {
+            stream,
+            log: Vec::new(),
+            number: 0,
+        };
+        person.ask(
+            kind::HELLO,
+            json!({"protocol": 1, "client": {"name": name, "kind": sort}}),
+        );
+        person
+    }
+
+    fn ask(&mut self, sort: u8, body: Value) -> Value {
+        self.number += 1;
+        let id = self.number.to_string();
+        request(&mut self.stream, sort, body, &id);
+        until(&mut self.stream, &mut self.log, |_, reply: &Value| {
+            reply["id"] == id.as_str()
+        })
+    }
+
+    /// Reads until this client has been sent `count` events of one type.
+    fn events(&mut self, name: &str, count: usize) -> Vec<Value> {
+        loop {
+            let found: Vec<Value> = self
+                .log
+                .iter()
+                .filter(|event| event["type"] == name)
+                .cloned()
+                .collect();
+            if found.len() >= count {
+                return found;
+            }
+            until(&mut self.stream, &mut self.log, |sort, _: &Value| {
+                sort == kind::EVENT
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_grouped_question_through_the_host() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("ask").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut sender = Person::connect(&socket, "Client A", "mac");
+    let mut answerer = Person::connect(&socket, "Client B", "iphone");
+    let folder = project.to_string_lossy();
+    let created = sender.ask(
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder,
+               "model": "haiku", "permissions": "plan"}),
+    );
+    let conversation = created["result"]["summary"]["id"].clone();
+    for person in [&mut sender, &mut answerer] {
+        person.ask(
+            kind::SUBSCRIBE,
+            json!({"conversation": conversation, "after": 0}),
+        );
+    }
+    sender.ask(
+        kind::SEND,
+        json!({"conversation": conversation, "text":
+            "Call the AskUserQuestion tool exactly once, with exactly two questions in that one call. \
+             Question 1: \"Which colour?\" with options Red and Green; give each of those two options \
+             a `preview` field, a one-line markdown snippet of its hex code. \
+             Question 2: \"Which size?\" with options Small and Large. \
+             When the tool returns, reply by repeating back, verbatim, every answer and every note \
+             it gave you."}),
+    );
+
+    let asked = sender.events("prompt.requested", 2);
+    let seen = answerer.events("prompt.requested", 2);
+    assert_eq!(asked, seen);
+    let group = asked[0]["group"].as_str().expect("no group").to_owned();
+    for (number, prompt) in asked.iter().enumerate() {
+        assert_eq!(prompt["group"], group.as_str());
+        assert_eq!(prompt["index"], number);
+        assert_eq!(prompt["count"], 2);
+        assert_eq!(prompt["options"].as_array().unwrap().len(), 2);
+        println!("live prompt {number}: {prompt}");
+    }
+    assert!(
+        asked.iter().any(
+            |prompt| prompt["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|option| option["preview"]
+                    .as_str()
+                    .is_some_and(|preview| !preview.is_empty()))
+        ),
+        "NO PREVIEW ARRIVED: {asked:#?}"
+    );
+
+    let green = asked[0]["options"][1].clone();
+    let large = asked[1]["options"][1].clone();
+    let note = "make it a very dark shade, code PELICAN";
+    let chosen = [green["id"].as_str().unwrap(), large["id"].as_str().unwrap()];
+    answerer.ask(
+        kind::ANSWER,
+        json!({"conversation": conversation, "prompt": asked[0]["prompt"],
+               "decision": {"choices": [chosen[0]], "notes": {chosen[0]: note}}}),
+    );
+    answerer.ask(
+        kind::ANSWER,
+        json!({"conversation": conversation, "prompt": asked[1]["prompt"],
+               "decision": {"choices": [chosen[1]]}}),
+    );
+
+    for person in [&mut sender, &mut answerer] {
+        let resolved = person.events("prompt.resolved", 2);
+        for (number, event) in resolved.iter().enumerate() {
+            assert_eq!(event["prompt"], asked[number]["prompt"]);
+            assert_eq!(event["outcome"], "answered");
+            assert_eq!(event["by"]["name"], "Client B");
+        }
+        person.events("turn.completed", 1);
+    }
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    for person in [&sender, &answerer] {
+        let answered = person
+            .log
+            .iter()
+            .position(|event| event["type"] == "prompt.resolved")
+            .unwrap();
+        let said: String = person.log[answered..]
+            .iter()
+            .filter(|event| event["type"] == "item.completed")
+            .filter_map(|event| event["text"].as_str())
+            .collect();
+        for wanted in ["Green", "Large", note] {
+            assert!(said.contains(wanted), "no {wanted:?} in {said:?}");
+        }
+    }
+    for event in &sender.log {
+        if event["type"] == "prompt.resolved" || event["type"] == "turn.completed" {
+            println!("live event: {event}");
+        }
+        if event["type"] == "item.completed" && event["text"].is_string() {
+            println!("live text: {}", event["text"]);
+        }
+    }
+}
+
+#[test]
+fn a_refresh_reloads_the_skills_before_asking_for_the_list_again() {
+    let mut protocol = Protocol::default();
+    let answer = |protocol: &mut Protocol, id: &str, subtype: &str, name: &str| {
+        protocol.receive(
+            &(json!({"type": "control_response", "response": {
+            "subtype": subtype, "request_id": id, "response": {"commands": [{"name": name}]}}}))
+            .to_string(),
+        );
+    };
+    let (first, _) = protocol.control(json!({"subtype": "initialize"}));
+    answer(&mut protocol, &first, "success", "old");
+
+    let lines = protocol.refresh_catalogue();
+    assert_eq!(lines[0]["request"]["subtype"], "reload_skills");
+    assert_eq!(lines[1]["request"]["subtype"], "initialize");
+    // Loading until the list itself comes back, not the reload.
+    let reload = lines[0]["request_id"].as_str().unwrap().to_owned();
+    protocol.receive(
+        &(json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": reload, "response": {"skills": []}}}))
+        .to_string(),
+    );
+    assert!(protocol.catalogue().is_none());
+    let id = lines[1]["request_id"].as_str().unwrap();
+    answer(&mut protocol, id, "success", "new");
+    assert_eq!(protocol.catalogue().unwrap().entries[0].name, "new");
+
+    // A refusal leaves what was there.
+    let lines = protocol.refresh_catalogue();
+    let id = lines[1]["request_id"].as_str().unwrap();
+    protocol.receive(
+        &(json!({"type": "control_response", "response": {
+        "subtype": "error", "request_id": id, "error": "no"}}))
+        .to_string(),
+    );
+    assert_eq!(protocol.catalogue().unwrap().entries[0].name, "new");
 }

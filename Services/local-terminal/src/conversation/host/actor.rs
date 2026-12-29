@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::{Core, Host, DELTA_LIMIT};
 use crate::conversation::agent::AgentFactory;
 use crate::conversation::agent::{
-    Agent, AgentEvent, AgentSink, ItemEnd, ItemStart, PromptAsk, StartOptions,
+    Agent, AgentEvent, AgentSink, Catalogue, ItemEnd, ItemStart, PromptAsk, StartOptions,
 };
 use crate::conversation::artifacts::{self, Found};
 use crate::conversation::connection::Work;
@@ -33,6 +33,10 @@ const HEADLINE_LIMIT: usize = 200;
 const PROMPT_LIMIT: usize = 32 * 1024;
 const OPTION_LIMIT: usize = 64;
 const OPTION_BYTES: usize = 32 * 1024;
+const PREVIEW_LIMIT: usize = 8192;
+/// What all the previews of one question may come to before they are left out.
+const PREVIEW_BYTES: usize = 128 * 1024;
+const NOTE_LIMIT: usize = 2000;
 
 pub type Reply = Box<dyn FnOnce(Result<Value, Failure>) + Send>;
 
@@ -72,6 +76,11 @@ pub enum Command {
     },
     Archive {
         reply: Reply,
+    },
+    /// Asks the running agent what can be typed at it.
+    Catalogue {
+        refresh: bool,
+        reply: Sender<Option<Catalogue>>,
     },
     Agent {
         generation: u64,
@@ -151,6 +160,11 @@ pub struct Running {
     /// Set after an answer between turns. No turn may follow it, so it lapses; while it
     /// stands nothing is delivered and neither eviction nor a new build takes the agent.
     late_answer: Option<(Instant, Work)>,
+    /// An agent told to end that has not confirmed it. No other starts while it is here.
+    stale: Option<Box<dyn Agent>>,
+    stop_retry_at: Instant,
+    /// The questions of one group that have arrived, until all of them have.
+    group: Vec<PromptAsk>,
     /// What the agent last reported before the person chose another, still being repeated.
     outdated: Status,
     folder_facts: Option<(String, Status)>,
@@ -183,6 +197,9 @@ impl Running {
             owed: Vec::new(),
             owed_at: None,
             late_answer: None,
+            stale: None,
+            stop_retry_at: Instant::now(),
+            group: Vec::new(),
             outdated: Status::default(),
             folder_facts: None,
             idle_since: None,
@@ -220,6 +237,10 @@ impl Running {
             self.retry_owed();
             self.late_answer
                 .take_if(|(until, _)| *until <= Instant::now());
+            if self.stale.is_some() && Instant::now() >= self.stop_retry_at {
+                let stopped = self.confirm_stopped();
+                self.report(stopped);
+            }
             self.deliver();
             self.check_idle();
             if retiring && matches!(self.next_wake(), Wake::Retire(_)) {
@@ -229,11 +250,14 @@ impl Running {
                 }
             }
         }
-        self.stop_agent();
+        self.end_agent();
     }
 
     /// When there is next something to do without being told. Most conversations have nothing.
     fn next_wake(&self) -> Wake {
+        if self.stale.is_some() {
+            return Wake::After(self.stop_retry_at.saturating_duration_since(Instant::now()));
+        }
         if self.waiting_for_room {
             return Wake::After(TICK);
         }
@@ -437,10 +461,14 @@ impl Running {
                     self.agent_event(event);
                 }
             }
+            Command::Catalogue { refresh, reply } => {
+                // The asker may have gone.
+                let _ = reply.send(self.agent.as_ref().map(|agent| agent.catalogue(refresh)));
+            }
             Command::Open { url } => self.open(url),
             Command::Evict => {
                 if self.is_quiet() {
-                    self.stop_agent();
+                    self.end_agent();
                 }
             }
             Command::Stop => {}
@@ -467,7 +495,7 @@ impl Running {
             core.store.accept(request, &result)
         });
         if let Err(failure) = stored {
-            self.stop_agent();
+            self.end_agent();
             return Err(failure);
         }
         Ok(result)
@@ -495,6 +523,8 @@ impl Running {
 
     /// The slot must already be held. It is given back if the agent does not start.
     fn start_agent(&mut self) -> Result<(), Failure> {
+        // The slot held for the new agent is the old one's until that is gone.
+        self.stop_stale()?;
         let result = self.spawn_agent();
         if result.is_err() {
             self.host.release_agent(self.id());
@@ -533,28 +563,52 @@ impl Running {
     }
 
     fn environment(&self) -> BTreeMap<String, String> {
-        let mut environment = self.host.config.environment.clone();
-        // A named profile is never satisfied by whichever login this server happens to carry.
-        if self.record.summary.agent == "claude" && self.record.summary.profile.is_some() {
-            environment.remove("CLAUDE_CONFIG_DIR");
-        }
-        environment.extend(self.record.environment.clone());
+        let mut environment = self.host.agent_environment(&self.record);
         self.host.shims.apply(self.id(), &mut environment);
         environment
     }
 
-    fn stop_agent(&mut self) {
+    /// Ends the agent, and says whether it is known to be gone.
+    fn stop_agent(&mut self) -> Result<(), Failure> {
         // Nothing can take an answer once the agent has gone.
         for prompt in std::mem::take(&mut self.prompts) {
             self.clear_prompt(prompt.id);
         }
+        self.group.clear();
         self.late_answer = None;
-        if self.agent.take().is_some() {
+        if let Some(agent) = self.agent.take() {
+            self.stale = Some(agent);
             self.outdated = Status::default();
             self.generation += 1;
-            self.host.release_agent(self.id());
         }
         self.idle_since = None;
+        self.confirm_stopped()
+    }
+
+    /// Its slot is held until then.
+    fn confirm_stopped(&mut self) -> Result<(), Failure> {
+        if self.stale.is_some() {
+            self.stop_stale()?;
+            self.host.release_agent(self.id());
+        }
+        Ok(())
+    }
+
+    fn stop_stale(&mut self) -> Result<(), Failure> {
+        if let Some(agent) = &mut self.stale {
+            if let Err(failure) = agent.stop() {
+                self.stop_retry_at = Instant::now() + self.host.config.retry_after;
+                return Err(failure);
+            }
+            self.stale = None;
+        }
+        Ok(())
+    }
+
+    /// For where there is nobody to tell that the agent would not stop.
+    fn end_agent(&mut self) {
+        let stopped = self.stop_agent();
+        self.report(stopped);
     }
 
     fn accept(
@@ -783,7 +837,7 @@ impl Running {
         if let Err(failure) = agent.send(&message.text) {
             // The agent may have received it before failing to say so.
             self.awaiting_turn = false;
-            self.stop_agent();
+            self.end_agent();
             self.settle(Delivery::Uncertain);
             self.agent_failed(failure);
         }
@@ -860,6 +914,19 @@ impl Running {
             .is_some_and(|text| text.trim().is_empty());
         if repeated || blank || (!open.multi && choices.len() > 1) {
             return Err(Failure::invalid("That is not one of the answers."));
+        }
+        let mut decision = decision;
+        if let Some(mut notes) = decision.notes.take() {
+            notes.retain(|_, note| !note.trim().is_empty());
+            let misplaced = notes.iter().any(|(option, note)| {
+                open.kind != PromptKind::Question
+                    || !choices.contains(option)
+                    || note.len() > NOTE_LIMIT
+            });
+            if misplaced {
+                return Err(Failure::invalid("That note does not go with the answer."));
+            }
+            decision.notes = (!notes.is_empty()).then_some(notes);
         }
         let labels: Vec<_> = choices
             .iter()
@@ -1049,12 +1116,14 @@ impl Running {
         if self.turn.is_some() || self.awaiting_turn {
             self.finish_turn(TurnStatus::Interrupted);
         }
-        self.stop_agent();
+        let stopped = self.stop_agent();
         self.review = false;
         self.waiting_for_room = false;
         self.may_queue = false;
         self.retry_at = None;
         self.update_state();
+        // Archived either way. Asking again tries the agent again.
+        stopped?;
         Ok(json!({}))
     }
 
@@ -1078,7 +1147,7 @@ impl Running {
         let since = *self.idle_since.get_or_insert_with(Instant::now);
         self.host.agent_idle(self.id(), Some(since));
         if self.prompts.is_empty() && since.elapsed() >= self.host.config.idle_timeout {
-            self.stop_agent();
+            self.end_agent();
         }
     }
 
@@ -1133,7 +1202,10 @@ impl Running {
             AgentEvent::TurnStarted => {
                 self.begin_turn();
             }
-            AgentEvent::TurnCompleted { status } => self.finish_turn(status),
+            AgentEvent::TurnCompleted { status } => {
+                self.abandon_group();
+                self.finish_turn(status);
+            }
             AgentEvent::ItemStarted(start) => self.start_item(start),
             AgentEvent::ItemDelta { key, text } => self.delta(&key, &text),
             AgentEvent::ItemHeadline { key, headline } => {
@@ -1177,7 +1249,7 @@ impl Running {
                     });
                     self.finish_turn(TurnStatus::Failed);
                 }
-                self.stop_agent();
+                self.end_agent();
             }
         }
         self.update_state();
@@ -1337,54 +1409,61 @@ impl Running {
         self.report(result);
     }
 
+    /// Questions asked together are shown together or not at all: a card for some of them
+    /// could never be finished.
     fn ask(&mut self, ask: PromptAsk) {
-        let turn = self.begin_turn();
-        let id = util::uuid();
-        // What a person approves is shown whole or not at all.
-        let body = EventBody::PromptRequested {
-            prompt: id.clone(),
-            turn,
-            kind: ask.kind,
-            title: ask.title.clone(),
-            detail: ask.detail,
-            command: ask.command,
-            options: ask.options.clone(),
-            multi: ask.multi.then_some(true),
-            blocking: ask.blocking,
+        let Some(group) = ask.group.as_ref().filter(|group| group.count > 1) else {
+            return self.publish(vec![ask]);
         };
-        let option_bytes: usize = ask
-            .options
-            .iter()
-            .map(|option| {
-                option.id.len()
-                    + option.label.len()
-                    + option.description.as_ref().map_or(0, String::len)
-            })
-            .sum();
-        let published = if ask.options.len() > OPTION_LIMIT || option_bytes > OPTION_BYTES {
-            Err(Failure::new(
-                ErrorCode::TooLarge,
-                "Too many answers to show.",
-            ))
-        } else {
-            lock(&self.host.core).atomically(|core| {
-                core.store.add_prompt(&self.record.summary.id, &id)?;
-                core.append(&self.record.summary.id, body).map(|_| ())
-            })
-        };
-        if let Err(failure) = published {
-            self.report(Err(failure));
-            return self.refuse(&ask.key, ask.kind);
+        let other = self.group.first().and_then(|held| held.group.as_ref());
+        if other.is_some_and(|other| other.id != group.id) {
+            self.abandon_group();
         }
-        self.prompts.push(Prompt {
-            key: ask.key,
-            id,
-            kind: ask.kind,
-            title: util::prefix(&ask.title, HEADLINE_LIMIT).to_owned(),
-            options: ask.options,
-            multi: ask.multi,
-            blocking: ask.blocking,
+        let count = group.count as usize;
+        self.group.push(ask);
+        if self.group.len() >= count {
+            let asks = std::mem::take(&mut self.group);
+            self.publish(asks);
+        }
+    }
+
+    fn abandon_group(&mut self) {
+        if !std::mem::take(&mut self.group).is_empty() {
+            self.append(EventBody::Error {
+                message: "Not all of the agent's questions arrived, so none are shown.".into(),
+                code: None,
+            });
+        }
+    }
+
+    fn publish(&mut self, asks: Vec<PromptAsk>) {
+        let turn = self.begin_turn();
+        let first = asks.first().map(|ask| (ask.key.clone(), ask.kind));
+        let shown: Result<Vec<_>, Failure> = asks
+            .into_iter()
+            .map(|ask| shown(ask, turn.clone()))
+            .collect();
+        let published = shown.and_then(|shown| {
+            lock(&self.host.core).atomically(|core| {
+                for (prompt, body) in &shown {
+                    core.store.add_prompt(&self.record.summary.id, &prompt.id)?;
+                    core.append(&self.record.summary.id, body.clone())?;
+                }
+                Ok(())
+            })?;
+            Ok(shown)
         });
+        match published {
+            Ok(shown) => self
+                .prompts
+                .extend(shown.into_iter().map(|(prompt, _)| prompt)),
+            Err(failure) => {
+                self.report(Err(failure));
+                if let Some((key, kind)) = first {
+                    self.refuse(&key, kind);
+                }
+            }
+        }
     }
 
     /// Tells the agent no, for a request a person cannot be shown.
@@ -1647,4 +1726,63 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// The event that shows `ask` and what is remembered of it, unless it is too big to show.
+fn shown(ask: PromptAsk, turn: String) -> Result<(Prompt, EventBody), Failure> {
+    let id = util::uuid();
+    let mut options = ask.options;
+    for option in &mut options {
+        if let Some(preview) = &mut option.preview {
+            preview.truncate(util::prefix(preview, PREVIEW_LIMIT).len());
+        }
+    }
+    // A preview only illustrates, so it goes before the question does.
+    let previews: usize = options
+        .iter()
+        .filter_map(|option| option.preview.as_ref().map(String::len))
+        .sum();
+    if previews > PREVIEW_BYTES {
+        options.iter_mut().for_each(|option| option.preview = None);
+    }
+    let group = ask.group;
+    // What a person approves is shown whole or not at all.
+    let body = EventBody::PromptRequested {
+        prompt: id.clone(),
+        turn,
+        kind: ask.kind,
+        title: ask.title.clone(),
+        detail: ask.detail,
+        command: ask.command,
+        options: options.clone(),
+        multi: ask.multi.then_some(true),
+        blocking: ask.blocking,
+        index: group.as_ref().map(|group| group.index),
+        count: group.as_ref().map(|group| group.count),
+        group: group.map(|group| group.id),
+    };
+    let option_bytes: usize = options
+        .iter()
+        .map(|option| {
+            option.id.len()
+                + option.label.len()
+                + option.description.as_ref().map_or(0, String::len)
+        })
+        .sum();
+    if options.len() > OPTION_LIMIT || option_bytes > OPTION_BYTES {
+        return Err(Failure::new(
+            ErrorCode::TooLarge,
+            "Too many answers to show.",
+        ));
+    }
+    let prompt = Prompt {
+        key: ask.key,
+        id,
+        kind: ask.kind,
+        title: util::prefix(&ask.title, HEADLINE_LIMIT).to_owned(),
+        options,
+        multi: ask.multi,
+        blocking: ask.blocking,
+    };
+    Ok((prompt, body))
 }

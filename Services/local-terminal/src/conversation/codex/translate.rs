@@ -2,12 +2,20 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use crate::conversation::agent::{AgentEvent, ItemEnd, ItemStart, PromptAsk};
+use super::skills;
+
+use crate::conversation::agent::{
+    AgentEvent, Catalogue, CatalogueState, ItemEnd, ItemStart, PromptAsk, PromptGroup,
+};
 use crate::conversation::events::{Choice, ItemKind, ItemStatus, PromptKind, Status, TurnStatus};
 use crate::conversation::protocol::{Decision, Failure};
 use crate::conversation::util::prefix;
 
+const SKILLS: &str = "skills-";
+const OPTION_LIMIT: usize = 64;
+const OPTION_BYTES: usize = 32 * 1024;
 const COMMAND_HEADLINE: usize = 80;
 
 #[derive(Default)]
@@ -15,6 +23,8 @@ pub struct Output {
     pub events: Vec<AgentEvent>,
     /// Written back to Codex.
     pub replies: Vec<Value>,
+    /// A skill list still to have its files read, away from this thread.
+    pub skills: Option<(u64, Catalogue)>,
 }
 
 pub struct Answered {
@@ -73,6 +83,11 @@ pub struct Translator {
     efforts: HashMap<String, Vec<String>>,
     /// Progress notes still open, whose words are not part of the answer.
     notes: HashSet<String>,
+    /// Where the conversation works, once its skills have been asked for.
+    folder: PathBuf,
+    catalogue: Catalogue,
+    /// Which `skills/list` is the latest, so that an older answer is dropped.
+    listing: u64,
 }
 
 impl Translator {
@@ -98,6 +113,9 @@ impl Translator {
             error_reported: false,
             efforts,
             notes: HashSet::new(),
+            folder: PathBuf::new(),
+            catalogue: Catalogue::loading(),
+            listing: 0,
         }
     }
 
@@ -110,6 +128,41 @@ impl Translator {
             self.effort = text(&answer["reasoningEffort"]);
         }
         self.status()
+    }
+
+    /// The request for this folder's skills. Its answer is told apart by its id.
+    pub fn list_skills(&mut self, folder: &Path) -> Value {
+        folder.clone_into(&mut self.folder);
+        self.skills_request()
+    }
+
+    fn skills_request(&mut self) -> Value {
+        self.listing += 1;
+        json!({
+            "id": format!("{SKILLS}{}", self.listing),
+            "method": "skills/list",
+            "params": skills::params(&self.folder),
+        })
+    }
+
+    /// The catalogue of a listing whose files have been read.
+    pub fn listed(&mut self, listing: u64, catalogue: Catalogue) {
+        if listing == self.listing {
+            self.catalogue = catalogue;
+        }
+    }
+
+    /// What is known, and the request to write. A refresh is "loading" until Codex answers; a
+    /// failed listing is asked for again while its failure is reported.
+    pub fn catalogue(&mut self, refresh: bool) -> (Catalogue, Option<Value>) {
+        if refresh {
+            self.catalogue = Catalogue::loading();
+            let ask = self.skills_request();
+            return (self.catalogue.clone(), Some(ask));
+        }
+        let failed = self.catalogue.state == CatalogueState::Unavailable;
+        let again = failed.then(|| self.skills_request());
+        (self.catalogue.clone(), again)
     }
 
     pub fn settings(&self) -> (Option<String>, Option<String>) {
@@ -171,6 +224,17 @@ impl Translator {
         match (message["method"].as_str(), message.get("id")) {
             (Some(method), Some(id)) => self.request(method, id.clone(), params, &mut output),
             (Some(method), None) => self.notification(method, params, &mut output),
+            (None, Some(Value::String(id))) if id.starts_with(SKILLS) => {
+                if *id == format!("{SKILLS}{}", self.listing) {
+                    let catalogue = skills::catalogue(&message["result"]);
+                    // Not ready until the hints are in, or the host would keep it without them.
+                    if catalogue.entries.is_empty() {
+                        self.catalogue = catalogue;
+                    } else {
+                        output.skills = Some((self.listing, catalogue));
+                    }
+                }
+            }
             (None, _) => self.response(&message["result"], &mut output),
         }
         output
@@ -193,6 +257,10 @@ impl Translator {
             if ours != theirs {
                 return;
             }
+        }
+        if method == "skills/changed" {
+            output.replies.push(self.skills_request());
+            return;
         }
         let events = &mut output.events;
         match method {
@@ -300,6 +368,38 @@ impl Translator {
         self.changes.clear();
         self.turn = None;
         events.push(AgentEvent::TurnCompleted { status });
+    }
+
+    /// Sends no answer to the questions that would otherwise go on waiting after a stop.
+    pub fn decline_unblocking(&mut self) -> Output {
+        let mut output = Output::default();
+        let keys: Vec<_> = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| {
+                matches!(
+                    waiting,
+                    Waiting::Question {
+                        blocking: false,
+                        ..
+                    }
+                )
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            let Some(request) = self.waiting.get(key).and_then(Waiting::request).cloned() else {
+                continue;
+            };
+            // Once for each request, with whatever of it was already answered.
+            if let Some(batch) = self.batches.remove(&request.to_string()) {
+                output
+                    .replies
+                    .push(json!({"id": request, "result": {"answers": batch.answers}}));
+            }
+        }
+        self.clear(keys, &mut output.events);
+        output
     }
 
     fn clear(&mut self, keys: Vec<String>, events: &mut Vec<AgentEvent>) {
@@ -417,6 +517,7 @@ impl Translator {
                 options,
                 multi: false,
                 blocking: false,
+                group: None,
             }));
         }
     }
@@ -518,7 +619,10 @@ impl Translator {
                 let filled = |name: &str| question[name].as_str().filter(|text| !text.is_empty());
                 filled("question").is_some() && filled("id").is_some_and(|id| ids.insert(id))
             });
-        if secret || !shown {
+        // The host shows a group whole or not at all, so one question it would refuse refuses
+        // them all.
+        let fits = questions.iter().all(|question| shows(question));
+        if secret || !shown || !fits {
             output
                 .replies
                 .push(json!({"id": request, "result": {"answers": {}}}));
@@ -535,7 +639,10 @@ impl Translator {
         }
         let blocking = params["isBlocking"].as_bool() != Some(false);
         let mut remaining = 0;
-        for question in questions {
+        let count = u32::try_from(questions.len()).unwrap_or(u32::MAX);
+        // The call's own id: request ids start again with every app server.
+        let group = text(&params["itemId"]).unwrap_or_else(|| format!("request-{request}"));
+        for (index, question) in (0..).zip(questions) {
             let (Some(id), Some(title)) = (text(&question["id"]), text(&question["question"]))
             else {
                 continue;
@@ -568,6 +675,11 @@ impl Translator {
                 options,
                 multi: false,
                 blocking,
+                group: (count > 1).then(|| PromptGroup {
+                    id: group.clone(),
+                    index,
+                    count,
+                }),
             }));
         }
         self.batches.insert(
@@ -683,6 +795,12 @@ fn words(decision: &Decision) -> Vec<String> {
         .flatten()
         .cloned()
         .chain(decision.text.clone().filter(|text| !text.is_empty()))
+        // Codex has no field for a note, so each goes as an answer of its own. An option's id
+        // is its label.
+        .chain(decision.choices.iter().flatten().filter_map(|choice| {
+            let note = decision.notes.as_ref()?.get(choice)?;
+            Some(format!("{choice}: {note}"))
+        }))
         .collect()
 }
 
@@ -721,6 +839,7 @@ fn choice(id: &str, label: &str, description: Option<String>) -> Choice {
         id: id.into(),
         label: label.into(),
         description,
+        preview: None,
     }
 }
 
@@ -743,6 +862,7 @@ fn permission(
         ],
         multi: false,
         blocking: true,
+        group: None,
     })
 }
 
@@ -780,6 +900,22 @@ fn paths(item: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|change| text(&change["path"]))
         .collect()
+}
+
+/// Within what the host will put on a card.
+fn shows(question: &Value) -> bool {
+    let length = |value: &Value| value.as_str().map_or(0, str::len);
+    let options = question["options"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let bytes: usize = options
+        .iter()
+        // A label is also the option's id.
+        .map(|option| 2 * length(&option["label"]) + length(&option["description"]))
+        .sum();
+    options.len() <= OPTION_LIMIT
+        && bytes <= OPTION_BYTES
+        && length(&question["question"]) + length(&question["header"]) <= OPTION_BYTES
 }
 
 /// What the model says along the way, as opposed to its answer.

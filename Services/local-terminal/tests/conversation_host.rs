@@ -2,8 +2,8 @@
 
 use base64::Engine;
 use myterm_server::conversation::agent::{
-    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, ItemEnd, ItemStart, Model, PromptAsk,
-    StartOptions,
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, CatalogueEntry, EntryKind,
+    ItemEnd, ItemStart, Model, PromptAsk, PromptGroup, StartOptions,
 };
 use myterm_server::conversation::events::{
     Choice, Delivery, Event, EventBody, ItemKind, ItemStatus, Permissions, PromptKind, Sequenced,
@@ -45,6 +45,9 @@ impl AgentFactory for Recording {
     }
     fn reasonings(&self) -> Vec<String> {
         self.inner.reasonings()
+    }
+    fn probe_catalogue(&self, environment: &BTreeMap<String, String>, folder: &Path) -> Catalogue {
+        self.inner.probe_catalogue(environment, folder)
     }
     fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
         self.started
@@ -1239,9 +1242,11 @@ impl Agent for Flaky {
                     id: "0".into(),
                     label: "Yes".into(),
                     description: None,
+                    preview: None,
                 }],
                 multi: false,
                 blocking: false,
+                group: None,
             }));
             (self.events)(AgentEvent::TurnCompleted {
                 status: TurnStatus::Completed,
@@ -1291,10 +1296,12 @@ impl Agent for Flaky {
                     id: number.to_string(),
                     label: "Yes".into(),
                     description: None,
+                    preview: None,
                 })
                 .collect(),
             multi: false,
             blocking: true,
+            group: None,
         }));
         Ok(())
     }
@@ -2716,4 +2723,511 @@ fn partial_or_unusable_script_defaults_still_name_the_agent() {
     let unknown = defaults(r#"{"defaults":{"agent":"nobody","worktree":true}}"#, None);
     assert_ne!(unknown["agent"], "nobody");
     assert_eq!(unknown["worktree"], true);
+}
+
+/// What the lister agent was asked for, and what it was given.
+#[derive(Default)]
+struct Listed {
+    probes: AtomicUsize,
+    decisions: Mutex<Vec<Decision>>,
+    seen: Mutex<Vec<(Option<String>, PathBuf)>>,
+    refreshes: Mutex<Vec<bool>>,
+    /// While set, an agent will not confirm that it stopped.
+    stubborn: AtomicBool,
+    starts: AtomicUsize,
+    interrupts: AtomicUsize,
+    /// How long a running agent takes to say what it lists, in milliseconds.
+    slow: AtomicUsize,
+}
+
+struct Lister {
+    listed: Arc<Listed>,
+    delay: Duration,
+    entries: usize,
+}
+
+struct ListerAgent {
+    listed: Arc<Listed>,
+    events: AgentSink,
+}
+
+impl AgentFactory for Lister {
+    fn name(&self) -> &'static str {
+        "lister"
+    }
+    fn info(&self) -> AgentInfo {
+        AgentInfo {
+            agent: "lister".into(),
+            available: true,
+            version: None,
+            problem: None,
+        }
+    }
+    fn models(&self) -> Vec<Model> {
+        Vec::new()
+    }
+    fn reasonings(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn start(&self, _: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
+        self.listed.starts.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(ListerAgent {
+            listed: Arc::clone(&self.listed),
+            events,
+        }))
+    }
+    fn probe_catalogue(&self, environment: &BTreeMap<String, String>, folder: &Path) -> Catalogue {
+        let profile = environment.get("PROFILE_DIR").cloned();
+        self.listed
+            .seen
+            .lock()
+            .unwrap()
+            .push((profile, folder.to_owned()));
+        let probe = self.listed.probes.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(self.delay);
+        let entries = (0..self.entries)
+            .map(|index| CatalogueEntry {
+                name: format!("command-{index:04}"),
+                trigger: "/".into(),
+                kind: EntryKind::Command,
+                description: Some(format!("{probe} {}", "é".repeat(2000))),
+                argument_hint: Some("h".repeat(600)),
+                source: None,
+                plugin: None,
+                aliases: vec!["a".into(); 20],
+                path: None,
+                enabled: true,
+            })
+            .rev()
+            .collect();
+        Catalogue::ready(BTreeMap::new(), BTreeMap::new(), entries)
+    }
+}
+
+impl Agent for ListerAgent {
+    fn catalogue(&self, refresh: bool) -> Catalogue {
+        self.listed.refreshes.lock().unwrap().push(refresh);
+        let slow = self.listed.slow.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(slow as u64));
+        Catalogue::ready(BTreeMap::new(), BTreeMap::new(), Vec::new())
+    }
+    fn stop(&mut self) -> Result<(), Failure> {
+        if self.listed.stubborn.load(Ordering::SeqCst) {
+            return Err(Failure::internal("It is still running."));
+        }
+        Ok(())
+    }
+    fn send(&mut self, text: &str) -> Result<(), Failure> {
+        (self.events)(AgentEvent::TurnStarted);
+        if text == "plain" {
+            (self.events)(AgentEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+            });
+            return Ok(());
+        }
+        for index in 0..if text == "half" { 1 } else { 2 } {
+            let options = if text == "too many" && index == 1 {
+                (0..65).map(|number| number.to_string()).collect()
+            } else {
+                vec!["left".to_owned(), "right".to_owned()]
+            };
+            (self.events)(AgentEvent::PromptRequested(PromptAsk {
+                key: index.to_string(),
+                kind: PromptKind::Question,
+                title: "Which?".into(),
+                detail: None,
+                command: None,
+                options: options
+                    .into_iter()
+                    .map(|id| Choice {
+                        label: id.clone(),
+                        id,
+                        description: None,
+                        preview: Some("é".repeat(5000)),
+                    })
+                    .collect(),
+                multi: false,
+                blocking: true,
+                group: Some(PromptGroup {
+                    id: "call".into(),
+                    index,
+                    count: 2,
+                }),
+            }));
+        }
+        if text == "half" {
+            (self.events)(AgentEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+            });
+        }
+        Ok(())
+    }
+    fn answer(&mut self, _: &str, decision: &Decision) -> Result<(), Failure> {
+        self.listed.decisions.lock().unwrap().push(decision.clone());
+        Ok(())
+    }
+    fn interrupt(&mut self) -> Result<(), Failure> {
+        self.listed.interrupts.fetch_add(1, Ordering::SeqCst);
+        (self.events)(AgentEvent::TurnCompleted {
+            status: TurnStatus::Interrupted,
+        });
+        Ok(())
+    }
+    fn set_model(&mut self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn set_reasoning(&mut self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn set_permissions(&mut self, _: Permissions) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+fn lister(delay: Duration, wait: Duration, entries: usize) -> (Server, Arc<Listed>) {
+    let listed = Arc::new(Listed::default());
+    let kept = Arc::clone(&listed);
+    let server = Server::with(move |config| {
+        config.catalogue_wait = wait;
+        config.agents.push(Arc::new(Lister {
+            listed: kept,
+            delay,
+            entries,
+        }));
+    });
+    (server, listed)
+}
+
+#[test]
+fn hello_names_what_the_server_can_do() {
+    let server = Server::start();
+    let mut client = Client::connect(&server.path("s"));
+    let reply = client.request(
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "Studio Mac", "kind": "mac"}}),
+    );
+    assert_eq!(reply.1["features"], json!(["catalogue", "promptGroups"]));
+}
+
+#[test]
+fn a_conversation_lists_its_commands_before_and_after_its_agent_starts() {
+    let server = Server::start();
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let unsent = client.ok(
+        kind::CATALOGUE,
+        json!({"agent": "scripted", "baseFolder": folder, "project": folder}),
+    );
+    assert_eq!(unsent["state"], "ready");
+    assert_eq!(unsent["agent"], "scripted");
+    assert_eq!(unsent["triggers"], json!({"/": "list", "$": "list"}));
+    assert_eq!(unsent["total"], 4);
+    let names: Vec<_> = unsent["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["clear", "notes", "retired", "review"]);
+    assert_eq!(unsent["entries"][2]["enabled"], false);
+    assert_eq!(
+        unsent["entries"][3]["argumentHint"],
+        "[target] [--depth ...]"
+    );
+
+    let id = client.create(&folder);
+    let mut log = client.subscribe(&id);
+    client.send(&id, "hi");
+    turns_completed(&mut client, &mut log, 1);
+    let started = client.ok(kind::CATALOGUE, json!({"conversation": id}));
+    assert_eq!(started["entries"], unsent["entries"]);
+
+    for bad in [
+        json!({"agent": "nobody", "baseFolder": folder}),
+        json!({"agent": "scripted", "baseFolder": "relative"}),
+        json!({"agent": "scripted", "baseFolder": "/no/such/folder"}),
+        json!({"agent": "scripted"}),
+        json!({"conversation": id, "agent": "scripted", "baseFolder": folder}),
+    ] {
+        assert_eq!(
+            client.error(kind::CATALOGUE, bad.clone()).0,
+            "invalid",
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_catalogue_is_capped_cached_and_refreshed() {
+    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1005);
+    let mut client = server.client("Studio Mac", "mac");
+    let mut request = json!({"agent": "lister", "baseFolder": server.project()});
+    let first = client.ok(kind::CATALOGUE, request.clone());
+    assert_eq!(first["total"], 1005);
+    let entries = first["entries"].as_array().unwrap();
+    assert!(
+        entries.len() <= 1000 && entries.len() > 800,
+        "{}",
+        entries.len()
+    );
+    assert_eq!(entries[0]["name"], "command-0000");
+    assert!(entries[0]["description"].as_str().unwrap().len() <= 2048);
+    assert_eq!(entries[0]["argumentHint"].as_str().unwrap().len(), 512);
+    assert_eq!(entries[0]["aliases"].as_array().unwrap().len(), 16);
+
+    client.ok(kind::CATALOGUE, request.clone());
+    assert_eq!(listed.probes.load(Ordering::SeqCst), 1);
+    request["refresh"] = json!(true);
+    let again = client.ok(kind::CATALOGUE, request);
+    assert_eq!(listed.probes.load(Ordering::SeqCst), 2);
+    assert!(again["entries"][0]["description"]
+        .as_str()
+        .unwrap()
+        .starts_with("1 "));
+}
+
+#[test]
+fn a_slow_agent_is_loading_and_then_ready_from_one_probe() {
+    let (server, listed) = lister(Duration::from_millis(600), Duration::from_millis(100), 1);
+    let mut client = server.client("Studio Mac", "mac");
+    let request = json!({"agent": "lister", "baseFolder": server.project()});
+    assert_eq!(
+        client.ok(kind::CATALOGUE, request.clone())["state"],
+        "loading"
+    );
+    assert_eq!(
+        client.ok(kind::CATALOGUE, request.clone())["state"],
+        "loading"
+    );
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(client.ok(kind::CATALOGUE, request)["state"], "ready");
+    assert_eq!(listed.probes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_agent_that_cannot_list_says_so_without_an_error() {
+    let (server, ..) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    let answer = client.ok(
+        kind::CATALOGUE,
+        json!({"agent": "flaky", "baseFolder": server.project()}),
+    );
+    assert_eq!(answer["state"], "unavailable");
+    assert!(answer["message"].is_string());
+    assert_eq!(answer["entries"], json!([]));
+}
+
+#[test]
+fn grouped_questions_keep_their_place_and_take_notes() {
+    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let id = client.ok(
+        kind::CREATE,
+        json!({"agent": "lister", "baseFolder": folder, "folder": folder}),
+    )["summary"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut log = client.subscribe(&id);
+    client.send(&id, "ask");
+    while of_type(&log, "prompt.requested").len() < 2 {
+        log.push(client.next_event());
+    }
+    let mut replay = server.client("Phone", "iphone");
+    for (client, log) in [(&mut client, log.clone()), (&mut replay, Vec::new())] {
+        let mut log = log;
+        if log.is_empty() {
+            log = client.subscribe(&id);
+        }
+        for (index, prompt) in of_type(&log, "prompt.requested").iter().enumerate() {
+            assert_eq!(prompt["group"], "call");
+            assert_eq!(prompt["index"], index);
+            assert_eq!(prompt["count"], 2);
+            let preview = prompt["options"][0]["preview"].as_str().unwrap();
+            assert_eq!(preview.len(), 8192);
+        }
+    }
+
+    let prompt = of_type(&log, "prompt.requested")[0]["prompt"].clone();
+    let answer = |notes: Value| {
+        json!({"conversation": id, "prompt": prompt,
+               "decision": {"choices": ["left"], "notes": notes}})
+    };
+    for bad in [
+        json!({"up": "unknown"}),
+        json!({"right": "not chosen"}),
+        json!({"left": "é".repeat(1001)}),
+    ] {
+        assert_eq!(client.error(kind::ANSWER, answer(bad)).0, "invalid");
+    }
+    assert!(listed.decisions.lock().unwrap().is_empty());
+    client.ok(kind::ANSWER, answer(json!({"left": "é".repeat(1000)})));
+    let decisions = listed.decisions.lock().unwrap();
+    assert_eq!(decisions[0].notes.as_ref().unwrap()["left"].len(), 2000);
+}
+
+fn create_lister(client: &mut Client, folder: &str) -> String {
+    client.ok(
+        kind::CREATE,
+        json!({"agent": "lister", "baseFolder": folder, "folder": folder}),
+    )["summary"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_draft_is_asked_about_the_project_and_profile_it_would_use() {
+    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let folder = server.project();
+    let project = server.path("project").join("inner");
+    std::fs::create_dir(&project).unwrap();
+    script(
+        &server,
+        r#"echo '{"profiles": [
+            {"id": "work", "label": "Work", "environment": {"PROFILE_DIR": "/w"}},
+            {"id": "home", "label": "Home", "environment": {"PROFILE_DIR": "/h"}},
+            {"id": "bare", "label": "Bare"}]}'"#,
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    let options = client.ok(kind::OPTIONS, json!({"baseFolder": folder}));
+    assert_eq!(
+        options["profiles"][0],
+        json!({"id": "work", "label": "Work"})
+    );
+
+    let mut ask = |project: Option<&Path>, profile: &str| {
+        let mut request = json!({"agent": "lister", "baseFolder": folder, "profile": profile});
+        if let Some(project) = project {
+            request["project"] = json!(project);
+        }
+        client.ok(kind::CATALOGUE, request)
+    };
+    assert_eq!(ask(None, "work")["state"], "ready");
+    ask(None, "home");
+    ask(Some(&project), "work");
+    ask(None, "work");
+    let seen = listed.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            (Some("/w".into()), PathBuf::from(&folder)),
+            (Some("/h".into()), PathBuf::from(&folder)),
+            (Some("/w".into()), project.clone()),
+        ]
+    );
+    // Nobody can say what this one runs under, so the default login is not shown as it.
+    assert_eq!(ask(None, "bare")["state"], "unavailable");
+    assert_eq!(listed.seen.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn old_catalogues_make_way_for_new_ones() {
+    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let mut client = server.client("Studio Mac", "mac");
+    let mut ask = |index: usize| {
+        let folder = server.path("project").join(index.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        client.ok(
+            kind::CATALOGUE,
+            json!({"agent": "lister", "baseFolder": folder}),
+        );
+    };
+    (0..40).for_each(&mut ask);
+    ask(39);
+    assert_eq!(listed.probes.load(Ordering::SeqCst), 40);
+    ask(0);
+    assert_eq!(listed.probes.load(Ordering::SeqCst), 41);
+}
+
+#[test]
+fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever() {
+    let listed = Arc::new(Listed::default());
+    let kept = Arc::clone(&listed);
+    let server = Server::with(move |config| {
+        config.catalogue_deadline = Duration::from_millis(100);
+        config.agents.push(Arc::new(Lister {
+            listed: kept,
+            delay: Duration::ZERO,
+            entries: 1,
+        }));
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let id = create_lister(&mut client, &server.project());
+    client.ok(kind::CATALOGUE, json!({"conversation": id}));
+    client.ok(
+        kind::CATALOGUE,
+        json!({"conversation": id, "refresh": true}),
+    );
+    assert_eq!(*listed.refreshes.lock().unwrap(), [false, true]);
+
+    listed.slow.store(600, Ordering::SeqCst);
+    let started = Instant::now();
+    let answer = client.ok(
+        kind::CATALOGUE,
+        json!({"conversation": id, "refresh": true}),
+    );
+    assert_eq!(answer["state"], "loading");
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn archive_waits_for_the_agent_to_be_gone_and_no_other_starts_meanwhile() {
+    let listed = Arc::new(Listed::default());
+    let kept = Arc::clone(&listed);
+    let server = Server::with(move |config| {
+        config.retry_after = Duration::from_millis(100);
+        config.idle_timeout = Duration::from_millis(100);
+        config.agents.push(Arc::new(Lister {
+            listed: kept,
+            delay: Duration::ZERO,
+            entries: 1,
+        }));
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    listed.stubborn.store(true, Ordering::SeqCst);
+
+    // Told to end for being idle, and it will not: the next message starts no second one.
+    let idle = create_lister(&mut client, &folder);
+    let mut log = client.subscribe(&idle);
+    client.send(&idle, "plain");
+    turns_completed(&mut client, &mut log, 1);
+    thread::sleep(Duration::from_millis(500));
+    client.send(&idle, "plain");
+    client.until(&mut log, |event| {
+        event["type"] == "message.delivery" && event["delivery"] == "undelivered"
+    });
+    assert_eq!(listed.starts.load(Ordering::SeqCst), 1);
+
+    let held = create_lister(&mut client, &folder);
+    let archive = json!({"conversation": held});
+    assert_eq!(client.error(kind::ARCHIVE, archive.clone()).0, "internal");
+    assert_eq!(client.error(kind::ARCHIVE, archive.clone()).0, "internal");
+    listed.stubborn.store(false, Ordering::SeqCst);
+    client.ok(kind::ARCHIVE, archive);
+    client.send(&idle, "plain");
+    turns_completed(&mut client, &mut log, 2);
+    assert_eq!(listed.starts.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_group_is_shown_whole_or_not_at_all() {
+    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    for (text, interrupts) in [("too many", 1), ("half", 0)] {
+        let before = listed.interrupts.load(Ordering::SeqCst);
+        let id = create_lister(&mut client, &folder);
+        let mut log = client.subscribe(&id);
+        client.send(&id, text);
+        turns_completed(&mut client, &mut log, 1);
+        assert!(of_type(&log, "prompt.requested").is_empty(), "{log:?}");
+        assert_eq!(of_type(&log, "error").len(), 1, "{log:?}");
+        assert_eq!(
+            listed.interrupts.load(Ordering::SeqCst) - before,
+            interrupts
+        );
+    }
 }

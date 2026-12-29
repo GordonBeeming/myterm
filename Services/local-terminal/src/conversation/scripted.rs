@@ -1,13 +1,15 @@
 //! A deterministic agent with no network and no child process, for tests and screenshots.
 
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::agent::{
-    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, ItemEnd, ItemStart, Model, PromptAsk,
-    StartOptions,
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, CatalogueEntry, EntryKind,
+    EntrySource, ItemEnd, ItemStart, Listing, Model, PromptAsk, StartOptions,
 };
 use super::events::{Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status, TurnStatus};
 use super::protocol::{Decision, Failure};
@@ -60,6 +62,10 @@ impl AgentFactory for ScriptedFactory {
         ["low", "high"].map(String::from).into()
     }
 
+    fn probe_catalogue(&self, _: &BTreeMap<String, String>, _: &Path) -> Catalogue {
+        catalogue()
+    }
+
     fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
         let (commands, inbox) = mpsc::channel();
         let resumed = options.session_id.is_some();
@@ -100,6 +106,10 @@ impl Scripted {
 }
 
 impl Agent for Scripted {
+    fn catalogue(&self, _: bool) -> Catalogue {
+        catalogue()
+    }
+
     fn send(&mut self, text: &str) -> Result<(), Failure> {
         self.command(Command::Send(text.to_owned()))
     }
@@ -285,6 +295,7 @@ impl Turn {
                 ],
                 multi: false,
                 blocking: true,
+                group: None,
             }));
             denied = self.wait(None)?.as_deref() == Some("deny");
         }
@@ -302,6 +313,7 @@ impl Turn {
                 ],
                 multi: false,
                 blocking: true,
+                group: None,
             }));
             self.wait(None)?;
         }
@@ -315,6 +327,7 @@ impl Turn {
                 options: vec![choice("small", "Small"), choice("large", "Large")],
                 multi: false,
                 blocking: false,
+                group: None,
             }));
         }
         if text.contains("open review") {
@@ -379,10 +392,69 @@ impl Turn {
     }
 }
 
+/// A short fixed list, both triggers, for tests and screenshots.
+fn catalogue() -> Catalogue {
+    let entry = |name: &str, trigger: &str, kind, source, description: &str| CatalogueEntry {
+        name: name.into(),
+        trigger: trigger.into(),
+        kind,
+        description: Some(description.into()),
+        argument_hint: None,
+        source: Some(source),
+        plugin: None,
+        aliases: Vec::new(),
+        path: None,
+        enabled: true,
+    };
+    let mut review = entry(
+        "review",
+        "/",
+        EntryKind::Command,
+        EntrySource::Plugin,
+        "Review a change at a chosen depth",
+    );
+    review.argument_hint = Some("[target] [--depth ...]".into());
+    review.plugin = Some("scripted".into());
+    review.aliases = vec!["check".into()];
+    let mut retired = entry(
+        "retired",
+        "$",
+        EntryKind::Skill,
+        EntrySource::User,
+        "A skill that is turned off",
+    );
+    retired.enabled = false;
+    Catalogue::ready(
+        [("/", Listing::List), ("$", Listing::List)]
+            .map(|(trigger, listing)| (trigger.to_owned(), listing))
+            .into(),
+        BTreeMap::new(),
+        vec![
+            entry(
+                "clear",
+                "/",
+                EntryKind::Command,
+                EntrySource::Builtin,
+                "Start the conversation afresh",
+            ),
+            review,
+            entry(
+                "notes",
+                "$",
+                EntryKind::Skill,
+                EntrySource::Project,
+                "Write up what was done",
+            ),
+            retired,
+        ],
+    )
+}
+
 fn choice(id: &str, label: &str) -> Choice {
     Choice {
         id: id.into(),
         label: label.into(),
         description: None,
+        preview: None,
     }
 }

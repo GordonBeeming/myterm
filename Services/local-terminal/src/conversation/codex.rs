@@ -4,6 +4,7 @@
 //! fields are ignored rather than treated as errors.
 
 mod rpc;
+mod skills;
 mod translate;
 
 use serde_json::{json, Value};
@@ -11,9 +12,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use super::agent::{Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Model, StartOptions};
+use super::agent::{
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue as Commands, Model,
+    StartOptions,
+};
 use super::events::Permissions;
 use super::protocol::{Decision, ErrorCode, Failure};
 use super::util::lock;
@@ -59,6 +64,10 @@ impl AgentFactory for CodexFactory {
 
     fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
         INSTALLED.start(options, events)
+    }
+
+    fn probe_catalogue(&self, environment: &BTreeMap<String, String>, folder: &Path) -> Commands {
+        INSTALLED.probe_catalogue(environment, folder)
     }
 }
 
@@ -218,7 +227,7 @@ impl CodexProgram {
         let home = self.environment().get("HOME").map(PathBuf::from);
         let folder = home.unwrap_or_else(|| "/".into());
         let client = Client::spawn(&program, &folder, self.environment(), |_| Vec::new())?;
-        initialize(&client)?;
+        initialize(&client, REQUEST_TIMEOUT)?;
         let mut catalogue = Catalogue::default();
         let mut cursor = Value::Null;
         loop {
@@ -251,6 +260,27 @@ impl CodexProgram {
     }
 }
 
+impl CodexProgram {
+    /// Asks a short-lived app server, within the time any other probe is given.
+    fn list_skills(
+        &self,
+        environment: &BTreeMap<String, String>,
+        folder: &Path,
+    ) -> Result<Commands, Failure> {
+        let program = self
+            .locate(environment)
+            .ok_or_else(|| unavailable(NOT_INSTALLED))?;
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let client = Client::spawn(&program, folder, environment, |_| Vec::new())?;
+        initialize(&client, left())?;
+        let answer = client.request("skills/list", skills::params(folder), left())?;
+        let mut catalogue = skills::catalogue(&answer);
+        skills::add_hints(&mut catalogue, skills::HINT_DEADLINE);
+        Ok(catalogue)
+    }
+}
+
 impl AgentFactory for CodexProgram {
     fn name(&self) -> &'static str {
         "codex"
@@ -273,6 +303,11 @@ impl AgentFactory for CodexProgram {
 
     fn reasonings(&self) -> Vec<String> {
         self.catalogue().reasonings()
+    }
+
+    fn probe_catalogue(&self, environment: &BTreeMap<String, String>, folder: &Path) -> Commands {
+        self.list_skills(environment, folder)
+            .unwrap_or_else(|failure| Commands::unavailable(failure.message))
     }
 
     fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
@@ -302,11 +337,14 @@ impl AgentFactory for CodexProgram {
                     }
                 };
                 output.events.into_iter().for_each(|event| events(event));
+                if let Some((listing, catalogue)) = output.skills {
+                    read_hints(Arc::clone(&translator), listing, catalogue);
+                }
                 output.replies
             }
         };
         let client = Client::spawn(&program, &options.folder, &options.environment, incoming)?;
-        initialize(&client)?;
+        initialize(&client, REQUEST_TIMEOUT)?;
         let (approval, sandbox) = thread_policy(options.permissions);
         let mut params = json!({
             "cwd": options.folder,
@@ -338,7 +376,11 @@ impl AgentFactory for CodexProgram {
             status
         };
         events(status);
+        // Asked now, so that it is usually there by the time someone types.
+        let ask = lock(&translator).list_skills(&options.folder);
+        client.write(ask)?;
         Ok(Box::new(Codex {
+            events,
             client,
             translator,
             thread,
@@ -347,18 +389,33 @@ impl AgentFactory for CodexProgram {
     }
 }
 
+fn read_hints(translator: Arc<Mutex<Translator>>, listing: u64, mut catalogue: Commands) {
+    let unread = catalogue.clone();
+    let worker = Arc::clone(&translator);
+    let started = thread::Builder::new()
+        .name("codex-catalogue".into())
+        .spawn(move || {
+            skills::add_hints(&mut catalogue, skills::HINT_DEADLINE);
+            lock(&worker).listed(listing, catalogue);
+        });
+    if let Err(error) = started {
+        eprintln!("Could not read the skills' argument hints: {error}.");
+        lock(&translator).listed(listing, unread);
+    }
+}
+
 fn unavailable(message: &str) -> Failure {
     Failure::new(ErrorCode::AgentUnavailable, message)
 }
 
-fn initialize(client: &Client) -> Result<(), Failure> {
+fn initialize(client: &Client, limit: Duration) -> Result<(), Failure> {
     client.request(
         "initialize",
         json!({
             "clientInfo": {"name": "myterm", "title": "MyTerm", "version": env!("CARGO_PKG_VERSION")},
             "capabilities": {"experimentalApi": true},
         }),
-        REQUEST_TIMEOUT,
+        limit,
     )?;
     client.notify("initialized")
 }
@@ -390,6 +447,7 @@ struct Codex {
     translator: Arc<Mutex<Translator>>,
     thread: String,
     permissions: Permissions,
+    events: AgentSink,
 }
 
 impl Codex {
@@ -455,6 +513,14 @@ impl Agent for Codex {
     }
 
     fn interrupt(&mut self) -> Result<(), Failure> {
+        // A question the model did not wait on outlives its turn, so stopping has to close it.
+        let declined = lock(&self.translator).decline_unblocking();
+        for event in declined.events {
+            (self.events)(event);
+        }
+        for reply in declined.replies {
+            self.client.write(reply)?;
+        }
         let Some(turn) = lock(&self.translator).turn() else {
             return Ok(());
         };
@@ -475,5 +541,15 @@ impl Agent for Codex {
     fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Failure> {
         self.permissions = permissions;
         Ok(())
+    }
+
+    fn catalogue(&self, refresh: bool) -> Commands {
+        let (commands, again) = lock(&self.translator).catalogue(refresh);
+        if let Some(ask) = again {
+            if let Err(failure) = self.client.write(ask) {
+                return Commands::unavailable(failure.message);
+            }
+        }
+        commands
     }
 }

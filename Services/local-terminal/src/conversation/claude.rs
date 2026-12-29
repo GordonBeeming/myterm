@@ -1,6 +1,7 @@
 //! The Claude adapter: one long-lived `claude` process per conversation, spoken to in
 //! stream-json.
 
+pub mod catalogue;
 mod headline;
 pub mod protocol;
 
@@ -16,8 +17,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::agent::{Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Model, StartOptions};
+use super::agent::{
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, Model, StartOptions,
+};
 use super::events::Permissions;
+use super::process::{end_group, signal_group, GROUP_TIMEOUT};
 use super::protocol::{Decision, ErrorCode, Failure};
 use super::util::lock;
 use super::{environment, process};
@@ -31,6 +35,8 @@ const SIGNED_OUT: &str =
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const CATALOGUE_LIMIT: usize = 4 * 1024 * 1024;
+const NO_CATALOGUE: &str = "Claude on this computer did not say which commands it has.";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a probe's answer stands, so that installing or signing in is noticed.
@@ -89,6 +95,53 @@ impl AgentFactory for ClaudeFactory {
         EFFORTS.map(String::from).into()
     }
 
+    /// Asks a short-lived process for its list. Nothing is said to the model.
+    fn probe_catalogue(&self, environment: &BTreeMap<String, String>, folder: &Path) -> Catalogue {
+        let Some(path) = executable(environment) else {
+            return Catalogue::unavailable(MISSING);
+        };
+        let options = StartOptions {
+            folder: folder.to_owned(),
+            environment: environment.clone(),
+            model: None,
+            reasoning: None,
+            permissions: Permissions::Ask,
+            profile: None,
+            session_id: None,
+        };
+        let mut protocol = Protocol::default();
+        let (_, hello) = protocol.control(json!({"subtype": "initialize"}));
+        let mut command = Command::new(path);
+        command
+            .args(arguments(&options, None))
+            .current_dir(folder)
+            .env_clear()
+            .envs(child_environment(environment));
+        // Its input closes after the one request, so it answers and exits.
+        let output = match process::run_and_sweep(
+            &mut command,
+            Some(bytes(&hello)),
+            PROBE_TIMEOUT,
+            CATALOGUE_LIMIT,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("Could not ask Claude for its commands: {}", error.kind());
+                return Catalogue::unavailable(NO_CATALOGUE);
+            }
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            protocol.receive(line);
+        }
+        if !protocol.models().is_empty() {
+            *lock(&MODELS) = protocol.models().to_vec();
+        }
+        protocol
+            .catalogue()
+            .cloned()
+            .unwrap_or_else(|| Catalogue::unavailable(NO_CATALOGUE))
+    }
+
     fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
         check_login(&options)?;
         let mut claude = Claude {
@@ -97,6 +150,7 @@ impl AgentFactory for ClaudeFactory {
             events,
             process: None,
             restart: false,
+            ending: Ending::default(),
         };
         claude.launch()?;
         Ok(Box::new(claude))
@@ -266,6 +320,8 @@ struct Shared {
 struct Gone {
     exited: bool,
     stopped: bool,
+    /// Something in its group outlived the attempt to end it.
+    left_behind: bool,
 }
 
 /// Bytes for standard input, and where to say whether they were written.
@@ -281,6 +337,7 @@ struct Process {
     shared: Arc<Shared>,
     input: Sender<Line>,
     group: libc::pid_t,
+    ending: Ending,
     /// Whether it can be switched to full access without starting again.
     can_bypass: bool,
 }
@@ -312,21 +369,6 @@ impl Process {
         Ok(())
     }
 
-    /// Ends the process and its group, and says whether it was seen to exit.
-    fn stop(&self) -> bool {
-        let mut gone = lock(&self.shared.gone);
-        gone.stopped = true;
-        if !gone.exited {
-            kill_group(self.group);
-        }
-        let (gone, _) = self
-            .shared
-            .ended
-            .wait_timeout_while(gone, EXIT_TIMEOUT, |gone| !gone.exited)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        gone.exited
-    }
-
     /// Sends a control request and waits for the CLI to accept it.
     fn control(&self, request: Value) -> Result<(), Failure> {
         let (sender, receiver) = mpsc::channel();
@@ -343,14 +385,51 @@ impl Process {
             Err(_) => Err(Failure::internal("Claude did not answer in time.")),
         }
     }
+    /// Ends the process and its group, and says whether all of it was seen to go. Calling it
+    /// again after a failure tries again.
+    fn stop(&self) -> bool {
+        let group = self.group;
+        let mut gone = lock(&self.shared.gone);
+        gone.stopped = true;
+        // A failure here is judged once the process has been waited for.
+        let signalled = if !gone.exited {
+            (self.ending.signal)(group)
+        } else {
+            if gone.left_behind {
+                gone.left_behind =
+                    end_group(|| (self.ending.signal)(group), GROUP_TIMEOUT).is_err();
+            }
+            Ok(())
+        };
+        let (gone, _) = self
+            .shared
+            .ended
+            .wait_timeout_while(gone, self.ending.exit, |gone| !gone.exited)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (false, Err(error)) = (gone.exited, signalled) {
+            eprintln!("Could not stop Claude: {error}");
+        }
+        gone.exited && !gone.left_behind
+    }
+
+    /// Whether it has been told to end, after which nothing more may be said to it.
+    fn stopping(&self) -> bool {
+        lock(&self.shared.gone).stopped
+    }
 }
 
-fn kill_group(group: libc::pid_t) {
-    // SAFETY: signalling a process group has no memory effects.
-    if unsafe { libc::killpg(group, libc::SIGKILL) } == -1 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            eprintln!("Could not stop Claude: {error}");
+/// How a process is ended, and how long it is given. Tests stand in for the signal.
+#[derive(Clone, Copy)]
+struct Ending {
+    signal: fn(libc::pid_t) -> io::Result<()>,
+    exit: Duration,
+}
+
+impl Default for Ending {
+    fn default() -> Self {
+        Self {
+            signal: signal_group,
+            exit: EXIT_TIMEOUT,
         }
     }
 }
@@ -370,6 +449,7 @@ struct Claude {
     process: Option<Process>,
     /// A setting changed that only a new process can take.
     restart: bool,
+    ending: Ending,
 }
 
 impl Claude {
@@ -378,13 +458,7 @@ impl Claude {
         let path =
             executable(&self.options.environment).ok_or_else(|| unavailable(MISSING.into()))?;
         // The old process goes first: two must never write the same session.
-        if let Some(old) = self.process.take() {
-            if !old.stop() {
-                return Err(Failure::internal(
-                    "Claude has not stopped yet. Send the message again shortly.",
-                ));
-            }
-        }
+        self.stop()?;
         let session = lock(&self.session).clone();
         let mut child = Command::new(path)
             .args(arguments(&self.options, session.as_deref()))
@@ -401,7 +475,9 @@ impl Claude {
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            kill_group(group);
+            if let Err(error) = signal_group(group) {
+                eprintln!("Could not stop Claude: {error}");
+            }
             return Err(Failure::internal("Claude started without its pipes."));
         };
         let shared = Arc::new(Shared {
@@ -415,13 +491,14 @@ impl Claude {
             shared: Arc::clone(&shared),
             input: input.clone(),
             group,
+            ending: self.ending,
             can_bypass: self.options.permissions == Permissions::Full,
         };
         watch(
             child,
             (stdin, outbox),
             (stdout, stderr),
-            shared,
+            (shared, self.ending),
             input,
             Arc::clone(&self.events),
             Arc::clone(&self.session),
@@ -430,8 +507,8 @@ impl Claude {
         lock(&process.shared.protocol).launched(mode(self.options.permissions));
         // Asks what this account offers. The answer is read whenever it comes.
         let (_, hello) = lock(&process.shared.protocol).control(json!({"subtype": "initialize"}));
-        process.write(&[hello])?;
-        self.process = Some(process);
+        // Kept before the write, so that a failure leaves it where it can still be stopped.
+        self.process.insert(process).write(&[hello])?;
         self.restart = false;
         Ok(())
     }
@@ -451,8 +528,26 @@ impl Claude {
 }
 
 impl Agent for Claude {
+    fn catalogue(&self, refresh: bool) -> Catalogue {
+        let Some(process) = self.process.as_ref().filter(|process| !process.stopping()) else {
+            return Catalogue::unavailable(NO_CATALOGUE);
+        };
+        let mut protocol = lock(&process.shared.protocol);
+        // Not while the list is still on its way, which would only ask twice.
+        if refresh && protocol.catalogue().is_some() {
+            let lines = protocol.refresh_catalogue();
+            if let Err(failure) = process.write(&lines) {
+                return Catalogue::unavailable(failure.message);
+            }
+        }
+        protocol
+            .catalogue()
+            .cloned()
+            .unwrap_or_else(Catalogue::loading)
+    }
+
     fn send(&mut self, text: &str) -> Result<(), Failure> {
-        if self.restart || self.process.is_none() {
+        if self.restart || self.process.as_ref().is_none_or(Process::stopping) {
             self.launch()?;
         }
         let process = self.running()?;
@@ -497,6 +592,17 @@ impl Agent for Claude {
         Ok(())
     }
 
+    fn stop(&mut self) -> Result<(), Failure> {
+        // Kept until it is confirmed gone, so that it can be tried again.
+        if self.process.as_ref().is_some_and(|process| !process.stop()) {
+            return Err(Failure::internal(
+                "Claude has not stopped yet. Try again shortly.",
+            ));
+        }
+        self.process = None;
+        Ok(())
+    }
+
     fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Failure> {
         let process = self.running()?;
         if permissions == Permissions::Full && !process.can_bypass {
@@ -527,7 +633,7 @@ fn watch(
     mut child: Child,
     (mut stdin, outbox): (ChildStdin, mpsc::Receiver<Line>),
     (stdout, stderr): (ChildStdout, ChildStderr),
-    shared: Arc<Shared>,
+    (shared, ending): (Arc<Shared>, Ending),
     input: Sender<Line>,
     events: AgentSink,
     session: Arc<Mutex<Option<String>>>,
@@ -560,10 +666,17 @@ fn watch(
         .name("claude-watch".into())
         .spawn(move || {
             let status = child.wait();
-            lock(&shared.gone).exited = true;
-            shared.ended.notify_all();
             // Anything it left behind would hold the pipes open.
-            kill_group(group);
+            let ended = end_group(|| (ending.signal)(group), GROUP_TIMEOUT);
+            if let Err(error) = &ended {
+                eprintln!("Could not stop everything Claude started: {error}");
+            }
+            {
+                let mut gone = lock(&shared.gone);
+                gone.exited = true;
+                gone.left_behind = ended.is_err();
+            }
+            shared.ended.notify_all();
             if reader.join().is_err() {
                 eprintln!("The reader of Claude's output failed.");
             }
@@ -650,6 +763,116 @@ fn drain(mut stderr: ChildStderr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    fn group_of(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    /// Returns once the script has closed its output, by saying so or by exiting.
+    fn settled(child: &mut Child) {
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .unwrap();
+    }
+
+    fn end(group: libc::pid_t) -> io::Result<()> {
+        end_group(|| signal_group(group), GROUP_TIMEOUT)
+    }
+
+    fn errno(outcome: io::Result<()>) -> Option<i32> {
+        outcome.err().and_then(|error| error.raw_os_error())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_group_of_only_an_uncollected_process_refuses_until_it_is_collected() {
+        let mut child = group_of("exit 0");
+        let group = child.id() as libc::pid_t;
+        settled(&mut child);
+        // The output closes a moment before the process has finished exiting.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(errno(signal_group(group)), Some(libc::EPERM));
+        let collector = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            child.wait().unwrap();
+        });
+        end(group).unwrap();
+        collector.join().unwrap();
+    }
+
+    #[test]
+    fn a_collected_process_with_nothing_left_is_stopped() {
+        let mut child = group_of("exit 0");
+        child.wait().unwrap();
+        end(child.id() as libc::pid_t).unwrap();
+    }
+
+    #[test]
+    fn what_a_process_left_running_is_ended() {
+        let mut child = group_of("sleep 30 >/dev/null & echo $!");
+        let mut pid = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut pid)
+            .unwrap();
+        child.wait().unwrap();
+        end(child.id() as libc::pid_t).unwrap();
+        let pid: libc::pid_t = pid.trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    /// The host's own order: the running group is killed, its leader collected, and the
+    /// group signalled again while its helpers may not have been collected yet.
+    #[test]
+    fn killing_helpers_along_with_their_leader_is_not_a_failure() {
+        for _ in 0..50 {
+            let mut child = group_of("sleep 30 & sleep 30 & echo; exec >&-; wait");
+            let group = child.id() as libc::pid_t;
+            let mut ready = [0];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            signal_group(group).unwrap();
+            child.wait().unwrap();
+            end(group).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_process_that_stays_alive_is_reported() {
+        let mut child = group_of("exec sleep 30");
+        let group = child.id() as libc::pid_t;
+        // A kill that does nothing, against a process that is really there.
+        let probe = || {
+            // SAFETY: signal 0 only asks whether the group can be signalled.
+            match unsafe { libc::killpg(group, 0) } {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        };
+        let error = end_group(probe, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(error.to_string(), "it is still running");
+        let refused = || Err(io::Error::from_raw_os_error(libc::EPERM));
+        let outcome = end_group(refused, Duration::from_millis(50));
+        assert_eq!(errno(outcome), Some(libc::EPERM));
+        signal_group(group).unwrap();
+        child.wait().unwrap();
+    }
 
     #[test]
     fn each_permission_level_launches_in_its_own_mode() {
@@ -691,5 +914,119 @@ mod tests {
         let folder = root.path().display().to_string();
         let info = probe(&BTreeMap::from([("PATH".into(), folder)]));
         assert!(info.available, "{:?}", info.problem);
+    }
+
+    /// A conversation running a stand-in that only sleeps.
+    fn sleeping(root: &Path, signal: fn(libc::pid_t) -> io::Result<()>) -> Claude {
+        let path = root.join("claude");
+        std::fs::write(&path, "#!/bin/sh\necho $$ >> started\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Claude {
+            options: StartOptions {
+                folder: root.to_owned(),
+                environment: BTreeMap::from([(
+                    "PATH".into(),
+                    format!("{}:/usr/bin:/bin", root.display()),
+                )]),
+                model: None,
+                reasoning: None,
+                permissions: Permissions::Ask,
+                profile: None,
+                session_id: None,
+            },
+            events: Arc::new(|_| {}),
+            session: Arc::default(),
+            process: None,
+            restart: false,
+            ending: Ending {
+                signal,
+                exit: Duration::from_millis(300),
+            },
+        }
+    }
+
+    /// Waits for a whole line: the file exists a moment before anything is in it.
+    fn starts(root: &Path) -> usize {
+        for _ in 0..500 {
+            let said = std::fs::read_to_string(root.join("started")).unwrap_or_default();
+            if said.ends_with('\n') {
+                return said.lines().count();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        0
+    }
+
+    /// A kill that does land may still take a loaded machine longer than the short wait
+    /// these tests give it.
+    fn stops(claude: &mut Claude) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while claude.stop().is_err() {
+            assert!(Instant::now() < deadline, "it never stopped");
+        }
+    }
+
+    #[test]
+    fn a_process_that_does_not_stop_is_kept_and_nothing_replaces_it() {
+        static IGNORED: AtomicUsize = AtomicUsize::new(2);
+        fn stubborn(group: libc::pid_t) -> io::Result<()> {
+            if IGNORED.load(SeqCst) > 0 {
+                IGNORED.fetch_sub(1, SeqCst);
+                return Ok(());
+            }
+            signal_group(group)
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut claude = sleeping(root.path(), stubborn);
+        claude.launch().unwrap();
+        assert_eq!(starts(root.path()), 1);
+
+        assert!(claude.stop().is_err());
+        assert!(claude.process.is_some());
+        // The next message tries to stop it again, and starts nothing while it is there.
+        assert!(claude.send("hello").is_err());
+        assert!(claude.process.is_some());
+        assert_eq!(starts(root.path()), 1);
+
+        stops(&mut claude);
+        assert!(claude.process.is_none());
+    }
+
+    #[test]
+    fn what_outlived_its_leader_is_checked_again_on_the_next_stop() {
+        static DEAF: AtomicBool = AtomicBool::new(true);
+        fn deaf(group: libc::pid_t) -> io::Result<()> {
+            if DEAF.load(SeqCst) {
+                return Ok(());
+            }
+            signal_group(group)
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut claude = sleeping(root.path(), deaf);
+        std::fs::write(
+            root.path().join("claude"),
+            "#!/bin/sh\ncase \"$*\" in *) sleep 30 >/dev/null 2>&1 & echo $! >> started;; esac\n",
+        )
+        .unwrap();
+        claude.launch().unwrap_or(());
+        assert_eq!(starts(root.path()), 1);
+
+        assert!(claude.stop().is_err());
+        DEAF.store(false, SeqCst);
+        stops(&mut claude);
+        assert!(claude.process.is_none());
+    }
+
+    #[test]
+    fn a_probe_leaves_nothing_of_its_group_behind() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"]);
+        let output = process::run_and_sweep(&mut command, None, PROBE_TIMEOUT, 1024).unwrap();
+        let pid: libc::pid_t = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only asks whether the process exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     }
 }
