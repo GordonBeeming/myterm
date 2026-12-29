@@ -1,0 +1,805 @@
+import Darwin
+import MyTermCore
+import MyTermPlatform
+import MyTermUI
+import XCTest
+@testable import MyTerm
+
+@MainActor
+final class ConversationAppModelTests: XCTestCase {
+    private var directory: URL!
+    private var server: FakeConversationServer!
+
+    override func setUp() async throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        server = FakeConversationServer(directory: directory.appendingPathComponent("server"))
+    }
+
+    override func tearDown() async throws {
+        server = nil
+        UserDefaults.standard.removePersistentDomain(forName: "MyTermTests.\(directory.lastPathComponent)")
+        try FileManager.default.removeItem(at: directory)
+    }
+
+    private func makeModel(isActive: Bool = false) throws -> AppModel {
+        try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: nil,
+            startsTerminalProcesses: false,
+            externalWebOpener: { _, _, _ in true },
+            conversationServer: server,
+            isApplicationActive: { isActive }
+        )
+    }
+
+    private func conversationTabs(_ model: AppModel) -> [MyTermCore.Tab] {
+        model.store.selectedWorkspace.allTabs.filter(\.isConversation)
+    }
+
+    func testTurningConversationsOnWaitsForTheHost() async throws {
+        let model = try makeModel()
+        XCTAssertFalse(model.offersConversations)
+
+        await model.setUsesConversations(true)
+
+        XCTAssertTrue(model.offersConversations)
+        XCTAssertTrue(server.files.isEnabled)
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testASilentHostLeavesTheSettingOff() async throws {
+        server.answers = false
+        let model = try makeModel()
+        model.conversations.connectTimeout = .milliseconds(200)
+
+        await model.setUsesConversations(true)
+
+        XCTAssertFalse(model.offersConversations)
+        // Silence alone does not say the server is old.
+        XCTAssertFalse(model.conversations.serverNeedsUpdate)
+        XCTAssertFalse(server.files.isEnabled)
+        XCTAssertNotNil(model.errorDescription)
+    }
+
+    func testARestartRewritesTheMarkerAndSetupScriptForSavedConversations() async throws {
+        let first = try makeModel()
+        await first.setUsesConversations(true)
+        first.setConversationSetupScript("/usr/local/bin/setup")
+        first.createConversationTab()
+        await first.setUsesConversations(false)
+        try first.store.flush()
+        try FileManager.default.removeItem(at: server.files.directory)
+
+        let second = try makeModel()
+        await second.conversationStartup?.value
+
+        XCTAssertTrue(server.files.isEnabled)
+        XCTAssertEqual(try String(contentsOf: server.files.setupScript, encoding: .utf8), "/usr/local/bin/setup\n")
+    }
+
+    func testSplitAndNewWorkspaceFollowTheirSettings() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+
+        model.splitFocusedTerminal(orientation: .horizontal)
+        XCTAssertTrue(conversationTabs(model).isEmpty)
+
+        model.updateGlobalSettings {
+            $0.newPaneContent = .conversation
+            $0.newWorkspaceContent = .conversation
+            $0.defaultConversationAgent = .codex
+        }
+        model.splitFocusedTerminal(orientation: .vertical)
+        XCTAssertEqual(model.store.selectedWorkspace.selectedTab?.conversationSession?.agent, .codex)
+
+        model.createWorkspace()
+        XCTAssertEqual(model.store.selectedWorkspace.allTabs.count, 1)
+        XCTAssertEqual(conversationTabs(model).count, 1)
+    }
+
+    func testSplitAndNewWorkspaceOpenABrowserWhenAsked() throws {
+        let model = try makeModel()
+        model.updateGlobalSettings {
+            $0.newPaneContent = .browser
+            $0.newWorkspaceContent = .browser
+        }
+
+        model.splitFocusedTerminal(orientation: .horizontal)
+        XCTAssertEqual(model.store.selectedWorkspace.selectedTab?.browserSession?.url, AppModel.browserStartPage)
+        XCTAssertNil(model.errorDescription)
+
+        model.createWorkspace()
+        XCTAssertEqual(model.store.selectedWorkspace.allTabs.map { $0.browserSession != nil }, [true])
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testAStoredConversationChoiceOpensATerminalWhileTurnedOff() throws {
+        let model = try makeModel()
+        model.updateGlobalSettings { $0.newPaneContent = .conversation }
+
+        model.splitFocusedTerminal(orientation: .horizontal)
+
+        XCTAssertNotNil(model.store.selectedWorkspace.selectedTab?.terminalSession)
+        XCTAssertTrue(conversationTabs(model).isEmpty)
+    }
+
+    func testTurningTheSettingOffKeepsExistingConversationsUsable() async throws {
+        let transport = try fixtureTransport()
+        server.next = transport
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+        model.openExistingConversation(summary)
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        let pane = try XCTUnwrap(tab.conversationSession)
+        let viewModel = model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID)
+        await viewModel.activate()
+        try await waitUntil { viewModel.isLive }
+        try await transport.append(.promptRequested(ConversationPrompt(
+            prompt: "prompt-1", turn: "turn-1", kind: .permission, title: "Run the tests", options: [], blocking: true)))
+
+        // A second message the server has accepted and is holding behind the prompt.
+        viewModel.draft = "and then commit"
+        await viewModel.send()
+        try await transport.append(.messageDelivery(message: "scripted-1", delivery: .queued))
+        func queued() -> [ConversationMessageEntry] {
+            viewModel.entries.compactMap {
+                if case .userMessage(let entry) = $0, entry.text == "and then commit" { entry } else { nil }
+            }
+        }
+        try await waitUntil { queued().map(\.delivery) == [.queued] }
+
+        await model.setUsesConversations(false)
+        model.createConversationTab()
+
+        XCTAssertFalse(model.offersConversations)
+        XCTAssertEqual(conversationTabs(model).map(\.id), [tab.id])
+        XCTAssertTrue(model.conversations.session === session)
+        XCTAssertTrue(viewModel === model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID))
+        try await session.answer("prompt-1", in: summary.id, decision: .permission(.allow))
+        try await transport.append(.messageDelivery(message: "scripted-1", delivery: .delivered))
+        try await waitUntil { queued().map(\.delivery) == [.delivered] }
+        let kinds = await transport.received.map(\.kind)
+        XCTAssertTrue(kinds.contains(ConversationRequestKind.answer.rawValue))
+        XCTAssertEqual(kinds.filter { $0 == ConversationRequestKind.send.rawValue }.count, 1)
+    }
+
+    func testTurningTheSettingOffKeepsTheMarkerAndOpenConversationReachable() async throws {
+        server.next = try fixtureTransport()
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        await model.setUsesConversations(false)
+        try model.store.flush()
+
+        XCTAssertTrue(server.files.isEnabled)
+        XCTAssertTrue(model.offersOpenConversation)
+
+        // A restart of the Mac empties the server's runtime folder.
+        try FileManager.default.removeItem(at: server.files.directory)
+        server.next = try fixtureTransport()
+        let relaunched = try makeModel()
+        await relaunched.conversationStartup?.value
+
+        XCTAssertTrue(server.files.isEnabled)
+        XCTAssertTrue(relaunched.offersOpenConversation)
+        XCTAssertFalse(relaunched.offersConversations)
+    }
+
+    func testAConversationStartedWhileTheMacWasClosedIsFoundAtLaunch() async throws {
+        // An empty server when the setting is turned off.
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        await model.setUsesConversations(false)
+        XCTAssertFalse(model.offersOpenConversation)
+        try model.store.flush()
+
+        // Then a paired device starts one, and the Mac restarts.
+        try FileManager.default.removeItem(at: server.files.directory)
+        server.next = try fixtureTransport()
+        let relaunched = try makeModel()
+        await relaunched.conversationStartup?.value
+
+        XCTAssertTrue(server.files.isEnabled)
+        XCTAssertTrue(relaunched.offersOpenConversation)
+    }
+
+    func testAServerThatAnswersLateClearsNothingItShouldNot() async throws {
+        server.next = LateTransport(try fixtureTransport(), delay: .milliseconds(400))
+        let model = try makeModel()
+        model.conversations.connectTimeout = .milliseconds(50)
+        // A saved pane keeps the session alive once the wait gives up.
+        _ = try model.store.addTab(
+            to: model.store.selectedWorkspaceID,
+            tabGroupID: model.store.selectedWorkspace.focusedTabGroupID,
+            content: .conversation(ConversationPaneSession(baseFolder: "/tmp")))
+
+        await model.setUsesConversations(true)
+        try await waitUntil { if case .ready = model.conversations.session?.connection { true } else { false } }
+
+        XCTAssertFalse(model.conversations.serverNeedsUpdate)
+    }
+
+    func testASavedPaneThatWasNeverShownStillOpensTheAgentsPage() async throws {
+        server.next = try fixtureTransport()
+        let first = try makeModel()
+        await first.setUsesConversations(true)
+        let summary = try await XCTUnwrapAsync(try await first.conversations.session?.list().first)
+        first.openExistingConversation(summary)
+        try first.store.flush()
+
+        let transport = try fixtureTransport()
+        server.next = transport
+        let model = try makeModel()
+        await model.conversationStartup?.value
+        try await waitUntil { model.conversations.session?.liveConversations.contains(summary.id) == true }
+        // The first catch-up is history; give the watcher its turn to note it.
+        try await Task.sleep(for: .milliseconds(100))
+        try await transport.append(.openRequested(ConversationOpenRequest(
+            open: "open-late", url: "https://example.com/late")))
+
+        try await waitUntil {
+            model.store.selectedWorkspace.allTabs.contains {
+                $0.browserSession?.url.absoluteString == "https://example.com/late"
+            }
+        }
+    }
+
+    func testAnAutomaticPageLeavesTheNeighbouringPanesSelectionAlone() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let conversationGroup = model.store.selectedWorkspace.focusedTabGroupID
+        let conversation = try XCTUnwrap(conversationTabs(model).first)
+        model.splitFocusedTerminal(orientation: .horizontal)
+        let neighbour = model.store.selectedWorkspace.focusedTabGroupID
+        let terminalID = try XCTUnwrap(model.store.selectedWorkspace.group(id: neighbour)?.selectedTabID)
+        let url = try XCTUnwrap(URL(string: "https://example.com/report"))
+
+        for _ in 0..<2 {
+            model.openFromConversation(url, fromAgent: true, workspaceID: model.store.selectedWorkspaceID,
+                                       tabID: conversation.id, paneID: conversation.paneID)
+        }
+
+        let group = try XCTUnwrap(model.store.selectedWorkspace.group(id: neighbour))
+        XCTAssertNotEqual(neighbour, conversationGroup)
+        XCTAssertEqual(group.selectedTabID, terminalID)
+        XCTAssertEqual(group.tabs.filter { $0.browserSession != nil }.count, 1)
+    }
+
+    func testConversationPagesUseTheirOwnProjectsBrowserData() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.updateGlobalSettings { $0.browserDataScope = .projectDirectory }
+        let workspaceID = model.store.selectedWorkspaceID
+        let groupID = model.store.selectedWorkspace.focusedTabGroupID
+        var profiles: [BrowserDataProfile?] = []
+        for name in ["one", "two"] {
+            let folder = directory.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let tabID = try model.store.addTab(to: workspaceID, tabGroupID: groupID, content: .conversation(
+                ConversationPaneSession(baseFolder: directory.path, folder: folder.path)))
+            let tab = try XCTUnwrap(model.store.selectedWorkspace.tab(id: tabID))
+            let url = try XCTUnwrap(URL(string: "https://example.com/\(name)"))
+            model.openFromConversation(url, fromAgent: name == "one", workspaceID: workspaceID,
+                                       tabID: tabID, paneID: tab.paneID)
+            profiles.append(model.store.selectedWorkspace.allTabs
+                .first { $0.browserSession?.url == url }?.browserSession?.profile)
+        }
+
+        XCTAssertNotNil(profiles[0])
+        XCTAssertNotEqual(profiles[0], profiles[1])
+    }
+
+    func testThePickerOpensInThePaneThatAskedForIt() async throws {
+        server.next = try fixtureTransport()
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        let asked = model.store.selectedWorkspace.focusedTabGroupID
+        model.splitFocusedTerminal(orientation: .horizontal)
+        XCTAssertNotEqual(model.store.selectedWorkspace.focusedTabGroupID, asked)
+        let summary = try await XCTUnwrapAsync(try await model.conversations.session?.list().first)
+
+        model.presentConversationPicker(in: asked)
+        model.openExistingConversation(summary, into: model.conversationPickerDestination)
+
+        XCTAssertEqual(model.store.selectedWorkspace.group(id: asked)?.tabs.filter(\.isConversation).count, 1)
+    }
+
+    func testTheSidebarSlotShowsTheMostUrgentOfTerminalAndConversation() {
+        func slot(_ attention: AgentActivity?, _ state: ConversationState?) -> AgentActivity? {
+            SidebarWorkspaceRowModel(
+                id: WorkspaceID(), emoji: nil, title: "Work", isPinned: false, color: nil, folderID: nil,
+                isSelected: false, attention: attention, claudeAccount: nil, claudeAccountLabel: nil,
+                hasTerminalNotice: false, agentIdentity: nil, showsIdleAgentIcon: false,
+                conversationState: state).slotActivity
+        }
+        let asking = ConversationState(kind: .waiting, waitingFor: .permission)
+        XCTAssertEqual(slot(.working, asking), .awaitingInput)
+        XCTAssertEqual(slot(nil, ConversationState(kind: .working)), .working)
+        XCTAssertEqual(slot(.awaitingInput, ConversationState(kind: .working)), .awaitingInput)
+        XCTAssertNil(slot(nil, .idle))
+    }
+
+    func testFocusReadsAFinishedConversationUntilItFinishesAgain() async throws {
+        let (model, transport, viewModel, tab) = try await openedConversation()
+        let workspaceID = model.store.selectedWorkspaceID
+        model.createTerminalTab()
+        try await transport.append(.stateChanged(ConversationState(kind: .working)))
+        try await waitUntil { model.conversationState(for: tab)?.agentActivity == .working }
+
+        try await transport.append(.stateChanged(ConversationState(kind: .waiting, waitingFor: .message)))
+        try await waitUntil { model.conversationState(for: tab)?.agentActivity == .finished }
+        XCTAssertEqual(model.conversationState(forWorkspace: workspaceID)?.agentActivity, AgentActivity.finished)
+
+        model.selectTab(tab.id, in: try XCTUnwrap(model.store.selectedWorkspace.focusedTabGroup).id)
+
+        XCTAssertNil(model.conversationState(for: tab))
+        XCTAssertNil(model.conversationState(forWorkspace: workspaceID))
+        XCTAssertTrue(viewModel.isLive)
+
+        model.createTerminalTab()
+        try await transport.append(.stateChanged(ConversationState(kind: .working)))
+        try await waitUntil { model.conversationState(for: tab)?.agentActivity == .working }
+        try await transport.append(.stateChanged(ConversationState(kind: .waiting, waitingFor: .message)))
+        try await waitUntil { model.conversationState(for: tab)?.agentActivity == .finished }
+        XCTAssertEqual(model.conversationState(forWorkspace: workspaceID)?.agentActivity, AgentActivity.finished)
+    }
+
+    func testFocusLeavesAQuestionUntilItIsAnswered() async throws {
+        let (model, transport, _, tab) = try await openedConversation()
+        let workspaceID = model.store.selectedWorkspaceID
+        model.createTerminalTab()
+
+        for waitingFor in [ConversationWaitingFor.permission, .question, .review] {
+            try await transport.append(.stateChanged(ConversationState(kind: .waiting, waitingFor: waitingFor)))
+            try await waitUntil { model.conversationState(for: tab)?.waitingFor == waitingFor }
+
+            model.selectTab(tab.id, in: try XCTUnwrap(model.store.selectedWorkspace.focusedTabGroup).id)
+            model.markVisibleTabsAsRead()
+
+            XCTAssertEqual(model.conversationState(for: tab)?.agentActivity, AgentActivity.awaitingInput)
+            XCTAssertEqual(model.conversationState(forWorkspace: workspaceID)?.agentActivity, AgentActivity.awaitingInput)
+        }
+    }
+
+    func testANewConversationStartsWithTheWorkspacesSettings() async throws {
+        server.next = try fixtureTransport()
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        let workspaceID = model.store.selectedWorkspaceID
+        model.setSetting("plan", at: .global,
+                         global: \TerminalPreferences.[conversation: .permissions, agent: .claude],
+                         override: \TerminalPreferencesOverrides.[conversation: .permissions, agent: .claude])
+        model.createConversationTab()
+        let pane = try XCTUnwrap(conversationTabs(model).first?.conversationSession)
+        let viewModel = model.conversationViewModel(for: pane, workspaceID: workspaceID)
+
+        XCTAssertEqual(viewModel.currentPermissions, ConversationPermissions.plan)
+
+        model.setSetting("skip", at: .workspace(workspaceID),
+                         global: \TerminalPreferences.[conversation: .permissions, agent: .claude],
+                         override: \TerminalPreferencesOverrides.[conversation: .permissions, agent: .claude])
+
+        XCTAssertEqual(viewModel.currentPermissions, ConversationPermissions.skip)
+    }
+
+    func testASettingsDefaultReachesTheCreateRequest() async throws {
+        let create = try await createRequest(setupScript: "")
+
+        XCTAssertEqual(create.model, "script-2")
+        XCTAssertEqual(create.permissions, ConversationPermissions.plan)
+    }
+
+    func testTheSetupScriptsDefaultBeatsTheSetting() async throws {
+        let create = try await createRequest(setupScript: "/tmp/setup.sh")
+
+        XCTAssertEqual(create.model, "script-1")
+        XCTAssertEqual(create.permissions, ConversationPermissions.ask)
+    }
+
+    /// Sends a first message with settings that differ from what the scripted server offers.
+    private func createRequest(setupScript: String) async throws -> ConversationRequest.Create {
+        let transport = try fixtureTransport()
+        server.next = transport
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.setConversationSetupScript(setupScript)
+        model.updateGlobalSettings {
+            $0.defaultConversationAgent = .scripted
+            $0[conversation: .model, agent: .scripted] = "script-2"
+            $0[conversation: .permissions, agent: .scripted] = "plan"
+        }
+        model.createConversationTab()
+        let pane = try XCTUnwrap(conversationTabs(model).first?.conversationSession)
+        let viewModel = model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID)
+        await viewModel.activate()
+        viewModel.draft = "hello"
+        try await waitUntil { viewModel.canSend }
+        await viewModel.send()
+        let requests = await transport.requests(of: .create)
+        let frame = try XCTUnwrap(requests.first)
+        return try JSONDecoder().decode(ConversationRequest.Create.self, from: frame.payload)
+    }
+
+    func testTheConversationsFolderSplitsATerminalWhateverANewPaneOpensWith() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.updateGlobalSettings { $0.newPaneContent = .browser }
+        model.createConversationTab()
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        let pane = try XCTUnwrap(tab.conversationSession)
+
+        model.splitConversationPane(pane.paneID, withTerminalAt: directory.path)
+
+        let group = try XCTUnwrap(model.store.selectedWorkspace.focusedTabGroup)
+        XCTAssertEqual(group.selectedTab.terminalSession?.workingDirectory?.standardizedFileURL.path,
+                       directory.standardizedFileURL.path)
+        XCTAssertEqual(model.store.selectedWorkspace.orderedGroups.count, 2)
+
+        model.splitConversationPane(pane.paneID, withTerminalAt: directory.path + "/gone")
+
+        XCTAssertEqual(model.store.selectedWorkspace.orderedGroups.count, 2)
+        XCTAssertNotNil(model.errorDescription)
+    }
+
+    func testTheSetupScriptIsStoredWithoutTheFieldLosingFocus() async throws {
+        let model = try makeModel()
+        let draft = SetupScriptDraft(pause: .milliseconds(20))
+        draft.attach(to: model)
+        var stored: String { model.store.globalSettings.conversationSetupScript }
+
+        draft.text = "/tmp/pasted.sh"
+        XCTAssertEqual(stored, "/tmp/pasted.sh")
+
+        draft.text = "/tmp/pasted.sh2"
+        XCTAssertEqual(stored, "/tmp/pasted.sh")
+        try await waitUntil { stored == "/tmp/pasted.sh2" }
+
+        // Half typed: nothing is stored and nothing is reported.
+        draft.text = ""
+        draft.text = "s"
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(stored, "")
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testFullAccessWritesAndRemovesTheServersMarker() throws {
+        let model = try makeModel()
+        let marker = server.files.fullAccess.path
+        XCTAssertEqual(server.files.fullAccess.lastPathComponent, "conversations.full-access")
+        XCTAssertFalse(model.store.globalSettings.allowsFullConversationAccess)
+
+        model.setAllowsFullConversationAccess(true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+
+        try FileManager.default.removeItem(atPath: marker)
+        model.startConversationsIfNeeded()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker), "rewritten at launch")
+
+        model.setAllowsFullConversationAccess(false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+
+        try Data().write(to: server.files.fullAccess)
+        model.startConversationsIfNeeded()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "a marker nobody asked for goes")
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testASettingsChangeAsksForTheChoicesAgain() async throws {
+        let (model, transport, _, _) = try await openedConversation()
+        func asked() async -> Int { await transport.requests(of: .options).count }
+        func waitForMore(than count: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while await asked() <= count {
+                guard ContinuousClock.now < deadline else { return XCTFail("No new options request") }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+
+        var before = await asked()
+        model.setAllowsFullConversationAccess(true)
+        try await waitForMore(than: before)
+
+        before = await asked()
+        model.setConversationSetupScript("/tmp/setup.sh")
+        try await waitForMore(than: before)
+
+        before = await asked()
+        await model.setUsesConversations(false)
+        try await waitForMore(than: before)
+    }
+
+    func testAConversationsFileIsRoutedByItsKind() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let pane = try XCTUnwrap(conversationTabs(model).first?.conversationSession)
+        var revealed: [String] = []
+        var option = false
+        model.conversationFiles = ConversationFileOpener(
+            reveal: { revealed.append($0.lastPathComponent) },
+            wantsReveal: { option },
+            composeMail: { _ in XCTFail("No mail here") })
+        func file(_ name: String, mode: Int = 0o600) throws -> String {
+            let url = directory.appendingPathComponent(name)
+            try Data("x".utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+            return url.path
+        }
+        func open(_ path: String) -> String? {
+            model.previewedConversationFile = nil
+            model.openConversationFile(path, paneID: pane.paneID)
+            return model.previewedConversationFile?.lastPathComponent
+        }
+        var pages: [String] {
+            model.store.selectedWorkspace.allTabs.compactMap { $0.browserSession?.url.lastPathComponent }
+        }
+        let focused = model.store.selectedWorkspace.focusedTabGroupID
+
+        for name in ["notes.txt", "README.md", "data.json", "rows.csv", "shot.png", "paper.pdf", "main.swift"] {
+            XCTAssertEqual(open(try file(name)), name)
+        }
+        XCTAssertTrue(revealed.isEmpty)
+        XCTAssertTrue(pages.isEmpty)
+
+        XCTAssertNil(open(try file("report.html")))
+        XCTAssertNil(open(try file("old.HTM")))
+        XCTAssertEqual(pages.sorted(), ["old.HTM", "report.html"])
+        XCTAssertEqual(model.store.selectedWorkspace.focusedTabGroupID, focused)
+
+        let app = directory.appendingPathComponent("Thing.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        XCTAssertNil(open(app.path))
+        XCTAssertNil(open(try file("run.command")))
+        XCTAssertNil(open(try file("build.sh", mode: 0o700)))
+        XCTAssertNil(open(try file("setup.pkg")))
+        let link = directory.appendingPathComponent("innocent.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: app)
+        XCTAssertNil(open(link.path))
+        XCTAssertEqual(revealed, ["Thing.app", "run.command", "build.sh", "setup.pkg", "Thing.app"])
+
+        option = true
+        XCTAssertNil(open(try file("notes.txt")))
+        XCTAssertEqual(revealed.last, "notes.txt")
+        option = false
+        XCTAssertNil(model.errorDescription)
+
+        XCTAssertNil(open(directory.path + "/gone.txt"))
+        XCTAssertNotNil(model.errorDescription)
+    }
+
+    func testAConversationsLinkOfAnotherSchemeIsOnlyOfferedForCopying() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        let pane = try XCTUnwrap(tab.conversationSession)
+        var mailed: [URL] = []
+        model.conversationFiles = ConversationFileOpener(
+            reveal: { _ in }, wantsReveal: { false }, composeMail: { mailed.append($0) })
+        func click(_ text: String) throws {
+            model.refusedConversationLink = nil
+            model.openFromConversation(
+                try XCTUnwrap(URL(string: text)), fromAgent: false,
+                workspaceID: model.store.selectedWorkspaceID, tabID: tab.id, paneID: pane.paneID)
+        }
+
+        for link in ["some-app://run?do=it", "ssh://host.example", "tel:12345", "x-apple.systempreferences:x"] {
+            try click(link)
+            XCTAssertEqual(model.refusedConversationLink?.absoluteString, link)
+        }
+        // Through the pane's own click path, which must let other schemes reach the host.
+        model.refusedConversationLink = nil
+        let viewModel = model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID)
+        viewModel.open("ssh://host.example", fromAgent: false)
+        XCTAssertEqual(model.refusedConversationLink?.absoluteString, "ssh://host.example")
+
+        try click("mailto:someone@example.com")
+        XCTAssertNil(model.refusedConversationLink)
+        XCTAssertEqual(mailed.map(\.absoluteString), ["mailto:someone@example.com"])
+    }
+
+    func testEditingCodexDefaultsLeavesClaudeTheDefaultAgent() throws {
+        let model = try makeModel()
+        let workspaceID = model.store.selectedWorkspaceID
+        func set(_ value: String, _ field: ConversationDefaultField, at scope: TerminalSettingsScope) {
+            model.setSetting(value, at: scope,
+                             global: \TerminalPreferences.[conversation: field, agent: .codex],
+                             override: \TerminalPreferencesOverrides.[conversation: field, agent: .codex])
+        }
+
+        set("gpt-global", .model, at: .global)
+        set("low", .reasoning, at: .workspace(workspaceID))
+
+        XCTAssertEqual(model.store.globalSettings.defaultConversationAgent, ConversationAgent.claude)
+        XCTAssertEqual(model.store.globalSettings.conversationChoices(for: .codex),
+                       ConversationStartingChoices(model: "gpt-global"))
+        XCTAssertEqual(model.store.globalSettings.conversationChoices(for: .claude), ConversationStartingChoices())
+        let workspace = try XCTUnwrap(model.resolvedSettings(for: .workspace(workspaceID)))
+        XCTAssertEqual(workspace.defaultConversationAgent, ConversationAgent.claude)
+        XCTAssertEqual(workspace.conversationChoices(for: .codex),
+                       ConversationStartingChoices(model: "gpt-global", reasoning: "low"))
+        XCTAssertEqual(workspace.conversationChoices(for: .claude), ConversationStartingChoices())
+    }
+
+    func testSettingsAsksForEveryProfileAndListsTheAnswer() async throws {
+        let transport = try fixtureTransport()
+        server.next = transport
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        let workspaceID = model.store.selectedWorkspaceID
+
+        for scope in [TerminalSettingsScope.global, .workspace(workspaceID)] {
+            let options = try await model.conversationOptions(for: .claude, scope: scope)
+
+            let requests = await transport.requests(of: .options)
+            let frame = try XCTUnwrap(requests.last)
+            let request = try JSONDecoder().decode(ConversationRequest.Options.self, from: frame.payload)
+            XCTAssertEqual(request.allProfiles, true)
+            XCTAssertEqual(options.profiles.map(\.id), ["auto"])
+        }
+    }
+
+    private func openedConversation() async throws
+        -> (AppModel, ScriptedConversationTransport, ConversationViewModel, MyTermCore.Tab) {
+        let transport = try fixtureTransport()
+        server.next = transport
+        let model = try makeModel(isActive: true)
+        await model.setUsesConversations(true)
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+        model.openExistingConversation(summary)
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        let viewModel = model.conversationViewModel(
+            for: try XCTUnwrap(tab.conversationSession), workspaceID: model.store.selectedWorkspaceID)
+        await viewModel.activate()
+        try await waitUntil { viewModel.isLive }
+        return (model, transport, viewModel, tab)
+    }
+
+    private func fixtureTransport() throws -> ScriptedConversationTransport {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/Conversation/basic-events.jsonl")
+        return try ScriptedConversationTransport(jsonl: Data(contentsOf: fixture))
+    }
+
+    private func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                return XCTFail("Timed out", file: file, line: line)
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private func XCTUnwrapAsync<Value>(_ value: Value?) async throws -> Value {
+        try XCTUnwrap(value)
+    }
+
+    func testCompanionsNeverSeeConversationTabs() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+
+        let sent = model.companionWorkspaceProjection().workspaces.flatMap(\.groups).flatMap(\.tabs)
+        let local = model.companionWorkspaceProjection(includingConversations: true)
+            .workspaces.flatMap(\.groups).flatMap(\.tabs)
+
+        XCTAssertEqual(sent.map(\.kind), [.terminal])
+        XCTAssertFalse(sent.contains { $0.isConversation == true })
+        XCTAssertEqual(local.filter { $0.isConversation == true }.count, 1)
+    }
+
+    func testAPageTheAgentAsksForOpensBesideWithoutTakingFocus() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let workspaceID = model.store.selectedWorkspaceID
+        let groupID = model.store.selectedWorkspace.focusedTabGroupID
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+
+        model.openFromConversation(
+            try XCTUnwrap(URL(string: "https://example.com/report")), fromAgent: true,
+            workspaceID: workspaceID, tabID: tab.id, paneID: tab.paneID)
+
+        let workspace = model.store.selectedWorkspace
+        let beside = try XCTUnwrap(workspace.adjacentTabGroupID(to: groupID, direction: .right))
+        XCTAssertEqual(workspace.group(id: beside)?.tabs.compactMap { $0.browserSession?.url.absoluteString },
+                       ["https://example.com/report"])
+        XCTAssertEqual(workspace.focusedTabGroupID, groupID)
+        XCTAssertEqual(workspace.group(id: groupID)?.selectedTabID, tab.id)
+    }
+
+    func testTheDebugFixtureOpensAConversationPane() throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/Conversation/basic-events.jsonl")
+        let model = try makeModel()
+
+        model.openConversationFixtureIfRequested(arguments: ["MyTerm", "--conversation-fixture", fixture.path])
+
+        XCTAssertNil(model.errorDescription)
+        XCTAssertEqual(conversationTabs(model).compactMap { $0.conversationSession?.conversationID }, ["conv-1"])
+        XCTAssertTrue(model.conversations.usesFixture)
+    }
+
+    func testSelectingAConversationPaneMovesTheFocusToItsGroup() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let workspaceID = model.store.selectedWorkspaceID
+        let groupID = model.store.selectedWorkspace.focusedTabGroupID
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        model.splitFocusedTerminal(orientation: .horizontal)
+        XCTAssertNotEqual(model.store.selectedWorkspace.focusedTabGroupID, groupID)
+
+        ConversationPaneView(
+            model: model, workspaceID: workspaceID, tabGroupID: groupID, tab: tab,
+            pane: try XCTUnwrap(tab.conversationSession), isFocused: false
+        ).select()
+
+        XCTAssertEqual(model.store.selectedWorkspace.focusedTabGroupID, groupID)
+    }
+
+    func testClosingAConversationTabDropsItsViewModel() async throws {
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.createConversationTab()
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        _ = model.conversationViewModel(
+            for: try XCTUnwrap(tab.conversationSession), workspaceID: model.store.selectedWorkspaceID)
+
+        model.closeTab(tab.id)
+
+        XCTAssertNil(model.conversations.model(for: tab.paneID))
+    }
+}
+
+private final class FakeConversationServer: ConversationServer, @unchecked Sendable {
+    let files: ConversationServerFiles
+    var answers = true
+    /// The transport the next launch gets; an empty script when nil.
+    var next: (any ConversationTransport)?
+
+    init(directory: URL) {
+        files = ConversationServerFiles(directory: directory)
+    }
+
+    func ensureRunning() async throws {}
+
+    func makeTransport() -> any ConversationTransport {
+        guard answers else { return SilentTransport() }
+        return next ?? ScriptedConversationTransport(events: [])
+    }
+}
+
+private struct SilentTransport: ConversationTransport {
+    var events: AsyncStream<ConversationTransportEvent> { AsyncStream { _ in } }
+    func send(_ frame: ConversationFrame) async throws {}
+}
+
+/// A host that takes a while to answer, as one running login-shell probes does.
+private struct LateTransport: ConversationTransport {
+    let events: AsyncStream<ConversationTransportEvent>
+    private let inner: ScriptedConversationTransport
+
+    init(_ inner: ScriptedConversationTransport, delay: Duration) {
+        self.inner = inner
+        let source = inner.events
+        events = AsyncStream { continuation in
+            Task {
+                try? await Task.sleep(for: delay)
+                for await event in source { continuation.yield(event) }
+                continuation.finish()
+            }
+        }
+    }
+
+    func send(_ frame: ConversationFrame) async throws { try await inner.send(frame) }
+}

@@ -309,6 +309,9 @@ private struct NativeServerSidebar: View {
                     Button("Retry") { refreshID = UUID() }
                 }
             } else if selectedServer != nil {
+                if let conversations = scene.conversationServer {
+                    ServerConversationSection(scene: scene, server: conversations) { refreshID = UUID() }
+                }
                 if sessions.isEmpty {
                     ContentUnavailableView("No active terminal sessions", systemImage: "terminal")
                 }
@@ -335,7 +338,14 @@ private struct NativeServerSidebar: View {
                         selectedServer = server
                         refreshID = UUID()
                     } label: {
-                        Label(server.name, systemImage: "server.rack")
+                        VStack(alignment: .leading) {
+                            Label(server.name, systemImage: "server.rack")
+                            if scene.serversWaitingForPerson.contains(server.id) {
+                                Text("Waiting for you")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
                     }
                 }
             }
@@ -356,6 +366,10 @@ private struct NativeServerSidebar: View {
                     }
                 }
             }
+            ToolbarItem(placement: .bottomBar) {
+                Button("Settings", systemImage: "gear") { scene.sheet = .settings }
+                    .accessibilityIdentifier("open-server-settings")
+            }
             if scene.path.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
                     Button("Refresh", systemImage: "arrow.clockwise") { refreshID = UUID() }
@@ -368,6 +382,8 @@ private struct NativeServerSidebar: View {
             guard let sessionID = sessionToOpen, let server = selectedServer else { return }
             defer { if sessionToOpen == sessionID { sessionToOpen = nil } }
             do {
+                // A support check holds the relay connection, and a terminal never waits for it.
+                await scene.conversationServer?.stopChecking()
                 let serverID = try CloudflareCompanionTransport.connectionID(for: server.id)
                 let connection = SavedConnectionID(relayOrigin: account.relay.canonicalOrigin,
                                                    accountID: account.accountID, hostID: serverID)
@@ -375,18 +391,25 @@ private struct NativeServerSidebar: View {
                 let route = TerminalRoute(connectionID: connection, workspaceID: serverID,
                                           groupID: serverID, tabID: sessionID, sessionID: sessionID,
                                           title: "Terminal session")
-                try await scene.selectNativeRelay(route, serverEndpointID: server.id) {
-                    let servers = try await services.discoverNativeServers(for: account)
-                    guard let current = servers.first(where: { $0.id == server.id }) else {
-                        throw RemoteError.wrongPeer
-                    }
-                    return current.transport
-                }
+                try await scene.selectNativeRelay(route, serverEndpointID: server.id,
+                                                  discoverTransport: discovery(of: server.id))
             } catch is CancellationError {
                 return
             } catch {
                 errorMessage = "This terminal is unavailable."
             }
+        }
+    }
+
+    private func discovery(
+        of serverID: String
+    ) -> @MainActor @Sendable () async throws -> CloudflareRelayTerminal {
+        { [services, account] in
+            let servers = try await services.discoverNativeServers(for: account)
+            guard let current = servers.first(where: { $0.id == serverID }) else {
+                throw RemoteError.wrongPeer
+            }
+            return current.transport
         }
     }
 
@@ -398,6 +421,8 @@ private struct NativeServerSidebar: View {
         errorMessage = nil
         defer { if generation == refreshID { isLoading = false } }
         do {
+            // A support check still running holds the relay connection.
+            await scene.conversationServer?.stopChecking()
             let current = try await services.discoverNativeServers(for: account)
             try Task.checkCancellation()
             guard generation == refreshID else { return }
@@ -407,10 +432,16 @@ private struct NativeServerSidebar: View {
                 }
                 await scene.closeNativeTerminalForInventory()
                 guard scene.path.isEmpty, generation == refreshID else { return }
-                let liveSessions = try await server.transport.withOwner { try await $0.sessions() }
+                let liveSessions = try await scene.withNativeOwner(
+                    server.transport, serverEndpointID: server.id
+                ) { try await $0.sessions() }
                 try Task.checkCancellation()
                 guard generation == refreshID else { return }
                 sessions = liveSessions
+                isLoading = false
+                // After the terminals, so they are never held back by a server without conversations.
+                await scene.prepareConversations(serverID: server.id, name: server.name,
+                                                 discoverTransport: discovery(of: server.id))
             } else {
                 servers = current
             }
@@ -932,7 +963,7 @@ private struct CompanionWorkspaceRow: View {
     }
 }
 
-private struct DetailColumn: View {
+struct DetailColumn: View {
     let scene: SceneModel
     var showsNativeSessions = false
 
@@ -941,7 +972,7 @@ private struct DetailColumn: View {
         NavigationStack(path: $scene.path) {
             Group {
                 if showsNativeSessions {
-                    ContentUnavailableView("Choose a terminal session", systemImage: "terminal")
+                    ContentUnavailableView("Choose a session", systemImage: "terminal")
                 } else {
                     WorkspaceDetail(scene: scene)
                 }
@@ -955,6 +986,7 @@ private struct DetailColumn: View {
                     // and lets the old screen's onDisappear detach the session it showed.
                     case .terminal(let route): TerminalScreen(scene: scene, route: route).id(route.id)
                     case .browser(let route): BrowserMetadataView(scene: scene, route: route)
+                    case .conversation(let route): ConversationScreen(scene: scene, route: route)
                     }
                 }
         }

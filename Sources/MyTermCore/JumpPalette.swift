@@ -130,6 +130,8 @@ public enum JumpPaletteSection: String, Sendable {
     case workspaces
     case terminals
     case browsers
+    case conversations
+    case actions
     case terminalOutput
     case browserPages
     case agentState
@@ -141,6 +143,8 @@ public enum JumpPaletteSection: String, Sendable {
         case .workspaces: "Workspaces"
         case .terminals: "Terminals"
         case .browsers: "Browsers"
+        case .conversations: "Conversations"
+        case .actions: "Actions"
         case .terminalOutput: "Terminal output"
         case .browserPages: "Browser pages"
         case .agentState: "Agent state"
@@ -176,6 +180,7 @@ public struct JumpPaletteRow: Identifiable, Equatable, Sendable {
         /// position out again from newer text.
         case contentLine(SessionNavigationItem, occurrenceFromEnd: Int, line: JumpPaletteLineIdentity)
         case stateSuggestion(JumpPaletteStateToken)
+        case newConversation
     }
 
     public let id: String
@@ -271,6 +276,16 @@ public enum JumpPalette {
         return folderRows(in: projection, words: query.words)
             + workspaceRows(in: projection, words: query.words)
             + tabs
+    }
+
+    /// The row that starts a new conversation, when the typed words name it.
+    public static func newConversationRow(for query: JumpPaletteQuery) -> JumpPaletteRow? {
+        let title = "New Conversation"
+        guard query.mode != .contents, query.pendingStateToken == nil, query.states.isEmpty, !query.words.isEmpty,
+              query.words.allSatisfy({ title.localizedCaseInsensitiveContains($0) }) else { return nil }
+        return JumpPaletteRow(id: "action:new-conversation", section: .actions, destination: .newConversation,
+                              title: title, subtitle: "Talk to an agent in this workspace",
+                              titleMatch: firstMatch(of: query.words.first, in: title))
     }
 
     /// Lines inside tabs that match a contents-mode query, newest first within each tab.
@@ -434,8 +449,11 @@ public enum JumpPalette {
             guard words.allSatisfy({ searchable.localizedCaseInsensitiveContains($0) }) else { return nil }
             let tabs = workspace.groups.flatMap(\.tabs)
             let terminals = tabs.filter { $0.kind == .terminal }.count
+            let conversations = tabs.filter { $0.isConversation == true }.count
+            let browsers = tabs.count - terminals - conversations
             let counts = [terminals > 0 ? plural(terminals, "terminal") : "",
-                          tabs.count - terminals > 0 ? plural(tabs.count - terminals, "browser") : ""]
+                          browsers > 0 ? plural(browsers, "browser") : "",
+                          conversations > 0 ? plural(conversations, "conversation") : ""]
                 .filter { !$0.isEmpty }.joined(separator: ", ")
             return JumpPaletteRow(id: "workspace:\(workspace.id)", section: .workspaces,
                                   destination: .workspace(workspace.id), title: workspace.title,
@@ -454,10 +472,12 @@ public enum JumpPalette {
             }
             guard query.words.allSatisfy({ (tab.title + " " + item.subtitle).localizedCaseInsensitiveContains($0) })
             else { return nil }
-            return tabRow(item, section: tab.kind == .terminal ? .terminals : .browsers,
-                          firstWord: query.words.first)
+            let section: JumpPaletteSection = tab.isConversation == true ? .conversations
+                : tab.kind == .terminal ? .terminals : .browsers
+            return tabRow(item, section: section, firstWord: query.words.first)
         }
         return rows.filter { $0.section == .terminals } + rows.filter { $0.section == .browsers }
+            + rows.filter { $0.section == .conversations }
     }
 
     /// Every tab in the sidebar's order. `SessionNavigationItem.items` reorders for attention, which

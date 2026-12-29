@@ -1,5 +1,7 @@
 mod authentication;
 mod checkpoint_stream;
+#[path = "conversation/relay_route.rs"]
+mod conversation_route;
 mod direct;
 mod frontend;
 mod handoff;
@@ -14,6 +16,7 @@ mod socket;
 
 use authentication::ClientAuthentication;
 use direct::DirectListener;
+use myterm_server::conversation::supervisor as conversation_supervisor;
 use restart::{Exit, FrontendRestart};
 #[cfg(test)]
 use server::Server;
@@ -21,7 +24,7 @@ use session::Shell;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -119,6 +122,17 @@ fn run() -> io::Result<Exit> {
                 )
             })?;
         return finished(permissions::run_request(&name));
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("conversation-host")) {
+        return match (second, args.next(), args.next()) {
+            (Some(socket), Some(state), None) => {
+                finished(run_conversation_host(Path::new(&socket), PathBuf::from(state)))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: myterm-server conversation-host <socket-path> <state-directory>",
+            )),
+        };
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());
@@ -254,17 +268,98 @@ fn run() -> io::Result<Exit> {
                 }
             }
         });
-        handoff::run_frontend_with_relay(
+        let authentication = std::rc::Rc::new(authentication);
+        let conversations = conversations(&path, std::rc::Rc::clone(&authentication));
+        handoff::run_frontend_with_conversations(
             &path,
             Some(|| start_owner(&path)),
             |stream| authentication.authenticate_server(stream),
             |stream| authentication.authenticate(stream),
             direct,
             relay,
+            conversations,
             FrontendRestart::from_environment(reload_log(&path)),
             stopping,
         )
     }
+}
+
+fn conversations(
+    path: &Path,
+    authentication: std::rc::Rc<ClientAuthentication>,
+) -> Option<frontend::Conversations> {
+    let durable = std::env::var_os("MYTERM_RESTORE_DIRECTORY").map(PathBuf::from);
+    let Some(paths) = conversation_supervisor::Paths::new(path, durable.as_deref()) else {
+        eprintln!("This server has no conversations, because its socket has another name than usual.");
+        return None;
+    };
+    Some(frontend::Conversations {
+        host: conversation_route::HostEndpoint {
+            socket: paths.socket.clone(),
+            authenticate: std::rc::Rc::new(move |stream| authentication.authenticate_server(stream)),
+        },
+        supervisor: conversation_supervisor::Supervisor::new(paths, std::env::current_exe, |paths| {
+            let executable = std::env::current_exe()?;
+            spawn_detached(conversation_supervisor::host_command(&executable, paths))
+        }),
+    })
+}
+
+fn run_conversation_host(path: &Path, state: PathBuf) -> io::Result<()> {
+    use myterm_server::conversation::{self, environment, scripted};
+
+    let authentication = ClientAuthentication::new()?;
+    install_shutdown_handler()?;
+    // Binding holds the socket's lock, so a second host for this path stops here.
+    let socket = socket::Socket::bind(path)?;
+    let mut config = conversation::Config::new(state, environment::login_shell());
+    config.setup_script = std::env::var_os("MYTERM_CONVERSATION_SETUP").map(PathBuf::from);
+    config.socket_directory = path.parent().map(Path::to_owned);
+    // A server updated in place runs its frontend from a new path, which only its signature
+    // identifies. The identity is read now, while this process's own file is still there.
+    let own = ClientAuthentication::new()?;
+    SERVER_IDENTITY.with(|identity| {
+        identity.get_or_init(|| own);
+    });
+    config.is_frontend = Box::new(|stream| {
+        SERVER_IDENTITY.with(|identity| {
+            identity
+                .get()
+                .is_some_and(|own| speaks_for_clients(own, stream))
+        })
+    });
+    // The scripted agent is for tests and screenshots.
+    if !cfg!(feature = "production")
+        || std::env::var_os("MYTERM_CONVERSATION_SCRIPTED").is_some_and(|value| value == "1")
+    {
+        config.agents.push(std::sync::Arc::new(scripted::ScriptedFactory {
+            timing: scripted::Timing::default(),
+        }));
+    }
+    let host = conversation::Host::new(config).map_err(|failure| io::Error::other(failure.message))?;
+    conversation::serve(
+        host,
+        socket.listener.try_clone()?,
+        |stream| authentication.authenticate(stream),
+        || STOPPING.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether the peer may say which client it forwards. Its path is not enough for that: a path says
+/// nothing about who runs the program or what it runs by now, and the signature check does.
+fn speaks_for_clients(own: &ClientAuthentication, peer: &std::os::unix::net::UnixStream) -> bool {
+    own.authenticate_server(peer).is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn running_the_same_program_is_not_enough_to_speak_for_clients() -> io::Result<()> {
+    let (peer, _this_process) = std::os::unix::net::UnixStream::pair()?;
+    assert!(myterm_server::conversation::Config::new(PathBuf::new(), Default::default())
+        .is_frontend
+        .as_ref()(&peer));
+    assert!(!speaks_for_clients(&ClientAuthentication::for_team("ABCDEFGHIJ")?, &peer));
+    Ok(())
 }
 
 /// Where the helper that reloads the service writes when the service has no log of its own.
@@ -289,7 +384,13 @@ fn start_owner(path: &Path) -> io::Result<()> {
         .env("MYTERM_SESSION_OWNER_RETIRE_WHEN_IDLE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    // launchd cleans up a stopped job's process group. The owner has its own
+    spawn_detached(command)?;
+    Ok(())
+}
+
+/// Starts a long-lived part of the server that outlives this frontend.
+fn spawn_detached(mut command: Command) -> io::Result<Child> {
+    // launchd cleans up a stopped job's process group. The child has its own
     // group and must survive even an abrupt replacement of that job.
     let file_limit = session::child_file_limit();
     unsafe {
@@ -299,8 +400,14 @@ fn start_owner(path: &Path) -> io::Result<()> {
             Ok(())
         });
     }
-    command.spawn()?;
-    Ok(())
+    command.spawn()
+}
+
+thread_local! {
+    /// What the conversation host checks a frontend's signature against. Only the thread that
+    /// accepts connections uses it.
+    static SERVER_IDENTITY: std::cell::OnceCell<ClientAuthentication> =
+        const { std::cell::OnceCell::new() };
 }
 
 static STOPPING: AtomicBool = AtomicBool::new(false);

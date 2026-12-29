@@ -193,3 +193,13 @@ shell. MyTerm keeps the conversation ID. Resume in the existing project with
 `agy --remote-agent --project <name-or-id> --conversation <id>`. Reapply other launch options
 such as `--settings` or `--model` when you need them.
 MyTerm keeps project names, launch arguments and sign-in details out of the recovery record.
+
+## Talk to an agent in a conversation (beta)
+
+A conversation pane shows Claude Code or Codex as messages, work and prompts rather than a terminal screen. The MyTerm server runs it, so quitting the app does not end it.
+
+Turn on **Use conversations (beta)** in Settings, under Conversations. MyTerm starts the server's conversation host and keeps the setting on only if the host answers. Then use **New Conversation** in a pane's add menu, the Tabs menu or **Jump to…**, or **Open Conversation…** to return to one the server already has. Turning the setting off hides the commands that start a new one. Conversations already open keep working, and **Open Conversation…** stays while the server has any that are not archived.
+
+Under **Conversations** you can also choose the agent for new conversations and each agent's model, reasoning and permissions, for everything, a folder or one workspace. A session setup script, if set there, runs on the server before a conversation's first message. Whether a new workspace or a new pane starts as a terminal, a browser or a conversation is under **General**, in the Workspaces card.
+
+A paired Companion does not show the Mac's conversation tabs. For a server it connects to directly, it lists that server's conversations under **Conversations**, once they have been turned on here.

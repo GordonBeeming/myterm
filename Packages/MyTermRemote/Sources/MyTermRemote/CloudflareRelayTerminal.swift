@@ -60,6 +60,18 @@ public struct CloudflareRelayTerminal: Sendable {
         }
     }
 
+    /// The raw owner stream, for a caller that shares it between consumers.
+    public var serverOpener: RelayServerOpener {
+        { use in
+            try await withConnection(receiveOwnerEvents: true) { channel in try await use(channel) }
+        }
+    }
+
+    /// The identity the server's terminal owner knows this device by.
+    public func terminalClientID() throws -> UUID {
+        try CloudflareCompanionTransport.connectionID(for: localKey.endpointID)
+    }
+
     private func runConnection<Output: Sendable>(
         nativeToken: UUID,
         receiveOwnerEvents: Bool,

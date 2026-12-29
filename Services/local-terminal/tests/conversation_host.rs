@@ -1,0 +1,2719 @@
+//! Drives the real conversation host over its socket with the scripted agent.
+
+use base64::Engine;
+use myterm_server::conversation::agent::{
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, ItemEnd, ItemStart, Model, PromptAsk,
+    StartOptions,
+};
+use myterm_server::conversation::events::{
+    Choice, Delivery, Event, EventBody, ItemKind, ItemStatus, Permissions, PromptKind, Sequenced,
+    Status, TurnStatus,
+};
+use myterm_server::conversation::protocol::{kind, read_frame, Decision, Failure};
+use myterm_server::conversation::scripted::{ScriptedFactory, Timing};
+use myterm_server::conversation::store::Store;
+use myterm_server::conversation::{serve, Config, Host};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+type Started = (Option<String>, BTreeMap<String, String>);
+
+/// The scripted agent, remembering what each start was given.
+struct Recording {
+    inner: ScriptedFactory,
+    started: Arc<Mutex<Vec<Started>>>,
+}
+
+impl AgentFactory for Recording {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn info(&self) -> AgentInfo {
+        self.inner.info()
+    }
+    fn models(&self) -> Vec<Model> {
+        self.inner.models()
+    }
+    fn reasonings(&self) -> Vec<String> {
+        self.inner.reasonings()
+    }
+    fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
+        self.started
+            .lock()
+            .unwrap()
+            .push((options.session_id.clone(), options.environment.clone()));
+        self.inner.start(options, events)
+    }
+}
+
+struct Server {
+    root: tempfile::TempDir,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    started: Arc<Mutex<Vec<Started>>>,
+    peers: Arc<AtomicUsize>,
+    host: Option<Arc<Host>>,
+}
+
+impl Server {
+    fn start() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(configure: impl FnOnce(&mut Config)) -> Self {
+        let root = tempfile::Builder::new().prefix("conv").tempdir().unwrap();
+        std::fs::create_dir(root.path().join("project")).unwrap();
+        let mut server = Self {
+            root,
+            stop: Arc::default(),
+            thread: None,
+            started: Arc::default(),
+            peers: Arc::default(),
+            host: None,
+        };
+        server.run(configure);
+        server
+    }
+
+    fn run(&mut self, configure: impl FnOnce(&mut Config)) {
+        let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        let mut config = Config::new(self.path("state"), environment);
+        config.agents.push(Arc::new(Recording {
+            inner: ScriptedFactory {
+                timing: Timing {
+                    step: Duration::from_millis(5),
+                    slow: Duration::from_millis(400),
+                },
+            },
+            started: Arc::clone(&self.started),
+        }));
+        // Every test client runs this executable, so a test says which one is the frontend.
+        let peers = Arc::clone(&self.peers);
+        config.is_frontend = Box::new(move |_| peers.load(Ordering::SeqCst) == 1);
+        configure(&mut config);
+        let host = Host::new(config).unwrap();
+        self.host = Some(Arc::clone(&host));
+        let socket = self.path("s");
+        if socket.exists() {
+            std::fs::remove_file(&socket).unwrap();
+        }
+        let listener = UnixListener::bind(&socket).unwrap();
+        self.stop = Arc::default();
+        let stop = Arc::clone(&self.stop);
+        self.thread = Some(thread::spawn(move || {
+            serve(host, listener, |_| Ok(()), || stop.load(Ordering::SeqCst)).unwrap();
+        }));
+    }
+
+    fn halt(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.host = None;
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn project(&self) -> String {
+        self.path("project").to_string_lossy().into_owned()
+    }
+
+    fn client(&self, name: &str, client_kind: &str) -> Client {
+        let mut client = Client::connect(&self.path("s"));
+        let reply = client.request(
+            kind::HELLO,
+            json!({"protocol": 1, "client": {"name": name, "kind": client_kind}}),
+        );
+        assert_eq!(reply.0, kind::HELLO_OK);
+        client
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+    next: u64,
+    parts: HashMap<String, Vec<Vec<u8>>>,
+    /// Frames read while looking for something else.
+    pending: VecDeque<(u8, Value)>,
+    /// How many replies came in parts.
+    joined: usize,
+}
+
+impl Client {
+    fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        Self {
+            stream,
+            next: 0,
+            parts: HashMap::new(),
+            pending: VecDeque::new(),
+            joined: 0,
+        }
+    }
+
+    fn write(&mut self, frame: u8, body: &Value) {
+        let payload = serde_json::to_vec(body).unwrap();
+        let mut bytes = vec![frame];
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend(payload);
+        self.stream.write_all(&bytes).unwrap();
+    }
+
+    fn read(&mut self) -> (u8, Value) {
+        loop {
+            let (frame, payload) = read_frame(&mut self.stream).unwrap().expect("closed");
+            let body: Value = serde_json::from_slice(&payload).unwrap();
+            if frame != kind::PART {
+                return (frame, body);
+            }
+            let key = body["key"].as_str().unwrap().to_owned();
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(body["chunk"].as_str().unwrap())
+                .unwrap();
+            let slices = self.parts.entry(key.clone()).or_default();
+            assert_eq!(body["index"].as_u64().unwrap() as usize, slices.len());
+            slices.push(chunk);
+            if slices.len() as u64 == body["count"].as_u64().unwrap() {
+                let whole = self.parts.remove(&key).unwrap().concat();
+                assert!(whole.len() <= 1024 * 1024);
+                self.joined += 1;
+                let frame = body["kind"].as_u64().unwrap() as u8;
+                return (frame, serde_json::from_slice(&whole).unwrap());
+            }
+        }
+    }
+
+    fn post(&mut self, frame: u8, mut body: Value) -> String {
+        if body.get("id").is_none() {
+            self.next += 1;
+            body["id"] = format!("{:p}-{}", self, self.next).into();
+        }
+        let id = body["id"].as_str().unwrap().to_owned();
+        self.write(frame, &body);
+        id
+    }
+
+    fn reply(&mut self, id: &str) -> (u8, Value) {
+        let parked = self.pending.iter().position(|(_, body)| body["id"] == id);
+        if let Some(found) = parked.and_then(|at| self.pending.remove(at)) {
+            return found;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < deadline, "no reply to {id}");
+            let (frame, body) = self.read();
+            if body["id"] == id {
+                return (frame, body);
+            }
+            self.pending.push_back((frame, body));
+        }
+    }
+
+    fn request(&mut self, frame: u8, body: Value) -> (u8, Value) {
+        let id = self.post(frame, body);
+        self.reply(&id)
+    }
+
+    fn ok(&mut self, frame: u8, body: Value) -> Value {
+        let (reply, mut body) = self.request(frame, body);
+        assert_eq!(reply, kind::OK, "{body}");
+        body["result"].take()
+    }
+
+    fn error(&mut self, frame: u8, body: Value) -> (String, String) {
+        let (reply, body) = self.request(frame, body);
+        assert_eq!(reply, kind::ERROR, "{body}");
+        (
+            body["code"].as_str().unwrap().into(),
+            body["message"].as_str().unwrap().into(),
+        )
+    }
+
+    fn create(&mut self, folder: &str) -> String {
+        let result = self.ok(
+            kind::CREATE,
+            json!({"agent": "scripted", "baseFolder": folder, "folder": folder}),
+        );
+        result["summary"]["id"].as_str().unwrap().into()
+    }
+
+    fn send(&mut self, conversation: &str, text: &str) -> String {
+        self.ok(
+            kind::SEND,
+            json!({"conversation": conversation, "text": text}),
+        )["messageId"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    /// Catches up and leaves the client live. Returns the whole log so far.
+    fn subscribe(&mut self, conversation: &str) -> Vec<Value> {
+        let mut log: Vec<Value> = Vec::new();
+        loop {
+            let after = log.last().map_or(0, |line| line["seq"].as_u64().unwrap());
+            let page = self.ok(
+                kind::SUBSCRIBE,
+                json!({"conversation": conversation, "after": after}),
+            );
+            let events = page["events"].as_array().unwrap();
+            assert!(events.len() <= 256);
+            log.extend(events.iter().cloned());
+            if page["live"] == true {
+                return log;
+            }
+        }
+    }
+
+    fn next_event(&mut self) -> Value {
+        loop {
+            let (frame, body) = match self.pending.pop_front() {
+                Some(frame) => frame,
+                None => self.read(),
+            };
+            if frame == kind::EVENT {
+                return body;
+            }
+        }
+    }
+
+    /// Reads pushed events, adding them to `log`, until one matches.
+    fn until(&mut self, log: &mut Vec<Value>, matches: impl Fn(&Value) -> bool) -> Value {
+        if let Some(found) = log.iter().find(|line| matches(&line["event"])) {
+            return found["event"].clone();
+        }
+        loop {
+            let line = self.next_event();
+            let event = line["event"].clone();
+            log.push(line);
+            if matches(&event) {
+                return event;
+            }
+        }
+    }
+}
+
+fn of_type<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
+    log.iter()
+        .map(|line| &line["event"])
+        .filter(|event| event["type"] == name)
+        .collect()
+}
+
+fn state(event: &Value, kind: &str, waiting_for: &str) -> bool {
+    event["type"] == "state.changed"
+        && event["state"]["kind"] == kind
+        && (waiting_for.is_empty() || event["state"]["waitingFor"] == waiting_for)
+}
+
+fn your_move(event: &Value) -> bool {
+    state(event, "waiting", "message")
+}
+
+fn turns_completed(client: &mut Client, log: &mut Vec<Value>, count: usize) {
+    while of_type(log, "turn.completed").len() < count {
+        log.push(client.next_event());
+    }
+}
+
+fn contiguous(log: &[Value]) {
+    let sequences: Vec<u64> = log.iter().filter_map(|line| line["seq"].as_u64()).collect();
+    assert_eq!(sequences, (1..=sequences.len() as u64).collect::<Vec<_>>());
+}
+
+#[test]
+fn fixture_events_survive_a_round_trip() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../Tests/Fixtures/Conversation/basic-events.jsonl");
+    for text in std::fs::read_to_string(path).unwrap().lines() {
+        let original: Value = serde_json::from_str(text).unwrap();
+        let line: Sequenced = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_value(&line).unwrap(), original);
+        let name = original["event"]["type"].as_str().unwrap();
+        match line.event.body() {
+            // Typed decoding loses nothing for any type this build knows.
+            Some(body) => assert_eq!(serde_json::to_value(body).unwrap(), original["event"]),
+            None => assert_eq!(name, "future.unknown"),
+        }
+    }
+    let extra = json!({"type": "turn.started", "turn": "t", "later": {"a": 1}});
+    let event: Event = serde_json::from_value(extra.clone()).unwrap();
+    assert!(matches!(event.body(), Some(EventBody::TurnStarted { .. })));
+    assert_eq!(serde_json::to_value(event).unwrap(), extra);
+}
+
+#[test]
+fn a_full_turn_sends_headlines_and_keeps_details_back() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    assert_eq!(log[0]["event"]["type"], "conversation.created");
+    assert_eq!(log[0]["event"]["summary"]["state"], json!({"kind": "idle"}));
+    client.send(&conversation, "hello there");
+    client.until(&mut log, your_move);
+    contiguous(&log);
+
+    assert_eq!(of_type(&log, "message.user")[0]["delivery"], "queued");
+    let deliveries: Vec<_> = of_type(&log, "message.delivery")
+        .iter()
+        .map(|event| event["delivery"].clone())
+        .collect();
+    assert_eq!(deliveries, ["sending", "delivered"]);
+    let states: Vec<_> = of_type(&log, "state.changed")
+        .iter()
+        .map(|event| event["state"]["kind"].clone())
+        .collect();
+    assert_eq!(states.first(), Some(&json!("working")));
+    assert_eq!(states.last(), Some(&json!("waiting")));
+    let turn = of_type(&log, "turn.completed")[0];
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["toolCalls"], 2);
+    let status = of_type(&log, "status.changed")[0];
+    assert_eq!(status["status"]["contextUsed"], 1000);
+
+    let deltas: String = of_type(&log, "item.delta")
+        .iter()
+        .map(|event| event["text"].as_str().unwrap())
+        .collect();
+    let answer = of_type(&log, "item.completed")
+        .into_iter()
+        .find(|event| event.get("text").is_some())
+        .unwrap();
+    assert_eq!(answer["text"], deltas);
+    assert!(log
+        .iter()
+        .filter(|line| line["event"]["type"] == "item.delta")
+        .all(|line| line.get("seq").is_none()));
+
+    for event in of_type(&log, "item.started")
+        .into_iter()
+        .chain(of_type(&log, "item.completed"))
+    {
+        assert!(event.get("input").is_none() && event.get("output").is_none());
+    }
+    let everything = serde_json::to_string(&log).unwrap();
+    assert!(!everything.contains("Notes about the script."));
+    assert!(!everything.contains("reads a file, then"));
+
+    let read = of_type(&log, "item.started")
+        .into_iter()
+        .find(|event| event["tool"] == "Read")
+        .unwrap()["item"]
+        .clone();
+    let detail = client.ok(
+        kind::ITEM_DETAIL,
+        json!({"conversation": conversation, "item": read, "raw": false}),
+    );
+    assert_eq!(detail["input"], "file_path: notes.txt");
+    assert_eq!(detail["output"], "Notes about the script.");
+    assert_eq!(detail["truncated"], false);
+    let raw = client.ok(
+        kind::ITEM_DETAIL,
+        json!({"conversation": conversation, "item": read, "raw": true}),
+    );
+    assert_eq!(raw["input"], r#"{"file_path":"notes.txt"}"#);
+    let thinking = of_type(&log, "item.started")[0]["item"].clone();
+    let detail = client.ok(
+        kind::ITEM_DETAIL,
+        json!({"conversation": conversation, "item": thinking}),
+    );
+    assert_eq!(
+        detail["text"],
+        "The script reads a file, then runs a command."
+    );
+
+    let list = client.ok(kind::LIST, json!({}));
+    assert_eq!(list["conversations"][0]["title"], "hello there");
+    let head = log.last().unwrap()["seq"].as_u64().unwrap();
+    let history = client.ok(
+        kind::HISTORY,
+        json!({"conversation": conversation, "before": head, "limit": 3}),
+    );
+    let sequences: Vec<_> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sequences, [head - 3, head - 2, head - 1]);
+}
+
+#[test]
+fn clients_see_each_other_and_cannot_name_an_author() {
+    let server = Server::start();
+    let mut mac = server.client("Studio Mac", "mac");
+    let mut phone = server.client("iPhone", "iphone");
+    phone.ok(kind::WATCH_LIST, json!({"on": true}));
+    let conversation = mac.create(&server.project());
+    let (frame, update) = phone.read();
+    assert_eq!(frame, kind::LIST_UPDATE);
+    assert_eq!(update["summary"]["id"], conversation.as_str());
+    phone.ok(kind::WATCH_LIST, json!({"on": false}));
+    let mut mac_log = mac.subscribe(&conversation);
+    let mut phone_log = phone.subscribe(&conversation);
+
+    mac.ok(
+        kind::SEND,
+        json!({
+            "conversation": conversation,
+            "text": "from the mac",
+            "author": {"clientId": "forged", "name": "Someone else", "kind": "iphone"},
+        }),
+    );
+    mac.until(&mut mac_log, your_move);
+    phone.until(&mut phone_log, your_move);
+    phone.send(&conversation, "from the phone");
+    mac.until(&mut mac_log, |event| {
+        event["type"] == "message.user" && event["text"] == "from the phone"
+    });
+    phone.until(&mut phone_log, |event| {
+        event["type"] == "message.user" && event["text"] == "from the phone"
+    });
+
+    for log in [&mac_log, &phone_log] {
+        let messages = of_type(log, "message.user");
+        assert_eq!(messages[0]["author"]["name"], "Studio Mac");
+        assert_eq!(messages[0]["author"]["kind"], "mac");
+        assert_eq!(messages[1]["author"]["name"], "iPhone");
+        assert_ne!(
+            messages[0]["author"]["clientId"],
+            messages[1]["author"]["clientId"]
+        );
+        assert_ne!(messages[0]["author"]["clientId"], "forged");
+    }
+}
+
+fn closed(client: &mut Client) -> bool {
+    matches!(read_frame(&mut client.stream), Ok(None) | Err(_))
+}
+
+const PHONE: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_frontend_must_vouch_first_and_its_client_is_the_author() {
+    let server = Server::start();
+    server.peers.store(1, Ordering::SeqCst);
+    let hello = json!({"id": "h", "protocol": 1, "client": {"name": "x", "kind": "test"}});
+    for (frame, body) in [
+        (kind::HELLO, hello.clone()),
+        (kind::VOUCH, json!({"clientId": "not-hex"})),
+    ] {
+        let mut silent = Client::connect(&server.path("s"));
+        silent.write(frame, &body);
+        assert!(closed(&mut silent));
+    }
+
+    let mut phone = Client::connect(&server.path("s"));
+    let vouched = phone.ok(
+        kind::VOUCH,
+        json!({"clientId": PHONE, "name": "Gordon's iPhone", "kind": "iphone"}),
+    );
+    assert_eq!(vouched, json!({}));
+    assert_eq!(phone.request(kind::HELLO, hello).0, kind::HELLO_OK);
+    let conversation = phone.create(&server.project());
+    let mut log = phone.subscribe(&conversation);
+    let send = json!({"id": "send-1", "conversation": conversation, "text": "hi"});
+    phone.ok(kind::SEND, send);
+    let message = phone.until(&mut log, |event| event["type"] == "message.user");
+    assert_eq!(message["request"], "send-1");
+    assert_eq!(
+        message["author"],
+        json!({"clientId": PHONE, "name": "Gordon's iPhone", "kind": "iphone"})
+    );
+    // A second vouch cannot rename the connection.
+    phone.write(kind::VOUCH, &json!({"clientId": PHONE}));
+    while read_frame(&mut phone.stream).is_ok_and(|frame| frame.is_some()) {}
+}
+
+#[test]
+fn a_local_client_cannot_vouch() {
+    let server = Server::start();
+    for greeted in [false, true] {
+        let mut client = if greeted {
+            server.client("Studio Mac", "mac")
+        } else {
+            Client::connect(&server.path("s"))
+        };
+        client.write(kind::VOUCH, &json!({"id": "v", "clientId": PHONE}));
+        assert!(closed(&mut client));
+    }
+}
+
+#[test]
+fn a_repeated_request_does_nothing_twice() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let create = json!({"id": "c-1", "agent": "scripted", "baseFolder": folder, "folder": folder});
+    let first = client.ok(kind::CREATE, create.clone());
+    assert_eq!(client.ok(kind::CREATE, create), first);
+    let list = client.ok(kind::LIST, json!({}));
+    assert_eq!(list["conversations"].as_array().unwrap().len(), 1);
+
+    let conversation = first["summary"]["id"].as_str().unwrap();
+    let send = json!({"id": "s-1", "conversation": conversation, "text": "once"});
+    let message = client.ok(kind::SEND, send.clone());
+    assert_eq!(client.ok(kind::SEND, send), message);
+    let mut log = client.subscribe(conversation);
+    client.until(&mut log, your_move);
+    assert_eq!(of_type(&log, "message.user").len(), 1);
+    assert_eq!(of_type(&log, "turn.started").len(), 1);
+}
+
+#[test]
+fn a_message_sent_mid_turn_waits_its_turn_and_any_client_can_interrupt() {
+    let server = Server::start();
+    let mut mac = server.client("Studio Mac", "mac");
+    let mut phone = server.client("iPhone", "iphone");
+    let conversation = mac.create(&server.project());
+    let mut log = mac.subscribe(&conversation);
+    mac.send(&conversation, "slow one");
+    mac.until(&mut log, |event| event["type"] == "turn.started");
+    let second = phone.send(&conversation, "second");
+    phone.ok(kind::INTERRUPT, json!({"conversation": conversation}));
+    turns_completed(&mut mac, &mut log, 2);
+
+    let turns = of_type(&log, "turn.completed");
+    assert_eq!(turns[0]["status"], "interrupted");
+    assert_eq!(turns[1]["status"], "completed");
+    let position = |matches: &dyn Fn(&Value) -> bool| {
+        log.iter().position(|line| matches(&line["event"])).unwrap()
+    };
+    let first_end = position(&|event| event["type"] == "turn.completed");
+    let second_sent =
+        position(&|event| event["message"] == second.as_str() && event["delivery"] == "sending");
+    assert!(first_end < second_sent);
+}
+
+#[test]
+fn prompts_block_until_the_first_answer() {
+    let server = Server::start();
+    let mut mac = server.client("Studio Mac", "mac");
+    let mut phone = server.client("iPhone", "iphone");
+    let conversation = mac.create(&server.project());
+    let mut log = mac.subscribe(&conversation);
+
+    mac.send(&conversation, "ask permission");
+    let prompt = mac.until(&mut log, |event| event["type"] == "prompt.requested");
+    assert_eq!(prompt["blocking"], true);
+    mac.until(&mut log, |event| state(event, "waiting", "permission"));
+    let answer = |choice: &str| {
+        json!({
+            "conversation": conversation,
+            "prompt": prompt["prompt"],
+            "decision": {"choice": choice},
+        })
+    };
+    assert_eq!(phone.error(kind::ANSWER, answer("maybe")).0, "invalid");
+    let mut winning = answer("allow");
+    winning["id"] = "a-1".into();
+    phone.ok(kind::ANSWER, winning.clone());
+    assert_eq!(mac.error(kind::ANSWER, answer("deny")).0, "resolved");
+    phone.ok(kind::ANSWER, winning);
+    mac.until(&mut log, your_move);
+    let resolved = of_type(&log, "prompt.resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0]["by"]["name"], "iPhone");
+    assert_eq!(resolved[0]["label"], "Allow once");
+
+    let before = log.len();
+    mac.send(&conversation, "ask question");
+    loop {
+        log.push(mac.next_event());
+        if state(&log.last().unwrap()["event"], "waiting", "question") {
+            break;
+        }
+    }
+    let question = of_type(&log[before..], "prompt.requested")[0].clone();
+    assert_eq!(question["options"].as_array().unwrap().len(), 3);
+    mac.ok(
+        kind::ANSWER,
+        json!({
+            "conversation": conversation,
+            "prompt": question["prompt"],
+            "decision": {"choices": ["green"]},
+        }),
+    );
+    turns_completed(&mut mac, &mut log, 2);
+
+    mac.send(&conversation, "please fail");
+    turns_completed(&mut mac, &mut log, 3);
+    assert_eq!(of_type(&log, "turn.completed")[2]["status"], "failed");
+    assert_eq!(of_type(&log, "error").len(), 1);
+}
+
+#[test]
+fn settings_are_recorded_with_who_changed_them() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    for (frame, key, value) in [
+        (kind::SET_MODEL, "model", "script-2"),
+        (kind::SET_REASONING, "reasoning", "low"),
+        (kind::SET_PERMISSIONS, "permissions", "plan"),
+    ] {
+        client.ok(frame, json!({"conversation": conversation, key: value}));
+        let changed = client.until(&mut log, |event| {
+            event["type"] == "settings.changed" && event[key] == value
+        });
+        assert_eq!(changed["by"]["name"], "Studio Mac");
+    }
+    let list = client.ok(kind::LIST, json!({}));
+    assert_eq!(list["conversations"][0]["model"], "script-2");
+    assert_eq!(list["conversations"][0]["permissions"], "plan");
+    client.send(&conversation, "slow goodbye");
+    client.until(&mut log, |event| event["type"] == "turn.started");
+    client.ok(kind::ARCHIVE, json!({"conversation": conversation}));
+    client.until(&mut log, |event| state(event, "idle", ""));
+    let send = json!({"conversation": conversation, "text": "no"});
+    assert_eq!(client.error(kind::SEND, send).0, "invalid");
+}
+
+#[test]
+fn an_agent_leaving_plan_mode_is_recorded() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let created = client.ok(
+        kind::CREATE,
+        json!({"agent": "scripted", "baseFolder": folder, "folder": folder, "permissions": "plan"}),
+    );
+    let conversation = created["summary"]["id"].as_str().unwrap().to_owned();
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "leave plan");
+    client.until(&mut log, your_move);
+
+    let changes = of_type(&log, "settings.changed");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["permissions"], "ask");
+    assert_eq!(
+        changes[0]["by"],
+        json!({"clientId": "agent", "name": "Scripted", "kind": "agent"})
+    );
+    assert_eq!(
+        of_type(&log, "status.changed")[0]["status"]["permissions"],
+        "ask"
+    );
+    let list = client.ok(kind::LIST, json!({}));
+    assert_eq!(list["conversations"][0]["permissions"], "ask");
+}
+
+#[test]
+fn catch_up_while_events_arrive_has_no_gap_or_duplicate() {
+    let server = Server::start();
+    let mut mac = server.client("Studio Mac", "mac");
+    let conversation = mac.create(&server.project());
+    for number in 0..24 {
+        mac.send(&conversation, &format!("message {number}"));
+    }
+    let mut phone = server.client("iPhone", "iphone");
+    let mut log = phone.subscribe(&conversation);
+    turns_completed(&mut phone, &mut log, 24);
+    log.retain(|line| line.get("seq").is_some());
+    assert!(log.len() > 256);
+    contiguous(&log);
+}
+
+#[test]
+fn links_and_references_are_collected_once() {
+    let server = Server::start();
+    let project = server.project();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["remote", "add", "origin", "git@github.com:me/demo.git"],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&project);
+    let mut log = client.subscribe(&conversation);
+    client.send(
+        &conversation,
+        "See https://example.com/page, o/r#1 and #1. Again https://example.com/page #1",
+    );
+    client.until(&mut log, your_move);
+    let artifacts = of_type(&log, "artifact.added");
+    let urls: Vec<_> = artifacts
+        .iter()
+        .map(|event| event["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "https://example.com/page",
+            "https://github.com/o/r/issues/1",
+            "https://github.com/me/demo/issues/1",
+        ]
+    );
+    assert_eq!(artifacts[0]["kind"], "link");
+    assert_eq!(artifacts[1]["title"], "o/r#1");
+    assert!(artifacts
+        .iter()
+        .all(|event| event.get("sourceMessage").is_some()));
+    let status = of_type(&log, "status.changed")[0];
+    assert_eq!(status["status"]["branch"], "main");
+    assert_eq!(status["status"]["repository"], "project");
+}
+
+#[test]
+fn an_opened_page_reaches_every_client() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    let environment = server.started.lock().unwrap()[0].1.clone();
+    for (program, url) in [
+        (
+            environment["BROWSER"].as_str(),
+            "http://localhost:1/browser",
+        ),
+        ("open", "https://example.com/opened"),
+    ] {
+        let status = Command::new("/bin/sh")
+            .args(["-c", "\"$0\" \"$1\"", program, url])
+            .env_clear()
+            .envs(&environment)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        client.until(&mut log, |event| {
+            event["type"] == "open.requested" && event["url"] == url
+        });
+        client.until(&mut log, |event| {
+            event["type"] == "artifact.added" && event["url"] == url && event["kind"] == "opened"
+        });
+        client.until(&mut log, |event| state(event, "waiting", "review"));
+    }
+    // The agent's next event ends the wait.
+    client.send(&conversation, "carry on");
+    turns_completed(&mut client, &mut log, 1);
+    client.until(&mut log, your_move);
+
+    client.send(&conversation, "open review");
+    loop {
+        log.push(client.next_event());
+        if state(&log.last().unwrap()["event"], "waiting", "review") {
+            break;
+        }
+    }
+    turns_completed(&mut client, &mut log, 2);
+}
+
+fn script(server: &Server, text: &str) {
+    let path = server.path("setup.sh");
+    std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(server.path("state")).unwrap();
+    std::fs::write(
+        server.path("state").join("setup-script"),
+        format!("{}\n", path.display()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_setup_script_fills_the_options_and_prepares_the_folder() {
+    let server = Server::start();
+    let prepared = server.path("worktree");
+    std::fs::create_dir(&prepared).unwrap();
+    script(
+        &server,
+        &format!(
+            r#"cat > "{input}.$1"
+if [ "$1" = options ]; then
+  echo '{{"profiles":[{{"id":"work","label":"Work"}}],"defaults":{{"agent":"scripted","profile":"work"}}}}'
+else
+  echo '{{"folder":"{folder}","environment":{{"SETUP_VALUE":"yes"}},"model":"script-2"}}'
+fi"#,
+            input = server.path("input").display(),
+            folder = prepared.display(),
+        ),
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    let project = server.project();
+    let options = client.ok(
+        kind::OPTIONS,
+        json!({"baseFolder": project, "project": "demo"}),
+    );
+    assert_eq!(options["profiles"][0]["id"], "work");
+    assert_eq!(options["defaults"]["agent"], "scripted");
+    assert_eq!(options["models"][0]["id"], "script-1");
+    assert_eq!(options["reasonings"], json!(["low", "high"]));
+    let sent: Value =
+        serde_json::from_slice(&std::fs::read(server.path("input.options")).unwrap()).unwrap();
+    assert_eq!(sent["project"], "demo");
+
+    let conversation = client.create(&project);
+    assert!(server.started.lock().unwrap().is_empty());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "build it");
+    client.until(&mut log, your_move);
+    let sent: Value =
+        serde_json::from_slice(&std::fs::read(server.path("input.prepare")).unwrap()).unwrap();
+    assert_eq!(sent["message"], "build it");
+    let folders: Vec<_> = of_type(&log, "status.changed")
+        .iter()
+        .map(|event| event["status"]["folder"].clone())
+        .collect();
+    assert_eq!(folders[0], prepared.to_str().unwrap());
+    assert_eq!(server.started.lock().unwrap()[0].1["SETUP_VALUE"], "yes");
+    let list = client.ok(kind::LIST, json!({}));
+    assert_eq!(
+        list["conversations"][0]["folder"],
+        prepared.to_str().unwrap()
+    );
+    assert_eq!(list["conversations"][0]["model"], "script-2");
+}
+
+#[test]
+fn a_failing_or_slow_setup_script_is_reported_and_stores_nothing() {
+    let server = Server::with(|config| config.setup_timeout = Duration::from_millis(500));
+    script(
+        &server,
+        "echo noise >&2; echo 'no worktree for you' >&2; exit 3",
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let send = json!({"id": "s-1", "conversation": conversation, "text": "go"});
+    assert_eq!(
+        client.error(kind::SEND, send.clone()),
+        ("invalid".into(), "no worktree for you".into())
+    );
+    script(&server, "sleep 5");
+    let started = Instant::now();
+    let failure = client.error(kind::SEND, send.clone());
+    assert_eq!(failure.1, "The setup script took too long.");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    script(&server, "echo not json");
+    assert_eq!(client.error(kind::SEND, send).0, "invalid");
+    let log = client.subscribe(&conversation);
+    assert!(of_type(&log, "message.user").is_empty());
+}
+
+#[test]
+fn the_apps_setup_script_setting_outranks_the_state_one() {
+    let server = Server::with(|config| {
+        config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
+    });
+    let named = |name: &str| {
+        let path = server.path(name);
+        let text = format!("#!/bin/sh\necho '{{\"profiles\":[{{\"id\":\"{name}\"}}]}}'\n");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let mut chosen =
+        || client.ok(kind::OPTIONS, json!({"baseFolder": folder}))["profiles"][0]["id"].clone();
+    std::fs::write(server.path("state/setup-script"), named("from-state")).unwrap();
+    assert_eq!(chosen(), "from-state");
+    let setting = server.path("conversations.setup-script");
+    std::fs::write(&setting, named("from-app")).unwrap();
+    assert_eq!(chosen(), "from-app");
+    std::fs::write(&setting, named("rewritten")).unwrap();
+    assert_eq!(chosen(), "rewritten");
+
+    let forced = named("from-environment");
+    let other = Server::with(move |config| config.setup_script = Some(forced.into()));
+    std::fs::write(other.path("state/setup-script"), named("from-state")).unwrap();
+    let mut client = other.client("Studio Mac", "mac");
+    let options = client.ok(kind::OPTIONS, json!({"baseFolder": other.project()}));
+    assert_eq!(options["profiles"][0]["id"], "from-environment");
+}
+
+#[test]
+fn an_unused_host_exits_only_when_nothing_needs_it() {
+    let interval = Duration::from_millis(50);
+    let server = Server::with(move |config| {
+        config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
+        config.retire_interval = interval;
+    });
+    let marker = server.path("conversations.enabled");
+    std::fs::write(&marker, "").unwrap();
+    let running = || {
+        thread::sleep(interval * 8);
+        !server.thread.as_ref().unwrap().is_finished()
+    };
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    drop(client);
+    assert!(running(), "asked to stay");
+    let mut client = server.client("Studio Mac", "mac");
+    std::fs::remove_file(&marker).unwrap();
+    assert!(running(), "a client is connected");
+    drop(client);
+    assert!(running(), "a conversation is not archived");
+    client = server.client("Studio Mac", "mac");
+    client.ok(kind::ARCHIVE, json!({"conversation": conversation}));
+    assert!(running(), "a client is connected");
+    drop(client);
+    assert!(!running());
+}
+
+#[test]
+fn folders_lists_immediate_subfolders() {
+    let server = Server::start();
+    let root = server.path("workspace");
+    for folder in ["Alpha/.git", "beta/nested", ".hidden", "gamma"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(root.join("Alpha/.git/HEAD"), "ref: refs/heads/dev\n").unwrap();
+    std::fs::write(root.join("file"), "").unwrap();
+    let mut client = server.client("Studio Mac", "mac");
+    let listing = client.ok(kind::FOLDERS, json!({"path": root}));
+    assert_eq!(
+        listing["entries"],
+        json!([
+            {"name": "Alpha", "isRepository": true, "branch": "dev"},
+            {"name": "beta", "isRepository": false},
+            {"name": "gamma", "isRepository": false},
+        ])
+    );
+    assert_eq!(listing["truncated"], false);
+    let filtered = client.ok(kind::FOLDERS, json!({"path": root, "filter": "ALP"}));
+    assert_eq!(filtered["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        client.error(kind::FOLDERS, json!({"path": "relative"})).0,
+        "invalid"
+    );
+    for number in 0..210 {
+        std::fs::create_dir(root.join(format!("many-{number}"))).unwrap();
+    }
+    let listing = client.ok(kind::FOLDERS, json!({"path": root}));
+    assert_eq!(listing["entries"].as_array().unwrap().len(), 200);
+    assert_eq!(listing["truncated"], true);
+}
+
+#[test]
+fn large_replies_come_in_parts_and_are_cut_to_the_limit() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "huge");
+    client.until(&mut log, your_move);
+    let answer = of_type(&log, "item.completed")
+        .into_iter()
+        .find(|event| event.get("text").is_some())
+        .unwrap();
+    assert_eq!(answer["truncated"], true);
+    assert!(answer["text"].as_str().unwrap().len() < 1024 * 1024);
+    let run = of_type(&log, "item.started")
+        .into_iter()
+        .find(|event| event["tool"] == "Bash")
+        .unwrap()["item"]
+        .clone();
+    let detail = client.ok(
+        kind::ITEM_DETAIL,
+        json!({"conversation": conversation, "item": run}),
+    );
+    assert_eq!(detail["truncated"], true);
+    assert!(detail["output"].as_str().unwrap().len() > 900_000);
+    assert!(client.joined > 0);
+    // Catching up over the large events pages rather than overflowing.
+    let mut other = server.client("iPhone", "iphone");
+    let replay = other.subscribe(&conversation);
+    contiguous(&replay);
+}
+
+#[test]
+fn only_so_many_agents_run_and_an_idle_one_makes_room() {
+    let server = Server::with(|config| config.max_live_agents = 2);
+    let mut client = server.client("Studio Mac", "mac");
+    let first = client.create(&server.project());
+    let second = client.create(&server.project());
+    let mut log = client.subscribe(&first);
+    let session = of_type(&log, "agent.session")
+        .first()
+        .map(|event| event["sessionId"].clone());
+    // Both are idle, so a third is welcome.
+    let third = client.create(&server.project());
+    client.send(&second, "ask permission");
+    client.send(&third, "ask permission");
+    for conversation in [&second, &third] {
+        let mut log = client.subscribe(conversation);
+        client.until(&mut log, |event| state(event, "waiting", "permission"));
+    }
+    let refused = json!({
+        "agent": "scripted",
+        "baseFolder": server.project(),
+        "folder": server.project(),
+    });
+    assert_eq!(client.error(kind::CREATE, refused).0, "busy");
+
+    client.ok(kind::ARCHIVE, json!({"conversation": second}));
+    client.send(&first, "wake up");
+    client.until(&mut log, your_move);
+    let session = session.unwrap_or_else(|| of_type(&log, "agent.session")[0]["sessionId"].clone());
+    let started = server.started.lock().unwrap();
+    assert_eq!(
+        started.last().unwrap().0.as_deref(),
+        session.as_str(),
+        "resumed by session id"
+    );
+}
+
+#[test]
+fn a_queued_message_takes_the_next_free_agent() {
+    let server = Server::with(|config| config.max_live_agents = 1);
+    let mut client = server.client("Studio Mac", "mac");
+    let first = client.create(&server.project());
+    let second = client.create(&server.project());
+    client.send(&second, "slow");
+    let mut log = client.subscribe(&first);
+    client.send(&first, "queued behind it");
+    client.until(&mut log, |event| {
+        state(event, "working", "") && event["state"]["headline"] == "Waiting for a free agent"
+    });
+    let started = Instant::now();
+    client.until(&mut log, your_move);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_restart_closes_the_turn_and_sends_nothing_again() {
+    let mut server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "ask permission");
+    client.until(&mut log, |event| state(event, "waiting", "permission"));
+    let queued = client.send(&conversation, "later");
+    server.halt();
+
+    // A message the host was handing over when it died.
+    let store = Store::open(&server.path("state")).unwrap();
+    store
+        .add_message(&conversation, "m-cut", "cut off")
+        .unwrap();
+    store
+        .set_delivery(&conversation, "m-cut", Delivery::Sending)
+        .unwrap();
+    drop(store);
+
+    let starts = server.started.lock().unwrap().len();
+    server.run(|_| {});
+    let mut client = server.client("Studio Mac", "mac");
+    let log = client.subscribe(&conversation);
+    contiguous(&log);
+    let delivery = |message: &str| {
+        of_type(&log, "message.delivery")
+            .into_iter()
+            .rfind(|event| event["message"] == message)
+            .unwrap()["delivery"]
+            .clone()
+    };
+    assert_eq!(delivery("m-cut"), "uncertain");
+    assert_eq!(delivery(&queued), "undelivered");
+    assert_eq!(of_type(&log, "prompt.resolved")[0]["outcome"], "cleared");
+    assert_eq!(of_type(&log, "turn.completed")[0]["status"], "failed");
+    assert!(your_move(of_type(&log, "state.changed").last().unwrap()));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(server.started.lock().unwrap().len(), starts);
+}
+
+#[test]
+fn requests_out_of_order_or_unknown_are_refused() {
+    let server = Server::start();
+    let mut client = Client::connect(&server.path("s"));
+    assert_eq!(client.error(kind::LIST, json!({})).0, "invalid");
+    assert_eq!(
+        client
+            .error(
+                kind::HELLO,
+                json!({"protocol": 2, "client": {"name": "x", "kind": "test"}})
+            )
+            .0,
+        "unsupported"
+    );
+    let mut client = server.client("x", "test");
+    assert_eq!(client.error(99, json!({})).0, "unsupported");
+    let missing = json!({"conversation": "nope", "after": 0});
+    assert_eq!(client.error(kind::SUBSCRIBE, missing).0, "notFound");
+    let claude = json!({"agent": "claude", "baseFolder": "/tmp", "folder": "/tmp"});
+    assert_eq!(client.error(kind::CREATE, claude).0, "agentUnavailable");
+}
+
+/// An agent that fails in the ways a real one can.
+struct Flaky {
+    broken: Arc<AtomicBool>,
+    events: AgentSink,
+    answers: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+struct FlakyFactory {
+    /// Once set, the agent dies on its next answer and cannot be started again.
+    broken: Arc<AtomicBool>,
+    answers: Arc<Mutex<Vec<Option<String>>>>,
+    probe: Duration,
+}
+
+impl AgentFactory for FlakyFactory {
+    fn name(&self) -> &'static str {
+        "flaky"
+    }
+    fn info(&self) -> AgentInfo {
+        thread::sleep(self.probe);
+        AgentInfo {
+            agent: "flaky".into(),
+            available: true,
+            version: None,
+            problem: None,
+        }
+    }
+    fn models(&self) -> Vec<Model> {
+        vec![Model {
+            id: "flaky-model".into(),
+            label: "Flaky".into(),
+        }]
+    }
+    fn reasonings(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn start(&self, _: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(Failure::internal("It will not start."));
+        }
+        Ok(Box::new(Flaky {
+            broken: Arc::clone(&self.broken),
+            events,
+            answers: Arc::clone(&self.answers),
+        }))
+    }
+}
+
+impl Agent for Flaky {
+    fn send(&mut self, text: &str) -> Result<(), Failure> {
+        if text == "refuse" {
+            return Err(Failure::internal("No answer in time."));
+        }
+        (self.events)(AgentEvent::TurnStarted);
+        if text == "third model" {
+            (self.events)(AgentEvent::Status(Status {
+                model: Some("third".into()),
+                ..Status::default()
+            }));
+        }
+        if let Some(said) = text.strip_prefix("report ") {
+            self.report(said);
+            return Ok(());
+        }
+        if let Some(key) = text.strip_prefix("aside ") {
+            (self.events)(AgentEvent::PromptRequested(PromptAsk {
+                key: key.into(),
+                kind: PromptKind::Question,
+                title: "When you have a moment".into(),
+                detail: None,
+                command: None,
+                options: vec![Choice {
+                    id: "0".into(),
+                    label: "Yes".into(),
+                    description: None,
+                }],
+                multi: false,
+                blocking: false,
+            }));
+            (self.events)(AgentEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+            });
+            return Ok(());
+        }
+        if text == "another model" {
+            (self.events)(AgentEvent::Status(Status {
+                model: Some("rerouted".into()),
+                ..Status::default()
+            }));
+        }
+        if text == "half an answer" {
+            (self.events)(AgentEvent::ItemStarted(ItemStart {
+                key: "a".into(),
+                kind: ItemKind::Text,
+                headline: "Answer".into(),
+                tool: None,
+                parent: None,
+                input: None,
+            }));
+            for piece in ["é".repeat(20 * 1024), "half".into()] {
+                (self.events)(AgentEvent::ItemDelta {
+                    key: "a".into(),
+                    text: piece,
+                });
+            }
+            return Ok(());
+        }
+        if text == "vanish" {
+            (self.events)(AgentEvent::Exited);
+            return Ok(());
+        }
+        let (command, options) = match text {
+            "huge command" => ("x".repeat(1100 * 1024), 1),
+            "long command" => ("y".repeat(100 * 1024), 1),
+            _ => ("short".into(), 100),
+        };
+        (self.events)(AgentEvent::PromptRequested(PromptAsk {
+            key: "p".into(),
+            kind: PromptKind::Permission,
+            title: "Run a command".into(),
+            detail: None,
+            command: Some(command),
+            options: (0..options)
+                .map(|number| Choice {
+                    id: number.to_string(),
+                    label: "Yes".into(),
+                    description: None,
+                })
+                .collect(),
+            multi: false,
+            blocking: true,
+        }));
+        Ok(())
+    }
+    fn answer(&mut self, key: &str, decision: &Decision) -> Result<(), Failure> {
+        self.answers.lock().unwrap().push(decision.choice.clone());
+        match key {
+            // Taken, with no turn to follow.
+            "quiet" => return Ok(()),
+            "unsure" => return Err(Failure::internal("No answer in time.")),
+            "refused" => return Err(Failure::invalid("Not that.")),
+            "slow" => {
+                let events = Arc::clone(&self.events);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(400));
+                    events(AgentEvent::TurnStarted);
+                    events(AgentEvent::TurnCompleted {
+                        status: TurnStatus::Completed,
+                    });
+                });
+                return Ok(());
+            }
+            _ => {}
+        }
+        (self.events)(if self.broken.load(Ordering::SeqCst) {
+            AgentEvent::Exited
+        } else {
+            AgentEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+            }
+        });
+        Ok(())
+    }
+    fn interrupt(&mut self) -> Result<(), Failure> {
+        (self.events)(AgentEvent::ItemDelta {
+            key: "a".into(),
+            text: " more".into(),
+        });
+        Ok(())
+    }
+    fn set_model(&mut self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn set_reasoning(&mut self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn set_permissions(&mut self, _: Permissions) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+fn flaky(probe: Duration) -> (Server, Arc<Mutex<Vec<Option<String>>>>) {
+    let answers = Arc::<Mutex<Vec<Option<String>>>>::default();
+    let kept = Arc::clone(&answers);
+    let server = Server::with(move |config| {
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: Arc::default(),
+            answers: kept,
+            probe,
+        })];
+    });
+    (server, answers)
+}
+
+fn create_flaky(client: &mut Client, folder: &str) -> String {
+    let result = client.ok(
+        kind::CREATE,
+        json!({"agent": "flaky", "baseFolder": folder, "folder": folder}),
+    );
+    result["summary"]["id"].as_str().unwrap().into()
+}
+
+fn last_delivery(log: &[Value]) -> Value {
+    of_type(log, "message.delivery").last().unwrap()["delivery"].clone()
+}
+
+#[test]
+fn a_send_that_may_have_arrived_is_uncertain() {
+    let (server, _) = flaky(Duration::ZERO);
+    let mut client = server.client("Studio Mac", "mac");
+    for text in ["refuse", "vanish"] {
+        let conversation = create_flaky(&mut client, &server.project());
+        let mut log = client.subscribe(&conversation);
+        client.send(&conversation, text);
+        client.until(&mut log, |event| {
+            event["type"] == "message.delivery" && event["delivery"] == "uncertain"
+        });
+        assert_eq!(last_delivery(&log), "uncertain", "{text}");
+    }
+}
+
+#[test]
+fn a_request_too_large_to_show_is_declined_whole() {
+    let (server, answers) = flaky(Duration::ZERO);
+    let mut client = server.client("Studio Mac", "mac");
+    for text in ["huge command", "too many answers"] {
+        let conversation = create_flaky(&mut client, &server.project());
+        let mut log = client.subscribe(&conversation);
+        client.send(&conversation, text);
+        client.until(&mut log, your_move);
+        assert!(of_type(&log, "prompt.requested").is_empty(), "{text}");
+        assert_eq!(of_type(&log, "error").len(), 1);
+    }
+    assert_eq!(
+        *answers.lock().unwrap(),
+        [Some("deny".into()), Some("deny".into())]
+    );
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "long command");
+    let prompt = client.until(&mut log, |event| event["type"] == "prompt.requested");
+    assert_eq!(prompt["command"].as_str().unwrap().len(), 100 * 1024);
+}
+
+#[test]
+fn a_slow_probe_does_not_hold_up_the_hello() {
+    let (server, _) = flaky(Duration::from_secs(6));
+    let started = Instant::now();
+    server.client("Studio Mac", "mac");
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+/// Makes the log refuse writes, as a full disk would.
+fn refuse_writes(server: &Server, table_and_event: &str) -> rusqlite::Connection {
+    let database = rusqlite::Connection::open(server.path("state/conversations.sqlite")).unwrap();
+    database
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE {table_and_event}
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+    database
+}
+
+fn allow_writes(database: &rusqlite::Connection) {
+    database.execute_batch("DROP TRIGGER refuse").unwrap();
+}
+
+#[test]
+fn an_acceptance_is_stored_whole_or_not_at_all() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let create = json!({"id": "c", "agent": "scripted", "baseFolder": folder, "folder": folder});
+    for boundary in [
+        "INSERT ON conversations",
+        "INSERT ON events",
+        "INSERT ON accepted_requests",
+    ] {
+        let database = refuse_writes(&server, boundary);
+        assert_eq!(client.error(kind::CREATE, create.clone()).0, "internal");
+        allow_writes(&database);
+        let list = client.ok(kind::LIST, json!({}));
+        assert_eq!(list["conversations"], json!([]), "{boundary}");
+    }
+    let conversation = client.ok(kind::CREATE, create)["summary"]["id"].clone();
+    let conversation = conversation.as_str().unwrap();
+    let send = json!({"id": "s", "conversation": conversation, "text": "see https://a.test/x"});
+    for boundary in [
+        "INSERT ON messages",
+        "INSERT ON events",
+        "INSERT ON artifact_keys",
+        "INSERT ON conversations",
+        "INSERT ON accepted_requests",
+    ] {
+        let database = refuse_writes(&server, boundary);
+        assert_eq!(
+            client.error(kind::SEND, send.clone()).0,
+            "internal",
+            "{boundary}"
+        );
+        allow_writes(&database);
+        let log = client.subscribe(conversation);
+        assert!(of_type(&log, "message.user").is_empty(), "{boundary}");
+        client.ok(kind::UNSUBSCRIBE, json!({"conversation": conversation}));
+    }
+    let mut log = client.subscribe(conversation);
+    client.ok(kind::SEND, send);
+    client.until(&mut log, your_move);
+    assert_eq!(of_type(&log, "message.user").len(), 1);
+    assert_eq!(of_type(&log, "turn.started").len(), 1);
+}
+
+#[test]
+fn nothing_is_sent_until_the_log_says_it_is_being_sent() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    let sending = r#"INSERT ON events WHEN NEW.body LIKE '%"delivery":"sending"%'"#;
+    let database = refuse_writes(&server, sending);
+    client.send(&conversation, "hold on");
+    thread::sleep(Duration::from_millis(600));
+    client.ok(kind::LIST, json!({}));
+    assert!(server.started.lock().unwrap().len() == 1);
+    let stored = client.ok(
+        kind::HISTORY,
+        json!({"conversation": conversation, "before": 1000, "limit": 256}),
+    );
+    let stored = stored["events"].to_string();
+    assert!(!stored.contains("turn.started") && !stored.contains("sending"));
+    allow_writes(&database);
+    client.until(&mut log, your_move);
+    assert_eq!(of_type(&log, "turn.started").len(), 1);
+    assert_eq!(last_delivery(&log), "delivered");
+}
+
+#[test]
+fn archive_reports_a_log_it_cannot_write() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    client.send(&conversation, "slow");
+    client.send(&conversation, "queued");
+    let database = refuse_writes(
+        &server,
+        r#"INSERT ON events WHEN NEW.body LIKE '%"delivery":"undelivered"%'"#,
+    );
+    let archive = json!({"conversation": conversation});
+    assert_eq!(client.error(kind::ARCHIVE, archive.clone()).0, "internal");
+    allow_writes(&database);
+    client.ok(kind::ARCHIVE, archive);
+}
+
+#[test]
+fn a_request_id_means_one_request_from_one_client() {
+    let server = Server::start();
+    let mut mac = server.client("Studio Mac", "mac");
+    let mut phone = server.client("iPhone", "iphone");
+    let conversation = mac.create(&server.project());
+    let other = mac.create(&server.project());
+    let send = json!({"id": "same", "conversation": conversation, "text": "one"});
+    let first = mac.ok(kind::SEND, send.clone());
+    for reuse in [
+        json!({"id": "same", "conversation": conversation, "text": "two"}),
+        json!({"id": "same", "conversation": other, "text": "one"}),
+    ] {
+        assert_eq!(mac.error(kind::SEND, reuse).0, "invalid");
+    }
+    // Another client's ids are its own.
+    assert_ne!(phone.ok(kind::SEND, send), first);
+}
+
+#[test]
+fn a_turn_the_summary_never_heard_of_is_still_closed_at_start() {
+    let mut server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    server.halt();
+    let store = Store::open(&server.path("state")).unwrap();
+    let event: Event =
+        serde_json::from_value(json!({"type": "turn.started", "turn": "t"})).unwrap();
+    store.append(&conversation, &event).unwrap();
+    drop(store);
+    server.run(|_| {});
+    let mut client = server.client("Studio Mac", "mac");
+    let log = client.subscribe(&conversation);
+    assert_eq!(of_type(&log, "turn.completed")[0]["status"], "failed");
+}
+
+#[test]
+fn a_conversation_with_nothing_to_do_gives_up_its_thread() {
+    let server = Server::with(|config| {
+        config.idle_timeout = Duration::from_millis(100);
+        config.actor_linger = Duration::from_millis(100);
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "hello");
+    client.until(&mut log, your_move);
+    let host = server.host.as_ref().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.actor_count() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(host.actor_count(), 0);
+    client.send(&conversation, "again");
+    turns_completed(&mut client, &mut log, 2);
+}
+
+#[test]
+fn an_answer_must_fit_the_question() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "ask question");
+    let question = client.until(&mut log, |event| event["type"] == "prompt.requested");
+    for decision in [
+        json!({"choices": ["red", "green"]}),
+        json!({"choices": ["red", "red"]}),
+        json!({"choices": [], "text": "  "}),
+        json!({"choices": []}),
+    ] {
+        let answer = json!({
+            "conversation": conversation,
+            "prompt": question["prompt"],
+            "decision": decision,
+        });
+        assert_eq!(
+            client.error(kind::ANSWER, answer).0,
+            "invalid",
+            "{decision}"
+        );
+    }
+}
+
+#[test]
+fn git_is_not_asked_again_for_every_figure() {
+    let calls = tempfile::tempdir().unwrap();
+    let log_file = calls.path().join("calls");
+    let git = calls.path().join("git");
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> {}\nexec /usr/bin/git \"$@\"\n",
+        log_file.display()
+    );
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", calls.path().display());
+    let server = Server::with(move |config| {
+        config.environment.insert("PATH".into(), path);
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "hello");
+    client.until(&mut log, your_move);
+    client.send(&conversation, "again");
+    turns_completed(&mut client, &mut log, 2);
+    // Git is asked after the turn is logged.
+    thread::sleep(Duration::from_millis(500));
+    let calls = std::fs::read_to_string(log_file).unwrap();
+    // The first figures and the end of each turn, not every figure.
+    assert_eq!(calls.matches("rev-parse").count(), 3, "{calls}");
+}
+
+#[test]
+fn a_list_too_long_to_send_keeps_the_conversations_in_use() {
+    let mut server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    server.halt();
+    let store = Store::open(&server.path("state")).unwrap();
+    let mut record = store.record(&conversation).unwrap();
+    record.summary.updated_at = "2000-01-01T00:00:00Z".into();
+    store.save(&record).unwrap();
+    record.summary.archived = true;
+    record.summary.title = "t".repeat(100 * 1024);
+    for number in 0..12 {
+        record.summary.id = format!("old-{number}");
+        record.summary.updated_at = "2020-01-01T00:00:00Z".into();
+        store.save(&record).unwrap();
+    }
+    drop(store);
+    server.run(|_| {});
+    let mut client = server.client("Studio Mac", "mac");
+    let list = client.ok(kind::LIST, json!({}));
+    assert_eq!(list["truncated"], true);
+    assert!(list["conversations"].as_array().unwrap().len() < 13);
+    assert_eq!(list["conversations"][0]["id"], conversation.as_str());
+}
+
+#[test]
+fn slow_requests_are_refused_once_too_many_are_running() {
+    let server = Server::with(|config| config.max_background_per_client = 2);
+    script(&server, "sleep 1; echo '{}'");
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let ids: Vec<_> = (0..3)
+        .map(|_| client.post(kind::OPTIONS, json!({"baseFolder": folder})))
+        .collect();
+    let (frame, body) = client.reply(&ids[2]);
+    assert_eq!((frame, body["code"].as_str()), (kind::ERROR, Some("busy")));
+    for id in &ids[..2] {
+        assert_eq!(client.reply(id).0, kind::OK);
+    }
+}
+
+#[test]
+fn a_reference_becomes_the_pull_request_it_turns_out_to_be() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "look at o/r#7");
+    client.until(&mut log, your_move);
+    client.send(
+        &conversation,
+        "https://github.com/o/r/pull/7/files and https://github.com/O/R/pull/7#top",
+    );
+    turns_completed(&mut client, &mut log, 2);
+    let artifacts = of_type(&log, "artifact.added");
+    assert_eq!(artifacts.len(), 2);
+    assert_eq!(artifacts[0]["artifact"], artifacts[1]["artifact"]);
+    assert_eq!(artifacts[1]["kind"], "pullRequest");
+}
+
+#[test]
+fn links_in_thinking_are_collected() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "ponder");
+    client.until(&mut log, your_move);
+    assert_eq!(
+        of_type(&log, "artifact.added")[0]["url"],
+        "https://example.com/thought"
+    );
+}
+
+#[test]
+fn folders_shows_hidden_ones_on_request_and_reads_no_large_git_file() {
+    let server = Server::start();
+    let root = server.path("workspace");
+    std::fs::create_dir_all(root.join(".config")).unwrap();
+    std::fs::create_dir_all(root.join("big/.git")).unwrap();
+    let head = format!("ref: refs/heads/{}", "x".repeat(8192));
+    std::fs::write(root.join("big/.git/HEAD"), head).unwrap();
+    let mut client = server.client("Studio Mac", "mac");
+    let listing = client.ok(kind::FOLDERS, json!({"path": root}));
+    assert_eq!(
+        listing["entries"],
+        json!([{"name": "big", "isRepository": true}])
+    );
+    let listing = client.ok(kind::FOLDERS, json!({"path": root, "filter": ".c"}));
+    assert_eq!(listing["entries"][0]["name"], ".config");
+}
+
+#[test]
+fn replies_read_out_of_order_are_still_found() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let first = client.post(kind::LIST, json!({}));
+    let second = client.post(kind::LIST, json!({}));
+    assert_eq!(client.reply(&second).0, kind::OK);
+    assert_eq!(client.reply(&first).0, kind::OK);
+}
+
+#[test]
+fn joining_mid_answer_gets_the_answer_so_far() {
+    let (server, _) = flaky(Duration::ZERO);
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "half an answer");
+    client.until(&mut log, |event| event["text"] == "half");
+
+    let mut late = server.client("iPhone", "iphone");
+    late.subscribe(&conversation);
+    let mut answer = String::new();
+    client.ok(kind::INTERRUPT, json!({"conversation": conversation}));
+    while !answer.ends_with(" more") {
+        let delta = late.next_event()["event"].clone();
+        if delta["type"] != "item.delta" {
+            continue;
+        }
+        assert_eq!(delta["offset"], answer.len(), "no gap and no repeat");
+        answer.push_str(delta["text"].as_str().unwrap());
+    }
+    assert_eq!(answer, format!("{}half more", "é".repeat(20 * 1024)));
+}
+
+#[test]
+fn a_question_nobody_waits_on_outlives_its_turn() {
+    let mut server = Server::with(|config| config.idle_timeout = Duration::from_millis(100));
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "ask later");
+    client.until(&mut log, your_move);
+    thread::sleep(Duration::from_millis(400));
+    let prompt = of_type(&log, "prompt.requested")[0]["prompt"].clone();
+    client.ok(
+        kind::ANSWER,
+        json!({"conversation": conversation, "prompt": prompt, "decision": {"choices": ["large"]}}),
+    );
+    turns_completed(&mut client, &mut log, 2);
+    assert_eq!(of_type(&log, "prompt.resolved")[0]["outcome"], "answered");
+
+    // One left open when the server restarts is cleared, without calling anything interrupted.
+    client.send(&conversation, "ask later");
+    turns_completed(&mut client, &mut log, 3);
+    server.halt();
+    server.run(|_| {});
+    let mut client = server.client("Studio Mac", "mac");
+    let log = client.subscribe(&conversation);
+    assert_eq!(of_type(&log, "prompt.resolved")[1]["outcome"], "cleared");
+    assert!(of_type(&log, "error").is_empty());
+}
+
+#[test]
+fn archiving_clears_a_question_nobody_waited_on() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "ask later");
+    client.until(&mut log, your_move);
+    client.ok(kind::ARCHIVE, json!({"conversation": conversation}));
+    client.until(&mut log, |event| event["type"] == "prompt.resolved");
+}
+
+#[test]
+fn the_profile_the_setup_script_chose_is_shown() {
+    let server = Server::start();
+    let folder = server.project();
+    script(
+        &server,
+        &format!(r#"echo '{{"folder": "{folder}", "profile": "work"}}'"#),
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&folder);
+    client.send(&conversation, "hello");
+    let list = client.ok(kind::LIST, json!({}));
+    assert_eq!(list["conversations"][0]["profile"], "work");
+}
+
+#[test]
+fn options_describe_the_agent_asked_about() {
+    let server = Server::with(|config| {
+        config.agents.push(Arc::new(FlakyFactory {
+            broken: Arc::default(),
+            answers: Arc::default(),
+            probe: Duration::ZERO,
+        }));
+    });
+    script(
+        &server,
+        r#"echo '{"defaults": {"agent": "scripted", "worktree": true, "model": "s"}, "models": [{"id": "s", "label": "S"}], "profiles": [{"id": "p", "label": "P"}]}'"#,
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let options = client.ok(
+        kind::OPTIONS,
+        json!({"agent": "flaky", "baseFolder": folder}),
+    );
+    assert_eq!(options["defaults"]["agent"], "flaky");
+    assert_eq!(options["models"][0]["id"], "flaky-model");
+    assert_eq!(options["profiles"], json!([]));
+    assert_eq!(options["defaults"]["worktree"], true);
+    assert_eq!(options["defaults"]["model"], Value::Null);
+    let options = client.ok(kind::OPTIONS, json!({"baseFolder": folder}));
+    assert_eq!(options["defaults"]["agent"], "scripted");
+    assert_eq!(options["models"][0]["id"], "s");
+}
+
+#[test]
+fn a_replaced_server_leaves_once_nothing_is_running() {
+    let server = Server::with(|config| {
+        config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
+        // Staying for unarchived conversations is the other rule; this one ignores it.
+        config.retire_interval = Duration::from_millis(100);
+        config.build_line = Some(b"/old 1 1\n".to_vec());
+    });
+    let build = server.path("conversations.build");
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    let running = |server: &Server| {
+        thread::sleep(Duration::from_millis(400));
+        !server.thread.as_ref().unwrap().is_finished()
+    };
+    // No file, then our own build, are both reasons to stay.
+    assert!(running(&server));
+    std::fs::write(&build, b"/old 1 1\n").unwrap();
+    assert!(running(&server));
+    // What a reader can see while the file is being written is not another build.
+    for unfinished in [&b""[..], b"/new 2 2", b"/new 2\n", b"/new\n"] {
+        std::fs::write(&build, unfinished).unwrap();
+        assert!(running(&server), "{unfinished:?}");
+    }
+
+    client.send(&conversation, "ask permission");
+    let prompt = client.until(&mut log, |event| event["type"] == "prompt.requested");
+    std::fs::write(&build, b"/new 2 2\n").unwrap();
+    assert!(running(&server), "a turn and a question are open");
+    client.ok(
+        kind::ANSWER,
+        json!({"conversation": conversation, "prompt": prompt["prompt"], "decision": {"choice": "allow"}}),
+    );
+    // The client is still connected and the conversation unarchived.
+    assert!(!running(&server));
+}
+
+type Answers = Arc<Mutex<Vec<Option<String>>>>;
+
+fn breakable() -> (Server, Arc<AtomicBool>, Answers) {
+    let broken = Arc::new(AtomicBool::new(false));
+    let answers = Arc::<Mutex<Vec<Option<String>>>>::default();
+    let (factory_broken, kept) = (Arc::clone(&broken), Arc::clone(&answers));
+    let server = Server::with(move |config| {
+        config.retry_after = Duration::from_millis(100);
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: factory_broken,
+            answers: kept,
+            probe: Duration::ZERO,
+        })];
+    });
+    (server, broken, answers)
+}
+
+/// A conversation whose turn is held open by a question, and the question.
+fn asking(client: &mut Client, folder: &str) -> (String, Vec<Value>, Value) {
+    let conversation = create_flaky(client, folder);
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "long command");
+    let prompt = client.until(&mut log, |event| event["type"] == "prompt.requested");
+    (conversation, log, prompt["prompt"].clone())
+}
+
+fn allow(conversation: &str, prompt: &Value) -> Value {
+    json!({"conversation": conversation, "prompt": prompt, "decision": {"choice": "allow"}})
+}
+
+fn deliveries<'a>(log: &'a [Value], delivery: &str) -> Vec<&'a Value> {
+    of_type(log, "message.delivery")
+        .into_iter()
+        .filter(|event| event["delivery"] == delivery)
+        .collect()
+}
+
+fn read_until(client: &mut Client, log: &mut Vec<Value>, done: impl Fn(&[Value]) -> bool) {
+    while !done(log) {
+        log.push(client.next_event());
+    }
+}
+
+#[test]
+fn an_answer_the_log_cannot_take_is_not_given() {
+    let (server, _, answers) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    let (conversation, mut log, prompt) = asking(&mut client, &server.project());
+    let mut answer = allow(&conversation, &prompt);
+    answer["id"] = json!("a");
+    let database = refuse_writes(&server, "INSERT ON accepted_requests");
+    assert_eq!(client.error(kind::ANSWER, answer.clone()).0, "internal");
+    assert!(answers.lock().unwrap().is_empty());
+    allow_writes(&database);
+
+    // Once the agent has it, the outcome is written however long that takes.
+    let database = refuse_writes(
+        &server,
+        r#"INSERT ON events WHEN NEW.body LIKE '%prompt.resolved%'"#,
+    );
+    client.ok(kind::ANSWER, answer.clone());
+    client.ok(kind::ANSWER, answer.clone());
+    assert_eq!(answers.lock().unwrap().len(), 1);
+    thread::sleep(Duration::from_millis(300));
+    allow_writes(&database);
+    client.until(&mut log, |event| event["type"] == "prompt.resolved");
+}
+
+#[test]
+fn outcomes_the_log_refused_are_written_later() {
+    let (server, _, _) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    for refused in [
+        r#"INSERT ON events WHEN NEW.body LIKE '%"delivery":"delivered"%'"#,
+        r#"INSERT ON events WHEN NEW.body LIKE '%"waitingFor":"message"%'"#,
+    ] {
+        let (conversation, mut log, prompt) = asking(&mut client, &server.project());
+        let database = refuse_writes(&server, refused);
+        client.ok(kind::ANSWER, allow(&conversation, &prompt));
+        thread::sleep(Duration::from_millis(400));
+        allow_writes(&database);
+        client.until(&mut log, your_move);
+        read_until(&mut client, &mut log, |log| {
+            !deliveries(log, "delivered").is_empty()
+        });
+    }
+}
+
+#[test]
+fn everything_queued_behind_a_failure_is_settled() {
+    let (server, broken, _) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    for (text, outcome, breaks) in [
+        ("refuse", "uncertain", false),
+        ("hello", "undelivered", true),
+    ] {
+        broken.store(false, Ordering::SeqCst);
+        let (conversation, mut log, prompt) = asking(&mut client, &server.project());
+        for _ in 0..3 {
+            client.send(&conversation, text);
+        }
+        broken.store(breaks, Ordering::SeqCst);
+        client.ok(kind::ANSWER, allow(&conversation, &prompt));
+        read_until(&mut client, &mut log, |log| {
+            deliveries(log, outcome).len() >= 3
+        });
+    }
+}
+
+#[test]
+fn a_reused_id_never_reaches_a_second_script() {
+    let server = Server::start();
+    let folder = server.project();
+    let runs = server.path("runs");
+    script(
+        &server,
+        &format!(
+            r#"echo run >> {}; sleep 1; echo '{{"folder": "{folder}"}}'"#,
+            runs.display()
+        ),
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    let first = client.create(&folder);
+    let second = client.create(&folder);
+    for conversation in [&first, &second] {
+        client.post(
+            kind::SEND,
+            json!({"id": "same", "conversation": conversation, "text": "hi"}),
+        );
+    }
+    let outcomes = [client.reply("same"), client.reply("same")];
+    assert_eq!(outcomes.iter().filter(|(f, _)| *f == kind::OK).count(), 1);
+    assert_eq!(std::fs::read_to_string(runs).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn setup_scripts_count_against_the_background_limit() {
+    let server = Server::with(|config| config.max_background_per_client = 1);
+    let folder = server.project();
+    script(
+        &server,
+        &format!(r#"sleep 1; echo '{{"folder": "{folder}"}}'"#),
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    let conversations = [client.create(&folder), client.create(&folder)];
+    thread::sleep(Duration::from_millis(100));
+    let ids = conversations.map(|conversation| {
+        client.post(
+            kind::SEND,
+            json!({"conversation": conversation, "text": "hi"}),
+        )
+    });
+    // Either conversation may reach the one place first.
+    let outcomes = ids.map(|id| client.reply(&id));
+    assert_eq!(outcomes.iter().filter(|(f, _)| *f == kind::OK).count(), 1);
+    assert!(outcomes.iter().any(|(_, body)| body["code"] == "busy"));
+}
+
+#[test]
+fn a_setup_that_is_gone_or_not_stored_refuses_the_send() {
+    let server = Server::start();
+    let folder = server.project();
+    let runs = server.path("runs");
+    let setup = format!(
+        r#"echo run >> {}; echo '{{"folder": "{folder}"}}'"#,
+        runs.display()
+    );
+    script(&server, &setup);
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&folder);
+    let send = json!({"conversation": conversation, "text": "hi"});
+
+    std::fs::remove_file(server.path("state/setup-script")).unwrap();
+    assert_eq!(client.error(kind::SEND, send.clone()).0, "invalid");
+
+    script(&server, &setup);
+    let database = refuse_writes(&server, "INSERT ON conversations");
+    assert_eq!(client.error(kind::SEND, send.clone()).0, "internal");
+    allow_writes(&database);
+    client.ok(kind::SEND, send);
+    // The second try ran the script again, as nothing of the first was kept.
+    assert_eq!(std::fs::read_to_string(runs).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn a_failed_archive_leaves_the_turn_and_the_queue_alone() {
+    let server = Server::with(|config| config.actor_linger = Duration::from_millis(100));
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "ask permission");
+    client.until(&mut log, |event| event["type"] == "prompt.requested");
+    client.send(&conversation, "queued");
+    let database = refuse_writes(
+        &server,
+        r#"INSERT ON events WHEN NEW.body LIKE '%"delivery":"undelivered"%'"#,
+    );
+    let archive = json!({"conversation": conversation});
+    assert_eq!(client.error(kind::ARCHIVE, archive.clone()).0, "internal");
+    thread::sleep(Duration::from_millis(300));
+    let log = client.subscribe(&conversation);
+    assert!(of_type(&log, "turn.completed").is_empty());
+    assert_eq!(deliveries(&log, "sending").len(), 1);
+    allow_writes(&database);
+    client.ok(kind::ARCHIVE, archive);
+}
+
+#[test]
+fn archiving_while_waiting_to_retry_lets_the_actor_go() {
+    let server = Server::with(|config| {
+        config.actor_linger = Duration::from_millis(100);
+        config.retry_after = Duration::from_millis(100);
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let _database = refuse_writes(
+        &server,
+        r#"INSERT ON events WHEN NEW.body LIKE '%"delivery":"sending"%'"#,
+    );
+    client.send(&conversation, "stuck");
+    thread::sleep(Duration::from_millis(50));
+    client.ok(kind::ARCHIVE, json!({"conversation": conversation}));
+    let host = server.host.as_ref().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.actor_count() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(host.actor_count(), 0);
+}
+
+#[test]
+fn an_idle_conversation_takes_only_settings_the_agent_offers() {
+    let server = Server::with(|config| config.idle_timeout = Duration::from_millis(100));
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    thread::sleep(Duration::from_millis(500));
+    let set = |reasoning: &str| json!({"conversation": conversation, "reasoning": reasoning});
+    assert_eq!(
+        client.error(kind::SET_REASONING, set("enormous")).0,
+        "invalid"
+    );
+    client.ok(kind::SET_REASONING, set("high"));
+}
+
+#[test]
+fn the_model_the_agent_reports_is_the_one_shown() {
+    let (server, _, _) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let created = client.ok(
+        kind::CREATE,
+        json!({"agent": "flaky", "model": "flaky-model", "baseFolder": folder, "folder": folder}),
+    );
+    let conversation = created["summary"]["id"].as_str().unwrap();
+    let mut log = client.subscribe(conversation);
+    client.send(conversation, "another model");
+    client.until(&mut log, |event| {
+        event["type"] == "status.changed" && event["status"]["model"] == "rerouted"
+    });
+}
+
+/// A conversation between turns with a question nobody waited on, and that question's answer.
+fn aside(client: &mut Client, server: &Server, key: &str) -> (String, Vec<Value>, Value) {
+    let conversation = create_flaky(client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, &format!("aside {key}"));
+    client.until(&mut log, your_move);
+    let prompt = of_type(&log, "prompt.requested")[0]["prompt"].clone();
+    let answer = json!({
+        "id": format!("answer-{key}"),
+        "conversation": conversation,
+        "prompt": prompt,
+        "decision": {"choices": ["0"]},
+    });
+    (conversation, log, answer)
+}
+
+#[test]
+fn a_message_after_an_answer_waits_for_the_turn_only_so_long() {
+    let (server, _, _) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    // The turn the answer starts is announced first, then the message goes.
+    let (conversation, mut log, answer) = aside(&mut client, &server, "slow");
+    client.ok(kind::ANSWER, answer);
+    client.send(&conversation, "half an answer");
+    read_until(&mut client, &mut log, |log| {
+        deliveries(log, "sending").len() == 2
+    });
+    assert_eq!(of_type(&log, "turn.completed").len(), 2);
+}
+
+#[test]
+fn an_answer_that_starts_nothing_does_not_strand_the_conversation() {
+    let server = Server::with(|config| {
+        config.turn_start_grace = Duration::from_millis(200);
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: Arc::default(),
+            answers: Arc::default(),
+            probe: Duration::ZERO,
+        })];
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let (conversation, mut log, answer) = aside(&mut client, &server, "quiet");
+    client.ok(kind::ANSWER, answer);
+    client.send(&conversation, "half an answer");
+    read_until(&mut client, &mut log, |log| {
+        deliveries(log, "sending").len() == 2
+    });
+}
+
+#[test]
+fn a_new_build_waits_for_the_turn_an_answer_may_start() {
+    let server = Server::with(|config| {
+        config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
+        config.retire_interval = Duration::from_millis(50);
+        config.turn_start_grace = Duration::from_millis(1500);
+        config.build_line = Some(b"/old 1 1\n".to_vec());
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: Arc::default(),
+            answers: Arc::default(),
+            probe: Duration::ZERO,
+        })];
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let (_, _, answer) = aside(&mut client, &server, "quiet");
+    client.ok(kind::ANSWER, answer);
+    std::fs::write(server.path("conversations.build"), b"/new 2 2\n").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(!server.thread.as_ref().unwrap().is_finished());
+    thread::sleep(Duration::from_millis(1700));
+    assert!(server.thread.as_ref().unwrap().is_finished());
+}
+
+#[test]
+fn an_answer_with_an_unknown_outcome_is_not_offered_again() {
+    let (server, _, answers) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    let (_, mut log, answer) = aside(&mut client, &server, "unsure");
+    assert_eq!(client.error(kind::ANSWER, answer.clone()).0, "resolved");
+    client.until(&mut log, |event| {
+        event["type"] == "prompt.resolved" && event["outcome"] == "cleared"
+    });
+    assert_eq!(client.error(kind::ANSWER, answer.clone()).0, "resolved");
+    let mut again = answer;
+    again["id"] = json!("another");
+    assert_eq!(client.error(kind::ANSWER, again).0, "resolved");
+    assert_eq!(answers.lock().unwrap().len(), 1);
+
+    // A refusal is certain, so the question stays.
+    let (_, _, answer) = aside(&mut client, &server, "refused");
+    assert_eq!(client.error(kind::ANSWER, answer.clone()).0, "invalid");
+    assert_eq!(client.error(kind::ANSWER, answer).0, "invalid");
+    assert_eq!(answers.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_crash_before_the_result_is_stored_is_not_replayed_as_success() {
+    let (mut server, _, _) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    let (_, _, answer) = aside(&mut client, &server, "quiet");
+    let database = refuse_writes(&server, "UPDATE ON accepted_requests");
+    client.ok(kind::ANSWER, answer.clone());
+    server.halt();
+    allow_writes(&database);
+    server.run(|config| {
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: Arc::default(),
+            answers: Arc::default(),
+            probe: Duration::ZERO,
+        })];
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    assert_eq!(client.error(kind::ANSWER, answer).0, "resolved");
+}
+
+#[test]
+fn a_worktree_is_never_dropped_for_want_of_a_script() {
+    let server = Server::start();
+    let folder = server.project();
+    script(&server, r#"echo '{"defaults": {"worktree": true}}'"#);
+    let mut client = server.client("Studio Mac", "mac");
+    let options = client.ok(kind::OPTIONS, json!({"baseFolder": folder}));
+    assert_eq!(options["defaults"]["worktree"], true);
+    std::fs::remove_file(server.path("state/setup-script")).unwrap();
+    let create = json!({
+        "agent": "scripted", "baseFolder": folder, "folder": folder, "worktree": true,
+    });
+    assert_eq!(client.error(kind::CREATE, create).0, "invalid");
+    assert!(server.started.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_model_the_agent_still_repeats_does_not_undo_the_choice() {
+    let (server, _, _) = breakable();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    let shown =
+        |log: &[Value]| of_type(log, "status.changed").last().unwrap()["status"]["model"].clone();
+    client.send(&conversation, "another model");
+    client.until(&mut log, your_move);
+    assert_eq!(shown(&log), "rerouted");
+    client.ok(
+        kind::SET_MODEL,
+        json!({"conversation": conversation, "model": "flaky-model"}),
+    );
+    client.send(&conversation, "another model");
+    turns_completed(&mut client, &mut log, 2);
+    assert_eq!(shown(&log), "flaky-model");
+    client.send(&conversation, "third model");
+    client.until(&mut log, |event| event["status"]["model"] == "third");
+}
+
+#[test]
+fn a_permissions_default_is_only_ever_the_scripts() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let ask = |client: &mut Client, agent: Option<&str>| {
+        let mut request = json!({"baseFolder": folder});
+        if let Some(agent) = agent {
+            request["agent"] = json!(agent);
+        }
+        client.ok(kind::OPTIONS, request)["defaults"].clone()
+    };
+    assert_eq!(ask(&mut client, None).get("permissions"), None);
+
+    script(&server, r#"echo '{"defaults": {"worktree": true}}'"#);
+    assert_eq!(ask(&mut client, None).get("permissions"), None);
+    script(&server, r#"echo '{"defaults": {"agent": "codex"}}'"#);
+    assert_eq!(ask(&mut client, Some("scripted")).get("permissions"), None);
+
+    script(&server, r#"echo '{"defaults": {"permissions": "ask"}}'"#);
+    assert_eq!(ask(&mut client, None)["permissions"], "ask");
+    script(
+        &server,
+        r#"echo '{"defaults": {"agent": "codex", "permissions": "ask"}}'"#,
+    );
+    assert_eq!(ask(&mut client, Some("scripted"))["permissions"], "ask");
+}
+
+#[test]
+fn a_setup_script_that_cannot_run_is_named() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let folder = server.project();
+    let setting = server.path("state/setup-script");
+    let mut failure = |path: &Path| {
+        std::fs::write(&setting, format!("{}\n", path.display())).unwrap();
+        client.error(kind::OPTIONS, json!({"baseFolder": folder}))
+    };
+    let missing = server.path("no-such-script");
+    let message = format!("The setup script {} does not exist.", missing.display());
+    assert_eq!(failure(&missing), ("invalid".into(), message));
+
+    let plain = server.path("plain");
+    std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+    let message = format!("The setup script {} is not executable.", plain.display());
+    assert_eq!(failure(&plain), ("invalid".into(), message));
+
+    let (_, message) = failure(&server.path("state"));
+    assert!(message.contains(&server.path("state").display().to_string()));
+    assert!(!message.contains("os error"), "{message}");
+}
+
+#[test]
+fn the_starting_folder_outlives_a_move_to_a_worktree() {
+    let mut server = Server::start();
+    let base = server.project();
+    let project = server.path("project/app");
+    let worktree = server.path("worktree");
+    for folder in [&project, &worktree] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    script(
+        &server,
+        &format!(r#"echo '{{"folder": "{}"}}'"#, worktree.display()),
+    );
+    let mut client = server.client("Studio Mac", "mac");
+    client.ok(kind::WATCH_LIST, json!({"on": true}));
+    let created = client.ok(
+        kind::CREATE,
+        json!({"agent": "scripted", "baseFolder": base, "folder": project}),
+    );
+    assert_eq!(created["summary"]["startFolder"], project.to_str().unwrap());
+    let conversation = created["summary"]["id"].as_str().unwrap().to_owned();
+    let mut log = client.subscribe(&conversation);
+    assert_eq!(
+        of_type(&log, "conversation.created")[0]["summary"]["startFolder"],
+        project.to_str().unwrap()
+    );
+    client.send(&conversation, "hello");
+    client.until(&mut log, your_move);
+    let listed = client.ok(kind::LIST, json!({}))["conversations"][0].clone();
+    assert_eq!(listed["folder"], worktree.to_str().unwrap());
+    assert_eq!(listed["startFolder"], project.to_str().unwrap());
+
+    server.halt();
+    let database = rusqlite::Connection::open(server.path("state/conversations.sqlite")).unwrap();
+    database
+        .execute_batch("UPDATE conversations SET summary = json_remove(summary, '$.startFolder')")
+        .unwrap();
+    drop(database);
+    server.run(|_| {});
+    let mut client = server.client("Studio Mac", "mac");
+    let listed = client.ok(kind::LIST, json!({}))["conversations"][0].clone();
+    assert_eq!(listed["startFolder"], base);
+}
+
+#[test]
+fn full_access_is_refused_wherever_the_server_does_not_allow_it() {
+    let server = Server::with(|config| {
+        config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
+    });
+    let marker = server.path("conversations.full-access");
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let refusal = (
+        "disabled".to_owned(),
+        "Full access is turned off on this server.".to_owned(),
+    );
+    let create = json!({
+        "agent": "scripted", "baseFolder": folder, "folder": folder, "permissions": "full",
+    });
+    let offered = |client: &mut Client, agent: &str| {
+        let request = json!({"agent": agent, "baseFolder": folder});
+        client.ok(kind::OPTIONS, request)["permissions"].clone()
+    };
+    let without = json!(["ask", "plan", "skip"]);
+    assert_eq!(offered(&mut client, "scripted"), without);
+    assert_eq!(offered(&mut client, "claude"), without);
+    assert_eq!(client.error(kind::CREATE, create.clone()), refusal);
+    let conversation = client.create(&folder);
+    let set = json!({"conversation": conversation, "permissions": "full"});
+    assert_eq!(client.error(kind::SET_PERMISSIONS, set.clone()), refusal);
+
+    std::fs::write(&marker, "").unwrap();
+    assert_eq!(
+        offered(&mut client, "scripted"),
+        json!(["ask", "plan", "skip", "full"])
+    );
+    for agent in ["claude", "codex"] {
+        let all = json!(["ask", "plan", "skip", "full"]);
+        assert_eq!(offered(&mut client, agent), all);
+    }
+    client.ok(kind::SET_PERMISSIONS, set);
+    let full = client.ok(kind::CREATE, create)["summary"]["id"].clone();
+
+    // Turned off again, a conversation already on it takes no more messages.
+    std::fs::remove_file(&marker).unwrap();
+    let send = json!({"conversation": full, "text": "hi"});
+    assert_eq!(client.error(kind::SEND, send.clone()), refusal);
+    std::fs::write(&marker, "").unwrap();
+    client.ok(kind::SEND, send);
+
+    // A setup script cannot grant it either.
+    std::fs::remove_file(&marker).unwrap();
+    script(
+        &server,
+        &format!(r#"echo '{{"folder": "{folder}", "permissions": "full"}}'"#),
+    );
+    let conversation = client.create(&folder);
+    let send = json!({"conversation": conversation, "text": "hi"});
+    assert_eq!(client.error(kind::SEND, send.clone()), refusal);
+    std::fs::write(&marker, "").unwrap();
+    client.ok(kind::SEND, send);
+}
+
+impl Flaky {
+    /// A turn holding the items `said` lists, each `{tool?, input?, output?, text?}`.
+    fn report(&self, said: &str) {
+        (self.events)(AgentEvent::TurnStarted);
+        let items: Vec<Value> = serde_json::from_str(said).unwrap();
+        for (index, item) in items.into_iter().enumerate() {
+            let key = format!("report-{index}");
+            let text = item["text"].as_str().map(String::from);
+            (self.events)(AgentEvent::ItemStarted(ItemStart {
+                key: key.clone(),
+                kind: if text.is_some() {
+                    ItemKind::Text
+                } else {
+                    ItemKind::Tool
+                },
+                headline: "Reported".into(),
+                tool: item["tool"].as_str().map(String::from),
+                parent: None,
+                input: item.get("input").cloned(),
+            }));
+            (self.events)(AgentEvent::ItemCompleted(ItemEnd {
+                key,
+                status: ItemStatus::Ok,
+                headline: "Reported".into(),
+                input: None,
+                output: item.get("output").cloned(),
+                text,
+            }));
+        }
+        (self.events)(AgentEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+        });
+    }
+}
+
+/// The paths of the file artifacts after one more reported turn.
+fn files_after(client: &mut Client, id: &str, log: &mut Vec<Value>, items: Value) -> Vec<String> {
+    let turns = of_type(log, "turn.completed").len();
+    client.send(id, &format!("report {items}"));
+    turns_completed(client, log, turns + 1);
+    of_type(log, "artifact.added")
+        .into_iter()
+        .filter(|event| event["kind"] == "file")
+        .map(|event| event["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn files_the_agent_points_at_or_makes_are_listed_once() {
+    let (server, ..) = breakable();
+    let project = server.path("project").canonicalize().unwrap();
+    std::fs::create_dir_all(project.join("out")).unwrap();
+    let names = [
+        "a shot.png",
+        "out/report.html",
+        "code.txt",
+        "url.txt",
+        "made.rs",
+        "written.md",
+        "edited.rs",
+        "fenced.txt",
+    ];
+    for name in names {
+        std::fs::write(project.join(name), "").unwrap();
+    }
+    let at = |name: &str| project.join(name).to_str().unwrap().to_owned();
+    let mut client = server.client("Studio Mac", "mac");
+    let id = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&id);
+
+    let answer = format!(
+        "[shot]({shot}) and [report](out/report.html:12), `{code}`,\n\
+         [url](file://{url}) [gone](missing.png) [dir](out) `code.txt` \
+         [web](https://example.com/x)\n```\n[no]({fenced})\n```",
+        shot = at("a shot.png"),
+        code = at("code.txt"),
+        url = at("url.txt").replace("url", "%75rl"),
+        fenced = at("fenced.txt"),
+    );
+    let expected = [
+        at("a shot.png"),
+        at("out/report.html"),
+        at("code.txt"),
+        at("url.txt"),
+    ];
+    let listed = files_after(&mut client, &id, &mut log, json!([{"text": answer}]));
+    assert_eq!(listed, expected);
+    let first = of_type(&log, "artifact.added")
+        .into_iter()
+        .find(|event| event["kind"] == "file")
+        .unwrap();
+    assert_eq!(first["name"], "a shot.png");
+    assert!(first["url"].as_str().unwrap().ends_with("/a%20shot.png"));
+
+    let tools = json!([
+        {"tool": "apply_patch", "input": [
+            {"path": "made.rs", "kind": {"type": "add"}},
+            {"path": at("edited.rs"), "kind": {"type": "update"}},
+            {"path": at("code.txt"), "kind": {"type": "add"}},
+        ]},
+        {"tool": "Write", "input": {"file_path": at("written.md")},
+         "output": "File created successfully at: somewhere"},
+        {"tool": "Write", "input": {"file_path": at("edited.rs")},
+         "output": "The file has been updated."},
+    ]);
+    let listed = files_after(&mut client, &id, &mut log, tools);
+    assert_eq!(listed[4..], [at("made.rs"), at("written.md")]);
+}
+
+#[test]
+fn a_conversation_keeps_its_first_two_hundred_files() {
+    let (server, ..) = breakable();
+    let project = server.path("project");
+    let mut client = server.client("Studio Mac", "mac");
+    let id = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&id);
+    let links = |range: std::ops::Range<usize>| {
+        let text: String = range
+            .map(|index| {
+                std::fs::write(project.join(format!("{index}.txt")), "").unwrap();
+                format!("[{index}]({index}.txt)\n")
+            })
+            .collect();
+        json!([{"text": text}])
+    };
+    assert_eq!(
+        files_after(&mut client, &id, &mut log, links(0..150)).len(),
+        150
+    );
+    let listed = files_after(&mut client, &id, &mut log, links(150..260));
+    assert_eq!(listed.len(), 200);
+    assert!(listed[199].ends_with("/199.txt"));
+}
+
+/// The scripted agent under another agent's name.
+struct Named(&'static str, ScriptedFactory);
+
+impl AgentFactory for Named {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn info(&self) -> AgentInfo {
+        AgentInfo {
+            agent: self.0.into(),
+            ..self.1.info()
+        }
+    }
+    fn models(&self) -> Vec<Model> {
+        self.1.models()
+    }
+    fn reasonings(&self) -> Vec<String> {
+        self.1.reasonings()
+    }
+    fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
+        self.1.start(options, events)
+    }
+}
+
+#[test]
+fn claude_takes_skip_freely_and_full_only_where_allowed() {
+    let server = Server::with(|config| {
+        config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
+        // In place of the real one, which may or may not be on this machine.
+        config.agents.retain(|agent| agent.name() != "claude");
+        let timing = Timing {
+            step: Duration::from_millis(5),
+            slow: Duration::from_millis(5),
+        };
+        config
+            .agents
+            .push(Arc::new(Named("claude", ScriptedFactory { timing })));
+    });
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let make = |permissions: &str| {
+        json!({
+            "agent": "claude", "baseFolder": folder, "folder": folder, "permissions": permissions,
+        })
+    };
+    assert_eq!(client.error(kind::CREATE, make("full")).0, "disabled");
+    let made = client.ok(kind::CREATE, make("skip"));
+    assert_eq!(made["summary"]["permissions"], "skip");
+    let id = made["summary"]["id"].clone();
+    let full = json!({"conversation": id, "permissions": "full"});
+    assert_eq!(
+        client.error(kind::SET_PERMISSIONS, full.clone()).0,
+        "disabled"
+    );
+    client.ok(kind::SEND, json!({"conversation": id, "text": "hi"}));
+
+    std::fs::write(server.path("conversations.full-access"), "").unwrap();
+    client.ok(kind::SET_PERMISSIONS, full);
+}
+
+#[test]
+fn starting_choices_reach_the_options_script_as_given() {
+    let server = Server::start();
+    let seen = server.path("input.json");
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let starting = json!({
+        "profile": "work", "model": "m", "reasoning": "high",
+        "permissions": "skip", "worktree": true,
+    });
+    let request = json!({"baseFolder": folder, "starting": starting, "allProfiles": true});
+
+    // With no script there is nobody to tell.
+    client.ok(kind::OPTIONS, request.clone());
+    assert!(!seen.exists());
+
+    script(&server, &format!("cat > '{}'; echo '{{}}'", seen.display()));
+    let input = || -> Value { serde_json::from_slice(&std::fs::read(&seen).unwrap()).unwrap() };
+    client.ok(kind::OPTIONS, request);
+    assert_eq!(input()["starting"], starting);
+    assert_eq!(input()["allProfiles"], true);
+
+    client.ok(kind::OPTIONS, json!({"baseFolder": folder}));
+    let plain = input();
+    assert!(plain.get("starting").is_none() && plain.get("allProfiles").is_none());
+
+    std::fs::remove_file(&seen).unwrap();
+    for bad in [
+        json!({"starting": "work"}),
+        json!({"starting": {"profile": 1}}),
+        json!({"starting": {"permissions": "everything"}}),
+        json!({"starting": {"worktree": "yes"}}),
+        json!({"starting": {"other": {}}}),
+        json!({"starting": {"model": "m".repeat(5000)}}),
+        json!({"allProfiles": "yes"}),
+    ] {
+        let mut request = bad.clone();
+        request["baseFolder"] = json!(folder);
+        assert_eq!(client.error(kind::OPTIONS, request).0, "invalid", "{bad}");
+    }
+    assert!(!seen.exists(), "a refused request runs no script");
+}
+
+#[test]
+fn partial_or_unusable_script_defaults_still_name_the_agent() {
+    let server = Server::start();
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let mut defaults = |answer: &str, asked: Option<&str>| {
+        script(&server, &format!("echo '{answer}'"));
+        let mut request = json!({"baseFolder": folder});
+        if let Some(asked) = asked {
+            request["agent"] = json!(asked);
+        }
+        client.ok(kind::OPTIONS, request)["defaults"].clone()
+    };
+    for asked in [None, Some("scripted")] {
+        let partial = defaults(r#"{"defaults":{"worktree":true}}"#, asked);
+        assert_eq!(partial["worktree"], true);
+        assert!(partial["agent"].is_string(), "{partial}");
+        if let Some(asked) = asked {
+            assert_eq!(partial["agent"], asked);
+        }
+        for unusable in ["null", "[]", r#""yes""#] {
+            let replaced = defaults(&format!(r#"{{"defaults":{unusable}}}"#), asked);
+            assert!(replaced["agent"].is_string(), "{replaced}");
+            assert_eq!(replaced.as_object().unwrap().len(), 1);
+        }
+    }
+    let named = defaults(r#"{"defaults":{"agent":"scripted"}}"#, None);
+    assert_eq!(named["agent"], "scripted");
+    let unknown = defaults(r#"{"defaults":{"agent":"nobody","worktree":true}}"#, None);
+    assert_ne!(unknown["agent"], "nobody");
+    assert_eq!(unknown["worktree"], true);
+}

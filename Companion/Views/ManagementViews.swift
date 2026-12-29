@@ -332,6 +332,7 @@ struct CompanionSettingsView: View {
     @AppStorage(CompanionTerminalSettings.fitsTerminalToScreenKey) private var fitsTerminalToScreen = false
     @AppStorage(CompanionTerminalSettings.matchesDeviceAppearanceKey) private var matchesDeviceAppearance = false
     @AppStorage(AutomaticRemoteControl.settingKey) private var takesControlAutomatically = false
+    @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
 
     var body: some View {
         Form {
@@ -359,6 +360,13 @@ struct CompanionSettingsView: View {
                 Toggle("Take control automatically", isOn: $takesControlAutomatically)
                     .accessibilityIdentifier("terminal-take-control-automatically")
                 Text("Opening a terminal, focusing it or typing in it takes control from another device, and the terminal resizes to this device. What you type is sent when the Mac agrees, and dropped if it does not.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Conversations") {
+                Toggle("Use conversations (beta)", isOn: $usesConversations)
+                    .accessibilityIdentifier("use-conversations")
+                Text("Offers New conversation on a MyTerm server. Conversations already there stay listed either way.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

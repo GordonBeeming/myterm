@@ -967,9 +967,10 @@ public final class WorkspaceStore {
         tabGroupID: TabGroupID,
         edge: PaneEdge,
         workingDirectory: URL? = nil,
-        selectsCreatedGroup: Bool = true
+        selectsCreatedGroup: Bool = true,
+        content: TabContent? = nil
     ) throws -> TabGroupSplitResult {
-        let tab = Tab.terminal(workingDirectory: workingDirectory)
+        let tab = content.map { Tab(content: $0) } ?? Tab.terminal(workingDirectory: workingDirectory)
         let group = TabGroup(tab: tab)
         try mutate { snapshot in
             let index = try workspaceIndex(workspaceID, in: snapshot)
@@ -1247,6 +1248,26 @@ public final class WorkspaceStore {
             }
             session.agentTitle = AgentSessionTitle.sanitized(agentTitle)
             tab.content = .terminal(session)
+        }
+    }
+
+    /// Records what the server says about the conversation a pane shows, so the tab can label
+    /// itself before the server answers again.
+    public func updateConversationSession(
+        workspaceID: WorkspaceID,
+        tabGroupID: TabGroupID,
+        tabID: TabID,
+        _ update: (inout ConversationPaneSession) -> Void
+    ) throws {
+        let current = try tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+        guard case .conversation(let session) = current.content else {
+            throw WorkspaceStoreError.tabNotFound(tabID)
+        }
+        var updated = session
+        update(&updated)
+        guard updated != session else { return }
+        try updateTab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID) {
+            $0.content = .conversation(updated)
         }
     }
 
@@ -1995,6 +2016,7 @@ private struct LegacyTab: Decodable {
                switch leaf {
                case .terminal(let session): session.paneID == focusedPaneID
                case .browser(let session): session.paneID == focusedPaneID
+               case .conversation(let session): session.paneID == focusedPaneID
                }
            }) {
             return index

@@ -16,6 +16,10 @@ struct MyTermCompanionApp: App {
                     TerminalTouchUITestFixture()
                 } else if UITestConfiguration.showsWorkspaceFixture {
                     WorkspaceUITestFixture()
+                } else if UITestConfiguration.showsConversationFixture {
+                    #if DEBUG
+                    ConversationUITestFixture()
+                    #endif
                 } else {
                     SceneRootView(services: services)
                 }

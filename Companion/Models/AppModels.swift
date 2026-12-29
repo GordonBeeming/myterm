@@ -263,6 +263,7 @@ struct BrowserRoute: Hashable, Identifiable, Sendable {
 enum CompanionRoute: Hashable {
     case terminal(TerminalRoute)
     case browser(BrowserRoute)
+    case conversation(ConversationRoute)
 }
 
 enum CompanionSheet: Identifiable {
@@ -380,6 +381,8 @@ final class SceneModel {
                 connection = route.connectionID; tabID = TabID(rawValue: route.tabID)
             case .browser(let route):
                 connection = route.connectionID; tabID = TabID(rawValue: route.tabID)
+            case .conversation:
+                return
             }
             var recent = recentSessionDestinations[connection] ?? []
             recent.removeAll { $0 == tabID }
@@ -387,6 +390,11 @@ final class SceneModel {
             recentSessionDestinations[connection] = Array(recent.prefix(32))
         }
     }
+    var conversationServer: CompanionConversationServer?
+    /// Servers that had a conversation waiting for a person when they were last connected.
+    private(set) var serversWaitingForPerson: Set<String> = []
+    @ObservationIgnored private let conversationSupport = RelayConversationSupport()
+    @ObservationIgnored let conversationDrafts = ConversationDrafts()
     private var recentSessionDestinations: [SavedConnectionID: [TabID]] = [:]
     var recentSessionTabIDs: [TabID] {
         guard let connection = selectedConnectionID else { return [] }
@@ -615,6 +623,8 @@ final class SceneModel {
         // the user made an explicit native selection.
         if !resetBackoff, nativeTerminal != nil { return }
         await stopNativeTerminal()
+        // A paired Mac and a MyTerm server cannot both hold this device's relay connection.
+        await closeConversations()
         guard nativeTerminal == nil,
               selectedConnectionID == nil || selectedConnectionID == host.connectionID else { return }
         if resetBackoff {
@@ -693,6 +703,7 @@ final class SceneModel {
         activeHost = nil
         clearSelectionAndNavigation()
         await stopConnection()
+        await closeConversations()
     }
 
     func disconnect(ifConnectedTo connectionID: SavedConnectionID) async {
@@ -806,6 +817,7 @@ final class SceneModel {
         let needsConnection = connectionPhase == .disconnected || connectionPhase.hasFailed
         guard isSceneActive != active || (active && needsConnection) else { return }
         isSceneActive = active
+        if active { await conversationServer?.resume() }
         if let selected = nativeTerminal, selected.route.connectionID == selectedConnectionID {
             await withWorkspaceVisibilityLock {
                 guard isSceneActive == active, nativeTerminal?.route.id == selected.route.id else { return }
@@ -815,9 +827,11 @@ final class SceneModel {
                     await cancelNativeRelayAttachment(selected.route)
                 }
             }
+            if !isSceneActive { await conversationServer?.suspend() }
             return
         }
         if !active {
+            await conversationServer?.suspend()
             await stopConnection()
         } else if let connectionID = selectedConnectionID,
                   let host = services.savedHosts.first(where: { $0.connectionID == connectionID }) {
@@ -955,6 +969,54 @@ final class SceneModel {
                         groupID: route.groupID, tabID: route.tabID)
     }
 
+    // MARK: Conversations
+
+    func showConversation(_ route: ConversationRoute) {
+        path = [.conversation(route)]
+    }
+
+    /// Makes `serverID` the selected conversation server and checks what it supports. Nothing else
+    /// may hold the relay connection meanwhile, unless this server already owns it.
+    func prepareConversations(
+        serverID: String, name: String,
+        discoverTransport: @escaping @MainActor @Sendable () async throws -> CloudflareRelayTerminal
+    ) async {
+        if conversationServer?.serverID != serverID {
+            await closeConversations()
+            guard !Task.isCancelled, conversationServer == nil else { return }
+            let server = CompanionConversationServer(serverID: serverID, name: name, drafts: conversationDrafts)
+            conversationServer = server
+            if !isSceneActive { await server.suspend() }
+        }
+        await conversationServer?.prepare(support: conversationSupport) { use in
+            try await discoverTransport().serverOpener(use)
+        }
+    }
+
+    func closeConversations() async {
+        guard let server = conversationServer else { return }
+        if server.isWaitingForPerson {
+            serversWaitingForPerson.insert(server.serverID)
+        } else if server.availability == .available {
+            serversWaitingForPerson.remove(server.serverID)
+        }
+        conversationServer = nil
+        path.removeAll { if case .conversation = $0 { true } else { false } }
+        await server.close()
+    }
+
+    /// The server's terminal: on the shared stream when conversations are on it, otherwise on a
+    /// connection of its own.
+    func withNativeOwner<Output: Sendable>(
+        _ transport: CloudflareRelayTerminal, serverEndpointID: String,
+        _ use: @escaping @Sendable (NativeRelayTerminalOwner) async throws -> Output
+    ) async throws -> Output {
+        guard conversationServer?.serverID == serverEndpointID, let link = conversationServer?.link else {
+            return try await transport.withOwner(use)
+        }
+        return try await link.withTerminal(clientID: transport.terminalClientID(), use)
+    }
+
     func selectNativeRelay(
         _ route: TerminalRoute, serverEndpointID: String,
         discoverTransport: @escaping @MainActor @Sendable () async throws -> CloudflareRelayTerminal
@@ -1014,7 +1076,10 @@ final class SceneModel {
                     try Task.checkCancellation()
                     guard transport.matches(origin: route.connectionID.relayOrigin, accountID: route.connectionID.accountID,
                                             serverEndpointID: selected.serverEndpointID) else { throw RemoteError.wrongPeer }
-                    return try await transport.withOwner { [weak self] owner in
+                    guard let self else { throw CancellationError() }
+                    return try await self.withNativeOwner(
+                        transport, serverEndpointID: selected.serverEndpointID
+                    ) { [weak self] owner in
                         do {
                             let live = try await owner.sessions()
                             guard live.contains(route.sessionID) else { throw RemoteError.sessionUnavailable }
@@ -1043,7 +1108,11 @@ final class SceneModel {
                     if !retry { return }
                 } catch {
                     guard let self, !Task.isCancelled, self.nativeTerminal?.attempt == attempt else { return }
-                    let failure = self.nativeTerminal?.didTimeOut == true ? RemoteError.timedOut : error
+                    let timedOut = self.nativeTerminal?.didTimeOut == true
+                    // A shared connection outlives the attempt, so a stalled one is replaced here.
+                    if timedOut { await self.conversationServer?.link?.reset() }
+                    guard !Task.isCancelled, self.nativeTerminal?.attempt == attempt else { return }
+                    let failure = timedOut ? RemoteError.timedOut : error
                     let interruptedAt = self.now()
                     if ReconnectBackoff.countsAsStable(onlineFor: self.onlineSince.map({ interruptedAt - $0 })) {
                         retries = 0

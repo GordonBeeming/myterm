@@ -1,0 +1,264 @@
+//! The JSON-RPC connection to one `codex app-server` child.
+
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::conversation::protocol::{ErrorCode, Failure};
+use crate::conversation::util::{lock, prefix};
+
+/// A longer line than this is not something Codex means to send.
+const LINE_LIMIT: u64 = 32 * 1024 * 1024;
+const POLL: Duration = Duration::from_millis(200);
+
+pub enum Incoming {
+    /// A notification, a request from the server, or the answer to one of ours.
+    Message(Value),
+    /// The child went away by itself.
+    Closed,
+}
+
+enum Waiter {
+    Reply(Sender<Result<Value, Failure>>),
+    /// Nobody waits, but a refusal is still passed on as a message.
+    Report,
+}
+
+#[derive(Default)]
+struct Shared {
+    waiting: Mutex<HashMap<u64, Waiter>>,
+    /// Set when the child is being stopped on purpose.
+    closing: AtomicBool,
+}
+
+pub struct Client {
+    shared: Arc<Shared>,
+    lines: Sender<String>,
+    next: AtomicU64,
+    child: Arc<Mutex<Child>>,
+}
+
+impl Client {
+    /// `incoming` runs on the reading thread and returns what to write back.
+    pub fn spawn(
+        program: &Path,
+        folder: &Path,
+        environment: &BTreeMap<String, String>,
+        incoming: impl FnMut(Incoming) -> Vec<Value> + Send + 'static,
+    ) -> Result<Self, Failure> {
+        let mut child = Command::new(program)
+            // Without the feature, newer models ask questions that do not wait for an answer.
+            .args(["app-server", "--enable", "default_mode_request_user_input"])
+            .current_dir(folder)
+            .env_clear()
+            .envs(environment)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                Failure::new(
+                    ErrorCode::AgentUnavailable,
+                    format!("Codex could not be started: {error}."),
+                )
+            })?;
+        let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let child = Arc::new(Mutex::new(child));
+        let shared = Arc::new(Shared::default());
+        let (lines, outbox) = mpsc::channel::<String>();
+        // Built first, so that every early return below also stops the child.
+        let client = Self {
+            shared: Arc::clone(&shared),
+            lines: lines.clone(),
+            next: AtomicU64::new(1),
+            child: Arc::clone(&child),
+        };
+        let (Some(mut stdin), Some(stdout), Some(mut stderr)) = pipes else {
+            return Err(Failure::internal("Codex started without its pipes."));
+        };
+        let failed = |_| Failure::internal("Codex could not be connected.");
+        thread::Builder::new()
+            .name("codex-write".into())
+            .spawn(move || {
+                for line in outbox {
+                    if let Err(error) = stdin.write_all(line.as_bytes()) {
+                        eprintln!("Could not write to Codex: {error}.");
+                        return;
+                    }
+                }
+            })
+            .map_err(failed)?;
+        // Its log can quote the conversation, so it is emptied and thrown away.
+        thread::Builder::new()
+            .name("codex-stderr".into())
+            .spawn(move || {
+                if let Err(error) = io::copy(&mut stderr, &mut io::sink()) {
+                    eprintln!("Could not read Codex's log: {error}.");
+                }
+            })
+            .map_err(failed)?;
+        thread::Builder::new()
+            .name("codex-read".into())
+            .spawn(move || read(BufReader::new(stdout), shared, lines, incoming))
+            .map_err(failed)?;
+        let shared = Arc::clone(&client.shared);
+        thread::Builder::new()
+            .name("codex-wait".into())
+            .spawn(move || watch(child, shared))
+            .map_err(failed)?;
+        Ok(client)
+    }
+
+    pub fn write(&self, message: Value) -> Result<(), Failure> {
+        self.lines
+            .send(format!("{message}\n"))
+            .map_err(|_| stopped())
+    }
+
+    pub fn notify(&self, method: &str) -> Result<(), Failure> {
+        self.write(json!({"method": method}))
+    }
+
+    fn call(&self, method: &str, params: Value, waiter: Waiter) -> Result<u64, Failure> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.shared.waiting).insert(id, waiter);
+        self.write(json!({"id": id, "method": method, "params": params}))?;
+        Ok(id)
+    }
+
+    /// Sends a request whose answer is not waited for.
+    pub fn send(&self, method: &str, params: Value) -> Result<(), Failure> {
+        self.call(method, params, Waiter::Report).map(|_| ())
+    }
+
+    pub fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value, Failure> {
+        let (sender, receiver) = mpsc::channel();
+        let id = self.call(method, params, Waiter::Reply(sender))?;
+        match receiver.recv_timeout(limit) {
+            Ok(answer) => answer,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.shared.waiting).remove(&id);
+                Err(Failure::internal("Codex did not answer in time."))
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.shared.closing.store(true, Ordering::SeqCst);
+        let mut child = lock(&self.child);
+        kill_group(&child);
+        if let Err(error) = child.wait() {
+            eprintln!("Could not wait for Codex to stop: {error}.");
+        }
+    }
+}
+
+fn stopped() -> Failure {
+    Failure::internal("Codex has stopped.")
+}
+
+/// Stops the child and everything it started, unless it has already been collected.
+fn kill_group(child: &Child) {
+    // SAFETY: signalling a process group has no memory effects.
+    if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } == -1 {
+        let error = io::Error::last_os_error();
+        // macOS answers EPERM for a group that holds only a finished process.
+        if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+            eprintln!("Could not stop Codex: {error}.");
+        }
+    }
+}
+
+/// A tool Codex started can hold its output open after it has died, which would hide the death.
+fn watch(child: Arc<Mutex<Child>>, shared: Arc<Shared>) {
+    while !shared.closing.load(Ordering::SeqCst) {
+        {
+            let mut child = lock(&child);
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    kill_group(&child);
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("Could not check on Codex: {error}.");
+                    return;
+                }
+            }
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn read(
+    mut reader: impl BufRead,
+    shared: Arc<Shared>,
+    lines: Sender<String>,
+    mut incoming: impl FnMut(Incoming) -> Vec<Value>,
+) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut reader).take(LINE_LIMIT).read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("Could not read from Codex: {error}.");
+                break;
+            }
+        }
+        // A wrapper script can print ahead of the protocol.
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let waiter = match (message.get("method"), message["id"].as_u64()) {
+            (None, Some(id)) => lock(&shared.waiting).remove(&id),
+            _ => None,
+        };
+        let refusal = message.get("error").map(|error| {
+            let text = error["message"].as_str().unwrap_or("no reason given");
+            format!("Codex refused: {}", prefix(text, 500))
+        });
+        // The translator sees answers too, before their sender goes on.
+        for reply in incoming(Incoming::Message(message.clone())) {
+            // The writer only goes once the child has.
+            if lines.send(format!("{reply}\n")).is_err() {
+                break;
+            }
+        }
+        match waiter {
+            Some(Waiter::Reply(sender)) => {
+                let answer = match refusal {
+                    Some(refusal) => Err(Failure::internal(refusal)),
+                    None => Ok(message["result"].clone()),
+                };
+                // The requester may have given up.
+                let _ = sender.send(answer);
+            }
+            Some(Waiter::Report) => {
+                if let Some(refusal) = refusal {
+                    let report =
+                        json!({"method": "warning/refused", "params": {"message": refusal}});
+                    incoming(Incoming::Message(report));
+                }
+            }
+            None => {}
+        }
+    }
+    lock(&shared.waiting).clear();
+    if !shared.closing.load(Ordering::SeqCst) {
+        incoming(Incoming::Closed);
+    }
+}

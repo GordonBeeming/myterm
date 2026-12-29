@@ -49,6 +49,8 @@ targets:
         buildPhase: resources
       - path: Support/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: ../Tests/Fixtures/Conversation/basic-events.jsonl
+        buildPhase: resources
     dependencies:
       - package: MyTerm
         product: MyTermCore
@@ -111,6 +113,7 @@ targets:
           APP_ATTEST_ENVIRONMENT: development
         Release:
           PROVISIONING_PROFILE_SPECIFIER: "$(MYTERM_APP_PROVISIONING_PROFILE)"
+          EXCLUDED_SOURCE_FILE_NAMES: basic-events.jsonl
           MYTERM_DISPLAY_NAME: MyTerm
           APS_ENVIRONMENT: production
           APP_ATTEST_ENVIRONMENT: production

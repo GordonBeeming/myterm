@@ -49,6 +49,15 @@ enum UITestConfiguration {
         #endif
     }
 
+    /// Opens on a server entry backed by a recorded conversation.
+    static var showsConversationFixture: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("-MyTermUITestConversationFixture")
+        #else
+        false
+        #endif
+    }
+
     static var showsWorkspaceFixture: Bool {
         #if DEBUG
         ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceFixture")

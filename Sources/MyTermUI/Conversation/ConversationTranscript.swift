@@ -1,0 +1,179 @@
+import MyTermCore
+import SwiftUI
+
+struct ConversationTranscript: View {
+    let model: ConversationViewModel
+    private static let bottom = "conversation-bottom"
+    private static let space = "conversation-scroll"
+
+    var body: some View {
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        LazyVStack(spacing: Theme.Spacing.lg) {
+                            ForEach(model.entries) { entry in
+                                ConversationEntryView(model: model, entry: entry)
+                            }
+                        }
+                        .frame(maxWidth: ConversationMetrics.column)
+                        .padding(Theme.Spacing.xl)
+                        .frame(maxWidth: .infinity)
+                        Color.clear.frame(height: 1).id(Self.bottom)
+                    }
+                    .background(GeometryReader { content in
+                        Color.clear.onChange(of: content.frame(in: .named(Self.space)), initial: true) { _, frame in
+                            model.scrollChanged(offset: -frame.minY, contentHeight: frame.height,
+                                                viewportHeight: viewport.size.height)
+                            if model.isPinnedToBottom, frame.maxY - viewport.size.height > 2 {
+                                proxy.scrollTo(Self.bottom, anchor: .bottom)
+                            }
+                        }
+                    })
+                }
+                .coordinateSpace(name: Self.space)
+                .defaultScrollAnchor(.bottom)
+                // A taller composer shrinks the viewport without moving the content.
+                .onChange(of: viewport.size.height) {
+                    if model.isPinnedToBottom { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                }
+                .overlay(alignment: .bottom) {
+                    if !model.isPinnedToBottom {
+                        Button {
+                            model.jumpToLatest()
+                            proxy.scrollTo(Self.bottom, anchor: .bottom)
+                        } label: {
+                            Label("Jump to latest", systemImage: "arrow.down")
+                        }
+                        .buttonStyle(ConversationButtonStyle())
+                        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
+                        .padding(Theme.Spacing.md)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ConversationEntryView: View {
+    let model: ConversationViewModel
+    let entry: ConversationEntry
+
+    var body: some View {
+        switch entry {
+        case .userMessage(let message): ConversationMessageView(model: model, message: message)
+        case .work(let group): ConversationWorkGroupView(model: model, group: group)
+        case .answer(let answer): ConversationAnswerView(answer: answer, linksFiles: model.openFile != nil)
+        case .prompt(let prompt): ConversationPromptCard(model: model, entry: prompt)
+        case .openedPage(let request): ConversationOpenedPageCard(model: model, request: request)
+        case .settingsNote(let note): ConversationNote(text: ConversationWording.settingsNote(note))
+        case .error(let error):
+            Text(error.failure.message)
+                .conversationFont()
+                .foregroundStyle(Theme.danger)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Theme.Spacing.lg)
+                .conversationCard(border: Theme.danger)
+        }
+    }
+}
+
+private struct ConversationNote: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+            Text(text)
+                .conversationFont(ConversationMetrics.small)
+                .foregroundStyle(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+                .layoutPriority(1)
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+        }
+    }
+}
+
+private struct ConversationMessageView: View {
+    let model: ConversationViewModel
+    let message: ConversationMessageEntry
+    @State private var isHovered = false
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: Theme.Spacing.xs) {
+            if let author = message.author {
+                Text(ConversationWording.authorLabel(author))
+                    .conversationFont(ConversationMetrics.caption)
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            ConversationSelectableText(text: ConversationAttributedText(scale: scale).plain(message.text),
+                                       source: .message(message.text), hugs: true)
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.vertical, Theme.Spacing.md)
+                .conversationCard(fill: message.delivery == .delivered ? Theme.surfaceRaised : .clear,
+                                  border: border)
+                .contextMenu {
+                    Button("Copy Message") { ConversationCopy.message(message.text).write() }
+                }
+                .accessibilityAction(named: "Copy message") { ConversationCopy.message(message.text).write() }
+            #if os(macOS)
+            ConversationCopyButton(label: "Copy message", copy: { .message(message.text) }, isOverBlock: isHovered)
+            #endif
+            if let label = ConversationWording.deliveryLabel(message.delivery) {
+                Text(label)
+                    .conversationFont(ConversationMetrics.caption)
+                    .foregroundStyle(failed ? Theme.danger : Theme.textTertiary)
+                if failed {
+                    Button("Send again…") { model.reuse(message.text) }
+                        .buttonStyle(ConversationButtonStyle())
+                        .accessibilityHint("Puts the message back in the composer")
+                }
+            }
+        }
+        .onHover { isHovered = $0 }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, Theme.Spacing.section)
+    }
+
+    private var failed: Bool { message.delivery == .undelivered || message.delivery == .uncertain }
+
+    private var border: Color {
+        if failed { return Theme.danger }
+        return message.delivery == .delivered ? Theme.hairline : Theme.hairlineStrong
+    }
+}
+
+private struct ConversationOpenedPageCard: View {
+    let model: ConversationViewModel
+    let request: ConversationOpenRequest
+
+    var body: some View {
+        let url = URL(string: request.url)
+        let reachable = url.map(model.canOpen) ?? false
+        HStack(spacing: Theme.Spacing.lg) {
+            Image(systemName: "macwindow").foregroundStyle(Theme.textSecondary).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                Text("\(model.agentName) opened a page for you").conversationFont(weight: .medium)
+                Text(request.url)
+                    .conversationFont(ConversationMetrics.small, mono: true)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if !reachable {
+                    Text("It's on \(model.serverName), which this device can't reach. Open it from your Mac.")
+                        .conversationFont(ConversationMetrics.small)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if reachable {
+                Button("Open") { model.open(request.url, fromAgent: false) }
+                    .buttonStyle(ConversationButtonStyle())
+            }
+        }
+        .padding(Theme.Spacing.lg)
+        .conversationCard()
+    }
+}

@@ -4,17 +4,22 @@ import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "General", terminal = "Terminal", browser = "Browser"
-    case agents = "Agents", companion = "Companion", permissions = "Permissions"
+    case agents = "Agents", conversations = "Conversations", companion = "Companion", permissions = "Permissions"
 
     var id: Self { self }
     var index: Int { Self.allCases.firstIndex(of: self) ?? 0 }
-    var isScoped: Bool { self == .terminal || self == .browser }
+    var isScoped: Bool {
+        switch self {
+        case .general, .terminal, .browser, .conversations: true
+        case .agents, .companion, .permissions: false
+        }
+    }
 
     /// The sidebar groups, separated by a gap the way System Settings groups its panes.
     static let sidebarGroups: [[SettingsSection]] = [
         [.general],
         [.terminal, .browser],
-        [.agents, .companion],
+        [.agents, .conversations, .companion],
         [.permissions],
     ]
 
@@ -24,6 +29,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .terminal: "terminal.fill"
         case .browser: "globe"
         case .agents: "sparkles"
+        case .conversations: "bubble.left.and.bubble.right.fill"
         case .companion: "iphone"
         case .permissions: "hand.raised.fill"
         }
@@ -35,6 +41,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .terminal: Color(red: 0.20, green: 0.21, blue: 0.24)
         case .browser: Color(red: 0.16, green: 0.48, blue: 0.98)
         case .agents: Color(red: 0.62, green: 0.36, blue: 0.95)
+        case .conversations: Color(red: 0.95, green: 0.55, blue: 0.20)
         case .companion: Color(red: 0.20, green: 0.74, blue: 0.40)
         case .permissions: Color(red: 0.13, green: 0.55, blue: 0.96)
         }
@@ -106,18 +113,22 @@ enum SettingsSearch {
 
     private static let staticIndex: [SettingsSearchEntry] = [
         .init(section: .general, card: "Default terminal", title: "Make MyTerm the default terminal",
-              keywords: ["scripts", "executable", "ssh", "open with"]),
+              keywords: ["scripts", "executable", "ssh", "open with"], isGlobalOnly: true),
         .init(section: .general, card: "Closed tabs", title: "Reopen closed tabs",
-              keywords: ["undo", "close", "restore", "workspace", "shift command t"]),
+              keywords: ["undo", "close", "restore", "workspace", "shift command t"], isGlobalOnly: true),
         .init(section: .general, card: "Links from other apps", title: "Allow new-tab links",
-              keywords: ["url", "token", "scripts", "websites", "deep link"]),
+              keywords: ["url", "token", "scripts", "websites", "deep link"], isGlobalOnly: true),
         .init(section: .general, card: "Workspaces", title: "Show workspace numbers while ⌘ is held",
-              keywords: ["shortcut", "command", "number keys", "sidebar"]),
-        .init(section: .general, card: "Updates", title: "Release channel", keywords: ["beta", "stable"]),
+              keywords: ["shortcut", "command", "number keys", "sidebar"], isGlobalOnly: true),
+        .init(section: .general, card: "Updates", title: "Release channel", keywords: ["beta", "stable"], isGlobalOnly: true),
         .init(section: .general, card: "Updates", title: "Check for updates automatically",
-              keywords: ["upgrade", "version"]),
-        .init(section: .general, card: "Updates", title: "Installed version", keywords: ["build", "about"]),
-        .init(section: .general, card: "Updates", title: "Check for updates now", keywords: ["upgrade"]),
+              keywords: ["upgrade", "version"], isGlobalOnly: true),
+        .init(section: .general, card: "Updates", title: "Installed version", keywords: ["build", "about"], isGlobalOnly: true),
+        .init(section: .general, card: "Updates", title: "Check for updates now", keywords: ["upgrade"], isGlobalOnly: true),
+        .init(section: .general, card: "Workspaces", title: "New workspace opens with",
+              keywords: ["terminal", "browser", "conversation"]),
+        .init(section: .general, card: "Workspaces", title: "New pane opens with",
+              keywords: ["terminal", "browser", "conversation", "split"]),
 
         .init(section: .terminal, card: "Text and color", title: "Font", keywords: ["typeface", "nerd font", "powerline"]),
         .init(section: .terminal, card: "Text and color", title: "Font size", keywords: ["points", "zoom", "text size"]),
@@ -177,6 +188,23 @@ enum SettingsSearch {
               keywords: ["CLAUDE_CONFIG_DIR", "profile", "organization"]),
         .init(section: .agents, card: "Sessions", title: "Show the default account too", keywords: ["claude"]),
         .init(section: .agents, card: "Sessions", title: "Name the account by", keywords: ["claude", "organization", "profile"]),
+
+        .init(section: .conversations, card: "Conversations", title: "Use conversations (beta)",
+              keywords: ["chat", "claude", "codex", "agent"], isGlobalOnly: true),
+        .init(section: .conversations, card: "Conversations", title: "Allow full access",
+              keywords: ["sandbox", "codex", "permissions", "danger"], isGlobalOnly: true),
+        .init(section: .conversations, card: nil, title: "Agent for new conversations",
+              keywords: ["claude", "codex", "default"]),
+        .init(section: .conversations, card: nil, title: "Profile", keywords: ["conversation", "claude", "account"]),
+        .init(section: .conversations, card: nil, title: "Model",
+              keywords: ["conversation", "default", "claude defaults", "codex defaults"]),
+        .init(section: .conversations, card: nil, title: "Reasoning", keywords: ["conversation", "effort", "thinking"]),
+        .init(section: .conversations, card: nil, title: "Permissions",
+              keywords: ["conversation", "ask", "plan", "skip"]),
+        .init(section: .conversations, card: nil, title: "Start in a new worktree",
+              keywords: ["conversation", "git", "worktree"]),
+        .init(section: .conversations, card: nil, title: "Session setup script",
+              keywords: ["conversation", "worktree", "script"], isGlobalOnly: true),
 
         .init(section: .companion, card: nil, title: "Relay", keywords: ["server", "setup link", "connect"]),
         .init(section: .companion, card: nil, title: "Pair a device", keywords: ["iphone", "ipad", "qr code", "phone"]),

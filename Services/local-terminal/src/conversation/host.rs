@@ -1,0 +1,928 @@
+//! Every conversation, the log behind them and the clients listening.
+//!
+//! Each conversation has one actor thread, which is the only writer of its events and its state.
+
+mod actor;
+mod peer;
+mod recovery;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::agent::{AgentFactory, AgentInfo};
+use super::claude::ClaudeFactory;
+use super::codex::CodexFactory;
+use super::events::{Event, EventBody, Permissions, State, Summary};
+use super::fanout::Hub;
+use super::open::Shims;
+use super::protocol::{self, kind, ErrorCode, Failure};
+use super::setup;
+use super::store::{Detail, Record, Request, Store, MAX_DETAIL, MAX_EVENT};
+use super::supervisor;
+use super::util::{self, lock};
+
+/// The most answer text one delta carries.
+pub(crate) const DELTA_LIMIT: usize = 16 * 1024;
+
+pub(crate) use actor::{Change, Command, Reply};
+
+/// Where a frontend says which build of the server it is.
+const BUILD_FILE: &str = "conversations.build";
+const MARKER: &str = "conversations.enabled";
+/// Present beside the socket while the app's setting allows full access.
+const FULL_ACCESS_MARKER: &str = "conversations.full-access";
+
+pub struct Config {
+    pub state_directory: PathBuf,
+    /// What agents and the setup script start with.
+    pub environment: BTreeMap<String, String>,
+    /// Where the socket is. Holds the marker that keeps the host running and the app's setup
+    /// script setting.
+    pub socket_directory: Option<PathBuf>,
+    /// Wins over every file that names a setup script.
+    pub setup_script: Option<PathBuf>,
+    /// How often an unused host checks whether to exit.
+    pub retire_interval: Duration,
+    pub agents: Vec<Arc<dyn AgentFactory>>,
+    pub max_live_agents: usize,
+    pub idle_timeout: Duration,
+    pub setup_timeout: Duration,
+    /// How long after the log refused a write before it is tried again.
+    pub retry_after: Duration,
+    /// How long an answer given between turns holds its conversation for the turn it may start.
+    pub turn_start_grace: Duration,
+    /// Slow requests (create, options, folders) worked on at once, in all and for one client.
+    pub max_background: usize,
+    pub max_background_per_client: usize,
+    /// How long a conversation with nothing to do keeps its thread.
+    pub actor_linger: Duration,
+    /// How long a hello waits for the agents to say whether they can run.
+    pub probe_wait: Duration,
+    /// Whether an accepted peer is this server's frontend rather than a client.
+    /// What told this program from another when it started, to notice that it has been replaced.
+    pub build_line: Option<Vec<u8>>,
+    pub is_frontend: Box<dyn Fn(&UnixStream) -> bool + Send + Sync>,
+}
+
+impl Config {
+    pub fn new(state_directory: PathBuf, environment: BTreeMap<String, String>) -> Self {
+        Self {
+            state_directory,
+            environment,
+            socket_directory: None,
+            setup_script: None,
+            retire_interval: Duration::from_secs(60),
+            agents: vec![Arc::new(ClaudeFactory), Arc::new(CodexFactory)],
+            max_live_agents: 16,
+            idle_timeout: Duration::from_secs(30 * 60),
+            setup_timeout: Duration::from_secs(20),
+            retry_after: Duration::from_secs(5),
+            turn_start_grace: Duration::from_secs(10),
+            max_background: 32,
+            max_background_per_client: 8,
+            actor_linger: Duration::from_secs(60),
+            probe_wait: Duration::from_secs(1),
+            build_line: std::env::current_exe()
+                .and_then(|program| supervisor::build_line(&program))
+                .map_err(|error| eprintln!("Could not identify this server's build: {error}."))
+                .ok(),
+            is_frontend: Box::new(peer::runs_this_executable),
+        }
+    }
+}
+
+pub(crate) struct Core {
+    pub store: Store,
+    pub hub: Hub,
+    /// Frames waiting for the change they describe to be committed.
+    held: Option<Vec<Held>>,
+    /// Set once the host has decided to go, so that nothing new is accepted and then lost.
+    pub leaving: bool,
+    /// The answers still being written, by conversation and item, for whoever subscribes midway.
+    streaming: HashMap<String, HashMap<String, String>>,
+}
+
+enum Held {
+    Event(String, Vec<u8>),
+    Summary(Vec<u8>),
+}
+
+impl Core {
+    /// Makes every write `work` makes or none of them, and tells clients only afterwards.
+    pub fn atomically<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if self.held.is_some() {
+            return work(self);
+        }
+        self.store.begin()?;
+        self.held = Some(Vec::new());
+        let result = work(self).and_then(|value| self.store.commit().map(|()| value));
+        let held = self.held.take().unwrap_or_default();
+        match &result {
+            Ok(_) => held.into_iter().for_each(|held| self.publish(held)),
+            Err(_) => self.store.rollback(),
+        }
+        result
+    }
+
+    fn publish(&mut self, held: Held) {
+        match &mut self.held {
+            Some(waiting) => waiting.push(held),
+            None => match held {
+                Held::Event(conversation, frames) => self.hub.publish(&conversation, &frames),
+                Held::Summary(frames) => self.hub.publish_list(&frames),
+            },
+        }
+    }
+
+    /// Stores an event and pushes it to subscribers, under the one lock that also flips a
+    /// subscriber to live, so none is missed or sent twice.
+    pub fn append(&mut self, conversation: &str, body: EventBody) -> Result<u64, Failure> {
+        if let EventBody::ItemCompleted { item, .. } = &body {
+            if let Some(answers) = self.streaming.get_mut(conversation) {
+                answers.remove(item);
+            }
+        }
+        let event = event(body)?;
+        let seq = self.store.append(conversation, &event)?;
+        self.push(conversation, Some(seq), &event);
+        Ok(seq)
+    }
+
+    /// Pushes an event that is never stored.
+    /// Sends a piece of an answer and remembers the answer so far.
+    pub fn stream(&mut self, conversation: &str, body: EventBody) -> Result<(), Failure> {
+        if let EventBody::ItemDelta { item, offset, text } = &body {
+            let answers = self.streaming.entry(conversation.to_owned()).or_default();
+            let so_far = answers.entry(item.clone()).or_default();
+            // Past what a completed item can hold, there is no whole answer left to offer.
+            if so_far.len() as u64 == *offset && so_far.len() + text.len() <= MAX_EVENT {
+                so_far.push_str(text);
+            } else {
+                answers.remove(item);
+            }
+        }
+        self.live(conversation, body)
+    }
+
+    /// One delta from the start for each answer being written, split so that each fits a frame.
+    pub fn answers_so_far(&self, conversation: &str) -> Result<Vec<Vec<u8>>, Failure> {
+        let mut frames = Vec::new();
+        for (item, so_far) in self.streaming.get(conversation).into_iter().flatten() {
+            let mut offset = 0;
+            while offset < so_far.len() {
+                let piece = util::prefix(&so_far[offset..], DELTA_LIMIT);
+                let delta = event(EventBody::ItemDelta {
+                    item: item.clone(),
+                    offset: offset as u64,
+                    text: piece.to_owned(),
+                })?;
+                offset += piece.len();
+                frames.push(protocol::encode(
+                    kind::EVENT,
+                    &json!({"conversation": conversation, "event": delta.raw()}),
+                )?);
+            }
+        }
+        Ok(frames)
+    }
+
+    pub fn live(&mut self, conversation: &str, body: EventBody) -> Result<(), Failure> {
+        let event = event(body)?;
+        self.push(conversation, None, &event);
+        Ok(())
+    }
+
+    fn push(&mut self, conversation: &str, seq: Option<u64>, event: &Event) {
+        let mut body = json!({"conversation": conversation, "event": event.raw()});
+        if let Some(seq) = seq {
+            body["seq"] = seq.into();
+        }
+        match protocol::encode(kind::EVENT, &body) {
+            Ok(frames) => self.publish(Held::Event(conversation.to_owned(), frames)),
+            Err(failure) => eprintln!("Could not send a conversation event: {}", failure.message),
+        }
+    }
+
+    pub fn save(&mut self, record: &Record) -> Result<(), Failure> {
+        self.store.save(record)?;
+        match protocol::encode(kind::LIST_UPDATE, &json!({"summary": record.summary})) {
+            Ok(frames) => self.publish(Held::Summary(frames)),
+            Err(failure) => eprintln!("Could not send a conversation summary: {}", failure.message),
+        }
+        Ok(())
+    }
+}
+
+fn event(body: EventBody) -> Result<Event, Failure> {
+    Event::new(body).map_err(|_| Failure::internal("A conversation event could not be encoded."))
+}
+
+struct Actor {
+    commands: Sender<Command>,
+    thread: JoinHandle<()>,
+}
+
+/// A request's client and id.
+type RequestKey = (String, String);
+
+pub(crate) struct Claim {
+    host: Arc<Host>,
+    key: RequestKey,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let (claims, changed) = &self.host.claims;
+        lock(claims).remove(&self.key);
+        changed.notify_all();
+    }
+}
+
+pub struct Host {
+    pub(crate) config: Config,
+    pub(crate) core: Mutex<Core>,
+    actors: Mutex<HashMap<String, Actor>>,
+    /// Conversations with a running agent, and since when each has had nothing to do.
+    live: Mutex<HashMap<String, Option<Instant>>>,
+    /// Requests being acted on, by client and id, with what each one asks.
+    claims: (Mutex<HashMap<RequestKey, String>>, Condvar),
+    pub(crate) background: Arc<AtomicUsize>,
+    /// What each agent last said about itself, and which are being asked now.
+    probes: (Mutex<Probes>, Condvar),
+    pub(crate) shims: Shims,
+}
+
+#[derive(Default)]
+struct Probes {
+    known: HashMap<&'static str, AgentInfo>,
+    running: HashSet<&'static str>,
+}
+
+impl Host {
+    pub fn new(config: Config) -> Result<Arc<Self>, Failure> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&config.state_directory)
+            .map_err(|error| {
+                Failure::internal(format!("Could not create the state folder: {error}."))
+            })?;
+        let mut store = Store::open(&config.state_directory)?;
+        recovery::run(&mut store)?;
+        let slot: Arc<Mutex<Weak<Host>>> = Arc::default();
+        let report = Arc::clone(&slot);
+        let shims = Shims::new(move |conversation, url| {
+            lock(&report)
+                .upgrade()
+                .is_some_and(|host| host.open(conversation, url))
+        })
+        .map_err(|error| Failure::internal(format!("Could not set up page opening: {error}.")))?;
+        let host = Arc::new(Self {
+            config,
+            core: Mutex::new(Core {
+                store,
+                hub: Hub::default(),
+                held: None,
+                leaving: false,
+                streaming: HashMap::new(),
+            }),
+            actors: Mutex::default(),
+            live: Mutex::default(),
+            claims: Default::default(),
+            background: Arc::default(),
+            probes: Default::default(),
+            shims,
+        });
+        *lock(&slot) = Arc::downgrade(&host);
+        // Asked early, so the first hello usually has the answer.
+        host.probe();
+        Ok(host)
+    }
+
+    /// Stops every agent. Turns still running are closed off at the next start.
+    pub fn shutdown(&self) {
+        let actors: Vec<_> = lock(&self.actors).drain().map(|(_, actor)| actor).collect();
+        for actor in &actors {
+            // An actor that already ended has nothing left to stop.
+            let _ = actor.commands.send(Command::Stop);
+        }
+        for actor in actors {
+            if actor.thread.join().is_err() {
+                eprintln!("A conversation stopped unexpectedly.");
+            }
+        }
+    }
+
+    /// Whether nothing needs this host once nobody is connected: it has not been asked to stay,
+    /// and every conversation is archived. An archived conversation has no turn running.
+    pub(crate) fn may_retire(&self) -> bool {
+        let Some(directory) = &self.config.socket_directory else {
+            return false;
+        };
+        if !matches!(directory.join(MARKER).try_exists(), Ok(false))
+            || !lock(&self.claims.0).is_empty()
+        {
+            return false;
+        }
+        // A log that cannot be read is no reason to leave.
+        lock(&self.core)
+            .store
+            .records()
+            .is_ok_and(|records| records.iter().all(|record| record.summary.archived))
+    }
+
+    /// Whether the server's program has been replaced and nothing would be cut off by leaving
+    /// for the new one. Deciding to go stops new work being accepted.
+    pub(crate) fn leave_for_new_build(&self) -> bool {
+        let (Some(directory), Some(own)) = (&self.config.socket_directory, &self.config.build_line)
+        else {
+            return false;
+        };
+        // A missing, unreadable or half-written file says nothing about a new build.
+        let Ok(current) = std::fs::read(directory.join(BUILD_FILE)) else {
+            return false;
+        };
+        if !is_build_line(&current) || current == *own || !lock(&self.claims.0).is_empty() {
+            return false;
+        }
+        let mut core = lock(&self.core);
+        if self.background.load(Ordering::SeqCst) != 0 || !matches!(core.store.busy(), Ok(false)) {
+            return false;
+        }
+        core.leaving = true;
+        true
+    }
+
+    /// Read at each use, so that turning the setting off needs no restart.
+    fn full_access(&self) -> bool {
+        self.config
+            .socket_directory
+            .as_ref()
+            .is_some_and(|directory| {
+                matches!(directory.join(FULL_ACCESS_MARKER).try_exists(), Ok(true))
+            })
+    }
+
+    /// Refuses full access where the server does not allow it, whoever asks.
+    pub(crate) fn permit(&self, permissions: Permissions) -> Result<(), Failure> {
+        if permissions != Permissions::Full || self.full_access() {
+            return Ok(());
+        }
+        Err(Failure::new(
+            ErrorCode::Disabled,
+            "Full access is turned off on this server.",
+        ))
+    }
+
+    pub(crate) fn agent(&self, name: &str) -> Option<&Arc<dyn AgentFactory>> {
+        self.config
+            .agents
+            .iter()
+            .find(|factory| factory.name() == name)
+    }
+
+    /// Asks every agent not already being asked whether it can run, each on its own thread.
+    fn probe(self: &Arc<Self>) {
+        let mut probes = lock(&self.probes.0);
+        for factory in &self.config.agents {
+            let name = factory.name();
+            if !probes.running.insert(name) {
+                continue;
+            }
+            let host = Arc::clone(self);
+            let factory = Arc::clone(factory);
+            let spawned = thread::Builder::new()
+                .name("conversation-probe".into())
+                .spawn(move || {
+                    let info = factory.info();
+                    let mut probes = lock(&host.probes.0);
+                    probes.known.insert(name, info);
+                    probes.running.remove(name);
+                    host.probes.1.notify_all();
+                });
+            if spawned.is_err() {
+                probes.running.remove(name);
+            }
+        }
+    }
+
+    /// What the agents say, waiting only briefly. One still being asked is shown as it last was,
+    /// or as available the first time: creating a conversation asks it again and can refuse.
+    pub(crate) fn agents(self: &Arc<Self>) -> Vec<AgentInfo> {
+        self.probe();
+        let (probes, changed) = &self.probes;
+        let (probes, _) = changed
+            .wait_timeout_while(lock(probes), self.config.probe_wait, |probes| {
+                !probes.running.is_empty()
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.config
+            .agents
+            .iter()
+            .map(|factory| {
+                let name = factory.name();
+                probes
+                    .known
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| AgentInfo {
+                        agent: name.into(),
+                        available: true,
+                        version: None,
+                        problem: None,
+                    })
+            })
+            .collect()
+    }
+
+    fn actor(self: &Arc<Self>, record: Record) -> Result<Sender<Command>, Failure> {
+        let mut actors = lock(&self.actors);
+        let id = record.summary.id.clone();
+        if let Some(actor) = actors.get(&id) {
+            if !actor.thread.is_finished() {
+                return Ok(actor.commands.clone());
+            }
+        }
+        let (commands, inbox) = mpsc::channel();
+        let running = actor::Running::new(Arc::clone(self), record, commands.clone());
+        let thread = thread::Builder::new()
+            .name("conversation".into())
+            .spawn(move || running.run(inbox))
+            .map_err(|_| Failure::internal("The conversation could not be started."))?;
+        actors.insert(
+            id,
+            Actor {
+                commands: commands.clone(),
+                thread,
+            },
+        );
+        Ok(commands)
+    }
+
+    /// Hands a command to the conversation's actor, starting one if it has none. Sent under the
+    /// lock an actor retires under, so a command never goes to a thread that has left.
+    pub(crate) fn command(
+        self: &Arc<Self>,
+        conversation: &str,
+        command: Command,
+    ) -> Result<(), Failure> {
+        let stopped = || Failure::internal("The conversation stopped unexpectedly.");
+        loop {
+            {
+                let actors = lock(&self.actors);
+                if let Some(actor) = actors
+                    .get(conversation)
+                    .filter(|actor| !actor.thread.is_finished())
+                {
+                    return actor.commands.send(command).map_err(|_| stopped());
+                }
+            }
+            let record = lock(&self.core).store.record(conversation)?;
+            self.actor(record)?;
+        }
+    }
+
+    /// Removes a conversation's actor if nothing has reached it. Gives back a command that did.
+    pub(crate) fn retire_actor(
+        &self,
+        conversation: &str,
+        inbox: &Receiver<Command>,
+    ) -> Option<Command> {
+        let mut actors = lock(&self.actors);
+        let waiting = inbox.try_recv().ok();
+        if waiting.is_none() {
+            actors.remove(conversation);
+        }
+        waiting
+    }
+
+    /// How many conversations have a thread.
+    pub fn actor_count(&self) -> usize {
+        lock(&self.actors).len()
+    }
+
+    fn open(self: &Arc<Self>, conversation: &str, url: String) -> bool {
+        self.command(conversation, Command::Open { url }).is_ok()
+    }
+
+    pub(crate) fn acquire_agent(&self, conversation: &str) -> bool {
+        let mut live = lock(&self.live);
+        if live.contains_key(conversation) || live.len() < self.config.max_live_agents {
+            live.insert(conversation.to_owned(), None);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn release_agent(&self, conversation: &str) {
+        lock(&self.live).remove(conversation);
+    }
+
+    pub(crate) fn agent_idle(&self, conversation: &str, since: Option<Instant>) {
+        if let Some(entry) = lock(&self.live).get_mut(conversation) {
+            *entry = since;
+        }
+    }
+
+    /// Every slot is taken and no agent could be stopped to free one.
+    fn all_agents_busy(&self) -> bool {
+        let live = lock(&self.live);
+        live.len() >= self.config.max_live_agents && live.values().all(Option::is_none)
+    }
+
+    /// Asks the agent that has waited longest to stop, to make room.
+    pub(crate) fn evict_idle_agent(self: &Arc<Self>) {
+        let oldest = lock(&self.live)
+            .iter()
+            .filter_map(|(id, since)| since.map(|since| (since, id.clone())))
+            .min();
+        if let Some((_, conversation)) = oldest {
+            if let Err(failure) = self.command(&conversation, Command::Evict) {
+                eprintln!("Could not stop an idle agent: {}", failure.message);
+            }
+        }
+    }
+
+    /// Holds a request's id while it is acted on, so that two uses of it cannot both reach an
+    /// agent or a script. The same request again waits; a different one under its id is refused.
+    pub(crate) fn claim(self: &Arc<Self>, request: &Request) -> Result<Claim, Failure> {
+        let key = (request.client.clone(), request.id.clone());
+        let (claims, changed) = &self.claims;
+        let mut claims = lock(claims);
+        while let Some(fingerprint) = claims.get(&key) {
+            if *fingerprint != request.fingerprint {
+                return Err(Failure::invalid(
+                    "That request id was already used for something else.",
+                ));
+            }
+            claims = changed
+                .wait(claims)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        claims.insert(key.clone(), request.fingerprint.clone());
+        Ok(Claim {
+            host: Arc::clone(self),
+            key,
+        })
+    }
+
+    /// Creates a conversation once for each request.
+    pub(crate) fn create(
+        self: &Arc<Self>,
+        request: Request,
+        create: protocol::Create,
+    ) -> Result<Value, Failure> {
+        let _claim = self.claim(&request)?;
+        if let Some(result) = lock(&self.core).store.replay(&request)? {
+            return Ok(result);
+        }
+        self.create_new(request, create)
+    }
+
+    fn create_new(
+        self: &Arc<Self>,
+        request: Request,
+        create: protocol::Create,
+    ) -> Result<Value, Failure> {
+        let factory = self
+            .agent(&create.agent)
+            .ok_or_else(|| Failure::invalid("That agent is not known."))?;
+        let info = factory.info();
+        if !info.available {
+            return Err(Failure::new(
+                ErrorCode::AgentUnavailable,
+                info.problem
+                    .unwrap_or_else(|| "That agent is not available.".into()),
+            ));
+        }
+        if !Path::new(&create.base_folder).is_absolute() || !Path::new(&create.folder).is_absolute()
+        {
+            return Err(Failure::invalid("Folders must be full paths."));
+        }
+        let needs_setup = setup::configured(&self.config)?.is_some();
+        self.permit(create.permissions.unwrap_or(Permissions::Ask))?;
+        // Only a setup script can make one, and without it the agent would work in the original.
+        if create.worktree == Some(true) && !needs_setup {
+            return Err(Failure::invalid(
+                "A new worktree needs a setup script, and none is set.",
+            ));
+        }
+        if !needs_setup && !Path::new(&create.folder).is_dir() {
+            return Err(Failure::invalid("That folder does not exist."));
+        }
+        // A full house with an idle agent in it is not full: the actor stops that one.
+        if self.all_agents_busy() {
+            return Err(Failure::new(
+                ErrorCode::Busy,
+                "Too many agents are busy. Try again when one finishes.",
+            ));
+        }
+        let title = create
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        let record = Record {
+            summary: Summary {
+                id: util::uuid(),
+                title: title.map_or_else(
+                    || {
+                        Path::new(&create.folder).file_name().map_or_else(
+                            || create.folder.clone(),
+                            |name| name.to_string_lossy().into_owned(),
+                        )
+                    },
+                    |title| util::prefix(title, 200).to_owned(),
+                ),
+                agent: create.agent,
+                profile: create.profile,
+                model: create.model,
+                reasoning: create.reasoning,
+                permissions: create.permissions.unwrap_or(Permissions::Ask),
+                base_folder: create.base_folder,
+                start_folder: create.folder.clone(),
+                folder: create.folder,
+                state: State::idle(),
+                updated_at: util::now_iso(),
+                archived: false,
+            },
+            session_id: None,
+            environment: BTreeMap::new(),
+            needs_setup,
+            untitled: title.is_none(),
+            worktree: create.worktree,
+        };
+        let conversation = record.summary.id.clone();
+        let (sender, receiver) = mpsc::channel();
+        let actor = self.actor(record)?;
+        actor
+            .send(Command::Start {
+                request,
+                reply: Box::new(move |result| {
+                    // The requester may have disconnected.
+                    let _ = sender.send(result);
+                }),
+            })
+            .map_err(|_| Failure::internal("The conversation stopped unexpectedly."))?;
+        let result = receiver
+            .recv()
+            .map_err(|_| Failure::internal("The conversation stopped unexpectedly."))?;
+        if result.is_err() {
+            // Nothing was stored, so nothing can ever reach this actor again.
+            if let Some(actor) = lock(&self.actors).remove(&conversation) {
+                // It may already have ended.
+                let _ = actor.commands.send(Command::Stop);
+            }
+        }
+        result
+    }
+
+    /// Summaries that fit one reply: conversations in use first, then the newest archived ones.
+    pub(crate) fn list(&self) -> Result<Value, Failure> {
+        let mut summaries = lock(&self.core).store.summaries()?;
+        summaries.sort_by(|a, b| {
+            a.archived
+                .cmp(&b.archived)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        let total = summaries.len();
+        let mut bytes = 0;
+        let conversations: Vec<_> = summaries
+            .into_iter()
+            .take_while(|summary| {
+                bytes += serde_json::to_vec(summary).map_or(0, |body| body.len() + 1);
+                bytes < protocol::MAX_JOINED - 4096
+            })
+            .collect();
+        let truncated = conversations.len() < total;
+        let mut result = json!(protocol::ListResult { conversations });
+        if truncated {
+            result["truncated"] = Value::from(true);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn item_detail(&self, request: protocol::ItemDetail) -> Result<Value, Failure> {
+        let mut detail = lock(&self.core)
+            .store
+            .detail(&request.conversation, &request.item)?
+            .ok_or_else(|| Failure::not_found("That item does not exist."))?;
+        if !request.raw {
+            detail.input = detail.input.map(readable);
+            detail.output = detail.output.map(readable);
+        }
+        Ok(fit(request.item, detail))
+    }
+
+    pub(crate) fn options(self: &Arc<Self>, request: protocol::Options) -> Result<Value, Failure> {
+        if let Some(starting) = &request.starting {
+            check_starting(starting)?;
+        }
+        let script = setup::configured(&self.config)?;
+        let mut answer = match script {
+            Some(script) => {
+                let mut input = json!({
+                    "agent": request.agent,
+                    "baseFolder": request.base_folder,
+                    "project": request.project,
+                });
+                if let Some(starting) = request.starting {
+                    input["starting"] = starting;
+                }
+                if let Some(all) = request.all_profiles {
+                    input["allProfiles"] = all.into();
+                }
+                script.run("options", &input, &self.config.environment)?
+            }
+            None => json!({}),
+        };
+        let Some(answer_fields) = answer.as_object_mut() else {
+            return Err(Failure::invalid(
+                "The setup script did not answer with a JSON object.",
+            ));
+        };
+        let agents = self.agents();
+        let scripted_default = answer_fields
+            .get("defaults")
+            .and_then(|defaults| defaults["agent"].as_str())
+            .map(str::to_owned);
+        // The script's default only speaks when the person has not picked.
+        if let Some(asked) = &request.agent {
+            if scripted_default
+                .as_ref()
+                .is_some_and(|other| other != asked)
+            {
+                answer_fields.remove("models");
+                answer_fields.remove("reasonings");
+                answer_fields.remove("profiles");
+                // Only what belongs to the other agent goes: a worktree or permissions
+                // default is the script's whichever agent runs.
+                if let Some(defaults) = answer_fields
+                    .get_mut("defaults")
+                    .and_then(Value::as_object_mut)
+                {
+                    for field in ["model", "reasoning", "profile"] {
+                        defaults.remove(field);
+                    }
+                    defaults.insert("agent".into(), Value::from(asked.as_str()));
+                }
+            }
+        }
+        let chosen = request
+            .agent
+            .or(scripted_default.filter(|name| self.agent(name).is_some()))
+            .or_else(|| {
+                agents
+                    .iter()
+                    .find(|agent| agent.available)
+                    .map(|agent| agent.agent.clone())
+            })
+            .unwrap_or_else(|| "claude".into());
+        let mut levels = vec![Permissions::Ask, Permissions::Plan, Permissions::Skip];
+        if self.full_access() {
+            levels.push(Permissions::Full);
+        }
+        // What this server allows is not for a setup script to say.
+        answer_fields.insert("permissions".into(), json!(levels));
+        // Clients need the agent in the defaults, and a script may well set only the rest.
+        // Only the agent is the host's to add: anything else would read as the script's choice
+        // and override the person's own setting.
+        let defaults = answer_fields.entry("defaults").or_insert(Value::Null);
+        match defaults.as_object_mut() {
+            Some(fields) => {
+                let named = fields.get("agent").and_then(Value::as_str);
+                if !named.is_some_and(|name| self.agent(name).is_some()) {
+                    fields.insert("agent".into(), Value::from(chosen.as_str()));
+                }
+            }
+            None => *defaults = json!({"agent": chosen}),
+        }
+        let factory = self.agent(&chosen);
+        for (key, value) in [
+            ("agents", json!(agents)),
+            ("profiles", json!([])),
+            (
+                "models",
+                json!(factory.map(|factory| factory.models()).unwrap_or_default()),
+            ),
+            (
+                "reasonings",
+                json!(factory
+                    .map(|factory| factory.reasonings())
+                    .unwrap_or_default()),
+            ),
+        ] {
+            answer_fields.entry(key).or_insert(value);
+        }
+        Ok(answer)
+    }
+}
+
+/// The most a client's starting choices may take up, as JSON.
+const STARTING_LIMIT: usize = 4096;
+
+/// The host passes these on without reading them, so only their shape is its business.
+fn check_starting(starting: &Value) -> Result<(), Failure> {
+    let shaped = starting.as_object().is_some_and(|fields| {
+        fields.iter().all(|(name, value)| match name.as_str() {
+            "profile" | "model" | "reasoning" => value.is_string(),
+            "permissions" => Permissions::deserialize(value).is_ok(),
+            "worktree" => value.is_boolean(),
+            _ => value.is_string() || value.is_boolean(),
+        })
+    });
+    if !shaped || starting.to_string().len() >= STARTING_LIMIT {
+        return Err(Failure::invalid(
+            "The starting choices are not ones I can read.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this is a whole `<program> <size> <modified>` line. Read from the right, because the
+/// program's path may hold spaces.
+fn is_build_line(line: &[u8]) -> bool {
+    let Some(line) = line.strip_suffix(b"\n") else {
+        return false;
+    };
+    let number = |field: Option<&[u8]>| {
+        field
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .is_some_and(|field| field.parse::<i64>().is_ok())
+    };
+    let mut fields = line.rsplitn(3, |byte| *byte == b' ');
+    number(fields.next())
+        && number(fields.next())
+        && fields.next().is_some_and(|program| !program.is_empty())
+}
+
+/// A tool's input or output as a person would read it.
+fn readable(stored: String) -> String {
+    match serde_json::from_str::<Value>(&stored) {
+        Ok(Value::Object(fields)) => fields
+            .iter()
+            .map(|(key, value)| match value.as_str() {
+                Some(text) => format!("{key}: {text}"),
+                None => format!("{key}: {value}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Ok(value @ Value::Array(_)) => {
+            let blocks = value.as_array().and_then(|blocks| {
+                blocks
+                    .iter()
+                    .map(|block| block["text"].as_str())
+                    .collect::<Option<Vec<_>>>()
+            });
+            match blocks {
+                Some(blocks) => blocks.join("\n"),
+                None => serde_json::to_string_pretty(&value).unwrap_or(stored),
+            }
+        }
+        _ => stored,
+    }
+}
+
+/// The detail reply, cut until it fits the largest reply the protocol allows.
+fn fit(item: String, mut detail: Detail) -> Value {
+    loop {
+        let mut reply = json!({"item": item, "truncated": detail.truncated});
+        for (key, field) in [
+            ("input", &detail.input),
+            ("output", &detail.output),
+            ("text", &detail.text),
+        ] {
+            if let Some(text) = field {
+                reply[key] = Value::from(text.as_str());
+            }
+        }
+        let length = reply.to_string().len();
+        if length <= MAX_DETAIL - 4096 {
+            return reply;
+        }
+        let longest = [&mut detail.input, &mut detail.output, &mut detail.text]
+            .into_iter()
+            .flatten()
+            .max_by_key(|text| text.len());
+        let Some(longest) = longest else {
+            return reply;
+        };
+        let keep = util::prefix(longest, longest.len() / 8 * 7).len();
+        longest.truncate(keep);
+        detail.truncated = true;
+    }
+}

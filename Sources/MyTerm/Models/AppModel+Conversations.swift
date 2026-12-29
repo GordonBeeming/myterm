@@ -1,0 +1,626 @@
+import AppKit
+import Foundation
+import MyTermCore
+import MyTermPlatform
+import MyTermUI
+import UniformTypeIdentifiers
+import Observation
+
+enum ConversationSettingError: LocalizedError {
+    case noServer
+    case noAnswer
+
+    var errorDescription: String? {
+        switch self {
+        case .noServer:
+            "Conversations run on the MyTerm server, which this build does not use."
+        case .noAnswer:
+            "The MyTerm server did not start conversations in time. Try again. If it keeps happening, "
+                + "update the server. Your terminals keep running either way."
+        }
+    }
+}
+
+extension AppModel {
+    /// Whether the ways to start a new conversation are shown. Existing panes work either way.
+    var offersConversations: Bool {
+        _ = stateVersion
+        return store.globalSettings.usesConversations
+    }
+
+    /// Reaching a conversation that exists is not starting one, so this outlasts the setting.
+    var offersOpenConversation: Bool {
+        offersConversations || conversations.serverHasConversations
+    }
+
+    private var conversationTabs: [(workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab,
+                                    pane: ConversationPaneSession)] {
+        store.workspaces.flatMap { workspace in
+            workspace.orderedGroups.flatMap { group in
+                group.tabs.compactMap { tab in
+                    tab.conversationSession.map { (workspace.id, group.id, tab, $0) }
+                }
+            }
+        }
+    }
+
+    private func conversationTab(_ paneID: PaneID)
+        -> (workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab, pane: ConversationPaneSession)? {
+        conversationTabs.first { $0.pane.paneID == paneID }
+    }
+
+    // MARK: - Server
+
+    /// Saved conversation panes need the server's host whether or not new ones are offered. The
+    /// server's runtime files do not survive a restart of the Mac, so they are written each launch.
+    func startConversationsIfNeeded() {
+        // Whether or not conversations start: a marker this Mac no longer wants must not stay.
+        applyFullAccessSetting()
+        guard store.globalSettings.usesConversations || !conversationTabs.isEmpty
+                || conversations.memory.hasUsedConversations else { return }
+        // Started here even with no server, so a saved pane's first render has nothing to create.
+        conversations.start()
+        observeConversationSummaries()
+        guard conversations.isAvailable else { return }
+        conversationStartup = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await conversations.prepareServer(setupScript: store.globalSettings.conversationSetupScript)
+                let answered = await conversations.waitForHost()
+                followSavedConversations()
+                if answered { await noteWhetherServerHasConversations() }
+            } catch {
+                errorDescription = "Conversations could not start: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setAllowsFullConversationAccess(_ isAllowed: Bool) {
+        updateGlobalSettings { $0.allowsFullConversationAccess = isAllowed }
+        applyFullAccessSetting()
+        conversations.refreshOptions()
+    }
+
+    private func applyFullAccessSetting() {
+        guard let server = conversations.server, !conversations.usesFixture else { return }
+        do {
+            try server.files.setFullAccess(store.globalSettings.allowsFullConversationAccess)
+        } catch {
+            errorDescription = "Could not change full access for conversations: \(error.localizedDescription)"
+        }
+    }
+
+    /// Turning it on keeps the setting only once the server's conversation host has answered.
+    func setUsesConversations(_ isOn: Bool) async {
+        guard !conversations.isEnabling else { return }
+        guard isOn else {
+            updateGlobalSettings { $0.usesConversations = false }
+            conversations.refreshOptions()
+            await noteWhetherServerHasConversations()
+            return
+        }
+        guard conversations.isAvailable else {
+            errorDescription = ConversationSettingError.noServer.localizedDescription
+            return
+        }
+        conversations.isEnabling = true
+        defer { conversations.isEnabling = false }
+        let wasEnabled = conversations.server?.files.isEnabled == true
+        do {
+            conversations.start()
+            observeConversationSummaries()
+            try await conversations.prepareServer(setupScript: store.globalSettings.conversationSetupScript)
+            guard await conversations.waitForHost() else { throw ConversationSettingError.noAnswer }
+            conversations.recordUsed()
+            updateGlobalSettings { $0.usesConversations = true }
+            conversations.refreshOptions()
+        } catch {
+            errorDescription = error.localizedDescription
+            if !wasEnabled, conversationTabs.isEmpty, !conversations.memory.hasUsedConversations {
+                do { try conversations.server?.files.disable() } catch { errorDescription = error.localizedDescription }
+                conversations.stop()
+            }
+        }
+    }
+
+    /// Turning the setting off never removes the marker. A list taken here can be cut short or
+    /// overtaken by a new conversation, and removing it on that evidence could leave one with no
+    /// host to restart. The marker goes with the next restart of the Mac, and is only written
+    /// again while something still needs it.
+    private func noteWhetherServerHasConversations() async {
+        guard let session = conversations.session else { return }
+        do {
+            let summaries = try await session.list()
+            // A cut-off list may be hiding one that is not archived.
+            conversations.setServerHasConversations(
+                session.conversationsTruncated || !summaries.allSatisfy(\.archived))
+        } catch {
+            // Unknown counts as yes, which costs an idle process at most.
+            conversations.setServerHasConversations(true)
+            ConversationCoordinator.log("Could not list conversations: \(error.localizedDescription)")
+        }
+    }
+
+    /// An agent can ask for a page before its pane has ever been on screen, so saved panes follow
+    /// their conversations from launch.
+    private func followSavedConversations() {
+        for location in conversationTabs where location.pane.conversationID != nil {
+            let model = conversationViewModel(for: location.pane, workspaceID: location.workspaceID)
+            Task { await model.activate() }
+        }
+    }
+
+    func setConversationSetupScript(_ path: String) {
+        do {
+            _ = try ConversationServerFiles.absoluteSetupScript(path)
+        } catch {
+            errorDescription = error.localizedDescription
+            return
+        }
+        updateGlobalSettings { $0.conversationSetupScript = path }
+        guard let server = conversations.server, server.files.isEnabled else { return }
+        do {
+            try server.files.writeSetupScript(store.globalSettings.conversationSetupScript)
+        } catch {
+            errorDescription = "The setup script setting could not be saved for the server: \(error.localizedDescription)"
+        }
+        conversations.refreshOptions()
+    }
+
+    // MARK: - New panes
+
+    /// The content a new workspace or pane takes. nil means a terminal, which is also what a
+    /// conversation choice gives while conversations are off.
+    func newPaneTabContent(
+        _ kind: NewPaneContent,
+        settings: TerminalPreferences,
+        workspace: Workspace,
+        directory: URL,
+        conversationBaseFolder: () throws -> URL
+    ) throws -> TabContent? {
+        switch kind {
+        case .terminal:
+            return nil
+        case .browser:
+            guard let url = Self.browserStartPage else { throw AppModelError.defaultBrowserURLInvalid }
+            return .browser(BrowserSession(url: url, profile: browserDataProfileResolver.resolve(
+                scope: settings.browserDataScope, workspace: workspace, sourceWorkingDirectory: directory)))
+        case .conversation:
+            return try newConversationContent(settings: settings, baseFolder: conversationBaseFolder)
+        }
+    }
+
+    private func newConversationContent(
+        settings: TerminalPreferences,
+        baseFolder: () throws -> URL
+    ) throws -> TabContent? {
+        guard store.globalSettings.usesConversations, conversations.isAvailable else { return nil }
+        conversations.start()
+        observeConversationSummaries()
+        return .conversation(ConversationPaneSession(
+            agent: settings.defaultConversationAgent,
+            baseFolder: try baseFolder().path))
+    }
+
+    /// The picker opens what is chosen in the pane it was asked from.
+    func presentConversationPicker(in tabGroupID: TabGroupID? = nil) {
+        conversationPickerDestination = (store.selectedWorkspaceID,
+                                         tabGroupID ?? selectedWorkspace.focusedTabGroupID)
+        isConversationPickerPresented = true
+    }
+
+    func createConversationTab(in tabGroupID: TabGroupID? = nil) {
+        guard offersConversations else { return }
+        perform {
+            let workspaceID = store.selectedWorkspaceID
+            let workspace = selectedWorkspace
+            let groupID = tabGroupID ?? workspace.focusedTabGroupID
+            let settings = try store.resolvedSettings(for: workspaceID)
+            let source = workspace.group(id: groupID)?.selectedTab
+            guard let content = try newConversationContent(settings: settings, baseFolder: {
+                try conversationBaseFolder(from: source, in: workspaceID)
+            }) else {
+                throw ConversationSettingError.noServer
+            }
+            try addConversation(content, to: workspaceID, groupID: groupID)
+        }
+    }
+
+    func conversationBaseFolder(from source: Tab?, in workspaceID: WorkspaceID) throws -> URL {
+        if let conversation = source?.conversationSession {
+            return URL(fileURLWithPath: conversation.baseFolder, isDirectory: true)
+        }
+        return try newSessionWorkingDirectory(
+            for: workspaceID, activePaneFallback: source?.terminalSession?.workingDirectory)
+    }
+
+    private func addConversation(_ content: TabContent, to workspaceID: WorkspaceID, groupID: TabGroupID) throws {
+        let tabID = try store.addTab(to: workspaceID, tabGroupID: groupID, content: content)
+        restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: groupID)
+        if let tab = store.workspaces.first(where: { $0.id == workspaceID })?.tab(id: tabID) {
+            focusContent(of: tab)
+        }
+    }
+
+    /// Shows a conversation that already exists on the server, where it is already open or in a
+    /// new tab. `emptyPaneID` is the unused new-conversation pane it was picked from.
+    func openExistingConversation(
+        _ summary: ConversationSummary,
+        from emptyPaneID: PaneID? = nil,
+        into destination: (workspaceID: WorkspaceID, groupID: TabGroupID)? = nil
+    ) {
+        let source = emptyPaneID.flatMap(conversationTab)
+        if let existing = conversationTabs.first(where: { $0.pane.conversationID == summary.id }) {
+            revealTab(existing.tab.id, in: existing.workspaceID)
+        } else {
+            perform {
+                conversations.start()
+                observeConversationSummaries()
+                let workspaceID = source?.workspaceID ?? destination?.workspaceID ?? store.selectedWorkspaceID
+                let groupID = source?.groupID ?? destination?.groupID
+                    ?? store.workspaces.first(where: { $0.id == workspaceID })?.focusedTabGroupID
+                guard let groupID else { throw AppModelError.workspaceUnavailable(workspaceID) }
+                try addConversation(.conversation(ConversationPaneSession(
+                    conversationID: summary.id, agent: summary.agent, baseFolder: summary.baseFolder,
+                    folder: summary.folder, title: summary.title)), to: workspaceID, groupID: groupID)
+            }
+        }
+        conversations.setServerHasConversations(true)
+        guard let source, source.pane.conversationID == nil,
+              conversations.model(for: source.pane.paneID)?.draft.isEmpty != false,
+              store.workspaces.first(where: { $0.id == source.workspaceID })?.tab(id: source.tab.id) != nil,
+              conversationTabs.contains(where: { $0.pane.conversationID == summary.id }) else { return }
+        perform {
+            _ = try store.closeTab(workspaceID: source.workspaceID, tabGroupID: source.groupID, tabID: source.tab.id)
+            conversations.release(source.pane.paneID)
+        }
+    }
+
+    // MARK: - Panes
+
+    func conversationViewModel(
+        for pane: ConversationPaneSession,
+        workspaceID: WorkspaceID
+    ) -> ConversationViewModel {
+        if let model = conversations.model(for: pane.paneID) { return model }
+        let paneID = pane.paneID
+        var picks = conversations.memory.picks(for: workspaceID)
+        // A profile, model and reasoning level belong to the agent they were picked for.
+        if picks.agent != pane.agent {
+            picks.profile = nil
+            picks.model = nil
+            picks.reasoning = nil
+        }
+        picks.agent = pane.agent
+        let model = ConversationViewModel(
+            session: conversations.start(),
+            conversationID: pane.conversationID,
+            baseFolder: pane.baseFolder,
+            serverName: "this Mac",
+            picks: picks,
+            usedFolders: conversations.memory.usedFolders(for: workspaceID),
+            openURL: { [weak self] url, fromAgent in
+                self?.openConversationURL(url, fromAgent: fromAgent, paneID: paneID)
+            },
+            pickFolderElsewhere: { [weak self] in await self?.pickConversationFolder() })
+        model.autoOpensAgentPages = true
+        model.settingsDefaults = { [weak self] agent in
+            guard let self else { return ConversationStartingChoices() }
+            let workspaceID = self.conversationTab(paneID)?.workspaceID ?? workspaceID
+            return self.resolvedSettings(for: .workspace(workspaceID))?.conversationChoices(for: agent)
+                ?? ConversationStartingChoices()
+        }
+        model.usesSetupScript = { [weak self] in
+            self?.store.globalSettings.conversationSetupScript.isEmpty == false
+        }
+        model.onConversationCreated = { [weak self] summary in
+            self?.conversationWasCreated(summary, paneID: paneID)
+        }
+        model.onPicksChanged = { [weak self] picks in
+            self?.conversationPicksChanged(picks, paneID: paneID)
+        }
+        model.onOpenExisting = { [weak self] summary in
+            self?.openExistingConversation(summary, from: paneID)
+        }
+        // Every clicked link comes here; openFromConversation decides what macOS may be given.
+        model.handlesAnyLink = true
+        model.openFile = { [weak self] path in self?.openConversationFile(path, paneID: paneID) }
+        model.openTerminal = { [weak self] in self?.openTerminalForConversation(paneID: paneID) }
+        model.openTerminalInFolder = { [weak self] folder in
+            self?.splitConversationPane(paneID, withTerminalAt: folder)
+        }
+        conversations.keep(model, for: paneID)
+        watchAgentPages(of: model, paneID: paneID)
+        return model
+    }
+
+    /// Pages an agent asks for open even while its tab is not the one on screen.
+    private func watchAgentPages(of model: ConversationViewModel, paneID: PaneID) {
+        withObservationTracking {
+            _ = model.openRequestIDs
+            _ = model.isLive
+        } onChange: { [weak self, weak model] in
+            Task { @MainActor in
+                guard let self, let model, self.conversations.model(for: paneID) === model else { return }
+                model.syncAgentPages()
+                self.watchAgentPages(of: model, paneID: paneID)
+            }
+        }
+    }
+
+    private func conversationWasCreated(_ summary: ConversationSummary, paneID: PaneID) {
+        guard let location = conversationTab(paneID) else { return }
+        perform {
+            try store.updateConversationSession(
+                workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id
+            ) {
+                $0.conversationID = summary.id
+                $0.agent = summary.agent
+                $0.folder = summary.folder
+                $0.title = summary.title
+            }
+            try conversations.memory.recordFolder(summary.folder, for: location.workspaceID)
+        }
+        conversations.setServerHasConversations(true)
+        conversations.model(for: paneID)?.usedFolders = conversations.memory.usedFolders(for: location.workspaceID)
+    }
+
+    private func conversationPicksChanged(_ picks: ConversationPicks, paneID: PaneID) {
+        guard let location = conversationTab(paneID) else { return }
+        perform {
+            try conversations.memory.save(picks, for: location.workspaceID)
+            if let agent = picks.agent {
+                try store.updateConversationSession(
+                    workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id
+                ) { $0.agent = agent }
+            }
+        }
+    }
+
+    private func openConversationURL(_ url: URL, fromAgent: Bool, paneID: PaneID) {
+        guard let location = conversationTab(paneID) else { return }
+        openFromConversation(url, fromAgent: fromAgent, workspaceID: location.workspaceID,
+                             tabID: location.tab.id, paneID: paneID)
+    }
+
+    /// A file named in a conversation. The name is the agent's, so nothing is ever handed to its
+    /// default app: a page opens beside the conversation, something readable is previewed, and
+    /// everything else is only shown in Finder.
+    func openConversationFile(_ path: String, paneID: PaneID) {
+        guard let location = conversationTab(paneID) else { return }
+        // A link is judged by what it points to, not by its name.
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+            perform { throw AppModelError.fileUnavailable(path) }
+            return
+        }
+        let kind = url.pathExtension.lowercased()
+        if conversationFiles.wantsReveal() || isDirectory.boolValue
+            || FileManager.default.isExecutableFile(atPath: url.path) || Self.launchedKinds.contains(kind) {
+            conversationFiles.reveal(url)
+        } else if ["html", "htm"].contains(kind) {
+            if openInExternalBrowser(url, workspaceID: location.workspaceID, mayActivate: false) { return }
+            createBrowserPane(
+                url: url, in: location.workspaceID, tabID: location.tab.id, beside: paneID, takesFocus: false)
+        } else if Self.isPreviewable(kind) {
+            previewedConversationFile = url
+        } else {
+            conversationFiles.reveal(url)
+        }
+    }
+
+    /// Kinds that run something when opened, whatever their permissions say.
+    private static let launchedKinds: Set<String> = ["command", "tool", "terminal"]
+
+    private static func isPreviewable(_ kind: String) -> Bool {
+        // Source kinds macOS has no type for, or takes for something else (`ts` is a video).
+        if ["md", "markdown", "rs", "ts", "tsx", "jsx", "kt", "cs", "go", "toml", "yaml", "yml",
+            "log", "sql"].contains(kind) { return true }
+        guard let type = UTType(filenameExtension: kind) else { return false }
+        return [UTType.image, .pdf, .plainText, .json, .commaSeparatedText, .sourceCode]
+            .contains { type.conforms(to: $0) }
+    }
+
+    private func pickConversationFolder() async -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        return await panel.begin() == .OK ? panel.url?.path : nil
+    }
+
+    private func openTerminalForConversation(paneID: PaneID) {
+        guard let location = conversationTab(paneID) else { return }
+        perform {
+            try createTerminalTab(
+                workingDirectory: URL(fileURLWithPath: location.pane.folder, isDirectory: true),
+                initialCommand: nil,
+                workspaceID: location.workspaceID,
+                tabGroupID: location.groupID)
+        }
+    }
+
+    /// What the server offers for an agent in the folder of the settings scope being edited. A
+    /// sidebar folder has no directory of its own, so it is asked about as Global is.
+    func conversationOptions(
+        for agent: ConversationAgent, scope: TerminalSettingsScope = .global
+    ) async throws -> ConversationOptionsResult {
+        guard await conversations.waitForHost(), let session = conversations.session else {
+            throw ConversationSessionError.notConnected
+        }
+        var folder = NSHomeDirectory()
+        if case .workspace(let id) = scope,
+           let workspace = store.workspaces.first(where: { $0.id == id }) {
+            folder = try conversationBaseFolder(from: workspace.selectedTab, in: id).path
+        }
+        // Every profile the script knows, so one can be chosen here whatever the folder.
+        return try await session.options(agent: agent, baseFolder: folder, allProfiles: true)
+    }
+
+    /// The status strip's folder: a terminal beside the conversation, whatever a new pane opens
+    /// with otherwise. A folder that is gone is an error, never a terminal somewhere else.
+    func splitConversationPane(_ paneID: PaneID, withTerminalAt folder: String) {
+        guard let location = conversationTab(paneID) else { return }
+        perform {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                throw AppModelError.folderUnavailable(folder)
+            }
+            try store.selectTab(
+                workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id)
+            try splitTerminal(
+                beside: location.groupID, in: location.workspaceID, edge: .right,
+                workingDirectory: URL(fileURLWithPath: folder, isDirectory: true))
+        }
+    }
+
+    // MARK: - Labels and state
+
+    /// Keeps each conversation tab's saved label in step with the server's list.
+    func observeConversationSummaries() {
+        guard let session = conversations.session, observedConversationSession !== session else { return }
+        observedConversationSession = session
+        trackConversationSummaries(of: session)
+        trackConversationStates(of: session)
+    }
+
+    private func trackConversationSummaries(of session: ConversationSession) {
+        withObservationTracking {
+            _ = session.conversations
+        } onChange: { [weak self, weak session] in
+            Task { @MainActor in
+                guard let self, let session, self.conversations.session === session else { return }
+                self.syncConversationTabs()
+                self.trackConversationSummaries(of: session)
+            }
+        }
+    }
+
+    private func trackConversationStates(of session: ConversationSession) {
+        withObservationTracking {
+            _ = stateVersion
+            for location in conversationTabs {
+                _ = conversationState(for: location.tab)
+            }
+        } onChange: { [weak self, weak session] in
+            Task { @MainActor in
+                guard let self, let session, self.conversations.session === session else { return }
+                self.conversations.refreshReadConversations()
+                self.forgetRowReadsOfMovedOnConversations()
+                self.markConversationsInFrontOfUserRead()
+                self.trackConversationStates(of: session)
+            }
+        }
+    }
+
+    private func forgetRowReadsOfMovedOnConversations() {
+        for location in conversationTabs where rowAcknowledgedFinishedTabs.contains(location.tab.id) {
+            guard let id = location.pane.conversationID, let state = conversations.state(for: id),
+                  state.agentActivity != .finished else { continue }
+            rowAcknowledgedFinishedTabs.remove(location.tab.id)
+        }
+    }
+
+    /// A turn that finishes in the tab being looked at has nothing to announce.
+    private func markConversationsInFrontOfUserRead() {
+        for location in conversationTabs where isTabInFrontOfUser(
+            workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id) {
+            markConversationRead(location.tab)
+        }
+    }
+
+    func markConversationRead(_ tab: Tab) {
+        guard let id = tab.conversationSession?.conversationID else { return }
+        conversations.markRead(id)
+    }
+
+    private func syncConversationTabs() {
+        if conversations.session?.conversations.contains(where: { !$0.archived }) == true {
+            conversations.setServerHasConversations(true)
+        }
+        for location in conversationTabs {
+            guard let id = location.pane.conversationID, let summary = conversations.summary(for: id),
+                  location.pane.title != summary.title || location.pane.folder != summary.folder
+                    || location.pane.agent != summary.agent else { continue }
+            perform {
+                try store.updateConversationSession(
+                    workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id
+                ) {
+                    $0.title = summary.title
+                    $0.folder = summary.folder
+                    $0.agent = summary.agent
+                }
+            }
+        }
+    }
+
+    /// What a tab has to announce: nothing for a finished turn already read.
+    func conversationState(for tab: Tab) -> ConversationState? {
+        tab.conversationSession?.conversationID.flatMap { conversations.unreadState(for: $0) }
+    }
+
+    /// The state that would show most urgently, so a workspace row says what needs the person.
+    func conversationState(forWorkspace workspaceID: WorkspaceID) -> ConversationState? {
+        let states = store.workspaces.first { $0.id == workspaceID }?.allTabs
+            .compactMap { tab -> ConversationState? in
+                let state = conversationState(for: tab)
+                // Opening the workspace reads its finished turns for the row, as with terminals.
+                return state?.agentActivity == .finished && rowAcknowledgedFinishedTabs.contains(tab.id)
+                    ? nil : state
+            } ?? []
+        let urgent = AgentActivity.mostUrgent(of: states.compactMap(\.agentActivity))
+        return states.first { $0.agentActivity == urgent && urgent != nil }
+    }
+
+    /// The agent a workspace row names: the conversation in front, else the terminal's, else any
+    /// conversation the workspace holds.
+    func rowAgentIdentity(forWorkspace workspaceID: WorkspaceID) -> AgentIdentity? {
+        _ = stateVersion
+        let workspace = store.workspaces.first { $0.id == workspaceID }
+        if let selected = workspace?.selectedTab?.conversationSession {
+            return selected.agent.agentIdentity
+        }
+        return agentIdentity(forWorkspace: workspaceID)
+            ?? workspace?.allTabs.lazy.compactMap { $0.conversationSession?.agent.agentIdentity }.first
+    }
+}
+
+#if DEBUG
+extension AppModel {
+    static let conversationFixtureArgument = "--conversation-fixture"
+
+    /// Shows a recorded conversation with no server, for screenshots.
+    func openConversationFixtureIfRequested(arguments: [String] = ProcessInfo.processInfo.arguments) {
+        guard let index = arguments.firstIndex(of: Self.conversationFixtureArgument),
+              arguments.indices.contains(index + 1) else { return }
+        perform {
+            let data = try Data(contentsOf: URL(fileURLWithPath: arguments[index + 1]))
+            let first = try JSONDecoder().decode(
+                ConversationSequencedEvent.self, from: Data(data.prefix { $0 != UInt8(ascii: "\n") }))
+            guard case .created(let summary) = first.event else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            conversations.use(try ScriptedConversationTransport(jsonl: data))
+            conversations.start()
+            observeConversationSummaries()
+            openExistingConversation(summary)
+        }
+    }
+}
+#endif
+
+/// What a conversation's file can do outside the app. There is deliberately no way to open one.
+struct ConversationFileOpener {
+    var reveal: @MainActor (URL) -> Void
+    var wantsReveal: @MainActor () -> Bool
+    /// Only ever given a `mailto:` link.
+    var composeMail: @MainActor (URL) -> Void
+
+    static let system = ConversationFileOpener(
+        reveal: { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
+        wantsReveal: { NSEvent.modifierFlags.contains(.option) },
+        composeMail: { NSWorkspace.shared.open($0) })
+}

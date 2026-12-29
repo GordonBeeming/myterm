@@ -238,6 +238,12 @@ struct MyTermCommands: Commands {
                 .shortcut(MyTermCommandShortcuts.newTerminalTab)
             Button("New Browser Tab") { startup.model?.createBrowserTab() }
                 .shortcut(MyTermCommandShortcuts.newBrowserTab)
+            if startup.model?.offersConversations == true {
+                Button("New Conversation") { startup.model?.createConversationTab() }
+            }
+            if startup.model?.offersOpenConversation == true {
+                Button("Open Conversation…") { startup.model?.presentConversationPicker() }
+            }
             Button("Rename Tab…") { startup.model?.beginRenamingSelectedTab() }
                 .shortcut(MyTermCommandShortcuts.renameTab)
             // Edit > Undo does the same while a terminal has focus; this is the route that still

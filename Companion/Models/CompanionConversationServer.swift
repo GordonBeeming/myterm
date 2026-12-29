@@ -1,0 +1,432 @@
+import Foundation
+import MyTermCore
+import MyTermRemote
+import MyTermUI
+import Observation
+import UIKit
+
+struct ConversationRoute: Hashable, Sendable {
+    let serverID: String
+    /// nil for a conversation that has not been started yet.
+    let conversationID: String?
+    var baseFolder: String
+    /// Tells one new conversation from the next, even in the same folder.
+    var draftID: UUID? = nil
+    var id: String { "\(serverID)|\(conversationID ?? "new:\(draftID?.uuidString ?? "")")" }
+
+    static func new(serverID: String, baseFolder: String) -> ConversationRoute {
+        ConversationRoute(serverID: serverID, conversationID: nil, baseFolder: baseFolder, draftID: UUID())
+    }
+}
+
+/// Text a person had typed and not sent when its server's conversations were closed, kept so that
+/// coming back to the server brings it back.
+@MainActor
+final class ConversationDrafts {
+    struct Draft {
+        var text: String
+        var picks: ConversationPicks
+        var baseFolder: String
+    }
+
+    private struct Key: Hashable {
+        let serverID: String
+        /// nil for the new conversation.
+        let conversationID: String?
+    }
+
+    private var drafts: [Key: Draft] = [:]
+
+    func keep(_ draft: Draft, serverID: String, conversationID: String?) {
+        drafts[Key(serverID: serverID, conversationID: conversationID)] = draft
+    }
+
+    func draft(serverID: String, conversationID: String?) -> Draft? {
+        drafts[Key(serverID: serverID, conversationID: conversationID)]
+    }
+
+    func take(serverID: String, conversationID: String?) -> Draft? {
+        drafts.removeValue(forKey: Key(serverID: serverID, conversationID: conversationID))
+    }
+}
+
+/// The conversations of the one MyTerm server that is selected: whether it has them at all, the
+/// session that follows them and the pane state of those that have been opened.
+@MainActor
+@Observable
+final class CompanionConversationServer {
+    static let settingKey = "usesConversations"
+    static let needsUpdateMessage = "This server needs updating"
+
+    enum Availability: Equatable {
+        case checking
+        case available
+        case needsUpdate
+        case unreachable
+    }
+
+    let serverID: String
+    let name: String
+    private(set) var availability = Availability.checking
+    private(set) var session: ConversationSession?
+    /// Also carries the server's terminal once conversations are on this connection.
+    private(set) var link: RelayServerLink?
+    /// The page to show in the app's browser.
+    var presentedPage: PresentedPage?
+    var openProblem: String?
+    /// Set while a conversation's project picker is asking for a folder elsewhere on the server.
+    private(set) var isPickingFolder = false
+
+    struct PresentedPage: Identifiable {
+        let url: URL
+        var id: String { url.absoluteString }
+    }
+
+    @ObservationIgnored private var models: [String: ConversationViewModel] = [:]
+    /// How many views are showing each pane state.
+    @ObservationIgnored private var shown: [ObjectIdentifier: Int] = [:]
+    @ObservationIgnored private var listRequest = 0
+    /// The one new conversation being written, kept until it is sent or its text is cleared.
+    @ObservationIgnored private var newConversation: (route: ConversationRoute, model: ConversationViewModel)?
+    @ObservationIgnored private let drafts: ConversationDrafts
+    private var listState = ListStatus.connecting
+    @ObservationIgnored private var preparation: Task<Void, Never>?
+    @ObservationIgnored private var closed = false
+    @ObservationIgnored private var suspended = false
+    @ObservationIgnored private var folderChoice: CheckedContinuation<String?, Never>?
+
+    init(serverID: String, name: String, drafts: ConversationDrafts = ConversationDrafts()) {
+        self.drafts = drafts
+        self.serverID = serverID
+        self.name = name
+    }
+
+    static var clientInfo: ConversationClientInfo {
+        ConversationClientInfo(name: UIDevice.current.name,
+                               kind: UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone)
+    }
+
+    var conversations: [ConversationSummary] {
+        (session?.conversations ?? []).filter { !$0.archived }
+    }
+
+    /// The line under the list when the server holds more conversations than it sent.
+    var olderConversationsNotice: String? {
+        session?.conversationsTruncated == true ? ConversationWording.olderConversationsNotShown : nil
+    }
+
+    /// Whether an agent is stopped until the person answers. A finished turn waiting for the next
+    /// message is not that.
+    var isWaitingForPerson: Bool {
+        conversations.contains { $0.state.needsPerson }
+    }
+
+    enum ListStatus: Equatable {
+        case live
+        case connecting
+        case reconnecting
+        case failed(String)
+    }
+
+    /// Whether the listed conversations are current. A greeted server is not enough: the list
+    /// itself has to have arrived.
+    var listStatus: ListStatus {
+        switch session?.connection {
+        case .ready: listState
+        case .connecting, nil: .connecting
+        case .disconnected: .reconnecting
+        case .failed(let message): .failed(message)
+        }
+    }
+
+    /// Asks for the list again, or starts the connection over when there is none to ask on.
+    func retryList() async {
+        if case .ready = session?.connection {
+            await refreshList()
+        } else {
+            await reconnect()
+        }
+    }
+
+    private func refreshList() async {
+        guard let session else { return }
+        listRequest += 1
+        let request = listRequest
+        listState = .connecting
+        do {
+            try await session.list()
+            guard request == listRequest else { return }
+            listState = .live
+        } catch {
+            guard request == listRequest else { return }
+            listState = .failed(error.localizedDescription)
+        }
+    }
+
+    /// The session says when it is greeted, not whether its list followed, so this asks each time.
+    private func followConnection() {
+        guard let session, !closed else { return }
+        let connection = withObservationTracking {
+            session.connection
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followConnection() }
+        }
+        if case .ready = connection {
+            Task { await refreshList() }
+        } else {
+            listRequest += 1
+            listState = .connecting
+        }
+    }
+
+    /// Starts the connection over, for a conversation channel that failed.
+    func reconnect() async {
+        await link?.reset()
+    }
+
+    /// Folders conversations on this server were started from, most recent first. They are
+    /// offered for a new one; none is chosen for the person.
+    var usedBaseFolders: [String] {
+        var seen: Set<String> = []
+        return conversations.sorted { $0.updatedAt > $1.updatedAt }
+            .map(\.baseFolder)
+            .filter { seen.insert($0).inserted }
+    }
+
+    /// Checks the server and starts following its conversations. Nothing else may hold this
+    /// device's relay connection while it checks. Calling it again retries a server that failed.
+    func prepare(support: RelayConversationSupport, open: @escaping RelayServerOpener) async {
+        if let preparation {
+            await preparation.value
+            return
+        }
+        guard session == nil, !closed else { return }
+        guard !suspended else {
+            availability = .unreachable
+            return
+        }
+        let task = Task { await check(support: support, open: open) }
+        preparation = task
+        await task.value
+        preparation = nil
+    }
+
+    /// Gives the relay connection up to a terminal. A check cut short can be retried.
+    func stopChecking() async {
+        preparation?.cancel()
+        await preparation?.value
+    }
+
+    private func check(support: RelayConversationSupport, open: @escaping RelayServerOpener) async {
+        availability = .checking
+        do {
+            let hello = try ConversationFrameCodec.frame(
+                ConversationRequest.Hello(client: Self.clientInfo), id: UUID().uuidString)
+            let supported = try await support.supportsConversations(
+                server: serverID, hello: RelayConversationFrame(kind: hello.kind, payload: hello.payload),
+                open: open)
+            guard !closed else { return }
+            guard supported else {
+                availability = .needsUpdate
+                return
+            }
+            let link = RelayServerLink(open: open)
+            self.link = link
+            if suspended { await link.suspend() }
+            await follow(RelayConversationTransport(link: link))
+            await link.startConversations()
+        } catch {
+            guard !closed else { return }
+            availability = .unreachable
+            guard !Task.isCancelled else { return }
+            await DiagnosticsLog.shared.record(category: "conversation", "support check failed",
+                                               detail: error.localizedDescription)
+        }
+    }
+
+    /// Follows the server behind `transport`.
+    func follow(_ transport: any ConversationTransport) async {
+        let session = ConversationSession(transport: transport, client: Self.clientInfo)
+        self.session = session
+        availability = .available
+        session.start()
+        followConnection()
+        do {
+            // Before the hello this only records the wish; the session asks once it has connected.
+            try await session.watchList(true)
+        } catch ConversationSessionError.notConnected {
+        } catch {
+            await DiagnosticsLog.shared.record(category: "conversation", "list failed",
+                                               detail: error.localizedDescription)
+        }
+    }
+
+    /// The pane state for a conversation, kept while this server is selected.
+    func model(for route: ConversationRoute) -> ConversationViewModel? {
+        if let model = models[route.id] { return model }
+        guard let session else { return nil }
+        let isNew = route.conversationID == nil
+        let saved = drafts.take(serverID: serverID, conversationID: route.conversationID)
+        let opener = PageOpener(server: self)
+        let model = ConversationViewModel(
+            session: session, conversationID: route.conversationID, baseFolder: route.baseFolder,
+            serverName: name,
+            picks: saved?.picks ?? ConversationPicks(),
+            openURL: { url, _ in opener.open(url) },
+            pickFolderElsewhere: { await opener.server?.pickFolder() })
+        opener.canOpen = model.canOpen
+        model.onConversationCreated = { [weak self, weak model] summary in
+            guard let self, let model else { return }
+            let created = ConversationRoute(serverID: serverID, conversationID: summary.id,
+                                            baseFolder: summary.baseFolder)
+            models[created.id] = model
+        }
+        model.draft = saved?.text ?? ""
+        models[route.id] = model
+        if isNew {
+            let replaced = newConversation
+            newConversation = (route, model)
+            if let replaced { releaseIfDone(replaced.model) }
+        }
+        return model
+    }
+
+    /// The new conversation still being written, for the sidebar's entry to reopen. nil when there
+    /// is none, and a fresh one can be started.
+    func resumedNewConversation() -> ConversationRoute? {
+        if let newConversation {
+            // Once it has been created it is reached from the list, and this entry starts another.
+            if newConversation.model.conversationID == nil, holdsUnsentWork(newConversation.model) {
+                models[newConversation.route.id] = newConversation.model
+                return newConversation.route
+            }
+            self.newConversation = nil
+            releaseIfDone(newConversation.model)
+        }
+        guard let saved = drafts.draft(serverID: serverID, conversationID: nil) else { return nil }
+        return .new(serverID: serverID, baseFolder: saved.baseFolder)
+    }
+
+    /// Typed text, or a message still on its way that may yet come back.
+    private func holdsUnsentWork(_ model: ConversationViewModel) -> Bool {
+        !model.draft.isEmpty || model.isSending
+    }
+
+    func appeared(_ model: ConversationViewModel, for route: ConversationRoute) {
+        shown[ObjectIdentifier(model), default: 0] += 1
+        models[route.id] = model
+    }
+
+    /// Lets go of a conversation nothing is showing, unless it holds unsent work.
+    func disappeared(_ model: ConversationViewModel, for route: ConversationRoute) {
+        let key = ObjectIdentifier(model)
+        shown[key, default: 1] -= 1
+        guard shown[key, default: 0] <= 0 else { return }
+        shown[key] = nil
+        releaseIfDone(model)
+    }
+
+    private func releaseIfDone(_ model: ConversationViewModel) {
+        guard !closed, shown[ObjectIdentifier(model)] == nil else { return }
+        if model.isSending {
+            // Looked at again when the send settles, which can put the text back.
+            withObservationTracking {
+                _ = model.isSending
+            } onChange: { [weak self, weak model] in
+                Task { @MainActor in
+                    guard let self, let model else { return }
+                    self.releaseIfDone(model)
+                }
+            }
+            return
+        }
+        guard model.draft.isEmpty else { return }
+        if newConversation?.model === model { newConversation = nil }
+        models = models.filter { $0.value !== model }
+        guard let conversation = model.conversationID, let session else { return }
+        Task {
+            // Opened again in the meantime, it stays followed.
+            guard !models.values.contains(where: { $0.conversationID == conversation }) else { return }
+            await session.close(conversation)
+        }
+    }
+
+    /// Keeps what was typed for the next time this server is selected. A send cut off by closing
+    /// gets to put its text back first.
+    private func keepDrafts() async {
+        for _ in 0..<100 where models.values.contains(where: { $0.isSending }) {
+            await Task.yield()
+        }
+        for model in models.values where !model.draft.isEmpty {
+            drafts.keep(ConversationDrafts.Draft(text: model.draft, picks: model.picks, baseFolder: model.baseFolder),
+                        serverID: serverID, conversationID: model.conversationID)
+        }
+    }
+
+    /// How many pane states are being kept.
+    var retainedModelCount: Int { Set(models.values.map(ObjectIdentifier.init)).count }
+
+    private func pickFolder() async -> String? {
+        finishPickingFolder(nil)
+        guard !closed else { return nil }
+        return await withCheckedContinuation { continuation in
+            folderChoice = continuation
+            isPickingFolder = true
+        }
+    }
+
+    /// Answers the picker; nil when the person backed out. Safe to call more than once.
+    func finishPickingFolder(_ path: String?) {
+        isPickingFolder = false
+        folderChoice?.resume(returning: path)
+        folderChoice = nil
+    }
+
+    /// The app has left the screen: nothing connects, or keeps checking, until `resume`.
+    func suspend() async {
+        suspended = true
+        await stopChecking()
+        await link?.suspend()
+    }
+
+    func resume() async {
+        suspended = false
+        await link?.resume()
+    }
+
+    func close() async {
+        closed = true
+        finishPickingFolder(nil)
+        preparation?.cancel()
+        await preparation?.value
+        session?.stop()
+        await keepDrafts()
+        newConversation = nil
+        models = [:]
+        shown = [:]
+        await link?.close()
+        link = nil
+    }
+
+    @MainActor
+    private final class PageOpener {
+        weak var server: CompanionConversationServer?
+        var canOpen: (@MainActor (URL) -> Bool)?
+
+        init(server: CompanionConversationServer) { self.server = server }
+
+        func open(_ url: URL) {
+            guard let server else { return }
+            guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+                server.openProblem = "That file is on \(server.name), so it can't be opened here."
+                return
+            }
+            guard canOpen?(url) == true else {
+                server.openProblem = "That page is served by \(server.name) to itself. "
+                    + "Open it there; this device can't reach it."
+                return
+            }
+            server.presentedPage = PresentedPage(url: url)
+        }
+    }
+}

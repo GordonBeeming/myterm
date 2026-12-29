@@ -268,7 +268,10 @@ private struct JumpPaletteRowView: View {
         switch row.destination {
         case .folder: "folder"
         case .workspace: "rectangle.split.2x1"
-        case .tab(let item), .contentLine(let item, _, _): item.tab.kind == .browser ? "globe" : "terminal"
+        case .tab(let item), .contentLine(let item, _, _):
+            item.tab.isConversation == true ? "bubble.left.and.bubble.right"
+                : item.tab.kind == .browser ? "globe" : "terminal"
+        case .newConversation: "plus.bubble"
         case .stateSuggestion: "circle"
         }
     }
@@ -336,7 +339,10 @@ private struct JumpPaletteRowView: View {
         switch row.destination {
         case .folder: kind = "Folder"
         case .workspace: kind = "Workspace"
-        case .tab(let item): kind = item.tab.kind == .browser ? "Browser" : "Terminal"
+        case .tab(let item):
+            kind = item.tab.isConversation == true ? "Conversation"
+                : item.tab.kind == .browser ? "Browser" : "Terminal"
+        case .newConversation: kind = "Action"
         case .contentLine(let item, _, _): kind = item.tab.kind == .browser ? "Browser page text" : "Terminal output"
         case .stateSuggestion: kind = "Agent state filter"
         }

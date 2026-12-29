@@ -1,0 +1,27 @@
+{"seq":1,"event":{"type":"conversation.created","summary":{"id":"conv-1","title":"Fast input drops","agent":"scripted","model":"script-1","reasoning":"high","permissions":"ask","baseFolder":"/tmp/projects","folder":"/tmp/projects/demo","state":{"kind":"idle"},"updatedAt":"2026-12-28T00:00:00Z","archived":false}}}
+{"seq":2,"event":{"type":"agent.session","sessionId":"sess-1"}}
+{"seq":3,"event":{"type":"message.user","message":"m1","request":"7f1c2a44-0d3e-4b55-9a6e-2f5d8c1b7e90","text":"Why does fast typing drop characters? See #313.","author":{"clientId":"c-mac","name":"Studio Mac","kind":"mac"},"delivery":"queued"}}
+{"seq":4,"event":{"type":"artifact.added","artifact":"a1","kind":"pullRequest","url":"https://github.com/example/demo/pull/313","title":"example/demo#313","sourceMessage":"m1"}}
+{"seq":5,"event":{"type":"message.delivery","message":"m1","delivery":"delivered"}}
+{"seq":6,"event":{"type":"turn.started","turn":"t1"}}
+{"seq":7,"event":{"type":"state.changed","state":{"kind":"working","headline":"Thinking"}}}
+{"seq":8,"event":{"type":"item.started","item":"i1","turn":"t1","kind":"thinking","headline":"Thinking"}}
+{"seq":9,"event":{"type":"item.completed","item":"i1","status":"ok","headline":"Thought for 4s","durationMs":4000}}
+{"seq":10,"event":{"type":"item.started","item":"i2","turn":"t1","kind":"tool","tool":"Read","headline":"Read input.rs"}}
+{"seq":11,"event":{"type":"item.completed","item":"i2","status":"ok","headline":"Read input.rs","durationMs":900}}
+{"seq":12,"event":{"type":"item.started","item":"i3","turn":"t1","kind":"tool","tool":"Bash","headline":"Run cargo test input"}}
+{"seq":13,"event":{"type":"prompt.requested","prompt":"p1","turn":"t1","kind":"permission","title":"Run a command","command":"cargo test input","options":[{"id":"allow","label":"Allow once"},{"id":"allowSession","label":"Allow for this conversation"},{"id":"deny","label":"Deny"}],"blocking":true}}
+{"seq":14,"event":{"type":"state.changed","state":{"kind":"waiting","waitingFor":"permission","headline":"Run a command"}}}
+{"seq":15,"event":{"type":"prompt.resolved","prompt":"p1","outcome":"answered","by":{"clientId":"c-phone","name":"iPhone","kind":"iphone"},"choices":["allow"],"label":"Allow once"}}
+{"seq":16,"event":{"type":"state.changed","state":{"kind":"working","headline":"Run cargo test input"}}}
+{"seq":17,"event":{"type":"item.completed","item":"i3","status":"ok","headline":"Ran cargo test input","durationMs":7100}}
+{"seq":18,"event":{"type":"open.requested","open":"o1","url":"http://localhost:19432/review","turn":"t1"}}
+{"seq":19,"event":{"type":"artifact.added","artifact":"a2","kind":"opened","url":"http://localhost:19432/review","sourceItem":"i3"}}
+{"seq":20,"event":{"type":"item.started","item":"i4","turn":"t1","kind":"text","headline":"Answer"}}
+{"seq":21,"event":{"type":"item.completed","item":"i4","status":"ok","headline":"Answer","durationMs":2100,"text":"The reader dropped bytes when a write was **partial**.\n\n- Fixed in `input.rs`\n- See https://github.com/example/demo/pull/313\n\n```rust\nwrite_all(&mut pty, bytes)?;\n```"}}
+{"seq":22,"event":{"type":"turn.completed","turn":"t1","status":"completed","durationMs":15200,"toolCalls":2}}
+{"seq":23,"event":{"type":"status.changed","status":{"contextUsed":68000,"contextWindow":200000,"repository":"demo","worktree":"demo","branch":"main","model":"script-1","reasoning":"high","permissions":"ask"}}}
+{"seq":24,"event":{"type":"state.changed","state":{"kind":"waiting","waitingFor":"message"}}}
+{"seq":25,"event":{"type":"message.user","message":"m2","text":"Run the relay tests too.","author":{"clientId":"c-phone","name":"iPhone","kind":"iphone"},"delivery":"delivered"}}
+{"seq":26,"event":{"type":"settings.changed","model":"script-2","by":{"clientId":"c-mac","name":"Studio Mac","kind":"mac"}}}
+{"seq":27,"event":{"type":"future.unknown","anything":{"nested":true}}}

@@ -1,0 +1,1039 @@
+import Foundation
+import MyTermCore
+import Observation
+
+/// A folder the person has worked in from this workspace, offered again in the project picker.
+public struct ConversationUsedFolder: Hashable, Sendable, Identifiable {
+    public var path: String
+    public var lastUsed: Date?
+
+    public var id: String { path }
+    public var name: String { ConversationWording.folderName(path) }
+
+    public init(path: String, lastUsed: Date? = nil) {
+        self.path = path
+        self.lastUsed = lastUsed
+    }
+}
+
+/// What the person chose for a new conversation. A field left nil follows the server's default,
+/// so a host that remembers these only pins what was actually picked.
+public struct ConversationPicks: Codable, Hashable, Sendable {
+    public var agent: ConversationAgent?
+    public var profile: String?
+    public var model: String?
+    public var reasoning: String?
+    public var permissions: ConversationPermissions?
+    /// The folder to work in; nil stays in the workspace folder.
+    public var project: String?
+    public var worktree: Bool?
+
+    public init(agent: ConversationAgent? = nil, profile: String? = nil, model: String? = nil,
+                reasoning: String? = nil, permissions: ConversationPermissions? = nil, project: String? = nil,
+                worktree: Bool? = nil) {
+        self.agent = agent
+        self.profile = profile
+        self.model = model
+        self.reasoning = reasoning
+        self.permissions = permissions
+        self.project = project
+        self.worktree = worktree
+    }
+}
+
+public struct ConversationChip: Hashable, Identifiable, Sendable {
+    public enum Kind: String, Sendable {
+        case identity, agent, profile, model, reasoning, permissions
+    }
+
+    public var kind: Kind
+    public var value: String
+    /// Shown before the value where the value alone would not say what it is.
+    public var caption: String?
+    /// Empty for a label.
+    public var choices: [ConversationChoice]
+    public var selected: String?
+    /// Set where what a choice means depends on the agent.
+    public var agent: ConversationAgent?
+
+    public var id: Kind { kind }
+    public var isPicker: Bool { !choices.isEmpty }
+    /// The agent is running with no sandbox, which should not look like any other choice.
+    public var isWarning: Bool { kind == .permissions && selected == ConversationPermissions.full.value }
+
+    public var accessibilityLabel: String {
+        var label = "\(caption ?? kind.rawValue.capitalized): \(value)"
+        if kind == .permissions, let selected,
+           let caption = ConversationWording.permissionsCaption(ConversationPermissions(selected), agent: agent) {
+            label += ", \(caption)"
+        }
+        return label
+    }
+}
+
+public enum ConversationPickerRow: Hashable, Sendable, Identifiable {
+    case folder(path: String, name: String, isRepository: Bool, branch: String?)
+    case used(ConversationUsedFolder)
+    case elsewhere
+    case workspace
+
+    public var id: String {
+        switch self {
+        case .folder(let path, _, _, _): "folder:\(path)"
+        case .used(let folder): "used:\(folder.path)"
+        case .elsewhere: "elsewhere"
+        case .workspace: "workspace"
+        }
+    }
+}
+
+public struct ConversationArtifactGroup: Hashable, Sendable, Identifiable {
+    public var title: String
+    public var artifacts: [ConversationArtifact]
+    public var id: String { title }
+}
+
+/// What the line above the composer says, when there is something to say.
+public enum ConversationStateLine: Equatable, Sendable {
+    case connection(String)
+    case state(ConversationState)
+}
+
+/// One conversation pane's state: the conversation (or the one about to be created), the draft,
+/// what is open on screen, and the actions. The host app keeps it for as long as the pane exists.
+@MainActor
+@Observable
+public final class ConversationViewModel {
+    public let session: ConversationSession
+    /// nil until the first message creates the conversation.
+    public private(set) var conversationID: String?
+    public let baseFolder: String
+    public var serverName: String
+    public var usedFolders: [ConversationUsedFolder]
+
+    /// Open the agent's pages as they arrive, not only when the person presses Open.
+    public var autoOpensAgentPages = false
+    /// Whether this device can reach a URL; a page on the server's own loopback may not be.
+    @ObservationIgnored public var canOpen: @MainActor (URL) -> Bool
+    @ObservationIgnored public var onConversationCreated: (@MainActor (ConversationSummary) -> Void)?
+    /// Set when the host shows an existing conversation somewhere else, e.g. in its own tab.
+    @ObservationIgnored public var onOpenExisting: (@MainActor (ConversationSummary) -> Void)?
+    @ObservationIgnored public var onPicksChanged: (@MainActor (ConversationPicks) -> Void)?
+    public var openTerminal: (@MainActor () -> Void)?
+    /// Set by a host that can open a terminal beside the conversation, at an absolute folder path.
+    public var openTerminalInFolder: (@MainActor (String) -> Void)?
+    /// Set by a host that can show a file the agent made, at its absolute path on the server. The
+    /// path comes from agent output, so the host must only ever view it, never run it.
+    public var openFile: (@MainActor (String) -> Void)?
+    /// Set by a host that handles every kind of address a person clicks, without handing the
+    /// others to the system to launch. Pages the agent opens stay limited to web and file.
+    public var handlesAnyLink = false
+    public var checkForServerUpdate: (@MainActor () -> Void)?
+    /// Set by the host when the server is too old to speak the conversation protocol at all.
+    public var serverNeedsUpdate = false
+    /// The host app's own settings for a new conversation with this agent.
+    @ObservationIgnored public var settingsDefaults: @MainActor (ConversationAgent) -> ConversationStartingChoices = { _ in
+        ConversationStartingChoices()
+    }
+    /// Whether the server runs a setup script, whose defaults then win over the settings.
+    @ObservationIgnored public var usesSetupScript: @MainActor () -> Bool = { false }
+
+    @ObservationIgnored private let openURLAction: @MainActor (URL, Bool) -> Void
+    @ObservationIgnored private let pickFolderElsewhereAction: @MainActor () async -> String?
+
+    public var draft = ""
+    public private(set) var picks: ConversationPicks
+    public private(set) var options: ConversationOptionsResult?
+    public private(set) var optionsError: String?
+    public private(set) var actionError: String?
+    public private(set) var isCreating = false
+    /// When this pane first saw the turn in flight; the log does not say when it began.
+    public private(set) var workingSince: Date?
+    /// A message of this pane's has had neither an acknowledgement nor a failure yet.
+    public private(set) var isSending = false
+    /// The server turned down the first message, so the conversation made for it holds nothing.
+    private var firstSendWasRefused = false
+    public private(set) var openGroups: Set<String> = []
+    public private(set) var openItems: Set<String> = []
+    public private(set) var rawItems: Set<String> = []
+    public private(set) var expandedDetails: Set<String> = []
+    public private(set) var isPinnedToBottom = true
+    public var isShowingArtifacts = false
+    public var isShowingProjectPicker = false
+    public private(set) var folders: ConversationFoldersResult?
+    public private(set) var foldersError: String?
+    public var folderFilter = ""
+    public private(set) var highlightedRow = 0
+    public private(set) var answeringPrompts: Set<String> = []
+    public private(set) var promptErrors: [String: String] = [:]
+    public private(set) var selectedOptions: [String: Set<String>] = [:]
+    public var promptText: [String: String] = [:]
+
+    @ObservationIgnored private var lastScrollOffset: CGFloat = 0
+    @ObservationIgnored private var lastContentHeight: CGFloat = 0
+    @ObservationIgnored private var createRequestID = UUID().uuidString
+    @ObservationIgnored private var seenPages: Set<String>?
+    /// What `options` was fetched for.
+    private var loadedOptionsKey: OptionsKey?
+    @ObservationIgnored private var runningOptions: (key: OptionsKey, task: Task<Void, Never>)?
+    /// Only the newest fetch may apply its answer, even when an older one asked for the same choices.
+    @ObservationIgnored private var optionsGeneration = 0
+    /// The choices the conversation was made from, while its first message is still to be accepted.
+    @ObservationIgnored private var createdPicks: ConversationPicks?
+    @ObservationIgnored private var foldersRequest = 0
+    @ObservationIgnored private var pendingFolderFilter: Task<Void, Never>?
+
+    public init(
+        session: ConversationSession,
+        conversationID: String? = nil,
+        baseFolder: String,
+        serverName: String = "the server",
+        picks: ConversationPicks = ConversationPicks(),
+        usedFolders: [ConversationUsedFolder] = [],
+        openURL: @escaping @MainActor (URL, _ fromAgent: Bool) -> Void,
+        pickFolderElsewhere: @escaping @MainActor () async -> String?
+    ) {
+        self.session = session
+        self.conversationID = conversationID
+        self.baseFolder = baseFolder
+        self.serverName = serverName
+        self.picks = picks
+        self.usedFolders = usedFolders
+        openURLAction = openURL
+        pickFolderElsewhereAction = pickFolderElsewhere
+        canOpen = { url in
+            #if os(iOS)
+            !Self.isLoopback(url)
+            #else
+            true
+            #endif
+        }
+    }
+
+    // MARK: Lifecycle
+
+    /// Safe to call every time the view appears.
+    public func activate() async {
+        session.start()
+        if let conversationID { session.open(conversationID) }
+        guard await waitForConnection() else { return }
+        // Asked again each time: the server's settings and setup script can have changed since.
+        await loadOptions()
+    }
+
+    public func openExisting(_ summary: ConversationSummary) {
+        if let onOpenExisting {
+            onOpenExisting(summary)
+            return
+        }
+        conversationID = summary.id
+        actionError = nil
+        seenPages = nil
+        firstSendWasRefused = false
+        createdPicks = nil
+        session.open(summary.id)
+        Task { await ensureOptions() }
+    }
+
+    public func retryCatchUp() {
+        guard let conversationID else { return }
+        session.open(conversationID)
+    }
+
+    // MARK: What is shown
+
+    public var timeline: ConversationTimeline? {
+        conversationID.map { session.timeline(for: $0) }
+    }
+
+    public var entries: [ConversationEntry] { timeline?.entries ?? [] }
+    public var summary: ConversationSummary? { timeline?.summary }
+    public var state: ConversationState { timeline?.state ?? .idle }
+    public var status: ConversationStatus? { timeline?.status }
+    public var isWorking: Bool { state.kind == .working }
+
+    /// A turn is in flight, whether it is running or stopped on the person.
+    public var canInterrupt: Bool {
+        switch state.kind {
+        case .working: true
+        case .waiting: state.waitingFor != .message
+        case .idle, .other: false
+        }
+    }
+
+    private var hasLoggedMessage: Bool {
+        entries.contains { if case .userMessage(let message) = $0 { message.author != nil } else { false } }
+    }
+
+    /// Agent, profile and project can still change: nothing has been accepted by an agent yet.
+    public var choicesAreOpen: Bool {
+        conversationID == nil || (firstSendWasRefused && !hasLoggedMessage)
+    }
+    public var isLive: Bool { conversationID.map { session.liveConversations.contains($0) } ?? false }
+    public var catchUpProblem: String? { conversationID.flatMap { session.subscriptionProblems[$0] } }
+
+    public var title: String {
+        summary?.title ?? (conversationID == nil ? "New conversation" : "Conversation")
+    }
+
+    public var agent: ConversationAgent {
+        if choicesAreOpen { return picks.agent ?? summary?.agent ?? matchingOptions?.defaults.agent ?? .claude }
+        return summary?.agent ?? .claude
+    }
+
+    public var agentName: String { ConversationWording.agentName(agent) }
+
+    private var agentInfo: ConversationAgentInfo? {
+        if let info = options?.agents.first(where: { $0.agent == agent }) { return info }
+        if case .ready(let agents) = session.connection { return agents.first { $0.agent == agent } }
+        return nil
+    }
+
+    /// The agent this pane would use, when the server says it cannot run it.
+    public var unavailableAgent: ConversationAgentInfo? {
+        agentInfo.flatMap { $0.available ? nil : $0 }
+    }
+
+    public var needsServerUpdate: Bool {
+        if serverNeedsUpdate { return true }
+        if case .failed(let message) = session.connection { return message.contains("protocol") }
+        return false
+    }
+
+    public var isConnected: Bool {
+        if case .ready = session.connection { true } else { false }
+    }
+
+    /// Why nothing can be sent right now; nil when the composer is usable.
+    public var composerDisabledReason: String? {
+        if needsServerUpdate { return "Update the MyTerm server on \(serverName) first" }
+        switch session.connection {
+        case .connecting: return "Connecting to \(serverName)…"
+        case .disconnected: return "Can't send while reconnecting"
+        case .failed(let message): return message
+        case .ready: break
+        }
+        if summary?.archived == true { return "This conversation is archived" }
+        if unavailableAgent != nil { return "\(agentName) isn't ready on \(serverName)" }
+        if isCreating { return "Starting the conversation…" }
+        return nil
+    }
+
+    public var canSend: Bool {
+        // One at a time: a second send's outcome must not be mistaken for the first's.
+        composerDisabledReason == nil && !isSending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            // Sending before the choices arrive would create with another agent's or folder's defaults.
+            && (!choicesAreOpen || loadedOptionsKey == optionsKey)
+    }
+
+    /// The folder the conversation was started in: the project picked for it, else the workspace's.
+    public var originFolder: String? { summary.map { $0.startFolder ?? $0.baseFolder } }
+
+    /// Where the agent is working now.
+    public var workingFolder: String? { status?.folder ?? summary?.folder }
+
+    public var artifacts: [ConversationArtifactGroup] {
+        guard let artifacts = timeline?.artifacts else { return [] }
+        return [
+            ConversationArtifactGroup(title: "Pull requests", artifacts: artifacts.pullRequests),
+            ConversationArtifactGroup(title: "Issues", artifacts: artifacts.issues),
+            ConversationArtifactGroup(title: "Files", artifacts: artifacts.files),
+            ConversationArtifactGroup(title: "Links", artifacts: artifacts.links),
+            ConversationArtifactGroup(title: "Opened by the agent", artifacts: artifacts.opened),
+            ConversationArtifactGroup(title: "Other", artifacts: artifacts.other),
+        ].filter { !$0.artifacts.isEmpty }
+    }
+
+    public var artifactCount: Int { timeline?.artifacts.all.count ?? 0 }
+
+    /// The permission or question the given turn is stopped on.
+    public func openPrompt(inTurn turn: String) -> ConversationPrompt? {
+        for case .prompt(let entry) in entries where entry.isOpen && entry.request.turn == turn {
+            return entry.request
+        }
+        return nil
+    }
+
+    public var stateLine: ConversationStateLine? {
+        guard conversationID != nil, !needsServerUpdate else { return nil }
+        if !isConnected {
+            let connection = switch session.connection {
+            case .connecting: "Connecting to \(serverName)…"
+            case .failed(let message): message
+            case .disconnected, .ready: "Reconnecting to \(serverName)…"
+            }
+            return .connection(isWorking ? "\(connection) · \(agentName) keeps working" : connection)
+        }
+        if ConversationWording.shownKind(state) != .idle { return .state(state) }
+        // Idle is only news once something has run.
+        let hasRun = entries.contains {
+            switch $0 {
+            case .work, .answer: true
+            default: false
+            }
+        }
+        return hasRun ? .state(.idle) : nil
+    }
+
+    /// Call as the state changes, so the elapsed time starts and stops with the turn.
+    public func noteWorking() {
+        if !isWorking {
+            workingSince = nil
+        } else if workingSince == nil {
+            workingSince = Date()
+        }
+    }
+
+    // MARK: Opening links
+
+    nonisolated static func isLoopback(_ url: URL) -> Bool {
+        guard let host = url.host()?.lowercased() else { return false }
+        return host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host.hasPrefix("127.")
+    }
+
+    /// Links come from agent output, so only web and file addresses are ever handed to the host app.
+    nonisolated static func isOpenable(_ url: URL) -> Bool {
+        ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "")
+    }
+
+    public func open(_ address: String, fromAgent: Bool) {
+        guard let url = URL(string: address) else {
+            actionError = "That address cannot be opened."
+            return
+        }
+        open(url, fromAgent: fromAgent)
+    }
+
+    public func open(_ url: URL, fromAgent: Bool) {
+        guard Self.isOpenable(url) || handlesAnyLink && !fromAgent else {
+            actionError = "Only web and file links can be opened from a conversation."
+            return
+        }
+        // A file the person asked for is the host's to show; a page the agent opened is not.
+        if url.isFileURL, !fromAgent, let openFile {
+            openFile(url.path(percentEncoded: false))
+            return
+        }
+        openURLAction(url, fromAgent)
+    }
+
+    public var openRequestIDs: [String] {
+        entries.compactMap { if case .openedPage(let request) = $0 { request.open } else { nil } }
+    }
+
+    /// Opens pages the agent asked for since this pane caught up. Pages already in the history
+    /// when an existing conversation is first shown are left for the person to open.
+    public func syncAgentPages() {
+        guard isLive else { return }
+        let requests: [ConversationOpenRequest] = entries.compactMap {
+            if case .openedPage(let request) = $0 { request } else { nil }
+        }
+        defer { seenPages = (seenPages ?? []).union(requests.map(\.open)) }
+        guard autoOpensAgentPages, let seenPages else { return }
+        for request in requests where !seenPages.contains(request.open) {
+            if let url = URL(string: request.url), canOpen(url) { open(url, fromAgent: true) }
+        }
+    }
+
+    // MARK: Work groups and rows
+
+    public func toggleGroup(_ id: String) {
+        if openGroups.remove(id) == nil { openGroups.insert(id) }
+    }
+
+    public func detail(for item: String) -> ConversationItemDetail? { timeline?.details[item] }
+
+    public func toggleItem(_ item: String) async {
+        if openItems.remove(item) != nil { return }
+        openItems.insert(item)
+        switch detail(for: item) {
+        case nil, .failed: await loadDetail(item)
+        case .loading, .loaded: if isStale(item) { await loadDetail(item) }
+        }
+    }
+
+    /// The item completed after its detail was fetched, so the output may be missing from it.
+    private func isStale(_ item: String) -> Bool { timeline?.staleDetails.contains(item) ?? false }
+
+    /// Open rows whose detail has to be asked for again; closed ones wait to be opened.
+    public var staleOpenItems: Set<String> { openItems.intersection(timeline?.staleDetails ?? []) }
+
+    public func refetchStaleDetails() async {
+        for item in staleOpenItems.sorted() { await loadDetail(item) }
+    }
+
+    public func setRaw(_ raw: Bool, item: String) async {
+        if raw { rawItems.insert(item) } else { rawItems.remove(item) }
+        if case .loaded(_, let loadedRaw) = detail(for: item), loadedRaw == raw, !isStale(item) { return }
+        await loadDetail(item)
+    }
+
+    public func loadDetail(_ item: String) async {
+        guard let conversationID else { return }
+        await session.loadDetail(item, in: conversationID, raw: rawItems.contains(item))
+    }
+
+    public func showAllDetail(_ item: String) {
+        expandedDetails.insert(item)
+    }
+
+    // MARK: Scrolling
+
+    /// Following stops only when the person scrolls up: content growing under a still offset,
+    /// as a streamed answer does, keeps the view pinned.
+    public func scrollChanged(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
+        defer {
+            lastScrollOffset = offset
+            lastContentHeight = contentHeight
+        }
+        if contentHeight - offset - viewportHeight <= 24 {
+            isPinnedToBottom = true
+        } else if offset < lastScrollOffset - 1, abs(contentHeight - lastContentHeight) < 1 {
+            isPinnedToBottom = false
+        }
+    }
+
+    public func jumpToLatest() {
+        isPinnedToBottom = true
+    }
+
+    // MARK: Sending
+
+    public func send() async {
+        guard canSend else { return }
+        let text = draft
+        let isFirst = choicesAreOpen
+        if isFirst, let problem = Self.sizeProblem(text) {
+            actionError = problem
+            return
+        }
+        isSending = true
+        draft = ""
+        actionError = nil
+        isPinnedToBottom = true
+        var replaced: String?
+        let conversation: String
+        if let conversationID, !isFirst || createdPicks == picks {
+            conversation = conversationID
+        } else {
+            replaced = conversationID
+            guard let created = await create() else {
+                isSending = false
+                restoreDraft(text)
+                return
+            }
+            conversation = created
+        }
+        let request = UUID().uuidString
+        do {
+            try await session.send(text, to: conversation, id: request)
+            firstSendWasRefused = false
+            createdPicks = nil
+        } catch {
+            actionError = error.localizedDescription
+            // The session decides what a failure says about delivery. A message that may have been
+            // stored must not go back in the composer or reopen the choices.
+            // Only this request's own message counts; it is gone when the log already holds it.
+            let wasRefused = unlogged(in: conversation).contains { $0.request == request && $0.delivery == .undelivered }
+            if isFirst { firstSendWasRefused = wasRefused }
+            // Otherwise the message stays in the transcript with its delivery state.
+            if isFirst && wasRefused || error as? ConversationSessionError == .messageTooLarge {
+                restoreDraft(text)
+            }
+        }
+        // Settled; what is left is housekeeping that must not hold up the next message.
+        isSending = false
+        // Left unarchived: another client may have used it, and archiving would stop that work.
+        if let replaced, replaced != conversation { await session.close(replaced) }
+        // The conversation's own agent and folder are what the choices are for from here on.
+        if isFirst { await ensureOptions() }
+    }
+
+    /// Messages of this client that the server's log does not hold.
+    private func unlogged(in conversation: String) -> [ConversationMessageEntry] {
+        session.timeline(for: conversation).entries.compactMap {
+            if case .userMessage(let message) = $0, message.author == nil { message } else { nil }
+        }
+    }
+
+    /// Checked before creating, so a message that can never be sent leaves no conversation behind.
+    private static func sizeProblem(_ text: String) -> String? {
+        do {
+            _ = try ConversationFrameCodec.frame(
+                ConversationRequest.Send(conversation: UUID().uuidString, text: text), id: UUID().uuidString)
+            return nil
+        } catch {
+            return ConversationSessionError.messageTooLarge.localizedDescription
+        }
+    }
+
+    private func restoreDraft(_ text: String) {
+        draft = draft.isEmpty ? text : "\(text)\n\(draft)"
+    }
+
+    /// Puts an unsent message back in the composer; sending it again is the person's call.
+    public func reuse(_ text: String) {
+        restoreDraft(text)
+    }
+
+    private func create() async -> String? {
+        isCreating = true
+        defer { isCreating = false }
+        let chosen = picks
+        let starting = startingChoices
+        let request = ConversationRequest.Create(
+            agent: agent,
+            baseFolder: baseFolder,
+            folder: picks.project ?? baseFolder,
+            model: starting.model,
+            reasoning: starting.reasoning,
+            permissions: starting.permissions,
+            profile: starting.profile,
+            worktree: usesWorktree)
+        do {
+            let summary = try await session.create(request, id: createRequestID)
+            conversationID = summary.id
+            createdPicks = chosen
+            firstSendWasRefused = false
+            // Everything this conversation opens is new to this pane.
+            seenPages = []
+            session.open(summary.id)
+            onConversationCreated?(summary)
+            return summary.id
+        } catch {
+            actionError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func interrupt() async {
+        guard let conversationID, canInterrupt else { return }
+        await perform { try await self.session.interrupt(conversationID) }
+    }
+
+    private func perform(_ action: () async throws -> Void) async {
+        actionError = nil
+        do { try await action() } catch { actionError = error.localizedDescription }
+    }
+
+    public func dismissError() {
+        actionError = nil
+    }
+
+    // MARK: Prompts
+
+    public func select(_ option: String, in prompt: ConversationPrompt) {
+        var selection = selectedOptions[prompt.prompt] ?? []
+        if prompt.multi == true {
+            if selection.remove(option) == nil { selection.insert(option) }
+        } else {
+            selection = [option]
+        }
+        selectedOptions[prompt.prompt] = selection
+    }
+
+    public func canAnswer(_ prompt: ConversationPrompt) -> Bool {
+        isLive && !answeringPrompts.contains(prompt.prompt)
+            && (!(selectedOptions[prompt.prompt] ?? []).isEmpty || !trimmedText(prompt).isEmpty)
+    }
+
+    private func trimmedText(_ prompt: ConversationPrompt) -> String {
+        (promptText[prompt.prompt] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func answer(_ prompt: ConversationPrompt) async {
+        guard canAnswer(prompt) else { return }
+        let selection = selectedOptions[prompt.prompt] ?? []
+        let choices = prompt.options.map(\.id).filter(selection.contains)
+        let text = trimmedText(prompt)
+        await answer(prompt, decision: .question(choices: choices, text: text.isEmpty ? nil : text))
+    }
+
+    public func answer(_ prompt: ConversationPrompt, decision: ConversationDecision) async {
+        guard let conversationID, !answeringPrompts.contains(prompt.prompt) else { return }
+        answeringPrompts.insert(prompt.prompt)
+        promptErrors[prompt.prompt] = nil
+        defer { answeringPrompts.remove(prompt.prompt) }
+        do {
+            try await session.answer(prompt.prompt, in: conversationID, decision: decision)
+        } catch ConversationSessionError.server(.resolved, _) {
+            // Someone else answered first; their answer is on its way in the log.
+        } catch {
+            promptErrors[prompt.prompt] = error.localizedDescription
+        }
+    }
+
+    // MARK: Choices
+
+    public var chips: [ConversationChip] {
+        var chips: [ConversationChip] = []
+        let options = matchingOptions
+        let isOpen = choicesAreOpen
+        let profileID = isOpen ? startingChoices.profile : summary?.profile
+        let profiles = options?.profiles ?? []
+        let profileLabel = profileID.map { id in profiles.first { $0.id == id }?.label ?? id }
+        if isOpen {
+            let agents = self.options?.agents ?? []
+            chips.append(ConversationChip(
+                kind: .agent, value: agentName, caption: "Agent",
+                choices: agents.map {
+                    ConversationChoice(id: $0.agent.value, label: ConversationWording.agentName($0.agent))
+                },
+                selected: agent.value))
+            if !profiles.isEmpty {
+                chips.append(ConversationChip(kind: .profile, value: profileLabel ?? "default", caption: "Profile",
+                                              choices: profiles, selected: profileID))
+            }
+        } else {
+            chips.append(ConversationChip(
+                kind: .identity,
+                value: [agentName, profileLabel].compactMap { $0 }.joined(separator: " · "),
+                choices: []))
+        }
+
+        let models = options?.models ?? []
+        let model = currentModel
+        if model != nil || !models.isEmpty {
+            chips.append(ConversationChip(
+                kind: .model, value: model.map { id in models.first { $0.id == id }?.label ?? id } ?? "default model",
+                choices: models, selected: model))
+        }
+        let reasonings = options?.reasonings ?? []
+        let reasoning = currentReasoning
+        if reasoning != nil || !reasonings.isEmpty {
+            chips.append(ConversationChip(
+                kind: .reasoning, value: reasoning ?? "default reasoning",
+                choices: reasonings.map { ConversationChoice(id: $0, label: $0) }, selected: reasoning))
+        }
+        let permissions = currentPermissions
+        chips.append(ConversationChip(
+            kind: .permissions, value: ConversationWording.permissionsName(permissions), caption: "Permissions",
+            choices: offeredPermissions.map {
+                ConversationChoice(id: $0.value, label: ConversationWording.permissionsName($0))
+            },
+            selected: permissions.value, agent: agent))
+        return chips
+    }
+
+    /// The levels the server offers for these choices, the one with no sandbox last.
+    private var offeredPermissions: [ConversationPermissions] {
+        let offered = matchingOptions?.offeredPermissions ?? [.ask, .plan, .skip]
+        return offered.filter { $0 != .full } + offered.filter { $0 == .full }
+    }
+
+    /// What a conversation created now would start with.
+    private var startingChoices: ConversationStartingChoices {
+        let options = matchingOptions
+        let offered = ConversationStartingChoices(
+            profile: options?.defaults.profile, model: options?.defaults.model,
+            reasoning: options?.defaults.reasoning, permissions: options?.defaults.permissions,
+            worktree: options?.defaults.worktree)
+        // With a script the server's defaults are its answer; without one they are the agent's own.
+        let scripted = usesSetupScript()
+        var choices = ConversationStartingChoices.resolve(
+            agentDefault: scripted ? ConversationStartingChoices() : offered,
+            settings: settingsDefaults(agent).limited(
+                toModels: options?.models.map(\.id) ?? [], reasonings: options?.reasonings ?? [],
+                profiles: options?.profiles.map(\.id) ?? []),
+            script: scripted ? offered : nil,
+            picked: ConversationStartingChoices(
+                profile: picks.profile, model: picks.model, reasoning: picks.reasoning,
+                permissions: picks.permissions, worktree: picks.worktree))
+        // A stored or picked "full" the server no longer offers becomes the nearest level it does.
+        if choices.permissions == .full, !offeredPermissions.contains(.full) { choices.permissions = .skip }
+        return choices
+    }
+
+    public var currentModel: String? {
+        if choicesAreOpen { return startingChoices.model }
+        return status?.model ?? summary?.model
+    }
+
+    public var currentReasoning: String? {
+        if choicesAreOpen { return startingChoices.reasoning }
+        return status?.reasoning ?? summary?.reasoning
+    }
+
+    public var currentPermissions: ConversationPermissions {
+        if choicesAreOpen { return startingChoices.permissions ?? .ask }
+        return status?.permissions ?? summary?.permissions ?? .ask
+    }
+
+    public func choose(_ kind: ConversationChip.Kind, _ value: String) async {
+        guard let conversationID, !choicesAreOpen else {
+            switch kind {
+            case .agent:
+                let agent = ConversationAgent(value)
+                guard !isCreating, agent != self.agent else { return }
+                // Each agent has its own defaults, so nothing chosen for the last one carries over.
+                // A profile stays unless the new agent turns out not to offer it.
+                updatePicks {
+                    $0.agent = agent
+                    $0.model = nil
+                    $0.reasoning = nil
+                    $0.permissions = nil
+                }
+                await loadOptions()
+            case .profile: updatePicks { $0.profile = value }
+            case .model: updatePicks { $0.model = value }
+            case .reasoning: updatePicks { $0.reasoning = value }
+            case .permissions: updatePicks { $0.permissions = ConversationPermissions(value) }
+            case .identity: break
+            }
+            return
+        }
+        await perform {
+            switch kind {
+            case .model: try await self.session.setModel(value, in: conversationID)
+            case .reasoning: try await self.session.setReasoning(value, in: conversationID)
+            case .permissions:
+                try await self.session.setPermissions(ConversationPermissions(value), in: conversationID)
+            case .identity, .agent, .profile: break
+            }
+        }
+    }
+
+    private func updatePicks(_ change: (inout ConversationPicks) -> Void) {
+        // The conversation being created is made from the choices as they were when it was asked for.
+        guard !isCreating else { return }
+        change(&picks)
+        // A repeated create with the old id would return the conversation made from the old choices.
+        createRequestID = UUID().uuidString
+        onPicksChanged?(picks)
+    }
+
+    struct OptionsKey: Equatable {
+        var agent: ConversationAgent?
+        var project: String?
+    }
+
+    var optionsKey: OptionsKey {
+        choicesAreOpen
+            ? OptionsKey(agent: picks.agent, project: picks.project)
+            : OptionsKey(agent: summary?.agent, project: summary?.folder)
+    }
+
+    /// `options` as far as it applies to what is chosen now. The server may answer with another
+    /// agent's catalogs, which must not be offered or defaulted to for this one.
+    private var matchingOptions: ConversationOptionsResult? {
+        let key = optionsKey
+        guard var result = options, loadedOptionsKey == key else { return nil }
+        if let agent = key.agent, result.defaults.agent != agent {
+            result.models = []
+            result.reasonings = []
+            result.profiles = []
+            result.defaults = .init(agent: agent, permissions: result.defaults.permissions,
+                                    worktree: result.defaults.worktree)
+        }
+        return result
+    }
+
+    /// For the host, after it changes something the server offers. A fetch already running may
+    /// have been answered from before the change, so it is replaced.
+    public func refreshOptions() async {
+        runningOptions = nil
+        optionsGeneration += 1
+        await loadOptions()
+    }
+
+    /// Fetches the choices again; a fetch already running for the same choices is shared.
+    public func loadOptions() async {
+        guard isConnected else { return }
+        let key = optionsKey
+        if let running = runningOptions, running.key == key {
+            await running.task.value
+            return
+        }
+        runningOptions?.task.cancel()
+        optionsGeneration += 1
+        let generation = optionsGeneration
+        let task = Task { await fetchOptions(key, generation: generation) }
+        runningOptions = (key, task)
+        await task.value
+        if generation == optionsGeneration { runningOptions = nil }
+    }
+
+    func ensureOptions() async {
+        if options == nil || loadedOptionsKey != optionsKey { await loadOptions() }
+    }
+
+    private func fetchOptions(_ key: OptionsKey, generation: Int) async {
+        do {
+            // The setup script starts from the settings of the agent being asked about. A started
+            // conversation has nothing left to start.
+            let asked = choicesAreOpen ? startingSettings(for: key.agent ?? agent) : nil
+            var result = try await session.options(agent: key.agent, baseFolder: baseFolder, project: key.project,
+                                                   starting: asked)
+            // With no agent asked for, the server chooses one, and its settings may differ.
+            if choicesAreOpen, key.agent == nil, generation == optionsGeneration {
+                let answered = startingSettings(for: result.defaults.agent)
+                if answered != asked {
+                    result = try await session.options(agent: nil, baseFolder: baseFolder, project: key.project,
+                                                       starting: answered)
+                }
+            }
+            guard generation == optionsGeneration, key == optionsKey else { return }
+            // Asking again about the same choices never takes a pick back.
+            let choicesChanged = loadedOptionsKey != key
+            options = result
+            optionsError = nil
+            loadedOptionsKey = key
+            if choicesChanged { dropPicksNotOffered(by: result, for: key) }
+        } catch {
+            guard generation == optionsGeneration, key == optionsKey else { return }
+            // A failed refresh leaves what was already loaded for these choices on screen.
+            guard loadedOptionsKey != key else { return }
+            options = nil
+            optionsError = error.localizedDescription
+            // Nothing is sent without the server's defaults for these choices.
+            loadedOptionsKey = nil
+        }
+    }
+
+    private func startingSettings(for agent: ConversationAgent) -> ConversationStartingChoices? {
+        let settings = settingsDefaults(agent)
+        return settings == ConversationStartingChoices() ? nil : settings
+    }
+
+    /// Another project's setup script may not allow what was picked for the last one.
+    private func dropPicksNotOffered(by result: ConversationOptionsResult, for key: OptionsKey) {
+        guard choicesAreOpen else { return }
+        var kept = picks
+        // Another agent's catalogs say nothing about this one's picks. A profile cannot be shown
+        // without them, though, and what cannot be seen must not be sent.
+        guard key.agent == nil || result.defaults.agent == key.agent else {
+            kept.profile = nil
+            if kept != picks { updatePicks { $0 = kept } }
+            return
+        }
+        if let profile = kept.profile, !result.profiles.contains(where: { $0.id == profile }) { kept.profile = nil }
+        if let model = kept.model, !result.models.isEmpty, !result.models.contains(where: { $0.id == model }) {
+            kept.model = nil
+        }
+        if let reasoning = kept.reasoning, !result.reasonings.isEmpty, !result.reasonings.contains(reasoning) {
+            kept.reasoning = nil
+        }
+        if kept != picks { updatePicks { $0 = kept } }
+    }
+
+    /// Waits without polling; false when the connection has failed or the task was cancelled.
+    private func waitForConnection() async -> Bool {
+        while !isConnected {
+            if case .failed = session.connection { return false }
+            let (changes, continuation) = AsyncStream.makeStream(of: Void.self)
+            withObservationTracking {
+                _ = session.connection
+            } onChange: {
+                continuation.finish()
+            }
+            for await _ in changes {}
+            if Task.isCancelled { return false }
+        }
+        return true
+    }
+
+    // MARK: Project
+
+    /// Only a setup script can make a worktree. A host that does not know the server has one still
+    /// learns it from a script that gives a default.
+    public var offersWorktree: Bool { usesSetupScript() || matchingOptions?.defaults.worktree != nil }
+
+    public var usesWorktree: Bool { offersWorktree && (startingChoices.worktree ?? false) }
+
+    public func setWorktree(_ worktree: Bool) {
+        updatePicks { $0.worktree = worktree }
+    }
+
+    /// The server's conversations that were started where the composer now points.
+    public var openableConversations: [ConversationSummary] {
+        let folder = picks.project ?? baseFolder
+        return session.conversations.filter { !$0.archived && $0.belongs(toFolder: folder) }
+    }
+
+    public var projectName: String {
+        picks.project.map(ConversationWording.folderName) ?? ConversationWording.folderName(baseFolder)
+    }
+
+    public func showProjectPicker() async {
+        folderFilter = ""
+        highlightedRow = 0
+        isShowingProjectPicker = true
+        await loadFolders()
+    }
+
+    /// Searches once typing pauses: the server takes only a few requests at a time.
+    public func folderFilterChanged() {
+        highlightedRow = 0
+        pendingFolderFilter?.cancel()
+        pendingFolderFilter = Task {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            await loadFolders()
+        }
+    }
+
+    public func loadFolders() async {
+        foldersRequest += 1
+        let request = foldersRequest
+        highlightedRow = 0
+        do {
+            let result = try await session.folders(in: baseFolder, filter: folderFilter.isEmpty ? nil : folderFilter)
+            guard request == foldersRequest else { return }
+            folders = result
+            foldersError = nil
+        } catch {
+            guard request == foldersRequest else { return }
+            folders = nil
+            foldersError = error.localizedDescription
+        }
+    }
+
+    public var pickerRows: [ConversationPickerRow] {
+        let base = baseFolder.hasSuffix("/") ? String(baseFolder.dropLast()) : baseFolder
+        // Narrowed here too, so Return cannot pick a folder the typed filter has already ruled out.
+        let matching = (folders?.entries ?? []).filter {
+            folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter)
+        }
+        var rows = matching.map {
+            ConversationPickerRow.folder(path: "\(base)/\($0.name)", name: $0.name,
+                                         isRepository: $0.isRepository, branch: $0.branch)
+        }
+        let listed = Set((folders?.entries ?? []).map { "\(base)/\($0.name)" })
+        rows += usedFolders
+            .filter { !listed.contains($0.path) }
+            .filter { folderFilter.isEmpty || $0.name.localizedCaseInsensitiveContains(folderFilter) }
+            .map(ConversationPickerRow.used)
+        return rows + [.elsewhere, .workspace]
+    }
+
+    public func moveHighlight(by step: Int) {
+        let count = pickerRows.count
+        highlightedRow = ((highlightedRow + step) % count + count) % count
+    }
+
+    public func chooseHighlighted() async {
+        let rows = pickerRows
+        guard rows.indices.contains(highlightedRow) else { return }
+        await choose(rows[highlightedRow])
+    }
+
+    public func choose(_ row: ConversationPickerRow) async {
+        let project: String?
+        switch row {
+        case .folder(let path, _, _, _): project = path
+        case .used(let folder): project = folder.path
+        case .workspace: project = nil
+        case .elsewhere:
+            isShowingProjectPicker = false
+            guard let path = await pickFolderElsewhereAction() else { return }
+            project = path
+        }
+        isShowingProjectPicker = false
+        // The setup script's suggestions depend on the folder.
+        updatePicks {
+            // Skipping permissions was agreed to for the folder it was picked in.
+            if project != $0.project, $0.permissions == .skip || $0.permissions == .full { $0.permissions = nil }
+            $0.project = project
+        }
+        await loadOptions()
+    }
+}

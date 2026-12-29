@@ -249,6 +249,7 @@ struct SettingsView: View {
                     case .terminal: terminalSettings
                     case .browser: browserSettings
                     case .agents: agentSettings
+                    case .conversations: conversationSettings
                     case .companion: CompanionSettingsView(companion: model.companionHost)
                     case .permissions: PermissionsSettingsView(serverProbe: model.serverPermissionProbe)
                     }
@@ -357,7 +358,9 @@ struct SettingsView: View {
     private var settingsHeaderDescription: String {
         switch scope {
         case .global:
-            "Defaults for every folder and workspace."
+            section == .general
+                ? "Applies to the whole app. What a new workspace or pane opens with can differ by folder or workspace."
+                : "Defaults for every folder and workspace."
         case .folder:
             "Overrides for workspaces in \(scopeFolder?.title ?? "this folder")."
         case .workspace:
@@ -382,145 +385,289 @@ struct SettingsView: View {
 
     private var generalSettings: some View {
         VStack(alignment: .leading, spacing: 24) {
-            SettingsCard("Default terminal") {
-                Text("Open scripts, executable files, and SSH links in MyTerm. Launch requests reuse the existing MyTerm window.")
-                    .font(Theme.Font.ui(12))
-                    .foregroundStyle(Theme.textSecondary)
-
-                Button(defaultTerminal.isDefault ? "MyTerm Is the Default" : "Make MyTerm the Default") {
-                    defaultTerminal.makeDefault()
-                }
-                .disabled(defaultTerminal.isDefault || defaultTerminal.state == .registering)
-
-                if case .failed(let message) = defaultTerminal.state {
-                    Label(message, systemImage: "exclamationmark.triangle.fill")
+            if scope == .global {
+                SettingsCard("Default terminal") {
+                    Text("Open scripts, executable files, and SSH links in MyTerm. Launch requests reuse the existing MyTerm window.")
                         .font(Theme.Font.ui(12))
-                        .foregroundStyle(.red)
-                        .accessibilityLabel("Default terminal error: \(message)")
+                        .foregroundStyle(Theme.textSecondary)
+
+                    Button(defaultTerminal.isDefault ? "MyTerm Is the Default" : "Make MyTerm the Default") {
+                        defaultTerminal.makeDefault()
+                    }
+                    .disabled(defaultTerminal.isDefault || defaultTerminal.state == .registering)
+
+                    if case .failed(let message) = defaultTerminal.state {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.Font.ui(12))
+                            .foregroundStyle(.red)
+                            .accessibilityLabel("Default terminal error: \(message)")
+                    }
+
                 }
 
-            }
+                SettingsCard("Closed tabs") {
+                    Toggle("Reopen closed tabs", isOn: $reopensClosedItems)
+                    .toggleStyle(SettingsSwitchToggleStyle())
 
-            SettingsCard("Closed tabs") {
-                Toggle("Reopen closed tabs", isOn: $reopensClosedItems)
-                .toggleStyle(SettingsSwitchToggleStyle())
+                    Text("Tabs > Reopen Closed Tab (⇧⌘T), and ⌘Z while a terminal has focus, bring back the last closed tab or workspace. MyTerm keeps the last 25 closes.")
+                        .font(Theme.Font.ui(12))
+                        .foregroundStyle(Theme.textSecondary)
+                }
 
-                Text("Tabs > Reopen Closed Tab (⇧⌘T), and ⌘Z while a terminal has focus, bring back the last closed tab or workspace. MyTerm keeps the last 25 closes.")
-                    .font(Theme.Font.ui(12))
-                    .foregroundStyle(Theme.textSecondary)
-            }
+                SettingsCard("Links from other apps") {
+                    Toggle("Allow new-tab links", isOn: Binding(
+                        get: { model.store.globalSettings.acceptsNewTabLinks },
+                        set: { isAllowed in
+                            model.updateGlobalSettings { $0.acceptsNewTabLinks = isAllowed }
+                            if isAllowed { model.prepareNewTabLinkToken() }
+                        }
+                    ))
+                    .toggleStyle(SettingsSwitchToggleStyle())
 
-            SettingsCard("Links from other apps") {
-                Toggle("Allow new-tab links", isOn: Binding(
-                    get: { model.store.globalSettings.acceptsNewTabLinks },
-                    set: { isAllowed in
-                        model.updateGlobalSettings { $0.acceptsNewTabLinks = isAllowed }
-                        if isAllowed { model.prepareNewTabLinkToken() }
-                    }
-                ))
-                .toggleStyle(SettingsSwitchToggleStyle())
-
-                Text("Let scripts and websites request a terminal tab or command. MyTerm asks before opening each link.")
-                    .font(Theme.Font.ui(12))
-                    .foregroundStyle(Theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if model.store.globalSettings.acceptsNewTabLinks {
-                    Text("To skip the question, add &token= with the contents of this file. Only you can read it, and a web page cannot.")
+                    Text("Let scripts and websites request a terminal tab or command. MyTerm asks before opening each link.")
                         .font(Theme.Font.ui(12))
                         .foregroundStyle(Theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    HStack {
-                        Text(model.newTabLinkTokenURL.path)
+                    if model.store.globalSettings.acceptsNewTabLinks {
+                        Text("To skip the question, add &token= with the contents of this file. Only you can read it, and a web page cannot.")
                             .font(Theme.Font.ui(12))
-                            .textSelection(.enabled)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Button("Show in Finder") {
-                            model.prepareNewTabLinkToken()
-                            NSWorkspace.shared.activateFileViewerSelecting([model.newTabLinkTokenURL])
+                            .foregroundStyle(Theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack {
+                            Text(model.newTabLinkTokenURL.path)
+                                .font(Theme.Font.ui(12))
+                                .textSelection(.enabled)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("Show in Finder") {
+                                model.prepareNewTabLinkToken()
+                                NSWorkspace.shared.activateFileViewerSelecting([model.newTabLinkTokenURL])
+                            }
                         }
                     }
-                }
 
+                }
             }
 
-            SettingsCard("Workspaces") {
+            workspacesCard
+
+            if scope == .global {
+                SettingsCard("Updates") {
+                    LabeledContent("Release channel") {
+                        Picker("Release channel", selection: Binding(
+                            get: { model.updates.selectedChannel },
+                            set: { channel in
+                                if channel == .stable, model.needsProductionRelayBeforeStable {
+                                    showingProductionRelayRequirement = true
+                                } else {
+                                    model.changeUpdateChannel(channel)
+                                }
+                            }
+                        )) {
+                            ForEach(UpdateCheck.Channel.allCases, id: \.self) { channel in
+                                Text(channel.title).tag(channel)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    .disabled(model.updates.installation == .running || model.updates.isPreparingRestart
+                              || model.updates.serverActivationInFlight)
+                    .alert("Move to the Production relay first", isPresented: $showingProductionRelayRequirement) {
+                        Button("Companion Settings") { navigate(to: .companion) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text(AppModel.productionRelayBeforeStableMessage)
+                    }
+
+                    Toggle("Check for updates automatically", isOn: Binding(
+                        get: { model.updates.automaticallyChecks },
+                        set: { model.updates.automaticallyChecks = $0 }
+                    ))
+                    .toggleStyle(SettingsSwitchToggleStyle())
+
+                    LabeledContent("Installed") {
+                        Text(MyTermChannel.active == .development
+                            ? "\(model.updates.currentVersion) (Development)"
+                            : AppBuildDisplay.installed(model.updates.currentVersion,
+                                channel: model.updates.installedChannel,
+                                build: Bundle.main.buildVersionString))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    HStack {
+                        Button("Check Now") { model.checkForUpdates() }
+                        if case .checking = model.updates.status {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    if let serverStatus = model.updates.serverUpdateStatus {
+                        LabeledContent("Local server") { Text(serverStatus).textSelection(.enabled) }
+                    }
+                    if model.updates.canRetryServerUpdate {
+                        Button("Retry Server Update") { Task { await model.updates.retryServerUpdate() } }
+                    }
+
+                    Text(updatesFootnote)
+                        .font(Theme.Font.ui(12))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+        }
+    }
+
+    private var workspacesCard: some View {
+        SettingsCard("Workspaces") {
+            if scope == .global {
                 Toggle("Show workspace numbers while ⌘ is held", isOn: $showsWorkspaceNumbers)
-                .toggleStyle(SettingsSwitchToggleStyle())
+                    .toggleStyle(SettingsSwitchToggleStyle())
 
                 Text("Holding ⌘ on its own shows ⌘1 to ⌘9 beside the workspaces those keys select.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
             }
 
-            SettingsCard("Updates") {
-                LabeledContent("Release channel") {
-                    Picker("Release channel", selection: Binding(
-                        get: { model.updates.selectedChannel },
-                        set: { channel in
-                            if channel == .stable, model.needsProductionRelayBeforeStable {
-                                showingProductionRelayRequirement = true
-                            } else {
-                                model.changeUpdateChannel(channel)
+            ScopedSettingRow(
+                model: model,
+                scope: scope,
+                title: "New workspace opens with",
+                global: \TerminalPreferences.newWorkspaceContent,
+                override: \TerminalPreferencesOverrides.newWorkspaceContent
+            ) { value in
+                NewPaneContentControl(
+                    title: "New workspace opens with", value: value, offersConversation: model.offersConversations)
+            }
+
+            ScopedSettingRow(
+                model: model,
+                scope: scope,
+                title: "New pane opens with",
+                global: \TerminalPreferences.newPaneContent,
+                override: \TerminalPreferencesOverrides.newPaneContent
+            ) { value in
+                NewPaneContentControl(
+                    title: "New pane opens with", value: value, offersConversation: model.offersConversations)
+            }
+
+            if !model.offersConversations {
+                Text("Turn on Use conversations (beta) in [Conversations](myterm-settings:conversations) to choose Conversation.")
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .environment(\.openURL, OpenURLAction { _ in
+                        navigate(to: .conversations, card: "Conversations")
+                        return .handled
+                    })
+            }
+        }
+    }
+
+    private var conversationSettings: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            if scope == .global {
+                SettingsCard("Conversations") {
+                    HStack(spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Use conversations (beta)").font(Theme.Font.ui(13, weight: .medium))
+                            Text("Talk to an agent as a readable conversation instead of a terminal. The MyTerm server runs it. Turning this off only hides the ways to start a new one.")
+                                .font(Theme.Font.ui(12))
+                                .foregroundStyle(Theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        if model.conversations.isEnabling {
+                            ProgressView().controlSize(.small)
+                        }
+                        Toggle("Use conversations (beta)", isOn: Binding(
+                            get: { model.offersConversations },
+                            set: { isOn in Task { await model.setUsesConversations(isOn) } }
+                        ))
+                        .labelsHidden()
+                        .disabled(model.conversations.isEnabling)
+                    }
+                    if model.offersConversations {
+                        Toggle(isOn: Binding(
+                            get: { model.store.globalSettings.allowsFullConversationAccess },
+                            set: { model.setAllowsFullConversationAccess($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Allow full access").font(Theme.Font.ui(13, weight: .medium))
+                                Text("Lets a conversation run Codex with no sandbox and no approval prompts. Any device that can reach this server can then start one.")
+                                    .font(Theme.Font.ui(12))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                    )) {
-                        ForEach(UpdateCheck.Channel.allCases, id: \.self) { channel in
-                            Text(channel.title).tag(channel)
+                        .toggleStyle(SettingsSwitchToggleStyle())
+                    }
+                }
+            }
+
+            if model.offersConversations {
+                SettingsCard("New conversations") {
+                    ScopedSettingRow(
+                        model: model,
+                        scope: scope,
+                        title: "Default agent",
+                        global: \TerminalPreferences.defaultConversationAgent,
+                        override: \TerminalPreferencesOverrides.defaultConversationAgent
+                    ) { value in
+                        Picker("Default agent", selection: value) {
+                            Text("Claude Code").tag(ConversationAgent.claude)
+                            Text("Codex").tag(ConversationAgent.codex)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+
+                    conversationDefaultsGroup(conversationAgents[0])
+                    conversationDefaultsGroup(conversationAgents[1])
+
+                    if !model.store.globalSettings.conversationSetupScript.isEmpty {
+                        ScopedSettingRow(
+                            model: model,
+                            scope: scope,
+                            title: "Start in a new worktree",
+                            caption: "A worktree is made by your session setup script.",
+                            global: \TerminalPreferences.conversationWorktree,
+                            override: \TerminalPreferencesOverrides.conversationWorktree
+                        ) { value in
+                            Picker("Start in a new worktree", selection: value) {
+                                Text("Setup script decides").tag(ConversationWorktreeDefault.script)
+                                Text("On").tag(ConversationWorktreeDefault.on)
+                                Text("Off").tag(ConversationWorktreeDefault.off)
+                            }
+                            .labelsHidden()
+                            .fixedSize()
                         }
                     }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                .disabled(model.updates.installation == .running || model.updates.isPreparingRestart
-                          || model.updates.serverActivationInFlight)
-                .alert("Move to the Production relay first", isPresented: $showingProductionRelayRequirement) {
-                    Button("Companion Settings") { navigate(to: .companion) }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text(AppModel.productionRelayBeforeStableMessage)
-                }
 
-                Toggle("Check for updates automatically", isOn: Binding(
-                    get: { model.updates.automaticallyChecks },
-                    set: { model.updates.automaticallyChecks = $0 }
-                ))
-                .toggleStyle(SettingsSwitchToggleStyle())
-
-                LabeledContent("Installed") {
-                    Text(MyTermChannel.active == .development
-                        ? "\(model.updates.currentVersion) (Development)"
-                        : AppBuildDisplay.installed(model.updates.currentVersion,
-                            channel: model.updates.installedChannel,
-                            build: Bundle.main.buildVersionString))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-
-                HStack {
-                    Button("Check Now") { model.checkForUpdates() }
-                    if case .checking = model.updates.status {
-                        ProgressView().controlSize(.small)
+                    if scope == .global {
+                        ConversationSetupScriptField(model: model)
                     }
-                    Spacer()
                 }
-
-                if let serverStatus = model.updates.serverUpdateStatus {
-                    LabeledContent("Local server") { Text(serverStatus).textSelection(.enabled) }
-                }
-                if model.updates.canRetryServerUpdate {
-                    Button("Retry Server Update") { Task { await model.updates.retryServerUpdate() } }
-                }
-
-                Text(updatesFootnote)
+            } else if scope != .global {
+                Text("Turn on Use conversations (beta) in the Global settings to choose how new conversations start.")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
             }
-
-
         }
+    }
+
+    /// Every agent's defaults can be edited, the default agent's first.
+    private var conversationAgents: [ConversationAgent] {
+        model.resolvedSettings(for: scope)?.defaultConversationAgent == .codex ? [.codex, .claude] : [.claude, .codex]
+    }
+
+    private func conversationDefaultsGroup(_ agent: ConversationAgent) -> some View {
+        ConversationDefaultsRows(model: model, scope: scope, agent: agent)
+            // The two trade places when the default agent changes; each keeps its own answer.
+            .id(agent.value)
     }
 
     private var agentSettings: some View {
@@ -1227,6 +1374,212 @@ private struct FilePatternsEditor: View {
                     draft = patterns.joined(separator: "\n")
                 }
             }
+    }
+}
+
+private struct NewPaneContentControl: View {
+    let title: String
+    let value: Binding<NewPaneContent>
+    let offersConversation: Bool
+
+    var body: some View {
+        Picker(title, selection: value) {
+            ForEach(NewPaneContent.options(offersConversation: offersConversation)) { option in
+                Text(label(for: option.content))
+                    .tag(option.content)
+                    .selectionDisabled(!option.isEnabled)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
+    }
+
+    private func label(for content: NewPaneContent) -> String {
+        switch content {
+        case .terminal: "Terminal"
+        case .browser: "Browser"
+        case .conversation: "Conversation"
+        }
+    }
+}
+
+/// The model, reasoning and permissions one agent's new conversations start with, listing what the
+/// server says the agent offers.
+private struct ConversationDefaultsRows: View {
+    let model: AppModel
+    let scope: TerminalSettingsScope
+    let agent: ConversationAgent
+
+    @State private var loaded: ConversationOptionsResult?
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("\(agent == .codex ? "Codex" : "Claude") defaults")
+                .font(Theme.Font.ui(13, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            // Only a setup script names profiles, and only for folders it knows.
+            if loaded?.profiles.isEmpty == false || !storedValue(.profile).isEmpty {
+                row("Profile", field: .profile, offered: loaded?.profiles)
+            }
+            row("Model", field: .model, offered: loaded?.models)
+            row("Reasoning", field: .reasoning,
+                offered: loaded?.reasonings.map { ConversationChoice(id: $0, label: $0) })
+            row("Permissions", field: .permissions,
+                offered: loaded?.offeredPermissions.map {
+                    ConversationChoice(id: $0.value, label: ConversationWording.permissionsName($0))
+                })
+            if let problem {
+                Text(problem)
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        // The server's answer changes with the folder, the script and the full access marker.
+        .task(id: "\(agent.value)/\(scope)/\(model.store.globalSettings.conversationSetupScript)/\(model.store.globalSettings.allowsFullConversationAccess)") { await load() }
+    }
+
+    /// A nil list is one still to come: the picker shows the stored value and cannot be changed.
+    private func row(
+        _ title: String, field: ConversationDefaultField, offered: [ConversationChoice]?
+    ) -> some View {
+        let selected = storedValue(field)
+        let caption = field == .permissions && !selected.isEmpty
+            ? ConversationWording.permissionsCaption(ConversationPermissions(selected), agent: agent)
+            : nil
+        return ScopedSettingRow(
+            model: model,
+            scope: scope,
+            title: title,
+            caption: caption,
+            global: \TerminalPreferences.[conversation: field, agent: agent],
+            override: \TerminalPreferencesOverrides.[conversation: field, agent: agent]
+        ) { value in
+            Picker(title, selection: value) {
+                // No profile is the agent's own standard login.
+                Text(field == .profile ? "Default" : "Agent's default").tag("")
+                // One Text per item, and the divider outside any ForEach: the closed popup button
+                // draws nothing for an item that shares its ForEach element with another view.
+                let fullAccess = (offered ?? []).filter {
+                    field == .permissions && ConversationPermissions($0.id) == .full
+                }
+                ForEach((offered ?? []).filter { choice in !fullAccess.contains { $0.id == choice.id } }) { choice in
+                    Text(choice.label).tag(choice.id)
+                }
+                if !fullAccess.isEmpty { Divider() }
+                ForEach(fullAccess) { choice in
+                    Text(choice.label).tag(choice.id)
+                }
+                let stored = value.wrappedValue
+                if !stored.isEmpty, offered?.contains(where: { $0.id == stored }) != true {
+                    Text(offered == nil ? stored : missingLabel(stored, field: field)).tag(stored)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .disabled(offered == nil)
+        }
+        .id("\(agent.value)/\(field.rawValue)")
+    }
+
+    private func storedValue(_ field: ConversationDefaultField) -> String {
+        model.resolvedSettings(for: scope)?[conversation: field, agent: agent] ?? ""
+    }
+
+    private func missingLabel(_ stored: String, field: ConversationDefaultField) -> String {
+        if field == .profile { return "\(stored) (not offered here)" }
+        return field == .permissions && ConversationPermissions(stored) == .full
+            ? "\(ConversationWording.permissionsName(.full)) (turned off on this server)"
+            : "\(stored) (not offered now)"
+    }
+
+    private func load() async {
+        loaded = nil
+        problem = nil
+        let name = ConversationWording.agentName(agent)
+        do {
+            let options = try await model.conversationOptions(for: agent, scope: scope)
+            guard !Task.isCancelled else { return }
+            if let info = options.agents.first(where: { $0.agent == agent }), !info.available {
+                problem = "\(name) isn't ready on this Mac\(info.problem.map { ": \($0)" } ?? ".")"
+            } else {
+                loaded = options
+            }
+        } catch is CancellationError {
+        } catch {
+            problem = "Can't list \(name)'s choices: \(error.localizedDescription)"
+        }
+    }
+}
+
+private struct ConversationSetupScriptField: View {
+    let model: AppModel
+    @State private var draft = SetupScriptDraft()
+    @FocusState private var isEditing: Bool
+
+    private var saved: String { model.store.globalSettings.conversationSetupScript }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Session setup script").font(Theme.Font.ui(13, weight: .medium))
+            HStack(spacing: 8) {
+                TextField("Session setup script", text: $draft.text, prompt: Text("Path to a script, or empty for none"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity)
+                    .help(draft.text)
+                    .focused($isEditing)
+                    .onSubmit { draft.commit() }
+                Button {
+                    draft.text = ""
+                    draft.commit()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.textSecondary)
+                .disabled(draft.text.isEmpty)
+                .help("Clear the setup script")
+                .accessibilityLabel("Clear the setup script")
+                Button("Choose…") { Task { await choose() } }
+            }
+            // The server these conversations run on is this Mac, so its files can be checked here.
+            if let problem = ConversationServerFiles.setupScriptProblem(saved) {
+                Text(problem.message)
+                    .font(Theme.Font.ui(12))
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(problem.message)
+            }
+        }
+        .onAppear { draft.attach(to: model) }
+        .onChange(of: isEditing) { _, editing in
+            if !editing { draft.commit() }
+        }
+        .onDisappear { draft.commit() }
+        // Closing the Settings window does not always make its views disappear.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            draft.commit()
+        }
+    }
+
+    private func choose() async {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        let current = (saved as NSString).expandingTildeInPath as NSString
+        panel.directoryURL = URL(
+            fileURLWithPath: saved.isEmpty ? NSHomeDirectory() : current.deletingLastPathComponent,
+            isDirectory: true)
+        guard await panel.begin() == .OK, let path = panel.url?.path else { return }
+        draft.text = path
+        draft.commit()
     }
 }
 
