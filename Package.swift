@@ -50,6 +50,7 @@ let package = Package(
             ]
         ),
         .testTarget(name: "MyTermCoreTests", dependencies: ["MyTermCore"]),
+        .testTarget(name: "MyTermUITests", dependencies: ["MyTermUI", "MyTermCore"]),
         .testTarget(name: "MyTermServerManagerTests", dependencies: ["MyTermUpdating"]),
         .testTarget(name: "MyTermContinuityTests", dependencies: [
             "MyTermContinuity", "MyTermSessionHost",

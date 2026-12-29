@@ -152,13 +152,16 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
     /// key its own store the same way and inherit the workspace's browser-data boundary instead of
     /// inventing one. Absent from hosts that predate companion cookie sharing.
     public let browserProfileStoreID: UUID?
+    /// Set only in the projection the Mac builds for its own lists. Conversations are never sent
+    /// to a Companion here, so this never crosses the link.
+    public let isConversation: Bool?
 
     public init(id: TabID, title: String, kind: RemoteTabKind,
                 terminalSessionID: TerminalSessionID?, browserURL: URL? = nil,
                 workingDirectory: URL? = nil, isRunning: Bool? = nil,
                 agentActivity: AgentActivity? = nil, agentActivityDate: Date? = nil,
                 agentStatusLine: String? = nil, agentLastChangeDate: Date? = nil,
-                browserProfileStoreID: UUID? = nil) {
+                browserProfileStoreID: UUID? = nil, isConversation: Bool? = nil) {
         self.id = id
         self.title = title
         self.kind = kind
@@ -171,6 +174,7 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
         self.agentStatusLine = agentStatusLine
         self.agentLastChangeDate = agentLastChangeDate
         self.browserProfileStoreID = browserProfileStoreID
+        self.isConversation = isConversation
     }
 }
 

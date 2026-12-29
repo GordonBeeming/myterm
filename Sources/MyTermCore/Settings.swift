@@ -253,6 +253,20 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
     /// Draws terminals with Metal instead of CoreGraphics. Global: it picks how this Mac draws,
     /// so no workspace override carries it.
     public var gpuRendering: Bool
+    /// Whether the ways to start a new conversation are offered. Existing conversation panes work
+    /// either way. Global: it turns on a part of the server, which every workspace shares.
+    public var usesConversations: Bool
+    public var defaultConversationAgent: ConversationAgent
+    public var newWorkspaceContent: NewPaneContent
+    public var newPaneContent: NewPaneContent
+    /// Run by the server before a conversation's first message; empty for none. Global: one server
+    /// runs one script.
+    public var conversationSetupScript: String
+    /// Starting choices for new conversations, by agent and then `ConversationDefaultField`.
+    public var conversationDefaults: [String: [String: String]]
+    /// Global only: it lets any device that reaches this Mac's server run an agent unsandboxed.
+    public var allowsFullConversationAccess: Bool
+    public var conversationWorktree: ConversationWorktreeDefault
 
     public init(
         browserDataScope: BrowserDataScope = .appWide,
@@ -288,7 +302,15 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         cursorBlink: Bool = true,
         optionAsMeta: Bool = true,
         lineEditingMode: TerminalLineEditingMode = .emacs,
-        gpuRendering: Bool = false
+        gpuRendering: Bool = false,
+        usesConversations: Bool = false,
+        defaultConversationAgent: ConversationAgent = .claude,
+        newWorkspaceContent: NewPaneContent = .terminal,
+        newPaneContent: NewPaneContent = .terminal,
+        conversationSetupScript: String = "",
+        conversationDefaults: [String: [String: String]] = [:],
+        conversationWorktree: ConversationWorktreeDefault = .script,
+        allowsFullConversationAccess: Bool = false
     ) {
         self.browserDataScope = browserDataScope
         self.webLinkDestination = webLinkDestination
@@ -324,6 +346,14 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         self.optionAsMeta = optionAsMeta
         self.lineEditingMode = lineEditingMode
         self.gpuRendering = gpuRendering
+        self.usesConversations = usesConversations
+        self.defaultConversationAgent = defaultConversationAgent
+        self.newWorkspaceContent = newWorkspaceContent
+        self.newPaneContent = newPaneContent
+        self.conversationSetupScript = conversationSetupScript.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.conversationDefaults = conversationDefaults.filter { !$0.value.isEmpty }
+        self.conversationWorktree = conversationWorktree
+        self.allowsFullConversationAccess = allowsFullConversationAccess
     }
 
     public static let `default` = TerminalPreferences()
@@ -367,7 +397,15 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
             cursorBlink: cursorBlink,
             optionAsMeta: optionAsMeta,
             lineEditingMode: lineEditingMode,
-            gpuRendering: gpuRendering
+            gpuRendering: gpuRendering,
+            usesConversations: usesConversations,
+            defaultConversationAgent: defaultConversationAgent,
+            newWorkspaceContent: newWorkspaceContent,
+            newPaneContent: newPaneContent,
+            conversationSetupScript: conversationSetupScript,
+            conversationDefaults: conversationDefaults,
+            conversationWorktree: conversationWorktree,
+            allowsFullConversationAccess: allowsFullConversationAccess
         )
     }
 
@@ -408,6 +446,14 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         try container.encode(optionAsMeta, forKey: .optionAsMeta)
         try container.encode(lineEditingMode, forKey: .lineEditingMode)
         try container.encode(gpuRendering, forKey: .gpuRendering)
+        try container.encode(usesConversations, forKey: .usesConversations)
+        try container.encode(defaultConversationAgent, forKey: .defaultConversationAgent)
+        try container.encode(newWorkspaceContent, forKey: .newWorkspaceContent)
+        try container.encode(newPaneContent, forKey: .newPaneContent)
+        try container.encode(conversationSetupScript, forKey: .conversationSetupScript)
+        try container.encode(conversationDefaults, forKey: .conversationDefaults)
+        try container.encode(conversationWorktree, forKey: .conversationWorktree)
+        try container.encode(allowsFullConversationAccess, forKey: .allowsFullConversationAccess)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -445,6 +491,14 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         case optionAsMeta
         case lineEditingMode
         case gpuRendering
+        case usesConversations
+        case defaultConversationAgent
+        case newWorkspaceContent
+        case newPaneContent
+        case conversationSetupScript
+        case conversationDefaults
+        case allowsFullConversationAccess
+        case conversationWorktree
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -494,7 +548,18 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
             cursorBlink: (try? container.decode(Bool.self, forKey: .cursorBlink)) ?? true,
             optionAsMeta: (try? container.decode(Bool.self, forKey: .optionAsMeta)) ?? true,
             lineEditingMode: (try? container.decode(TerminalLineEditingMode.self, forKey: .lineEditingMode)) ?? .emacs,
-            gpuRendering: (try? container.decode(Bool.self, forKey: .gpuRendering)) ?? false
+            gpuRendering: (try? container.decode(Bool.self, forKey: .gpuRendering)) ?? false,
+            usesConversations: (try? container.decode(Bool.self, forKey: .usesConversations)) ?? false,
+            defaultConversationAgent: (try? container.decode(ConversationAgent.self, forKey: .defaultConversationAgent)) ?? .claude,
+            newWorkspaceContent: (try? container.decode(NewPaneContent.self, forKey: .newWorkspaceContent)) ?? .terminal,
+            newPaneContent: (try? container.decode(NewPaneContent.self, forKey: .newPaneContent)) ?? .terminal,
+            conversationSetupScript: (try? container.decode(String.self, forKey: .conversationSetupScript)) ?? "",
+            conversationDefaults: (try? container.decode(
+                [String: [String: String]].self, forKey: .conversationDefaults)) ?? [:],
+            conversationWorktree: (try? container.decode(
+                ConversationWorktreeDefault.self, forKey: .conversationWorktree)) ?? .script,
+            allowsFullConversationAccess: (try? container.decode(
+                Bool.self, forKey: .allowsFullConversationAccess)) ?? false
         )
     }
 
@@ -565,6 +630,11 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
     public var cursorBlink: Bool?
     public var optionAsMeta: Bool?
     public var lineEditingMode: TerminalLineEditingMode?
+    public var defaultConversationAgent: ConversationAgent?
+    public var newWorkspaceContent: NewPaneContent?
+    public var newPaneContent: NewPaneContent?
+    public var conversationDefaults: [String: [String: String]]?
+    public var conversationWorktree: ConversationWorktreeDefault?
 
     public init() {}
 
@@ -588,6 +658,11 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         case cursorBlink
         case optionAsMeta
         case lineEditingMode
+        case defaultConversationAgent
+        case newWorkspaceContent
+        case newPaneContent
+        case conversationDefaults
+        case conversationWorktree
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -622,6 +697,13 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         cursorBlink = try? container.decodeIfPresent(Bool.self, forKey: .cursorBlink)
         optionAsMeta = try? container.decodeIfPresent(Bool.self, forKey: .optionAsMeta)
         lineEditingMode = try? container.decodeIfPresent(TerminalLineEditingMode.self, forKey: .lineEditingMode)
+        defaultConversationAgent = try? container.decodeIfPresent(ConversationAgent.self, forKey: .defaultConversationAgent)
+        newWorkspaceContent = try? container.decodeIfPresent(NewPaneContent.self, forKey: .newWorkspaceContent)
+        newPaneContent = try? container.decodeIfPresent(NewPaneContent.self, forKey: .newPaneContent)
+        conversationDefaults = try? container.decodeIfPresent(
+            [String: [String: String]].self, forKey: .conversationDefaults)
+        conversationWorktree = try? container.decodeIfPresent(
+            ConversationWorktreeDefault.self, forKey: .conversationWorktree)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -646,6 +728,11 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         try container.encodeIfPresent(cursorBlink, forKey: .cursorBlink)
         try container.encodeIfPresent(optionAsMeta, forKey: .optionAsMeta)
         try container.encodeIfPresent(lineEditingMode, forKey: .lineEditingMode)
+        try container.encodeIfPresent(defaultConversationAgent, forKey: .defaultConversationAgent)
+        try container.encodeIfPresent(newWorkspaceContent, forKey: .newWorkspaceContent)
+        try container.encodeIfPresent(newPaneContent, forKey: .newPaneContent)
+        try container.encodeIfPresent(conversationDefaults, forKey: .conversationDefaults)
+        try container.encodeIfPresent(conversationWorktree, forKey: .conversationWorktree)
     }
 
     public func applying(to base: TerminalPreferences) -> TerminalPreferences {
@@ -664,7 +751,8 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
             terminalTheme: terminalTheme ?? base.terminalTheme,
             shell: shell ?? base.shell,
             newSessionWorkingDirectory: newSessionWorkingDirectory ?? base.newSessionWorkingDirectory,
-            // Agent settings are global only: how agents behave is the same in every workspace.
+            // Terminal agent settings are global only: how an agent in a shell behaves is the same in
+            // every workspace. Which agent a new conversation uses is the one choice that is not.
             restoresAgentSessions: base.restoresAgentSessions,
             namesTabsFromAgentSessions: base.namesTabsFromAgentSessions,
             showsIdleAgentIcon: base.showsIdleAgentIcon,
@@ -687,7 +775,18 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
             optionAsMeta: optionAsMeta ?? base.optionAsMeta,
             lineEditingMode: lineEditingMode ?? base.lineEditingMode,
             // Global only: how this Mac draws is not something a workspace can have an opinion on.
-            gpuRendering: base.gpuRendering
+            gpuRendering: base.gpuRendering,
+            usesConversations: base.usesConversations,
+            defaultConversationAgent: defaultConversationAgent ?? base.defaultConversationAgent,
+            newWorkspaceContent: newWorkspaceContent ?? base.newWorkspaceContent,
+            newPaneContent: newPaneContent ?? base.newPaneContent,
+            conversationSetupScript: base.conversationSetupScript,
+            // Field by field, so overriding one agent's model leaves the rest inherited.
+            conversationDefaults: base.conversationDefaults.merging(conversationDefaults ?? [:]) {
+                $0.merging($1) { _, override in override }
+            }.mapValues { $0.filter { !$0.value.isEmpty } },
+            conversationWorktree: conversationWorktree ?? base.conversationWorktree,
+            allowsFullConversationAccess: base.allowsFullConversationAccess
         )
     }
 }

@@ -198,6 +198,7 @@ public enum PaneEdge: String, Codable, CaseIterable, Equatable, Hashable, Sendab
 public enum TabContent: Codable, Equatable, Hashable, Sendable {
     case terminal(TerminalSession)
     case browser(BrowserSession)
+    case conversation(ConversationPaneSession)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -207,6 +208,7 @@ public enum TabContent: Codable, Equatable, Hashable, Sendable {
     private enum ContentType: String, Codable {
         case terminal
         case browser
+        case conversation
     }
 
     /// Decode the persisted schema and record recognized keys so channel recovery can reject newer fields.
@@ -218,6 +220,8 @@ public enum TabContent: Codable, Equatable, Hashable, Sendable {
             self = .terminal(try container.decode(TerminalSession.self, forKey: .session))
         case .browser:
             self = .browser(try container.decode(BrowserSession.self, forKey: .session))
+        case .conversation:
+            self = .conversation(try container.decode(ConversationPaneSession.self, forKey: .session))
         }
     }
 
@@ -229,6 +233,9 @@ public enum TabContent: Codable, Equatable, Hashable, Sendable {
             try container.encode(session, forKey: .session)
         case .browser(let session):
             try container.encode(ContentType.browser, forKey: .type)
+            try container.encode(session, forKey: .session)
+        case .conversation(let session):
+            try container.encode(ContentType.conversation, forKey: .type)
             try container.encode(session, forKey: .session)
         }
     }
@@ -290,6 +297,7 @@ public struct Tab: Codable, Equatable, Hashable, Sendable, Identifiable {
         switch content {
         case .terminal(let session): session.paneID
         case .browser(let session): session.paneID
+        case .conversation(let session): session.paneID
         }
     }
 
@@ -730,6 +738,26 @@ private extension TabGroup {
                         paneID: paneID,
                         url: session.url,
                         profile: session.profile
+                    )),
+                    customTitle: tab.customTitle
+                )
+            case .conversation(let session):
+                let paneID = uniqueIdentifier(
+                    session.paneID,
+                    used: &usedPaneIDs,
+                    seed: "\(seed):pane:\(index)",
+                    make: PaneID.init(rawValue:),
+                    tracker: tracker
+                )
+                return Tab(
+                    id: tabID,
+                    content: .conversation(ConversationPaneSession(
+                        paneID: paneID,
+                        conversationID: session.conversationID,
+                        agent: session.agent,
+                        baseFolder: session.baseFolder,
+                        folder: session.folder,
+                        title: session.title
                     )),
                     customTitle: tab.customTitle
                 )
