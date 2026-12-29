@@ -22,8 +22,7 @@ use std::time::{Duration, Instant};
 const HEADER: usize = 5;
 const READ_SIZE: usize = 16 * 1024;
 /// How long the host gets to accept the client this route speaks for.
-/// Under test it is longer than any test waits, so a test only passes by not needing it.
-pub const VOUCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
+const VOUCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Requests waiting for the host. More than this and the host is not keeping up.
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// The host is not read while this much is waiting for the client.

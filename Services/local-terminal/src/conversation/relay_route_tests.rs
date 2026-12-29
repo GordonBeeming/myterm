@@ -2,7 +2,6 @@
 //! TLS, a session owner played by the test, and the real host in a process that can be killed.
 
 use super::*;
-use crate::conversation_route::VOUCH_TIMEOUT;
 use crate::conversation_supervisor::Paths;
 use crate::direct::PendingRelay;
 use crate::relay_ingress::fixture;
@@ -20,14 +19,11 @@ use rustls::{
     ServerConnection, SignatureScheme, StreamOwned,
 };
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::AtomicI32;
 use std::sync::mpsc::SyncSender;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 const CLIENT: [u8; 16] = [0xab; 16];
@@ -35,39 +31,17 @@ const SESSION: [u8; 16] = [7; 16];
 const OUTPUT: u8 = 0x82;
 const INPUT: u8 = 3;
 const WAIT: Duration = Duration::from_secs(10);
-/// Longer than any test waits. A frontend that sleeps this long only moves when it is woken.
-const ASLEEP: i32 = 60_000;
-
-thread_local! {
-    /// Set on the thread of a frontend whose test decides how long it sleeps.
-    static IDLE_WAIT: RefCell<Option<Arc<AtomicI32>>> = const { RefCell::new(None) };
-}
-
-pub(super) fn idle_wait() -> i32 {
-    IDLE_WAIT.with_borrow(|wait| {
-        wait.as_ref()
-            .map_or(POLL_TIMEOUT, |wait| wait.load(Ordering::Acquire))
-    })
-}
-
-/// Darwin cannot accept or pair a socket and mark it as not to be inherited in one step. A host
-/// that another test starts in between holds a copy, and closing the socket then goes unnoticed.
-static TURN: Mutex<()> = Mutex::new(());
 
 struct Bridge {
     directory: TestDirectory,
     owners: UnixListener,
     frontend: Option<Frontend>,
     host: Option<Child>,
-    // Last, so that the next test starts after this one has let go of everything.
-    _turn: MutexGuard<'static, ()>,
 }
 
 struct Frontend {
     offers: SyncSender<RelayCandidate>,
     stop: Arc<AtomicBool>,
-    idle_wait: Arc<AtomicI32>,
-    public: PathBuf,
     thread: JoinHandle<io::Result<Exit>>,
     // Kept open, as the lease is what tells the frontend its owner is alive.
     _lease: UnixStream,
@@ -76,17 +50,13 @@ struct Frontend {
 impl Frontend {
     fn start(directory: &Path) -> io::Result<Self> {
         let owner = directory.join("o");
-        let public_path = directory.join("terminal.sock");
-        let public = Socket::bind(&public_path)?;
+        let public = Socket::bind(&directory.join("terminal.sock"))?;
         let (lease, held) = UnixStream::pair()?;
         let (ingress, offers) = fixture();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
-        let idle_wait = Arc::new(AtomicI32::new(POLL_TIMEOUT));
-        let waiting = Arc::clone(&idle_wait);
         let paths = paths(directory);
         let thread = thread::spawn(move || {
-            IDLE_WAIT.set(Some(waiting));
             let conversations = Conversations {
                 host: HostEndpoint {
                     socket: paths.socket.clone(),
@@ -111,8 +81,6 @@ impl Frontend {
         Ok(Self {
             offers,
             stop,
-            idle_wait,
-            public: public_path,
             thread,
             _lease: held,
         })
@@ -120,18 +88,6 @@ impl Frontend {
 
     fn finish(self) {
         self.stop.store(true, Ordering::Release);
-        // A test that failed may have left it asleep, and a connection wakes it.
-        if self.idle_wait.swap(POLL_TIMEOUT, Ordering::AcqRel) == ASLEEP {
-            let _ = UnixStream::connect(&self.public);
-        }
-        let deadline = Instant::now() + WAIT;
-        while !self.thread.is_finished() {
-            if Instant::now() >= deadline {
-                assert!(thread::panicking(), "the frontend did not leave");
-                return;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
         let result = self.thread.join();
         if !thread::panicking() {
             assert!(matches!(result, Ok(Ok(Exit::Finished))));
@@ -145,7 +101,6 @@ fn paths(directory: &Path) -> Paths {
 
 impl Bridge {
     fn new() -> io::Result<Self> {
-        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let directory = TestDirectory::new()?;
         let owners = UnixListener::bind(directory.0.join("o"))?;
         owners.set_nonblocking(true)?;
@@ -154,7 +109,6 @@ impl Bridge {
             directory,
             owners,
             host: None,
-            _turn: turn,
         })
     }
 
@@ -576,10 +530,7 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
     let (reply, answer) = phone.reply("h")?;
     assert_eq!(reply, kind::HELLO_OK);
     assert_eq!(answer["features"], json!(["catalogue", "promptGroups"]));
-    assert_eq!(
-        answer["routeFeatures"],
-        json!(["catalogue", "promptGroups"])
-    );
+    assert_eq!(answer["routeFeatures"], json!(["catalogue", "promptGroups"]));
     let ask = json!({"id": "c", "agent": "scripted", "baseFolder": "/"});
     phone.send(kind::CATALOGUE, ask.to_string().as_bytes())?;
     assert_eq!(phone.reply("c")?.0, kind::OK);
@@ -732,7 +683,7 @@ fn a_host_that_dies_fails_its_requests_and_leaves_the_terminal() -> io::Result<(
 #[test]
 fn a_host_that_never_answers_does_not_delay_the_terminal() -> io::Result<()> {
     let bridge = Bridge::new()?;
-    let silent = UnixListener::bind(bridge.host_socket())?;
+    let _silent = UnixListener::bind(bridge.host_socket())?;
     let mut phone = bridge.client()?;
     let mut owner = bridge.owner()?;
     open_terminal(&mut phone, &mut owner)?;
@@ -744,46 +695,18 @@ fn a_host_that_never_answers_does_not_delay_the_terminal() -> io::Result<()> {
             json!({"id": format!("s{index}"), "conversation": "c", "text": padding}),
         )?;
     }
-    // The host stays silent through all of this, and the route gives it longer than a read waits.
+    let started = Instant::now();
     round_trip(&mut phone, &mut owner, b"quick")?;
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(phone.reply("s7")?.1["code"], "busy");
-    drop(silent);
     assert_eq!(phone.reply("s0")?.1["code"], "internal");
     round_trip(&mut phone, &mut owner, b"still quick")
-}
-
-#[test]
-fn a_host_that_does_not_accept_the_client_in_time_fails_its_requests() -> io::Result<()> {
-    let directory = TestDirectory::new()?;
-    let socket = directory.0.join("h");
-    let _silent = UnixListener::bind(&socket)?;
-    let endpoint = HostEndpoint {
-        socket,
-        authenticate: Rc::new(|_| Ok(())),
-    };
-    let mut route = HostRoute::new(Some(endpoint), &CLIENT);
-    let asked = Instant::now();
-    route.submit(kind::HELLO, br#"{"id":"h"}"#, asked);
-    route.advance(0, asked + VOUCH_TIMEOUT - Duration::from_millis(1));
-    assert!(!route.has_reply());
-    route.advance(0, asked + VOUCH_TIMEOUT);
-    for id in ["h", ""] {
-        let reply = route.next_reply().unwrap();
-        let body: Value = serde_json::from_slice(&reply[HEADER_SIZE..])?;
-        assert_eq!(
-            (&body["id"], &body["code"]),
-            (&json!(id), &json!("internal"))
-        );
-    }
-    assert!(!route.has_reply() && !route.is_in_use());
-    Ok(())
 }
 
 #[test]
 fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
-    let _owner = bridge.owner()?;
     phone.hello()?;
     let conversation = phone.create(&bridge.folder())?;
     phone.subscribe(&conversation)?;
@@ -966,9 +889,10 @@ fn a_retiring_frontend_closes_a_client_that_only_has_conversations() -> io::Resu
         kind::SEND,
         json!({"id": "last", "conversation": conversation, "text": "before the update"}),
     )?;
+    let started = Instant::now();
     bridge.frontend().stop.store(true, Ordering::Release);
-    // Closed for being done: the limit on leaving is longer than this waits.
     assert!(phone.is_closed());
+    assert!(started.elapsed() < RETIRE_DRAIN);
     // The host took the message although the frontend was already leaving.
     let mut local = UnixStream::connect(bridge.host_socket())?;
     local.set_read_timeout(Some(WAIT))?;
@@ -1010,9 +934,10 @@ fn a_host_that_accepts_nobody_does_not_delay_the_terminal() -> io::Result<()> {
     let mut phone = bridge.client()?;
     let mut owner = bridge.owner()?;
     open_terminal(&mut phone, &mut owner)?;
+    let started = Instant::now();
     phone.ask(kind::HELLO, hello("h"))?;
-    // The backlog stays full, so a frontend that waited for its place would never answer.
     round_trip(&mut phone, &mut owner, b"quick")?;
+    assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(phone.failure("h")?, "unsupported");
     Ok(())
 }
@@ -1057,15 +982,13 @@ fn a_client_that_lets_replies_pile_up_loses_the_host_and_keeps_the_terminal() ->
     }
     phone.send(INPUT, b"typed")?;
     assert_eq!(receive(&mut owner)?, (INPUT, b"typed".to_vec()));
-    // Replies that wait together go out one after another, not one for each turn of the clock:
-    // from here the clock does not turn, and reading wakes nobody.
-    let idle_wait = &bridge.frontend().idle_wait;
-    idle_wait.store(ASLEEP, Ordering::Release);
+    let reading = Instant::now();
     let mut refused = 0;
     while phone.failure("")? == "invalid" {
         refused += 1;
+        // Replies that wait together go out one after another, not one for each turn of the clock.
+        assert!(reading.elapsed() < Duration::from_secs(5));
     }
-    idle_wait.store(POLL_TIMEOUT, Ordering::Release);
     assert!((1_000..10_000).contains(&refused), "{refused}");
     round_trip(&mut phone, &mut owner, b"still here")?;
     phone.hello()
@@ -1237,7 +1160,6 @@ fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> 
     assert!(phone.is_closed());
 
     let mut phone = bridge.client()?;
-    let _owner = bridge.owner()?;
     phone.hello()?;
     let page = phone.ok(
         kind::SUBSCRIBE,

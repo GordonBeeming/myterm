@@ -26,8 +26,7 @@ const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 const DIRECT_DRAIN_IDLE: Duration = Duration::from_secs(3);
 const DIRECT_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 // The updater waits five seconds for the previous frontend to leave.
-// Under test it is longer than any test waits, so a test only passes by not needing it.
-const RETIRE_DRAIN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
+const RETIRE_DRAIN: Duration = Duration::from_secs(3);
 const RETIRE_QUIET: Duration = Duration::from_millis(200);
 /// How long, in all, the replies an owner left behind get to reach their clients.
 const OWNER_REPLY_DRAIN: Duration = Duration::from_secs(1);
@@ -56,15 +55,6 @@ pub struct Conversations {
     pub supervisor: Supervisor,
     pub host: HostEndpoint,
 }
-
-/// How long the loop sleeps when no descriptor is ready, in milliseconds.
-#[cfg(not(test))]
-fn idle_wait() -> i32 {
-    POLL_TIMEOUT
-}
-
-#[cfg(test)]
-use conversation_tests::idle_wait;
 
 pub fn preflight() -> io::Result<()> {
     PeerEvents::queue()?;
@@ -170,7 +160,7 @@ pub fn run(
         let timeout = if connections.values_mut().any(ready) {
             0
         } else {
-            idle_wait()
+            POLL_TIMEOUT
         };
         let keys: Vec<_> = connections.keys().copied().collect();
         readiness.extend(connections.values().flat_map(Forwarder::poll_entries));
