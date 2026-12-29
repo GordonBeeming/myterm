@@ -20,6 +20,12 @@ struct SidebarWorkspaceRowModel: Equatable {
     let hasTerminalNotice: Bool
     let agentIdentity: AgentIdentity?
     let showsIdleAgentIcon: Bool
+    var conversationState: ConversationState?
+
+    /// What the row's agent slot shows, whether a terminal or a conversation reported it.
+    var slotActivity: AgentActivity? {
+        AgentActivity.mostUrgent(of: [attention, conversationState?.agentActivity].compactMap { $0 })
+    }
 
     var displayTitle: String {
         guard let emoji, !emoji.isEmpty else { return title }
@@ -42,8 +48,9 @@ struct SidebarWorkspaceRowModel: Equatable {
             claudeAccount: account,
             claudeAccountLabel: account.map { model.claudeAccountLabel(for: $0) },
             hasTerminalNotice: model.hasTerminalNotice(inWorkspace: workspace.id),
-            agentIdentity: model.agentIdentity(forWorkspace: workspace.id),
-            showsIdleAgentIcon: model.showsIdleAgentIcon(forWorkspace: workspace.id)
+            agentIdentity: model.rowAgentIdentity(forWorkspace: workspace.id),
+            showsIdleAgentIcon: model.showsIdleAgentIcon(forWorkspace: workspace.id),
+            conversationState: model.conversationState(forWorkspace: workspace.id)
         )
     }
 
@@ -60,7 +67,8 @@ struct SidebarWorkspaceRowModel: Equatable {
         claudeAccountLabel: String?,
         hasTerminalNotice: Bool,
         agentIdentity: AgentIdentity?,
-        showsIdleAgentIcon: Bool
+        showsIdleAgentIcon: Bool,
+        conversationState: ConversationState? = nil
     ) {
         self.id = id
         self.emoji = emoji
@@ -75,6 +83,7 @@ struct SidebarWorkspaceRowModel: Equatable {
         self.hasTerminalNotice = hasTerminalNotice
         self.agentIdentity = agentIdentity
         self.showsIdleAgentIcon = showsIdleAgentIcon
+        self.conversationState = conversationState
     }
 }
 

@@ -122,6 +122,12 @@ struct WorkspaceTabStrip: View {
                     Menu {
                         Button("New Terminal Tab") { model.createTerminalTab(in: tabGroup.id) }
                         Button("New Browser Tab") { model.createBrowserTab(in: tabGroup.id) }
+                        if model.offersConversations {
+                            Button("New Conversation") { model.createConversationTab(in: tabGroup.id) }
+                        }
+                        if model.offersOpenConversation {
+                            Button("Open Conversation…") { model.presentConversationPicker(in: tabGroup.id) }
+                        }
                     } label: {
                         Image(systemName: "plus")
                     }
@@ -216,6 +222,7 @@ struct WorkspaceTabStrip: View {
             claudeAccount: model.claudeAccount(forTab: tab.id),
             claudeAccountLabel: model.claudeAccount(forTab: tab.id).map(model.claudeAccountLabel(for:)),
             showsIdleIdentity: model.showsIdleAgentIcon(forWorkspace: workspaceID),
+            conversationState: model.conversationState(for: tab),
             tabWidth: tabWidth,
             select: { model.selectTab(tab.id, in: tabGroup.id) },
             rename: { model.beginRenamingTab(tab.id, in: tabGroup.id) },
@@ -394,6 +401,7 @@ private struct WorkspaceTabItem: View {
     let claudeAccount: ClaudeAccount?
     let claudeAccountLabel: String?
     let showsIdleIdentity: Bool
+    let conversationState: ConversationState?
     let tabWidth: CGFloat
     let select: () -> Void
     let rename: () -> Void
@@ -427,7 +435,11 @@ private struct WorkspaceTabItem: View {
     var body: some View {
         ZStack(alignment: .trailing) {
             HStack(spacing: 6) {
-                AgentSlot(attention: agentAttention, identity: agentIdentity, showsIdleIdentity: showsIdleIdentity) {
+                AgentSlot(
+                    attention: agentAttention ?? conversationState?.agentActivity,
+                    identity: agentIdentity ?? tab.conversationSession?.agent.agentIdentity,
+                    showsIdleIdentity: showsIdleIdentity
+                ) {
                     Image(systemName: iconName)
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
@@ -468,7 +480,7 @@ private struct WorkspaceTabItem: View {
             )
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
-            .accessibilityValue(accessibilityValue)
+            .accessibilityValue(conversationState.map(ConversationWording.stateDescription) ?? accessibilityValue)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction(.default, select)
             .help(helpText)
@@ -521,7 +533,10 @@ private struct WorkspaceTabItem: View {
         return .clear
     }
 
-    private var iconName: String { tab.isBrowser ? "globe" : "terminal" }
+    private var iconName: String {
+        if tab.isConversation { return "bubble.left.and.bubble.right" }
+        return tab.isBrowser ? "globe" : "terminal"
+    }
 }
 
 private struct MiddleClickCloseHandler: NSViewRepresentable {

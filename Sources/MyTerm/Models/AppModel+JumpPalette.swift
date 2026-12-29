@@ -138,7 +138,7 @@ extension AppModel {
     /// reported. The companion and the inbox show attention, which drops idle agents and clears a
     /// finished turn once it is read, so `$idle` and `$finished` would never find a real session.
     func jumpPaletteProjection() -> RemoteWorkspaceProjection {
-        let base = companionWorkspaceProjection()
+        let base = companionWorkspaceProjection(includingConversations: true)
         // The sidebar lists folders' workspaces and then the unfiled ones, pinned first in each, which
         // is not the order the store keeps them in. The palette's lists follow what the sidebar shows.
         let sidebarOrder = SidebarVisibleRows.workspaceOrder(
@@ -198,6 +198,9 @@ extension AppModel {
             palette.rows = JumpPalette.rows(
                 for: query, in: jumpPaletteProjection(), recentTabIDs: recentSessionTabIDs
             )
+            if offersConversations, let row = JumpPalette.newConversationRow(for: query) {
+                palette.rows.append(row)
+            }
             return
         }
 
@@ -410,6 +413,9 @@ extension AppModel {
         switch row.destination {
         case .stateSuggestion:
             return false
+        case .newConversation:
+            createConversationTab()
+            return true
         case .folder(let folderID, let firstWorkspaceID):
             guard folders.contains(where: { $0.id == folderID }) else { return false }
             setFolderExpanded(folderID, isExpanded: true)

@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import MyTermCore
 import MyTermPlatform
+import MyTermUI
 import Observation
 import OSLog
 import UniformTypeIdentifiers
@@ -64,7 +65,7 @@ final class AppModel {
     }
     private let terminalContinuityDirectory: URL
     private let startsTerminalProcesses: Bool
-    private let browserDataProfileResolver: BrowserDataProfileResolver
+    let browserDataProfileResolver: BrowserDataProfileResolver
     private let browserSessionFactory: any BrowserSessionFactory
     private let browserLauncherURL: URL?
     private let terminalSnapshotDelayNanoseconds: UInt64
@@ -74,6 +75,12 @@ final class AppModel {
     private let textFileOpenCommandAvailabilityChecker: TextFileOpenCommandAvailabilityChecker
     private let externalFileOpener: ExternalFileOpener
     private let externalWebOpener: ExternalWebOpener
+    /// How a conversation's files leave the app. Tests replace it.
+    @ObservationIgnored var conversationFiles = ConversationFileOpener.system
+    /// The conversation file Quick Look is showing.
+    var previewedConversationFile: URL?
+    /// A clicked link MyTerm will not follow, offered for copying.
+    var refusedConversationLink: URL?
     @ObservationIgnored private let makeCompanionHost: CompanionHostFactory
     private(set) var terminalSessions: [TerminalSessionID: any TerminalProcessSession] = [:]
     // Runtime callbacks can be rebound when a pane moves, but the initial dispatch still belongs to its terminal.
@@ -191,6 +198,8 @@ final class AppModel {
     var isSessionInboxPresented = false
     /// The sidebar shows the inbox in place of the workspace list.
     var isSidebarInboxShown = false
+    var isConversationPickerPresented = false
+    @ObservationIgnored var conversationPickerDestination: (workspaceID: WorkspaceID, groupID: TabGroupID)?
     var isTerminalSnippetsPresented = false {
         didSet {
             if isTerminalSnippetsPresented && !oldValue {
@@ -289,6 +298,7 @@ final class AppModel {
         externalFileOpener: @escaping ExternalFileOpener = AppModel.openExternally,
         externalWebOpener: @escaping ExternalWebOpener = AppModel.openInBrowserApplication,
         updates: UpdateController? = nil,
+        conversationServer: (any ConversationServer)? = nil,
         agentNotifications: AgentNotificationSettings? = nil,
         makeAgentNotificationPoster: @escaping @MainActor () -> any AgentNotificationPosting = { AgentNotificationPosterFactory.make() },
         isApplicationActive: @escaping @MainActor () -> Bool = { NSApp?.isActive ?? false },
@@ -311,6 +321,10 @@ final class AppModel {
         }
         let loadedStore = try WorkspaceStore(persistenceURL: persistenceURL)
         store = loadedStore
+        conversations = ConversationCoordinator(
+            server: conversationServer,
+            memory: ConversationMemoryStore(url: continuityDirectory.appending(
+                path: "conversation-picks.json", directoryHint: .notDirectory)))
         let focusURL = continuityDirectory.appending(path: "workspace-terminal-focus.json", directoryHint: .notDirectory)
         terminalStatusFocusURL = focusURL
         if FileManager.default.fileExists(atPath: focusURL.path) {
@@ -410,7 +424,18 @@ final class AppModel {
             self?.present(error)
         }
         completedInitialization = true
+        if let failure = conversations.memory.loadFailure {
+            ConversationCoordinator.log("Could not read the remembered conversation picks: \(failure.localizedDescription)")
+        }
+        startConversationsIfNeeded()
+        #if DEBUG
+        openConversationFixtureIfRequested()
+        #endif
     }
+
+    let conversations: ConversationCoordinator
+    @ObservationIgnored weak var observedConversationSession: ConversationSession?
+    @ObservationIgnored var conversationStartup: Task<Void, Never>?
 
     var workspaces: [Workspace] {
         _ = stateVersion
@@ -613,7 +638,22 @@ final class AppModel {
                 for: workspaceID,
                 activePaneFallback: inheritedActiveDirectory
             )
-            for group in createdWorkspace.orderedGroups {
+            let settings = try store.resolvedSettings(for: workspaceID)
+            if let content = try newPaneTabContent(
+                settings.newWorkspaceContent, settings: settings, workspace: createdWorkspace,
+                directory: workingDirectory, conversationBaseFolder: { workingDirectory }
+            ) {
+                let groupID = createdWorkspace.focusedTabGroupID
+                let placeholderID = createdWorkspace.selectedTab?.id
+                _ = try store.addTab(to: workspaceID, tabGroupID: groupID, content: content)
+                if let placeholderID {
+                    _ = try store.closeTab(workspaceID: workspaceID, tabGroupID: groupID, tabID: placeholderID)
+                }
+            }
+            guard let populated = store.workspaces.first(where: { $0.id == workspaceID }) else {
+                throw AppModelError.workspaceUnavailable(workspaceID)
+            }
+            for group in populated.orderedGroups {
                 for tab in group.tabs {
                     guard case .terminal(let session) = tab.content,
                           session.workingDirectory == nil else { continue }
@@ -629,7 +669,9 @@ final class AppModel {
                 throw AppModelError.workspaceUnavailable(workspaceID)
             }
             restoreRuntimeObjects(in: workspace)
-            if let sessionID = workspace.selectedTab?.terminalSession?.id {
+            if let tab = workspace.selectedTab, tab.browserSession != nil {
+                focusContent(of: tab)
+            } else if let sessionID = workspace.selectedTab?.terminalSession?.id {
                 terminalSessions[sessionID]?.focus()
             }
         }
@@ -1426,6 +1468,33 @@ final class AppModel {
         }
     }
 
+    /// A link from a conversation pane. A page an agent asked for opens beside the conversation
+    /// without taking the keyboard; a link the person clicked follows the usual rule.
+    func openFromConversation(_ url: URL, fromAgent: Bool, workspaceID: WorkspaceID, tabID: TabID, paneID: PaneID) {
+        let isWeb = ["http", "https"].contains(url.scheme?.lowercased())
+        if fromAgent {
+            guard isWeb else { return }
+            if openInExternalBrowser(url, workspaceID: workspaceID, mayActivate: false) { return }
+            createBrowserPane(url: url, in: workspaceID, tabID: tabID, beside: paneID, takesFocus: false)
+            return
+        }
+        // The text of a link is the agent's, so a file is never handed to its default app.
+        if url.isFileURL {
+            openConversationFile(url.path, paneID: paneID)
+            return
+        }
+        // Another scheme can start any app with any instruction, so macOS is not given it.
+        if url.scheme?.lowercased() == "mailto" {
+            conversationFiles.composeMail(url)
+            return
+        }
+        guard isWeb else {
+            refusedConversationLink = url
+            return
+        }
+        open(url, in: workspaceID, besideTabID: tabID, paneID: paneID)
+    }
+
     /// The schemes a new-tab link may use: the shared workspace route, and the scheme this
     /// channel registers with macOS, which is what `open` from a script reaches.
     private var newTabLinkSchemes: Set<String> {
@@ -1638,7 +1707,7 @@ final class AppModel {
 
     /// Sends a web link to the browser chosen for this workspace.
     /// Returns false when the link belongs in MyTerm's own browser, including every failure case.
-    private func openInExternalBrowser(_ url: URL, workspaceID: WorkspaceID) -> Bool {
+    func openInExternalBrowser(_ url: URL, workspaceID: WorkspaceID, mayActivate: Bool = true) -> Bool {
         guard let settings = try? store.resolvedSettings(for: workspaceID) else { return false }
         switch ExternalBrowserCatalog.resolve(settings.webLinkDestination(for: url)) {
         case .myterm:
@@ -1650,7 +1719,7 @@ final class AppModel {
             // A link the user command-clicked in the workspace in front of them is a deliberate act,
             // so the browser should come forward. A link routed in from a workspace they are not
             // watching, or arriving while MyTerm itself is in the background, must not interrupt.
-            let activate = workspaceID == store.selectedWorkspaceID && isApplicationActive()
+            let activate = mayActivate && workspaceID == store.selectedWorkspaceID && isApplicationActive()
             guard externalWebOpener(url, applicationURL, activate) else {
                 errorDescription = "MyTerm could not open \(url.absoluteString) in \(FileManager.default.displayName(atPath: applicationURL.path))."
                 return false
@@ -1747,7 +1816,7 @@ final class AppModel {
         }
     }
 
-    private func createTerminalTab(
+    func createTerminalTab(
         workingDirectory: URL,
         initialCommand: String?,
         workspaceID: WorkspaceID,
@@ -1884,11 +1953,12 @@ final class AppModel {
         return created
     }
 
-    private func createBrowserPane(
+    func createBrowserPane(
         url: URL,
         in workspaceID: WorkspaceID,
         tabID: TabID,
-        beside paneID: PaneID
+        beside paneID: PaneID,
+        takesFocus: Bool = true
     ) {
         perform {
             guard let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else {
@@ -1902,11 +1972,20 @@ final class AppModel {
                 throw WorkspaceStoreError.paneNotFound(paneID)
             }
             let settings = try store.resolvedSettings(for: workspaceID)
+            let sourceDirectory = sourceTab.terminalSession?.workingDirectory
+                ?? sourceTab.conversationSession.map { URL(fileURLWithPath: $0.folder, isDirectory: true) }
             let profile = browserDataProfileResolver.resolve(
                 scope: settings.browserDataScope,
                 workspace: workspace,
-                sourceWorkingDirectory: sourceTab.terminalSession?.workingDirectory
+                sourceWorkingDirectory: sourceDirectory
             )
+            let focusedGroupID = workspace.focusedTabGroupID
+            defer {
+                if !takesFocus, store.workspaces.first(where: { $0.id == workspaceID })?
+                    .group(id: focusedGroupID) != nil {
+                    perform { try store.focusTabGroup(workspaceID: workspaceID, tabGroupID: focusedGroupID) }
+                }
+            }
             let destinationGroupID: TabGroupID
             var placeholderTabID: TabID?
             if let adjacent = workspace.adjacentTabGroupID(to: sourceGroupID, direction: .right) {
@@ -1921,25 +2000,31 @@ final class AppModel {
                 destinationGroupID = split.tabGroupID
                 placeholderTabID = split.tabID
             }
-            restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: destinationGroupID)
+            if takesFocus {
+                restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: destinationGroupID)
+            }
 
             if let existingTab = store.workspaces.first(where: { $0.id == workspaceID })?
                 .group(id: destinationGroupID)?
                 .tabs.first(where: {
                     $0.browserSession?.url == url && $0.browserSession?.profile == profile
                 }) {
-                try store.selectTab(
-                    workspaceID: workspaceID,
-                    tabGroupID: destinationGroupID,
-                    tabID: existingTab.id
-                )
-                focusContent(of: existingTab)
+                // A page that opens by itself must not take the place of what the pane is showing.
+                if takesFocus {
+                    try store.selectTab(
+                        workspaceID: workspaceID,
+                        tabGroupID: destinationGroupID,
+                        tabID: existingTab.id
+                    )
+                    focusContent(of: existingTab)
+                }
             } else {
                 let browserTabID = try store.addBrowserTab(
                     to: workspaceID,
                     tabGroupID: destinationGroupID,
                     url: url,
-                    profile: profile
+                    profile: profile,
+                    selectsCreatedTab: takesFocus || placeholderTabID != nil
                 )
                 guard let browserTab = tab(
                     workspaceID: workspaceID,
@@ -1962,7 +2047,7 @@ final class AppModel {
                         tabID: placeholderTabID
                     )
                 }
-                focusContent(of: browserTab)
+                if takesFocus { focusContent(of: browserTab) }
             }
         }
     }
@@ -2080,30 +2165,72 @@ final class AppModel {
 
         perform {
             let workspaceID = store.selectedWorkspaceID
-            let workingDirectory = try (group.selectedTab.terminalSession?.workingDirectory
+            let source = group.selectedTab
+            let workingDirectory = try (source.terminalSession?.workingDirectory
+                ?? source.conversationSession.map { URL(fileURLWithPath: $0.folder, isDirectory: true) }
                 ?? newSessionWorkingDirectory(for: workspaceID))
-            let split = try store.splitTabGroup(
-                workspaceID: workspaceID,
-                tabGroupID: group.id,
-                edge: orientation == .horizontal ? .right : .bottom,
-                workingDirectory: workingDirectory
-            )
-            restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: split.tabGroupID)
-            guard let tab = self.tab(
-                workspaceID: workspaceID,
-                tabGroupID: split.tabGroupID,
-                tabID: split.tabID
-            ), let session = tab.terminalSession else {
-                throw AppModelError.tabUnavailable(split.tabID)
+            let settings = try store.resolvedSettings(for: workspaceID)
+            if let content = try newPaneTabContent(
+                settings.newPaneContent, settings: settings, workspace: selectedWorkspace,
+                directory: workingDirectory,
+                conversationBaseFolder: { try conversationBaseFolder(from: source, in: workspaceID) }
+            ) {
+                let split = try store.splitTabGroup(
+                    workspaceID: workspaceID,
+                    tabGroupID: group.id,
+                    edge: orientation == .horizontal ? .right : .bottom,
+                    content: content
+                )
+                restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: split.tabGroupID)
+                guard let tab = self.tab(
+                    workspaceID: workspaceID, tabGroupID: split.tabGroupID, tabID: split.tabID
+                ) else {
+                    throw AppModelError.tabUnavailable(split.tabID)
+                }
+                if tab.browserSession != nil {
+                    do {
+                        try restoreBrowserController(for: tab, tabGroupID: split.tabGroupID, workspaceID: workspaceID)
+                    } catch {
+                        // A pane with no page behind it is worse than no pane.
+                        handle(try store.closeTab(
+                            workspaceID: workspaceID, tabGroupID: split.tabGroupID, tabID: split.tabID))
+                        throw error
+                    }
+                }
+                focusContent(of: tab)
+                return
             }
-            try restoreTerminalSession(
-                session,
-                workspaceID: workspaceID,
-                tabGroupID: split.tabGroupID,
-                tabID: split.tabID
-            )
-            terminalSessions[session.id]?.focus()
+            try splitTerminal(
+                beside: group.id, in: workspaceID,
+                edge: orientation == .horizontal ? .right : .bottom, workingDirectory: workingDirectory)
         }
+    }
+
+    /// Splits a pane with a new terminal and gives it the keyboard.
+    func splitTerminal(
+        beside tabGroupID: TabGroupID, in workspaceID: WorkspaceID, edge: PaneEdge, workingDirectory: URL
+    ) throws {
+        let split = try store.splitTabGroup(
+            workspaceID: workspaceID,
+            tabGroupID: tabGroupID,
+            edge: edge,
+            workingDirectory: workingDirectory
+        )
+        restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: split.tabGroupID)
+        guard let tab = tab(
+            workspaceID: workspaceID,
+            tabGroupID: split.tabGroupID,
+            tabID: split.tabID
+        ), let session = tab.terminalSession else {
+            throw AppModelError.tabUnavailable(split.tabID)
+        }
+        try restoreTerminalSession(
+            session,
+            workspaceID: workspaceID,
+            tabGroupID: split.tabGroupID,
+            tabID: split.tabID
+        )
+        terminalSessions[session.id]?.focus()
     }
 
     func focusTerminal(
@@ -2230,7 +2357,7 @@ final class AppModel {
         focusContent(of: tab)
     }
 
-    private func restoreSplitLayoutIfFocusing(workspaceID: WorkspaceID, tabGroupID: TabGroupID) {
+    func restoreSplitLayoutIfFocusing(workspaceID: WorkspaceID, tabGroupID: TabGroupID) {
         guard let maximizedGroupID = maximizedTabGroupsByWorkspace[workspaceID],
               maximizedGroupID != tabGroupID else { return }
         if store.selectedWorkspaceID == workspaceID {
@@ -3447,6 +3574,9 @@ final class AppModel {
     }
 
     private func cleanUpRuntimeObjects(in tab: Tab, reason: TerminalStopReason) {
+        if let conversation = tab.conversationSession {
+            conversations.release(conversation.paneID)
+        }
         if let browser = tab.browserSession {
             browserControllers.removeValue(forKey: browser.id)?.webView.stopLoading()
         }
@@ -3700,7 +3830,7 @@ final class AppModel {
         }
     }
 
-    private func newSessionWorkingDirectory(
+    func newSessionWorkingDirectory(
         for workspaceID: WorkspaceID,
         activePaneFallback: URL? = nil
     ) throws -> URL {
@@ -4471,6 +4601,8 @@ enum AppModelError: LocalizedError {
     case noSelectedTab
     case noFocusedTerminal(TabID)
     case noFocusedTerminalTab
+    case folderUnavailable(String)
+    case fileUnavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -4485,6 +4617,8 @@ enum AppModelError: LocalizedError {
         case .noSelectedTab: "There is no selected tab."
         case .noFocusedTerminal(let id): "Tab \(id) has no focused pane."
         case .noFocusedTerminalTab: "Select a pane before splitting it."
+        case .folderUnavailable(let path): "The folder \(path) no longer exists."
+        case .fileUnavailable(let path): "The file \(path) no longer exists."
         }
     }
 }

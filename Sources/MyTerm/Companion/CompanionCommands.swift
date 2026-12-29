@@ -38,13 +38,16 @@ enum CompanionCommandError: Error, LocalizedError, Equatable {
 
 @MainActor
 extension AppModel {
-    func companionWorkspaceProjection() -> RemoteWorkspaceProjection {
+    /// What a paired Companion is told about. The Mac's own lists build on the same shape and ask
+    /// for conversations too; nothing that goes to a Companion may.
+    func companionWorkspaceProjection(includingConversations: Bool = false) -> RemoteWorkspaceProjection {
         RemoteWorkspaceProjection(
             folders: store.folders.map {
                 RemoteFolderProjection(id: $0.id, title: $0.title, color: $0.color)
             },
             workspaces: store.workspaces.map { workspace in
-                RemoteWorkspaceItem(
+                let companion = CompanionWorkspaceView(workspace)
+                return RemoteWorkspaceItem(
                     id: workspace.id,
                     title: workspace.title,
                     folderID: workspace.folderID,
@@ -52,9 +55,10 @@ extension AppModel {
                     color: workspace.color,
                     emoji: workspace.emoji,
                     preferences: try? store.resolvedSettings(for: workspace.id),
-                    layout: workspace.layout.remotePaneLayout,
-                    focusedGroupID: workspace.focusedTabGroupID,
-                    groups: workspace.orderedGroups.map { group in
+                    layout: includingConversations
+                        ? workspace.layout.remotePaneLayout : companion.layout?.remotePaneLayout,
+                    focusedGroupID: includingConversations ? workspace.focusedTabGroupID : companion.focusedGroupID,
+                    groups: (includingConversations ? workspace.orderedGroups : companion.groups).map { group in
                         RemoteTabGroupProjection(
                             id: group.id,
                             selectedTabID: group.selectedTabID,
@@ -72,7 +76,8 @@ extension AppModel {
                                     agentActivityDate: agentInbox.history.first { $0.tabID == tab.id }?.date,
                                     agentStatusLine: agentStatusLines[tab.id],
                                     agentLastChangeDate: agentLastChangeDates[tab.id],
-                                    browserProfileStoreID: tab.browserSession?.profile?.persistentStoreID
+                                    browserProfileStoreID: tab.browserSession?.profile?.persistentStoreID,
+                                    isConversation: tab.isConversation ? true : nil
                                 )
                             }
                         )
@@ -325,12 +330,13 @@ extension AppModel {
         case .tabReorder:
             let target = try companionTabTarget(metadata)
             let payload: RemoteTabIndexPayload = try decodeCompanionPayload(command.payload)
+            let group = try companionGroup(target.groupID, workspaceID: target.workspaceID)
             try performCompanionMutation {
                 try store.reorderTab(
                     workspaceID: target.workspaceID,
                     tabGroupID: target.groupID,
                     tabID: target.tabID,
-                    to: payload.index
+                    to: group.index(forCompanionIndex: payload.index)
                 )
             }
             return nil
@@ -338,13 +344,13 @@ extension AppModel {
         case .tabMove:
             let target = try companionTabTarget(metadata)
             let payload: RemoteTabMovePayload = try decodeCompanionPayload(command.payload)
-            _ = try companionGroup(payload.destinationGroupID, workspaceID: target.workspaceID)
+            let destination = try companionGroup(payload.destinationGroupID, workspaceID: target.workspaceID)
             try moveCompanionTab(
                 workspaceID: target.workspaceID,
                 sourceGroupID: target.groupID,
                 tabID: target.tabID,
                 destinationGroupID: payload.destinationGroupID,
-                index: payload.index
+                index: payload.index.map { destination.index(forCompanionIndex: $0) }
             )
             return nil
 

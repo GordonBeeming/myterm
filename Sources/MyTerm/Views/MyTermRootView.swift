@@ -1,6 +1,7 @@
 import AppKit
 import MyTermCore
 import MyTermUI
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -361,8 +362,27 @@ private struct WorkspaceContentView: View {
         .overlay {
             if model.isJumpPalettePresented { JumpPaletteView(model: model) }
         }
+        .quickLookPreview($model.previewedConversationFile)
+        .alert(
+            "MyTerm does not open this kind of link",
+            isPresented: Binding(
+                get: { model.refusedConversationLink != nil },
+                set: { if !$0 { model.refusedConversationLink = nil } }),
+            presenting: model.refusedConversationLink
+        ) { link in
+            Button("Copy link") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(link.absoluteString, forType: .string)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { link in
+            Text(link.absoluteString)
+        }
         .sheet(isPresented: $model.isSessionInboxPresented) {
             SessionNavigationView(model: model)
+        }
+        .sheet(isPresented: $model.isConversationPickerPresented) {
+            ConversationPickerView(model: model)
         }
         .sheet(isPresented: $model.isTerminalSnippetsPresented) {
             TerminalSnippetsView(model: model)
@@ -863,7 +883,9 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
             ? "Pinned workspace \(workspace.displayTitle)"
             : "Workspace \(workspace.displayTitle)"
         let flagged = hasTerminalNotice ? "\(pinned), terminal needs attention" : pinned
-        let name = row.claudeAccountLabel.map { "\(flagged), Claude account \($0)" } ?? flagged
+        let account = row.claudeAccountLabel.map { "\(flagged), Claude account \($0)" } ?? flagged
+        let name = row.conversationState.map { "\(account), conversation \(ConversationWording.stateDescription($0))" }
+            ?? account
         if let agentAttention, agentAttention.showsCook {
             return "\(name), \(agentAttention.attentionDescription)"
         }
@@ -906,7 +928,7 @@ private struct WorkspaceSidebarRow: View, @preconcurrency Equatable {
                     .layoutPriority(1)
             }
             AgentSlot(
-                attention: agentAttention,
+                attention: row.slotActivity,
                 identity: row.agentIdentity,
                 showsIdleIdentity: row.showsIdleAgentIcon
             )

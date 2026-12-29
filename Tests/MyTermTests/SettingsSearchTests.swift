@@ -70,11 +70,23 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertEqual(results.first?.entries.map(\.title), ["Deployment credentials"])
     }
 
+    func testConversationSettingsAreFoundInTheirOwnSection() {
+        for query in ["use conversations", "agent for new conversations", "model", "reasoning",
+                      "permissions", "setup script"] {
+            XCTAssertTrue(SettingsSearch.results(for: query).contains { $0.section == .conversations }, query)
+        }
+        for query in ["new workspace opens", "new pane opens"] {
+            XCTAssertEqual(SettingsSearch.results(for: query).map(\.section), [.general], query)
+        }
+    }
+
     func testGPURenderingSwitchesToGlobalScope() {
         let entry = SettingsSearch.results(for: "metal").flatMap(\.entries).first
         XCTAssertEqual(entry?.title, "GPU rendering (experimental)")
         XCTAssertEqual(entry?.isGlobalOnly, true)
-        XCTAssertEqual(SettingsSearch.index.filter(\.isGlobalOnly).map(\.title), ["GPU rendering (experimental)"])
+        XCTAssertEqual(
+            SettingsSearch.index.filter { $0.isGlobalOnly && $0.section == .terminal }.map(\.title),
+            ["GPU rendering (experimental)"])
     }
 
     func testSidebarGroupsListEverySectionOnce() {

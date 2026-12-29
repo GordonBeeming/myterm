@@ -437,7 +437,10 @@ final class MyTermStartup {
             }
         }, serverRestarter: engine.serverRestarter, legacyOwner: server.legacyOwner)
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
-                            terminalEngine: engine, updates: updates)
+                            terminalEngine: engine, updates: updates,
+                            conversationServer: LocalConversationServer(
+                                namespace: namespace, executable: LocalRustWorkspaceTerminalEngine.bundledExecutable,
+                                selectedExecutable: { try server.activeExecutable() }))
         #else
         let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace,
             executable: LocalRustWorkspaceTerminalEngine.bundledExecutable)
@@ -446,7 +449,9 @@ final class MyTermStartup {
         let config = MyTermChannel.active.persistenceURL(applicationSupportDirectory: supportDirectory).deletingLastPathComponent()
         let updates = UpdateController(configurationDirectory: config, serverRestarter: engine.serverRestarter)
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
-                            terminalEngine: engine, updates: updates)
+                            terminalEngine: engine, updates: updates,
+                            conversationServer: LocalConversationServer(
+                                namespace: namespace, executable: LocalRustWorkspaceTerminalEngine.bundledExecutable))
         #endif
         #else
         #if DEBUG

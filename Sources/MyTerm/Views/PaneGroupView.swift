@@ -131,6 +131,15 @@ private struct PaneContentView: View {
                 closeLabel: closeLabel,
                 isFocused: isFocused
             )
+        case .conversation(let conversation):
+            ConversationPaneView(
+                model: model,
+                workspaceID: workspaceID,
+                tabGroupID: tabGroupID,
+                tab: tab,
+                pane: conversation,
+                isFocused: isFocused
+            )
         }
     }
 

@@ -99,7 +99,7 @@ extension AppModel {
     /// Called when the user reaches a tab, switches workspace, leaves a pane's full screen, or
     /// comes back to the app.
     func markVisibleTabsAsRead(in workspaceID: WorkspaceID) {
-        guard !agentAttention.isEmpty,
+        guard !agentAttention.isEmpty || conversations.session != nil,
               let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else {
             return
         }
@@ -109,7 +109,8 @@ extension AppModel {
         // The row has only been seen when MyTerm is in front. Coming to the front runs this again.
         guard isApplicationActive() else { return }
         var rowChanged = false
-        for tab in workspace.allTabs where agentAttention[tab.id] == .finished {
+        for tab in workspace.allTabs where agentAttention[tab.id] == .finished
+            || conversationState(for: tab)?.agentActivity == .finished {
             if rowAcknowledgedFinishedTabs.insert(tab.id).inserted { rowChanged = true }
         }
         if rowChanged { companionHost.workspaceDidChange() }
@@ -120,6 +121,9 @@ extension AppModel {
     }
 
     func markAsRead(tabID: TabID) {
+        if let tab = store.workspaces.lazy.flatMap(\.allTabs).first(where: { $0.id == tabID }) {
+            markConversationRead(tab)
+        }
         let didRead = updateAgentInbox { $0.markRead(tabID: tabID) }
         let activity = agentAttention[tabID]
         setIfChanged(\.agentAttention, forTab: tabID, to: activity?.afterReading)
