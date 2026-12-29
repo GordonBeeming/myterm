@@ -620,6 +620,54 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertFalse(model.isShowingArtifacts)
     }
 
+    func testAGroupsAnswersAreTakenBeforeTheFirstIsSent() async throws {
+        let transport = try RefusingTransport(log: fixture())
+        let model = ConversationViewModel(
+            session: ConversationSession(transport: transport, client: .init(name: "Test Mac", kind: .mac)),
+            conversationID: "conv-1", baseFolder: "/tmp/projects", openURL: { _, _ in },
+            pickFolderElsewhere: { nil })
+        await model.activate()
+        try await until { model.isLive }
+        for (index, id) in ["g1", "g2"].enumerated() {
+            try await transport.append(.promptRequested(ConversationPrompt(
+                prompt: id, turn: "t2", kind: .question, title: id,
+                options: [.init(id: "a", label: "A"), .init(id: "b", label: "B")],
+                blocking: true, group: "g", index: index, count: 2)))
+        }
+        try await until { model.timeline?.promptGroup("g")?.prompts.count == 2 }
+        let group = try XCTUnwrap(model.timeline?.promptGroup("g"))
+        model.select("a", in: group.prompts[0].request)
+        model.select("a", in: group.prompts[1].request)
+        model.promptNotes["g2"] = ["a": "as checked"]
+        await transport.holdNextAnswer()
+        let submitting = Task { await model.submit(group) }
+        for _ in 0..<400 {
+            if await transport.isHoldingAnswer { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(model.isSubmitting(group))
+        model.select("b", in: group.prompts[1].request)
+        model.promptNotes["g2"] = ["a": String(repeating: "x", count: 2001)]
+        await transport.releaseAnswer()
+        await submitting.value
+        let sent = try await transport.sentAnswers()
+        XCTAssertEqual(sent.map(\.prompt), ["g1", "g2"])
+        XCTAssertEqual(sent.last?.decision, .question(choices: ["a"], text: nil, notes: ["a": "as checked"]))
+        XCTAssertFalse(model.isSubmitting(group))
+    }
+
+    func testAFileOnAnotherMachineIsNotOpened() async throws {
+        let (model, _) = try await make()
+        var files: [String] = []
+        model.openFile = { files.append($0) }
+        model.open("file://other-machine/tmp/report.md", fromAgent: false)
+        XCTAssertEqual(files, [])
+        XCTAssertNotNil(model.actionError)
+        model.open("file:///tmp/report.md", fromAgent: false)
+        model.open("file://localhost/tmp/report.md", fromAgent: false)
+        XCTAssertEqual(files, ["/tmp/report.md", "/tmp/report.md"])
+    }
+
     func testBothFoldersReachTheTerminalHookAfterSetupMovesTheAgent() async throws {
         let (model, transport) = try await make(conversation: nil, startFolder: "/tmp/projects/demo")
         var asked: [String] = []
@@ -1440,6 +1488,9 @@ private actor RefusingTransport: ConversationTransport {
     private var holdsNextOptions = false
     private var held: ConversationFrame?
     private var holdsNextSend = false
+    private var holdsNextAnswer = false
+    private var answerGate: CheckedContinuation<Void, Never>?
+    private var answers: [Data] = []
     private let list: [ConversationSummary]?
     private let folders: (@Sendable (_ path: String) -> [String]?)?
 
@@ -1480,6 +1531,22 @@ private actor RefusingTransport: ConversationTransport {
     /// The next message gets its answer only when released.
     func holdNextSend() { holdsNextSend = true }
 
+    /// The next answer is not carried out until released.
+    func holdNextAnswer() { holdsNextAnswer = true }
+
+    var isHoldingAnswer: Bool { answerGate != nil }
+
+    func releaseAnswer() {
+        answerGate?.resume()
+        answerGate = nil
+    }
+
+    func sentAnswers() throws -> [ConversationRequest.Answer] {
+        try answers.map { try JSONDecoder().decode(ConversationRequest.Answer.self, from: $0) }
+    }
+
+    func append(_ event: ConversationEvent) async throws { try await scripted.append(event) }
+
     func releaseHeld() throws {
         if let held { continuation.yield(.frame(held)) }
         held = nil
@@ -1490,6 +1557,13 @@ private actor RefusingTransport: ConversationTransport {
         kinds.append(frame.kind)
         let id = try JSONDecoder().decode(RequestID.self, from: frame.payload).id
         switch ConversationRequestKind(rawValue: frame.kind) {
+        case .answer:
+            answers.append(frame.payload)
+            if holdsNextAnswer {
+                holdsNextAnswer = false
+                await withCheckedContinuation { answerGate = $0 }
+            }
+            try await scripted.send(frame)
         case .send:
             let reply = try ConversationFrameCodec.frame(
                 .error, ConversationErrorReply(id: id, code: sendError, message: "The setup script failed."))

@@ -3,14 +3,19 @@
 
 use serde_json::Value;
 
-use super::artifacts::{self, Found, LIMIT};
+use super::artifacts::{self, Found, Origin, LIMIT};
 
 const WORK_ITEM_VERBS: &[&str] = &["show", "create", "update", "delete"];
 const PULL_VERBS: &[&str] = &["show", "create", "update", "set-vote", "checkout"];
 
 /// `None` if `program arguments` is not such a call. `Some(None)` if it is one that does not
-/// say enough for an address: an id alone names nothing, and no configuration is read.
-pub fn invocation(program: &str, arguments: &[&str]) -> Option<Option<Found>> {
+/// say enough for an address. What the command leaves out is taken from `origin`, as far as
+/// what it does say agrees with it; no configuration is read.
+pub fn invocation(
+    program: &str,
+    arguments: &[&str],
+    origin: Option<&Origin>,
+) -> Option<Option<Found>> {
     if program != "az" && !program.ends_with("/az") {
         return None;
     }
@@ -31,15 +36,34 @@ pub fn invocation(program: &str, arguments: &[&str]) -> Option<Option<Found>> {
     let organization = value("--organization", "--org").or_else(|| value("--org", "--org"));
     Some((|| {
         let number = value("--id", "--id")?.parse().ok()?;
-        let organization = organization_of(organization?)?;
-        let project = encoded(value("--project", "-p")?);
-        let repository = if work_item {
-            None
-        } else {
-            Some(encoded(value("--repository", "-r")?))
-        };
+        let (mut organization, mut project, mut repository) = (
+            match organization {
+                Some(url) => Some(organization_of(url)?),
+                None => None,
+            },
+            value("--project", "-p").map(encoded),
+            value("--repository", "-r").map(encoded),
+        );
+        if let Some(Origin::Azure {
+            organization: theirs,
+            project: their_project,
+            repository: their_repository,
+        }) = origin
+        {
+            let agrees = |ours: &Option<&str>, theirs: &str| {
+                ours.is_none_or(|ours| ours.eq_ignore_ascii_case(theirs))
+            };
+            if agrees(&organization, theirs) {
+                organization = organization.or(Some(theirs));
+                if agrees(&project.as_deref(), their_project) {
+                    project = project.or_else(|| Some(their_project.clone()));
+                    repository = repository.or_else(|| Some(their_repository.clone()));
+                }
+            }
+        }
+        let repository = if work_item { None } else { Some(repository?) };
         let mut found =
-            artifacts::azure_numbered(organization, &project, repository.as_deref(), number)?;
+            artifacts::azure_numbered(organization?, &project?, repository.as_deref(), number)?;
         found.definitive = false;
         Some(found)
     })())
@@ -120,6 +144,7 @@ fn is_identifier(part: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::artifacts;
     use super::super::gh::looked_up;
     use serde_json::json;
     use std::path::Path;
@@ -129,7 +154,8 @@ mod tests {
     const ORG: &str = "--org https://dev.azure.com/client-a";
 
     fn found(command: &str, output: &str) -> Vec<String> {
-        looked_up(command, Some(&output.into()), Path::new("/work"), None)
+        let folder = Path::new("/work");
+        looked_up(command, Some(&output.into()), folder, None)
             .into_iter()
             .map(|found| found.url)
             .collect()
@@ -164,6 +190,27 @@ mod tests {
     }
 
     #[test]
+    fn an_id_alone_means_the_folders_origin() {
+        let origin =
+            artifacts::remote_origin("git@ssh.dev.azure.com:v3/client-a/App%20Project/app");
+        let urls = |command: &str| {
+            looked_up(command, None, Path::new("/work"), origin.as_ref())
+                .into_iter()
+                .map(|found| found.url)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(urls("az boards work-item show --id 5"), [WORK]);
+        assert_eq!(urls("az repos pr show --id 7"), [PULL]);
+        for command in [
+            "cd /tmp && az boards work-item show --id 5",
+            "az boards work-item show --id 5 --org https://dev.azure.com/client-b",
+        ] {
+            assert!(urls(command).is_empty(), "{command}");
+        }
+        assert!(urls("az repos pr show --id 7 -p other").is_empty());
+    }
+
+    #[test]
     fn answers_give_the_page_of_what_they_are_about() {
         let rest = "https://dev.azure.com/client-a/0f0f0f0f-0000-0000-0000-000000000000";
         let work = json!({
@@ -191,12 +238,22 @@ mod tests {
     }
 
     #[test]
-    fn beside_another_command_only_a_bare_address_counts() {
+    fn beside_another_command_nothing_printed_counts() {
         let output = format!("see {WORK}\n{PULL}\n");
+        for command in ["az repos pr create -o tsv; git push", "cat notes.md"] {
+            assert!(found(command, &output).is_empty(), "{command}");
+        }
+        // Ending the line, it owns the last thing printed and nothing before it.
         assert_eq!(
             found("git push && az repos pr create -o tsv", &output),
             [PULL]
         );
-        assert!(found("cat notes.md", &output).is_empty());
+        assert_eq!(found("az repos pr create -o tsv", PULL), [PULL]);
+    }
+
+    #[test]
+    fn an_answer_too_large_to_parse_gives_nothing() {
+        let answer = json!({"url": WORK, "text": "x".repeat(1024 * 1024)});
+        assert!(found("az boards work-item show", &answer.to_string()).is_empty());
     }
 }

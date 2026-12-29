@@ -390,7 +390,7 @@ extension AppModel {
     }
 
     /// A file named in a conversation, routed as one clicked in a terminal is. The name is the
-    /// agent's, so what would run by being opened is only shown in Finder.
+    /// agent's, so what would run by reaching its default application is only shown in Finder.
     func openConversationFile(_ path: String, paneID: PaneID) {
         guard let location = conversationTab(paneID) else { return }
         let named = path.hasPrefix("/")
@@ -403,11 +403,11 @@ extension AppModel {
             perform { throw AppModelError.fileUnavailable(path) }
             return
         }
-        if conversationFiles.wantsReveal()
-            || wouldRun(url, isDirectory: isDirectory.boolValue, in: location.workspaceID) {
+        let isBundle = isDirectory.boolValue && Self.launchedKinds.contains(url.pathExtension.lowercased())
+        if conversationFiles.wantsReveal() || isBundle {
             conversationFiles.reveal(url)
         } else {
-            open(url, in: location.workspaceID, besideTabID: location.tab.id, paneID: paneID)
+            open(url, in: location.workspaceID, besideTabID: location.tab.id, paneID: paneID, isAgentNamed: true)
         }
     }
 
@@ -416,12 +416,9 @@ extension AppModel {
         "action", "app", "command", "fileloc", "inetloc", "jar", "mpkg", "pkg", "terminal", "tool", "workflow",
     ]
 
-    private func wouldRun(_ url: URL, isDirectory: Bool, in workspaceID: WorkspaceID) -> Bool {
-        if Self.launchedKinds.contains(url.pathExtension.lowercased()) { return true }
-        guard !isDirectory, FileManager.default.isExecutableFile(atPath: url.path) else { return false }
-        // A script the settings send to the browser or the editor is read there, not run.
-        guard let settings = try? store.resolvedSettings(for: workspaceID) else { return true }
-        return !settings.matchesBrowserFile(url) && !settings.matchesNativeTextFile(url)
+    static func runsWhenOpened(_ url: URL) -> Bool {
+        launchedKinds.contains(url.pathExtension.lowercased())
+            || FileManager.default.isExecutableFile(atPath: url.path)
     }
 
     private func pickConversationFolder() async -> String? {
@@ -484,12 +481,17 @@ extension AppModel {
         return store.selectedWorkspace.focusedTabGroup?.selectedTab.conversationSession
     }
 
-    /// Asked of the shared session, not the pane's view model: the menu can read this before the pane
-    /// has made its model, and the models are not observed, so it would stay disabled.
-    var canBrowseConversationCommands: Bool {
-        focusedConversationPane != nil
-            && conversations.session?.supports(ConversationFeature.catalogue) == true
+    /// The one condition for both the menu item and what it does.
+    private var browsableConversation: ConversationViewModel? {
+        guard let pane = focusedConversationPane else { return nil }
+        // Read so the menu asks again once a pane has made its model; the models are not observed.
+        _ = conversations.modelsGeneration
+        guard let model = conversations.model(for: pane.paneID),
+              model.canBrowseCatalogue, model.composerDisabledReason == nil else { return nil }
+        return model
     }
+
+    var canBrowseConversationCommands: Bool { browsableConversation != nil }
 
     /// Searches the focused conversation's artifacts panel, when it is showing.
     func findInFocusedConversation() {
@@ -500,8 +502,7 @@ extension AppModel {
     var hasFocusedConversation: Bool { focusedConversationPane != nil }
 
     func browseConversationCommands() {
-        guard let pane = focusedConversationPane else { return }
-        conversations.model(for: pane.paneID)?.openCatalogueBrowser()
+        browsableConversation?.openCatalogueBrowser()
     }
 
     // MARK: - Labels and state

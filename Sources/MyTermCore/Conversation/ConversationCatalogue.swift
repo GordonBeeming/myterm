@@ -268,8 +268,16 @@ public struct ConversationCatalogue: Codable, Hashable, Sendable {
             }
             var next = 0
             while next < runs.count {
-                let opening = runs[next]
-                if let closing = runs[(next + 1)...].firstIndex(where: { $0.count == opening.count }) {
+                var opening = runs[next]
+                // An escaped backtick is a literal one and opens nothing. Only openers are checked:
+                // inside a span a backslash is just a backslash.
+                var backslashes = 0
+                while opening.lowerBound - backslashes > span.lowerBound,
+                      text[opening.lowerBound - backslashes - 1] == "\\" {
+                    backslashes += 1
+                }
+                if backslashes % 2 == 1 { opening = opening.dropFirst() }
+                if !opening.isEmpty, let closing = runs[(next + 1)...].firstIndex(where: { $0.count == opening.count }) {
                     for position in opening.lowerBound..<runs[closing].upperBound { code[position] = true }
                     next = closing + 1
                 } else {

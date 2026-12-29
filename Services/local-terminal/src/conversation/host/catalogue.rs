@@ -41,6 +41,8 @@ enum Key {
     Probe {
         agent: String,
         folder: PathBuf,
+        /// What the setup script is told when it says what the profile runs under.
+        base_folder: String,
         profile: Option<String>,
         environment: [u8; 32],
     },
@@ -53,6 +55,8 @@ struct Slot {
     value: Option<(Instant, Catalogue)>,
     bytes: usize,
     running: bool,
+    /// A refresh that found no room, so the next request for this has to make it.
+    owed: bool,
 }
 
 impl Slot {
@@ -147,13 +151,14 @@ impl Host {
             None => Key::Probe {
                 agent: agent.clone(),
                 folder: subject.folder.clone(),
+                base_folder: subject.base_folder.clone(),
                 profile: subject.profile.clone(),
                 environment: Sha256::digest(json!(subject.environment).to_string()).into(),
             },
         };
         let host = Arc::clone(self);
         let refresh = request.refresh;
-        let found = self.fetch(key, refresh, move || {
+        let found = self.fetch(key, refresh, move |refresh| {
             let info = factory.info();
             if !info.available {
                 return Catalogue::unavailable(
@@ -287,23 +292,32 @@ impl Host {
         self: &Arc<Self>,
         key: Key,
         refresh: bool,
-        work: impl FnOnce() -> Catalogue + Send + 'static,
+        work: impl FnOnce(bool) -> Catalogue + Send + 'static,
     ) -> Result<Option<Catalogue>, Failure> {
         let mut slots = lock(&self.catalogues.slots);
-        slots.retain(|_, slot| slot.running || slot.fresh());
+        slots.retain(|_, slot| slot.running || slot.owed || slot.fresh());
         if !slots.get(&key).is_some_and(|slot| slot.running) {
+            let refresh = refresh || slots.get(&key).is_some_and(|slot| slot.owed);
             if let Some(slot) = slots.get(&key).filter(|_| !refresh) {
                 return Ok(slot.value.as_ref().map(|(_, value)| value.clone()));
             }
             if slots.values().filter(|slot| slot.running).count() >= MAX_PROBES {
+                if refresh {
+                    // What was held is what the person asked to have replaced.
+                    let owed = Slot {
+                        owed: true,
+                        ..Slot::default()
+                    };
+                    slots.insert(key, owed);
+                    trim(&mut slots);
+                }
                 return Ok(None);
             }
             slots.insert(
                 key.clone(),
                 Slot {
-                    value: None,
-                    bytes: 0,
                     running: true,
+                    ..Slot::default()
                 },
             );
             let fetch = Fetch {
@@ -318,7 +332,7 @@ impl Host {
                 .spawn(move || {
                     // Moved whole, so that its drop runs here.
                     let mut fetch = fetch;
-                    fetch.result = Some(capped(work()));
+                    fetch.result = Some(capped(work(refresh)));
                 })
                 .map_err(|_| Failure::internal("The commands could not be asked for."))?;
             slots = lock(&self.catalogues.slots);

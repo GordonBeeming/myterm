@@ -24,7 +24,7 @@ use super::protocol::{Decision, ErrorCode, Failure};
 use super::util::lock;
 use super::{environment, process};
 use rpc::{Client, Incoming};
-use translate::Translator;
+use translate::{Output, Translator};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -451,6 +451,17 @@ struct Codex {
 }
 
 impl Codex {
+    /// Tells the host and Codex about questions that were given up on.
+    fn close(&self, declined: Output) -> Result<(), Failure> {
+        for event in declined.events {
+            (self.events)(event);
+        }
+        for reply in declined.replies {
+            self.client.write(reply)?;
+        }
+        Ok(())
+    }
+
     /// Adds to the turn that is running.
     fn steer(&self, turn: &str, text: &str) -> Result<(), Failure> {
         self.client.send(
@@ -512,15 +523,15 @@ impl Agent for Codex {
         Ok(())
     }
 
+    fn decline_question(&mut self, key: &str) -> Result<(), Failure> {
+        let declined = lock(&self.translator).decline(key);
+        self.close(declined)
+    }
+
     fn interrupt(&mut self) -> Result<(), Failure> {
         // A question the model did not wait on outlives its turn, so stopping has to close it.
         let declined = lock(&self.translator).decline_unblocking();
-        for event in declined.events {
-            (self.events)(event);
-        }
-        for reply in declined.replies {
-            self.client.write(reply)?;
-        }
+        self.close(declined)?;
         let Some(turn) = lock(&self.translator).turn() else {
             return Ok(());
         };

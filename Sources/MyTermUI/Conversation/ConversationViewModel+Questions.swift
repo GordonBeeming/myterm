@@ -44,10 +44,14 @@ extension ConversationViewModel {
         !entry.isOpen || hasAnswer(entry.request)
     }
 
+    public func isSubmitting(_ group: ConversationPromptGroup) -> Bool {
+        group.prompts.contains { submittingPrompts.contains($0.id) }
+    }
+
     /// Every question has arrived and each one still open has an answer ready.
     public func canSubmit(_ group: ConversationPromptGroup) -> Bool {
         let open = group.prompts.filter(\.isOpen)
-        return isLive && group.prompts.count == group.count && !open.isEmpty
+        return isLive && !isSubmitting(group) && group.prompts.count == group.count && !open.isEmpty
             && open.allSatisfy { hasAnswer($0.request) && !answeringPrompts.contains($0.id) }
     }
 
@@ -60,8 +64,13 @@ extension ConversationViewModel {
             showQuestion(step, in: group)
             return
         }
-        for entry in group.prompts where entry.isOpen {
-            await answer(entry.request)
+        // Every answer is taken now, as it was checked: the card can change while one is on its way.
+        let answers = group.prompts.filter(\.isOpen).map { ($0, questionDecision($0.request)) }
+        let locked = Set(answers.map(\.0.id))
+        submittingPrompts.formUnion(locked)
+        defer { submittingPrompts.subtract(locked) }
+        for (entry, decision) in answers {
+            await answer(entry.request, decision: decision)
             if promptErrors[entry.id] != nil { return }
         }
     }

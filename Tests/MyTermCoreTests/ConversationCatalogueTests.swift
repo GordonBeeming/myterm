@@ -231,6 +231,18 @@ final class ConversationUnifiedTriggerTests: XCTestCase {
         XCTAssertEqual(sent("- item\n\n    /ping"), "- item\n\n    $ping")
     }
 
+    func testAnEscapedBacktickOpensNothing() {
+        XCTAssertEqual(sent(#"\` ` /ping `"#), #"\` ` /ping `"#)
+        XCTAssertEqual(sent(#"\`` /ping `"#), #"\`` /ping `"#)
+        XCTAssertEqual(sent(#"\` /ping `"#), #"\` $ping `"#)
+        // An escaped backslash leaves the backtick after it free to open.
+        XCTAssertEqual(sent(#"\\` /ping `"#), #"\\` /ping `"#)
+    }
+
+    func testABackslashInsideASpanDoesNotKeepItOpen() {
+        XCTAssertEqual(sent(#"` /ping \` /ping"#), #"` /ping \` $ping"#)
+    }
+
     func testModeOffOrAnAgentThatListsSlashChangesNothing() {
         XCTAssertEqual(codex.translatingForAgent("/ping", unifiedTrigger: false), "/ping")
         var claude = codex

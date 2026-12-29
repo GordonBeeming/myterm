@@ -79,11 +79,13 @@ struct ConversationComposer: View {
         HStack(spacing: Theme.Spacing.md) {
             ProgressView().controlSize(.small)
             VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                Text("Waiting for \(model.agentName)'s skill list")
+                Text(model.heldProblem ?? "Waiting for \(model.agentName)'s skill list")
                 Text(held).foregroundStyle(Theme.textSecondary).lineLimit(1)
             }
             .conversationFont(ConversationMetrics.small)
             Spacer(minLength: 0)
+            Button("Don't send") { model.takeBackHeld() }
+                .buttonStyle(ConversationButtonStyle())
             Button("Send as typed") { model.sendAsTyped() }
                 .buttonStyle(ConversationButtonStyle())
         }

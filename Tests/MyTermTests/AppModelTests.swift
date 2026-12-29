@@ -1842,7 +1842,7 @@ final class AppModelTests: XCTestCase {
             startsTerminalProcesses: true,
             browserLauncherURL: nil,
             textFileOpenCommandRunner: { command, _, _, completion in
-                commands.append(command)
+                commands.append("\(command.script) <\(command.path)>")
                 completion(0)
             }
         )
@@ -1851,7 +1851,7 @@ final class AppModelTests: XCTestCase {
 
         try XCTUnwrap(engine.sessions.first).onEvent?(.openURL(jsonURL))
 
-        XCTAssertEqual(commands, ["exec editor '\(jsonURL.path)'"])
+        XCTAssertEqual(commands, [#"exec editor "${1}" <"# + "\(jsonURL.path)>"])
         XCTAssertEqual(model.selectedWorkspace.allTabs.count, initialTabCount)
     }
 
@@ -1869,7 +1869,7 @@ final class AppModelTests: XCTestCase {
             startsTerminalProcesses: true,
             browserLauncherURL: nil,
             textFileOpenCommandRunner: { command, _, _, completion in
-                commands.append(command)
+                commands.append("\(command.script) <\(command.path)>")
                 completion(0)
             }
         )
@@ -1922,7 +1922,7 @@ final class AppModelTests: XCTestCase {
             startsTerminalProcesses: true,
             browserLauncherURL: nil,
             textFileOpenCommandRunner: { command, _, _, completion in
-                commands.append(command)
+                commands.append("\(command.script) <\(command.path)>")
                 completion(0)
             }
         )
@@ -1934,7 +1934,7 @@ final class AppModelTests: XCTestCase {
 
         try XCTUnwrap(engine.sessions.first).onEvent?(.openURL(htmlURL))
 
-        XCTAssertEqual(commands, ["exec editor '\(htmlURL.path)'"])
+        XCTAssertEqual(commands, [#"exec editor "${1}" <"# + "\(htmlURL.path)>"])
         XCTAssertEqual(model.selectedWorkspace.allTabs.count, initialTabCount)
     }
 
@@ -1957,7 +1957,7 @@ final class AppModelTests: XCTestCase {
             startsTerminalProcesses: true,
             browserLauncherURL: nil,
             textFileOpenCommandRunner: { command, _, _, completion in
-                commands.append(command)
+                commands.append("\(command.script) <\(command.path)>")
                 completion(0)
             },
             externalFileOpener: { url in
@@ -1984,8 +1984,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(
             commands,
             [
-                "exec workspace-editor '\(dockerfileURL.path)'",
-                "exec workspace-editor '\(gitignoreURL.path)'",
+                #"exec workspace-editor "${1}" <"# + "\(dockerfileURL.path)>",
+                #"exec workspace-editor "${1}" <"# + "\(gitignoreURL.path)>",
             ]
         )
         XCTAssertEqual(externallyOpened, [suffixedGitignoreURL])
@@ -2222,7 +2222,7 @@ final class AppModelTests: XCTestCase {
             applicationSupportDirectory: directory,
             startsTerminalProcesses: false,
             textFileOpenCommandRunner: { command, _, _, completion in
-                commands.append(command)
+                commands.append("\(command.script) <\(command.path)>")
                 completion(0)
             }
         )
@@ -2231,7 +2231,7 @@ final class AppModelTests: XCTestCase {
         model.updateGlobalSettings { $0.textFileOpenCommand = "powershell-editor {file}" }
         model.open([scriptURL])
 
-        XCTAssertEqual(commands, ["exec powershell-editor '\(scriptURL.path)'"])
+        XCTAssertEqual(commands, [#"exec powershell-editor "${1}" <"# + "\(scriptURL.path)>"])
         XCTAssertEqual(model.selectedWorkspace.allTabs.count, initialTabCount)
     }
 
@@ -2246,7 +2246,7 @@ final class AppModelTests: XCTestCase {
             applicationSupportDirectory: directory,
             startsTerminalProcesses: false,
             textFileOpenCommandRunner: { command, _, _, completion in
-                commands.append(command)
+                commands.append("\(command.script) <\(command.path)>")
                 completion(0)
             }
         )
@@ -2257,7 +2257,7 @@ final class AppModelTests: XCTestCase {
         }
         model.open([fileURL])
 
-        XCTAssertEqual(commands, ["exec current-editor '\(fileURL.path)'"])
+        XCTAssertEqual(commands, [#"exec current-editor "${1}" <"# + "\(fileURL.path)>"])
     }
 
     func testTerminalWebLinksOpenInTheirOwningWorkspaceAndInjectBrowserLauncher() throws {

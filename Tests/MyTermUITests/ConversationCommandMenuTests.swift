@@ -298,10 +298,10 @@ final class ConversationCommandMenuTests: XCTestCase {
         XCTAssertEqual(sent, "/compact ")
     }
 
-    private func holding(_ model: ConversationViewModel, _ transport: ScriptedConversationTransport) async throws
-        -> Task<Void, Never> {
+    private func holding(_ model: ConversationViewModel, _ transport: ScriptedConversationTransport,
+                         backoff: Duration = .milliseconds(100)) async throws -> Task<Void, Never> {
         await transport.setCatalogue(ConversationCatalogue(agent: .codex, state: .loading))
-        model.catalogueBackoff = .milliseconds(100)
+        model.catalogueBackoff = backoff
         model.unifiedSkillTrigger = true
         model.draft = "/ping"
         let sending = Task { await model.send() }
@@ -337,6 +337,32 @@ final class ConversationCommandMenuTests: XCTestCase {
         await sending.value
         let sent = try await sentText(transport)
         XCTAssertEqual(sent, "/ping")
+    }
+
+    func testAListThatNeverArrivesHoldsTheMessageUntilThePersonDecides() async throws {
+        let (model, transport) = try await make()
+        let sending = try await holding(model, transport, backoff: .milliseconds(1))
+        try await until { model.heldProblem != nil }
+        XCTAssertEqual(model.heldMessage, "/ping")
+        var sent = try await sentText(transport)
+        XCTAssertNil(sent)
+        model.sendAsTyped()
+        await sending.value
+        sent = try await sentText(transport)
+        XCTAssertEqual(sent, "/ping")
+    }
+
+    func testCancellingTheSendNeverSendsWhatWasTyped() async throws {
+        let (model, transport) = try await make()
+        let sending = try await holding(model, transport, backoff: .milliseconds(1))
+        sending.cancel()
+        try await until { model.heldProblem != nil }
+        let sent = try await sentText(transport)
+        XCTAssertNil(sent)
+        model.takeBackHeld()
+        await sending.value
+        XCTAssertEqual(model.draft, "/ping")
+        XCTAssertNil(model.heldMessage)
     }
 
     func testTheChoicesCannotChangeUnderAHeldFirstMessage() async throws {

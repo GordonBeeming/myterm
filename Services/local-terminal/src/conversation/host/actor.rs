@@ -13,7 +13,7 @@ use crate::conversation::agent::AgentFactory;
 use crate::conversation::agent::{
     Agent, AgentEvent, AgentSink, Catalogue, ItemEnd, ItemStart, PromptAsk, StartOptions,
 };
-use crate::conversation::artifacts::{self, Found};
+use crate::conversation::artifacts::{self, Found, Origin};
 use crate::conversation::connection::Work;
 use crate::conversation::events::{
     ArtifactKind, Author, Choice, Delivery, EventBody, ItemKind, ItemStatus, Permissions,
@@ -100,6 +100,13 @@ struct Turn {
     tool_calls: u64,
 }
 
+/// What git said of a folder, when it was last asked.
+struct FolderFacts {
+    folder: String,
+    status: Status,
+    origin: Option<Origin>,
+}
+
 struct Item {
     key: String,
     id: String,
@@ -108,6 +115,7 @@ struct Item {
     started: Instant,
     input: Option<Value>,
     tool: Option<String>,
+    shell: bool,
     /// A subagent's words are not said to the person.
     subagent: bool,
     answer_bytes: u64,
@@ -170,9 +178,8 @@ pub struct Running {
     group: Vec<PromptAsk>,
     /// What the agent last reported before the person chose another, still being repeated.
     outdated: Status,
-    folder_facts: Option<(String, Status)>,
+    folder_facts: Option<FolderFacts>,
     idle_since: Option<Instant>,
-    origin: Option<Option<String>>,
     /// What the agent has reported about itself.
     figures: Status,
     status: Status,
@@ -206,7 +213,6 @@ impl Running {
             outdated: Status::default(),
             folder_facts: None,
             idle_since: None,
-            origin: None,
             figures: Status::default(),
             status: Status::default(),
         }
@@ -784,6 +790,10 @@ impl Running {
 
     /// Hands the oldest queued message to the agent once it is free.
     fn deliver(&mut self) {
+        // An agent still stopping holds its place; the queue waits until it has gone.
+        if self.stale.is_some() {
+            return;
+        }
         if self.turn.is_some() || self.awaiting_turn || self.late_answer.is_some() {
             return;
         }
@@ -1096,37 +1106,38 @@ impl Running {
     }
 
     fn archive(&mut self) -> Result<Value, Failure> {
-        // Decided in the log first: if it cannot be, the turn and the queue stay as they were.
         let mut record = self.record.clone();
         record.summary.archived = true;
         record.summary.updated_at = util::now_iso();
-        let id = record.summary.id.clone();
-        lock(&self.host.core).atomically(|core| {
-            for message in core.store.messages(&id, Delivery::Queued)? {
-                core.store
-                    .set_delivery(&id, &message.message, Delivery::Undelivered)?;
-                core.append(
-                    &id,
-                    EventBody::MessageDelivery {
-                        message: message.message,
-                        delivery: Delivery::Undelivered,
-                    },
-                )?;
+        // Tried and taken back first: if the log cannot hold it, the turn carries on.
+        let tried = lock(&self.host.core).atomically(|core| {
+            core.write_archive(&record)?;
+            Err::<(), _>(Failure::internal(REHEARSED))
+        });
+        if let Err(failure) = tried {
+            if failure.message != REHEARSED {
+                return Err(failure);
             }
-            core.save(&record)
-        })?;
-        self.record = record;
+        }
+        // Nothing is archived while its agent may still be working.
+        let stopped = self.stop_agent();
         if self.turn.is_some() || self.awaiting_turn {
             self.finish_turn(TurnStatus::Interrupted);
         }
-        let stopped = self.stop_agent();
+        if stopped.is_err() {
+            self.update_state();
+            stopped?;
+        }
+        let mut record = self.record.clone();
+        record.summary.archived = true;
+        record.summary.updated_at = util::now_iso();
+        lock(&self.host.core).atomically(|core| core.write_archive(&record))?;
+        self.record = record;
         self.review = false;
         self.waiting_for_room = false;
         self.may_queue = false;
         self.retry_at = None;
         self.update_state();
-        // Archived either way. Asking again tries the agent again.
-        stopped?;
         Ok(json!({}))
     }
 
@@ -1162,6 +1173,8 @@ impl Running {
         }
         let id = util::uuid();
         self.spoken = true;
+        // Known before the agent's first command, which may name an issue only by number.
+        self.folder_facts();
         self.turn = Some(Turn {
             id: id.clone(),
             started: Instant::now(),
@@ -1290,6 +1303,7 @@ impl Running {
             headline,
             started: Instant::now(),
             input: start.input,
+            shell: start.shell,
             tool: start.tool,
             subagent,
             answer_bytes: 0,
@@ -1379,7 +1393,7 @@ impl Running {
             let found = scan(said);
             self.add_artifacts(found, Some(&item.id), None);
         }
-        if end.status == ItemStatus::Ok && item.kind == ItemKind::Tool {
+        if end.status == ItemStatus::Ok && item.shell {
             self.add_lookups(input.as_ref(), end.output.as_ref(), &item.id);
         }
         self.add_artifacts(files, Some(&item.id), None);
@@ -1483,8 +1497,8 @@ impl Running {
                     ..Decision::default()
                 },
             ),
-            // There is no way to say no to a question, so the turn stops instead.
-            PromptKind::Question => agent.interrupt(),
+            // Only that one: others may be waiting on the person.
+            PromptKind::Question => agent.decline_question(key),
         };
         if let Err(failure) = declined {
             self.report(Err(failure));
@@ -1556,22 +1570,31 @@ impl Running {
         self.update_status();
     }
 
+    /// Git is asked after a turn or a move, not for every figure the agent reports.
+    fn folder_facts(&mut self) -> &FolderFacts {
+        let folder = &self.record.summary.folder;
+        if self
+            .folder_facts
+            .as_ref()
+            .is_some_and(|facts| facts.folder != *folder)
+        {
+            self.folder_facts = None;
+        }
+        let environment = &self.host.config.environment;
+        self.folder_facts.get_or_insert_with(|| FolderFacts {
+            folder: folder.clone(),
+            status: status::folder(Path::new(folder), environment),
+            origin: status::origin(Path::new(folder), environment),
+        })
+    }
+
     fn update_status(&mut self) {
-        let summary = &self.record.summary;
         let mut current = if self.record.needs_setup {
             Status::default()
         } else {
-            // Git is asked after a turn or a move, not for every figure the agent reports.
-            match &self.folder_facts {
-                Some((folder, facts)) if *folder == summary.folder => facts.clone(),
-                _ => {
-                    let facts =
-                        status::folder(Path::new(&summary.folder), &self.host.config.environment);
-                    self.folder_facts = Some((summary.folder.clone(), facts.clone()));
-                    facts
-                }
-            }
+            self.folder_facts().status.clone()
         };
+        let summary = &self.record.summary;
         let figures = self.figures.clone();
         current.folder = Some(summary.folder.clone());
         current.context_used = figures.context_used;
@@ -1613,25 +1636,20 @@ impl Running {
 
     /// The issues, work items and pull requests a shell command looked up or made with `gh`
     /// or `az`.
-    fn add_lookups(&mut self, input: Option<&Value>, output: Option<&Value>, item: &str) {
+    fn add_lookups(&self, input: Option<&Value>, output: Option<&Value>, item: &str) {
         let Some(command) = input
             .and_then(|input| input["command"].as_str())
             .filter(|command| command.contains("gh ") || command.contains("az "))
         else {
             return;
         };
-        if command.contains("gh ") && self.origin.is_none() && !self.record.needs_setup {
-            self.origin = Some(status::origin(
-                Path::new(&self.record.summary.folder),
-                &self.host.config.environment,
-            ));
-        }
-        let found = gh::looked_up(
-            command,
-            output,
-            Path::new(&self.record.summary.folder),
-            self.origin.as_ref().and_then(Option::as_deref),
-        );
+        let folder = &self.record.summary.folder;
+        let origin = self
+            .folder_facts
+            .as_ref()
+            .filter(|facts| facts.folder == *folder)
+            .and_then(|facts| facts.origin.as_ref());
+        let found = gh::looked_up(command, output, Path::new(folder), origin);
         self.add_artifacts(found, Some(item), None);
     }
 
@@ -1644,6 +1662,9 @@ impl Running {
         self.report(result);
     }
 }
+
+/// Marks the failure that only undoes a rehearsed write.
+const REHEARSED: &str = "rehearsed";
 
 fn scan(text: &str) -> Vec<Found> {
     let mut found = Vec::new();
@@ -1678,6 +1699,23 @@ impl Core {
             ));
         }
         Ok(())
+    }
+
+    /// What archiving writes: nothing still waiting will be sent.
+    fn write_archive(&mut self, record: &Record) -> Result<(), Failure> {
+        let id = &record.summary.id;
+        for message in self.store.messages(id, Delivery::Queued)? {
+            self.store
+                .set_delivery(id, &message.message, Delivery::Undelivered)?;
+            self.append(
+                id,
+                EventBody::MessageDelivery {
+                    message: message.message,
+                    delivery: Delivery::Undelivered,
+                },
+            )?;
+        }
+        self.save(record)
     }
 
     /// Lists what is new to the conversation. A guess made from a command's number is replaced,

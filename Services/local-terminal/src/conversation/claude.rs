@@ -423,6 +423,8 @@ impl Process {
 struct Ending {
     signal: fn(libc::pid_t) -> io::Result<()>,
     exit: Duration,
+    /// How long it has to answer a refresh.
+    reply: Duration,
 }
 
 impl Default for Ending {
@@ -430,6 +432,7 @@ impl Default for Ending {
         Self {
             signal: signal_group,
             exit: EXIT_TIMEOUT,
+            reply: CONTROL_TIMEOUT,
         }
     }
 }
@@ -535,8 +538,9 @@ impl Agent for Claude {
         let mut protocol = lock(&process.shared.protocol);
         // Not while the list is still on its way, which would only ask twice.
         if refresh && protocol.catalogue().is_some() {
-            let lines = protocol.refresh_catalogue();
+            let lines = protocol.refresh_catalogue(process.ending.reply);
             if let Err(failure) = process.write(&lines) {
+                protocol.abandon_refresh();
                 return Catalogue::unavailable(failure.message);
             }
         }
@@ -684,6 +688,7 @@ fn watch(
                 eprintln!("The reader of Claude's errors failed.");
             }
             lock(&shared.waiting).clear();
+            lock(&shared.protocol).abandon_refresh();
             if lock(&shared.gone).stopped {
                 return;
             }
@@ -941,6 +946,7 @@ mod tests {
             ending: Ending {
                 signal,
                 exit: Duration::from_millis(300),
+                reply: Duration::from_millis(100),
             },
         }
     }
@@ -1015,6 +1021,41 @@ mod tests {
         DEAF.store(false, SeqCst);
         stops(&mut claude);
         assert!(claude.process.is_none());
+    }
+
+    #[test]
+    fn a_refresh_that_is_never_answered_gives_way_to_the_next() {
+        let root = tempfile::tempdir().unwrap();
+        let mut claude = sleeping(root.path(), signal_group);
+        std::fs::write(
+            root.path().join("claude"),
+            "#!/bin/sh\nread line\necho '{\"type\":\"control_response\",\"response\":\
+             {\"subtype\":\"success\",\"request_id\":\"myterm-1\",\"response\":\
+             {\"commands\":[{\"name\":\"ping\"}]}}}'\nexec cat > said\n",
+        )
+        .unwrap();
+        claude.launch().unwrap();
+        let listed = |claude: &Claude, refresh| claude.catalogue(refresh).entries.len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while listed(&claude, false) == 0 {
+            assert!(Instant::now() < deadline, "no list");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(listed(&claude, true), 0);
+        // What was listed before comes back once the answer is overdue.
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(listed(&claude, false), 1);
+        // And it can be asked for again.
+        assert_eq!(listed(&claude, true), 0);
+        let asked = || {
+            let said = std::fs::read_to_string(root.path().join("said")).unwrap_or_default();
+            said.matches("reload_skills").count()
+        };
+        while asked() < 2 {
+            assert!(Instant::now() < deadline, "it was not asked twice");
+            thread::sleep(Duration::from_millis(10));
+        }
+        claude.stop().unwrap();
     }
 
     #[test]

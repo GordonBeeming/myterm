@@ -6,6 +6,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use super::catalogue::catalogue;
 use super::headline::headline;
@@ -92,8 +93,8 @@ pub struct Protocol {
     usage_limit: Option<Value>,
     models: Vec<Model>,
     catalogue: Option<Catalogue>,
-    /// The request whose answer will replace the catalogue.
-    refreshing: Option<String>,
+    /// The request whose answer will replace the catalogue, and how long it is waited for.
+    refreshing: Option<(String, Instant)>,
     skipped: u64,
 }
 
@@ -149,16 +150,26 @@ impl Protocol {
     pub fn catalogue(&self) -> Option<&Catalogue> {
         self.catalogue
             .as_ref()
-            .filter(|_| self.refreshing.is_none())
+            // An answer that never comes leaves the list there was.
+            .filter(|_| {
+                self.refreshing
+                    .as_ref()
+                    .is_none_or(|(_, until)| Instant::now() >= *until)
+            })
     }
 
     /// Asks for the commands as they are now. A second `initialize` alone repeats the list
     /// from the start of the session, so the skills are reloaded first.
-    pub fn refresh_catalogue(&mut self) -> Vec<Value> {
+    pub fn refresh_catalogue(&mut self, within: Duration) -> Vec<Value> {
         let (_, reload) = self.control(json!({"subtype": "reload_skills"}));
         let (id, list) = self.control(json!({"subtype": "initialize"}));
-        self.refreshing = Some(id);
+        self.refreshing = Some((id, Instant::now() + within));
         vec![reload, list]
+    }
+
+    /// Nothing more will come: the lines were not sent, or the process has ended.
+    pub fn abandon_refresh(&mut self) {
+        self.refreshing = None;
     }
 
     /// A request from the host to the CLI, and the id its answer will carry.
@@ -632,6 +643,7 @@ impl Protocol {
             headline: headline(name, &input, false),
             tool: Some(name.to_owned()),
             parent,
+            shell: name == "Bash",
             input: Some(input.clone()),
         }));
         self.tools.insert(
@@ -943,7 +955,11 @@ impl Protocol {
             return;
         }
         // Refused or not, the wait is over; a refusal leaves the list as it was.
-        if self.refreshing.as_deref() == Some(id) {
+        if self
+            .refreshing
+            .as_ref()
+            .is_some_and(|(asked, _)| asked == id)
+        {
             self.refreshing = None;
         }
         let body = &response["response"];
@@ -996,6 +1012,7 @@ fn said(key: &str, kind: ItemKind, parent: Option<String>) -> ItemStart {
         .into(),
         tool: None,
         parent,
+        shell: false,
         input: None,
     }
 }

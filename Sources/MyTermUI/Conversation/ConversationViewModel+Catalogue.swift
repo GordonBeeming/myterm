@@ -58,6 +58,11 @@ public enum ConversationSourceFilter: Hashable, Sendable {
     }
 }
 
+/// What ends the wait of a held message.
+enum ConversationHeldOutcome {
+    case listed, asTyped, takenBack
+}
+
 extension ConversationViewModel {
     static let catalogueAttempts = 5
 
@@ -115,35 +120,60 @@ extension ConversationViewModel {
         agentsOwnTrigger(entry).map { "sent to \(agentName) as \($0)\(entry.name)" }
     }
 
-    /// The text the agent is to get. A list that has not arrived is waited for, until it is
-    /// there, cannot be had, or the person says to send what they typed.
-    func translated(_ text: String) async -> String {
+    /// The text the agent is to get, or nil when the person took the message back. A list that has
+    /// not arrived holds the message until it does, or the person says what to do; what was typed
+    /// is never sent untranslated on its own.
+    func translated(_ text: String) async -> String? {
         // Claude's skills are already behind "/", so there is nothing to wait for.
         guard unifiedSkillTrigger, agent != .claude, text.contains("/") else { return text }
         let key = catalogueKey
-        var isSettled: Bool {
-            catalogueOwner == key && (catalogueFailure != nil || catalogue.map { $0.state != .loading } ?? false)
-        }
         // An earlier failure may have passed, so the list is asked for once more.
         if catalogueOwner == key, catalogueFailure != nil { catalogueOwner = nil }
-        if !isSettled {
-            sendsHeldAsTyped = false
-            heldMessage = text
-            defer { heldMessage = nil }
-            Task { await loadCatalogue() }
-            repeat {
-                do { try await Task.sleep(for: .milliseconds(10)) } catch { break }
-            } while !isSettled && !sendsHeldAsTyped && isConnected && loadingCatalogue == key
+        if let list = settledCatalogue(for: key) {
+            return list.translatingForAgent(text, unifiedTrigger: unifiedSkillTrigger)
         }
-        guard !sendsHeldAsTyped, catalogueOwner == key, let catalogue, catalogue.state == .ready else {
-            sendsHeldAsTyped = false
-            return text
+        heldMessage = text
+        defer { heldMessage = nil }
+        let outcome = await withCheckedContinuation { continuation in
+            heldRelease = continuation
+            Task {
+                await loadCatalogue()
+                if settledCatalogue(for: key) != nil { releaseHeld(.listed) }
+            }
         }
-        return catalogue.translatingForAgent(text, unifiedTrigger: unifiedSkillTrigger)
+        switch outcome {
+        case .listed:
+            return settledCatalogue(for: key)?.translatingForAgent(text, unifiedTrigger: unifiedSkillTrigger) ?? text
+        case .asTyped: return text
+        case .takenBack: return nil
+        }
+    }
+
+    /// The agent's answer about its list, once it has given one: the list, or that it has none.
+    private func settledCatalogue(for key: ConversationCatalogueKey) -> ConversationCatalogue? {
+        guard catalogueOwner == key, catalogueFailure == nil, let catalogue, catalogue.state != .loading
+        else { return nil }
+        return catalogue
+    }
+
+    private func releaseHeld(_ outcome: ConversationHeldOutcome) {
+        let release = heldRelease
+        heldRelease = nil
+        release?.resume(returning: outcome)
     }
 
     public func sendAsTyped() {
-        if heldMessage != nil { sendsHeldAsTyped = true }
+        releaseHeld(.asTyped)
+    }
+
+    /// Puts a held message back in the composer, unsent.
+    public func takeBackHeld() {
+        releaseHeld(.takenBack)
+    }
+
+    /// Why a held message is still waiting, once the list has stopped being asked for.
+    public var heldProblem: String? {
+        heldMessage != nil && catalogueOwner == catalogueKey ? catalogueFailure : nil
     }
 
     /// Set while something on screen needs the list; the view fetches it when this changes.
@@ -251,15 +281,25 @@ extension ConversationViewModel {
         return ConversationArgumentHint(command: shownInvocation(entry), hint: hint)
     }
 
-    /// Fetches the list once per agent and folder; `refresh` asks the agent again.
+    /// Fetches the list once per agent and folder; `refresh` asks the agent again. A fetch already
+    /// running for the same list is waited for.
     public func loadCatalogue(refresh: Bool = false) async {
         guard isConnected else { return }
         let key = catalogueKey
+        if let running = runningCatalogue, running.key == key {
+            await running.task.value
+            return
+        }
         let isSettled = catalogueOwner == key
             && (catalogueFailure != nil || catalogue.map { $0.state != .loading } ?? false)
-        guard refresh || !isSettled, loadingCatalogue != key else { return }
-        loadingCatalogue = key
-        defer { if loadingCatalogue == key { loadingCatalogue = nil } }
+        guard refresh || !isSettled else { return }
+        let task = Task { await runCatalogueLoad(key, refresh: refresh) }
+        runningCatalogue = (key, task)
+        await task.value
+        if runningCatalogue?.task == task { runningCatalogue = nil }
+    }
+
+    private func runCatalogueLoad(_ key: ConversationCatalogueKey, refresh: Bool) async {
         if refresh || catalogueOwner != key { catalogue = nil }
         catalogueOwner = key
         catalogueFailure = nil

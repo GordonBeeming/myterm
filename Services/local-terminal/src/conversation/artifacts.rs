@@ -37,6 +37,8 @@ impl Found {
 const URL_LIMIT: usize = 2048;
 /// The most artifacts one message, answer or tool field can add.
 pub const LIMIT: usize = 200;
+/// The most paths one answer can have looked up.
+const CANDIDATE_LIMIT: usize = 1000;
 /// The most files one conversation lists. The first ones found are the ones kept.
 pub const FILE_LIMIT: usize = 200;
 /// What the key of a file starts with, and no other artifact's does.
@@ -81,9 +83,9 @@ fn github_item(url: &str) -> Option<Found> {
 }
 
 fn github_path(url: &str) -> Option<(&str, &str, ArtifactKind, u64)> {
-    let mut parts = url
-        .strip_prefix("https://github.com/")?
-        .split(['/', '?', '#']);
+    let rest = url.strip_prefix("https://github.com/")?;
+    // A query or fragment can spell anything, so only the path says what the page is.
+    let mut parts = rest.split(['?', '#']).next()?.split('/');
     let (owner, repo, section, number) =
         (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     let kind = match section {
@@ -91,7 +93,12 @@ fn github_path(url: &str) -> Option<(&str, &str, ArtifactKind, u64)> {
         "issues" => ArtifactKind::Issue,
         _ => return None,
     };
-    Some((owner, repo, kind, number.parse().ok()?))
+    Some((owner, repo, kind, positive(number)?))
+}
+
+fn positive(digits: &str) -> Option<u64> {
+    let plain = digits.bytes().all(|byte| byte.is_ascii_digit());
+    digits.parse().ok().filter(|number| plain && *number > 0)
 }
 
 pub fn numbered(repository: &str, kind: ArtifactKind, number: u64, definitive: bool) -> Found {
@@ -155,6 +162,7 @@ fn azure_name(spelled: &str) -> Option<String> {
     let name = percent_decoded(spelled)?;
     let usable = !name.is_empty()
         && !spelled.contains(['/', '?', '#', ' '])
+        && !is_dots(&name)
         && !name.contains(|c: char| c.is_control() || "/\\{}".contains(c));
     usable.then_some(name)
 }
@@ -189,12 +197,12 @@ fn azure_path(url: &str) -> Option<AzurePath<'_>> {
             .split('&')
             .filter_map(|pair| pair.split_once('='))
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .and_then(|(_, value)| value.parse().ok())
+            .and_then(|(_, value)| positive(value))
     };
     let section = parts.next()?;
     let (repository, number) = match section {
         "_workitems" => match parts.next() {
-            Some("edit") => (None, parts.next()?.parse().ok()?),
+            Some("edit") => (None, positive(parts.next()?)?),
             _ => (None, parameter("id")?),
         },
         "_boards" | "_backlogs" | "_sprints" => (None, parameter("workitem")?),
@@ -203,7 +211,7 @@ fn azure_path(url: &str) -> Option<AzurePath<'_>> {
             if parts.next()? != "pullrequest" {
                 return None;
             }
-            (Some(repository), parts.next()?.parse().ok()?)
+            (Some(repository), positive(parts.next()?)?)
         }
         _ => return None,
     };
@@ -352,12 +360,18 @@ pub fn url_in(token: &str) -> Option<&str> {
     (!host.is_empty() && !host.starts_with('/') && url.len() <= URL_LIMIT).then_some(url)
 }
 
+/// `.` and `..` move about a path instead of naming something in it.
+fn is_dots(name: &str) -> bool {
+    name == "." || name == ".."
+}
+
 pub fn is_repository(text: &str) -> bool {
     let Some((owner, name)) = text.split_once('/') else {
         return false;
     };
     !owner.is_empty()
         && !name.is_empty()
+        && !is_dots(name)
         && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         && name
             .chars()
@@ -368,6 +382,7 @@ pub fn is_repository(text: &str) -> bool {
 /// absolute paths in inline code. Fenced blocks are listings, not pointers, so they are skipped.
 pub fn linked_files(text: &str, folder: &Path, found: &mut Vec<Found>) {
     let mut fenced = false;
+    let mut tried = 0;
     for line in text.lines() {
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
@@ -376,9 +391,7 @@ pub fn linked_files(text: &str, folder: &Path, found: &mut Vec<Found>) {
         if fenced {
             continue;
         }
-        let links = line
-            .match_indices("](")
-            .map(|(at, _)| target(&line[at + 2..]));
+        let links = link_targets(line);
         // An unpaired backtick opens no code span.
         let spans = line.split('`').count().saturating_sub(1) / 2;
         let code = line
@@ -391,7 +404,12 @@ pub fn linked_files(text: &str, folder: &Path, found: &mut Vec<Found>) {
             .split(|c: char| c.is_whitespace() || "\"'<>`|()[]".contains(c))
             .filter(|token| token.starts_with("file://"))
             .map(|token| token.trim_end_matches(['.', ',', ';', ':', '!', '?']));
-        for candidate in links.flatten().chain(code).chain(urls) {
+        for candidate in links.into_iter().chain(code).chain(urls) {
+            // Each one costs a look at the disk, whether or not anything is there.
+            tried += 1;
+            if tried > CANDIDATE_LIMIT {
+                return;
+            }
             if found.len() >= LIMIT {
                 return;
             }
@@ -400,27 +418,40 @@ pub fn linked_files(text: &str, folder: &Path, found: &mut Vec<Found>) {
     }
 }
 
-/// The target of a Markdown link, given what follows its `](`.
-fn target(rest: &str) -> Option<&str> {
-    if let Some(angled) = rest.strip_prefix('<') {
-        return angled.split_once('>').map(|(target, _)| target);
-    }
-    let mut depth = 0;
-    let end = rest.char_indices().find(|(_, c)| {
+/// The targets of the Markdown links in `line`, read once however many are left open.
+fn link_targets(line: &str) -> Vec<&str> {
+    let mut targets = Vec::new();
+    // Where each open parenthesis is, and whether it opens a link.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut angled = None;
+    let mut previous = ' ';
+    for (at, c) in line.char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' if depth == 0 => return true,
-            ')' => depth -= 1,
+            '(' => open.push((at + 1, previous == ']')),
+            '<' if previous == '(' && open.last().is_some_and(|(_, link)| *link) => {
+                angled = Some(at + 1);
+                open.pop();
+            }
+            '>' => {
+                if let Some(from) = angled.take() {
+                    targets.push(&line[from..at]);
+                }
+            }
+            ')' => {
+                if let Some((from, true)) = open.pop() {
+                    let target = line[from..at].trim();
+                    // `path "title"`
+                    targets.push(match target.split_once(" \"") {
+                        Some((path, title)) if title.ends_with('"') => path.trim_end(),
+                        _ => target,
+                    });
+                }
+            }
             _ => {}
         }
-        false
-    })?;
-    let target = rest[..end.0].trim();
-    // `path "title"`
-    Some(match target.split_once(" \"") {
-        Some((path, title)) if title.ends_with('"') => path.trim_end(),
-        _ => target,
-    })
+        previous = c;
+    }
+    targets
 }
 
 /// The artifact for `candidate`, a path or `file://` URL, if it names a regular file now. Only
@@ -545,6 +576,68 @@ pub fn created_files(
         }
         found.extend(file(path, folder));
     }
+}
+
+/// What a folder's `origin` says a bare number or id there refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// `owner/repo`.
+    GitHub(String),
+    /// Each spelled as in a URL.
+    Azure {
+        organization: String,
+        project: String,
+        repository: String,
+    },
+}
+
+/// `None` for a remote on neither GitHub nor Azure DevOps.
+pub fn remote_origin(remote: &str) -> Option<Origin> {
+    github_repository(remote)
+        .map(Origin::GitHub)
+        .or_else(|| azure_repository(remote.trim().trim_end_matches('/')))
+}
+
+fn azure_repository(remote: &str) -> Option<Origin> {
+    let ssh = [
+        "git@ssh.dev.azure.com:v3/",
+        "ssh://git@ssh.dev.azure.com/v3/",
+    ]
+    .iter()
+    .find_map(|prefix| remote.strip_prefix(prefix))
+    .or_else(|| Some(remote.split_once("@vs-ssh.visualstudio.com:v3/")?.1));
+    let (organization, project, repository) = if let Some(path) = ssh {
+        let mut parts = path.split('/');
+        let found = (parts.next()?, parts.next()?, parts.next()?);
+        parts.next().is_none().then_some(found)?
+    } else {
+        let rest = remote.strip_prefix("https://")?;
+        let (host, path) = rest.split_once('/')?;
+        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        let mut parts = path.split('/');
+        let organization = if host == "dev.azure.com" {
+            parts.next()?
+        } else {
+            host.strip_suffix(".visualstudio.com")?
+        };
+        let mut project = parts.next()?;
+        if host != "dev.azure.com" && project.eq_ignore_ascii_case("DefaultCollection") {
+            project = parts.next()?;
+        }
+        if parts.next()? != "_git" {
+            return None;
+        }
+        let repository = parts.next()?;
+        parts.next().is_none().then_some(())?;
+        (organization, project, repository)
+    };
+    (!organization.is_empty() && !project.is_empty() && !repository.is_empty()).then(|| {
+        Origin::Azure {
+            organization: organization.to_owned(),
+            project: project.to_owned(),
+            repository: repository.to_owned(),
+        }
+    })
 }
 
 /// `owner/repo` of a GitHub remote.
@@ -674,5 +767,71 @@ mod tests {
         }
         // Other pages there are ordinary links.
         assert_eq!(items(&format!("{base}/_git/app")).len(), 1);
+    }
+
+    #[test]
+    fn only_the_path_of_an_address_says_what_it_is() {
+        for url in [
+            "https://github.com/client-a/app?issues/42",
+            "https://github.com/client-a/app#pull/42",
+            "https://github.com/client-a/app/issues/0",
+            "https://github.com/client-a/app/issues/+4",
+            "https://github.com/client-a/../issues/4",
+            "https://github.com.evil.test/client-a/app/issues/4",
+            "https://user@github.com/client-a/app/issues/4",
+            "https://github.com:8443/client-a/app/issues/4",
+            "https://github.com./client-a/app/issues/4",
+            "https://g\u{0456}thub.com/client-a/app/issues/4",
+            "https://dev.azure.com.evil.test/client-a/app/_workitems/edit/4",
+            "https://user@dev.azure.com/client-a/app/_workitems/edit/4",
+            "https://dev.azure.com:8443/client-a/app/_workitems/edit/4",
+            "https://dev.azure.com./client-a/app/_workitems/edit/4",
+            "https://evil.test.visualstudio.com/app/_workitems/edit/4",
+            "https://client-a.visualstudio.com.evil.test/app/_workitems/edit/4",
+            "https://dev.azure.com/client-a/app?x=/_workitems/edit/4",
+            "https://dev.azure.com/client-a/%2E%2E/_workitems/edit/4",
+            "https://dev.azure.com/client-a/app/_workitems/edit/+4",
+        ] {
+            assert!(item(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn links_left_open_are_read_once() {
+        let started = std::time::Instant::now();
+        let mut found = Vec::new();
+        for piece in ["](", "](<", "](a)"] {
+            linked_files(&piece.repeat(300_000), Path::new("/nowhere"), &mut found);
+        }
+        assert!(found.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_remote_says_where_a_number_belongs() {
+        let azure = Some(Origin::Azure {
+            organization: "client-a".into(),
+            project: "App%20Project".into(),
+            repository: "app".into(),
+        });
+        for remote in [
+            "https://client-a@dev.azure.com/client-a/App%20Project/_git/app",
+            "git@ssh.dev.azure.com:v3/client-a/App%20Project/app",
+            "https://client-a.visualstudio.com/DefaultCollection/App%20Project/_git/app\n",
+            "client-a@vs-ssh.visualstudio.com:v3/client-a/App%20Project/app",
+        ] {
+            assert_eq!(remote_origin(remote), azure, "{remote}");
+        }
+        assert_eq!(
+            remote_origin("git@github.com:client-a/app.git"),
+            Some(Origin::GitHub("client-a/app".into()))
+        );
+        for remote in [
+            "https://dev.azure.com.evil.test/client-a/p/_git/app",
+            "git@github.com.evil.test:client-a/app.git",
+            "/srv/git/app.git",
+        ] {
+            assert_eq!(remote_origin(remote), None, "{remote}");
+        }
     }
 }

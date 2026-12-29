@@ -54,8 +54,13 @@ enum Waiting {
     /// A question the model did not stop for, answered with an ordinary message.
     Aside {
         title: String,
+        /// The message it came in, when that asked several at once, and its place there.
+        group: Option<(String, usize)>,
     },
 }
+
+/// The lines gathered for a message that asked several questions, by their place in it.
+type Aside = Vec<Option<String>>;
 
 struct Batch {
     remaining: usize,
@@ -75,6 +80,7 @@ pub struct Translator {
     usage_limit: Option<Value>,
     waiting: HashMap<String, Waiting>,
     batches: HashMap<String, Batch>,
+    asides: HashMap<String, Aside>,
     /// The files of each change still open, to say what an approval is about.
     changes: HashMap<String, Vec<String>>,
     plans: u64,
@@ -108,6 +114,7 @@ impl Translator {
             usage_limit: None,
             waiting: HashMap::new(),
             batches: HashMap::new(),
+            asides: HashMap::new(),
             changes: HashMap::new(),
             plans: 0,
             error_reported: false,
@@ -387,19 +394,60 @@ impl Translator {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        for key in &keys {
-            let Some(request) = self.waiting.get(key).and_then(Waiting::request).cloned() else {
-                continue;
-            };
-            // Once for each request, with whatever of it was already answered.
-            if let Some(batch) = self.batches.remove(&request.to_string()) {
-                output
-                    .replies
-                    .push(json!({"id": request, "result": {"answers": batch.answers}}));
+        let requests: Vec<_> = keys
+            .iter()
+            .filter_map(|key| self.waiting.get(key).and_then(Waiting::request).cloned())
+            .collect();
+        for request in requests {
+            self.decline_request(&request, &mut output);
+        }
+        output
+    }
+
+    /// Gives up on the request this question came in, and only that one.
+    pub fn decline(&mut self, key: &str) -> Output {
+        let mut output = Output::default();
+        match self.waiting.get(key) {
+            Some(Waiting::Aside {
+                group: Some((id, _)),
+                ..
+            }) => {
+                let id = id.clone();
+                self.asides.remove(&id);
+                let keys = self
+                    .waiting
+                    .iter()
+                    .filter(|(_, waiting)| {
+                        matches!(waiting, Waiting::Aside { group: Some((of, _)), .. } if *of == id)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                self.clear(keys, &mut output.events);
+            }
+            waiting => {
+                if let Some(request) = waiting.and_then(Waiting::request).cloned() {
+                    self.decline_request(&request, &mut output);
+                }
             }
         }
-        self.clear(keys, &mut output.events);
         output
+    }
+
+    /// Answers with whatever of the request was answered already. Nothing to do the second time.
+    fn decline_request(&mut self, request: &Value, output: &mut Output) {
+        let Some(batch) = self.batches.remove(&request.to_string()) else {
+            return;
+        };
+        output
+            .replies
+            .push(json!({"id": request, "result": {"answers": batch.answers}}));
+        let keys = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| waiting.request() == Some(request))
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.clear(keys, &mut output.events);
     }
 
     fn clear(&mut self, keys: Vec<String>, events: &mut Vec<AgentEvent>) {
@@ -433,6 +481,7 @@ impl Translator {
             headline: headline.clone(),
             tool: None,
             parent: None,
+            shell: false,
             input: None,
         }));
         events.push(AgentEvent::ItemCompleted(ItemEnd {
@@ -464,6 +513,7 @@ impl Translator {
             headline: described.headline,
             tool: described.tool,
             parent: None,
+            shell: item["type"] == "commandExecution",
             input: described.input,
         }));
     }
@@ -485,16 +535,34 @@ impl Translator {
             output: described.output,
             text: described.text,
         }));
-        for (index, question) in item["questions"]
+        self.asides(&key, item, events);
+    }
+
+    /// The questions a message asks without stopping for the answers. Several make one card.
+    fn asides(&mut self, item_id: &str, item: &Value, events: &mut Vec<AgentEvent>) {
+        let asked: Vec<_> = item["questions"]
             .as_array()
             .into_iter()
             .flatten()
-            .enumerate()
+            .filter_map(|question| Some((text(&question["title"])?, question)))
+            .collect();
+        if !asked
+            .iter()
+            .all(|(title, question)| shows_aside(title, question))
         {
-            let Some(title) = text(&question["title"]) else {
-                continue;
-            };
-            let prompt = format!("{key}:{index}");
+            events.push(AgentEvent::Error {
+                message: "Codex asked a question that cannot be shown here.".into(),
+                code: None,
+            });
+            return;
+        }
+        let count = u32::try_from(asked.len()).unwrap_or(u32::MAX);
+        if count > 1 {
+            self.asides
+                .insert(item_id.to_owned(), vec![None; asked.len()]);
+        }
+        for (index, (title, question)) in (0..).zip(asked) {
+            let prompt = format!("{item_id}:{index}");
             let options = question["options"]
                 .as_array()
                 .into_iter()
@@ -502,10 +570,18 @@ impl Translator {
                 .filter_map(|option| option.as_str())
                 .map(|label| choice(label, label, None))
                 .collect();
+            let group = (count > 1).then(|| PromptGroup {
+                id: item_id.to_owned(),
+                index,
+                count,
+            });
             self.waiting.insert(
                 prompt.clone(),
                 Waiting::Aside {
                     title: title.clone(),
+                    group: group
+                        .as_ref()
+                        .map(|group| (item_id.to_owned(), group.index as usize)),
                 },
             );
             events.push(AgentEvent::PromptRequested(PromptAsk {
@@ -517,7 +593,7 @@ impl Translator {
                 options,
                 multi: false,
                 blocking: false,
-                group: None,
+                group,
             }));
         }
     }
@@ -759,9 +835,24 @@ impl Translator {
                     message: None,
                 }
             }
-            Waiting::Aside { title } => Answered {
+            Waiting::Aside { title, group: None } => Answered {
                 reply: None,
                 message: Some(format!("{title}\n{}", words.join(", "))),
+            },
+            // Nothing is sent until the last of the card is answered.
+            Waiting::Aside {
+                title,
+                group: Some((id, at)),
+            } => Answered {
+                reply: None,
+                message: self.asides.get(id).and_then(|lines| {
+                    let mut lines = lines.clone();
+                    *lines.get_mut(*at)? = Some(line(title, decision));
+                    lines
+                        .into_iter()
+                        .collect::<Option<Vec<_>>>()
+                        .map(|lines| lines.join("\n"))
+                }),
             },
         };
         Ok(answered)
@@ -769,11 +860,25 @@ impl Translator {
 
     /// The answer has been handed over.
     pub fn settle(&mut self, key: &str, decision: &Decision) {
-        let Some(Waiting::Question {
-            request, question, ..
-        }) = self.waiting.remove(key)
-        else {
-            return;
+        let (request, question) = match self.waiting.remove(key) {
+            Some(Waiting::Question {
+                request, question, ..
+            }) => (request, question),
+            Some(Waiting::Aside {
+                title,
+                group: Some((id, at)),
+            }) => {
+                if let Some(lines) = self.asides.get_mut(&id) {
+                    if let Some(slot) = lines.get_mut(at) {
+                        *slot = Some(line(&title, decision));
+                    }
+                    if lines.iter().all(Option::is_some) {
+                        self.asides.remove(&id);
+                    }
+                }
+                return;
+            }
+            _ => return,
         };
         let id = request.to_string();
         if let Some(batch) = self.batches.get_mut(&id) {
@@ -916,6 +1021,51 @@ fn shows(question: &Value) -> bool {
     options.len() <= OPTION_LIMIT
         && bytes <= OPTION_BYTES
         && length(&question["question"]) + length(&question["header"]) <= OPTION_BYTES
+}
+
+/// The same limits for a question a message asks, whose options are bare labels.
+fn shows_aside(title: &str, question: &Value) -> bool {
+    let options = question["options"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let bytes: usize = options
+        .iter()
+        .map(|option| 2 * option.as_str().map_or(0, str::len))
+        .sum();
+    options.len() <= OPTION_LIMIT && bytes <= OPTION_BYTES && title.len() <= OPTION_BYTES
+}
+
+/// One answered question as a line of the message that answers a card.
+fn line(title: &str, decision: &Decision) -> String {
+    let chosen: Vec<_> = decision.choices.iter().flatten().cloned().collect();
+    let answer: Vec<_> = chosen
+        .iter()
+        .cloned()
+        .chain(decision.text.clone().filter(|text| !text.is_empty()))
+        .collect();
+    let mut notes: Vec<_> = chosen
+        .iter()
+        .filter_map(|choice| {
+            let note = decision.notes.as_ref()?.get(choice)?;
+            // Which answer a note is about only needs saying when there are several.
+            Some(if chosen.len() > 1 {
+                format!("{choice}: {note}")
+            } else {
+                note.clone()
+            })
+        })
+        .collect();
+    notes.extend(
+        decision
+            .message
+            .clone()
+            .filter(|message| !message.trim().is_empty()),
+    );
+    let mut line = format!("{title}: {}", answer.join(", "));
+    if !notes.is_empty() {
+        line.push_str(&format!(" (note: {})", notes.join("; ")));
+    }
+    line
 }
 
 /// What the model says along the way, as opposed to its answer.

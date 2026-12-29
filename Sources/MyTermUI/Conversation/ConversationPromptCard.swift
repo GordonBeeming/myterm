@@ -302,6 +302,7 @@ private struct ConversationQuestionGroupCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Theme.Spacing.xl)
         .conversationCard(fill: Theme.surface, border: Theme.accent)
+        .disabled(model.isSubmitting(group))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Questions from \(model.agentName)")
     }

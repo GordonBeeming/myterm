@@ -29,6 +29,9 @@ pub struct ItemStart {
     pub headline: String,
     pub tool: Option<String>,
     pub parent: Option<String>,
+    /// The adapter knows this runs its input's `command` in a shell. A tool that only takes
+    /// such a field is not that.
+    pub shell: bool,
     /// A tool's input, unprocessed.
     pub input: Option<Value>,
 }
@@ -111,6 +114,11 @@ pub trait Agent: Send {
     fn send(&mut self, text: &str) -> Result<(), Failure>;
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure>;
     fn interrupt(&mut self) -> Result<(), Failure>;
+    /// Gives up on one question nobody can be shown. An adapter that cannot say no to a
+    /// question has only stopping the turn.
+    fn decline_question(&mut self, _key: &str) -> Result<(), Failure> {
+        self.interrupt()
+    }
     fn set_model(&mut self, model: &str) -> Result<(), Failure>;
     fn set_reasoning(&mut self, reasoning: &str) -> Result<(), Failure>;
     fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Failure>;

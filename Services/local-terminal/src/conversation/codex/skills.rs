@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -78,33 +78,80 @@ fn entry(skill: &Value) -> Option<CatalogueEntry> {
 /// the disk, so it never runs on the thread that reads from Codex. A file that does not answer
 /// in time is left without its hint.
 pub fn add_hints(catalogue: &mut Catalogue, limit: Duration) {
-    let paths: Vec<(usize, PathBuf)> = catalogue
-        .entries
-        .iter()
-        .enumerate()
-        .filter_map(|(at, entry)| Some((at, PathBuf::from(entry.path.as_deref()?))))
-        .collect();
-    let (found, hints) = mpsc::channel();
-    let deadline = Instant::now() + limit;
-    // A thread of its own, so that a file system that hangs holds up only that thread.
-    let reader = thread::Builder::new()
-        .name("codex-skill-hints".into())
-        .spawn(move || {
-            for (at, path) in paths {
-                // Nobody is left to tell once the deadline has passed.
-                if Instant::now() >= deadline || found.send((at, argument_hint(&path))).is_err() {
-                    return;
+    static READER: LazyLock<HintReader> = LazyLock::new(|| HintReader::start(argument_hint));
+    READER.add(catalogue, limit);
+}
+
+/// Listings waiting their turn for the reader. More than this go without hints.
+const QUEUED_LISTINGS: usize = 4;
+
+struct Hinted {
+    paths: Vec<(usize, PathBuf)>,
+    deadline: Instant,
+    found: mpsc::Sender<(usize, Option<String>)>,
+}
+
+/// One thread reads every listing's files. A file system that hangs holds up that thread and
+/// nothing else: later listings wait in a short queue or go without, and none starts another.
+struct HintReader {
+    listings: Option<mpsc::SyncSender<Hinted>>,
+}
+
+impl HintReader {
+    fn start(read: impl Fn(&Path) -> Option<String> + Send + 'static) -> Self {
+        let (listings, waiting) = mpsc::sync_channel::<Hinted>(QUEUED_LISTINGS);
+        let started = thread::Builder::new()
+            .name("codex-skill-hints".into())
+            .spawn(move || {
+                for listing in waiting {
+                    for (at, path) in listing.paths {
+                        // Nobody is left to tell once the deadline has passed.
+                        if Instant::now() >= listing.deadline
+                            || listing.found.send((at, read(&path))).is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
+            });
+        match started {
+            Ok(_) => Self {
+                listings: Some(listings),
+            },
+            Err(error) => {
+                eprintln!("Could not start reading skills' argument hints: {error}.");
+                Self { listings: None }
             }
-        });
-    if let Err(error) = reader {
-        eprintln!("Could not read the skills' argument hints: {error}.");
-        return;
+        }
     }
-    while let Ok((at, hint)) =
-        hints.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        catalogue.entries[at].argument_hint = hint;
+
+    fn add(&self, catalogue: &mut Catalogue, limit: Duration) {
+        let paths = catalogue
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(at, entry)| Some((at, PathBuf::from(entry.path.as_deref()?))))
+            .collect();
+        let (found, hints) = mpsc::channel();
+        let deadline = Instant::now() + limit;
+        let listing = Hinted {
+            paths,
+            deadline,
+            found,
+        };
+        // A full queue means the reader is stuck: the listing goes without.
+        let queued = self
+            .listings
+            .as_ref()
+            .is_some_and(|listings| listings.try_send(listing).is_ok());
+        if !queued {
+            return;
+        }
+        while let Ok((at, hint)) =
+            hints.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            catalogue.entries[at].argument_hint = hint;
+        }
     }
 }
 
@@ -225,5 +272,30 @@ mod tests {
         symlink(root.join("outside"), root.join("skill")).unwrap();
         add_hints(&mut listed, HINT_DEADLINE);
         assert_eq!(listed.entries[0].argument_hint, None);
+    }
+
+    #[test]
+    fn a_reader_that_is_stuck_is_not_joined_by_another() {
+        let (started, starts) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let reader = HintReader::start(move |_| {
+            let _ = started.send(thread::current().id());
+            let _ = released.recv();
+            None
+        });
+        let listed = || catalogue(&json!({"data": [{"skills": [{"name": "s", "path": "/s"}]}]}));
+        // Far more refreshes than the queue holds, each given up on.
+        for _ in 0..QUEUED_LISTINGS * 3 {
+            reader.add(&mut listed(), Duration::from_millis(5));
+        }
+        let first = starts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            starts.try_recv().is_err(),
+            "a second read began beside the stuck one"
+        );
+        drop(release);
+        // What waited has expired, so nothing is read for it.
+        reader.add(&mut listed(), Duration::from_secs(5));
+        assert!(starts.try_iter().all(|thread| thread == first));
     }
 }

@@ -228,6 +228,7 @@ impl Turn {
             headline: headline.into(),
             tool: tool.map(String::from),
             parent: None,
+            shell: false,
             input: None,
         }
     }

@@ -17,6 +17,8 @@ final class ConversationCoordinator {
     var isEnabling = false
     /// Finished conversations already seen, keyed by ID with the summary's `updatedAt`.
     private(set) var readConversations: [String: String]
+    /// Counts panes that have made their view model, for what must notice one arriving.
+    private(set) var modelsGeneration = 0
     /// Entries saved by an earlier run, whose `updatedAt` has yet to be checked against the server.
     @ObservationIgnored private var unverifiedReads: Set<String>
 
@@ -195,6 +197,8 @@ final class ConversationCoordinator {
     func keep(_ model: ConversationViewModel, for paneID: PaneID) {
         model.serverNeedsUpdate = serverNeedsUpdate
         models[paneID] = model
+        // Later, because a pane makes its model while SwiftUI is drawing it.
+        Task { [weak self] in self?.modelsGeneration &+= 1 }
     }
 
     func release(_ paneID: PaneID) {

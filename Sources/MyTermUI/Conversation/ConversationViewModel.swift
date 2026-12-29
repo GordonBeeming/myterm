@@ -145,7 +145,8 @@ public final class ConversationViewModel {
     public var unifiedSkillTrigger = false
     /// A message waiting for the skill list it has to be translated with.
     public internal(set) var heldMessage: String?
-    @ObservationIgnored var sendsHeldAsTyped = false
+    /// The send waiting on a held message, until the list arrives or the person decides.
+    @ObservationIgnored var heldRelease: CheckedContinuation<ConversationHeldOutcome, Never>?
 
     public var draft = "" {
         didSet { if draft != oldValue { composerTextMoved() } }
@@ -161,7 +162,7 @@ public final class ConversationViewModel {
     var catalogue: ConversationCatalogue?
     var catalogueOwner: ConversationCatalogueKey?
     var catalogueFailure: String?
-    @ObservationIgnored var loadingCatalogue: ConversationCatalogueKey?
+    @ObservationIgnored var runningCatalogue: (key: ConversationCatalogueKey, task: Task<Void, Never>)?
     @ObservationIgnored var catalogueBackoff: Duration = .milliseconds(500)
     var dismissedToken: Int?
     public internal(set) var suggestionIndex = 0
@@ -228,6 +229,8 @@ public final class ConversationViewModel {
     public private(set) var browsedFolder = ""
     public private(set) var highlightedRow = 0
     public private(set) var answeringPrompts: Set<String> = []
+    /// Questions whose answers are on their way together, which nothing may change.
+    var submittingPrompts: Set<String> = []
     public private(set) var promptErrors: [String: String] = [:]
     public private(set) var selectedOptions: [String: Set<String>] = [:]
     public var promptText: [String: String] = [:]
@@ -267,7 +270,7 @@ public final class ConversationViewModel {
         pickFolderElsewhereAction = pickFolderElsewhere
         canOpen = { url in
             #if os(iOS)
-            !Self.isLoopback(url)
+            !url.pointsAtThisMachine
             #else
             true
             #endif
@@ -567,11 +570,6 @@ public final class ConversationViewModel {
 
     // MARK: Opening links
 
-    nonisolated static func isLoopback(_ url: URL) -> Bool {
-        guard let host = url.host()?.lowercased() else { return false }
-        return host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host.hasPrefix("127.")
-    }
-
     /// Links come from agent output, so only web and file addresses are ever handed to the host app.
     nonisolated static func isOpenable(_ url: URL) -> Bool {
         ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "")
@@ -588,6 +586,11 @@ public final class ConversationViewModel {
     public func open(_ url: URL, fromAgent: Bool) {
         guard Self.isOpenable(url) || handlesAnyLink && !fromAgent else {
             actionError = "Only web and file links can be opened from a conversation."
+            return
+        }
+        // Only the path is handed on, so a file named on another machine would open this one's.
+        if url.isFileURL, !["", "localhost"].contains(url.host()?.lowercased() ?? "") {
+            actionError = "That link is to a file on another machine, which can't be opened from here."
             return
         }
         // A file the person asked for is the host's to show; a page the agent opened is not.
@@ -699,8 +702,7 @@ public final class ConversationViewModel {
         let creation = target == nil || isFirst && createdPicks != picks ? creationRequest() : nil
         let chosen = picks
         // A refusal gives back what was typed, not this.
-        let outgoing = await translated(text)
-        guard conversationID == target else {
+        guard let outgoing = await translated(text), conversationID == target else {
             isSending = false
             restoreDraft(text)
             return
@@ -820,6 +822,7 @@ public final class ConversationViewModel {
     // MARK: Prompts
 
     public func select(_ option: String, in prompt: ConversationPrompt) {
+        guard !submittingPrompts.contains(prompt.prompt) else { return }
         var selection = selectedOptions[prompt.prompt] ?? []
         if prompt.multi == true {
             if selection.remove(option) == nil { selection.insert(option) }
@@ -831,7 +834,7 @@ public final class ConversationViewModel {
     }
 
     public func canAnswer(_ prompt: ConversationPrompt) -> Bool {
-        isLive && !answeringPrompts.contains(prompt.prompt)
+        isLive && !answeringPrompts.contains(prompt.prompt) && !submittingPrompts.contains(prompt.prompt)
             && (!(selectedOptions[prompt.prompt] ?? []).isEmpty || !trimmedText(prompt).isEmpty)
     }
 
@@ -840,16 +843,19 @@ public final class ConversationViewModel {
     }
 
     public func answer(_ prompt: ConversationPrompt) async {
-        guard canAnswer(prompt) else { return }
+        guard canAnswer(prompt), !hasNoteProblem(prompt) else { return }
+        await answer(prompt, decision: questionDecision(prompt))
+    }
+
+    /// The answer as it stands on the card.
+    func questionDecision(_ prompt: ConversationPrompt) -> ConversationDecision {
         let selection = selectedOptions[prompt.prompt] ?? []
         let choices = prompt.options.map(\.id).filter(selection.contains)
         let text = trimmedText(prompt)
-        guard !hasNoteProblem(prompt) else { return }
         let written = (canSendNotes ? promptNotes[prompt.prompt] ?? [:] : [:])
             .mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { choices.contains($0.key) && !$0.value.isEmpty }
-        await answer(prompt, decision: .question(
-            choices: choices, text: text.isEmpty ? nil : text, notes: written.isEmpty ? nil : written))
+        return .question(choices: choices, text: text.isEmpty ? nil : text, notes: written.isEmpty ? nil : written)
     }
 
     public func answer(_ prompt: ConversationPrompt, decision: ConversationDecision) async {

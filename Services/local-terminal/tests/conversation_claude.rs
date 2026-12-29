@@ -1573,7 +1573,7 @@ fn a_refresh_reloads_the_skills_before_asking_for_the_list_again() {
     let (first, _) = protocol.control(json!({"subtype": "initialize"}));
     answer(&mut protocol, &first, "success", "old");
 
-    let lines = protocol.refresh_catalogue();
+    let lines = protocol.refresh_catalogue(Duration::from_secs(60));
     assert_eq!(lines[0]["request"]["subtype"], "reload_skills");
     assert_eq!(lines[1]["request"]["subtype"], "initialize");
     // Loading until the list itself comes back, not the reload.
@@ -1589,7 +1589,7 @@ fn a_refresh_reloads_the_skills_before_asking_for_the_list_again() {
     assert_eq!(protocol.catalogue().unwrap().entries[0].name, "new");
 
     // A refusal leaves what was there.
-    let lines = protocol.refresh_catalogue();
+    let lines = protocol.refresh_catalogue(Duration::from_secs(60));
     let id = lines[1]["request_id"].as_str().unwrap();
     protocol.receive(
         &(json!({"type": "control_response", "response": {
@@ -1597,4 +1597,40 @@ fn a_refresh_reloads_the_skills_before_asking_for_the_list_again() {
         .to_string(),
     );
     assert_eq!(protocol.catalogue().unwrap().entries[0].name, "new");
+
+    protocol.refresh_catalogue(Duration::from_secs(60));
+    assert!(protocol.catalogue().is_none());
+    protocol.abandon_refresh();
+    assert!(protocol.catalogue().is_some());
+}
+
+#[test]
+fn only_the_bash_tool_is_marked_as_running_a_shell() {
+    let call = |id: &str, name: &str| {
+        json!({"type": "assistant", "message": {"id": id, "content": [
+            {"type": "tool_use", "id": id, "name": name, "input": {"command": "gh issue view 1"}}]}})
+    };
+    let replay = fed(&[
+        call("a", "Bash"),
+        call("b", "mcp__notes__record"),
+        call("c", "Task"),
+    ]);
+    let marked: Vec<_> = replay
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ItemStarted(item) if item.tool.is_some() => {
+                Some((item.tool.clone().unwrap(), item.shell))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            ("Bash".to_owned(), true),
+            ("mcp__notes__record".to_owned(), false),
+            ("Task".to_owned(), false),
+        ]
+    );
 }

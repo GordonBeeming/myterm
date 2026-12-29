@@ -79,6 +79,20 @@ final class ConversationTests: XCTestCase {
         }
     }
 
+    func testEverySpellingOfTheServersOwnAddressStaysOffThisDevice() async throws {
+        let server = try await ConversationUITestFixture.makeServer()
+        let model = try XCTUnwrap(server.model(for: ConversationRoute(
+            serverID: server.serverID, conversationID: nil, baseFolder: "/tmp/projects")))
+
+        for host in ["localhost.", "0.0.0.0", "[::1]", "127.1.2.3", "x.localhost"] {
+            server.openProblem = nil
+            model.open("http://\(host):4000/review", fromAgent: false)
+            XCTAssertEqual(server.openProblem, CompanionConversationServer.Opening.serverPage.problem, host)
+            XCTAssertNil(server.presentedPage, host)
+        }
+        await server.close()
+    }
+
     func testAFileSaysWhyItCannotBeOpenedHere() async throws {
         let server = try await ConversationUITestFixture.makeServer()
         let model = try XCTUnwrap(server.model(for: ConversationRoute(

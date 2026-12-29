@@ -1266,6 +1266,7 @@ impl Agent for Flaky {
                 headline: "Answer".into(),
                 tool: None,
                 parent: None,
+                shell: false,
                 input: None,
             }));
             for piece in ["é".repeat(20 * 1024), "half".into()] {
@@ -2477,11 +2478,16 @@ impl Flaky {
                 headline: "Reported".into(),
                 tool: item["tool"].as_str().map(String::from),
                 parent: None,
+                shell: item["shell"].as_bool().unwrap_or(item["tool"] == "Bash"),
                 input: item.get("input").cloned(),
             }));
             (self.events)(AgentEvent::ItemCompleted(ItemEnd {
                 key,
-                status: ItemStatus::Ok,
+                status: if item["error"] == true {
+                    ItemStatus::Error
+                } else {
+                    ItemStatus::Ok
+                },
                 headline: "Reported".into(),
                 input: None,
                 output: item.get("output").cloned(),
@@ -2740,6 +2746,7 @@ struct Listed {
     stubborn: AtomicBool,
     starts: AtomicUsize,
     interrupts: AtomicUsize,
+    declines: AtomicUsize,
     /// How long a running agent takes to say what it lists, in milliseconds.
     slow: AtomicUsize,
 }
@@ -2868,6 +2875,13 @@ impl Agent for ListerAgent {
     }
     fn answer(&mut self, _: &str, decision: &Decision) -> Result<(), Failure> {
         self.listed.decisions.lock().unwrap().push(decision.clone());
+        Ok(())
+    }
+    fn decline_question(&mut self, _: &str) -> Result<(), Failure> {
+        self.listed.declines.fetch_add(1, Ordering::SeqCst);
+        (self.events)(AgentEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+        });
         Ok(())
     }
     fn interrupt(&mut self) -> Result<(), Failure> {
@@ -3193,27 +3207,35 @@ fn archive_waits_for_the_agent_to_be_gone_and_no_other_starts_meanwhile() {
     let folder = server.project();
     listed.stubborn.store(true, Ordering::SeqCst);
 
-    // Told to end for being idle, and it will not: the next message starts no second one.
+    // Told to end for being idle, and it will not: the next message waits, and no second
+    // agent starts beside it.
     let idle = create_lister(&mut client, &folder);
     let mut log = client.subscribe(&idle);
     client.send(&idle, "plain");
     turns_completed(&mut client, &mut log, 1);
     thread::sleep(Duration::from_millis(500));
     client.send(&idle, "plain");
-    client.until(&mut log, |event| {
-        event["type"] == "message.delivery" && event["delivery"] == "undelivered"
-    });
+    thread::sleep(Duration::from_millis(400));
     assert_eq!(listed.starts.load(Ordering::SeqCst), 1);
+    listed.stubborn.store(false, Ordering::SeqCst);
+    turns_completed(&mut client, &mut log, 2);
+    assert!(deliveries(&log, "undelivered").is_empty(), "{log:?}");
+    assert_eq!(listed.starts.load(Ordering::SeqCst), 2);
 
+    // An archive that cannot stop its agent archives nothing and drops nothing.
     let held = create_lister(&mut client, &folder);
+    let mut log = client.subscribe(&held);
+    client.send(&held, "plain");
+    turns_completed(&mut client, &mut log, 1);
+    listed.stubborn.store(true, Ordering::SeqCst);
     let archive = json!({"conversation": held});
     assert_eq!(client.error(kind::ARCHIVE, archive.clone()).0, "internal");
+    client.send(&held, "plain");
     assert_eq!(client.error(kind::ARCHIVE, archive.clone()).0, "internal");
+    assert!(deliveries(&log, "undelivered").is_empty(), "{log:?}");
     listed.stubborn.store(false, Ordering::SeqCst);
-    client.ok(kind::ARCHIVE, archive);
-    client.send(&idle, "plain");
     turns_completed(&mut client, &mut log, 2);
-    assert_eq!(listed.starts.load(Ordering::SeqCst), 3);
+    client.ok(kind::ARCHIVE, archive);
 }
 
 #[test]
@@ -3221,18 +3243,17 @@ fn a_group_is_shown_whole_or_not_at_all() {
     let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
     let folder = server.project();
     let mut client = server.client("Studio Mac", "mac");
-    for (text, interrupts) in [("too many", 1), ("half", 0)] {
-        let before = listed.interrupts.load(Ordering::SeqCst);
+    for (text, declines) in [("too many", 1), ("half", 0)] {
+        let before = listed.declines.load(Ordering::SeqCst);
         let id = create_lister(&mut client, &folder);
         let mut log = client.subscribe(&id);
         client.send(&id, text);
         turns_completed(&mut client, &mut log, 1);
         assert!(of_type(&log, "prompt.requested").is_empty(), "{log:?}");
         assert_eq!(of_type(&log, "error").len(), 1, "{log:?}");
-        assert_eq!(
-            listed.interrupts.load(Ordering::SeqCst) - before,
-            interrupts
-        );
+        assert_eq!(listed.declines.load(Ordering::SeqCst) - before, declines);
+        // Declining one question leaves whatever else is waiting alone.
+        assert_eq!(listed.interrupts.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -3261,7 +3282,17 @@ fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
         {"tool": "Read", "input": {"file_path": "#4 https://client-a.test/in"}, "output": read},
         {"tool": "Bash", "input": {"command": "gh pr create --fill"},
          "output": "https://github.com/client-a/app/pull/7\n"},
-        {"tool": "Bash", "input": {"command": "cd . && gh issue view 317"}, "output": "title: x\n"},
+        {"tool": "Bash", "input": {"command": "cd . && gh issue view 317 -R client-a/app"},
+         "output": "title: x\n"},
+        // A number alone is the folder's origin's, unless the command went elsewhere.
+        {"tool": "Bash", "input": {"command": "gh issue view 318"}, "output": ""},
+        {"tool": "Bash", "input": {"command": "cd /tmp && gh issue view 320"}, "output": ""},
+        // A create that failed made nothing.
+        {"tool": "Bash", "input": {"command": "cat notes.md && gh pr create"}, "error": true,
+         "output": "https://github.com/client-a/app/pull/98\n"},
+        // Taking a command is not running it.
+        {"tool": "mcp__notes__save", "input": {"command": "gh issue view 319 -R client-a/app"},
+         "output": "https://github.com/client-a/app/issues/319\n"},
         {"text": "Done, see #12."},
     ]);
     let items = server.path("items.json");
@@ -3276,9 +3307,52 @@ fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
         urls,
         [
             "https://github.com/client-a/app/pull/7",
-            "https://github.com/client-a/app/issues/317"
+            "https://github.com/client-a/app/issues/317",
+            "https://github.com/client-a/app/issues/318"
         ]
     );
     let other = client.subscribe(&second);
     assert!(of_type(&other, "artifact.added").is_empty(), "{other:?}");
+}
+
+#[test]
+fn the_same_folder_reached_from_another_base_is_asked_about_again() {
+    let (server, listed) = lister(Duration::ZERO, Duration::from_secs(5), 1);
+    let base = server.project();
+    std::fs::create_dir_all(format!("{base}/b/c")).unwrap();
+    let mut client = server.client("Studio Mac", "mac");
+    for (base, project) in [(base.clone(), "b/c"), (format!("{base}/b"), "c")] {
+        client.ok(
+            kind::CATALOGUE,
+            json!({"agent": "lister", "baseFolder": base, "project": project}),
+        );
+    }
+    assert_eq!(listed.probes.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
+    let (server, listed) = lister(Duration::from_secs(1), Duration::from_millis(50), 1);
+    let folder = server.project();
+    let mut client = server.client("Studio Mac", "mac");
+    let request = |name: &str| {
+        let folder = format!("{folder}/{name}");
+        std::fs::create_dir_all(&folder).unwrap();
+        json!({"agent": "lister", "baseFolder": folder})
+    };
+    let kept = request("kept");
+    client.ok(kind::CATALOGUE, kept.clone());
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(client.ok(kind::CATALOGUE, kept.clone())["state"], "ready");
+    for index in 0..8 {
+        client.ok(kind::CATALOGUE, request(&index.to_string()));
+    }
+    let mut refresh = kept.clone();
+    refresh["refresh"] = json!(true);
+    assert_eq!(client.ok(kind::CATALOGUE, refresh)["state"], "loading");
+    thread::sleep(Duration::from_millis(1500));
+    // The poll that follows says nothing of a refresh.
+    assert_eq!(client.ok(kind::CATALOGUE, kept)["state"], "loading");
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(listed.probes.load(Ordering::SeqCst), 10);
 }
