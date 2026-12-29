@@ -16,7 +16,7 @@ public typealias RelayServerOpener = @Sendable (
 
 /// A conversation frame as it crosses the relay. The payload is opaque to this package.
 public struct RelayConversationFrame: Hashable, Sendable {
-    public static let requestKinds: ClosedRange<UInt8> = 24...40
+    public static let requestKinds: ClosedRange<UInt8> = 24...41
     public static let replyKinds: ClosedRange<UInt8> = 0xA0...0xA5
     static let helloReplyKind: UInt8 = 0xA0
 

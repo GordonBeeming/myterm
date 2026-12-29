@@ -477,6 +477,7 @@ final class ConversationSessionTests: XCTestCase {
 private actor HeldTransport: ConversationTransport {
     nonisolated let script: ScriptedConversationTransport
     nonisolated var events: AsyncStream<ConversationTransportEvent> { script.events }
+    nonisolated var isRelayed: Bool { script.isRelayed }
     private var heldKind: ConversationRequestKind?
     private var waiting: CheckedContinuation<Void, Never>?
 

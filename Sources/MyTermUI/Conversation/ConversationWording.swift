@@ -69,6 +69,17 @@ public enum ConversationWording {
         }
     }
 
+    public static func catalogueSource(_ entry: ConversationCatalogueEntry) -> String {
+        let source = switch entry.source {
+        case .builtin: "built in"
+        case .project: "project"
+        case .user: "yours"
+        case .plugin: entry.plugin ?? "plugin"
+        case .other(let value): value
+        }
+        return entry.enabled ? source : "\(source) · off"
+    }
+
     public static func permissionsName(_ permissions: ConversationPermissions) -> String {
         switch permissions {
         case .ask: "ask"

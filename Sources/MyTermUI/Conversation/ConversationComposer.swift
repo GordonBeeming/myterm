@@ -10,16 +10,41 @@ struct ConversationComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            if let held = model.heldMessage {
+                HStack(spacing: Theme.Spacing.md) {
+                    ProgressView().controlSize(.small)
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        Text("Waiting for \(model.agentName)'s skill list")
+                        Text(held).foregroundStyle(Theme.textSecondary).lineLimit(1)
+                    }
+                    .conversationFont(ConversationMetrics.small)
+                    Spacer(minLength: 0)
+                    Button("Send as typed") { model.sendAsTyped() }
+                        .buttonStyle(ConversationButtonStyle())
+                }
+                .padding(Theme.Spacing.md)
+                .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
+            }
+            if let suggestions = model.suggestions {
+                ConversationSuggestionsMenu(model: model, suggestions: suggestions)
+            } else if let hint = model.argumentHint {
+                (Text(hint.command + "  ") + Text(hint.hint).foregroundStyle(Theme.textSecondary))
+                    .conversationFont(ConversationMetrics.small, mono: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(Theme.Spacing.md)
+                    .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
+            }
             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 field
                 HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
-                    ConversationFlowLayout {
-                        ForEach(model.chips) { chip in
-                            ConversationChipView(model: model, chip: chip)
+                    if model.canBrowseCatalogue {
+                        Button { model.openCatalogueBrowser() } label: {
+                            ConversationChipLabel(caption: nil, value: "/ Browse")
                         }
-                        .disabled(model.isCreating)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Browse commands and skills")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Spacer(minLength: 0)
                     actions
                 }
             }
@@ -27,7 +52,15 @@ struct ConversationComposer: View {
             .padding(.vertical, Theme.Spacing.md)
             .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
             .disabled(!model.isConnected || model.summary?.archived == true)
-            if model.choicesAreOpen { projectRow.disabled(model.isCreating) }
+            if model.isShowingSettings { pickers }
+            settingsLine
+        }
+        .onKeyPress(.escape) { model.collapseSettings() ? .handled : .ignored }
+        .onChange(of: model.wantedCatalogue, initial: true) { _, key in
+            if key != nil { Task { await model.loadCatalogue() } }
+        }
+        .sheet(isPresented: $model.isShowingCatalogueBrowser) {
+            ConversationCatalogueBrowser(model: model, isCompact: isCompact)
         }
         #if os(macOS)
         .onAppear { isFocused = isPaneFocused }
@@ -69,30 +102,61 @@ struct ConversationComposer: View {
             }
         }
         .overlay {
-            TextEditor(text: $model.draft)
+            editor
                 .conversationFont()
                 .scrollContentBackground(.hidden)
                 .focused($isFocused)
                 .accessibilityLabel(placeholder)
                 .onKeyPress(keys: [.return]) { press in
                     guard press.modifiers.isDisjoint(with: [.shift, .option]) else { return .ignored }
+                    if model.insertSelected() { return .handled }
                     Task { await model.send() }
                     return .handled
                 }
+                .modifier(ConversationMenuKeys(model: model))
                 .onKeyPress(.escape) {
+                    if model.suggestions != nil {
+                        model.dismissMenu()
+                        return .handled
+                    }
+                    if model.collapseSettings() { return .handled }
                     guard model.canInterrupt else { return .ignored }
                     Task { await model.interrupt() }
                     return .handled
                 }
         }
         #else
-        TextField(placeholder, text: $model.draft, axis: .vertical)
+        ConversationCaretField(model: model) { selection in
+            TextField(placeholder, text: $model.draft, selection: selection, axis: .vertical)
+        }
+            .onKeyPress(keys: [.return]) { press in
+                press.modifiers.isDisjoint(with: [.shift, .option]) && model.insertSelected() ? .handled : .ignored
+            }
+            .onKeyPress(.escape) {
+                guard model.suggestions != nil else { return model.collapseSettings() ? .handled : .ignored }
+                model.dismissMenu()
+                return .handled
+            }
+            .modifier(ConversationMenuKeys(model: model))
             .lineLimit(3...6)
             .conversationFont()
             .focused($isFocused)
             .frame(minHeight: ConversationMetrics.target)
         #endif
     }
+
+    #if os(macOS)
+    /// Only macOS 15 says where the cursor is; before that a command is completed at the end.
+    @ViewBuilder private var editor: some View {
+        if #available(macOS 15.0, *) {
+            ConversationCaretField(model: model) { selection in
+                TextEditor(text: $model.draft, selection: selection)
+            }
+        } else {
+            TextEditor(text: $model.draft)
+        }
+    }
+    #endif
 
     private var actions: some View {
         HStack(spacing: Theme.Spacing.sm) {
@@ -118,6 +182,52 @@ struct ConversationComposer: View {
             }
             .buttonStyle(.plain)
             .disabled(!model.canSend)
+        }
+    }
+
+    private var pickers: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            ConversationFlowLayout {
+                ForEach(model.chips) { chip in
+                    ConversationChipView(model: model, chip: chip)
+                }
+                .disabled(model.isCreating || model.heldMessage != nil)
+            }
+            .disabled(!model.isConnected || model.summary?.archived == true)
+            if let warning = model.settingsSummary.warning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .conversationFont(ConversationMetrics.small)
+                    .foregroundStyle(Theme.danger)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The project on the left, the settings summary on the right: one line where both fit.
+    @ViewBuilder private var settingsLine: some View {
+        let summary = ConversationSettingsButton(model: model)
+        if model.choicesAreOpen {
+            let project = projectRow.disabled(model.isCreating || model.heldMessage != nil)
+            if isCompact {
+                VStack(alignment: .trailing, spacing: Theme.Spacing.sm) {
+                    project.frame(maxWidth: .infinity, alignment: .leading)
+                    summary
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Spacing.lg) {
+                        project.fixedSize()
+                        Spacer(minLength: 0)
+                        summary
+                    }
+                    VStack(alignment: .trailing, spacing: Theme.Spacing.sm) {
+                        project.frame(maxWidth: .infinity, alignment: .leading)
+                        summary
+                    }
+                }
+            }
+        } else {
+            summary.frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 
@@ -208,6 +318,121 @@ private struct ConversationChipView: View {
             .accessibilityLabel(chip.accessibilityLabel)
         } else {
             ConversationChipLabel(caption: chip.caption, value: chip.value, filled: false)
+        }
+    }
+}
+
+/// Keeps the view model's cursor and the field's in step.
+@available(macOS 15.0, *)
+private struct ConversationCaretField<Field: View>: View {
+    let model: ConversationViewModel
+    @ViewBuilder let field: (Binding<TextSelection?>) -> Field
+    @State var selection: TextSelection?
+
+    var body: some View {
+        field($selection)
+            .onChange(of: selection) { _, selection in
+                // The selection can lag the text by an update, so its index is checked first.
+                guard let selection, case .selection(let range) = selection.indices,
+                      range.upperBound <= model.draft.endIndex else { return }
+                model.caret = range.upperBound.utf16Offset(in: model.draft)
+            }
+            .onChange(of: model.caretRequest) { _, request in
+                guard let request else { return }
+                selection = TextSelection(
+                    insertionPoint: String.Index(utf16Offset: request.offset, in: model.draft))
+            }
+    }
+}
+
+/// The keys that move through and take from the suggestions, left alone while there are none.
+private struct ConversationMenuKeys: ViewModifier {
+    let model: ConversationViewModel
+
+    func body(content: Content) -> some View {
+        content
+            .onKeyPress(.upArrow) { move(-1) }
+            .onKeyPress(.downArrow) { move(1) }
+            .onKeyPress(.tab) { model.insertSelected() ? .handled : .ignored }
+    }
+
+    private func move(_ step: Int) -> KeyPress.Result {
+        guard model.selectedSuggestion != nil else { return .ignored }
+        model.moveSelection(step)
+        return .handled
+    }
+}
+
+/// The choices read as one label; pressing it unfolds the pickers.
+private struct ConversationSettingsButton: View {
+    let model: ConversationViewModel
+
+    var body: some View {
+        let summary = model.settingsSummary
+        Button { model.toggleSettings() } label: {
+            // The model's name is shortened first, then pieces are dropped.
+            ViewThatFits(in: .horizontal) {
+                label(summary, profile: true, reasoning: true)
+                label(summary, profile: true, reasoning: false)
+                label(summary, profile: false, reasoning: false)
+            }
+            .frame(minHeight: ConversationMetrics.target)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(summary.accessibilityLabel)
+        .accessibilityValue(model.isShowingSettings ? "expanded" : "collapsed")
+    }
+
+    private func label(_ summary: ConversationSettingsSummary, profile: Bool, reasoning: Bool) -> some View {
+        HStack(spacing: Theme.Spacing.xs) {
+            if summary.warning != nil {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
+            }
+            agentGlyph
+            Text(summary.agent)
+            if profile, let name = summary.profile {
+                separator
+                Image(systemName: "person")
+                Text(name)
+            }
+            if let name = summary.model {
+                separator
+                Image(systemName: "cpu")
+                Text(name)
+                    .truncationMode(.middle)
+                    // A small ideal width lets the line count as fitting while this name is cut.
+                    .frame(minWidth: 0, idealWidth: 72)
+                    .layoutPriority(-1)
+            }
+            if reasoning, let level = summary.reasoning {
+                separator
+                Text(level)
+            }
+            separator
+            HStack(spacing: Theme.Spacing.xs) {
+                Image(systemName: "shield")
+                Text(summary.permissions)
+            }
+            .foregroundStyle(summary.isFullAccess ? Theme.danger : Theme.textSecondary)
+            Image(systemName: model.isShowingSettings ? "chevron.up" : "chevron.down")
+                .imageScale(.small)
+                .foregroundStyle(Theme.textTertiary)
+        }
+        .conversationFont(ConversationMetrics.small)
+        .foregroundStyle(Theme.textSecondary)
+        .lineLimit(1)
+    }
+
+    private var separator: some View {
+        Text("·").foregroundStyle(Theme.textTertiary)
+    }
+
+    @ViewBuilder private var agentGlyph: some View {
+        switch model.agent {
+        case .claude: AgentIdentityIcon(identity: .claude).frame(width: 14, height: 14)
+        case .codex: AgentIdentityIcon(identity: .codex).frame(width: 14, height: 14)
+        case .scripted, .other: Image(systemName: "bubble.left")
         }
     }
 }

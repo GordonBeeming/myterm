@@ -46,6 +46,11 @@ private enum ConversationPreview {
 #Preview("Reconnecting") {
     ConversationView(model: ConversationPreview.model(upTo: 12, disconnected: true)).frame(width: 760, height: 700)
 }
+#Preview("Settings unfolded") {
+    let model = ConversationPreview.model()
+    model.isShowingSettings = true
+    return ConversationView(model: model).frame(width: 760, height: 700)
+}
 #Preview("Compact") { ConversationView(model: ConversationPreview.model()).frame(width: 390, height: 780) }
 #Preview("Server needs updating") {
     let model = ConversationPreview.model(upTo: nil)

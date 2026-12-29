@@ -644,6 +644,45 @@ final class ConversationAppModelTests: XCTestCase {
         }
     }
 
+    func testTheCommandBrowserChordBelongsToConversationPanesOnly() {
+        let chord = MyTermCommandShortcuts.browseCommands
+        XCTAssertEqual(chord, KeyChord(key: "/", modifiers: [.command]))
+        // Unclaimed by any other command, and not taken from a web page.
+        XCTAssertFalse(MyTermCommandShortcuts.allReserved.contains(chord))
+    }
+
+    func testBrowsingCommandsOpensTheFocusedConversationsBrowser() async throws {
+        let (model, _, viewModel, tab) = try await openedConversation()
+        model.createTerminalTab()
+
+        XCTAssertFalse(model.canBrowseConversationCommands)
+        model.browseConversationCommands()
+        XCTAssertFalse(viewModel.isShowingCatalogueBrowser)
+
+        model.selectTab(tab.id, in: try XCTUnwrap(model.store.selectedWorkspace.focusedTabGroup).id)
+
+        XCTAssertTrue(model.canBrowseConversationCommands)
+        model.browseConversationCommands()
+        XCTAssertTrue(viewModel.isShowingCatalogueBrowser)
+    }
+
+    func testTheSharedSkillTriggerIsOffPersistedAndReachesOpenPanes() async throws {
+        let (model, _, viewModel, _) = try await openedConversation()
+        XCTAssertFalse(model.store.globalSettings.unifiesSkillTrigger)
+        XCTAssertFalse(viewModel.unifiedSkillTrigger)
+
+        model.setUnifiesSkillTrigger(true)
+
+        XCTAssertTrue(viewModel.unifiedSkillTrigger)
+        let saved = try JSONDecoder().decode(
+            TerminalPreferences.self, from: JSONEncoder().encode(model.store.globalSettings))
+        XCTAssertTrue(saved.unifiesSkillTrigger)
+
+        model.setUnifiesSkillTrigger(false)
+
+        XCTAssertFalse(viewModel.unifiedSkillTrigger)
+    }
+
     private func openedConversation() async throws
         -> (AppModel, ScriptedConversationTransport, ConversationViewModel, MyTermCore.Tab) {
         let transport = try fixtureTransport()
@@ -780,12 +819,14 @@ private final class FakeConversationServer: ConversationServer, @unchecked Senda
 }
 
 private struct SilentTransport: ConversationTransport {
+    let isRelayed = false
     var events: AsyncStream<ConversationTransportEvent> { AsyncStream { _ in } }
     func send(_ frame: ConversationFrame) async throws {}
 }
 
 /// A host that takes a while to answer, as one running login-shell probes does.
 private struct LateTransport: ConversationTransport {
+    let isRelayed = false
     let events: AsyncStream<ConversationTransportEvent>
     private let inner: ScriptedConversationTransport
 

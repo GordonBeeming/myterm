@@ -81,6 +81,11 @@ extension AppModel {
         conversations.refreshOptions()
     }
 
+    func setUnifiesSkillTrigger(_ isOn: Bool) {
+        updateGlobalSettings { $0.unifiesSkillTrigger = isOn }
+        conversations.setUnifiedSkillTrigger(isOn)
+    }
+
     private func applyFullAccessSetting() {
         guard let server = conversations.server, !conversations.usesFixture else { return }
         do {
@@ -304,6 +309,7 @@ extension AppModel {
             },
             pickFolderElsewhere: { [weak self] in await self?.pickConversationFolder() })
         model.autoOpensAgentPages = true
+        model.unifiedSkillTrigger = store.globalSettings.unifiesSkillTrigger
         model.settingsDefaults = { [weak self] agent in
             guard let self else { return ConversationStartingChoices() }
             let workspaceID = self.conversationTab(paneID)?.workspaceID ?? workspaceID
@@ -477,6 +483,18 @@ extension AppModel {
         }
     }
 
+    private var focusedConversation: ConversationViewModel? {
+        _ = stateVersion
+        guard let pane = store.selectedWorkspace.focusedTabGroup?.selectedTab.conversationSession else { return nil }
+        return conversations.model(for: pane.paneID)
+    }
+
+    var canBrowseConversationCommands: Bool { focusedConversation?.canBrowseCatalogue == true }
+
+    func browseConversationCommands() {
+        focusedConversation?.openCatalogueBrowser()
+    }
+
     // MARK: - Labels and state
 
     /// Keeps each conversation tab's saved label in step with the server's list.
@@ -603,10 +621,42 @@ extension AppModel {
             guard case .created(let summary) = first.event else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            conversations.use(try ScriptedConversationTransport(jsonl: data))
+            let transport = try ScriptedConversationTransport(jsonl: data)
+            conversations.use(transport)
             conversations.start()
             observeConversationSummaries()
             openExistingConversation(summary)
+            askFixtureQuestions(on: transport)
+        }
+    }
+
+    /// Two questions asked together, one with previews, for the question card's screenshots. The
+    /// scripted server already lists commands for the menu's.
+    private func askFixtureQuestions(on transport: ScriptedConversationTransport) {
+        let questions = [
+            ConversationPrompt(
+                prompt: "fixture-q1", turn: "fixture-turn", kind: .question, title: "How should a partial write be handled?",
+                options: [
+                    ConversationPromptOption(
+                        id: "loop", label: "Write until done", description: "Loop on the remainder",
+                        preview: "while !bytes.is_empty() {\n    let n = pty.write(bytes)?;\n    bytes = &bytes[n..];\n}"),
+                    ConversationPromptOption(
+                        id: "all", label: "Use write_all", description: "Let the standard library loop",
+                        preview: "pty.write_all(bytes)?;"),
+                ],
+                blocking: true, group: "fixture-group", index: 0, count: 2),
+            ConversationPrompt(
+                prompt: "fixture-q2", turn: "fixture-turn", kind: .question, title: "Add a regression test?",
+                options: [ConversationPromptOption(id: "yes", label: "Yes"), ConversationPromptOption(id: "no", label: "No")],
+                blocking: true, group: "fixture-group", index: 1, count: 2),
+        ]
+        Task {
+            do {
+                for question in questions { try await transport.append(.promptRequested(question)) }
+                try await transport.append(.stateChanged(ConversationState(kind: .waiting, waitingFor: .question)))
+            } catch {
+                errorDescription = error.localizedDescription
+            }
         }
     }
 }

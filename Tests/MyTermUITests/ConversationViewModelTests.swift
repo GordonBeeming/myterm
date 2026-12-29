@@ -1052,6 +1052,68 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertNil(request.starting)
     }
 
+    func testTheSettingsStartFoldedAndToggle() async throws {
+        let (model, _) = try await make()
+        XCTAssertFalse(model.isShowingSettings)
+        XCTAssertFalse(model.collapseSettings())
+        model.toggleSettings()
+        XCTAssertTrue(model.isShowingSettings)
+        XCTAssertTrue(model.collapseSettings())
+        XCTAssertFalse(model.isShowingSettings)
+        let (new, _) = try await make(conversation: nil)
+        XCTAssertFalse(new.isShowingSettings)
+    }
+
+    func testTheSummaryNamesEveryChoiceAndFollowsAPick() async throws {
+        let (model, _) = try await offering([.ask, .plan, .skip, .full])
+        XCTAssertEqual(model.settingsSummary.text, "\(model.agentName) · auto · m1 · ask")
+        await model.choose(.permissions, "full")
+        let summary = model.settingsSummary
+        XCTAssertEqual(summary.text, "\(model.agentName) · auto · m1 · full access")
+        XCTAssertTrue(summary.isFullAccess)
+        XCTAssertNil(summary.warning)
+        XCTAssertEqual(summary.accessibilityLabel,
+                       "Conversation settings: \(model.agentName), profile auto, m1, full access permissions")
+    }
+
+    func testTheSummaryLeavesOutWhatIsNotThere() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { _ in
+            ConversationOptionsResult(
+                agents: [], profiles: [], defaults: .init(agent: .claude, model: "m1", reasoning: "medium"),
+                models: [ConversationChoice(id: "m1", label: "Opus (1M)")], reasonings: ["medium"])
+        })
+        let model = await model(over: transport)
+        XCTAssertEqual(model.settingsSummary.text, "Claude · Opus (1M) · medium · ask")
+        XCTAssertNil(model.settingsSummary.profile)
+    }
+
+    func testAStartedConversationHasASummaryOfItsOwnChoices() async throws {
+        let (model, _) = try await make()
+        XCTAssertFalse(model.choicesAreOpen)
+        let summary = model.settingsSummary
+        XCTAssertTrue(summary.text.hasPrefix(model.agentName))
+        XCTAssertTrue(summary.text.hasSuffix(ConversationWording.permissionsName(model.currentPermissions)))
+        XCTAssertNil(summary.warning)
+    }
+
+    func testAFullAccessDefaultThatIsNotOfferedIsMarked() async throws {
+        let (model, _) = try await offering([.ask, .plan, .skip])
+        XCTAssertNil(model.settingsSummary.warning)
+        model.settingsDefaults = { _ in .init(permissions: .full) }
+        XCTAssertNotNil(model.settingsSummary.warning)
+        XCTAssertFalse(model.isShowingSettings)
+    }
+
+    func testAPickedProfileThatDisappearsIsMarked() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 },
+                                              options: { _ in Self.options(profile: "home") })
+        let model = await model(over: transport)
+        await model.choose(.profile, "home")
+        await transport.answerOptions(with: Self.options(profile: "work"))
+        await model.refreshOptions()
+        XCTAssertNotNil(model.settingsSummary.warning)
+    }
+
     private func offering(_ permissions: [ConversationPermissions]?) async throws
         -> (ConversationViewModel, RefusingTransport) {
         let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { _ in
@@ -1141,6 +1203,7 @@ final class ConversationViewModelTests: XCTestCase {
 /// answer for the choices itself.
 private actor RefusingTransport: ConversationTransport {
     nonisolated let events: AsyncStream<ConversationTransportEvent>
+    nonisolated let isRelayed = false
     private nonisolated let continuation: AsyncStream<ConversationTransportEvent>.Continuation
     private let scripted: ScriptedConversationTransport
     private let sendError: ConversationErrorCode

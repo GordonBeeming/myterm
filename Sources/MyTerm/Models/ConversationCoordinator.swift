@@ -190,6 +190,10 @@ final class ConversationCoordinator {
         }
     }
 
+    func setUnifiedSkillTrigger(_ isOn: Bool) {
+        for model in models.values { model.unifiedSkillTrigger = isOn }
+    }
+
     func model(for paneID: PaneID) -> ConversationViewModel? {
         models[paneID]
     }
@@ -226,6 +230,7 @@ final class ConversationCoordinator {
 
 /// For a build with no MyTerm server to talk to: it never connects.
 private struct UnavailableConversationTransport: ConversationTransport {
+    let isRelayed = false
     var events: AsyncStream<ConversationTransportEvent> {
         AsyncStream { $0.finish() }
     }

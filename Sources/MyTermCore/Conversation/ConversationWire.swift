@@ -8,9 +8,15 @@ public enum ConversationProtocol {
     public static let maximumHistoryLimit = 256
 }
 
+/// Optional abilities a server lists in its hello. An older server lists none.
+public enum ConversationFeature {
+    public static let catalogue = "catalogue"
+    public static let promptGroups = "promptGroups"
+}
+
 public enum ConversationRequestKind: UInt8, Sendable, CaseIterable {
     case hello = 24, list, watchList, create, subscribe, history, itemDetail, send, answer
-    case interrupt, setModel, setReasoning, archive, options, folders, unsubscribe, setPermissions
+    case interrupt, setModel, setReasoning, archive, options, folders, unsubscribe, setPermissions, catalogue
 }
 
 public enum ConversationReplyKind: UInt8, Sendable, CaseIterable {
@@ -564,6 +570,33 @@ public enum ConversationRequest {
         public var conversation: String
         public init(conversation: String) { self.conversation = conversation }
     }
+
+    /// Names either a started conversation, or the agent and folder a new one would use.
+    public struct Catalogue: ConversationRequestBody {
+        public static let kind = ConversationRequestKind.catalogue
+        public var conversation: String?
+        public var agent: ConversationAgent?
+        public var baseFolder: String?
+        public var project: String?
+        /// The profile a new conversation would start on, whose login may offer other things.
+        public var profile: String?
+        /// Skips what the server has cached.
+        public var refresh: Bool?
+
+        public init(conversation: String, refresh: Bool = false) {
+            self.conversation = conversation
+            self.refresh = refresh ? true : nil
+        }
+
+        public init(agent: ConversationAgent, baseFolder: String, project: String? = nil,
+                    profile: String? = nil, refresh: Bool = false) {
+            self.agent = agent
+            self.baseFolder = baseFolder
+            self.project = project
+            self.profile = profile
+            self.refresh = refresh ? true : nil
+        }
+    }
 }
 
 /// The choices a new conversation would start on from the client's settings alone.
@@ -591,10 +624,11 @@ public enum ConversationDecision: Codable, Hashable, Sendable {
     }
 
     case permission(Choice, message: String? = nil)
-    case question(choices: [String], text: String? = nil)
+    /// `notes` is keyed by option id and only covers chosen options.
+    case question(choices: [String], text: String? = nil, notes: [String: String]? = nil)
 
     private enum CodingKeys: String, CodingKey {
-        case choice, message, choices, text
+        case choice, message, choices, text, notes
     }
 
     public init(from decoder: Decoder) throws {
@@ -604,7 +638,8 @@ public enum ConversationDecision: Codable, Hashable, Sendable {
         } else {
             self = .question(
                 choices: try container.decode([String].self, forKey: .choices),
-                text: try container.decodeIfPresent(String.self, forKey: .text)
+                text: try container.decodeIfPresent(String.self, forKey: .text),
+                notes: try container.decodeIfPresent([String: String].self, forKey: .notes)
             )
         }
     }
@@ -615,9 +650,10 @@ public enum ConversationDecision: Codable, Hashable, Sendable {
         case .permission(let choice, let message):
             try container.encode(choice, forKey: .choice)
             try container.encodeIfPresent(message, forKey: .message)
-        case .question(let choices, let text):
+        case .question(let choices, let text, let notes):
             try container.encode(choices, forKey: .choices)
             try container.encodeIfPresent(text, forKey: .text)
+            if let notes, !notes.isEmpty { try container.encode(notes, forKey: .notes) }
         }
     }
 }
@@ -628,11 +664,31 @@ public struct ConversationHelloReply: Codable, Sendable {
     public var id: String
     public var `protocol`: Int
     public var agents: [ConversationAgentInfo]
+    public var features: [String]
+    /// What the relay route in between says it carries. A direct connection has no route.
+    public var routeFeatures: [String]?
 
-    public init(id: String, protocol version: Int, agents: [ConversationAgentInfo]) {
+    public init(id: String, protocol version: Int, agents: [ConversationAgentInfo], features: [String] = [],
+                routeFeatures: [String]? = nil) {
         self.id = id
         self.protocol = version
         self.agents = agents
+        self.features = features
+        self.routeFeatures = routeFeatures
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, `protocol`, agents, features, routeFeatures
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decode(String.self, forKey: .id),
+            protocol: try container.decode(Int.self, forKey: .protocol),
+            agents: try container.decode([ConversationAgentInfo].self, forKey: .agents),
+            features: try container.decodeIfPresent([String].self, forKey: .features) ?? [],
+            routeFeatures: try container.decodeIfPresent([String].self, forKey: .routeFeatures))
     }
 }
 

@@ -67,6 +67,7 @@ These commands apply only when the focused pane's selected tab is a browser. The
 | Focus pane left / right | <kbd>⌥⌘←</kbd> / <kbd>⌥⌘→</kbd> |
 | Focus pane up / down | <kbd>⌥⌘↑</kbd> / <kbd>⌥⌘↓</kbd> |
 | Move selected tab to previous / next pane | <kbd>⇧⌥⌘←</kbd> / <kbd>⇧⌥⌘→</kbd> |
+| Browse commands and skills (conversation panes) | <kbd>⌘/</kbd> |
 
 **Move Tab to New Pane on Left / Right / Above / Below** are in the Pane menu and the tab's context menu. They intentionally have no shortcut.
 

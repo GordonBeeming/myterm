@@ -203,3 +203,15 @@ Turn on **Use conversations (beta)** in Settings, under Conversations. MyTerm st
 Under **Conversations** you can also choose the agent for new conversations and each agent's model, reasoning and permissions, for everything, a folder or one workspace. A session setup script, if set there, runs on the server before a conversation's first message. Whether a new workspace or a new pane starts as a terminal, a browser or a conversation is under **General**, in the Workspaces card.
 
 A paired Companion does not show the Mac's conversation tabs. For a server it connects to directly, it lists that server's conversations under **Conversations**, once they have been turned on here.
+
+### Commands and skills
+
+Type `/` in a Claude Code conversation, or `$` in a Codex one, to see what the agent has loaded for that folder. Keep typing to filter. <kbd>↑</kbd> and <kbd>↓</kbd> move, <kbd>Return</kbd> or <kbd>Tab</kbd> inserts the name, and <kbd>Esc</kbd> closes the list and leaves your text alone. The selected entry shows its full description, its arguments and where it comes from. Anything you type is still sent as written, whether or not it matches.
+
+**Browse** in the composer, or <kbd>⌘/</kbd> on the Mac, opens the whole list with a search field and filters by kind and source. On iPhone, the info button on a row opens its detail.
+
+Codex keeps its own `/` commands to its terminal interface, so a Codex conversation lists skills only.
+
+### Questions from the agent
+
+When an agent asks several questions at once they arrive as one card with a step for each. Pick an option, add a note to it if you want the agent to read one, or type your own answer. Nothing is sent until you answer the last step. A preview appears beside the options when the agent supplied one, which only Claude Code does. The card shows on every device attached to the conversation, and the first answer wins.

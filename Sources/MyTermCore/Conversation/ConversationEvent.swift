@@ -241,11 +241,14 @@ public struct ConversationPromptOption: Codable, Hashable, Sendable, Identifiabl
     public var id: String
     public var label: String
     public var description: String?
+    /// What choosing this would look like, when the agent offers it.
+    public var preview: String?
 
-    public init(id: String, label: String, description: String? = nil) {
+    public init(id: String, label: String, description: String? = nil, preview: String? = nil) {
         self.id = id
         self.label = label
         self.description = description
+        self.preview = preview
     }
 }
 
@@ -259,9 +262,14 @@ public struct ConversationPrompt: Codable, Hashable, Sendable {
     public var options: [ConversationPromptOption]
     public var multi: Bool?
     public var blocking: Bool
+    /// Shared by every question the agent asked in one go, with this one's place among them.
+    public var group: String?
+    public var index: Int?
+    public var count: Int?
 
     public init(prompt: String, turn: String, kind: ConversationPromptKind, title: String, detail: String? = nil,
-                command: String? = nil, options: [ConversationPromptOption], multi: Bool? = nil, blocking: Bool) {
+                command: String? = nil, options: [ConversationPromptOption], multi: Bool? = nil, blocking: Bool,
+                group: String? = nil, index: Int? = nil, count: Int? = nil) {
         self.prompt = prompt
         self.turn = turn
         self.kind = kind
@@ -271,6 +279,9 @@ public struct ConversationPrompt: Codable, Hashable, Sendable {
         self.options = options
         self.multi = multi
         self.blocking = blocking
+        self.group = group
+        self.index = index
+        self.count = count
     }
 }
 

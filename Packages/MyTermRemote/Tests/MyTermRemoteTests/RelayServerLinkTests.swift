@@ -277,6 +277,37 @@ func conversationRequestsOutsideTheirRangeAreRefused() async throws {
     await link.close()
 }
 
+@Test
+func theCatalogueRequestCrossesTheRelay() async throws {
+    let server = FakeServer()
+    let link = RelayServerLink(open: server.opener)
+    let log = follow(link)
+    await link.startConversations()
+    try await eventually { await log.connects == 1 }
+
+    try await link.sendConversation(RelayConversationFrame(kind: 41, payload: Data("{}".utf8)))
+
+    #expect(try server.streams.first?.requestKinds() == [41])
+    await link.close()
+}
+
+@Test
+func aReplyInPartsArrivesWholeAndInOrder() async throws {
+    let server = FakeServer()
+    let link = RelayServerLink(open: server.opener)
+    await link.startConversations()
+    try await eventually { server.streams.count == 1 }
+    let parts = (0..<3).map { Data(repeating: UInt8($0), count: 40_000) }
+    for part in parts { server.streams[0].reply(0xA4, part) }
+
+    var received: [Data] = []
+    while received.count < parts.count, let event = await link.conversationQueue.next() {
+        if case .frame(let frame) = event, frame.kind == 0xA4 { received.append(frame.payload) }
+    }
+    #expect(received == parts)
+    await link.close()
+}
+
 private let hello = RelayConversationFrame(kind: 24, payload: Data("{}".utf8))
 
 private final class TestClock: Sendable {

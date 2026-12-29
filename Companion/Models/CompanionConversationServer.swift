@@ -56,6 +56,8 @@ final class ConversationDrafts {
 @Observable
 final class CompanionConversationServer {
     static let settingKey = "usesConversations"
+    /// This device's own choice; the Mac's is not synced here.
+    static let unifiedSkillTriggerKey = "usesUnifiedSkillTrigger"
     static let needsUpdateMessage = "This server needs updating"
 
     enum Availability: Equatable {
@@ -89,6 +91,7 @@ final class CompanionConversationServer {
     /// The one new conversation being written, kept until it is sent or its text is cleared.
     @ObservationIgnored private var newConversation: (route: ConversationRoute, model: ConversationViewModel)?
     @ObservationIgnored private let drafts: ConversationDrafts
+    @ObservationIgnored private var settingChanges: Task<Void, Never>?
     private var listState = ListStatus.connecting
     @ObservationIgnored private var preparation: Task<Void, Never>?
     @ObservationIgnored private var closed = false
@@ -99,6 +102,29 @@ final class CompanionConversationServer {
         self.drafts = drafts
         self.serverID = serverID
         self.name = name
+        let changes = NotificationCenter.default.notifications(named: UserDefaults.didChangeNotification)
+            .map { _ in () }
+        settingChanges = Task { [weak self] in
+            for await _ in changes {
+                self?.applySettings()
+            }
+        }
+    }
+
+    deinit {
+        settingChanges?.cancel()
+    }
+
+    private static var usesUnifiedSkillTrigger: Bool {
+        UserDefaults.standard.bool(forKey: unifiedSkillTriggerKey)
+    }
+
+    /// Settings can change while conversations are open, so they are pushed to the ones kept.
+    private func applySettings() {
+        let unified = Self.usesUnifiedSkillTrigger
+        for model in models.values where model.unifiedSkillTrigger != unified {
+            model.unifiedSkillTrigger = unified
+        }
     }
 
     static var clientInfo: ConversationClientInfo {
@@ -282,6 +308,7 @@ final class CompanionConversationServer {
             models[created.id] = model
         }
         model.draft = saved?.text ?? ""
+        model.unifiedSkillTrigger = Self.usesUnifiedSkillTrigger
         models[route.id] = model
         if isNew {
             let replaced = newConversation
@@ -340,7 +367,7 @@ final class CompanionConversationServer {
             }
             return
         }
-        guard model.draft.isEmpty else { return }
+        guard model.draft.isEmpty, !holdsUnsentAnswers(model) else { return }
         if newConversation?.model === model { newConversation = nil }
         models = models.filter { $0.value !== model }
         guard let conversation = model.conversationID, let session else { return }
@@ -348,6 +375,15 @@ final class CompanionConversationServer {
             // Opened again in the meantime, it stays followed.
             guard !models.values.contains(where: { $0.conversationID == conversation }) else { return }
             await session.close(conversation)
+        }
+    }
+
+    /// Choices, words or notes for a question that is still waiting and has not been sent.
+    private func holdsUnsentAnswers(_ model: ConversationViewModel) -> Bool {
+        model.entries.contains {
+            guard case .prompt(let entry) = $0, entry.isOpen else { return false }
+            return model.hasAnswer(entry.request)
+                || model.promptNotes[entry.request.prompt]?.values.contains { !$0.isEmpty } == true
         }
     }
 
@@ -396,6 +432,7 @@ final class CompanionConversationServer {
 
     func close() async {
         closed = true
+        settingChanges?.cancel()
         finishPickingFolder(nil)
         preparation?.cancel()
         await preparation?.value

@@ -67,6 +67,8 @@ enum MyTermCommandShortcuts {
     // Pane
     static let togglePaneFullScreen = KeyChord(key: "\r", modifiers: [.command, .shift])
     static let splitRight = KeyChord(key: "d", modifiers: [.command])
+    /// Not reserved below: only a conversation pane takes it, and a terminal or page keeps it.
+    static let browseCommands = KeyChord(key: "/", modifiers: [.command])
     static let splitBelow = KeyChord(key: "d", modifiers: [.command, .shift])
     static let closeFocusedPaneOrTab = KeyChord(key: "w", modifiers: [.command])
     static let focusPaneLeft = KeyChord(key: KeyChord.leftArrow, modifiers: [.command, .option])
@@ -271,6 +273,10 @@ struct MyTermCommands: Commands {
                 startup.model?.toggleFocusedPaneFullScreen()
             }
                 .shortcut(MyTermCommandShortcuts.togglePaneFullScreen)
+            Divider()
+            Button("Browse Commands and Skills") { startup.model?.browseConversationCommands() }
+                .shortcut(MyTermCommandShortcuts.browseCommands)
+                .disabled(startup.model?.canBrowseConversationCommands != true)
             Divider()
             Button("Split Right") { startup.model?.splitFocusedTerminal(orientation: .horizontal) }
                 .shortcut(MyTermCommandShortcuts.splitRight)

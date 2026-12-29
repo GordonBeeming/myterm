@@ -141,7 +141,47 @@ public final class ConversationViewModel {
     @ObservationIgnored private let openURLAction: @MainActor (URL, Bool) -> Void
     @ObservationIgnored private let pickFolderElsewhereAction: @MainActor () async -> String?
 
-    public var draft = ""
+    /// The person's setting: "/" also reaches the skills of an agent that names them another way.
+    public var unifiedSkillTrigger = false
+    /// A message waiting for the skill list it has to be translated with.
+    public internal(set) var heldMessage: String?
+    @ObservationIgnored var sendsHeldAsTyped = false
+
+    public var draft = "" {
+        didSet { if draft != oldValue { composerTextMoved() } }
+    }
+    /// Where the composer's cursor is, in UTF-16 units. Nil, from a field that cannot say, is the end.
+    public var caret: Int? {
+        didSet { if caret != oldValue { composerCaretMoved() } }
+    }
+    /// The cursor position the composer has to move to, after something was inserted.
+    public internal(set) var caretRequest: ConversationCaretRequest?
+
+    // The catalogue of commands and skills; see ConversationViewModel+Catalogue.
+    var catalogue: ConversationCatalogue?
+    var catalogueOwner: ConversationCatalogueKey?
+    var catalogueFailure: String?
+    @ObservationIgnored var loadingCatalogue: ConversationCatalogueKey?
+    @ObservationIgnored var catalogueBackoff: Duration = .milliseconds(500)
+    var dismissedToken: Int?
+    public internal(set) var suggestionIndex = 0
+    public var isShowingCatalogueBrowser = false
+    public var catalogueSearch = "" {
+        didSet { browserSelection = nil }
+    }
+    public var catalogueKind: ConversationCatalogueEntryKind? {
+        didSet { browserSelection = nil }
+    }
+    public var catalogueSource: ConversationSourceFilter? {
+        didSet { browserSelection = nil }
+    }
+    public var browserSelection: String?
+
+    // Questions asked together; see ConversationViewModel+Questions.
+    var questionSteps: [String: Int] = [:]
+    var lastChosenOptions: [String: String] = [:]
+    /// What the person wants the agent to know about an option, by prompt and option.
+    public var promptNotes: [String: [String: String]] = [:]
     public private(set) var picks: ConversationPicks
     public private(set) var options: ConversationOptionsResult?
     public private(set) var optionsError: String?
@@ -158,6 +198,8 @@ public final class ConversationViewModel {
     public private(set) var rawItems: Set<String> = []
     public private(set) var expandedDetails: Set<String> = []
     public private(set) var isPinnedToBottom = true
+    /// Whether the pickers are unfolded under the message box; kept for this pane's lifetime only.
+    public var isShowingSettings = false
     public var isShowingArtifacts = false
     public var isShowingProjectPicker = false
     public private(set) var folders: ConversationFoldersResult?
@@ -511,13 +553,25 @@ public final class ConversationViewModel {
         draft = ""
         actionError = nil
         isPinnedToBottom = true
+        // Where this message is going is settled now: waiting for the skill list takes a while,
+        // and what is translated for one agent and folder must not be created in another.
+        let target = conversationID
+        let creation = target == nil || isFirst && createdPicks != picks ? creationRequest() : nil
+        let chosen = picks
+        // A refusal gives back what was typed, not this.
+        let outgoing = await translated(text)
+        guard conversationID == target else {
+            isSending = false
+            restoreDraft(text)
+            return
+        }
         var replaced: String?
         let conversation: String
-        if let conversationID, !isFirst || createdPicks == picks {
-            conversation = conversationID
+        if let target, creation == nil {
+            conversation = target
         } else {
-            replaced = conversationID
-            guard let created = await create() else {
+            replaced = target
+            guard let creation, let created = await create(creation, from: chosen) else {
                 isSending = false
                 restoreDraft(text)
                 return
@@ -526,7 +580,7 @@ public final class ConversationViewModel {
         }
         let request = UUID().uuidString
         do {
-            try await session.send(text, to: conversation, id: request)
+            try await session.send(outgoing, to: conversation, id: request)
             firstSendWasRefused = false
             createdPicks = nil
         } catch {
@@ -568,6 +622,7 @@ public final class ConversationViewModel {
     }
 
     private func restoreDraft(_ text: String) {
+        caret = nil
         draft = draft.isEmpty ? text : "\(text)\n\(draft)"
     }
 
@@ -576,12 +631,9 @@ public final class ConversationViewModel {
         restoreDraft(text)
     }
 
-    private func create() async -> String? {
-        isCreating = true
-        defer { isCreating = false }
-        let chosen = picks
+    private func creationRequest() -> ConversationRequest.Create {
         let starting = startingChoices
-        let request = ConversationRequest.Create(
+        return ConversationRequest.Create(
             agent: agent,
             baseFolder: baseFolder,
             folder: picks.project ?? baseFolder,
@@ -590,6 +642,11 @@ public final class ConversationViewModel {
             permissions: starting.permissions,
             profile: starting.profile,
             worktree: usesWorktree)
+    }
+
+    private func create(_ request: ConversationRequest.Create, from chosen: ConversationPicks) async -> String? {
+        isCreating = true
+        defer { isCreating = false }
         do {
             let summary = try await session.create(request, id: createRequestID)
             conversationID = summary.id
@@ -630,6 +687,7 @@ public final class ConversationViewModel {
             selection = [option]
         }
         selectedOptions[prompt.prompt] = selection
+        lastChosenOptions[prompt.prompt] = option
     }
 
     public func canAnswer(_ prompt: ConversationPrompt) -> Bool {
@@ -646,7 +704,12 @@ public final class ConversationViewModel {
         let selection = selectedOptions[prompt.prompt] ?? []
         let choices = prompt.options.map(\.id).filter(selection.contains)
         let text = trimmedText(prompt)
-        await answer(prompt, decision: .question(choices: choices, text: text.isEmpty ? nil : text))
+        guard !hasNoteProblem(prompt) else { return }
+        let written = (canSendNotes ? promptNotes[prompt.prompt] ?? [:] : [:])
+            .mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { choices.contains($0.key) && !$0.value.isEmpty }
+        await answer(prompt, decision: .question(
+            choices: choices, text: text.isEmpty ? nil : text, notes: written.isEmpty ? nil : written))
     }
 
     public func answer(_ prompt: ConversationPrompt, decision: ConversationDecision) async {
@@ -669,9 +732,9 @@ public final class ConversationViewModel {
         var chips: [ConversationChip] = []
         let options = matchingOptions
         let isOpen = choicesAreOpen
-        let profileID = isOpen ? startingChoices.profile : summary?.profile
+        let profileID = currentProfile
         let profiles = options?.profiles ?? []
-        let profileLabel = profileID.map { id in profiles.first { $0.id == id }?.label ?? id }
+        let profileLabel = self.profileLabel
         if isOpen {
             let agents = self.options?.agents ?? []
             chips.append(ConversationChip(
@@ -715,8 +778,17 @@ public final class ConversationViewModel {
         return chips
     }
 
+    var currentProfile: String? {
+        choicesAreOpen ? startingChoices.profile : summary?.profile
+    }
+
+    var profileLabel: String? {
+        let profiles = matchingOptions?.profiles ?? []
+        return currentProfile.map { id in profiles.first { $0.id == id }?.label ?? id }
+    }
+
     /// The levels the server offers for these choices, the one with no sandbox last.
-    private var offeredPermissions: [ConversationPermissions] {
+    var offeredPermissions: [ConversationPermissions] {
         let offered = matchingOptions?.offeredPermissions ?? [.ask, .plan, .skip]
         return offered.filter { $0 != .full } + offered.filter { $0 == .full }
     }
@@ -795,7 +867,7 @@ public final class ConversationViewModel {
 
     private func updatePicks(_ change: (inout ConversationPicks) -> Void) {
         // The conversation being created is made from the choices as they were when it was asked for.
-        guard !isCreating else { return }
+        guard !isCreating, heldMessage == nil else { return }
         change(&picks)
         // A repeated create with the old id would return the conversation made from the old choices.
         createRequestID = UUID().uuidString
@@ -815,7 +887,7 @@ public final class ConversationViewModel {
 
     /// `options` as far as it applies to what is chosen now. The server may answer with another
     /// agent's catalogs, which must not be offered or defaulted to for this one.
-    private var matchingOptions: ConversationOptionsResult? {
+    var matchingOptions: ConversationOptionsResult? {
         let key = optionsKey
         guard var result = options, loadedOptionsKey == key else { return nil }
         if let agent = key.agent, result.defaults.agent != agent {
