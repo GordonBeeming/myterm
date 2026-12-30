@@ -1225,6 +1225,215 @@ final class ConversationViewModelTests: XCTestCase {
         assertStarts(model, "c3", "low", .ask)
     }
 
+    // MARK: What a project remembers
+
+    private final class Memory {
+        var sets: [String: ConversationPicks] = [:]
+        var used: [(folder: String, picks: ConversationPicks)] = []
+    }
+
+    private let myTerm = "/tmp/projects/myterm", pokemon = "/tmp/projects/pokemon", finance = "/tmp/projects/finance"
+
+    /// Claude is the host's agent for a folder nothing was used in, and a setup script makes worktrees.
+    private func remembering(
+        _ sets: [String: ConversationPicks], over given: RefusingTransport? = nil
+    ) async throws -> (ConversationViewModel, Memory, RefusingTransport) {
+        let transport = try given ?? RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 },
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let memory = Memory()
+        memory.sets = sets
+        let model = ConversationViewModel(
+            session: ConversationSession(transport: transport, client: .init(name: "Test Mac", kind: .mac)),
+            baseFolder: "/tmp/projects",
+            rememberedChoices: { memory.sets[$0] ?? ConversationPicks(agent: .claude) },
+            openURL: { _, _ in }, pickFolderElsewhere: { nil })
+        model.usesSetupScript = { true }
+        model.onChoicesUsed = { memory.used.append(($0, $1)) }
+        await model.activate()
+        return (model, memory, transport)
+    }
+
+    func testAChangeStaysAndTheRestFollowsTheProject() async throws {
+        let (model, _, _) = try await remembering([
+            myTerm: .init(agent: .claude, model: "c2", worktree: true),
+            pokemon: .init(agent: .claude, worktree: false),
+        ])
+        await model.choose(.agent, "codex")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.agent, .codex)
+        XCTAssertNil(model.picks.model, "c2 was used with Claude")
+        XCTAssertTrue(model.usesWorktree)
+        await pick(pokemon, in: model)
+        XCTAssertEqual(model.agent, .codex)
+        XCTAssertFalse(model.usesWorktree)
+    }
+
+    func testEachProjectBringsItsOwnSet() async throws {
+        let (model, _, transport) = try await remembering([
+            myTerm: .init(agent: .codex, profile: "home", model: "x2", reasoning: "high", permissions: .plan, worktree: true),
+            finance: .init(agent: .claude, model: "c3", worktree: false),
+        ])
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .codex, profile: "home", model: "x2", reasoning: "high",
+                                          permissions: .plan, project: myTerm, worktree: true))
+        await pick(finance, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .claude, model: "c3", project: finance, worktree: false))
+        model.draft = "Start"
+        await model.send()
+        let body = try await transport.lastCreate()
+        XCTAssertEqual(body.agent, .claude)
+        XCTAssertEqual(body.model, "c3")
+        XCTAssertEqual(body.folder, finance)
+        XCTAssertNotEqual(body.worktree, true)
+    }
+
+    func testAProjectNeverUsedStartsFromTheHostsDefaults() async throws {
+        let (model, _, _) = try await remembering([
+            myTerm: .init(agent: .codex, model: "x2", permissions: .skip, worktree: true),
+        ])
+        await pick(myTerm, in: model)
+        await pick(pokemon, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .claude, project: pokemon))
+    }
+
+    func testAChangedModelKeepsItsAgent() async throws {
+        let (model, _, _) = try await remembering([myTerm: .init(agent: .codex, model: "x2", worktree: true)])
+        await model.choose(.model, "c1")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .claude, model: "c1", project: myTerm, worktree: true))
+    }
+
+    func testAutoHoldsNothingInAnotherProjectButAProjectsOwnIsRemembered() async throws {
+        let (model, _, _) = try await remembering([myTerm: .init(agent: .codex, permissions: .skip)])
+        await model.choose(.permissions, "skip")
+        await pick(pokemon, in: model)
+        XCTAssertNil(model.picks.permissions)
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.agent, .codex)
+        XCTAssertEqual(model.currentPermissions, .skip)
+    }
+
+    func testAProfileTheProjectDoesNotOfferGivesWayToItsOwn() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { project in
+            Self.options(profile: project == nil ? "home" : "work")
+        })
+        let (model, _, _) = try await remembering(
+            ["/tmp/projects": .init(agent: .scripted), myTerm: .init(agent: .scripted, profile: "work")], over: transport)
+        await model.choose(.profile, "home")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks.profile, "work")
+    }
+
+    func testAModelTheProjectDoesNotOfferGivesTheAgentBack() async throws {
+        let project = myTerm
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, optionsForBoth: { agent, folder in
+            var result = Self.options(for: agent ?? .claude, scripted: false)
+            if folder == project, agent == .claude {
+                result.models.removeAll { $0.id == "c1" }
+                result.profiles.removeAll { $0.id == "home" }
+            }
+            return result
+        })
+        let (model, _, _) = try await remembering([myTerm: .init(agent: .codex, model: "x2")], over: transport)
+        await model.choose(.model, "c1")
+        await model.choose(.profile, "home")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .codex, profile: "home", model: "x2", project: myTerm))
+        XCTAssertEqual(model.chips.first { $0.kind == .model }?.choices.map(\.id), ["x1", "x2", "x3"])
+        model.draft = "Start"
+        XCTAssertTrue(model.canSend)
+    }
+
+    func testRememberedFullAccessTheServerWithdrewStartsOnAutoAndSaysSo() async throws {
+        let (model, _, transport) = try await remembering([myTerm: .init(agent: .claude, permissions: .full)])
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.currentPermissions, .skip)
+        XCTAssertNotNil(model.settingsSummary.warning)
+        model.draft = "Start"
+        await model.send()
+        let body = try await transport.lastCreate()
+        XCTAssertEqual(body.permissions, .skip)
+    }
+
+    func testWithNothingRememberedAModelDoesNotPickAnAgent() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 },
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let model = await model(over: transport)
+        await model.choose(.model, "c1")
+        await pick(myTerm, in: model)
+        XCTAssertNil(model.picks.agent)
+        let asked = try await transport.lastOptions()
+        XCTAssertNil(asked.agent)
+    }
+
+    func testARememberedModelNoLongerOfferedStaysGone() async throws {
+        let (model, _, _) = try await remembering(["/tmp/projects": .init(agent: .claude, model: "gone")])
+        XCTAssertNil(model.picks.model)
+        model.setWorktree(true)
+        XCTAssertNil(model.picks.model)
+    }
+
+    func testGoingStraightBackToAProjectWaitsForItsNewAnswer() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 },
+                                              options: { _ in Self.options(profile: "home") })
+        let (model, _, _) = try await remembering(
+            ["/tmp/projects": .init(agent: .scripted, profile: "home"), myTerm: .init(agent: .scripted)], over: transport)
+        XCTAssertEqual(model.picks.profile, "home")
+        await transport.holdNextOptions(answeringWith: Self.options(profile: "work"))
+        await model.showProjectPicker()
+        await model.choose(.folder(path: myTerm, name: "", isRepository: false, branch: nil))
+        model.closeProjectPicker()
+        await model.showProjectPicker()
+        await model.choose(.workspace)
+        let reload = model.closeProjectPicker()
+        model.draft = "Start"
+        XCTAssertFalse(model.canSend)
+        await reload?.value
+        XCTAssertTrue(model.canSend)
+        XCTAssertNil(model.picks.profile, "the project has stopped offering it")
+    }
+
+    func testSwitchingAgentAwayAndBackFindsTheProjectsSet() async throws {
+        let (model, memory, _) = try await remembering([
+            "/tmp/projects": .init(agent: .claude, model: "c2", reasoning: "high", worktree: true),
+        ])
+        await model.choose(.agent, "codex")
+        XCTAssertNil(model.picks.model)
+        // Another pane starting a conversation here must not move this one.
+        memory.sets["/tmp/projects"] = .init(agent: .claude, model: "c3", worktree: false)
+        await model.choose(.agent, "claude")
+        XCTAssertEqual(model.picks.model, "c2")
+        XCTAssertEqual(model.picks.reasoning, "high")
+        XCTAssertTrue(model.usesWorktree)
+    }
+
+    func testARefusedFirstMessageLeavesNothingToRemember() async throws {
+        let (model, memory, _) = try await remembering([:])
+        model.draft = "Start"
+        await model.send()
+        XCTAssertTrue(model.choicesAreOpen)
+        XCTAssertTrue(memory.used.isEmpty)
+    }
+
+    func testAFirstMessageWithNoClearAnswerIsRememberedOnce() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, sendError: .internalError,
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering([:], over: transport)
+        await pick(pokemon, in: model)
+        await model.choose(.model, "c3")
+        model.setWorktree(false)
+        model.draft = "Start"
+        await model.send()
+        model.draft = "More"
+        await model.send()
+        XCTAssertEqual(memory.used.map(\.folder), [pokemon])
+        XCTAssertEqual(memory.used.first?.picks,
+                       .init(agent: .claude, model: "c3", project: pokemon, worktree: false))
+    }
+
     private func profileModel(scriptProfile: String?) async throws -> (ConversationViewModel, RefusingTransport) {
         let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { _ in
             ConversationOptionsResult(
@@ -1536,6 +1745,7 @@ private actor RefusingTransport: ConversationTransport {
     private let sendError: ConversationErrorCode
     private let options: (@Sendable (_ project: String?) -> ConversationOptionsResult)?
     private let optionsForAgent: (@Sendable (ConversationAgent?) -> ConversationOptionsResult)?
+    private let optionsForBoth: (@Sendable (ConversationAgent?, String?) -> ConversationOptionsResult)?
     private var kinds: [UInt8] = []
     private var created: [Data] = []
     private var asked: [Data] = []
@@ -1552,10 +1762,12 @@ private actor RefusingTransport: ConversationTransport {
     init(log: [ConversationSequencedEvent], sendError: ConversationErrorCode = .invalid,
          options: (@Sendable (String?) -> ConversationOptionsResult)? = nil, list: [ConversationSummary]? = nil,
          optionsForAgent: (@Sendable (ConversationAgent?) -> ConversationOptionsResult)? = nil,
+         optionsForBoth: (@Sendable (ConversationAgent?, String?) -> ConversationOptionsResult)? = nil,
          folders: (@Sendable (String) -> [String]?)? = nil) {
         self.folders = folders
         self.list = list
         self.optionsForAgent = optionsForAgent
+        self.optionsForBoth = optionsForBoth
         (events, continuation) = AsyncStream.makeStream(of: ConversationTransportEvent.self)
         scripted = ScriptedConversationTransport(events: log)
         self.sendError = sendError
@@ -1655,7 +1867,8 @@ private actor RefusingTransport: ConversationTransport {
         case .options:
             self.asked.append(frame.payload)
             let asked = try JSONDecoder().decode(ConversationRequest.Options.self, from: frame.payload)
-            guard let result = nextOptions ?? optionsForAgent?(asked.agent) ?? options?(asked.project) else {
+            guard let result = nextOptions ?? optionsForBoth?(asked.agent, asked.project)
+                ?? optionsForAgent?(asked.agent) ?? options?(asked.project) else {
                 try await scripted.send(frame)
                 return
             }

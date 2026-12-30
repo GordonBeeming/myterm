@@ -633,6 +633,147 @@ final class ConversationAppModelTests: XCTestCase {
         XCTAssertEqual(mailed.map(\.absoluteString), ["mailto:someone@example.com"])
     }
 
+    // MARK: What a project remembers
+
+    /// A model whose settings and scripted server both differ from what the tests pick.
+    private func rememberingModel(_ transport: ScriptedConversationTransport) async throws -> AppModel {
+        server.next = transport
+        let model = try makeModel()
+        await model.setUsesConversations(true)
+        model.setConversationSetupScript("/tmp/setup.sh")
+        model.updateGlobalSettings { $0.defaultConversationAgent = .scripted }
+        return model
+    }
+
+    /// A new conversation tab on `folder`.
+    private func newConversation(in model: AppModel, on folder: String) async throws -> ConversationViewModel {
+        model.createConversationTab()
+        let pane = try XCTUnwrap(model.store.selectedWorkspace.selectedTab?.conversationSession)
+        let viewModel = model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID)
+        await viewModel.activate()
+        await viewModel.showProjectPicker()
+        await viewModel.choose(.folder(path: folder, name: "", isRepository: true, branch: nil))
+        await viewModel.closeProjectPicker()?.value
+        return viewModel
+    }
+
+    private func start(_ viewModel: ConversationViewModel, on transport: ScriptedConversationTransport)
+        async throws -> ConversationRequest.Create {
+        viewModel.draft = "hello"
+        try await waitUntil { viewModel.canSend }
+        await viewModel.send()
+        XCTAssertNil(viewModel.actionError)
+        let frame = try await XCTUnwrapAsync(await transport.requests(of: .create).last)
+        return try JSONDecoder().decode(ConversationRequest.Create.self, from: frame.payload)
+    }
+
+    func testEachProjectStartsWithWhatWasLastUsedThereAfterARelaunch() async throws {
+        let app = directory.appendingPathComponent("app").path, money = directory.appendingPathComponent("money").path
+        let transport = try fixtureTransport()
+        let first = try await rememberingModel(transport)
+
+        var viewModel = try await newConversation(in: first, on: app)
+        viewModel.setWorktree(true)
+        _ = try await start(viewModel, on: transport)
+
+        viewModel = try await newConversation(in: first, on: money)
+        await viewModel.choose(.model, "script-2")
+        viewModel.setWorktree(false)
+        _ = try await start(viewModel, on: transport)
+
+        // The latest use of a project replaces the one before it, in every field.
+        viewModel = try await newConversation(in: first, on: app)
+        await viewModel.choose(.profile, "auto")
+        await viewModel.choose(.model, "script-2")
+        await viewModel.choose(.reasoning, "low")
+        await viewModel.choose(.permissions, "plan")
+        viewModel.setWorktree(false)
+        _ = try await start(viewModel, on: transport)
+        try first.store.flush()
+
+        let again = try fixtureTransport()
+        let second = try await rememberingModel(again)
+        second.updateGlobalSettings {
+            $0.defaultConversationAgent = .codex
+            $0[conversation: .permissions, agent: .scripted] = "plan"
+        }
+        let inApp = try await start(try await newConversation(in: second, on: app), on: again)
+        XCTAssertEqual(inApp.agent, .scripted)
+        XCTAssertEqual(inApp.folder, app)
+        XCTAssertEqual(inApp.profile, "auto")
+        XCTAssertEqual(inApp.model, "script-2")
+        XCTAssertEqual(inApp.reasoning, "low")
+        XCTAssertEqual(inApp.permissions, .plan)
+        XCTAssertNotEqual(inApp.worktree, true)
+
+        // The folder's set, not the workspace's.
+        second.createWorkspace()
+        let inMoney = try await start(try await newConversation(in: second, on: money), on: again)
+        XCTAssertEqual(inMoney.model, "script-2")
+        XCTAssertEqual(inMoney.reasoning, "high", "never picked, so still the server's")
+        XCTAssertEqual(inMoney.permissions, .ask)
+    }
+
+    func testANewTabOpensOnTheLastProjectWithItsAgent() async throws {
+        let transport = try fixtureTransport()
+        let model = try await rememberingModel(transport)
+        let viewModel = try await newConversation(in: model, on: "/tmp/projects/app")
+        viewModel.setWorktree(true)
+        _ = try await start(viewModel, on: transport)
+        model.updateGlobalSettings { $0.defaultConversationAgent = .codex }
+
+        model.createConversationTab()
+        let pane = try XCTUnwrap(model.store.selectedWorkspace.selectedTab?.conversationSession)
+        XCTAssertEqual(pane.agent, .scripted)
+        let opened = model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID)
+        XCTAssertEqual(opened.picks, ConversationPicks(agent: .scripted, project: "/tmp/projects/app", worktree: true))
+    }
+
+    func testAnUnusedPickIsNotRememberedAndARelaunchedTabMatchesItsProject() async throws {
+        let first = try await rememberingModel(try fixtureTransport())
+        let viewModel = try await newConversation(in: first, on: "/tmp/projects/app")
+        await viewModel.choose(.agent, "codex")
+        XCTAssertNil(first.conversations.memory.choices(forFolder: "/tmp/projects/app"))
+        try first.store.flush()
+
+        let second = try await rememberingModel(try fixtureTransport())
+        let pane = try XCTUnwrap(conversationTabs(second).first?.conversationSession)
+        XCTAssertEqual(pane.agent, .codex)
+        let restored = second.conversationViewModel(for: pane, workspaceID: second.store.selectedWorkspaceID)
+        XCTAssertEqual(restored.picks, ConversationPicks(agent: .scripted, project: "/tmp/projects/app"))
+        try await waitUntil { self.conversationTabs(second).first?.conversationSession?.agent == .scripted }
+    }
+
+    func testOneFolderHasOneSetHoweverItsPathIsWritten() throws {
+        let store = ConversationMemoryStore(url: directory.appendingPathComponent("memory/conversation-picks.json"))
+        let real = directory.appendingPathComponent("real"), link = directory.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        try store.saveChoices(ConversationPicks(agent: .claude, project: real.path, worktree: false), forFolder: link.path + "/")
+
+        XCTAssertEqual(store.choices(forFolder: real.path), ConversationPicks(agent: .claude, worktree: false))
+        XCTAssertNil(store.choices(forFolder: directory.path))
+    }
+
+    func testAnOlderVersionsFileKeepsItsProjectAndFolders() throws {
+        let url = directory.appendingPathComponent("conversation-picks.json")
+        let id = WorkspaceID()
+        let old = """
+        {"\(id.rawValue.uuidString)":{"picks":{"agent":"claude","model":"opus","project":"/tmp/a"},\
+        "folders":[{"path":"/tmp/a","lastUsed":0}]}}
+        """
+        try Data(old.utf8).write(to: url)
+        let store = ConversationMemoryStore(url: url)
+        XCTAssertNil(store.loadFailure)
+        XCTAssertEqual(store.lastProject(for: id), "/tmp/a")
+        try store.saveProject("/tmp/b", for: id)
+
+        struct OldEntry: Decodable { struct Folder: Decodable { let path: String }; let picks: ConversationPicks; let folders: [Folder] }
+        let entry = try JSONDecoder().decode([String: OldEntry].self, from: Data(contentsOf: url))[id.rawValue.uuidString]
+        XCTAssertEqual(entry?.picks, ConversationPicks(project: "/tmp/b"))
+        XCTAssertEqual(entry?.folders.map(\.path), ["/tmp/a"])
+    }
+
     func testEditingCodexDefaultsLeavesClaudeTheDefaultAgent() throws {
         let model = try makeModel()
         let workspaceID = model.store.selectedWorkspaceID

@@ -119,6 +119,9 @@ public final class ConversationViewModel {
     /// Set when the host shows an existing conversation somewhere else, e.g. in its own tab.
     @ObservationIgnored public var onOpenExisting: (@MainActor (ConversationSummary) -> Void)?
     @ObservationIgnored public var onPicksChanged: (@MainActor (ConversationPicks) -> Void)?
+    /// The first message went out from this folder with these choices, for a host that remembers
+    /// them. Not called when the server turned the message down.
+    @ObservationIgnored public var onChoicesUsed: (@MainActor (_ folder: String, ConversationPicks) -> Void)?
     public var openTerminal: (@MainActor () -> Void)?
     /// Set by a host that can open a terminal beside the conversation, at an absolute folder path.
     public var openTerminalInFolder: (@MainActor (String) -> Void)?
@@ -140,6 +143,7 @@ public final class ConversationViewModel {
 
     @ObservationIgnored private let openURLAction: @MainActor (URL, Bool) -> Void
     @ObservationIgnored private let pickFolderElsewhereAction: @MainActor () async -> String?
+    @ObservationIgnored private let rememberedChoices: @MainActor (_ folder: String) -> ConversationPicks
 
     /// The person's setting: "/" also reaches the skills of an agent that names them another way.
     public var unifiedSkillTrigger = false
@@ -192,7 +196,8 @@ public final class ConversationViewModel {
     var lastChosenOptions: [String: String] = [:]
     /// What the person wants the agent to know about an option, by prompt and option.
     public var promptNotes: [String: [String: String]] = [:]
-    public private(set) var picks: ConversationPicks
+    private var choices: ConversationChoiceLayers
+    public var picks: ConversationPicks { choices.picks }
     public private(set) var options: ConversationOptionsResult?
     public private(set) var optionsError: String?
     public private(set) var actionError: String?
@@ -259,6 +264,8 @@ public final class ConversationViewModel {
     @ObservationIgnored private var requestedFolderFilter = ""
     @ObservationIgnored private var pendingFolderFilter: Task<Void, Never>?
 
+    /// `picks` counts as changed in this pane, so it holds across projects. `rememberedChoices` is
+    /// what was last used in a folder, read when the pane opens and each time its project changes.
     public init(
         session: ConversationSession,
         conversationID: String? = nil,
@@ -266,6 +273,7 @@ public final class ConversationViewModel {
         serverName: String = "the server",
         picks: ConversationPicks = ConversationPicks(),
         usedFolders: [ConversationUsedFolder] = [],
+        rememberedChoices: @escaping @MainActor (_ folder: String) -> ConversationPicks = { _ in ConversationPicks() },
         openURL: @escaping @MainActor (URL, _ fromAgent: Bool) -> Void,
         pickFolderElsewhere: @escaping @MainActor () async -> String?
     ) {
@@ -273,7 +281,9 @@ public final class ConversationViewModel {
         self.conversationID = conversationID
         self.baseFolder = baseFolder
         self.serverName = serverName
-        self.picks = picks
+        self.rememberedChoices = rememberedChoices
+        choices = ConversationChoiceLayers(
+            changes: picks, remembered: rememberedChoices(picks.project ?? baseFolder))
         self.usedFolders = usedFolders
         openURLAction = openURL
         pickFolderElsewhereAction = pickFolderElsewhere
@@ -730,6 +740,7 @@ public final class ConversationViewModel {
             conversation = created
         }
         let request = UUID().uuidString
+        var wasRefused = false
         do {
             try await session.send(outgoing, to: conversation, id: request)
             firstSendWasRefused = false
@@ -739,7 +750,7 @@ public final class ConversationViewModel {
             // The session decides what a failure says about delivery. A message that may have been
             // stored must not go back in the composer or reopen the choices.
             // Only this request's own message counts; it is gone when the log already holds it.
-            let wasRefused = unlogged(in: conversation).contains { $0.request == request && $0.delivery == .undelivered }
+            wasRefused = unlogged(in: conversation).contains { $0.request == request && $0.delivery == .undelivered }
             if isFirst { firstSendWasRefused = wasRefused }
             // Otherwise the message stays in the transcript with its delivery state.
             // A model on its way out keeps a certainly undelivered message: its transcript goes with it.
@@ -747,6 +758,8 @@ public final class ConversationViewModel {
                 restoreDraft(text)
             }
         }
+        // An uncertain send counts: the conversation exists, and these are the choices last used.
+        if isFirst, !wasRefused { onChoicesUsed?(chosen.project ?? baseFolder, chosen) }
         // Settled; what is left is housekeeping that must not hold up the next message.
         isSending = false
         // Left unarchived: another client may have used it, and archiving would stop that work.
@@ -993,19 +1006,12 @@ public final class ConversationViewModel {
             case .agent:
                 let agent = ConversationAgent(value)
                 guard !isCreating, agent != self.agent else { return }
-                // Each agent has its own defaults, so nothing chosen for the last one carries over.
-                // A profile stays unless the new agent turns out not to offer it.
-                updatePicks {
-                    $0.agent = agent
-                    $0.model = nil
-                    $0.reasoning = nil
-                    $0.permissions = nil
-                }
+                updatePicks { $0.choose(agent) }
                 await loadOptions()
-            case .profile: updatePicks { $0.profile = value }
-            case .model: updatePicks { $0.model = value }
-            case .reasoning: updatePicks { $0.reasoning = value }
-            case .permissions: updatePicks { $0.permissions = ConversationPermissions(value) }
+            case .profile: updatePicks { $0.changes.profile = value }
+            case .model: updatePicks { $0.changes.model = value }
+            case .reasoning: updatePicks { $0.changes.reasoning = value }
+            case .permissions: updatePicks { $0.changes.permissions = ConversationPermissions(value) }
             case .identity: break
             }
             return
@@ -1021,10 +1027,10 @@ public final class ConversationViewModel {
         }
     }
 
-    private func updatePicks(_ change: (inout ConversationPicks) -> Void) {
+    private func updatePicks(_ change: (inout ConversationChoiceLayers) -> Void) {
         // The conversation being created is made from the choices as they were when it was asked for.
         guard !isCreating, heldMessage == nil else { return }
-        change(&picks)
+        change(&choices)
         // A repeated create with the old id would return the conversation made from the old choices.
         createRequestID = UUID().uuidString
         onPicksChanged?(picks)
@@ -1107,6 +1113,8 @@ public final class ConversationViewModel {
             optionsError = nil
             loadedOptionsKey = key
             if choicesChanged { dropPicksNotOffered(by: result, for: key) }
+            // Dropping a model can give the agent back to the folder, whose choices are others.
+            if key != optionsKey { await loadOptions() }
         } catch {
             guard generation == optionsGeneration, key == optionsKey else { return }
             // A failed refresh leaves what was already loaded for these choices on screen.
@@ -1123,25 +1131,11 @@ public final class ConversationViewModel {
         return settings == ConversationStartingChoices() ? nil : settings
     }
 
-    /// Another project's setup script may not allow what was picked for the last one.
     private func dropPicksNotOffered(by result: ConversationOptionsResult, for key: OptionsKey) {
         guard choicesAreOpen else { return }
-        var kept = picks
-        // Another agent's catalogs say nothing about this one's picks. A profile cannot be shown
-        // without them, though, and what cannot be seen must not be sent.
-        guard key.agent == nil || result.defaults.agent == key.agent else {
-            kept.profile = nil
-            if kept != picks { updatePicks { $0 = kept } }
-            return
-        }
-        if let profile = kept.profile, !result.profiles.contains(where: { $0.id == profile }) { kept.profile = nil }
-        if let model = kept.model, !result.models.isEmpty, !result.models.contains(where: { $0.id == model }) {
-            kept.model = nil
-        }
-        if let reasoning = kept.reasoning, !result.reasonings.isEmpty, !result.reasonings.contains(reasoning) {
-            kept.reasoning = nil
-        }
-        if kept != picks { updatePicks { $0 = kept } }
+        var kept = choices
+        kept.dropNotOffered(by: result, asked: key.agent)
+        if kept != choices { updatePicks { $0 = kept } }
     }
 
     /// Waits without polling; false when the connection has failed or the task was cancelled.
@@ -1169,7 +1163,7 @@ public final class ConversationViewModel {
     public var usesWorktree: Bool { offersWorktree && (startingChoices.worktree ?? false) }
 
     public func setWorktree(_ worktree: Bool) {
-        updatePicks { $0.worktree = worktree }
+        updatePicks { $0.changes.worktree = worktree }
     }
 
     /// The server's conversations that were started where the composer now points.
@@ -1337,11 +1331,11 @@ public final class ConversationViewModel {
     private func setProject(_ project: String?) -> Bool {
         let before = picks.project
         guard project != before else { return false }
-        updatePicks {
-            // Skipping permissions was agreed to for the folder it was picked in.
-            if $0.permissions == .skip || $0.permissions == .full { $0.permissions = nil }
-            $0.project = project
-        }
-        return picks.project != before
+        let remembered = rememberedChoices(project ?? baseFolder)
+        updatePicks { $0.move(to: project, remembered: remembered) }
+        guard picks.project != before else { return false }
+        // Back on a project before the last one answered, its old answer would pass for the new one.
+        loadedOptionsKey = nil
+        return true
     }
 }

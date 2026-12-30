@@ -194,20 +194,36 @@ extension AppModel {
             return .browser(BrowserSession(url: url, profile: browserDataProfileResolver.resolve(
                 scope: settings.browserDataScope, workspace: workspace, sourceWorkingDirectory: directory)))
         case .conversation:
-            return try newConversationContent(settings: settings, baseFolder: conversationBaseFolder)
+            return try newConversationContent(
+                settings: settings, workspaceID: workspace.id, baseFolder: conversationBaseFolder)
         }
     }
 
     private func newConversationContent(
         settings: TerminalPreferences,
+        workspaceID: WorkspaceID,
         baseFolder: () throws -> URL
     ) throws -> TabContent? {
         guard store.globalSettings.usesConversations, conversations.isAvailable else { return nil }
         conversations.start()
         observeConversationSummaries()
+        let folder = try baseFolder().path
+        // The agent the pane will open with, so its tab shows the right one from the start.
+        let remembered = conversations.memory.choices(
+            forFolder: conversations.memory.lastProject(for: workspaceID) ?? folder)
         return .conversation(ConversationPaneSession(
-            agent: settings.defaultConversationAgent,
-            baseFolder: try baseFolder().path))
+            agent: remembered?.agent ?? settings.defaultConversationAgent, baseFolder: folder))
+    }
+
+    /// What was last used in a folder. Settings choose the agent where nothing was.
+    private func rememberedConversationChoices(
+        forFolder folder: String, workspaceID: WorkspaceID
+    ) -> ConversationPicks {
+        var choices = conversations.memory.choices(forFolder: folder) ?? ConversationPicks()
+        if choices.agent == nil {
+            choices.agent = resolvedSettings(for: .workspace(workspaceID))?.defaultConversationAgent
+        }
+        return choices
     }
 
     func createConversationTab(in tabGroupID: TabGroupID? = nil) {
@@ -218,7 +234,7 @@ extension AppModel {
             let groupID = tabGroupID ?? workspace.focusedTabGroupID
             let settings = try store.resolvedSettings(for: workspaceID)
             let source = workspace.group(id: groupID)?.selectedTab
-            guard let content = try newConversationContent(settings: settings, baseFolder: {
+            guard let content = try newConversationContent(settings: settings, workspaceID: workspaceID, baseFolder: {
                 try conversationBaseFolder(from: source, in: workspaceID)
             }) else {
                 throw ConversationSettingError.noServer
@@ -286,21 +302,18 @@ extension AppModel {
     ) -> ConversationViewModel {
         if let model = conversations.model(for: pane.paneID) { return model }
         let paneID = pane.paneID
-        var picks = conversations.memory.picks(for: workspaceID)
-        // A profile, model and reasoning level belong to the agent they were picked for.
-        if picks.agent != pane.agent {
-            picks.profile = nil
-            picks.model = nil
-            picks.reasoning = nil
-        }
-        picks.agent = pane.agent
         let model = ConversationViewModel(
             session: conversations.start(),
             conversationID: pane.conversationID,
             baseFolder: pane.baseFolder,
             serverName: "this Mac",
-            picks: picks,
+            picks: ConversationPicks(project: conversations.memory.lastProject(for: workspaceID)),
             usedFolders: conversations.memory.usedFolders(for: workspaceID),
+            rememberedChoices: { [weak self] folder in
+                guard let self else { return ConversationPicks() }
+                return self.rememberedConversationChoices(
+                    forFolder: folder, workspaceID: self.conversationTab(paneID)?.workspaceID ?? workspaceID)
+            },
             openURL: { [weak self] url, fromAgent in
                 self?.openConversationURL(url, fromAgent: fromAgent, paneID: paneID)
             },
@@ -327,6 +340,9 @@ extension AppModel {
         model.onPicksChanged = { [weak self] picks in
             self?.conversationPicksChanged(picks, paneID: paneID)
         }
+        model.onChoicesUsed = { [weak self] folder, picks in
+            self?.perform { try self?.conversations.memory.saveChoices(picks, forFolder: folder) }
+        }
         model.onOpenExisting = { [weak self] summary in
             self?.openExistingConversation(summary, from: paneID)
         }
@@ -338,6 +354,13 @@ extension AppModel {
             self?.splitConversationPane(paneID, withTerminalAt: folder)
         }
         conversations.keep(model, for: paneID)
+        if pane.conversationID == nil, model.picks.agent != pane.agent {
+            // Later, because a pane makes its model while SwiftUI is drawing it.
+            Task { [weak self, weak model] in
+                guard let self, let model, model.conversationID == nil else { return }
+                self.conversationPicksChanged(model.picks, paneID: paneID)
+            }
+        }
         watchAgentPages(of: model, paneID: paneID)
         return model
     }
@@ -376,7 +399,7 @@ extension AppModel {
     private func conversationPicksChanged(_ picks: ConversationPicks, paneID: PaneID) {
         guard let location = conversationTab(paneID) else { return }
         perform {
-            try conversations.memory.save(picks, for: location.workspaceID)
+            try conversations.memory.saveProject(picks.project, for: location.workspaceID)
             if let agent = picks.agent {
                 try store.updateConversationSession(
                     workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id

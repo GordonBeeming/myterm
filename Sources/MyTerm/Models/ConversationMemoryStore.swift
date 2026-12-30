@@ -2,7 +2,8 @@ import Foundation
 import MyTermCore
 import MyTermUI
 
-/// What each workspace last chose for a new conversation, and the folders it has worked in.
+/// What was last used for a new conversation in each folder, and each workspace's last project and
+/// the folders it has worked in.
 /// Kept beside the workspace file, not in it: losing it costs a few clicks and nothing else.
 @MainActor
 final class ConversationMemoryStore {
@@ -12,6 +13,7 @@ final class ConversationMemoryStore {
     }
 
     private struct Entry: Codable {
+        /// Only the project is kept here; an older version also reads and writes the rest.
         var picks = ConversationPicks()
         var folders: [Folder] = []
     }
@@ -20,6 +22,7 @@ final class ConversationMemoryStore {
 
     private let url: URL
     private var entries: [String: Entry]
+    private var choices: [String: ConversationPicks]
     /// Why the saved file could not be read, for the host to show once.
     private(set) var loadFailure: Error?
 
@@ -33,6 +36,15 @@ final class ConversationMemoryStore {
             entries = [:]
             loadFailure = error
         }
+        do {
+            choices = try JSONDecoder().decode(
+                [String: ConversationPicks].self, from: Data(contentsOf: Self.choicesURL(beside: url)))
+        } catch CocoaError.fileReadNoSuchFile {
+            choices = [:]
+        } catch {
+            choices = [:]
+            loadFailure = error
+        }
     }
 
     /// Whether this Mac has ever turned conversations on or shown one. A paired device can start a
@@ -43,7 +55,7 @@ final class ConversationMemoryStore {
     }
 
     func recordConversationsUsed() throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try createDirectory()
         try Data().write(to: usedURL, options: .atomic)
     }
 
@@ -65,7 +77,7 @@ final class ConversationMemoryStore {
     }
 
     func saveReadConversations(_ read: [String: String]) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try createDirectory()
         try JSONEncoder().encode(read).write(to: readURL, options: .atomic)
     }
 
@@ -73,16 +85,39 @@ final class ConversationMemoryStore {
         url.deletingLastPathComponent().appending(path: "conversations-read.json", directoryHint: .notDirectory)
     }
 
-    func picks(for workspaceID: WorkspaceID) -> ConversationPicks {
-        entries[key(workspaceID)]?.picks ?? ConversationPicks()
+    func lastProject(for workspaceID: WorkspaceID) -> String? {
+        entries[key(workspaceID)]?.picks.project
+    }
+
+    /// What was last used in `folder`, nil when no conversation was started there.
+    func choices(forFolder folder: String) -> ConversationPicks? {
+        choices[Self.key(folder)]
+    }
+
+    func saveChoices(_ picks: ConversationPicks, forFolder folder: String) throws {
+        var picks = picks
+        picks.project = nil
+        choices[Self.key(folder)] = picks
+        try createDirectory()
+        try JSONEncoder().encode(choices).write(to: Self.choicesURL(beside: url), options: .atomic)
+    }
+
+    private static func choicesURL(beside url: URL) -> URL {
+        url.deletingLastPathComponent().appending(path: "conversation-projects.json", directoryHint: .notDirectory)
+    }
+
+    /// The folder on disk, so another way of writing its path finds the same choices, and a folder
+    /// that only looks alike never gets permissions agreed to somewhere else.
+    private static func key(_ folder: String) -> String {
+        URL(fileURLWithPath: folder, isDirectory: true).resolvingSymlinksInPath().path
     }
 
     func usedFolders(for workspaceID: WorkspaceID) -> [ConversationUsedFolder] {
         (entries[key(workspaceID)]?.folders ?? []).map { ConversationUsedFolder(path: $0.path, lastUsed: $0.lastUsed) }
     }
 
-    func save(_ picks: ConversationPicks, for workspaceID: WorkspaceID) throws {
-        entries[key(workspaceID), default: Entry()].picks = picks
+    func saveProject(_ project: String?, for workspaceID: WorkspaceID) throws {
+        entries[key(workspaceID), default: Entry()].picks = ConversationPicks(project: project)
         try write()
     }
 
@@ -98,8 +133,12 @@ final class ConversationMemoryStore {
         workspaceID.rawValue.uuidString
     }
 
-    private func write() throws {
+    private func createDirectory() throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+
+    private func write() throws {
+        try createDirectory()
         try JSONEncoder().encode(entries).write(to: url, options: .atomic)
     }
 }
