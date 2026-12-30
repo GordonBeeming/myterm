@@ -368,7 +368,7 @@ struct CompanionSettingsView: View {
             Section("Conversations") {
                 Toggle("Use conversations (beta)", isOn: $usesConversations)
                     .accessibilityIdentifier("use-conversations")
-                Text("For MyTerm servers: offers New conversation there. Conversations already there stay listed either way. On a paired Mac, the Mac's own setting decides.")
+                Text("Offers New conversation on a MyTerm server. Conversations already there stay listed either way. A paired Mac uses its own setting.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 if usesConversations {

@@ -65,7 +65,13 @@ final class CompanionLaunchTests: XCTestCase {
             app.buttons["Show Sidebar"].tap()
         }
         app.buttons["open-settings"].tap()
-        app.buttons["open-diagnostics"].tap()
+        // Settings is longer than the screen, and a row below the fold does not exist until it is near.
+        XCTAssertTrue(app.buttons["close-settings"].waitForExistence(timeout: 5))
+        let diagnostics = app.buttons["open-diagnostics"]
+        for _ in 0..<6 where !(diagnostics.exists && diagnostics.isHittable) {
+            app.collectionViews.element(boundBy: app.collectionViews.count - 1).swipeUp()
+        }
+        diagnostics.tap()
 
         let collect = app.switches["collect-diagnostics"]
         let send = app.switches["send-diagnostics-to-mac"]
