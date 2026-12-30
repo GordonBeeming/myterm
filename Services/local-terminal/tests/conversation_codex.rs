@@ -3,7 +3,7 @@
 use base64::Engine;
 use myterm_server::conversation::agent::{
     Agent, AgentEvent, AgentFactory, CatalogueState, EntryKind, EntrySource, ItemEnd, ItemStart,
-    Listing, PromptAsk, StartOptions,
+    Listing, PromptAsk, StartOptions, Steer,
 };
 use myterm_server::conversation::codex::{CodexFactory, CodexProgram};
 use myterm_server::conversation::environment::login_shell;
@@ -1355,6 +1355,126 @@ fn a_live_turn_runs_through_the_host() {
 /// Spends real tokens, so it only runs when asked for.
 #[test]
 #[ignore = "runs a real Codex turn"]
+fn a_live_queue_is_steered_into_the_running_turn() {
+    if std::env::var_os("MYTERM_LIVE_AGENT").is_none() {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("cx").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(root.path().join("state"), login_shell());
+    config.is_frontend = Box::new(|_| false);
+    assert!(CodexFactory.info().available, "{:?}", CodexFactory.info());
+    let model = CodexFactory
+        .models()
+        .into_iter()
+        .find(|model| model.id.ends_with("luna"));
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            serve(host, listener, |_| Ok(()), || stop.load(Ordering::SeqCst)).unwrap();
+        })
+    };
+
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(150)))
+        .unwrap();
+    let mut events = Vec::new();
+    let hello = json!({"id": "hello", "protocol": 1, "client": {"name": "test", "kind": "test"}});
+    write(&mut stream, kind::HELLO, &hello);
+    reply(&mut stream, "hello", &mut events);
+    let mut create = json!({
+        "id": "create", "agent": "codex", "baseFolder": project, "folder": project,
+        "reasoning": "low",
+    });
+    if let Some(model) = &model {
+        create["model"] = json!(model.id);
+    }
+    write(&mut stream, kind::CREATE, &create);
+    let created = reply(&mut stream, "create", &mut events);
+    let conversation = created["result"]["summary"]["id"].clone();
+    let subscribe = json!({"id": "subscribe", "conversation": conversation, "after": 0});
+    write(&mut stream, kind::SUBSCRIBE, &subscribe);
+    reply(&mut stream, "subscribe", &mut events);
+    let first = json!({
+        "id": "first", "conversation": conversation,
+        "text": "Run the shell command `sleep 8` on its own in the foreground. After it finishes, \
+                 run `echo finished` as a second command. Then reply with one short line.",
+    });
+    write(&mut stream, kind::SEND, &first);
+    reply(&mut stream, "first", &mut events);
+    while !events
+        .iter()
+        .any(|event| event["event"]["type"] == "item.started" && event["event"]["tool"].is_string())
+    {
+        let (frame, payload) = read_frame(&mut stream).unwrap().expect("the host hung up");
+        if frame == kind::EVENT {
+            events.push(serde_json::from_slice(&payload).unwrap());
+        }
+    }
+    let mut queued = Vec::new();
+    for fruit in ["mango", "papaya"] {
+        let send = json!({
+            "id": fruit, "conversation": conversation,
+            "text": format!("Also put the word {fruit} in that one line."),
+        });
+        write(&mut stream, kind::SEND, &send);
+        queued.push(reply(&mut stream, fruit, &mut events)["result"]["messageId"].clone());
+    }
+    let steer = json!({"id": "steer", "conversation": conversation, "message": queued[1]});
+    write(&mut stream, kind::STEER, &steer);
+    reply(&mut stream, "steer", &mut events);
+    while !events
+        .iter()
+        .any(|event| event["event"]["type"] == "turn.completed")
+    {
+        let (frame, payload) = read_frame(&mut stream).unwrap().expect("the host hung up");
+        if frame == kind::EVENT {
+            events.push(serde_json::from_slice(&payload).unwrap());
+        }
+    }
+
+    let of = |name: &str| {
+        events
+            .iter()
+            .map(|event| &event["event"])
+            .filter(|event| event["type"] == name)
+            .collect::<Vec<_>>()
+    };
+    let delivered: Vec<_> = of("message.delivery")
+        .into_iter()
+        .filter(|event| event["delivery"] == "delivered" && queued.contains(&event["message"]))
+        .map(|event| event["message"].clone())
+        .collect();
+    let answer = of("item.completed")
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .next_back()
+        .unwrap_or_default()
+        .to_owned();
+    println!(
+        "live steer: answered {answer:?}, {}ms",
+        of("turn.completed")[0]["durationMs"]
+    );
+    assert_eq!(of("turn.started").len(), 1, "{events:#?}");
+    assert_eq!(delivered, queued, "{events:#?}");
+    assert!(
+        answer.contains("mango") && answer.contains("papaya"),
+        "{events:#?}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    drop(stream);
+    server.join().unwrap();
+}
+
+/// Spends real tokens, so it only runs when asked for.
+#[test]
+#[ignore = "runs a real Codex turn"]
 fn a_live_skill_is_listed_and_runs() {
     if std::env::var_os("MYTERM_LIVE_AGENT").is_none() {
         return;
@@ -1699,4 +1819,86 @@ fn a_live_grouped_question_is_answered_from_a_second_client() {
     stop.store(true, Ordering::SeqCst);
     drop((sender, answerer));
     server.join().unwrap();
+}
+
+/// The plain recording with a message steered in once its turn has started. `answer` is what
+/// Codex says to that; `echo` whether it then takes the message up.
+fn steered(folder: &Path, answer: &Value, echo: bool) -> PathBuf {
+    let recording = folder.join("steer.jsonl");
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(fixtures().join("plain.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        lines.push(line.to_owned());
+        let entry: Value = serde_json::from_str(line).unwrap();
+        if entry["msg"]["method"] != "turn/started" {
+            continue;
+        }
+        let params = &entry["msg"]["params"];
+        lines.push(json!({"dir": "out", "msg": {"id": 900, "method": "turn/steer"}}).to_string());
+        let mut answer = answer.clone();
+        answer["id"] = json!(900);
+        lines.push(json!({"dir": "in", "msg": answer}).to_string());
+        if echo {
+            lines.push(
+                json!({"dir": "in", "msg": {"method": "item/started", "params": {
+                    "threadId": params["threadId"], "turnId": params["turn"]["id"],
+                    "item": {"type": "userMessage", "id": "u", "clientId": "mine", "content": []},
+                }}})
+                .to_string(),
+            );
+        }
+    }
+    std::fs::write(&recording, lines.join("\n")).unwrap();
+    recording
+}
+
+fn steer(answer: &Value, echo: bool) -> (Steer, Vec<String>) {
+    let folder = tempfile::tempdir().unwrap();
+    let recording = steered(folder.path(), answer, echo);
+    let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
+    let early = session.agent.steer("early", "no turn yet").unwrap();
+    assert_eq!(early, Steer::Refused);
+    session.agent.send("go").unwrap();
+    session.until(|event| matches!(event, AgentEvent::TurnStarted));
+    let taken = session.agent.steer("mine", "also this").unwrap();
+    session.finish();
+    let sent = session.sent(5);
+    let steer = sent
+        .iter()
+        .find(|line| line["method"] == "turn/steer")
+        .unwrap();
+    assert_eq!(steer["params"]["clientUserMessageId"], "mine");
+    assert_eq!(steer["params"]["input"][0]["text"], "also this");
+    assert!(steer["params"]["expectedTurnId"].is_string());
+    let said = session
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Steered { key } => Some(format!("steered {key}")),
+            AgentEvent::SteerLost { key } => Some(format!("lost {key}")),
+            _ => None,
+        })
+        .collect();
+    (taken, said)
+}
+
+#[test]
+fn a_steered_message_counts_as_read_when_codex_takes_it_up() {
+    let accepted = json!({"result": {"turnId": "t"}});
+    assert_eq!(
+        steer(&accepted, true),
+        (Steer::Taken, vec!["steered mine".into()])
+    );
+    assert_eq!(
+        steer(&accepted, false),
+        (Steer::Taken, vec!["lost mine".into()])
+    );
+}
+
+#[test]
+fn a_refused_steer_says_nothing_was_taken() {
+    let refused = json!({"error": {"code": -32600, "message": "no active turn to steer"}});
+    assert_eq!(steer(&refused, false), (Steer::Refused, Vec::new()));
 }

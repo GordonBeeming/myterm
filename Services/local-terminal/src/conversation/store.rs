@@ -246,8 +246,12 @@ impl Store {
         self.connection
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM open_work)
-                     OR EXISTS (SELECT 1 FROM messages WHERE delivery IN (?1, ?2))",
-                [encode(&Delivery::Queued)?, encode(&Delivery::Sending)?],
+                     OR EXISTS (SELECT 1 FROM messages WHERE delivery IN (?1, ?2, ?3))",
+                [
+                    encode(&Delivery::Queued)?,
+                    encode(&Delivery::Sending)?,
+                    encode(&Delivery::Steering)?,
+                ],
                 |row| row.get(0),
             )
             .map_err(failed)

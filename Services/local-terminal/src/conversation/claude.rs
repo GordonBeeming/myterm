@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::agent::{
-    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, Model, StartOptions,
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, Model, StartOptions, Steer,
 };
 use super::events::Permissions;
 use super::process::{end_group, signal_group, GROUP_TIMEOUT};
@@ -562,6 +562,15 @@ impl Agent for Claude {
             (self.events)(event);
         }
         process.deliver(&output.writes)
+    }
+
+    fn steer(&mut self, key: &str, text: &str) -> Result<Steer, Failure> {
+        let process = self.running()?;
+        let Some(output) = lock(&process.shared.protocol).steer(key, text) else {
+            return Ok(Steer::Refused);
+        };
+        process.deliver(&output.writes)?;
+        Ok(Steer::Taken)
     }
 
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure> {

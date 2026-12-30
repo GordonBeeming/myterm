@@ -104,14 +104,38 @@ pub enum AgentEvent {
         message: String,
         code: Option<String>,
     },
+    /// The model has read a message that was steered in.
+    Steered {
+        key: String,
+    },
+    /// A message that was steered in will not be read, or not provably.
+    SteerLost {
+        key: String,
+    },
     Exited,
 }
 
 pub type AgentSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
+/// What became of handing over a message to steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steer {
+    Taken,
+    /// The agent may have it, but is too slow to say so to be handed more.
+    Unanswered,
+    /// The agent certainly did not take it.
+    Refused,
+}
+
 /// One running agent session. Dropping it stops the agent.
 pub trait Agent: Send {
     fn send(&mut self, text: &str) -> Result<(), Failure>;
+    /// Puts a message into the turn that is running. Unless it was refused, the agent goes on to
+    /// report `Steered` or `SteerLost` for `key`; if the turn ends with neither said, the agent
+    /// starts the next turn with it by itself.
+    fn steer(&mut self, _key: &str, _text: &str) -> Result<Steer, Failure> {
+        Ok(Steer::Refused)
+    }
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure>;
     fn interrupt(&mut self) -> Result<(), Failure>;
     /// Gives up on one question nobody can be shown. An adapter that cannot say no to a

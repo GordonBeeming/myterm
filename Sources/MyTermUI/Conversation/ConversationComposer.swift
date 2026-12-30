@@ -160,8 +160,9 @@ struct ConversationComposer: View {
                 .accessibilityLabel(placeholder)
                 .onKeyPress(keys: [.return]) { press in
                     guard press.modifiers.isDisjoint(with: [.shift, .option]) else { return .ignored }
-                    if model.insertSelected() { return .handled }
-                    Task { await model.send() }
+                    let steer = press.modifiers.contains(.command)
+                    if !steer, model.insertSelected() { return .handled }
+                    Task { await model.send(steer: steer) }
                     return .handled
                 }
                 .modifier(ConversationMenuKeys(model: model))
@@ -222,6 +223,18 @@ struct ConversationComposer: View {
                 .help("Stop (Esc)")
                 #endif
             }
+            if model.canSteer {
+                Button { Task { await model.send(steer: true) } } label: {
+                    ConversationChipLabel(caption: nil, value: "Steer")
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canSend)
+                .keyboardShortcut(sendNow)
+                .accessibilityHint("Sends this into the work \(model.agentName) is doing now")
+                #if os(macOS)
+                .help("Send into the current work (⌘↩)")
+                #endif
+            }
             Button { Task { await model.send() } } label: {
                 Text(model.canInterrupt ? "Queue" : "Send")
                     .conversationFont(ConversationMetrics.small, weight: .medium)
@@ -234,7 +247,13 @@ struct ConversationComposer: View {
             }
             .buttonStyle(.plain)
             .disabled(!model.canSend)
+            .keyboardShortcut(model.canSteer ? nil : sendNow)
         }
+    }
+
+    /// Only where the cursor is: another pane's composer has the same shortcut.
+    private var sendNow: KeyboardShortcut? {
+        isFocused ? KeyboardShortcut(.return, modifiers: .command) : nil
     }
 
     private var projectRow: some View {

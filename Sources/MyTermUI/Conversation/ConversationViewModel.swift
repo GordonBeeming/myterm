@@ -351,6 +351,26 @@ public final class ConversationViewModel {
         }
     }
 
+    /// A message can go into the turn that is running rather than wait for it to end.
+    public var canSteer: Bool {
+        canInterrupt && !choicesAreOpen && session.supports(ConversationFeature.steer)
+    }
+
+    private var queuedMessages: [String] {
+        entries.compactMap {
+            if case .userMessage(let message) = $0, message.delivery == .queued { message.id } else { nil }
+        }
+    }
+
+    /// What steering `message` would send, when it is the one to steer from: the last queued, which
+    /// takes the whole queue with it so that nothing arrives out of order.
+    public func steerLabel(for message: ConversationMessageEntry) -> String? {
+        guard canSteer, message.delivery == .queued else { return nil }
+        let queued = queuedMessages
+        guard queued.last == message.id else { return nil }
+        return queued.count == 1 ? "Steer now" : "Steer all \(queued.count) now"
+    }
+
     private var hasLoggedMessage: Bool {
         entries.contains { if case .userMessage(let message) = $0 { message.author != nil } else { false } }
     }
@@ -706,7 +726,8 @@ public final class ConversationViewModel {
 
     // MARK: Sending
 
-    public func send() async {
+    /// `steer` puts the message into the running turn; with none running it is an ordinary send.
+    public func send(steer: Bool = false) async {
         guard canSend, !isShutDown else { return }
         let text = draft
         let isFirst = choicesAreOpen
@@ -748,7 +769,7 @@ public final class ConversationViewModel {
         let request = UUID().uuidString
         var wasRefused = false
         do {
-            try await session.send(outgoing, to: conversation, id: request)
+            try await session.send(outgoing, to: conversation, steer: steer, id: request)
             firstSendWasRefused = false
             createdPicks = nil
         } catch {
@@ -837,6 +858,12 @@ public final class ConversationViewModel {
     public func interrupt() async {
         guard let conversationID, canInterrupt else { return }
         await perform { try await self.session.interrupt(conversationID) }
+    }
+
+    /// Steers the whole queue.
+    public func steerQueue() async {
+        guard let conversationID, canSteer, let last = queuedMessages.last else { return }
+        await perform { try await self.session.steer(through: last, in: conversationID) }
     }
 
     private func perform(_ action: () async throws -> Void) async {

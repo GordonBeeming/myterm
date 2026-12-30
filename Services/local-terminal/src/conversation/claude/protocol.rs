@@ -70,6 +70,10 @@ struct Questions {
 pub struct Protocol {
     in_turn: bool,
     interrupted: bool,
+    /// Messages steered in that the CLI has not echoed, which it does when the model gets them.
+    steers: Vec<String>,
+    /// How many of `steers` this turn was begun for, until one of them is echoed in it.
+    following: usize,
     next_request: u64,
     message: Option<String>,
     /// Streamed blocks of each message that its complete copy has not been held against yet.
@@ -210,6 +214,21 @@ impl Protocol {
         self.begin(&mut output);
         output.writes.push(user_line(text));
         output
+    }
+
+    /// The CLI takes a message sent mid-turn at the next tool result. One too late for that
+    /// starts a turn of its own.
+    pub fn steer(&mut self, key: &str, text: &str) -> Option<Output> {
+        if !self.in_turn {
+            return None;
+        }
+        self.steers.push(key.to_owned());
+        let mut line = user_line(text);
+        line["uuid"] = json!(key);
+        Some(Output {
+            writes: vec![line],
+            ..Output::default()
+        })
     }
 
     pub fn interrupt(&mut self) -> Output {
@@ -670,6 +689,17 @@ impl Protocol {
     }
 
     fn user(&mut self, message: &Value, output: &mut Output) {
+        if message["isReplay"] == true {
+            let echoed = text_of(message, "uuid");
+            if let Some(index) = self.steers.iter().position(|key| key == echoed) {
+                let key = self.steers.remove(index);
+                // One steered since says nothing of those the turn was begun for.
+                if index < self.following {
+                    self.following = 0;
+                }
+                output.events.push(AgentEvent::Steered { key });
+            }
+        }
         // A string is a prompt, replayed or injected; only blocks carry tool results.
         let Some(blocks) = message["message"]["content"].as_array() else {
             return;
@@ -760,7 +790,16 @@ impl Protocol {
         self.denied.clear();
         self.permissions.clear();
         self.questions.clear();
+        // A whole turn went by for these without an echo, so none is coming. Any steered since
+        // have still to be read.
+        let lost = self.steers.drain(..std::mem::take(&mut self.following));
+        let lost = lost.map(|key| AgentEvent::SteerLost { key });
+        output.events.extend(lost);
         output.events.push(AgentEvent::TurnCompleted { status });
+        if !self.steers.is_empty() {
+            self.begin(output);
+            self.following = self.steers.len();
+        }
     }
 
     fn status(&self, output: &mut Output) {

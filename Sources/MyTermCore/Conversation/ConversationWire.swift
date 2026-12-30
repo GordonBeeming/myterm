@@ -12,11 +12,12 @@ public enum ConversationProtocol {
 public enum ConversationFeature {
     public static let catalogue = "catalogue"
     public static let promptGroups = "promptGroups"
+    public static let steer = "steer"
 }
 
 public enum ConversationRequestKind: UInt8, Sendable, CaseIterable {
     case hello = 24, list, watchList, create, subscribe, history, itemDetail, send, answer
-    case interrupt, setModel, setReasoning, archive, options, folders, unsubscribe, setPermissions, catalogue
+    case interrupt, setModel, setReasoning, archive, options, folders, unsubscribe, setPermissions, catalogue, steer
 }
 
 public enum ConversationReplyKind: UInt8, Sendable, CaseIterable {
@@ -450,9 +451,23 @@ public enum ConversationRequest {
         public static let kind = ConversationRequestKind.send
         public var conversation: String
         public var text: String
-        public init(conversation: String, text: String) {
+        /// Into the turn that is running, with everything queued ahead of it. nil waits its turn.
+        public var steer: Bool?
+        public init(conversation: String, text: String, steer: Bool? = nil) {
             self.conversation = conversation
             self.text = text
+            self.steer = steer
+        }
+    }
+
+    /// Puts a queued message, and everything queued ahead of it, into the running turn.
+    public struct Steer: ConversationRequestBody {
+        public static let kind = ConversationRequestKind.steer
+        public var conversation: String
+        public var message: String
+        public init(conversation: String, message: String) {
+            self.conversation = conversation
+            self.message = message
         }
     }
 

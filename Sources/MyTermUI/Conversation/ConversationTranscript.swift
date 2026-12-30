@@ -126,6 +126,12 @@ private struct ConversationMessageView: View {
                 Text(label)
                     .conversationFont(ConversationMetrics.caption)
                     .foregroundStyle(failed ? Theme.danger : Theme.textTertiary)
+                if let steer = model.steerLabel(for: message) {
+                    Button(steer) { Task { await model.steerQueue() } }
+                        .buttonStyle(ConversationButtonStyle())
+                        .disabled(!model.isConnected)
+                        .accessibilityHint("Puts what is queued into the work \(model.agentName) is doing now")
+                }
                 if failed {
                     Button("Send again…") { model.reuse(message.text) }
                         .buttonStyle(ConversationButtonStyle())

@@ -190,13 +190,17 @@ public final class ConversationSession {
     /// Sends a message. If no reply comes the message is shown as uncertain and left to the person.
     /// `id` names the send: it is the entry's `request` in the timeline, before and after the
     /// server logs it, and passing it again repeats this send rather than making another.
-    public func send(_ text: String, to conversation: String, id: String = UUID().uuidString) async throws {
+    /// `steer` puts it into the running turn; a server that cannot do that queues it.
+    public func send(_ text: String, to conversation: String, steer: Bool = false,
+                     id: String = UUID().uuidString) async throws {
         if timelines[conversation] == nil { timelines[conversation] = makeTimeline(conversation) }
         timelines[conversation]?.addLocalMessage(id: id, text: text)
         do {
             // A conversation's first send can wait on its setup script.
-            _ = try await request(ConversationRequest.Send(conversation: conversation, text: text), id: id,
-                                  timeout: max(timeout, .seconds(180)), as: ConversationSendResult.self) { [weak self] result in
+            let body = ConversationRequest.Send(
+                conversation: conversation, text: text,
+                steer: steer && supports(ConversationFeature.steer) ? true : nil)
+            _ = try await request(body, id: id, timeout: max(timeout, .seconds(180)), as: ConversationSendResult.self) { [weak self] result in
                 self?.timelines[conversation]?.acceptLocalMessage(id: id, messageID: result.messageId)
             }
         } catch let error as ConversationSessionError {
@@ -213,6 +217,12 @@ public final class ConversationSession {
             timelines[conversation]?.markLocalMessage(id: id, delivery: .uncertain)
             throw error
         }
+    }
+
+    /// Steers a queued message along with everything queued ahead of it.
+    public func steer(through message: String, in conversation: String) async throws {
+        _ = try await request(ConversationRequest.Steer(conversation: conversation, message: message),
+                              as: ConversationEmptyResult.self)
     }
 
     public func answer(_ prompt: String, in conversation: String, decision: ConversationDecision) async throws {

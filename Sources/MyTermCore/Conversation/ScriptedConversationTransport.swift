@@ -10,7 +10,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
     private let pageSize: Int
     private var log: [ConversationSequencedEvent]
     private var details: [String: ConversationItemDetailResult]
-    private var features = [ConversationFeature.catalogue, ConversationFeature.promptGroups]
+    private var features = [ConversationFeature.catalogue, ConversationFeature.promptGroups,
+                            ConversationFeature.steer]
     private var catalogue = ScriptedConversationTransport.sampleCatalogue
     private var routeFeatures: [String]?
     private var isConnected = true
@@ -235,7 +236,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
             try ok(id, ConversationFoldersResult(path: request.path, entries: entries, truncated: false), answered)
         case .catalogue:
             try ok(id, catalogue, answered)
-        case .watchList, .answer, .interrupt, .setModel, .setReasoning, .archive, .unsubscribe, .setPermissions:
+        case .watchList, .answer, .interrupt, .setModel, .setReasoning, .archive, .unsubscribe, .setPermissions,
+             .steer:
             if kind == .unsubscribe { isLive = false }
             try ok(id, ConversationEmptyResult(), answered)
         }

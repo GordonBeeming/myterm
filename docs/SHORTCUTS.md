@@ -41,6 +41,15 @@ The jump palette searches folder, workspace, terminal and browser names. Press <
 | Previous / next tab in the focused pane | <kbd>⌃⇧Tab</kbd> / <kbd>⌃Tab</kbd> |
 | Select tab 1–9 | <kbd>⌃1</kbd> … <kbd>⌃9</kbd> |
 
+## Conversations
+
+| Action | Shortcut |
+| --- | --- |
+| Send, or queue while the agent is working | <kbd>↩</kbd> |
+| Send into the work under way (steer) | <kbd>⌘↩</kbd> |
+| New line | <kbd>⇧↩</kbd> |
+| Stop the agent | <kbd>esc</kbd> |
+
 ## Browser
 
 These commands apply only when the focused pane's selected tab is a browser. They do not intercept the same keystrokes while a terminal is selected.

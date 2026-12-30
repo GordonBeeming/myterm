@@ -529,8 +529,14 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
     phone.send(kind::HELLO, hello("h").to_string().as_bytes())?;
     let (reply, answer) = phone.reply("h")?;
     assert_eq!(reply, kind::HELLO_OK);
-    assert_eq!(answer["features"], json!(["catalogue", "promptGroups"]));
-    assert_eq!(answer["routeFeatures"], json!(["catalogue", "promptGroups"]));
+    assert_eq!(
+        answer["features"],
+        json!(["catalogue", "promptGroups", "steer"])
+    );
+    assert_eq!(
+        answer["routeFeatures"],
+        json!(["catalogue", "promptGroups", "steer"])
+    );
     let ask = json!({"id": "c", "agent": "scripted", "baseFolder": "/"});
     phone.send(kind::CATALOGUE, ask.to_string().as_bytes())?;
     assert_eq!(phone.reply("c")?.0, kind::OK);
@@ -1208,7 +1214,8 @@ fn a_relay_client_may_ask_what_can_be_typed() {
     use crate::conversation_route::is_request;
 
     assert!(is_request(kind::CATALOGUE));
-    assert!(!is_request(kind::CATALOGUE + 1));
+    assert!(is_request(kind::STEER));
+    assert!(!is_request(kind::STEER + 1));
     assert!(!is_request(kind::VOUCH));
 }
 

@@ -89,6 +89,8 @@ pub struct Translator {
     efforts: HashMap<String, Vec<String>>,
     /// Progress notes still open, whose words are not part of the answer.
     notes: HashSet<String>,
+    /// Messages steered into the turn that it has not taken up yet.
+    steers: Vec<String>,
     /// Where the conversation works, once its skills have been asked for.
     folder: PathBuf,
     catalogue: Catalogue,
@@ -120,6 +122,7 @@ impl Translator {
             error_reported: false,
             efforts,
             notes: HashSet::new(),
+            steers: Vec::new(),
             folder: PathBuf::new(),
             catalogue: Catalogue::loading(),
             listing: 0,
@@ -135,6 +138,17 @@ impl Translator {
             self.effort = text(&answer["reasoningEffort"]);
         }
         self.status()
+    }
+
+    /// The turn a message can be steered into, which from here on is expected to take it up.
+    pub fn steering(&mut self, key: &str) -> Option<String> {
+        let turn = self.turn.clone()?;
+        self.steers.push(key.to_owned());
+        Some(turn)
+    }
+
+    pub fn not_steered(&mut self, key: &str) {
+        self.steers.retain(|steer| steer != key);
     }
 
     /// The request for this folder's skills. Its answer is told apart by its id.
@@ -277,6 +291,13 @@ impl Translator {
                 events.push(AgentEvent::TurnStarted);
             }
             "turn/completed" => self.completed(&params["turn"], events),
+            "item/started" if params["item"]["type"] == "userMessage" => {
+                let client = params["item"]["clientId"].as_str();
+                if let Some(index) = self.steers.iter().position(|key| Some(&**key) == client) {
+                    let key = self.steers.remove(index);
+                    events.push(AgentEvent::Steered { key });
+                }
+            }
             "item/started" => self.item_started(&params["item"], events),
             "item/completed" => self.item_completed(&params["item"], events),
             "item/agentMessage/delta" => {
@@ -374,6 +395,8 @@ impl Translator {
         self.batches.retain(|request, _| open.contains(request));
         self.changes.clear();
         self.turn = None;
+        let lost = self.steers.drain(..);
+        events.extend(lost.map(|key| AgentEvent::SteerLost { key }));
         events.push(AgentEvent::TurnCompleted { status });
     }
 

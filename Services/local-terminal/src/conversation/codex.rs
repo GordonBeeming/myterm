@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::agent::{
     Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue as Commands, Model,
-    StartOptions,
+    StartOptions, Steer,
 };
 use super::events::Permissions;
 use super::protocol::{Decision, ErrorCode, Failure};
@@ -28,6 +28,8 @@ use translate::{Output, Translator};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shorter, as a turn is running that the person may want to stop or answer meanwhile.
+const STEER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an availability answer is trusted, so that signing in is noticed without a restart.
 const INFO_LIFETIME: Duration = Duration::from_secs(30);
 /// Models and their reasoning levels change with the account and the installed version.
@@ -462,8 +464,8 @@ impl Codex {
         Ok(())
     }
 
-    /// Adds to the turn that is running.
-    fn steer(&self, turn: &str, text: &str) -> Result<(), Failure> {
+    /// Adds the words of an answer to the turn that is running.
+    fn add(&self, turn: &str, text: &str) -> Result<(), Failure> {
         self.client.send(
             "turn/steer",
             json!({"threadId": self.thread, "expectedTurnId": turn, "input": input(text)}),
@@ -498,6 +500,31 @@ impl Agent for Codex {
             .map(|_| ())
     }
 
+    fn steer(&mut self, key: &str, text: &str) -> Result<Steer, Failure> {
+        let Some(turn) = lock(&self.translator).steering(key) else {
+            return Ok(Steer::Refused);
+        };
+        let params = json!({
+            "threadId": self.thread,
+            "expectedTurnId": turn,
+            "clientUserMessageId": key,
+            "input": input(text),
+        });
+        match self.client.ask("turn/steer", params, STEER_TIMEOUT) {
+            Ok(Ok(_)) => Ok(Steer::Taken),
+            Ok(Err(refusal)) => {
+                eprintln!("{refusal}");
+                lock(&self.translator).not_steered(key);
+                Ok(Steer::Refused)
+            }
+            Err(failure) => {
+                // It may have been taken. The turn goes on, and says so or ends without it.
+                eprintln!("Could not steer Codex: {}", failure.message);
+                Ok(Steer::Unanswered)
+            }
+        }
+    }
+
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure> {
         // Forgotten only once handed over, so that a failure leaves it there to answer again.
         let answered = lock(&self.translator).answer(prompt_key, decision)?;
@@ -508,7 +535,7 @@ impl Agent for Codex {
         if let Some(text) = answered.message {
             let turn = lock(&self.translator).turn();
             let sent = match turn {
-                Some(turn) => self.steer(&turn, &text),
+                Some(turn) => self.add(&turn, &text),
                 None => self.send(&text),
             };
             match sent {

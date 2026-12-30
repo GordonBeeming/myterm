@@ -60,6 +60,8 @@ fn line(event: &AgentEvent) -> Option<String> {
         AgentEvent::PromptCleared { .. } => "cleared".into(),
         AgentEvent::Error { message, .. } => format!("error {message}"),
         AgentEvent::Exited => "exited".into(),
+        AgentEvent::Steered { key } => format!("steered {key}"),
+        AgentEvent::SteerLost { key } => format!("lost {key}"),
         AgentEvent::Permissions(permissions) => format!("permissions {}", name(permissions)),
         AgentEvent::Status(_)
         | AgentEvent::ItemDelta { .. }
@@ -601,6 +603,136 @@ fn conversation_claude_live_turn_through_the_host() {
     println!(
         "live turn: {claude:?} status={} durationMs={} toolCalls={} tools={tools:?} answer={answer:?}",
         turn["status"], turn["durationMs"], turn["toolCalls"]
+    );
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_queue_is_steered_into_the_running_turn() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("live").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    // This process is the server too, which would otherwise make its own client a frontend.
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    request(
+        &mut stream,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+        "1",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "1"
+    });
+    let folder = project.to_string_lossy();
+    request(
+        &mut stream,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder, "model": "haiku",
+               "permissions": "skip"}),
+        "2",
+    );
+    let created = until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "2"
+    });
+    let conversation = created["result"]["summary"]["id"].clone();
+    request(
+        &mut stream,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+        "3",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "3"
+    });
+    let first = json!({
+        "conversation": conversation,
+        "text": "Run the shell command `sleep 8` on its own in the foreground. After it finishes, \
+                 run `echo finished` as a second command. Then reply with one short line.",
+    });
+    request(&mut stream, kind::SEND, first, "first");
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "first"
+    });
+    until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT
+            && body["event"]["type"] == "item.started"
+            && body["event"]["tool"].is_string()
+    });
+    let mut queued = Vec::new();
+    for fruit in ["mango", "papaya"] {
+        let send = json!({
+            "conversation": conversation,
+            "text": format!("Also put the word {fruit} in that one line."),
+        });
+        request(&mut stream, kind::SEND, send, fruit);
+        let reply = until(&mut stream, &mut events, |_, body: &Value| {
+            body["id"] == fruit
+        });
+        queued.push(reply["result"]["messageId"].clone());
+    }
+    let steer = json!({"conversation": conversation, "message": queued[1]});
+    request(&mut stream, kind::STEER, steer, "steer");
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "steer"
+    });
+    until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT && body["event"]["type"] == "turn.completed"
+    });
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    let of = |name: &str| {
+        events
+            .iter()
+            .filter(|event| event["type"] == name)
+            .collect::<Vec<_>>()
+    };
+    let delivered: Vec<_> = of("message.delivery")
+        .into_iter()
+        .filter(|event| event["delivery"] == "delivered" && queued.contains(&event["message"]))
+        .map(|event| event["message"].clone())
+        .collect();
+    let answer = of("item.completed")
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .next_back()
+        .unwrap_or_default()
+        .to_owned();
+    println!(
+        "live steer: answered {answer:?}, {}ms",
+        of("turn.completed")[0]["durationMs"]
+    );
+    assert_eq!(of("turn.started").len(), 1, "{events:#?}");
+    assert_eq!(delivered, queued, "{events:#?}");
+    assert!(
+        answer.contains("mango") && answer.contains("papaya"),
+        "{events:#?}"
     );
 }
 
@@ -1656,4 +1788,115 @@ fn a_note_on_one_of_two_choices_says_which_it_is_about() {
         output.writes[0]["response"]["response"]["updatedInput"]["annotations"]["Where?"]["notes"],
         "B: staging only"
     );
+}
+
+/// The shapes the CLI was seen to answer a message sent mid-turn with.
+fn echo(key: &str, text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text},
+           "parent_tool_use_id": null, "uuid": key, "isReplay": true})
+}
+
+fn ended(reason: &str) -> Value {
+    json!({"type": "result", "subtype": "success", "is_error": false, "terminal_reason": reason})
+}
+
+fn steer(replay: &mut Replay, key: &str, text: &str) {
+    let output = replay.protocol.steer(key, text).expect("a turn is running");
+    replay.take(output);
+}
+
+fn hear(replay: &mut Replay, line: &Value) {
+    let output = replay.protocol.receive(&line.to_string());
+    replay.take(output);
+}
+
+#[test]
+fn a_steered_message_is_named_and_read_within_the_turn() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "also this");
+    let written = replay.written.last().unwrap();
+    assert_eq!(written["uuid"], "one");
+    assert_eq!(written["message"]["content"], "also this");
+    // Another message's echo is not this one's.
+    hear(&mut replay, &echo("other", "also this"));
+    let before = replay.lines.len();
+    hear(&mut replay, &echo("one", "also this"));
+    hear(&mut replay, &ended("completed"));
+    assert_eq!(replay.lines[before], "steered one");
+    assert_eq!(
+        replay
+            .text()
+            .iter()
+            .filter(|line| **line == "steered one")
+            .count(),
+        1
+    );
+    assert_eq!(turns(&replay), (1, 1));
+    // With no turn there is nothing to steer.
+    assert!(replay.protocol.steer("late", "too late").is_none());
+}
+
+/// How many turns were started and ended.
+fn turns(replay: &Replay) -> (usize, usize) {
+    let count = |wanted: fn(&AgentEvent) -> bool| {
+        replay.events.iter().filter(|event| wanted(event)).count()
+    };
+    (
+        count(|event| matches!(event, AgentEvent::TurnStarted)),
+        count(|event| matches!(event, AgentEvent::TurnCompleted { .. })),
+    )
+}
+
+#[test]
+fn messages_too_late_for_a_turn_get_the_next_one() {
+    for reason in ["completed", "aborted_tools"] {
+        let mut replay = fed(&[]);
+        steer(&mut replay, "one", "first");
+        steer(&mut replay, "two", "second");
+        hear(&mut replay, &ended(reason));
+        assert_eq!(turns(&replay), (2, 1), "{reason}");
+        hear(&mut replay, &echo("one", "first"));
+        hear(&mut replay, &echo("two", "first\nsecond"));
+        hear(&mut replay, &ended("completed"));
+        assert_eq!(turns(&replay), (2, 2), "{reason}");
+        assert!(replay.text().contains(&"steered two"));
+    }
+}
+
+#[test]
+fn a_steered_message_never_echoed_does_not_hold_the_conversation() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "first");
+    hear(&mut replay, &ended("completed"));
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"lost one"));
+    assert_eq!(turns(&replay), (2, 2));
+}
+
+#[test]
+fn a_message_steered_into_a_turn_begun_for_another_outlives_it() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "first");
+    hear(&mut replay, &ended("completed"));
+    steer(&mut replay, "two", "second");
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"lost one"));
+    assert!(!replay.text().contains(&"lost two"));
+    hear(&mut replay, &echo("two", "second"));
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"steered two"));
+    assert_eq!(turns(&replay), (3, 3));
+}
+
+#[test]
+fn an_echo_for_a_newer_message_does_not_keep_an_older_one_waiting() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "first");
+    hear(&mut replay, &ended("completed"));
+    steer(&mut replay, "two", "second");
+    hear(&mut replay, &echo("two", "second"));
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"steered two"));
+    assert!(replay.text().contains(&"lost one"));
+    assert_eq!(turns(&replay), (2, 2));
 }

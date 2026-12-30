@@ -27,7 +27,8 @@ pub enum Incoming {
 }
 
 enum Waiter {
-    Reply(Sender<Result<Value, Failure>>),
+    /// Told the answer, or why Codex refused.
+    Reply(Sender<Result<Value, String>>),
     /// Nobody waits, but a refusal is still passed on as a message.
     Report,
 }
@@ -141,10 +142,20 @@ impl Client {
     }
 
     pub fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value, Failure> {
+        self.ask(method, params, limit)?.map_err(Failure::internal)
+    }
+
+    /// Like `request`, but tells a refusal, after which nothing was done, from not knowing.
+    pub fn ask(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Result<Value, String>, Failure> {
         let (sender, receiver) = mpsc::channel();
         let id = self.call(method, params, Waiter::Reply(sender))?;
         match receiver.recv_timeout(limit) {
-            Ok(answer) => answer,
+            Ok(answer) => Ok(answer),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 lock(&self.shared.waiting).remove(&id);
@@ -241,7 +252,7 @@ fn read(
         match waiter {
             Some(Waiter::Reply(sender)) => {
                 let answer = match refusal {
-                    Some(refusal) => Err(Failure::internal(refusal)),
+                    Some(refusal) => Err(refusal),
                     None => Ok(message["result"].clone()),
                 };
                 // The requester may have given up.

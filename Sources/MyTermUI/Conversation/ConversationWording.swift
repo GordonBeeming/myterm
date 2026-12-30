@@ -62,6 +62,7 @@ public enum ConversationWording {
         switch delivery {
         case .delivered: nil
         case .queued: "Queued · sends when this step finishes"
+        case .steering: "Steering · read at the next step"
         case .sending: "Sending…"
         case .undelivered: "Not delivered"
         case .uncertain: "May not have been delivered. Check the conversation first."

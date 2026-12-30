@@ -1,12 +1,14 @@
 import Foundation
 
 public enum ConversationDelivery: ConversationStringValue {
-    case queued, sending, delivered, undelivered, uncertain
+    /// `steering` is with the agent, which reads it at the next point its turn allows.
+    case queued, steering, sending, delivered, undelivered, uncertain
     case other(String)
 
     public init(_ value: String) {
         switch value {
         case "queued": self = .queued
+        case "steering": self = .steering
         case "sending": self = .sending
         case "delivered": self = .delivered
         case "undelivered": self = .undelivered
@@ -18,6 +20,7 @@ public enum ConversationDelivery: ConversationStringValue {
     public var value: String {
         switch self {
         case .queued: "queued"
+        case .steering: "steering"
         case .sending: "sending"
         case .delivered: "delivered"
         case .undelivered: "undelivered"

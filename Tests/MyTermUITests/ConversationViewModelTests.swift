@@ -1772,6 +1772,87 @@ final class ConversationViewModelTests: XCTestCase {
         let answers = await transport.requests(of: .answer)
         XCTAssertEqual(answers.count, 1)
     }
+
+    // MARK: Steering
+
+    private func queue(_ ids: String..., in transport: ScriptedConversationTransport) async throws {
+        let author = ConversationAuthor(clientId: "c", name: "Test Mac", kind: .mac)
+        try await transport.append(.stateChanged(.init(kind: .working)))
+        for id in ids {
+            try await transport.append(.userMessage(.init(message: id, text: id, author: author, delivery: .queued)))
+        }
+    }
+
+    private func message(_ id: String, in model: ConversationViewModel) -> ConversationMessageEntry? {
+        model.entries.lazy.compactMap {
+            if case .userMessage(let message) = $0, message.id == id { message } else { nil }
+        }.first
+    }
+
+    private func label(_ id: String, in model: ConversationViewModel) -> String? {
+        message(id, in: model).flatMap { model.steerLabel(for: $0) }
+    }
+
+    func testOnlyTheLastQueuedMessageSteersAndItTakesTheWholeQueue() async throws {
+        let (model, transport) = try await make()
+        try await queue("q1", in: transport)
+        try await until { message("q1", in: model) != nil }
+        XCTAssertEqual(label("q1", in: model), "Steer now")
+        try await queue("q2", "q3", in: transport)
+        try await until { message("q3", in: model) != nil }
+        XCTAssertNil(label("q1", in: model))
+        XCTAssertNil(label("q2", in: model))
+        XCTAssertEqual(label("q3", in: model), "Steer all 3 now")
+
+        await model.steerQueue()
+        let frames = await transport.requests(of: .steer)
+        XCTAssertEqual(frames.count, 1)
+        let sent = try JSONDecoder().decode(ConversationRequest.Steer.self, from: XCTUnwrap(frames.first).payload)
+        XCTAssertEqual(sent.message, "q3")
+
+        for id in ["q1", "q2", "q3"] { try await transport.append(.messageDelivery(message: id, delivery: .steering)) }
+        try await until { message("q3", in: model)?.delivery == .steering }
+        XCTAssertNil(label("q3", in: model))
+        XCTAssertNotNil(ConversationWording.deliveryLabel(.steering))
+    }
+
+    private func steers(_ transport: ScriptedConversationTransport) async throws -> [Bool?] {
+        try await transport.requests(of: .send).map {
+            try JSONDecoder().decode(ConversationRequest.Send.self, from: $0.payload).steer
+        }
+    }
+
+    func testSendingQueuesUnlessAskedToSteer() async throws {
+        let (model, transport) = try await make()
+        try await queue(in: transport)
+        try await until { model.canSteer }
+        model.draft = "after"
+        await model.send()
+        model.draft = "now"
+        await model.send(steer: true)
+        let sent = try await steers(transport)
+        XCTAssertEqual(sent, [nil, true])
+    }
+
+    func testAServerThatCannotSteerQueuesInstead() async throws {
+        let (model, transport) = try await make()
+        await transport.setFeatures([])
+        await transport.disconnect()
+        try await until { !model.isConnected }
+        await transport.reconnect()
+        try await until { model.isLive }
+        try await queue("q1", in: transport)
+        try await until { message("q1", in: model) != nil }
+        XCTAssertFalse(model.canSteer)
+        XCTAssertNil(label("q1", in: model))
+        await model.steerQueue()
+        model.draft = "now"
+        await model.send(steer: true)
+        let sent = try await steers(transport)
+        XCTAssertEqual(sent, [nil])
+        let steerRequests = await transport.requests(of: .steer)
+        XCTAssertTrue(steerRequests.isEmpty)
+    }
 }
 
 /// A server that turns every message down, gives each create its own conversation, and can

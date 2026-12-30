@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::{Core, Host, DELTA_LIMIT};
 use crate::conversation::agent::AgentFactory;
 use crate::conversation::agent::{
-    Agent, AgentEvent, AgentSink, Catalogue, ItemEnd, ItemStart, PromptAsk, StartOptions,
+    Agent, AgentEvent, AgentSink, Catalogue, ItemEnd, ItemStart, PromptAsk, StartOptions, Steer,
 };
 use crate::conversation::artifacts::{self, Found, Origin};
 use crate::conversation::connection::Work;
@@ -57,7 +57,13 @@ pub enum Command {
         /// The sending client's requests in progress, which a setup script counts against.
         background: Arc<AtomicUsize>,
         text: String,
+        /// Into the turn that is running, rather than after it.
+        steer: bool,
         author: Author,
+        reply: Reply,
+    },
+    Steer {
+        message: String,
         reply: Reply,
     },
     Answer {
@@ -163,6 +169,10 @@ pub struct Running {
     may_queue: bool,
     /// The message handed to the agent that it has not yet shown it received.
     sending: Option<String>,
+    /// The last queued message to go into the running turn; those ahead of it go too.
+    steer_through: Option<String>,
+    /// Messages steered in that the agent has not yet said anything of.
+    steered: Vec<String>,
     retry_at: Option<Instant>,
     /// Writes the log refused about things that have already happened.
     owed: Vec<Owed>,
@@ -203,6 +213,8 @@ impl Running {
             waiting_for_room: false,
             may_queue: true,
             sending: None,
+            steer_through: None,
+            steered: Vec::new(),
             retry_at: None,
             owed: Vec::new(),
             owed_at: None,
@@ -430,10 +442,15 @@ impl Running {
                 request,
                 background,
                 text,
+                steer,
                 author,
                 reply,
             } => {
-                let result = self.accept(&request, &background, text, author);
+                let result = self.accept(&request, &background, text, steer, author);
+                reply(result);
+            }
+            Command::Steer { message, reply } => {
+                let result = self.request_steer(message);
                 reply(result);
             }
             Command::Answer {
@@ -586,6 +603,9 @@ impl Running {
         }
         self.group.clear();
         self.late_answer = None;
+        for message in std::mem::take(&mut self.steered) {
+            self.record_delivery(message, Delivery::Uncertain);
+        }
         if let Some(agent) = self.agent.take() {
             self.stale = Some(agent);
             self.outdated = Status::default();
@@ -629,6 +649,7 @@ impl Running {
         request: &Request,
         background: &Arc<AtomicUsize>,
         text: String,
+        steer: bool,
         author: Author,
     ) -> Result<Value, Failure> {
         let _claim = self.host.claim(request)?;
@@ -686,6 +707,9 @@ impl Running {
         }
         self.spoken = true;
         self.may_queue = true;
+        if steer {
+            self.steer_through = Some(message);
+        }
         Ok(result)
     }
 
@@ -765,17 +789,7 @@ impl Running {
 
     /// Records where a message has got to. The caller acts only if this succeeded.
     fn set_delivery(&self, message: &str, delivery: Delivery) -> Result<(), Failure> {
-        lock(&self.host.core).atomically(|core| {
-            core.store.set_delivery(self.id(), message, delivery)?;
-            core.append(
-                self.id(),
-                EventBody::MessageDelivery {
-                    message: message.to_owned(),
-                    delivery,
-                },
-            )
-            .map(|_| ())
-        })
+        lock(&self.host.core).atomically(|core| core.deliver(self.id(), message, delivery))
     }
 
     /// Says what became of the message the agent was handed, if that is still open. It is never
@@ -798,7 +812,15 @@ impl Running {
         if self.stale.is_some() {
             return;
         }
-        if self.turn.is_some() || self.awaiting_turn || self.late_answer.is_some() {
+        // One on its way back to the queue goes before those behind it.
+        let returning = |owed: &Owed| matches!(owed, Owed::Delivery(_, Delivery::Queued));
+        if self.owed.iter().any(returning) {
+            return;
+        }
+        if self.turn.is_some() {
+            return self.steer_queued();
+        }
+        if self.awaiting_turn || self.late_answer.is_some() {
             return;
         }
         if self.record.summary.archived {
@@ -857,6 +879,77 @@ impl Running {
             self.end_agent();
             self.settle(Delivery::Uncertain);
             self.agent_failed(failure);
+        }
+    }
+
+    fn request_steer(&mut self, message: String) -> Result<Value, Failure> {
+        if self.record.summary.archived {
+            return Err(Failure::invalid("This conversation is archived."));
+        }
+        self.host.permit(self.record.summary.permissions)?;
+        // One that has just left the queue by itself needs nothing more.
+        self.steer_through = Some(message);
+        Ok(json!({}))
+    }
+
+    /// Hands the running turn what the person asked to put into it, in the order it was queued.
+    fn steer_queued(&mut self) {
+        let Some(through) = self.steer_through.clone() else {
+            return;
+        };
+        if self.retry_at.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        self.retry_at = None;
+        let queued = lock(&self.host.core)
+            .store
+            .messages(self.id(), Delivery::Queued);
+        let mut queued = match queued {
+            Ok(queued) => queued,
+            Err(failure) => return self.back_off(failure),
+        };
+        let last = queued.iter().position(|queued| queued.message == through);
+        queued.truncate(last.map_or(0, |last| last + 1));
+        for Message { message, text, .. } in queued {
+            let Some(agent) = &mut self.agent else {
+                return;
+            };
+            // Claimed before the agent sees it, so it can never be picked up twice.
+            let claimed = lock(&self.host.core).atomically(|core| {
+                core.deliver(&self.record.summary.id, &message, Delivery::Steering)
+            });
+            if let Err(failure) = claimed {
+                return self.back_off(failure);
+            }
+            match agent.steer(&message, &text) {
+                Ok(Steer::Taken) => self.steered.push(message),
+                Ok(Steer::Unanswered) => {
+                    self.steered.push(message);
+                    break;
+                }
+                Ok(Steer::Refused) => {
+                    // It and those behind it wait for the turn to end, as if never steered.
+                    self.record_delivery(message, Delivery::Queued);
+                    break;
+                }
+                Err(failure) => {
+                    self.steered.push(message);
+                    self.steer_through = None;
+                    self.finish_turn(TurnStatus::Failed);
+                    self.end_agent();
+                    self.agent_failed(failure);
+                    return;
+                }
+            }
+        }
+        self.steer_through = None;
+    }
+
+    /// Says what became of a steered message, once.
+    fn settle_steered(&mut self, message: &str, delivery: Delivery) {
+        if let Some(index) = self.steered.iter().position(|steered| steered == message) {
+            let message = self.steered.remove(index);
+            self.record_delivery(message, delivery);
         }
     }
 
@@ -1140,6 +1233,13 @@ impl Running {
         self.review = false;
         self.waiting_for_room = false;
         self.may_queue = false;
+        self.steer_through = None;
+        for owed in &mut self.owed {
+            // It is not going back to a queue that nothing will be sent from.
+            if let Owed::Delivery(_, delivery @ Delivery::Queued) = owed {
+                *delivery = Delivery::Undelivered;
+            }
+        }
         self.retry_at = None;
         self.update_state();
         Ok(json!({}))
@@ -1206,7 +1306,11 @@ impl Running {
         }
         if !matches!(
             event,
-            AgentEvent::OpenUrl { .. } | AgentEvent::Status(_) | AgentEvent::Session { .. }
+            AgentEvent::OpenUrl { .. }
+                | AgentEvent::Status(_)
+                | AgentEvent::Session { .. }
+                | AgentEvent::Steered { .. }
+                | AgentEvent::SteerLost { .. }
         ) {
             self.review = false;
         }
@@ -1225,7 +1329,11 @@ impl Running {
             AgentEvent::TurnCompleted { status } => {
                 self.abandon_group();
                 self.finish_turn(status);
+                // The agent goes on to these by itself; nothing queued may cut in.
+                self.awaiting_turn = !self.steered.is_empty();
             }
+            AgentEvent::Steered { key } => self.settle_steered(&key, Delivery::Delivered),
+            AgentEvent::SteerLost { key } => self.settle_steered(&key, Delivery::Uncertain),
             AgentEvent::ItemStarted(start) => self.start_item(start),
             AgentEvent::ItemDelta { key, text } => self.delta(&key, &text),
             AgentEvent::ItemHeadline { key, headline } => {
@@ -1701,6 +1809,18 @@ impl Core {
             ));
         }
         Ok(())
+    }
+
+    fn deliver(&mut self, id: &str, message: &str, delivery: Delivery) -> Result<(), Failure> {
+        self.store.set_delivery(id, message, delivery)?;
+        self.append(
+            id,
+            EventBody::MessageDelivery {
+                message: message.to_owned(),
+                delivery,
+            },
+        )
+        .map(|_| ())
     }
 
     /// What archiving writes: nothing still waiting will be sent.

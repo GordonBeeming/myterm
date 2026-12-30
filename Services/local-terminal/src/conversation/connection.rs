@@ -22,7 +22,7 @@ use super::util::lock;
 
 /// What this server does beyond the first protocol. A client sends a new kind of request only
 /// when it is named here: an older server may close the stream on one it does not know.
-const FEATURES: [&str; 2] = ["catalogue", "promptGroups"];
+const FEATURES: [&str; 3] = ["catalogue", "promptGroups", "steer"];
 const MAX_CONNECTIONS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const NAME_LIMIT: usize = 200;
@@ -400,7 +400,18 @@ impl Connection {
                         request: accepted,
                         background: Arc::clone(&self.background),
                         text: send.text,
+                        steer: send.steer,
                         author,
+                        reply: self.responder(request),
+                    },
+                )?;
+            }
+            kind::STEER => {
+                let steer: protocol::Steer = body(value)?;
+                self.host.command(
+                    &steer.conversation,
+                    Command::Steer {
+                        message: steer.message,
                         reply: self.responder(request),
                     },
                 )?;

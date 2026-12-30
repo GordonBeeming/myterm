@@ -28,6 +28,7 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
     // left, but sending it now would start work nobody is watching for.
     for (from, to) in [
         (Delivery::Sending, Delivery::Uncertain),
+        (Delivery::Steering, Delivery::Uncertain),
         (Delivery::Queued, Delivery::Undelivered),
     ] {
         for message in store.messages(&id, from)? {

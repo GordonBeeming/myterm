@@ -35,6 +35,7 @@ pub mod kind {
     pub const UNSUBSCRIBE: u8 = 39;
     pub const SET_PERMISSIONS: u8 = 40;
     pub const CATALOGUE: u8 = 41;
+    pub const STEER: u8 = 42;
     /// Only a frontend sends this, as its first frame, to say which client it is forwarding.
     pub const VOUCH: u8 = 64;
 
@@ -159,6 +160,16 @@ pub struct ItemDetail {
 pub struct Send {
     pub conversation: String,
     pub text: String,
+    /// Into the turn that is running, with everything queued ahead of it.
+    #[serde(default)]
+    pub steer: bool,
+}
+
+/// Steers a queued message, and everything queued ahead of it.
+#[derive(Debug, Deserialize)]
+pub struct Steer {
+    pub conversation: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

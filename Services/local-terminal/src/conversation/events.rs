@@ -107,6 +107,8 @@ pub struct Author {
 #[serde(rename_all = "camelCase")]
 pub enum Delivery {
     Queued,
+    /// With the agent, which reads it at the next point its turn allows.
+    Steering,
     Sending,
     Delivered,
     Undelivered,
