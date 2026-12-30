@@ -10,7 +10,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
     private let pageSize: Int
     private var log: [ConversationSequencedEvent]
     private var details: [String: ConversationItemDetailResult]
-    private var features = [ConversationFeature.catalogue, ConversationFeature.promptGroups,
+    private var features = [ConversationFeature.catalogue, ConversationFeature.images, ConversationFeature.promptGroups,
                             ConversationFeature.steer]
     private var catalogue = ScriptedConversationTransport.sampleCatalogue
     private var routeFeatures: [String]?
@@ -208,7 +208,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
                 sent[id] = messageID
                 let author = ConversationAuthor(clientId: "scripted-client", name: clientName, kind: clientKind)
                 try append(.userMessage(ConversationUserMessage(
-                    message: messageID, text: request.text, author: author, delivery: .delivered, request: id)))
+                    message: messageID, text: request.text, images: request.images, author: author, delivery: .delivered, request: id)))
             }
             try ok(id, ConversationSendResult(messageId: messageID), answered)
         case .create:

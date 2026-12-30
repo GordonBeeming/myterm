@@ -173,6 +173,12 @@ public final class ConversationViewModel {
     /// The cursor position the composer has to move to, after something was inserted.
     public internal(set) var caretRequest: ConversationCaretRequest?
 
+    // Images pasted into the message; see ConversationViewModel+Images.
+    /// Everything pasted since the last send, including what has since been deleted from the text.
+    var attachedImages: [ConversationAttachedImage] = []
+    /// Set by a host on the same computer as the server, which can then take pasted images.
+    @ObservationIgnored public var imageFiles: ConversationImageFiles?
+
     // The catalogue of commands and skills; see ConversationViewModel+Catalogue.
     var catalogue: ConversationCatalogue?
     var catalogueOwner: ConversationCatalogueKey?
@@ -202,7 +208,7 @@ public final class ConversationViewModel {
     public var picks: ConversationPicks { choices.picks }
     public private(set) var options: ConversationOptionsResult?
     public private(set) var optionsError: String?
-    public private(set) var actionError: String?
+    public internal(set) var actionError: String?
     public private(set) var isCreating = false
     /// When this pane first saw the turn in flight; the log does not say when it began.
     public private(set) var workingSince: Date?
@@ -253,6 +259,9 @@ public final class ConversationViewModel {
 
     @ObservationIgnored private var lastScrollOffset: CGFloat = 0
     @ObservationIgnored private var lastContentHeight: CGFloat = 0
+    @ObservationIgnored private var lastViewportHeight: CGFloat = 0
+    /// Where the transcript was when its height last changed.
+    @ObservationIgnored private var offsetBeforeResize: CGFloat?
     @ObservationIgnored private var createRequestID = UUID().uuidString
     @ObservationIgnored private var seenPages: Set<String>?
     /// What `options` was fetched for.
@@ -343,23 +352,22 @@ public final class ConversationViewModel {
     public var isWorking: Bool { state.kind == .working }
 
     /// A turn is in flight, whether it is running or stopped on the person.
-    public var canInterrupt: Bool {
-        switch state.kind {
-        case .working: true
-        case .waiting: state.waitingFor != .message
-        case .idle, .other: false
-        }
-    }
+    public var canInterrupt: Bool { state.isInTurn }
 
     /// A message can go into the turn that is running rather than wait for it to end.
     public var canSteer: Bool {
         canInterrupt && !choicesAreOpen && session.supports(ConversationFeature.steer)
     }
 
+    /// Messages the agent has yet to take up, which are shown at the composer and not in the
+    /// conversation.
+    public var messageQueue: [ConversationMessageEntry] { timeline?.waitingMessages ?? [] }
+
+    /// The conversation, without what `messageQueue` shows.
+    public var transcript: [ConversationEntry] { timeline?.settledEntries ?? [] }
+
     private var queuedMessages: [String] {
-        entries.compactMap {
-            if case .userMessage(let message) = $0, message.delivery == .queued { message.id } else { nil }
-        }
+        messageQueue.filter { $0.delivery == .queued }.map(\.id)
     }
 
     /// What steering `message` would send, when it is the one to steer from: the last queued, which
@@ -431,7 +439,7 @@ public final class ConversationViewModel {
 
     public var canSend: Bool {
         // One at a time: a second send's outcome must not be mistaken for the first's.
-        composerDisabledReason == nil && !isSending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        composerDisabledReason == nil && !isSending && !isPreparingImages && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             // Sending before the choices arrive would create with another agent's or folder's defaults.
             && (!choicesAreOpen || loadedOptionsKey == optionsKey)
     }
@@ -543,7 +551,10 @@ public final class ConversationViewModel {
         switch stateLine {
         case .connection(let text): (nil, text)
         case .state(let state):
-            (ConversationWording.stateTitle(state), ConversationWording.stateDetail(state))
+            // What it is, rather than how much: the count is beside it.
+            (ConversationWording.stateTitle(state), state.worksInBackground
+                ? state.background.map(ConversationWording.backgroundTitle).joined(separator: ", ")
+                : ConversationWording.stateDetail(state))
         case nil: nil
         }
     }
@@ -589,7 +600,7 @@ public final class ConversationViewModel {
             case .failed(let message): message
             case .disconnected, .ready: "Reconnecting to \(serverName)…"
             }
-            return .connection(isWorking ? "\(connection) · \(agentName) keeps working" : connection)
+            return .connection(isWorking || state.worksInBackground ? "\(connection) · \(agentName) keeps working" : connection)
         }
         if ConversationWording.shownKind(state) != .idle { return .state(state) }
         // Idle is only news once something has run.
@@ -707,16 +718,23 @@ public final class ConversationViewModel {
     // MARK: Scrolling
 
     /// Following stops only when the person scrolls up: content growing under a still offset,
-    /// as a streamed answer does, keeps the view pinned.
+    /// as a streamed answer does, keeps the view pinned. So does a change of height, after which
+    /// the scroll view goes to the bottom and then back to the offset it had.
     public func scrollChanged(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
         defer {
             lastScrollOffset = offset
             lastContentHeight = contentHeight
+            lastViewportHeight = viewportHeight
         }
+        if lastViewportHeight > 0, abs(viewportHeight - lastViewportHeight) >= 1 { offsetBeforeResize = lastScrollOffset }
         if contentHeight - offset - viewportHeight <= 24 {
             isPinnedToBottom = true
         } else if offset < lastScrollOffset - 1, abs(contentHeight - lastContentHeight) < 1 {
-            isPinnedToBottom = false
+            if let before = offsetBeforeResize, abs(offset - before) < 1 {
+                offsetBeforeResize = nil
+            } else {
+                isPinnedToBottom = false
+            }
         }
     }
 
@@ -730,14 +748,21 @@ public final class ConversationViewModel {
     public func send(steer: Bool = false) async {
         guard canSend, !isShutDown else { return }
         let text = draft
+        let images = sendableImages
+        // Bringing a message back can add its images to a draft that has its own.
+        guard images.count <= Self.imageLimit else {
+            actionError = Self.tooManyImages
+            return
+        }
         let isFirst = choicesAreOpen
-        if isFirst, let problem = Self.sizeProblem(text) {
+        if isFirst, let problem = Self.sizeProblem(text, images: images) {
             actionError = problem
             return
         }
         isSending = true
         isShowingSettings = false
         draft = ""
+        attachedImages = []
         actionError = nil
         isPinnedToBottom = true
         // Where this message is going is settled now: waiting for the skill list takes a while,
@@ -749,7 +774,7 @@ public final class ConversationViewModel {
         // A refusal gives back what was typed, not this.
         guard let outgoing = await translated(text), conversationID == target, !isShutDown else {
             isSending = false
-            restoreDraft(text)
+            restoreDraft(text, images: images)
             return
         }
         var replaced: String?
@@ -760,7 +785,7 @@ public final class ConversationViewModel {
             replaced = target
             guard let creation, let created = await create(creation, from: chosen) else {
                 isSending = false
-                restoreDraft(text)
+                restoreDraft(text, images: images)
                 return
             }
             conversation = created
@@ -769,7 +794,7 @@ public final class ConversationViewModel {
         let request = UUID().uuidString
         var wasRefused = false
         do {
-            try await session.send(outgoing, to: conversation, steer: steer, id: request)
+            try await session.send(outgoing, images: images, to: conversation, steer: steer, id: request)
             firstSendWasRefused = false
             createdPicks = nil
         } catch {
@@ -782,7 +807,7 @@ public final class ConversationViewModel {
             // Otherwise the message stays in the transcript with its delivery state.
             // A model on its way out keeps a certainly undelivered message: its transcript goes with it.
             if (isFirst || isShutDown) && wasRefused || error as? ConversationSessionError == .messageTooLarge {
-                restoreDraft(text)
+                restoreDraft(text, images: images)
             }
         }
         // An uncertain send counts: the conversation exists, and these are the choices last used.
@@ -803,24 +828,25 @@ public final class ConversationViewModel {
     }
 
     /// Checked before creating, so a message that can never be sent leaves no conversation behind.
-    private static func sizeProblem(_ text: String) -> String? {
+    private static func sizeProblem(_ text: String, images: [ConversationImage]) -> String? {
         do {
             _ = try ConversationFrameCodec.frame(
-                ConversationRequest.Send(conversation: UUID().uuidString, text: text), id: UUID().uuidString)
+                ConversationRequest.Send(conversation: UUID().uuidString, text: text, images: images), id: UUID().uuidString)
             return nil
         } catch {
             return ConversationSessionError.messageTooLarge.localizedDescription
         }
     }
 
-    private func restoreDraft(_ text: String) {
+    private func restoreDraft(_ text: String, images: [ConversationImage]) {
+        let text = reattach(images, to: text)
         caret = nil
         draft = draft.isEmpty ? text : "\(text)\n\(draft)"
     }
 
     /// Puts an unsent message back in the composer; sending it again is the person's call.
-    public func reuse(_ text: String) {
-        restoreDraft(text)
+    public func reuse(_ message: ConversationMessageEntry) {
+        restoreDraft(message.text, images: message.images)
     }
 
     private func creationRequest() -> ConversationRequest.Create {

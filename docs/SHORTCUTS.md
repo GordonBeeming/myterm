@@ -47,6 +47,7 @@ The jump palette searches folder, workspace, terminal and browser names. Press <
 | --- | --- |
 | Send, or queue while the agent is working | <kbd>↩</kbd> |
 | Send into the work under way (steer) | <kbd>⌘↩</kbd> |
+| Paste an image into the message | <kbd>⌘V</kbd> |
 | New line | <kbd>⇧↩</kbd> |
 | Stop the agent | <kbd>esc</kbd> |
 

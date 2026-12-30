@@ -149,12 +149,15 @@ final class ConversationPaneTests: XCTestCase {
     }
 
     func testEveryConversationStateMapsToTheTerminalIndicatorThatReadsTheSame() {
+        let task = [ConversationBackgroundTask(id: "b", kind: .command, title: "Tests")]
         let expected: [(ConversationState, AgentActivity?)] = [
             (ConversationState(kind: .working), .working),
             (ConversationState(kind: .waiting, waitingFor: .permission), .awaitingInput),
             (ConversationState(kind: .waiting, waitingFor: .question), .awaitingInput),
             (ConversationState(kind: .waiting, waitingFor: .review), .awaitingInput),
             (ConversationState(kind: .waiting, waitingFor: .message), .finished),
+            (ConversationState(kind: .waiting, waitingFor: .message, background: task), .working),
+            (ConversationState(kind: .waiting, waitingFor: .question, background: task), .awaitingInput),
             (ConversationState(kind: .waiting, waitingFor: .other("new")), .awaitingInput),
             (ConversationState(kind: .waiting), .awaitingInput),
             (.idle, nil),

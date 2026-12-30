@@ -65,7 +65,8 @@ public extension ConversationState {
     /// A wait for something this version does not know about still counts as a question: it is
     /// better to be asked to look than to miss that the agent is stuck.
     var agentActivity: AgentActivity? {
-        switch kind {
+        if worksInBackground { return .working }
+        return switch kind {
         case .working: .working
         case .waiting: waitingFor == .message ? .finished : .awaitingInput
         case .idle, .other: nil

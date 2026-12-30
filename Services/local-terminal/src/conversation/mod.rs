@@ -13,6 +13,7 @@ mod fanout;
 mod folders;
 mod gh;
 mod host;
+mod images;
 mod open;
 mod process;
 pub mod protocol;

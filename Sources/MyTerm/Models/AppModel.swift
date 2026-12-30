@@ -320,7 +320,11 @@ final class AppModel {
         let persistenceURL = channel.persistenceURL(applicationSupportDirectory: supportDirectory)
         terminalContinuityDirectory = persistenceURL.deletingLastPathComponent()
         let continuityDirectory = terminalContinuityDirectory
+        let imageFiles = ConversationImageFiles(directory: continuityDirectory.appending(
+            path: "conversation-images", directoryHint: .isDirectory))
+        conversationImageFiles = imageFiles
         DispatchQueue.global(qos: .utility).async {
+            imageFiles.prune()
             PersistentTerminalRuntime.pruneUnusedHelperCopies(directory: continuityDirectory)
         }
         let loadedStore = try WorkspaceStore(persistenceURL: persistenceURL)
@@ -437,6 +441,7 @@ final class AppModel {
         #endif
     }
 
+    let conversationImageFiles: ConversationImageFiles
     let conversations: ConversationCoordinator
     @ObservationIgnored weak var observedConversationSession: ConversationSession?
     @ObservationIgnored var conversationStartup: Task<Void, Never>?

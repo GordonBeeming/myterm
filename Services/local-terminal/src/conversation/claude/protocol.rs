@@ -14,7 +14,8 @@ use crate::conversation::agent::{
     AgentEvent, Catalogue, ItemEnd, ItemStart, Model, PromptAsk, PromptGroup,
 };
 use crate::conversation::events::{
-    Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status, TurnStatus,
+    BackgroundKind, BackgroundTask, Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status,
+    TurnStatus,
 };
 use crate::conversation::protocol::{Decision, ErrorCode, Failure};
 use crate::conversation::util::prefix;
@@ -100,16 +101,29 @@ pub struct Protocol {
     /// The request whose answer will replace the catalogue, and how long it is waited for.
     refreshing: Option<(String, Instant)>,
     skipped: u64,
+    /// Whether the last list of background tasks had any in it.
+    pub background: bool,
+}
+
+/// Allowing edits for a session has no setting of its own here.
+fn level(mode: &str) -> Option<Permissions> {
+    match mode {
+        "default" => Some(Permissions::Ask),
+        "plan" => Some(Permissions::Plan),
+        "auto" => Some(Permissions::Skip),
+        "bypassPermissions" => Some(Permissions::Full),
+        _ => None,
+    }
 }
 
 fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn user_line(text: &str) -> Value {
+fn user_line(content: impl Into<Value>) -> Value {
     json!({
         "type": "user",
-        "message": {"role": "user", "content": text},
+        "message": {"role": "user", "content": content.into()},
         "parent_tool_use_id": null,
         "session_id": "",
     })
@@ -209,21 +223,21 @@ impl Protocol {
         self.mode = Some(spelled(mode));
     }
 
-    pub fn send(&mut self, text: &str) -> Output {
+    pub fn send(&mut self, content: impl Into<Value>) -> Output {
         let mut output = Output::default();
         self.begin(&mut output);
-        output.writes.push(user_line(text));
+        output.writes.push(user_line(content));
         output
     }
 
     /// The CLI takes a message sent mid-turn at the next tool result. One too late for that
     /// starts a turn of its own.
-    pub fn steer(&mut self, key: &str, text: &str) -> Option<Output> {
+    pub fn steer(&mut self, key: &str, content: impl Into<Value>) -> Option<Output> {
         if !self.in_turn {
             return None;
         }
         self.steers.push(key.to_owned());
-        let mut line = user_line(text);
+        let mut line = user_line(content);
         line["uuid"] = json!(key);
         Some(Output {
             writes: vec![line],
@@ -389,6 +403,11 @@ impl Protocol {
         }
     }
 
+    /// As the CLI last had them.
+    pub fn permissions(&self) -> Option<Permissions> {
+        self.mode.as_deref().and_then(level)
+    }
+
     fn system(&mut self, message: &Value, output: &mut Output) {
         match text_of(message, "subtype") {
             "init" => {
@@ -425,15 +444,32 @@ impl Protocol {
                     return;
                 }
                 self.mode = Some(mode.clone());
-                let permissions = match mode.as_str() {
-                    "default" => Permissions::Ask,
-                    "plan" => Permissions::Plan,
-                    "auto" => Permissions::Skip,
-                    "bypassPermissions" => Permissions::Full,
-                    // Allowing edits for a session has no setting of its own here.
-                    _ => return,
+                let Some(permissions) = level(&mode) else {
+                    return;
                 };
                 output.events.push(AgentEvent::Permissions(permissions));
+            }
+            "background_tasks_changed" => {
+                let tasks = message.get("tasks").and_then(Value::as_array);
+                let tasks = tasks.into_iter().flatten().filter_map(|task| {
+                    let kind = match text_of(task, "task_type") {
+                        "local_bash" => BackgroundKind::Command,
+                        "local_agent" | "remote_agent" | "in_process_teammate" => {
+                            BackgroundKind::Agent
+                        }
+                        _ => BackgroundKind::Other,
+                    };
+                    let id = text_of(task, "task_id");
+                    (!id.is_empty()).then(|| BackgroundTask {
+                        id: id.to_owned(),
+                        kind,
+                        title: text_of(task, "description").to_owned(),
+                        started_at: task.get("start_time").and_then(Value::as_u64),
+                    })
+                });
+                let tasks: Vec<_> = tasks.collect();
+                self.background = !tasks.is_empty();
+                output.events.push(AgentEvent::Background(tasks));
             }
             "task_progress" => {
                 let key = text_of(message, "tool_use_id");

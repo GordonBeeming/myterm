@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::agent::{
     Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, CatalogueEntry, EntryKind,
-    EntrySource, ItemEnd, ItemStart, Listing, Model, PromptAsk, StartOptions, Steer,
+    EntrySource, Input, ItemEnd, ItemStart, Listing, Model, PromptAsk, StartOptions, Steer,
 };
 use super::events::{Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status, TurnStatus};
 use super::protocol::{Decision, Failure};
@@ -113,12 +113,12 @@ impl Agent for Scripted {
         catalogue()
     }
 
-    fn send(&mut self, text: &str) -> Result<(), Failure> {
-        self.command(Command::Send(text.to_owned()))
+    fn send(&mut self, input: Input) -> Result<(), Failure> {
+        self.command(Command::Send(input.text.to_owned()))
     }
 
-    fn steer(&mut self, key: &str, text: &str) -> Result<Steer, Failure> {
-        self.command(Command::Steer(key.to_owned(), text.to_owned()))?;
+    fn steer(&mut self, key: &str, input: Input) -> Result<Steer, Failure> {
+        self.command(Command::Steer(key.to_owned(), input.text.to_owned()))?;
         Ok(Steer::Taken)
     }
 

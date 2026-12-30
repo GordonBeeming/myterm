@@ -54,7 +54,9 @@ struct ConversationComposer: View {
                         ConversationSettingsEditor(model: model)
                     } else {
                         let reserved = model.stateLine != nil && !model.isStateLineExpanded
-                            ? ConversationMetrics.stateLineReserve : 0
+                            ? ConversationMetrics.stateLineReserve
+                                + (model.state.background.isEmpty ? 0 : ConversationMetrics.backgroundReserve)
+                            : 0
                         ConversationSettingsButton(model: model, available: summaryRowWidth - reserved)
                     }
                 }
@@ -103,6 +105,7 @@ struct ConversationComposer: View {
 
     private var box: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            if !model.draftImages.isEmpty { ConversationDraftImages(model: model) }
             field
             HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
                 if model.canBrowseCatalogue {
@@ -166,6 +169,7 @@ struct ConversationComposer: View {
                     return .handled
                 }
                 .modifier(ConversationMenuKeys(model: model))
+                .modifier(ConversationImagePaste(model: model, isFocused: isFocused))
                 .onKeyPress(.escape) {
                     if model.suggestions != nil {
                         model.dismissMenu()

@@ -15,9 +15,11 @@ public enum ConversationWording {
         }
     }
 
-    /// The kind a state is shown as. A wait that blocks nothing, a finished turn's, reads as idle.
+    /// The kind a state is shown as. A wait that blocks nothing, a finished turn's, reads as idle,
+    /// unless the agent has work running in the background.
     public static func shownKind(_ state: ConversationState) -> ConversationStateKind {
-        state.kind == .waiting && !state.needsPerson ? .idle : state.kind
+        if state.worksInBackground { return .working }
+        return state.kind == .waiting && !state.needsPerson ? .idle : state.kind
     }
 
     public static func stateTitle(_ state: ConversationState) -> String {
@@ -33,7 +35,7 @@ public enum ConversationWording {
     public static func stateDetail(_ state: ConversationState) -> String? {
         switch shownKind(state) {
         case .working:
-            return state.headline
+            return state.worksInBackground ? backgroundCount(state.background) : state.headline
         case .waiting:
             guard let waitingFor = state.waitingFor else { return nil }
             return switch waitingFor {
@@ -51,6 +53,22 @@ public enum ConversationWording {
 
     public static func stateDescription(_ state: ConversationState) -> String {
         [stateTitle(state), stateDetail(state)].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    public static func backgroundCount(_ tasks: [ConversationBackgroundTask]) -> String {
+        "\(tasks.count) in background"
+    }
+
+    public static func backgroundKind(_ kind: ConversationBackgroundKind) -> String {
+        switch kind {
+        case .command: "Command"
+        case .agent: "Subagent"
+        case .other: "Background task"
+        }
+    }
+
+    public static func backgroundTitle(_ task: ConversationBackgroundTask) -> String {
+        task.title.isEmpty ? backgroundKind(task.kind) : task.title
     }
 
     public static func authorLabel(_ author: ConversationAuthor) -> String {

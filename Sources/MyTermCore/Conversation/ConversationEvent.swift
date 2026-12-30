@@ -170,18 +170,31 @@ public enum ConversationArtifactKind: ConversationStringValue {
     }
 }
 
+/// An image sent with a message, as a file on the server. The text refers to it as `[name]`.
+public struct ConversationImage: Codable, Hashable, Sendable {
+    public var name: String
+    public var path: String
+
+    public init(name: String, path: String) {
+        self.name = name
+        self.path = path
+    }
+}
+
 public struct ConversationUserMessage: Codable, Hashable, Sendable {
     public var message: String
     public var text: String
+    public var images: [ConversationImage]?
     public var author: ConversationAuthor
     public var delivery: ConversationDelivery
     /// The id of the send request that made this message.
     public var request: String?
 
-    public init(message: String, text: String, author: ConversationAuthor, delivery: ConversationDelivery,
-                request: String? = nil) {
+    public init(message: String, text: String, images: [ConversationImage]? = nil, author: ConversationAuthor,
+                delivery: ConversationDelivery, request: String? = nil) {
         self.message = message
         self.text = text
+        self.images = images
         self.author = author
         self.delivery = delivery
         self.request = request

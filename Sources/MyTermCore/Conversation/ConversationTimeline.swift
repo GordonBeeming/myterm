@@ -4,11 +4,26 @@ public struct ConversationMessageEntry: Hashable, Sendable {
     /// The server's message id, or the request id while the message is only known to this client.
     public var id: String
     public var text: String
+    public var images: [ConversationImage] = []
     /// nil for a message this client is sending and the server has not logged.
     public var author: ConversationAuthor?
     public var delivery: ConversationDelivery
     /// The id of the send that made this message, when known.
     public var request: String?
+    /// It was sent while the agent was busy, so there is something for it to wait for. One sent to
+    /// an agent at rest passes through the same deliveries on its way straight in.
+    public var isBehindTurn = false
+
+    /// The agent has not taken it up, so it has no place in the conversation yet.
+    public var isWaiting: Bool {
+        guard isBehindTurn else { return false }
+        return switch delivery {
+        case .queued, .steering: true
+        // Once logged, this is a message on its way into the agent.
+        case .sending: author == nil
+        case .delivered, .undelivered, .uncertain, .other: false
+        }
+    }
 }
 
 public struct ConversationItemRow: Hashable, Sendable, Identifiable {
@@ -108,6 +123,10 @@ public enum ConversationEntry: Hashable, Sendable, Identifiable {
         case .error(let entry): "error:\(entry.id)"
         }
     }
+
+    var waitingMessage: ConversationMessageEntry? {
+        if case .userMessage(let message) = self, message.isWaiting { message } else { nil }
+    }
 }
 
 public struct ConversationArtifacts: Hashable, Sendable {
@@ -158,6 +177,8 @@ public struct ConversationTimeline: Sendable {
 
     private var logged: [ConversationEntry] = []
     var local: [LocalMessage] = []
+    /// How many of `logged` are waiting, so that the usual none costs no search.
+    private var waitingCount = 0
     private var hasUserMessage = false
     private let localClient: ConversationClientInfo?
 
@@ -175,8 +196,21 @@ public struct ConversationTimeline: Sendable {
 
     var isSending: Bool { local.contains { $0.entry.delivery == .sending } }
 
+    /// Messages still waiting come after everything the agent has done, whenever they were written.
     public var entries: [ConversationEntry] {
-        logged + local.map { .userMessage($0.entry) }
+        settledEntries + waitingMessages.map { .userMessage($0) }
+    }
+
+    /// The conversation so far, without the messages still waiting.
+    public var settledEntries: [ConversationEntry] {
+        let settled = waitingCount == 0 ? logged : logged.filter { $0.waitingMessage == nil }
+        return settled + local.filter { !$0.entry.isWaiting }.map { .userMessage($0.entry) }
+    }
+
+    /// In the order the agent will get them.
+    public var waitingMessages: [ConversationMessageEntry] {
+        let queued = waitingCount == 0 ? [] : logged.compactMap(\.waitingMessage)
+        return queued + local.map(\.entry).filter(\.isWaiting)
     }
 
     public func promptGroup(_ group: String) -> ConversationPromptGroup? {
@@ -222,10 +256,12 @@ public struct ConversationTimeline: Sendable {
 
     // MARK: Messages being sent
 
-    mutating func addLocalMessage(id: String, text: String) {
+    mutating func addLocalMessage(id: String, text: String, images: [ConversationImage] = []) {
         local.removeAll { $0.entry.id == id }
         local.append(LocalMessage(
-            entry: ConversationMessageEntry(id: id, text: text, author: nil, delivery: .sending, request: id),
+            entry: ConversationMessageEntry(
+                id: id, text: text, images: images, author: nil, delivery: .sending, request: id,
+                isBehindTurn: isBusy),
             messageID: nil, sentAfter: lastSequence))
     }
 
@@ -244,14 +280,17 @@ public struct ConversationTimeline: Sendable {
         local[index].entry.delivery = delivery
     }
 
-    private mutating func reconcile(_ message: ConversationUserMessage, seq: Int) {
+    /// Between two turns with more queued, the agent is about to be busy again.
+    private var isBusy: Bool { state.isInTurn || !waitingMessages.isEmpty }
+
+    /// Takes out the message this client was sending that the log now carries, and returns it.
+    private mutating func reconcile(_ message: ConversationUserMessage, seq: Int) -> ConversationMessageEntry? {
         if let index = local.firstIndex(where: { $0.messageID == message.message }) {
-            local.remove(at: index)
-            return
+            return local.remove(at: index).entry
         }
         if let request = message.request {
-            local.removeAll { $0.entry.id == request }
-            return
+            guard let index = local.firstIndex(where: { $0.entry.id == request }) else { return nil }
+            return local.remove(at: index).entry
         }
         // A server that does not echo the request leaves nothing to match when the reply is lost or
         // late. The same text from a client with this one's name, logged after the send, is that message.
@@ -260,8 +299,8 @@ public struct ConversationTimeline: Sendable {
               let index = local.firstIndex(where: {
                   $0.messageID == nil && $0.sentAfter < seq && $0.entry.text == message.text
                       && $0.entry.delivery != .undelivered
-              }) else { return }
-        local.remove(at: index)
+              }) else { return nil }
+        return local.remove(at: index).entry
     }
 
     // MARK: Reducer
@@ -279,13 +318,19 @@ public struct ConversationTimeline: Sendable {
             agentSessionID = sessionId
         case .userMessage(let message):
             hasUserMessage = true
-            reconcile(message, seq: seq)
+            let sent = reconcile(message, seq: seq)
             let entry = ConversationEntry.userMessage(ConversationMessageEntry(
-                id: message.message, text: message.text, author: message.author, delivery: message.delivery,
-                request: message.request))
-            if let index = index(of: entry.id) { logged[index] = entry } else { logged.append(entry) }
+                id: message.message, text: message.text, images: message.images ?? [], author: message.author,
+                delivery: message.delivery, request: message.request, isBehindTurn: sent?.isBehindTurn == true || isBusy))
+            if let index = index(of: entry.id) {
+                if logged[index].waitingMessage != nil { waitingCount -= 1 }
+                logged[index] = entry
+            } else {
+                logged.append(entry)
+            }
+            if entry.waitingMessage != nil { waitingCount += 1 }
         case .messageDelivery(let message, let delivery):
-            updateMessage(message) { $0.delivery = delivery }
+            setDelivery(delivery, of: message)
         case .turnStarted(let turn):
             ensureGroup(turn)
         case .turnCompleted(let result):
@@ -368,10 +413,23 @@ public struct ConversationTimeline: Sendable {
         logged.lastIndex { $0.id == entryID }
     }
 
-    private mutating func updateMessage(_ id: String, _ change: (inout ConversationMessageEntry) -> Void) {
+    private mutating func setDelivery(_ delivery: ConversationDelivery, of id: String) {
         guard let index = index(of: "message:\(id)"), case .userMessage(var message) = logged[index] else { return }
-        change(&message)
-        logged[index] = .userMessage(message)
+        let wasWaiting = message.isWaiting
+        message.delivery = delivery
+        waitingCount += (message.isWaiting ? 1 : 0) - (wasWaiting ? 1 : 0)
+        if wasWaiting, !message.isWaiting {
+            // Its place is where the agent took it up, not where it was written.
+            logged.remove(at: index)
+            // One steered too late to be read gets a turn of its own, which starts before it is.
+            if case .work(let group)? = logged.last, group.isRunning, group.items.isEmpty {
+                logged.insert(.userMessage(message), at: logged.count - 1)
+            } else {
+                logged.append(.userMessage(message))
+            }
+        } else {
+            logged[index] = .userMessage(message)
+        }
     }
 
     @discardableResult

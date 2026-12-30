@@ -190,15 +190,19 @@ public final class ConversationSession {
     /// Sends a message. If no reply comes the message is shown as uncertain and left to the person.
     /// `id` names the send: it is the entry's `request` in the timeline, before and after the
     /// server logs it, and passing it again repeats this send rather than making another.
-    /// `steer` puts it into the running turn; a server that cannot do that queues it.
-    public func send(_ text: String, to conversation: String, steer: Bool = false,
+    /// `steer` puts it into the running turn; a server that cannot do that queues it. One that takes
+    /// no images is told in the text where they are.
+    public func send(_ text: String, images: [ConversationImage] = [], to conversation: String, steer: Bool = false,
                      id: String = UUID().uuidString) async throws {
+        let attaches = !images.isEmpty && supports(ConversationFeature.images)
+        let text = attaches || images.isEmpty
+            ? text : text + "\n\n" + images.map { "[\($0.name)]: \($0.path)" }.joined(separator: "\n")
         if timelines[conversation] == nil { timelines[conversation] = makeTimeline(conversation) }
-        timelines[conversation]?.addLocalMessage(id: id, text: text)
+        timelines[conversation]?.addLocalMessage(id: id, text: text, images: attaches ? images : [])
         do {
             // A conversation's first send can wait on its setup script.
             let body = ConversationRequest.Send(
-                conversation: conversation, text: text,
+                conversation: conversation, text: text, images: attaches ? images : nil,
                 steer: steer && supports(ConversationFeature.steer) ? true : nil)
             _ = try await request(body, id: id, timeout: max(timeout, .seconds(180)), as: ConversationSendResult.self) { [weak self] result in
                 self?.timelines[conversation]?.acceptLocalMessage(id: id, messageID: result.messageId)

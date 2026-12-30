@@ -11,6 +11,7 @@ public enum ConversationProtocol {
 /// Optional abilities a server lists in its hello. An older server lists none.
 public enum ConversationFeature {
     public static let catalogue = "catalogue"
+    public static let images = "images"
     public static let promptGroups = "promptGroups"
     public static let steer = "steer"
 }
@@ -166,17 +167,92 @@ public enum ConversationWaitingFor: ConversationStringValue {
     }
 }
 
+public enum ConversationBackgroundKind: ConversationStringValue {
+    case command, agent
+    case other(String)
+
+    public init(_ value: String) {
+        switch value {
+        case "command": self = .command
+        case "agent": self = .agent
+        default: self = .other(value)
+        }
+    }
+
+    public var value: String {
+        switch self {
+        case .command: "command"
+        case .agent: "agent"
+        case .other(let value): value
+        }
+    }
+}
+
 // MARK: - Shared shapes
+
+/// A command or subagent the agent has running that its turn does not wait for.
+public struct ConversationBackgroundTask: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var kind: ConversationBackgroundKind
+    public var title: String
+    /// Milliseconds since 1970.
+    public var startedAt: Int64?
+
+    public init(id: String, kind: ConversationBackgroundKind, title: String, startedAt: Int64? = nil) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.startedAt = startedAt
+    }
+
+    public var startDate: Date? { startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+}
 
 public struct ConversationState: Codable, Hashable, Sendable {
     public var kind: ConversationStateKind
     public var waitingFor: ConversationWaitingFor?
     public var headline: String?
+    /// Empty from a server that does not say.
+    public var background: [ConversationBackgroundTask]
 
-    public init(kind: ConversationStateKind, waitingFor: ConversationWaitingFor? = nil, headline: String? = nil) {
+    public init(kind: ConversationStateKind, waitingFor: ConversationWaitingFor? = nil, headline: String? = nil,
+                background: [ConversationBackgroundTask] = []) {
         self.kind = kind
         self.waitingFor = waitingFor
         self.headline = headline
+        self.background = background
+    }
+
+    private enum CodingKeys: String, CodingKey { case kind, waitingFor, headline, background }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try values.decode(ConversationStateKind.self, forKey: .kind)
+        waitingFor = try values.decodeIfPresent(ConversationWaitingFor.self, forKey: .waitingFor)
+        headline = try values.decodeIfPresent(String.self, forKey: .headline)
+        background = try values.decodeIfPresent([ConversationBackgroundTask].self, forKey: .background) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(kind, forKey: .kind)
+        try values.encodeIfPresent(waitingFor, forKey: .waitingFor)
+        try values.encodeIfPresent(headline, forKey: .headline)
+        if !background.isEmpty { try values.encode(background, forKey: .background) }
+    }
+
+    /// A turn is in flight, whether it is running or stopped on the person.
+    public var isInTurn: Bool {
+        switch kind {
+        case .working: true
+        case .waiting: waitingFor != .message
+        case .idle, .other: false
+        }
+    }
+
+    /// Between turns, with work the agent started still running.
+    public var worksInBackground: Bool {
+        !background.isEmpty && (kind == .idle || kind == .waiting && waitingFor == .message)
     }
 
     public static let idle = ConversationState(kind: .idle)
@@ -451,11 +527,13 @@ public enum ConversationRequest {
         public static let kind = ConversationRequestKind.send
         public var conversation: String
         public var text: String
+        public var images: [ConversationImage]?
         /// Into the turn that is running, with everything queued ahead of it. nil waits its turn.
         public var steer: Bool?
-        public init(conversation: String, text: String, steer: Bool? = nil) {
+        public init(conversation: String, text: String, images: [ConversationImage]? = nil, steer: Bool? = nil) {
             self.conversation = conversation
             self.text = text
+            self.images = images
             self.steer = steer
         }
     }

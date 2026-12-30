@@ -204,6 +204,12 @@ MyTerm on the Mac remembers the agent, profile, model, reasoning, permissions an
 
 While the agent is working, <kbd>Return</kbd> queues your message until it finishes. <kbd>⌘↩</kbd>, or **Steer**, sends it into the work under way instead. Claude Code reads it when its current tool finishes, and Codex takes it straight away. To steer messages you have already queued, use the button on the last one. The whole queue goes together, in the order you wrote it, and steering a new message takes anything queued ahead of it too. A message the agent can't take stays queued.
 
+Messages still waiting are listed just above the message box. Each one moves into the conversation when the agent takes it, so it sits next to the work it affected.
+
+When an agent finishes its reply but still has commands or subagents running in the background, the conversation keeps showing as working, in its tab and lists too. Click **1 in background** beside the state to see what is running and for how long. You can send a message meanwhile. The server keeps that agent running until the work ends, however long that takes, so a dev server the agent leaves running keeps its conversation showing as working.
+
+On the Mac, paste an image or an image file with <kbd>⌘V</kbd>. It shows as a preview at the top of the message box, and the text gets a placeholder such as `[Image 1]` at the cursor. Delete the placeholder, or press the preview's close button, to leave the image out. A message can have up to ten images. MyTerm keeps its own copy of each for 30 days, so a screenshot straight from the clipboard works too, and shrinks anything over 2,000 pixels.
+
 Under **Conversations** you can also choose the agent for new conversations and each agent's model, reasoning and permissions, for everything, a folder or one workspace. A session setup script, if set there, runs on the server before a conversation's first message. Whether a new workspace or a new pane starts as a terminal, a browser or a conversation is under **General**, in the Workspaces card.
 
 A paired Companion does not show the Mac's conversation tabs. For a server it connects to directly, it lists that server's conversations under **Conversations**, once they have been turned on here.

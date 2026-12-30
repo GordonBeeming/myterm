@@ -42,6 +42,26 @@ final class ConversationSessionTests: XCTestCase {
         try await wait { session.timeline(for: "conv-1").lastSequence == 28 }
     }
 
+    func testImagesGoWithTheMessageOrAreNamedInItsTextForAnOlderServer() async throws {
+        let (session, transport) = try await start(pageSize: 256)
+        session.open("conv-1")
+        try await wait { session.liveConversations.contains("conv-1") }
+        let images = [ConversationImage(name: "Image 1", path: "/tmp/a.png")]
+        try await session.send("see [Image 1]", images: images, to: "conv-1")
+        try await wait { messages(session).last?.text == "see [Image 1]" && messages(session).last?.author != nil }
+        XCTAssertEqual(messages(session).last?.images, images)
+
+        await transport.setFeatures([])
+        await transport.disconnect()
+        await transport.reconnect()
+        try await wait { session.liveConversations.contains("conv-1") && !session.supports(ConversationFeature.images) }
+        try await session.send("see [Image 1]", images: images, to: "conv-1")
+        let sends = await transport.requests(of: .send)
+        let sent = try JSONDecoder().decode(ConversationRequest.Send.self, from: XCTUnwrap(sends.last).payload)
+        XCTAssertNil(sent.images)
+        XCTAssertEqual(sent.text, "see [Image 1]\n\n[Image 1]: /tmp/a.png")
+    }
+
     func testAGapInPushesSubscribesAgain() async throws {
         let (session, transport) = try await start(pageSize: 256)
         session.open("conv-1")

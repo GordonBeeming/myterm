@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
-use super::events::{Permissions, Summary};
+use super::events::{Image, Permissions, Summary};
 
 pub const VERSION: u32 = 1;
 pub const MAX_PAYLOAD: usize = 65_536;
@@ -163,6 +163,8 @@ pub struct Send {
     /// Into the turn that is running, with everything queued ahead of it.
     #[serde(default)]
     pub steer: bool,
+    #[serde(default)]
+    pub images: Vec<Image>,
 }
 
 /// Steers a queued message, and everything queued ahead of it.

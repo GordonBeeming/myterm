@@ -57,6 +57,7 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
     let interrupted = !turns.is_empty()
         || !items.is_empty()
         || state.kind == StateKind::Working
+        || !state.background.is_empty()
         || (state.kind == StateKind::Waiting && state.waiting_for != Some(WaitingFor::Message));
     for prompt in prompts {
         append(

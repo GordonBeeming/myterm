@@ -42,6 +42,29 @@ pub struct State {
     pub waiting_for: Option<WaitingFor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headline: Option<String>,
+    /// What the agent has running beside the turn, or after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<BackgroundTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundKind {
+    Command,
+    Agent,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    pub id: String,
+    pub kind: BackgroundKind,
+    pub title: String,
+    /// Milliseconds since 1970.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
 }
 
 impl State {
@@ -50,6 +73,7 @@ impl State {
             kind: StateKind::Idle,
             waiting_for: None,
             headline: None,
+            background: Vec::new(),
         }
     }
 
@@ -58,6 +82,7 @@ impl State {
             kind: StateKind::Working,
             waiting_for: None,
             headline,
+            background: Vec::new(),
         }
     }
 
@@ -66,6 +91,7 @@ impl State {
             kind: StateKind::Waiting,
             waiting_for: Some(waiting_for),
             headline,
+            background: Vec::new(),
         }
     }
 }
@@ -201,6 +227,14 @@ pub struct Status {
     pub usage_limit: Option<Value>,
 }
 
+/// An image that goes with a message, which its text refers to as `[name]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    pub name: String,
+    /// Absolute, on this server.
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum EventBody {
@@ -215,6 +249,8 @@ pub enum EventBody {
         #[serde(skip_serializing_if = "Option::is_none")]
         request: Option<String>,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
         author: Author,
         delivery: Delivery,
     },

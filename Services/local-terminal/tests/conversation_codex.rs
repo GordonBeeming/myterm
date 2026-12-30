@@ -268,7 +268,7 @@ fn choose(choice: &str) -> Decision {
 #[test]
 fn a_plain_turn_reports_the_command_the_answer_and_the_context() {
     let mut session = Session::replay("plain");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     assert_eq!(session.finish(), TurnStatus::Completed);
 
     let run = session.tool("Ran echo hello from codex");
@@ -314,7 +314,7 @@ fn a_plain_turn_reports_the_command_the_answer_and_the_context() {
 #[test]
 fn an_approved_command_runs() {
     let mut session = Session::replay("approve");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, kind, command, options) = session.prompt();
     assert_eq!(kind, PromptKind::Permission);
     assert_eq!(command.as_deref(), Some("curl -sI https://example.com"));
@@ -328,7 +328,7 @@ fn an_approved_command_runs() {
 #[test]
 fn a_declined_command_is_shown_as_denied() {
     let mut session = Session::replay("decline");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, ..) = session.prompt();
     session.agent.answer(&key, &choose("deny")).unwrap();
     assert_eq!(session.finish(), TurnStatus::Completed);
@@ -340,7 +340,7 @@ fn a_declined_command_is_shown_as_denied() {
 #[test]
 fn a_question_blocks_until_answered_and_the_turn_resumes() {
     let mut session = Session::replay("question");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, kind, _, options) = session.prompt();
     assert_eq!(kind, PromptKind::Question);
     assert_eq!(options.len(), 2);
@@ -360,7 +360,7 @@ fn a_question_blocks_until_answered_and_the_turn_resumes() {
 #[test]
 fn a_question_that_does_not_stop_the_model_is_answered_with_a_message() {
     let mut session = Session::replay("question-async");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, kind, _, options) = session.prompt();
     assert_eq!(kind, PromptKind::Question);
     assert_eq!(options, ["Red", "Blue"]);
@@ -381,7 +381,7 @@ fn a_question_that_does_not_stop_the_model_is_answered_with_a_message() {
 #[test]
 fn a_question_left_open_is_answered_after_its_turn_has_ended() {
     let mut session = Session::replay("question-async");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, ..) = session.prompt();
     assert_eq!(session.finish(), TurnStatus::Completed);
     assert!(!session.cleared());
@@ -426,7 +426,7 @@ fn chosen(option: &str) -> Decision {
 fn several_questions_in_one_message_are_one_group_answered_in_one_message() {
     let folder = tempfile::tempdir().unwrap();
     let mut session = Session::of(&two_asides(folder.path()), None, Permissions::Ask, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let asked: Vec<_> = (0..2)
         .map(
             |_| match session.until(|event| matches!(event, AgentEvent::PromptRequested(_))) {
@@ -581,7 +581,7 @@ fn a_grouped_request_is_answered_through_the_host() {
 fn declining_one_of_a_grouped_message_clears_the_group() {
     let folder = tempfile::tempdir().unwrap();
     let mut session = Session::of(&two_asides(folder.path()), None, Permissions::Ask, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (first, ..) = session.prompt();
     let (second, ..) = session.prompt();
     session.agent.decline_question(&first).unwrap();
@@ -597,7 +597,7 @@ fn a_late_answer_that_fails_can_be_given_again() {
         Permissions::Ask,
         &[("REPLAY_REFUSE_ONCE", "1")],
     );
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, ..) = session.prompt();
     session.finish();
     let answer = Decision {
@@ -654,7 +654,7 @@ fn stopping_closes_a_question_the_model_did_not_wait_on() {
     let folder = tempfile::tempdir().unwrap();
     let recording = unblocking_question(folder.path());
     let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, ..) = session.prompt();
     session.finish();
     session.agent.interrupt().unwrap();
@@ -695,7 +695,7 @@ fn only_a_command_execution_is_marked_as_a_shell() {
     }
     std::fs::write(&recording, lines.join("\n")).unwrap();
     let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     session.finish();
     let shells: Vec<_> = session
         .seen
@@ -715,7 +715,7 @@ fn declining_one_question_leaves_another_request_waiting() {
     let folder = tempfile::tempdir().unwrap();
     let recording = unblocking_questions(folder.path(), true);
     let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (first, ..) = session.prompt();
     let (second, ..) = session.prompt();
     session.finish();
@@ -740,7 +740,7 @@ fn a_requested_question_the_model_did_not_wait_on_survives_its_turn() {
     let folder = tempfile::tempdir().unwrap();
     let recording = unblocking_question(folder.path());
     let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (key, ..) = session.prompt();
     assert!(!session.prompt_blocking());
     session.finish();
@@ -775,7 +775,7 @@ fn a_model_list_that_fails_is_not_asked_for_again_at_once() {
 #[test]
 fn progress_notes_are_not_answers() {
     let mut session = Session::replay("plain");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     assert_eq!(session.finish(), TurnStatus::Completed);
     assert_eq!(session.answers().len(), 1);
     let note = session
@@ -826,7 +826,7 @@ fn a_question_that_cannot_be_shown_is_refused_rather_than_left_waiting() {
         std::fs::write(&recording, lines.join("\n")).unwrap();
 
         let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
-        session.agent.send("go").unwrap();
+        session.agent.send("go".into()).unwrap();
         assert_eq!(session.finish(), TurnStatus::Completed, "{questions}");
         assert!(!session
             .seen
@@ -881,7 +881,7 @@ fn the_model_list_is_asked_once_at_a_time_and_again_when_it_is_old() {
 #[test]
 fn an_interrupted_turn_says_so() {
     let mut session = Session::replay("interrupt");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     session.until(
         |event| matches!(event, AgentEvent::ItemStarted(item) if item.kind == ItemKind::Tool),
     );
@@ -894,12 +894,12 @@ fn an_interrupted_turn_says_so() {
 #[test]
 fn a_new_model_and_effort_go_with_the_next_turn() {
     let mut session = Session::replay("model");
-    session.agent.send("one").unwrap();
+    session.agent.send("one".into()).unwrap();
     assert_eq!(session.finish(), TurnStatus::Completed);
     session.agent.set_model("gpt-6-luna").unwrap();
     session.agent.set_reasoning("medium").unwrap();
     session.agent.set_permissions(Permissions::Plan).unwrap();
-    session.agent.send("two").unwrap();
+    session.agent.send("two".into()).unwrap();
     assert_eq!(session.finish(), TurnStatus::Completed);
 
     let turn = session.request("turn/start", 5);
@@ -916,7 +916,7 @@ fn a_new_model_and_effort_go_with_the_next_turn() {
 #[test]
 fn a_resumed_thread_keeps_its_id_and_skips_nothing_dangerous() {
     let mut session = Session::with("resume", Some("earlier"), Permissions::Skip, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     assert_eq!(session.finish(), TurnStatus::Completed);
     assert_eq!(session.answers(), ["one"]);
     let resume = session.request("thread/resume", 3);
@@ -932,7 +932,7 @@ fn only_full_access_leaves_the_sandbox() {
         (Permissions::Full, "danger-full-access", "dangerFullAccess"),
     ] {
         let mut session = Session::with("plain", None, permissions, &[]);
-        session.agent.send("go").unwrap();
+        session.agent.send("go".into()).unwrap();
         session.finish();
         let started = session.request("thread/start", 4);
         assert_eq!(started["params"]["approvalPolicy"], "never");
@@ -947,7 +947,7 @@ fn only_full_access_leaves_the_sandbox() {
 fn a_conversation_can_move_into_and_out_of_full_access() {
     let mut session = Session::replay("model");
     session.agent.set_permissions(Permissions::Full).unwrap();
-    session.agent.send("one").unwrap();
+    session.agent.send("one".into()).unwrap();
     session.finish();
     let turn = session.request("turn/start", 4);
     assert_eq!(
@@ -955,7 +955,7 @@ fn a_conversation_can_move_into_and_out_of_full_access() {
         json!({"type": "dangerFullAccess"})
     );
     session.agent.set_permissions(Permissions::Ask).unwrap();
-    session.agent.send("two").unwrap();
+    session.agent.send("two".into()).unwrap();
     session.finish();
     let turn = session.request("turn/start", 5);
     assert_eq!(
@@ -1070,7 +1070,7 @@ fn a_running_conversation_keeps_its_skills_and_asks_again_when_they_change() {
             ("REPLAY_SKILLS_LOG", asked.to_str().unwrap()),
         ],
     );
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     session.finish();
     let deadline = Instant::now() + LIMIT;
     while session.agent.catalogue(false).state != CatalogueState::Ready
@@ -1095,7 +1095,7 @@ fn a_refresh_lists_the_skills_again_rather_than_repeating_them() {
         Permissions::Ask,
         &[("REPLAY_SKILLS", answer.to_str().unwrap())],
     );
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     session.finish();
     let ready = |session: &Session, count: usize| {
         let deadline = Instant::now() + LIMIT;
@@ -1143,7 +1143,7 @@ fn questions_asked_together_share_a_group_and_a_note_goes_with_its_answer() {
     }
     std::fs::write(&recording, lines.join("\n")).unwrap();
     let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     let (first, _, _, options) = session.prompt();
     let (second, ..) = session.prompt();
     let groups: Vec<_> = session
@@ -1182,7 +1182,7 @@ fn questions_asked_together_share_a_group_and_a_note_goes_with_its_answer() {
 #[test]
 fn a_lone_question_has_no_group() {
     let mut session = Session::replay("question");
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     session.prompt();
     assert!(session
         .seen
@@ -1193,7 +1193,7 @@ fn a_lone_question_has_no_group() {
 #[test]
 fn a_child_that_dies_is_reported() {
     let mut session = Session::with("plain", None, Permissions::Ask, &[("REPLAY_DIE", "1")]);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     session.until(|event| matches!(event, AgentEvent::Exited));
 }
 
@@ -1355,6 +1355,78 @@ fn a_live_turn_runs_through_the_host() {
 /// Spends real tokens, so it only runs when asked for.
 #[test]
 #[ignore = "runs a real Codex turn"]
+fn a_live_background_command_is_shown_until_it_ends() {
+    if std::env::var_os("MYTERM_LIVE_AGENT").is_none() {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("cx").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(root.path().join("state"), login_shell());
+    config.is_frontend = Box::new(|_| false);
+    assert!(CodexFactory.info().available, "{:?}", CodexFactory.info());
+    let model = CodexFactory
+        .models()
+        .into_iter()
+        .find(|model| model.id.ends_with("luna"));
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            serve(host, listener, |_| Ok(()), || stop.load(Ordering::SeqCst)).unwrap();
+        })
+    };
+
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(150)))
+        .unwrap();
+    let mut events = Vec::new();
+    let hello = json!({"id": "hello", "protocol": 1, "client": {"name": "test", "kind": "test"}});
+    write(&mut stream, kind::HELLO, &hello);
+    reply(&mut stream, "hello", &mut events);
+    let mut create = json!({
+        "id": "create", "agent": "codex", "baseFolder": project, "folder": project,
+        "reasoning": "low",
+    });
+    if let Some(model) = &model {
+        create["model"] = json!(model.id);
+    }
+    write(&mut stream, kind::CREATE, &create);
+    let created = reply(&mut stream, "create", &mut events);
+    let conversation = created["result"]["summary"]["id"].clone();
+    let subscribe = json!({"id": "subscribe", "conversation": conversation, "after": 0});
+    write(&mut stream, kind::SUBSCRIBE, &subscribe);
+    reply(&mut stream, "subscribe", &mut events);
+    let shows = |event: &Value, count: usize| {
+        event["type"] == "state.changed"
+            && event["state"]["waitingFor"] == "message"
+            && event["state"]["background"].as_array().map_or(0, Vec::len) == count
+    };
+    let first = json!({
+        "id": "first", "conversation": conversation,
+        "text": "Run the shell command `sleep 12` as a background task, so that you do not wait for it. As soon as it has started, reply with just: started",
+    });
+    write(&mut stream, kind::SEND, &first);
+    for count in [1, 0] {
+        loop {
+            let (frame, payload) = read_frame(&mut stream).unwrap().expect("the host hung up");
+            let body: Value = serde_json::from_slice(&payload).unwrap();
+            if frame == kind::EVENT && shows(&body["event"], count) {
+                println!("live background: {}", body["event"]["state"]);
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "runs a real Codex turn"]
 fn a_live_queue_is_steered_into_the_running_turn() {
     if std::env::var_os("MYTERM_LIVE_AGENT").is_none() {
         return;
@@ -1401,10 +1473,18 @@ fn a_live_queue_is_steered_into_the_running_turn() {
     let subscribe = json!({"id": "subscribe", "conversation": conversation, "after": 0});
     write(&mut stream, kind::SUBSCRIBE, &subscribe);
     reply(&mut stream, "subscribe", &mut events);
+    // A red square.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsKZeS0BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsqnc8OJg6Ln3AAAAAElFTkSuQmCC";
+    let picture = root.path().join("red.png");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .unwrap();
+    std::fs::write(&picture, png).unwrap();
     let first = json!({
         "id": "first", "conversation": conversation,
         "text": "Run the shell command `sleep 8` on its own in the foreground. After it finishes, \
-                 run `echo finished` as a second command. Then reply with one short line.",
+                 run `echo finished` as a second command. Then reply with one short line that names the colour of [Image 1].",
+        "images": [{"name": "Image 1", "path": picture}],
     });
     write(&mut stream, kind::SEND, &first);
     reply(&mut stream, "first", &mut events);
@@ -1463,6 +1543,7 @@ fn a_live_queue_is_steered_into_the_running_turn() {
     );
     assert_eq!(of("turn.started").len(), 1, "{events:#?}");
     assert_eq!(delivered, queued, "{events:#?}");
+    assert!(answer.to_lowercase().contains("red"), "{events:#?}");
     assert!(
         answer.contains("mango") && answer.contains("papaya"),
         "{events:#?}"
@@ -1858,11 +1939,11 @@ fn steer(answer: &Value, echo: bool) -> (Steer, Vec<String>) {
     let folder = tempfile::tempdir().unwrap();
     let recording = steered(folder.path(), answer, echo);
     let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
-    let early = session.agent.steer("early", "no turn yet").unwrap();
+    let early = session.agent.steer("early", "no turn yet".into()).unwrap();
     assert_eq!(early, Steer::Refused);
-    session.agent.send("go").unwrap();
+    session.agent.send("go".into()).unwrap();
     session.until(|event| matches!(event, AgentEvent::TurnStarted));
-    let taken = session.agent.steer("mine", "also this").unwrap();
+    let taken = session.agent.steer("mine", "also this".into()).unwrap();
     session.finish();
     let sent = session.sent(5);
     let steer = sent
@@ -1900,5 +1981,9 @@ fn a_steered_message_counts_as_read_when_codex_takes_it_up() {
 #[test]
 fn a_refused_steer_says_nothing_was_taken() {
     let refused = json!({"error": {"code": -32600, "message": "no active turn to steer"}});
-    assert_eq!(steer(&refused, false), (Steer::Refused, Vec::new()));
+    // The turn can end before the refusal is dealt with and call it lost as well, which the host
+    // ignores for a message it no longer counts as steered.
+    let (taken, said) = steer(&refused, false);
+    assert_eq!(taken, Steer::Refused);
+    assert!(!said.contains(&"steered mine".to_owned()), "{said:?}");
 }

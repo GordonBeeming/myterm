@@ -353,6 +353,7 @@ extension AppModel {
         // Every clicked link comes here; openFromConversation decides what macOS may be given.
         model.handlesAnyLink = true
         model.openFile = { [weak self] path in self?.openConversationFile(path, paneID: paneID) }
+        model.imageFiles = conversationImageFiles
         model.openTerminal = { [weak self] in self?.openTerminalForConversation(paneID: paneID) }
         model.openTerminalInFolder = { [weak self] folder in
             self?.splitConversationPane(paneID, withTerminalAt: folder)

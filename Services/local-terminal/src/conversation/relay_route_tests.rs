@@ -531,7 +531,7 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
     assert_eq!(reply, kind::HELLO_OK);
     assert_eq!(
         answer["features"],
-        json!(["catalogue", "promptGroups", "steer"])
+        json!(["catalogue", "images", "promptGroups", "steer"])
     );
     assert_eq!(
         answer["routeFeatures"],

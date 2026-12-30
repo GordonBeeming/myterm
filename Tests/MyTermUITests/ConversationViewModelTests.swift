@@ -741,6 +741,18 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(asked, ["/tmp/projects/demo", "/tmp/worktrees/fix-input"])
     }
 
+    func testAShorterTranscriptKeepsFollowing() async throws {
+        let (model, _) = try await make()
+        model.scrollChanged(offset: 30, contentHeight: 608, viewportHeight: 578)
+        // What the scroll view reports as the queue takes some of its height.
+        model.scrollChanged(offset: 98, contentHeight: 608, viewportHeight: 510)
+        model.scrollChanged(offset: 30, contentHeight: 608, viewportHeight: 510)
+        XCTAssertTrue(model.isPinnedToBottom)
+        model.scrollChanged(offset: 98, contentHeight: 608, viewportHeight: 510)
+        model.scrollChanged(offset: 60, contentHeight: 608, viewportHeight: 510)
+        XCTAssertFalse(model.isPinnedToBottom)
+    }
+
     func testOnlyScrollingUpUnpinsTheTranscript() async throws {
         let (model, _) = try await make()
         model.scrollChanged(offset: 600, contentHeight: 1000, viewportHeight: 400)
@@ -1773,6 +1785,26 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(answers.count, 1)
     }
 
+    func testBackgroundWorkKeepsTheConversationFromReadingAsIdle() async throws {
+        let (model, transport) = try await make()
+        let tasks = [ConversationBackgroundTask(id: "b", kind: .command, title: "Run the suite"),
+                     ConversationBackgroundTask(id: "a", kind: .agent, title: "")]
+        try await transport.append(.stateChanged(.init(kind: .waiting, waitingFor: .message, background: tasks)))
+        try await until { !model.state.background.isEmpty }
+        XCTAssertEqual(model.stateLineText, "Working · Run the suite, Subagent")
+        XCTAssertEqual(ConversationWording.stateDescription(model.state), "Working · 2 in background")
+        // It is free to take a message, and has nothing to stop.
+        XCTAssertFalse(model.canInterrupt)
+        XCTAssertFalse(model.isWorking)
+
+        try await transport.append(.stateChanged(.init(kind: .working, headline: "Reading", background: tasks)))
+        try await until { model.isWorking }
+        XCTAssertEqual(model.stateLineText, "Working · Reading")
+
+        try await transport.append(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
+        try await until { model.stateLineText == "Idle" }
+    }
+
     // MARK: Steering
 
     private func queue(_ ids: String..., in transport: ScriptedConversationTransport) async throws {
@@ -1814,6 +1846,21 @@ final class ConversationViewModelTests: XCTestCase {
         try await until { message("q3", in: model)?.delivery == .steering }
         XCTAssertNil(label("q3", in: model))
         XCTAssertNotNil(ConversationWording.deliveryLabel(.steering))
+    }
+
+    func testWhatIsQueuedIsKeptOutOfTheConversationWhileTheAgentWorks() async throws {
+        let (model, transport) = try await make()
+        try await queue("q1", in: transport)
+        try await until { model.messageQueue.map(\.id) == ["q1"] }
+        XCTAssertFalse(model.transcript.contains { $0.id == "message:q1" })
+
+        // Between turns nothing has taken it yet, so it does not show in the conversation and leave.
+        try await transport.append(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
+        try await until { !model.canInterrupt }
+        XCTAssertEqual(model.messageQueue.map(\.id), ["q1"])
+        try await transport.append(.messageDelivery(message: "q1", delivery: .sending))
+        try await until { model.messageQueue.isEmpty }
+        XCTAssertEqual(model.transcript.last?.id, "message:q1")
     }
 
     private func steers(_ transport: ScriptedConversationTransport) async throws -> [Bool?] {

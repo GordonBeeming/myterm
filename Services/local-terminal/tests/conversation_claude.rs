@@ -64,6 +64,7 @@ fn line(event: &AgentEvent) -> Option<String> {
         AgentEvent::SteerLost { key } => format!("lost {key}"),
         AgentEvent::Permissions(permissions) => format!("permissions {}", name(permissions)),
         AgentEvent::Status(_)
+        | AgentEvent::Background(_)
         | AgentEvent::ItemDelta { .. }
         | AgentEvent::ItemHeadline { .. }
         | AgentEvent::OpenUrl { .. } => return None,
@@ -419,7 +420,7 @@ fn a_crash_ends_with_what_it_said() {
          read hello\nread message\n\
          echo 'the model fell over' >&2\nexit 3\n",
     );
-    agent.send("hi").unwrap();
+    agent.send("hi".into()).unwrap();
     assert_eq!(next(&events), "turn");
     let error = next(&events);
     assert!(error.contains("exit status: 3"), "{error}");
@@ -434,7 +435,7 @@ fn a_crash_ends_with_what_it_said() {
 #[test]
 fn dropping_the_agent_stops_everything_it_started() {
     let (root, mut agent, events) = stand_in("sleep 30 &\necho $! > child\nwait\n");
-    agent.send("hi").unwrap();
+    agent.send("hi".into()).unwrap();
     assert_eq!(next(&events), "turn");
     let child = root.path().join("child");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -608,6 +609,95 @@ fn conversation_claude_live_turn_through_the_host() {
 
 #[test]
 #[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_background_command_is_shown_until_it_ends() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("live").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    // This process is the server too, which would otherwise make its own client a frontend.
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    request(
+        &mut stream,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+        "1",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "1"
+    });
+    let folder = project.to_string_lossy();
+    request(
+        &mut stream,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder, "model": "haiku",
+               "permissions": "skip"}),
+        "2",
+    );
+    let created = until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "2"
+    });
+    let conversation = created["result"]["summary"]["id"].clone();
+    request(
+        &mut stream,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+        "3",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "3"
+    });
+    let shows = |event: &Value, count: usize| {
+        event["type"] == "state.changed"
+            && event["state"]["waitingFor"] == "message"
+            && event["state"]["background"].as_array().map_or(0, Vec::len) == count
+    };
+    let send = json!({
+        "conversation": conversation,
+        "text": "Run the shell command `sleep 12` as a background task, so that you do not wait for it. As soon as it has started, reply with just: started",
+    });
+    request(&mut stream, kind::SEND, send, "first");
+    let running = until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT && shows(&body["event"], 1)
+    });
+    println!("live background: {}", running["event"]["state"]);
+    assert_eq!(
+        running["event"]["state"]["background"][0]["kind"],
+        "command"
+    );
+    until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT && shows(&body["event"], 0)
+    });
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
 fn conversation_claude_live_queue_is_steered_into_the_running_turn() {
     if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
         return;
@@ -670,10 +760,18 @@ fn conversation_claude_live_queue_is_steered_into_the_running_turn() {
     until(&mut stream, &mut events, |_, body: &Value| {
         body["id"] == "3"
     });
+    // A red square.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsKZeS0BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsqnc8OJg6Ln3AAAAAElFTkSuQmCC";
+    let picture = root.path().join("red.png");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .unwrap();
+    std::fs::write(&picture, png).unwrap();
     let first = json!({
         "conversation": conversation,
         "text": "Run the shell command `sleep 8` on its own in the foreground. After it finishes, \
-                 run `echo finished` as a second command. Then reply with one short line.",
+                 run `echo finished` as a second command. Then reply with one short line that names the colour of [Image 1].",
+        "images": [{"name": "Image 1", "path": picture}],
     });
     request(&mut stream, kind::SEND, first, "first");
     until(&mut stream, &mut events, |_, body: &Value| {
@@ -723,13 +821,14 @@ fn conversation_claude_live_queue_is_steered_into_the_running_turn() {
         .filter_map(|item| item["text"].as_str())
         .next_back()
         .unwrap_or_default()
-        .to_owned();
+        .to_lowercase();
     println!(
         "live steer: answered {answer:?}, {}ms",
         of("turn.completed")[0]["durationMs"]
     );
     assert_eq!(of("turn.started").len(), 1, "{events:#?}");
     assert_eq!(delivered, queued, "{events:#?}");
+    assert!(answer.to_lowercase().contains("red"), "{events:#?}");
     assert!(
         answer.contains("mango") && answer.contains("papaya"),
         "{events:#?}"
@@ -886,6 +985,48 @@ fn a_tool_left_open_by_a_turn_is_forgotten() {
 }
 
 #[test]
+fn full_access_waits_for_what_a_restart_would_end() {
+    let tasks = |tasks: &str| {
+        format!(
+            r#"echo '{{"type":"system","subtype":"background_tasks_changed","tasks":[{tasks}]}}'"#
+        )
+    };
+    let script = format!(
+        "echo started >> starts\n{}\nuntil [ -e more ]; do sleep 0.02; done\n{}\nuntil [ -e done ]; do sleep 0.02; done\n{}\ncat > /dev/null\n",
+        tasks(""),
+        tasks(r#"{"task_id":"b","task_type":"local_bash","description":"Tests"}"#),
+        tasks(""),
+    );
+    let (root, mut agent, events) = stand_in(&script);
+    let running = || loop {
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        if let AgentEvent::Background(tasks) = event {
+            return tasks.len();
+        }
+    };
+    let starts = || std::fs::read_to_string(root.path().join("starts")).unwrap();
+    // Chosen first, and then work starts that the restart for it would end.
+    assert_eq!(running(), 0);
+    agent.set_permissions(Permissions::Full).unwrap();
+    std::fs::write(root.path().join("more"), "").unwrap();
+    assert_eq!(running(), 1);
+    agent.send("hi".into()).unwrap();
+    assert!(next(&events).contains("full access"));
+    assert_eq!(next(&events), "permissions ask");
+    assert_eq!(starts(), "started\n");
+
+    let refused = agent.set_permissions(Permissions::Full).unwrap_err();
+    assert!(refused.message.contains("background"), "{refused:?}");
+
+    std::fs::write(root.path().join("done"), "").unwrap();
+    assert_eq!(running(), 0);
+    agent.set_permissions(Permissions::Full).unwrap();
+    agent.send("hi".into()).unwrap();
+    // The replaced process can say nothing more, so its list is emptied for it.
+    assert_eq!(running(), 0);
+}
+
+#[test]
 fn a_message_the_process_cannot_take_is_not_delivered() {
     let (root, mut agent, _events) = stand_in("exec 0<&-\n: > closed\nsleep 30\n");
     let closed = root.path().join("closed");
@@ -894,7 +1035,7 @@ fn a_message_the_process_cannot_take_is_not_delivered() {
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(agent.send("hi").is_err());
+    assert!(agent.send("hi".into()).is_err());
 }
 
 #[test]
@@ -1808,6 +1949,38 @@ fn steer(replay: &mut Replay, key: &str, text: &str) {
 fn hear(replay: &mut Replay, line: &Value) {
     let output = replay.protocol.receive(&line.to_string());
     replay.take(output);
+}
+
+#[test]
+fn what_runs_in_the_background_is_the_last_list_claude_sent() {
+    let changed = |tasks: Value| json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks});
+    let replay = fed(&[
+        changed(json!([
+            {"task_id": "b", "task_type": "local_bash", "description": "Run the suite", "start_time": 1_798_600_000_000_u64},
+            {"task_id": "a", "task_type": "local_agent", "description": "Review the diff"},
+            {"task_id": "m", "task_type": "something_new", "description": "Watch"},
+        ])),
+        changed(json!([])),
+    ]);
+    let snapshots: Vec<_> = replay
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Background(tasks) => Some(json!(tasks)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        snapshots,
+        [
+            json!([
+                {"id": "b", "kind": "command", "title": "Run the suite", "startedAt": 1_798_600_000_000_u64},
+                {"id": "a", "kind": "agent", "title": "Review the diff"},
+                {"id": "m", "kind": "other", "title": "Watch"},
+            ]),
+            json!([]),
+        ]
+    );
 }
 
 #[test]
