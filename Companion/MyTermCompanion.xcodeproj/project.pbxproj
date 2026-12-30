@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		57681A627C1C22EA191EA558 /* MacConversationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF09EEAC1E036C8B5DB82A17 /* MacConversationTests.swift */; };
+		BA2094898E9D529A8B850A1F /* SceneModel+MacConversations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A1A33D3939F1B4CF34FB38B /* SceneModel+MacConversations.swift */; };
+		60B870CB60DEFCBCCF89E57A /* HostConversationTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECA8B01CA600E0D7A9323360 /* HostConversationTransport.swift */; };
+		49C67FF8DD233C5D77143797 /* NewBlock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71CD4C504CB83B9D311BAA68 /* NewBlock.swift */; };
 		0157D830911F9926A63C676B /* ManagementViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01E2B01D02870D4686EFFA95 /* ManagementViews.swift */; };
 		03FEEB68642668C68DA06E62 /* MachineUITestFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A809169E80AF0FC56133C386 /* MachineUITestFixture.swift */; };
 		08882A0139DB7AED7344F5B9 /* WorkspaceTabOverview.swift in Sources */ = {isa = PBXBuildFile; fileRef = C997E06646E2F38410ADCF3F /* WorkspaceTabOverview.swift */; };
@@ -126,6 +130,10 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		DF09EEAC1E036C8B5DB82A17 /* MacConversationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacConversationTests.swift; sourceTree = "<group>"; };
+		4A1A33D3939F1B4CF34FB38B /* SceneModel+MacConversations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SceneModel+MacConversations.swift"; sourceTree = "<group>"; };
+		ECA8B01CA600E0D7A9323360 /* HostConversationTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostConversationTransport.swift; sourceTree = "<group>"; };
+		71CD4C504CB83B9D311BAA68 /* NewBlock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewBlock.swift; sourceTree = "<group>"; };
 		0110415F07C2ACAC5016B7D2 /* CompanionPaneSwitcherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionPaneSwitcherTests.swift; sourceTree = "<group>"; };
 		01E2B01D02870D4686EFFA95 /* ManagementViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManagementViews.swift; sourceTree = "<group>"; };
 		0CF59BEE2EFA0B18D0715D36 /* AppConfigurationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfigurationTests.swift; sourceTree = "<group>"; };
@@ -239,6 +247,7 @@
 				5811AA28711A02FA8FBCF85D /* NotificationEnrollment.swift */,
 				15A442D19CA92622A5D83225 /* PairingCoordinator.swift */,
 				1375D3FDD46FC5367E910FA5 /* RelayConversationTransport.swift */,
+				ECA8B01CA600E0D7A9323360 /* HostConversationTransport.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -258,6 +267,7 @@
 				478AC578363DA10107B88199 /* BrowserContextHandoffView.swift */,
 				1999DBA0E3D3D0327D9E0814 /* ConversationUITestFixture.swift */,
 				27B37EC9D84BC6995B45E33F /* ConversationViews.swift */,
+				71CD4C504CB83B9D311BAA68 /* NewBlock.swift */,
 				53754390993C8E0539BFD7B7 /* DiagnosticsView.swift */,
 				01E2B01D02870D4686EFFA95 /* ManagementViews.swift */,
 				27C622664DAC55550E0B02B8 /* RemoteBrowserView.swift */,
@@ -297,6 +307,7 @@
 				C00724ABCC5DDC6A2CF38967 /* CompanionConversationServer.swift */,
 				938DA3280F778A962E7B21E7 /* MachinePreferencesStore.swift */,
 				618D836601520F5E0BF78A0B /* PaneSelectionStore.swift */,
+				4A1A33D3939F1B4CF34FB38B /* SceneModel+MacConversations.swift */,
 				F9CE1E989C445F64F485B07A /* ServerFolderBrowser.swift */,
 				49195F1FC20A11FB4375866B /* TerminalComposerDraft.swift */,
 				6B3334B18E9F5FC4AA0B6275 /* TerminalDisplay.swift */,
@@ -395,6 +406,7 @@
 				45BC265E6E6119FC4D4E5A78 /* BrowserCookieReconcilerTests.swift */,
 				6EF30BA3093DF0C35FB09326 /* BrowserProfileStoresTests.swift */,
 				B8F7D3A6D1541D398C7584B8 /* ConversationTests.swift */,
+				DF09EEAC1E036C8B5DB82A17 /* MacConversationTests.swift */,
 				75DA0C73070BF0DBCA490961 /* DiagnosticsLogTests.swift */,
 				2F7CF41432821233D314793E /* InboxMarkTests.swift */,
 				7EF3949B8ED38841787EB2DF /* MachineNavigationTests.swift */,
@@ -624,6 +636,7 @@
 				ABEE012D67BB90EA48F1A195 /* CompanionServices.swift in Sources */,
 				E858990F5738F3D546DDB085 /* ConversationUITestFixture.swift in Sources */,
 				29376D22C9097A60B31DCB1C /* ConversationViews.swift in Sources */,
+				49C67FF8DD233C5D77143797 /* NewBlock.swift in Sources */,
 				5598108FD9270769EA71E632 /* DiagnosticsLog.swift in Sources */,
 				79704127F69E9DDEB68A3D28 /* DiagnosticsView.swift in Sources */,
 				1E036FF09347D2EBEA44522D /* MachinePreferencesStore.swift in Sources */,
@@ -634,7 +647,9 @@
 				2FB7A0308973F49DC950FED3 /* NotificationEnvelope.swift in Sources */,
 				6C5AF092D0549ADBD160EC65 /* PairingCoordinator.swift in Sources */,
 				4052949354AD1631457521E5 /* PaneSelectionStore.swift in Sources */,
+				BA2094898E9D529A8B850A1F /* SceneModel+MacConversations.swift in Sources */,
 				9C25A5687D4C352844E2F0C7 /* RelayConversationTransport.swift in Sources */,
+				60B870CB60DEFCBCCF89E57A /* HostConversationTransport.swift in Sources */,
 				4244C73558FE87B4D69117D7 /* RemoteBrowserView.swift in Sources */,
 				EF15BAB06B72B6593A67C359 /* RemoteSettingsEditor.swift in Sources */,
 				3AAA890CAEEE79DA96F3B57F /* ReservedRegionSplitLayout.swift in Sources */,
@@ -662,6 +677,7 @@
 				C83E5E2BE509C240A5D95285 /* BrowserCookieReconcilerTests.swift in Sources */,
 				81C9CDBDA50FD131B89AE251 /* BrowserProfileStoresTests.swift in Sources */,
 				7897346214CE97208A1908C7 /* ConversationTests.swift in Sources */,
+				57681A627C1C22EA191EA558 /* MacConversationTests.swift in Sources */,
 				3A678F85425E96553FEDB51F /* DiagnosticsLogTests.swift in Sources */,
 				581950306D230DF037AC0226 /* InboxMarkTests.swift in Sources */,
 				7039039218F7DE33B150C711 /* MachineNavigationTests.swift in Sources */,

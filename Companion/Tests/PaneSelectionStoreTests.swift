@@ -27,7 +27,7 @@ final class PaneSelectionStoreTests: XCTestCase {
                           "The fixture must focus a later pane on the Mac for this test to mean anything")
         XCTAssertEqual(resolved.0.id, workspace.groups[0].id,
                        "A device with no memory of this workspace starts at the first pane")
-        XCTAssertEqual(resolved.1.title, "one-b", "The pane keeps the terminal the Mac has selected in it")
+        XCTAssertEqual(resolved.1.title, "one-a", "The Mac's selected tab does not move this device")
     }
 
     func testRestoresTheRememberedPaneAndTerminal() throws {
@@ -64,7 +64,7 @@ final class PaneSelectionStoreTests: XCTestCase {
         let resolved = try XCTUnwrap(store.resolve(in: reduced))
 
         XCTAssertEqual(resolved.0.id, reduced.groups[0].id)
-        XCTAssertEqual(resolved.1.title, "one-b")
+        XCTAssertEqual(resolved.1.title, "one-a")
     }
 
     func testKeepsTheRememberedPaneWhenOnlyItsTerminalIsClosed() throws {
@@ -83,7 +83,7 @@ final class PaneSelectionStoreTests: XCTestCase {
         XCTAssertEqual(resolved.1.title, "two-a")
     }
 
-    func testSelectingAPaneWithoutATerminalUsesTheOneTheMacHasSelected() throws {
+    func testSelectingAPaneWithoutATabUsesItsFirst() throws {
         let workspace = testWorkspace()
         let store = PaneSelectionStore(defaults: defaults)
         let pane = workspace.groups[2]
@@ -93,6 +93,50 @@ final class PaneSelectionStoreTests: XCTestCase {
 
         XCTAssertEqual(resolved.0.id, pane.id)
         XCTAssertEqual(resolved.1.title, "three-a")
+    }
+
+    func testTheRememberedTabIsFollowedToAnotherPane() throws {
+        let workspace = testWorkspace()
+        let store = PaneSelectionStore(defaults: defaults)
+        let origin = workspace.groups[1]
+        let moved = origin.tabs[1]
+        store.select(PaneSelection(groupID: origin.id, tabID: moved.id), for: workspace.id)
+        let groups = [
+            RemoteTabGroupProjection(id: workspace.groups[0].id, selectedTabID: nil,
+                                     tabs: workspace.groups[0].tabs),
+            RemoteTabGroupProjection(id: workspace.groups[2].id, selectedTabID: nil,
+                                     tabs: workspace.groups[2].tabs + [moved]),
+        ]
+
+        let resolved = try XCTUnwrap(store.resolve(in: testWorkspace(id: workspace.id, groups: groups)))
+
+        XCTAssertEqual(resolved.0.id, groups[1].id)
+        XCTAssertEqual(resolved.1.id, moved.id)
+    }
+
+    func testAGoneTabAndPaneOpenTheFirstTabNotTheOneTheMacSelected() throws {
+        let workspace = testWorkspace()
+        let store = PaneSelectionStore(defaults: defaults)
+        store.select(PaneSelection(groupID: workspace.groups[2].id, tabID: workspace.groups[2].tabs[1].id),
+                     for: workspace.id)
+        let left = workspace.groups[0]
+        let groups = [RemoteTabGroupProjection(id: left.id, selectedTabID: left.tabs[1].id, tabs: left.tabs)]
+
+        let resolved = try XCTUnwrap(store.resolve(in: testWorkspace(id: workspace.id, groups: groups)))
+
+        XCTAssertEqual(resolved.1.title, "one-a")
+    }
+
+    func testEachPaneRemembersItsOwnLastTab() throws {
+        let workspace = testWorkspace()
+        let store = PaneSelectionStore(defaults: defaults)
+        let first = workspace.groups[0], second = workspace.groups[1]
+        store.select(PaneSelection(groupID: first.id, tabID: first.tabs[1].id), for: workspace.id)
+        store.select(PaneSelection(groupID: second.id, tabID: second.tabs[0].id), for: workspace.id)
+
+        XCTAssertEqual(store.tab(openingPane: first, in: workspace.id)?.id, first.tabs[1].id)
+        XCTAssertEqual(store.tab(openingPane: workspace.groups[2], in: workspace.id)?.id,
+                       workspace.groups[2].tabs[0].id)
     }
 
     func testClearingForgetsTheWorkspace() throws {

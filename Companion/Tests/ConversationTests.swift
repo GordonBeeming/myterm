@@ -176,6 +176,21 @@ final class ConversationTests: XCTestCase {
         await server.close()
     }
 
+    func testAServersTerminalStillAttachesWhileItsConversationsAreActive() async throws {
+        let server = CompanionConversationServer(serverID: "shared-server", name: "Server")
+        await server.prepare(support: RelayConversationSupport(retryDelays: []), open: { use in
+            try await use(HostLosingStream())
+        })
+        let link = try XCTUnwrap(server.link, "Terminals attach through this link")
+        try await eventually { server.listStatus == .live }
+
+        let attached = try await link.withTerminal(clientID: UUID()) { _ in true }
+
+        XCTAssertTrue(attached)
+        XCTAssertEqual(server.listStatus, .live)
+        await server.close()
+    }
+
     func testTheNewConversationFolderIsFoundByBrowsingTheServer() async throws {
         let server = try await ConversationUITestFixture.makeServer()
         try await eventually { !server.conversations.isEmpty }
@@ -499,7 +514,7 @@ final class ConversationTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(server.model(for: second)) === firstModel)
         XCTAssertTrue(try XCTUnwrap(server.model(for: first)) === firstModel)
 
-        firstModel.onConversationCreated?(summary(id: "created", waitingFor: .message))
+        firstModel.onConversationCreated?(summary(id: "created", waitingFor: .message), nil)
         let opened = ConversationRoute(serverID: server.serverID, conversationID: "created",
                                        baseFolder: "/tmp/a")
         XCTAssertTrue(try XCTUnwrap(server.model(for: opened)) === firstModel)

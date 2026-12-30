@@ -12,7 +12,17 @@ struct ConversationRoute: Hashable, Sendable {
     var baseFolder: String
     /// Tells one new conversation from the next, even in the same folder.
     var draftID: UUID? = nil
-    var id: String { "\(serverID)|\(conversationID ?? "new:\(draftID?.uuidString ?? "")")" }
+    /// Set on a paired Mac, where a tab shows the conversation and keys its pane state and draft.
+    var tabID: UUID? = nil
+    var workspaceID: UUID? = nil
+    var groupID: UUID? = nil
+    /// What a paired Mac chose for a tab that has no conversation yet.
+    var agent: ConversationAgent? = nil
+    var folder: String? = nil
+    var id: String {
+        if let tabID { return "\(serverID)|tab:\(tabID.uuidString)" }
+        return "\(serverID)|\(conversationID ?? "new:\(draftID?.uuidString ?? "")")"
+    }
 
     static func new(serverID: String, baseFolder: String) -> ConversationRoute {
         ConversationRoute(serverID: serverID, conversationID: nil, baseFolder: baseFolder, draftID: UUID())
@@ -33,20 +43,26 @@ final class ConversationDrafts {
         let serverID: String
         /// nil for the new conversation.
         let conversationID: String?
+        let tabID: UUID?
     }
 
     private var drafts: [Key: Draft] = [:]
 
-    func keep(_ draft: Draft, serverID: String, conversationID: String?) {
-        drafts[Key(serverID: serverID, conversationID: conversationID)] = draft
+    func keep(_ draft: Draft, serverID: String, conversationID: String?, tabID: UUID? = nil) {
+        drafts[key(serverID, conversationID, tabID)] = draft
     }
 
-    func draft(serverID: String, conversationID: String?) -> Draft? {
-        drafts[Key(serverID: serverID, conversationID: conversationID)]
+    func draft(serverID: String, conversationID: String?, tabID: UUID? = nil) -> Draft? {
+        drafts[key(serverID, conversationID, tabID)]
     }
 
-    func take(serverID: String, conversationID: String?) -> Draft? {
-        drafts.removeValue(forKey: Key(serverID: serverID, conversationID: conversationID))
+    func take(serverID: String, conversationID: String?, tabID: UUID? = nil) -> Draft? {
+        drafts.removeValue(forKey: key(serverID, conversationID, tabID))
+    }
+
+    /// A tab keeps its draft whatever it gets bound to.
+    private func key(_ serverID: String, _ conversationID: String?, _ tabID: UUID?) -> Key {
+        Key(serverID: serverID, conversationID: tabID == nil ? conversationID : nil, tabID: tabID)
     }
 }
 
@@ -74,11 +90,20 @@ final class CompanionConversationServer {
     private(set) var session: ConversationSession?
     /// Also carries the server's terminal once conversations are on this connection.
     private(set) var link: RelayServerLink?
+    /// What Retry, suspend, resume and close act on, whichever route the conversations take.
+    @ObservationIgnored var channel: (any ConversationLink)?
     /// The page to show in the app's browser.
     var presentedPage: PresentedPage?
     var openProblem: String?
     /// Set while a conversation's project picker is asking for a folder elsewhere on the server.
     private(set) var isPickingFolder = false
+    /// The pane whose picker, page or problem is on screen, so only it presents them.
+    private(set) var presentingModel: ObjectIdentifier?
+    /// Goes up when a tab's pane state is replaced, so the view asks for the new one.
+    private var modelRevision = 0
+    /// A paired Mac binds the tab that started a conversation, and shows existing ones in tabs.
+    @ObservationIgnored var conversationCreated: (@MainActor (ConversationRoute, ConversationSummary, String?) -> Void)?
+    @ObservationIgnored var openExisting: (@MainActor (ConversationRoute, ConversationSummary) -> Void)?
 
     struct PresentedPage: Identifiable {
         let url: URL
@@ -86,6 +111,10 @@ final class CompanionConversationServer {
     }
 
     @ObservationIgnored private var models: [String: ConversationViewModel] = [:]
+    @ObservationIgnored private var modelRoutes: [ObjectIdentifier: ConversationRoute] = [:]
+    /// What each conversation tab showed in the latest list from the Mac.
+    @ObservationIgnored private var tabRoutes: [ConversationRoute] = []
+    @ObservationIgnored private var tabsAwaitingBind: Set<UUID> = []
     /// How many views are showing each pane state.
     @ObservationIgnored private var shown: [ObjectIdentifier: Int] = [:]
     @ObservationIgnored private var listRequest = 0
@@ -210,7 +239,7 @@ final class CompanionConversationServer {
 
     /// Starts the connection over, for a conversation channel that failed.
     func reconnect() async {
-        await link?.reset()
+        await channel?.reset()
     }
 
     /// Folders conversations on this server were started from, most recent first. They are
@@ -261,6 +290,7 @@ final class CompanionConversationServer {
             }
             let link = RelayServerLink(open: open)
             self.link = link
+            channel = link
             if suspended { await link.suspend() }
             await follow(RelayConversationTransport(link: link))
             await link.startConversations()
@@ -321,30 +351,15 @@ final class CompanionConversationServer {
 
     /// The pane state for a conversation, kept while this server is selected.
     func model(for route: ConversationRoute) -> ConversationViewModel? {
+        _ = modelRevision
         if let model = models[route.id] { return model }
         guard let session else { return nil }
-        let isNew = route.conversationID == nil
-        let saved = drafts.take(serverID: serverID, conversationID: route.conversationID)
-        let opener = PageOpener(server: self)
-        let model = ConversationViewModel(
-            session: session, conversationID: route.conversationID, baseFolder: route.baseFolder,
-            serverName: name,
-            picks: saved?.picks ?? ConversationPicks(),
-            openURL: { url, _ in opener.open(url) },
-            pickFolderElsewhere: { await opener.server?.pickFolder() })
-        opener.canOpen = model.canOpen
-        // Without this the file rows are disabled and give no reason.
-        model.openFile = { [weak self] path in
-            self?.openProblem = Opening(URL(fileURLWithPath: path), isReachable: false).problem
-        }
-        model.onConversationCreated = { [weak self, weak model] summary in
-            guard let self, let model else { return }
-            let created = ConversationRoute(serverID: serverID, conversationID: summary.id,
-                                            baseFolder: summary.baseFolder)
-            models[created.id] = model
-        }
+        let isNew = route.conversationID == nil && route.tabID == nil
+        let saved = drafts.take(serverID: serverID, conversationID: route.conversationID, tabID: route.tabID)
+        let model = makeModel(for: route, session: session,
+                              picks: saved?.picks ?? ConversationPicks(
+                                  agent: route.agent, project: route.folder == route.baseFolder ? nil : route.folder))
         model.draft = saved?.text ?? ""
-        Self.applySettings(to: model)
         models[route.id] = model
         if isNew {
             let replaced = newConversation
@@ -359,6 +374,86 @@ final class CompanionConversationServer {
             }
         }
         return model
+    }
+
+    private func makeModel(for route: ConversationRoute, session: ConversationSession,
+                           picks: ConversationPicks) -> ConversationViewModel {
+        let opener = PageOpener(server: self)
+        let model = ConversationViewModel(
+            session: session, conversationID: route.conversationID, baseFolder: route.baseFolder,
+            serverName: name,
+            picks: picks,
+            openURL: { url, _ in opener.open(url) },
+            pickFolderElsewhere: { await opener.server?.pickFolder(for: opener.model) })
+        opener.canOpen = model.canOpen
+        opener.model = ObjectIdentifier(model)
+        // Without this the file rows are disabled and give no reason.
+        model.openFile = { [weak self] path in
+            self?.presentingModel = opener.model
+            self?.openProblem = Opening(URL(fileURLWithPath: path), isReachable: false).problem
+        }
+        model.onConversationCreated = { [weak self, weak model] summary, replacing in
+            guard let self, let model else { return }
+            if let current = modelRoutes[ObjectIdentifier(model)], current.tabID != nil {
+                conversationCreated?(current, summary, replacing)
+                return
+            }
+            let created = ConversationRoute(serverID: serverID, conversationID: summary.id,
+                                            baseFolder: summary.baseFolder)
+            models[created.id] = model
+        }
+        if route.tabID != nil, openExisting != nil {
+            model.onOpenExisting = { [weak self, weak model] summary in
+                guard let self, let model, let current = modelRoutes[ObjectIdentifier(model)] else { return }
+                openExisting?(current, summary)
+            }
+        }
+        modelRoutes[ObjectIdentifier(model)] = route
+        Self.applySettings(to: model)
+        return model
+    }
+
+    /// A tab's binding can change under a pane that already has it open. `awaiting` names the tabs
+    /// this device is still binding itself, whose panes are ahead of the Mac's list.
+    func follow(tabs: [ConversationRoute], awaiting: Set<UUID>) {
+        tabRoutes = tabs
+        tabsAwaitingBind = awaiting
+        for route in tabs {
+            guard let tabID = route.tabID, let model = models[route.id] else { continue }
+            guard let bound = route.conversationID, model.conversationID != bound else {
+                modelRoutes[ObjectIdentifier(model)] = route
+                continue
+            }
+            guard !awaiting.contains(tabID), let session else { continue }
+            if model.isSending {
+                // Replaced once the send settles, which can put the text back.
+                withObservationTracking {
+                    _ = model.isSending
+                } onChange: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, !self.closed else { return }
+                        self.follow(tabs: self.tabRoutes, awaiting: self.tabsAwaitingBind)
+                    }
+                }
+                continue
+            }
+            let replacement = makeModel(for: route, session: session, picks: model.picks)
+            replacement.draft = model.draft
+            model.draft = ""
+            models[route.id] = replacement
+            releaseIfDone(model)
+            modelRevision += 1
+        }
+    }
+
+    /// The Mac showed a tab's conversation in another tab, so its pane state goes with it.
+    func move(from origin: ConversationRoute, to destination: ConversationRoute) {
+        guard origin.id != destination.id, let model = models[origin.id],
+              model.conversationID == destination.conversationID else { return }
+        models[origin.id] = nil
+        models[destination.id] = model
+        modelRoutes[ObjectIdentifier(model)] = destination
+        modelRevision += 1
     }
 
     /// The new conversation still being written, for the sidebar's entry to reopen. nil when there
@@ -413,6 +508,7 @@ final class CompanionConversationServer {
         guard model.draft.isEmpty, !holdsUnsentAnswers(model) else { return }
         if newConversation?.model === model { newConversation = nil }
         models = models.filter { $0.value !== model }
+        modelRoutes[ObjectIdentifier(model)] = nil
         guard let conversation = model.conversationID, let session else { return }
         Task {
             // Opened again in the meantime, it stays followed.
@@ -441,16 +537,18 @@ final class CompanionConversationServer {
         let ordered = models.values.filter { $0 !== last } + [last].compactMap(\.self)
         for model in ordered where !model.draft.isEmpty {
             drafts.keep(ConversationDrafts.Draft(text: model.draft, picks: model.picks, baseFolder: model.baseFolder),
-                        serverID: serverID, conversationID: model.conversationID)
+                        serverID: serverID, conversationID: model.conversationID,
+                        tabID: modelRoutes[ObjectIdentifier(model)]?.tabID)
         }
     }
 
     /// How many pane states are being kept.
     var retainedModelCount: Int { Set(models.values.map(ObjectIdentifier.init)).count }
 
-    private func pickFolder() async -> String? {
+    private func pickFolder(for model: ObjectIdentifier?) async -> String? {
         finishPickingFolder(nil)
         guard !closed else { return nil }
+        presentingModel = model
         return await withCheckedContinuation { continuation in
             folderChoice = continuation
             isPickingFolder = true
@@ -468,12 +566,12 @@ final class CompanionConversationServer {
     func suspend() async {
         suspended = true
         await stopChecking()
-        await link?.suspend()
+        await channel?.suspend()
     }
 
     func resume() async {
         suspended = false
-        await link?.resume()
+        await channel?.resume()
     }
 
     func close() async {
@@ -488,8 +586,10 @@ final class CompanionConversationServer {
         await keepDrafts()
         newConversation = nil
         models = [:]
+        modelRoutes = [:]
         shown = [:]
-        await link?.close()
+        await channel?.close()
+        channel = nil
         link = nil
     }
 
@@ -497,11 +597,13 @@ final class CompanionConversationServer {
     private final class PageOpener {
         weak var server: CompanionConversationServer?
         var canOpen: (@MainActor (URL) -> Bool)?
+        var model: ObjectIdentifier?
 
         init(server: CompanionConversationServer) { self.server = server }
 
         func open(_ url: URL) {
             guard let server else { return }
+            server.presentingModel = model
             let opening = Opening(url, isReachable: canOpen?(url) == true)
             if let problem = opening.problem {
                 server.openProblem = problem

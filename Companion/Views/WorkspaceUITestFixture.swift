@@ -120,6 +120,10 @@ struct WorkspaceUITestFixture: View {
                                                         hostID: fixtureUUID(3))
 
     @State private var scene = SceneModel()
+    /// Adds a conversation tab, a scripted conversation server and a stand-in for the Mac's commands.
+    private var showsConversations: Bool {
+        ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceConversations")
+    }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// The split variant goes through `WorkspaceDetail` rather than straight to the adaptive view,
     /// because the toolbar under test is split across both views and the regular-width controls
@@ -137,7 +141,7 @@ struct WorkspaceUITestFixture: View {
 
     var body: some View {
         NavigationStack {
-            if usesSplitLayout {
+            if usesSplitLayout || showsConversations {
                 WorkspaceDetail(scene: scene)
             } else {
                 AdaptiveWorkspaceView(scene: scene, workspace: Self.workspace)
@@ -148,11 +152,18 @@ struct WorkspaceUITestFixture: View {
         .task {
             // Routes only resolve against a selected connection; the fixture never reaches a relay.
             scene.selectedConnectionID = Self.connectionID
-            guard usesSplitLayout else { return }
-            let workspace = usesDemoContent ? Self.demoWorkspace : Self.splitWorkspace
+            guard usesSplitLayout || showsConversations else { return }
+            var workspace = usesDemoContent ? Self.demoWorkspace : Self.splitWorkspace
             if usesDemoContent { scene.connectionPhase = .online }
-            scene.projection = RemoteWorkspaceProjection(folders: [],
-                                                         workspaces: [workspace])
+            if showsConversations {
+                do {
+                    workspace = try await startConversations(in: workspace)
+                } catch {
+                    scene.errorMessage = error.localizedDescription
+                }
+            } else {
+                scene.projection = RemoteWorkspaceProjection(folders: [], workspaces: [workspace])
+            }
             scene.selectedWorkspaceID = workspace.id.rawValue
             for (paneIndex, group) in workspace.groups.enumerated() {
                 for (tabIndex, tab) in group.tabs.enumerated() {
@@ -174,6 +185,75 @@ struct WorkspaceUITestFixture: View {
                 }
             }
         }
+    }
+
+    private func startConversations(in workspace: RemoteWorkspaceItem) async throws -> RemoteWorkspaceItem {
+        let server = try await ConversationUITestFixture.makeServer(
+            serverID: SceneModel.macServerID(Self.connectionID))
+        while server.conversations.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        guard let summary = server.conversations.first else { throw CocoaError(.fileNoSuchFile) }
+        let tab = RemoteTabProjection(
+            id: TabID(rawValue: Self.fixtureUUID(0x30)), title: "Conversation", kind: .conversation,
+            terminalSessionID: nil,
+            conversation: RemoteConversationProjection(conversationID: summary.id, agent: summary.agent,
+                                                       baseFolder: summary.baseFolder, folder: summary.folder))
+        let updated = workspace.replacingGroups(workspace.groups.enumerated().map { index, group in
+            index == 0 ? RemoteTabGroupProjection(id: group.id, selectedTabID: tab.id, tabs: [tab] + group.tabs)
+                : group
+        })
+        scene.adopt(server)
+        scene.connectionPhase = .online
+        await publish(updated)
+        scene.commandOverride = { operation, metadata, payload in
+            try await answer(operation, metadata: metadata, payload: payload)
+        }
+        return updated
+    }
+
+    private func publish(_ workspace: RemoteWorkspaceItem) async {
+        let projection = RemoteWorkspaceProjection(folders: [], workspaces: [workspace],
+                                                   offersConversations: true)
+        scene.projection = projection
+        await scene.applyConversations(in: projection)
+    }
+
+    /// Answers the two commands the conversation flows send, as the Mac would.
+    private func answer(_ operation: CommandOperation, metadata: MessageMetadata,
+                        payload: Data) async throws -> Data? {
+        guard let workspace = scene.projection?.workspaces.first,
+              let group = workspace.groups.first(where: { $0.id.rawValue == metadata.groupID }) else {
+            throw RemoteCommandFailure(code: "wrong_target", message: "That pane has gone.", result: nil)
+        }
+        let tabs: [RemoteTabProjection]
+        let result: Data
+        switch operation {
+        case .tabCreate:
+            let kind = try JSONDecoder().decode(RemoteTabCreatePayload.self, from: payload).kind
+            let id = UUID()
+            let conversation = kind == .conversation
+                ? RemoteConversationProjection(agent: .scripted, baseFolder: "/demo", folder: "/demo") : nil
+            tabs = group.tabs + [RemoteTabProjection(
+                id: TabID(rawValue: id), title: kind == .conversation ? "New conversation" : "New tab",
+                kind: kind, terminalSessionID: nil, conversation: conversation)]
+            result = try JSONEncoder().encode(RemoteIdentifierResult(id: id))
+        case .conversationAttach:
+            let attach = try JSONDecoder().decode(RemoteConversationAttachPayload.self, from: payload)
+            let id = metadata.tabID.map(TabID.init(rawValue:)) ?? TabID()
+            let tab = RemoteTabProjection(
+                id: id, title: "Conversation", kind: .conversation, terminalSessionID: nil,
+                conversation: RemoteConversationProjection(
+                    conversationID: attach.conversationID, agent: .scripted, baseFolder: "/demo", folder: "/demo"))
+            tabs = group.tabs.contains { $0.id == id }
+                ? group.tabs.map { $0.id == id ? tab : $0 } : group.tabs + [tab]
+            result = try JSONEncoder().encode(RemoteConversationAttachResult(
+                workspaceID: workspace.id, groupID: group.id, tabID: id))
+        default:
+            throw RemoteCommandFailure(code: "unsupported_operation", message: "Not in the fixture.", result: nil)
+        }
+        await publish(workspace.replacingGroups(workspace.groups.map {
+            $0.id == group.id ? RemoteTabGroupProjection(id: $0.id, selectedTabID: $0.selectedTabID, tabs: tabs) : $0
+        }))
+        return result
     }
 
     private func seedTerminal(_ state: TerminalSurfaceState, lines: [String], isDeployment: Bool) async throws {
@@ -208,6 +288,13 @@ struct WorkspaceUITestFixture: View {
                                                     expiresAt: controller == nil ? nil : .distantFuture,
                                                     generation: chunk.generation, columns: columns, rows: rows),
                     ownConnectionID: controller)
+    }
+}
+
+private extension RemoteWorkspaceItem {
+    func replacingGroups(_ groups: [RemoteTabGroupProjection]) -> RemoteWorkspaceItem {
+        RemoteWorkspaceItem(id: id, title: title, folderID: folderID, isPinned: isPinned, color: color,
+                            emoji: emoji, layout: layout, focusedGroupID: focusedGroupID, groups: groups)
     }
 }
 

@@ -15,7 +15,7 @@ struct CompanionSessionNavigationView: View {
         guard let projection = scene.projection else { return [] }
         return SessionNavigationItem.items(in: projection, query: query, prioritizeAttention: inbox,
                                            recentTabIDs: scene.recentSessionTabIDs)
-            .filter { !inbox || $0.tab.kind == .terminal }
+            .filter { !inbox || $0.tab.kind != .browser }
             .filter { !inbox || !scene.isInboxRowDismissed($0.tab) }
     }
 
@@ -91,7 +91,7 @@ struct CompanionSessionNavigationView: View {
                         .accessibilityHidden(true)
                 }
                 Image(systemName: item.tab.agentActivity == .awaitingInput ? "questionmark.circle" :
-                        item.tab.kind == .browser ? "globe" : "terminal")
+                        item.tab.kind.companionSymbol)
                     .frame(width: 26)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(inbox ? item.workspaceTitle : item.tab.title).foregroundStyle(.primary)
@@ -179,6 +179,10 @@ struct CompanionSessionNavigationView: View {
             scene.path = [.browser(BrowserRoute(connectionID: connection,
                 workspaceID: item.workspaceID.rawValue, groupID: item.groupID.rawValue,
                 tabID: item.id.rawValue, title: item.tab.title, url: item.tab.browserURL))]
+        case .conversation:
+            guard let route = scene.conversationRoute(for: item.tab, groupID: item.groupID,
+                                                      workspaceID: item.workspaceID) else { return }
+            scene.path = [.conversation(route)]
         }
         didOpen()
         await markRead(item)

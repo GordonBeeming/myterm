@@ -14,6 +14,8 @@ enum CompanionConnectionEvent: Sendable {
     case error(MessageMetadata, ErrorParameters)
 }
 
+typealias ConversationTunnelHandler = @Sendable (ConversationTunnelParameters) async -> Void
+
 struct RemoteCommandFailure: Error, LocalizedError, Sendable {
     let code: String
     let message: String
@@ -69,6 +71,8 @@ actor CompanionHostConnection {
     private var applicationChannel: SecureRelayChannel?
     private var hostCapabilities: Set<String> = []
     private var projection: RemoteWorkspaceProjection?
+    /// Tunnel traffic bypasses the event stream, whose bounded buffer a transcript could overflow.
+    private var conversationHandler: ConversationTunnelHandler?
     private var attachedRoutes = AttachedRouteRegistry()
     private var browserProxyEpoch = UUID()
     private var browserProxyOwners: [UUID: UUID] = [:]
@@ -169,6 +173,23 @@ actor CompanionHostConnection {
                 // current expiry, and the ordinary reconnect path handles it from there.
                 return
             }
+        }
+    }
+
+    func setConversationHandler(_ handler: @escaping ConversationTunnelHandler) {
+        conversationHandler = handler
+    }
+
+    func sendConversationTunnel(_ parameters: ConversationTunnelParameters) async throws {
+        try requireConversationCapability()
+        try await send(.conversationTunnel(
+            MessageMetadata(hostID: host.hostID, runtimeID: runtimeID), parameters))
+    }
+
+    private func requireConversationCapability() throws {
+        guard hostCapabilities.contains(ConversationTunnelParameters.capability) else {
+            throw RemoteCommandFailure(code: "host_update_required",
+                message: "Update MyTerm on the connected Mac to use conversations from Companion.", result: nil)
         }
     }
 
@@ -307,6 +328,7 @@ actor CompanionHostConnection {
         if operation == .browserCookiePull || operation == .browserCookiePush {
             try requireBrowserCapability(RemoteBrowserCookiePullRequest.capability)
         }
+        if operation == .conversationAttach { try requireConversationCapability() }
         guard commandContinuations.count < 64 else { throw RemoteError.messageTooLarge }
         let requestID = UUID()
         let requestMetadata = MessageMetadata(
@@ -405,7 +427,8 @@ actor CompanionHostConnection {
             notificationSigningKey: identity.notificationSigningKey.publicKey,
             capabilities: ["workspace-v1", "terminal-checkpoint-v1", "control-lease-v1",
                            RemoteBrowserProxy.capability,
-                           RemoteBrowserCookiePullRequest.capability]
+                           RemoteBrowserCookiePullRequest.capability,
+                           ConversationTunnelParameters.capability]
         )
         let hostKey = try P256.KeyAgreement.PublicKey(x963Representation: host.pinnedPublicKey)
         let outbound = ChannelBinding(
@@ -472,6 +495,9 @@ actor CompanionHostConnection {
         case .browserTunnel(let metadata, let parameters):
             guard let tabID = metadata.tabID, let proxy = browserProxies[tabID] else { return }
             try await proxy.proxy.receive(parameters)
+        case .conversationTunnel(_, let parameters):
+            try parameters.validate()
+            await conversationHandler?(parameters)
         case .workspaces(_, let parameters):
             let value = try JSONDecoder().decode(RemoteWorkspaceProjection.self, from: parameters.model)
             projection = value
@@ -613,6 +639,7 @@ actor CompanionHostConnection {
         hostConnectionID = nil
         runtimeID = nil
         hostCapabilities.removeAll()
+        conversationHandler = nil
     }
 }
 

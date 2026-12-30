@@ -3,11 +3,13 @@ import XCTest
 /// The compact pane switcher driven against the workspace fixture, so the default pane, the switch,
 /// and the memory of it survive a real launch without a paired Mac.
 final class CompanionPaneSwitcherTests: XCTestCase {
-    private func launch(forgettingPanes: Bool, splitLayout: Bool = false) -> XCUIApplication {
+    private func launch(forgettingPanes: Bool, splitLayout: Bool = false,
+                        conversations: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-MyTermUITestIsolated", "1", "-MyTermUITestWorkspaceFixture", "1"]
             + (forgettingPanes ? ["-MyTermUITestForgetPaneSelection", "1"] : [])
             + (splitLayout ? ["-MyTermUITestWorkspaceSplitLayout", "1"] : [])
+            + (conversations ? ["-MyTermUITestWorkspaceConversations", "1"] : [])
         app.launch()
         return app
     }
@@ -63,12 +65,75 @@ final class CompanionPaneSwitcherTests: XCTestCase {
 
     @MainActor
     func testEvidenceOverview() throws {
-        let app = launch(forgettingPanes: true, splitLayout: true)
+        let app = launch(forgettingPanes: true, splitLayout: true, conversations: true)
         let picker = app.buttons["workspace-terminal-picker"].firstMatch
         XCTAssertTrue(picker.waitForExistence(timeout: 20))
         picker.tap()
         XCTAssertTrue(app.scrollViews["workspace-tab-overview"].waitForExistence(timeout: 10))
         attach(XCUIScreen.main.screenshot(), named: "tab-overview")
+    }
+
+    @MainActor
+    func testEvidenceConversation() throws {
+        let app = launch(forgettingPanes: true, splitLayout: true, conversations: true)
+        XCTAssertTrue(transcript(in: app).waitForExistence(timeout: 20),
+                      "A conversation tab opens to its transcript")
+        attach(XCUIScreen.main.screenshot(), named: "workspace-conversation")
+    }
+
+    @MainActor
+    func testTheNewBlockLaysOutThreeSlices() throws {
+        let app = launch(forgettingPanes: true, splitLayout: true, conversations: true)
+        let overview = openOverview(in: app)
+        let conversation = app.buttons["New conversation in pane 1"].firstMatch
+        let terminal = app.buttons["New terminal in pane 1"].firstMatch
+        let browser = app.buttons["New browser in pane 1"].firstMatch
+        for _ in 0..<4 where !browser.isHittable { overview.swipeUp() }
+        XCTAssertTrue(browser.waitForExistence(timeout: 5))
+
+        XCTAssertLessThan(conversation.frame.minY, terminal.frame.minY)
+        XCTAssertEqual(conversation.frame.width, terminal.frame.width, accuracy: 1)
+        XCTAssertGreaterThan(browser.frame.minX, conversation.frame.maxX)
+        XCTAssertEqual(browser.frame.width / (conversation.frame.width + browser.frame.width), 0.3, accuracy: 0.02)
+        XCTAssertEqual(browser.frame.height, terminal.frame.maxY - conversation.frame.minY, accuracy: 1)
+        for slice in [conversation, terminal, browser] {
+            XCTAssertGreaterThanOrEqual(min(slice.frame.width, slice.frame.height), 44)
+        }
+    }
+
+    @MainActor
+    func testNewConversationReachesAComposer() throws {
+        let app = launch(forgettingPanes: true, splitLayout: true, conversations: true)
+        let overview = openOverview(in: app)
+        let button = app.buttons["New conversation in pane 1"].firstMatch
+        for _ in 0..<4 where !button.isHittable { overview.swipeUp() }
+        button.tap()
+
+        XCTAssertTrue(overview.waitForNonExistence(timeout: 10))
+        let composer = app.descendants(matching: .any).matching(NSPredicate(
+            format: "elementType == %d OR elementType == %d",
+            XCUIElement.ElementType.textField.rawValue, XCUIElement.ElementType.textView.rawValue)).firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 10), "A new conversation tab has a composer")
+        XCTAssertFalse(transcript(in: app).exists, "The new tab is on screen, not the one already there")
+    }
+
+    @MainActor
+    private func openOverview(in app: XCUIApplication) -> XCUIElement {
+        let picker = app.buttons["workspace-terminal-picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 20))
+        XCTAssertTrue(transcript(in: app).waitForExistence(timeout: 20), "The fixture's conversation has loaded")
+        picker.tap()
+        let overview = app.scrollViews["workspace-tab-overview"]
+        XCTAssertTrue(overview.waitForExistence(timeout: 10))
+        return overview
+    }
+
+    @MainActor
+    private func transcript(in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@",
+                                  "fast typing drop", "fast typing drop"))
+            .firstMatch
     }
 
     @MainActor
