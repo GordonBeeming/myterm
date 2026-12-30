@@ -22,7 +22,7 @@ final class CompanionConversationTunnelTests: XCTestCase {
 
     private func makeTunnel(deliver: CompanionConversationTunnel.Deliver? = nil) -> CompanionConversationTunnel {
         CompanionConversationTunnel(
-            connectionID: UUID(),
+            connectionID: UUID(), peerName: "Paired phone",
             makeTransport: {
                 guard self.isAvailable else { return nil }
                 let host = FakeConversationHost(self.control)
@@ -84,6 +84,46 @@ final class CompanionConversationTunnelTests: XCTestCase {
         XCTAssertEqual(reply.id, "create-1")
         XCTAssertEqual(reply.code, .disabled)
         XCTAssertFalse(requestKinds.contains(ConversationRequestKind.create.rawValue))
+    }
+
+    func testTheHostHearsThePairedNameNotTheOneClaimed() async throws {
+        let tunnel = makeTunnel()
+        let stream = UUID()
+        tunnel.handle(ConversationTunnelParameters(streamID: stream, action: .open))
+        try await waitUntil { !self.sent.isEmpty }
+        tunnel.handle(try frame(ConversationRequest.Hello(
+            client: ConversationClientInfo(name: "Gordon's Mac", kind: .mac)), stream: stream, id: "hello-1"))
+
+        try await waitUntil { !self.control.frames.isEmpty }
+        struct Hello: Decodable { let id: String; let `protocol`: Int; let client: ConversationClientInfo }
+        let hello = try JSONDecoder().decode(Hello.self, from: control.frames[0].payload)
+        XCTAssertEqual(hello.id, "hello-1")
+        XCTAssertEqual(hello.protocol, ConversationProtocol.version)
+        XCTAssertEqual(hello.client, ConversationClientInfo(name: "Paired phone", kind: .iphone))
+    }
+
+    func testAMessageNamingImagesOnThisMacIsRefusedAndOneWithoutPasses() async throws {
+        let tunnel = makeTunnel()
+        let stream = UUID()
+        tunnel.handle(ConversationTunnelParameters(streamID: stream, action: .open))
+        try await waitUntil { !self.sent.isEmpty }
+        tunnel.handle(try hello(stream))
+        tunnel.handle(try frame(ConversationRequest.Send(
+            conversation: "one", text: "[Image 1]", images: [ConversationImage(name: "Image 1", path: "/etc/hosts")]),
+            stream: stream, id: "send-1"))
+        tunnel.handle(try frame(ConversationRequest.Send(conversation: "one", text: "a/b", steer: true),
+                                stream: stream, id: "send-2"))
+
+        try await waitUntil { self.control.frames.count == 2 }
+        struct Send: Decodable { let id: String; let text: String; let steer: Bool }
+        let passed = try JSONDecoder().decode(Send.self, from: control.frames[1].payload)
+        XCTAssertEqual(passed.id, "send-2")
+        XCTAssertEqual(passed.text, "a/b")
+        XCTAssertTrue(passed.steer)
+        let refusal = try XCTUnwrap(sent.first { $0.kind == ConversationReplyKind.error.rawValue })
+        let reply = try JSONDecoder().decode(ConversationErrorReply.self, from: refusal.payload)
+        XCTAssertEqual(reply.id, "send-1")
+        XCTAssertEqual(reply.code, .invalid)
     }
 
     func testAfterAReconnectEverythingBeforeTheNextHelloIsDropped() async throws {
@@ -184,6 +224,25 @@ final class CompanionConversationTunnelTests: XCTestCase {
         try await waiting.value
 
         XCTAssertTrue(ran)
+    }
+
+    func testASendCancelledBeforeItsTurnIsNotDelivered() async throws {
+        let queue = CompanionConnectionWorkQueue(limits: .outbound)
+        defer { queue.cancel() }
+        var release: CheckedContinuation<Void, Never>?
+        var order: [String] = []
+        try queue.enqueue(cost: 1) { await withCheckedContinuation { release = $0 } }
+        try await waitUntil { release != nil }
+        let replaced = Task { try await queue.enqueueWaiting(cost: 1) { order.append("replaced") } }
+        try await waitUntil { queue.hasPendingOperations }
+
+        replaced.cancel()
+        _ = await replaced.result
+        let next = Task { try await queue.enqueueWaiting(cost: 1) { order.append("next") } }
+        release?.resume()
+        try await next.value
+
+        XCTAssertEqual(order, ["next"])
     }
 
     func testCancellingEndsAWaitOnASaturatedQueue() async throws {

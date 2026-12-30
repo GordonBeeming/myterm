@@ -72,7 +72,14 @@ extension SceneModel {
         // Only a Mac that can carry conversations says whether it offers them.
         let carries = projection.offersConversations != nil
             || projection.workspaces.contains { $0.groups.contains { $0.tabs.contains(where: \.isConversation) } }
-        if carries, macConversations == nil { await startMacConversations() }
+        let startedOffering = projection.offersConversations == true && lastConversationOffer == false
+        lastConversationOffer = projection.offersConversations
+        if carries, macConversations == nil {
+            await startMacConversations()
+        } else if startedOffering, let macConversations, macConversations.listStatus != .live {
+            // The Mac may have refused the tunnel until now, for long enough to stop asking.
+            await macConversations.reconnect()
+        }
         settlePendingBinds(in: projection)
         macConversations?.follow(tabs: conversationTabs(in: projection),
                                  awaiting: Set(pendingBinds.values.compactMap(\.tabID)))
@@ -144,6 +151,7 @@ extension SceneModel {
         tabsAwaitingProjection = []
         requestedTab = nil
         openWhenListed = nil
+        lastConversationOffer = nil
         guard let server = macConversations else { return nil }
         macConversations = nil
         macTransport = nil
@@ -294,9 +302,13 @@ extension SceneModel {
         if looking {
             if !isListed { tabsAwaitingProjection.insert(result.tabID) }
             selectPane(selection, for: result.workspaceID)
+            let wasPushed = !path.isEmpty
+            if let selectedWorkspaceID, selectedWorkspaceID != result.workspaceID.rawValue {
+                navigateToWorkspace(result.workspaceID.rawValue)
+            }
             if origin != result.tabID.rawValue {
                 requestedTab = selection
-                if !path.isEmpty, path.last?.tabID != result.tabID.rawValue {
+                if wasPushed, path.last?.tabID != result.tabID.rawValue {
                     path = [.conversation(route)]
                 }
             }

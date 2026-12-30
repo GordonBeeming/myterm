@@ -2480,13 +2480,14 @@ final class CompanionHostModel {
     private func sendWorkspaceSnapshot(_ projection: (model: Data, includesConversations: Bool),
                                        to peer: PeerConnection, requestID: UUID?) {
         guard peer.applicationChannel != nil else { return }
-        peer.sawConversationTabs = projection.includesConversations
         send(
             .workspaces(
                 makeMetadata(requestID: requestID),
                 WorkspacesParameters(generation: runtimeID, revision: workspaceRevision, model: projection.model)
             ),
-            to: peer
+            to: peer,
+            // Positions the peer sends count in the list it has, not in one still queued for it.
+            willDeliver: { [weak peer] in peer?.sawConversationTabs = projection.includesConversations }
         )
     }
 
@@ -2499,13 +2500,17 @@ final class CompanionHostModel {
         }
     }
 
-    private func send(_ message: InnerMessage, to peer: PeerConnection) {
+    private func send(_ message: InnerMessage, to peer: PeerConnection,
+                      willDeliver: (@MainActor () -> Void)? = nil) {
         guard peersByConnection[peer.connectionID] === peer,
               let channel = peer.applicationChannel, let transport else { return }
         do {
             let cost = try InnerMessageCodec.encode(message).count
-            try peer.outboundQueue.enqueue(
-                cost: cost, operation: delivery(of: message, over: channel, transport, to: peer))
+            let deliver = delivery(of: message, over: channel, transport, to: peer)
+            try peer.outboundQueue.enqueue(cost: cost) {
+                willDeliver?()
+                await deliver()
+            }
         } catch {
             logger.error("Companion outbound queue overflow: \(error.localizedDescription, privacy: .public)")
             Task { [weak self] in await self?.disconnectConnection(peer.connectionID) }
@@ -2538,7 +2543,7 @@ final class CompanionHostModel {
             tunnel = existing
         } else {
             tunnel = CompanionConversationTunnel(
-                connectionID: peer.connectionID,
+                connectionID: peer.connectionID, peerName: peer.peer.name,
                 makeTransport: { [weak self] in self?.appModel?.makeCompanionConversationTransport() },
                 allowsCreating: { [weak self] in self?.appModel?.offersNewCompanionConversations == true },
                 deliver: { [weak self, weak peer] parameters in

@@ -4,8 +4,10 @@ import MyTermPlatform
 import MyTermRemote
 import os
 
-/// One paired Companion's conversation link to this Mac's conversation host. Frames pass through
-/// unread apart from the two the Mac has a say in: a hello and a request to create.
+/// One paired Companion's conversation link to this Mac's conversation host. The host takes this
+/// socket for the Mac's own app, so the limits it puts on a client elsewhere are kept here: who a
+/// hello says it is, and images, which are paths on this Mac. Creating follows the Mac's setting.
+/// Every other frame passes through unread.
 @MainActor
 final class CompanionConversationTunnel {
     /// What a waiting send hands the peer. A throw means the peer is gone or this work was dropped.
@@ -27,6 +29,8 @@ final class CompanionConversationTunnel {
     }
 
     private let connectionID: UUID
+    /// The name this Mac paired the Companion under.
+    private let peerName: String
     private let makeTransport: @MainActor () -> (any ConversationTransport)?
     private let allowsCreating: @MainActor () -> Bool
     private let deliver: Deliver
@@ -35,9 +39,10 @@ final class CompanionConversationTunnel {
     private var outbound: Task<Void, Error>?
     private static let logger = Logger(subsystem: "com.gordonbeeming.myterm", category: "conversation-tunnel")
 
-    init(connectionID: UUID, makeTransport: @escaping @MainActor () -> (any ConversationTransport)?,
+    init(connectionID: UUID, peerName: String, makeTransport: @escaping @MainActor () -> (any ConversationTransport)?,
          allowsCreating: @escaping @MainActor () -> Bool, deliver: @escaping Deliver) {
         self.connectionID = connectionID
+        self.peerName = peerName
         self.makeTransport = makeTransport
         self.allowsCreating = allowsCreating
         self.deliver = deliver
@@ -135,9 +140,24 @@ final class CompanionConversationTunnel {
 
     private func forwardToHost(_ frame: ConversationFrame, on link: Link) async {
         do {
-            if frame.kind == ConversationRequestKind.create.rawValue, !allowsCreating() {
-                try await refuseCreation(frame, on: link)
-            } else {
+            switch ConversationRequestKind(rawValue: frame.kind) {
+            case .create where !allowsCreating():
+                try await refuse(frame, code: .disabled,
+                                 message: "New conversations are turned off on this Mac.", on: link)
+            case .hello:
+                var request = try Self.object(in: frame)
+                request["client"] = clientInfo(claimed: request["client"])
+                try await link.transport.send(try Self.frame(frame.kind, request))
+            case .send:
+                let request = try Self.object(in: frame)
+                if let images = request["images"], !(images is NSNull), (images as? [Any])?.isEmpty != true {
+                    try await refuse(frame, code: .invalid,
+                                     message: "Images can only be sent on the Mac itself.", on: link)
+                } else {
+                    // Written out again, so the host reads exactly what was checked.
+                    try await link.transport.send(try Self.frame(frame.kind, request))
+                }
+            default:
                 try await link.transport.send(frame)
             }
         } catch {
@@ -146,11 +166,31 @@ final class CompanionConversationTunnel {
         }
     }
 
-    private func refuseCreation(_ frame: ConversationFrame, on link: Link) async throws {
+    private static func object(in frame: ConversationFrame) throws -> [String: Any] {
+        guard let object = try JSONSerialization.jsonObject(with: frame.payload) as? [String: Any] else {
+            throw RemoteError.invalidMessage
+        }
+        return object
+    }
+
+    private static func frame(_ kind: UInt8, _ object: [String: Any]) throws -> ConversationFrame {
+        ConversationFrame(kind: kind, payload: try JSONSerialization.data(
+            withJSONObject: object, options: .withoutEscapingSlashes))
+    }
+
+    /// Pairing records a name but not a kind, so the claim picks only between the two there are.
+    private func clientInfo(claimed: Any?) -> [String: Any] {
+        let kind = (claimed as? [String: Any])?["kind"] as? String
+        let isPad = kind == ConversationClientKind.ipad.value
+        return ["name": peerName, "kind": (isPad ? ConversationClientKind.ipad : .iphone).value]
+    }
+
+    private func refuse(_ frame: ConversationFrame, code: ConversationErrorCode, message: String,
+                        on link: Link) async throws {
         struct RequestID: Decodable { let id: String }
         let id = try JSONDecoder().decode(RequestID.self, from: frame.payload).id
         let reply = try ConversationFrameCodec.frame(.error, ConversationErrorReply(
-            id: id, code: .disabled, message: "New conversations are turned off on this Mac."))
+            id: id, code: code, message: message))
         try await send(ConversationTunnelParameters(
             streamID: link.streamID, action: .frame, kind: reply.kind, payload: reply.payload))
     }

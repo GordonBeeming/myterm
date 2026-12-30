@@ -58,7 +58,8 @@ extension AppModel {
         return (try encoder.encode(RemoteWorkspaceProjection(
             folders: filtered.folders, workspaces: filtered.workspaces,
             terminalSnippets: filtered.terminalSnippets,
-            offersConversations: offersNewCompanionConversations, conversationsOmitted: true)), false)
+            // A tab made now would be left out as well.
+            offersConversations: false, conversationsOmitted: true)), false)
     }
 
     // MARK: - Attaching
@@ -89,7 +90,7 @@ extension AppModel {
         }
         conversations.recordUsed()
         let result = try performCompanionMutation {
-            if let target = bindableTab(in: workspace, groupID: groupID, tabID: tabID,
+            if let target = bindableTab(in: workspace, tabID: tabID,
                                         replacing: payload.replacing) {
                 try store.updateConversationSession(
                     workspaceID: workspaceID, tabGroupID: target.groupID, tabID: target.tabID
@@ -100,7 +101,6 @@ extension AppModel {
                     $0.folder = summary.folder
                     $0.title = summary.title
                 }
-                try conversations.memory.recordFolder(summary.folder, for: workspaceID)
                 return RemoteConversationAttachResult(
                     workspaceID: workspaceID, groupID: target.groupID, tabID: target.tabID)
             }
@@ -111,9 +111,14 @@ extension AppModel {
                     conversationID: summary.id, agent: summary.agent, baseFolder: summary.baseFolder,
                     folder: summary.folder, title: summary.title)),
                 selectsCreatedTab: false)
-            try conversations.memory.recordFolder(summary.folder, for: workspaceID)
             return RemoteConversationAttachResult(
                 workspaceID: workspaceID, groupID: destination, tabID: newTabID)
+        }
+        do {
+            try conversations.memory.recordFolder(summary.folder, for: workspaceID)
+        } catch {
+            // The tab is bound and saved by now; only a suggestion for the next one is lost.
+            ConversationCoordinator.log("Folder history was not saved: \(error.localizedDescription)")
         }
         observeConversationSummaries()
         if let pane = tab(workspaceID: result.workspaceID, tabGroupID: result.groupID,
@@ -135,22 +140,25 @@ extension AppModel {
         return nil
     }
 
-    /// The named tab when nothing else is using it, or the tab of the conversation being replaced.
+    /// The named tab, in whichever pane it is now, or the tab of the conversation being replaced.
+    /// Neither is taken while this Mac is sending from it.
     private func bindableTab(
-        in workspace: Workspace, groupID: TabGroupID, tabID: TabID?, replacing: String?
+        in workspace: Workspace, tabID: TabID?, replacing: String?
     ) -> (groupID: TabGroupID, tabID: TabID)? {
-        if let tabID, let named = workspace.group(id: groupID)?.tabs.first(where: { $0.id == tabID }),
-           let pane = named.conversationSession,
-           pane.conversationID == nil, conversations.model(for: pane.paneID)?.isSending != true {
-            return (groupID, tabID)
-        }
-        guard let replacing else { return nil }
-        for group in workspace.orderedGroups {
-            if let tab = group.tabs.first(where: { $0.conversationSession?.conversationID == replacing }) {
-                return (group.id, tab.id)
+        func free(where matches: (MyTermCore.Tab, ConversationPaneSession) -> Bool)
+            -> (groupID: TabGroupID, tabID: TabID)? {
+            for group in workspace.orderedGroups {
+                for tab in group.tabs {
+                    guard let pane = tab.conversationSession, matches(tab, pane),
+                          conversations.model(for: pane.paneID)?.isSending != true else { continue }
+                    return (group.id, tab.id)
+                }
             }
+            return nil
         }
-        return nil
+        if let tabID, let named = free(where: { $0.id == tabID && $1.conversationID == nil }) { return named }
+        guard let replacing else { return nil }
+        return free { $1.conversationID == replacing }
     }
 
     // MARK: - Looking a conversation up

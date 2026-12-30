@@ -54,6 +54,8 @@ actor FakeConversationHost: ConversationTransport {
             }
             try reply(.ok, ConversationOkReply(id: request.id, result: ConversationPage(
                 events: [ConversationSequencedEvent(seq: 1, event: .created(summary))], head: 1, live: true)))
+        case .send where control.leavesSendsUnanswered:
+            return
         case .create:
             guard let summary = control.transcript else { return }
             try reply(.ok, ConversationOkReply(id: request.id, result: ConversationCreateResult(summary: summary)))
@@ -73,6 +75,7 @@ final class FakeConversationHostControl: @unchecked Sendable {
     private var _listed: [ConversationSummary] = []
     private var _transcript: ConversationSummary?
     private var _isSilent = false
+    private var _leavesSendsUnanswered = false
     private var held = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var _frames: [ConversationFrame] = []
@@ -88,6 +91,10 @@ final class FakeConversationHostControl: @unchecked Sendable {
     var isSilent: Bool {
         get { lock.withLock { _isSilent } }
         set { lock.withLock { _isSilent = newValue } }
+    }
+    var leavesSendsUnanswered: Bool {
+        get { lock.withLock { _leavesSendsUnanswered } }
+        set { lock.withLock { _leavesSendsUnanswered = newValue } }
     }
     var frames: [ConversationFrame] { lock.withLock { _frames } }
 

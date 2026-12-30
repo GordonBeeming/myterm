@@ -128,7 +128,7 @@ struct WorkspaceTabOverview: View {
                 Task { await create(kind, in: group) }
             }
             // Listed whenever the Mac answers, even with new conversations turned off there.
-            if scene.macConversations?.listStatus == .live {
+            if scene.macConversations?.listStatus == .live, scene.projection?.conversationsOmitted != true {
                 Button("Open a conversation", systemImage: "text.bubble") {
                     choosesConversationFor = ConversationTarget(group: group)
                 }

@@ -395,6 +395,8 @@ final class SceneModel {
     var requestedTab: PaneSelection?
     /// A tab to push once the Mac lists it, for a layout that only shows what is pushed.
     var openWhenListed: TabID?
+    /// What the last list said about new conversations.
+    @ObservationIgnored var lastConversationOffer: Bool?
 
     var onScreenTab: UUID? {
         guard let last = path.last else { return shownWorkspaceTab }
@@ -425,6 +427,10 @@ final class SceneModel {
     func rememberOnScreen(_ selection: PaneSelection, in workspaceID: WorkspaceID) {
         let remembered = paneSelections.selection(for: workspaceID)
         if let awaited = remembered?.tabID, tabsAwaitingProjection.contains(awaited) { return }
+        // A conversation left out of the list is hidden, not closed.
+        if projection?.conversationsOmitted == true, let hidden = remembered?.tabID,
+           projection?.workspaces.contains(where: { $0.groups.contains { $0.tabs.contains { $0.id == hidden } } })
+            == false { return }
         guard remembered != selection else { return }
         selectPane(selection, for: workspaceID)
     }
@@ -464,10 +470,11 @@ final class SceneModel {
                 workspaceID = workspace; groupID = group
             }
             // Opening from the inbox or a notification pushes a route past the workspace view, so
-            // the choice is saved here as well.
+            // the choice is saved here as well. It was asked for, so it outranks a tab still to arrive.
             if projection?.workspaces.contains(where: { $0.id.rawValue == workspaceID }) == true {
-                rememberOnScreen(PaneSelection(groupID: TabGroupID(rawValue: groupID), tabID: tabID),
-                                 in: WorkspaceID(rawValue: workspaceID))
+                let selection = PaneSelection(groupID: TabGroupID(rawValue: groupID), tabID: tabID)
+                let workspace = WorkspaceID(rawValue: workspaceID)
+                if paneSelections.selection(for: workspace) != selection { selectPane(selection, for: workspace) }
             }
             var recent = recentSessionDestinations[connection] ?? []
             recent.removeAll { $0 == tabID }
@@ -2384,6 +2391,8 @@ final class SceneModel {
                   let connectionID = selectedConnectionID else { return route }
             guard let updated = conversationRoute(tabID: TabID(rawValue: tabID),
                                                   connectionID: connectionID, projection: projection) else {
+                // Left out of a list too big to send, it is still open on the Mac.
+                if projection.conversationsOmitted == true { return route }
                 removedConversation = true
                 return nil
             }

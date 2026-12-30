@@ -99,6 +99,7 @@ final class CompanionConversationAttachTests: XCTestCase {
 
         XCTAssertFalse(sent.includesConversations)
         XCTAssertEqual(projection.conversationsOmitted, true)
+        XCTAssertEqual(projection.offersConversations, false, "A new one could not be shown either")
         XCTAssertEqual(projection.workspaces.flatMap(\.groups).flatMap(\.tabs).map(\.kind), [.terminal])
     }
 
@@ -230,7 +231,7 @@ final class CompanionConversationAttachTests: XCTestCase {
         XCTAssertEqual(conversationTabs(model).count, 1)
     }
 
-    func testABusyOrBoundTabIsLeftAloneAndAGonePaneFallsBack() async throws {
+    func testABoundTabIsLeftAloneAndAGonePaneFallsBack() async throws {
         control.listed = [fakeSummary("one"), fakeSummary("two"), fakeSummary("three")]
         let model = try await makeModel()
         let tab = try blankTab(model)
@@ -256,6 +257,59 @@ final class CompanionConversationAttachTests: XCTestCase {
         XCTAssertEqual(result.tabID, tab)
         XCTAssertEqual(pane(model, tab)?.conversationID, "second")
         XCTAssertEqual(conversationTabs(model).count, 1)
+    }
+
+    func testATabMovedToAnotherPaneIsStillTheOneBound() async throws {
+        control.listed = [fakeSummary("one")]
+        let model = try await makeModel()
+        let origin = group(model)
+        let tab = try blankTab(model)
+        let moved = try XCTUnwrap(model.store.moveTabToNewGroup(
+            workspaceID: workspaceID(model), sourceTabGroupID: origin, tabID: tab, beside: origin, edge: .right))
+
+        let result = try await attach(model, tab: tab, id: "one", group: origin)
+
+        XCTAssertEqual(result.tabID, tab)
+        XCTAssertEqual(result.groupID, moved)
+        XCTAssertEqual(conversationTabs(model).count, 1)
+    }
+
+    func testATabThisMacIsSendingFromIsNotTaken() async throws {
+        control.listed = [fakeSummary("first"), fakeSummary("second")]
+        control.transcript = fakeSummary("first")
+        control.leavesSendsUnanswered = true
+        let model = try await makeModel()
+        let tab = try blankTab(model)
+        _ = try await attach(model, tab: tab, id: "first")
+        let composer = model.conversationViewModel(for: try XCTUnwrap(pane(model, tab)), workspaceID: workspaceID(model))
+        composer.draft = "on its way"
+        try await waitUntil { composer.canSend }
+        let sending = Task { await composer.send() }
+        defer { sending.cancel() }
+        try await waitUntil { composer.isSending }
+
+        let result = try await attach(model, tab: tab, id: "second", replacing: "first")
+
+        XCTAssertNotEqual(result.tabID, tab)
+        XCTAssertEqual(pane(model, tab)?.conversationID, "first")
+    }
+
+    func testFolderHistoryThatCannotBeSavedDoesNotFailTheAttach() async throws {
+        control.listed = [fakeSummary("one")]
+        let model = try await makeModel()
+        let tab = try blankTab(model)
+        let blank = try XCTUnwrap(pane(model, tab))
+        _ = model.conversationViewModel(for: blank, workspaceID: workspaceID(model))
+        // A folder where the file goes makes every write to it fail.
+        try FileManager.default.createDirectory(
+            at: MyTermChannel.development.persistenceURL(applicationSupportDirectory: directory)
+                .deletingLastPathComponent().appending(path: "conversation-picks.json"),
+            withIntermediateDirectories: true)
+
+        let result = try await attach(model, tab: tab, id: "one")
+
+        XCTAssertEqual(result.tabID, tab)
+        XCTAssertEqual(model.conversations.model(for: blank.paneID)?.conversationID, "one")
     }
 
     func testAttachNeverBindsATabInAnotherWorkspace() async throws {

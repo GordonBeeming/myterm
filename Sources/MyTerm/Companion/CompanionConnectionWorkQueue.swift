@@ -61,7 +61,8 @@ final class CompanionConnectionWorkQueue {
 
     /// Waits until the queue is under a quarter of both limits, adds the operation and returns once
     /// it has run. A caller that sends one thing at a time this way can never overflow the queue and
-    /// leaves the rest of it to everyone else. Throws if the queue or the caller is cancelled.
+    /// leaves the rest of it to everyone else. Throws if the queue or the caller is cancelled; an
+    /// operation whose caller was cancelled before its turn does not run.
     func enqueueWaiting(cost: Int, operation: @escaping @MainActor () async -> Void) async throws {
         let cancellationsBefore = cancellations
         while queuedItems >= limits.maximumItems / 4 || queuedBytes >= limits.maximumBytes / 4 {
@@ -76,8 +77,13 @@ final class CompanionConnectionWorkQueue {
         try Task.checkCancellation()
         guard cancellations == cancellationsBefore else { throw CancellationError() }
         let (done, continuation) = AsyncStream<Void>.makeStream()
-        try append(Item(cost: cost, operation: operation, completion: continuation))
+        var isWanted = true
+        try append(Item(cost: cost, operation: {
+            guard isWanted else { return }
+            await operation()
+        }, completion: continuation))
         for await _ in done { return }
+        isWanted = false
         throw CancellationError()
     }
 

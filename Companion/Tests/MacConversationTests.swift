@@ -91,6 +91,21 @@ final class MacConversationTests: XCTestCase {
         XCTAssertEqual(scene.paneSelection(for: mac.workspaceID)?.tabID, created)
     }
 
+    func testATabOpenedFromTheInboxOutranksOneStillToArrive() async {
+        let mac = Mac(tabsPerPane: [2])
+        let scene = makeScene()
+        await mac.show(on: scene)
+        let created = TabID()
+        scene.tabsAwaitingProjection = [created]
+        scene.selectPane(PaneSelection(groupID: mac.groups[0].id, tabID: created), for: mac.workspaceID)
+        let opened = mac.groups[0].tabs[1]
+
+        scene.path = [.terminal(mac.terminalRoute(opened, mac.groups[0]))]
+
+        XCTAssertEqual(scene.paneSelection(for: mac.workspaceID)?.tabID, opened.id)
+        await scene.closeMacConversations()
+    }
+
     // MARK: Older Macs and Macs with conversations off
 
     func testAnOlderMacStartsNothingAndSaysWhy() async {
@@ -125,6 +140,32 @@ final class MacConversationTests: XCTestCase {
 
         XCTAssertEqual(scene.conversationNotice(usesConversations: false),
                        "Conversations are hidden because this Mac has too many tabs to describe.")
+        await scene.closeMacConversations()
+    }
+
+    func testAConversationLeftOutOfABigListStaysOpen() async throws {
+        let mac = Mac(tabsPerPane: [1])
+        let tab = mac.addConversationTab(conversationID: "conv-1")
+        let scene = makeScene()
+        _ = try await adopt(on: scene)
+        await mac.show(on: scene)
+        let route = try XCTUnwrap(mac.route(tab, in: scene))
+        scene.path = [.conversation(route)]
+        let group = mac.groups[0]
+        let filtered = RemoteWorkspaceProjection(folders: [], workspaces: [RemoteWorkspaceItem(
+            id: mac.workspaceID, title: "Mac", folderID: nil, isPinned: false, color: nil, emoji: nil,
+            focusedGroupID: group.id, groups: [RemoteTabGroupProjection(
+                id: group.id, selectedTabID: nil, tabs: group.tabs.filter { !$0.isConversation })])],
+            offersConversations: false, conversationsOmitted: true)
+
+        scene.projection = filtered
+        await scene.applyConversations(in: filtered)
+        await scene.reconcileRoutes(in: filtered)
+        scene.rememberOnScreen(PaneSelection(groupID: group.id, tabID: group.tabs[0].id), in: mac.workspaceID)
+
+        XCTAssertEqual(scene.path, [.conversation(route)])
+        XCTAssertNil(scene.errorMessage)
+        XCTAssertEqual(scene.paneSelection(for: mac.workspaceID)?.tabID, tab.id)
         await scene.closeMacConversations()
     }
 
@@ -264,6 +305,24 @@ final class MacConversationTests: XCTestCase {
         XCTAssertNil(sentTab)
         XCTAssertEqual(scene.requestedTab?.tabID, mac.groups[0].tabs.last?.id)
         XCTAssertEqual(scene.paneSelection(for: mac.workspaceID)?.tabID, mac.groups[0].tabs.last?.id)
+        await scene.closeMacConversations()
+    }
+
+    func testPickingOneOpenInAnotherWorkspaceGoesThere() async throws {
+        let mac = Mac(tabsPerPane: [1])
+        let scene = makeScene()
+        _ = try await adopt(on: scene)
+        await mac.show(on: scene)
+        scene.selectedWorkspaceID = mac.workspaceID.rawValue
+        let there = RemoteConversationAttachResult(workspaceID: WorkspaceID(), groupID: TabGroupID(), tabID: TabID())
+        scene.commandOverride = { _, _, _ in try JSONEncoder().encode(there) }
+
+        scene.openConversation("conv-1", in: mac.groups[0].id, of: mac.workspaceID)
+
+        try await eventually { scene.pendingBinds.isEmpty }
+        XCTAssertEqual(scene.selectedWorkspaceID, there.workspaceID.rawValue)
+        XCTAssertEqual(scene.requestedTab, PaneSelection(groupID: there.groupID, tabID: there.tabID))
+        XCTAssertEqual(scene.paneSelection(for: there.workspaceID)?.tabID, there.tabID)
         await scene.closeMacConversations()
     }
 
