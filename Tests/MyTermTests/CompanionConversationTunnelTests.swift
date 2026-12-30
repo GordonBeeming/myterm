@@ -236,10 +236,11 @@ final class CompanionConversationTunnelTests: XCTestCase {
         let replaced = Task { try await queue.enqueueWaiting(cost: 1) { order.append("replaced") } }
         try await waitUntil { queue.hasPendingOperations }
 
+        // Nothing runs between these two, so the queue can get to the send before its caller does.
         replaced.cancel()
+        release?.resume()
         _ = await replaced.result
         let next = Task { try await queue.enqueueWaiting(cost: 1) { order.append("next") } }
-        release?.resume()
         try await next.value
 
         XCTAssertEqual(order, ["next"])

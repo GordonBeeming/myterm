@@ -451,6 +451,8 @@ final class SceneModel {
     var path: [CompanionRoute] = [] {
         didSet {
             guard let destination = path.last else { return }
+            // Whatever is opened meanwhile is where the person went.
+            openWhenListed = nil
             let connection: SavedConnectionID
             let tabID: TabID
             let workspaceID: UUID
@@ -564,7 +566,9 @@ final class SceneModel {
         }
     }
     var selectedHostID: UUID? { selectedConnectionID?.hostID }
-    var selectedWorkspaceID: UUID?
+    var selectedWorkspaceID: UUID? {
+        didSet { if selectedWorkspaceID != oldValue { openWhenListed = nil } }
+    }
     var secondaryTerminal: TerminalRoute?
     var connectionPhase: ConnectionPhase = .disconnected {
         didSet {

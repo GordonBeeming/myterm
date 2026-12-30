@@ -326,6 +326,22 @@ final class MacConversationTests: XCTestCase {
         await scene.closeMacConversations()
     }
 
+    func testANewConversationDoesNotOpenOverWhatWasOpenedMeanwhile() async throws {
+        let mac = Mac(tabsPerPane: [1])
+        let scene = makeScene()
+        _ = try await adopt(on: scene)
+        await mac.show(on: scene)
+        let created = mac.addConversationTab(conversationID: nil)
+        scene.openWhenListed = created.id
+        let opened = CompanionRoute.terminal(mac.terminalRoute(mac.groups[0].tabs[0], mac.groups[0]))
+        scene.path = [opened]
+
+        await mac.show(on: scene)
+
+        XCTAssertEqual(scene.path, [opened])
+        await scene.closeMacConversations()
+    }
+
     func testBlankTabsKeepTheirOwnPanesAndDrafts() async throws {
         let mac = Mac(tabsPerPane: [0])
         let first = mac.addConversationTab(conversationID: nil)

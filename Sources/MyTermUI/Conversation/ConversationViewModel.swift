@@ -178,6 +178,8 @@ public final class ConversationViewModel {
     // Images pasted into the message; see ConversationViewModel+Images.
     /// Everything pasted since the last send, including what has since been deleted from the text.
     var attachedImages: [ConversationAttachedImage] = []
+    /// Who holds an image now, for one still being copied when its message moved.
+    @ObservationIgnored var imageHeirs: [UUID: ConversationViewModel] = [:]
     /// Set by a host on the same computer as the server, which can then take pasted images.
     @ObservationIgnored public var imageFiles: ConversationImageFiles?
 

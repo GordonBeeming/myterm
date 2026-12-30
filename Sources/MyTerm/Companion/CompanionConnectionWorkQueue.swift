@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 @MainActor
 final class CompanionConnectionWorkQueue {
@@ -77,14 +78,18 @@ final class CompanionConnectionWorkQueue {
         try Task.checkCancellation()
         guard cancellations == cancellationsBefore else { throw CancellationError() }
         let (done, continuation) = AsyncStream<Void>.makeStream()
-        var isWanted = true
+        // Set by the cancel itself, not once this task runs again: the queue may get there first.
+        let isWanted = OSAllocatedUnfairLock(initialState: true)
         try append(Item(cost: cost, operation: {
-            guard isWanted else { return }
+            guard isWanted.withLock({ $0 }) else { return }
             await operation()
         }, completion: continuation))
-        for await _ in done { return }
-        isWanted = false
-        throw CancellationError()
+        try await withTaskCancellationHandler {
+            for await _ in done { return }
+            throw CancellationError()
+        } onCancel: {
+            isWanted.withLock { $0 = false }
+        }
     }
 
     private func append(_ item: Item) throws {

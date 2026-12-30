@@ -308,7 +308,6 @@ extension AppModel {
             return model
         }
         let replaced = conversations.model(for: pane.paneID)
-        let carriedDraft = replaced?.draft ?? ""
         if replaced != nil { conversations.release(pane.paneID) }
         let paneID = pane.paneID
         let model = ConversationViewModel(
@@ -368,7 +367,7 @@ extension AppModel {
             self?.splitConversationPane(paneID, withTerminalAt: folder)
         }
         conversations.keep(model, for: paneID)
-        if !carriedDraft.isEmpty { model.draft = carriedDraft }
+        if let replaced { model.takeDraft(from: replaced) }
         if replaced != nil { Task { await model.activate() } }
         if pane.conversationID == nil, model.picks.agent != pane.agent {
             // Later, because a pane makes its model while SwiftUI is drawing it.

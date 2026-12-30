@@ -212,7 +212,10 @@ struct AdaptiveWorkspaceView: View {
                 selectedTabs[group.id] = tabChosenHere == tab.id ? tab.id : nil
                 if validMaximizedGroupID != nil { setMaximised(group.id) }
             } else if !isWide, focusedGroupID != nil, let group = focusedGroup {
-                // Only what was focused on this device moves the saved choice.
+                // Only what was focused on this device moves the saved choice. A pane the wide layout
+                // was given by it, with no tab picked since, already has the right one saved.
+                if selectedTabs[group.id] == nil,
+                   scene.paneSelection(for: workspace.id)?.groupID == group.id { return }
                 select(group: group, tab: selectedTab(in: group))
             }
         }

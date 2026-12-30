@@ -2486,8 +2486,8 @@ final class CompanionHostModel {
                 WorkspacesParameters(generation: runtimeID, revision: workspaceRevision, model: projection.model)
             ),
             to: peer,
-            // Positions the peer sends count in the list it has, not in one still queued for it.
-            willDeliver: { [weak peer] in peer?.sawConversationTabs = projection.includesConversations }
+            // Positions the peer sends count in the list it has, not in one still on its way.
+            didDeliver: { [weak peer] in peer?.sawConversationTabs = projection.includesConversations }
         )
     }
 
@@ -2501,15 +2501,15 @@ final class CompanionHostModel {
     }
 
     private func send(_ message: InnerMessage, to peer: PeerConnection,
-                      willDeliver: (@MainActor () -> Void)? = nil) {
+                      didDeliver: (@MainActor () -> Void)? = nil) {
         guard peersByConnection[peer.connectionID] === peer,
               let channel = peer.applicationChannel, let transport else { return }
         do {
             let cost = try InnerMessageCodec.encode(message).count
             let deliver = delivery(of: message, over: channel, transport, to: peer)
             try peer.outboundQueue.enqueue(cost: cost) {
-                willDeliver?()
                 await deliver()
+                didDeliver?()
             }
         } catch {
             logger.error("Companion outbound queue overflow: \(error.localizedDescription, privacy: .public)")

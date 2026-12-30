@@ -175,7 +175,8 @@ struct WorkspaceDetail: View {
         }
         do {
             let tabID = try await scene.createTab(kind, in: group.id, of: workspace.id)
-            guard kind == .conversation else { return }
+            guard kind == .conversation, scene.path.isEmpty,
+                  scene.selectedWorkspaceID == workspace.id.rawValue else { return }
             // Its composer is the point of making one, and the list shows only what is pushed.
             scene.openWhenListed = tabID
             if let projection = scene.projection { scene.pushRequestedConversation(in: projection) }
