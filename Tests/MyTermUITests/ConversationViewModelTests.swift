@@ -289,6 +289,59 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertNil(ConversationCopy.message("hello").html)
     }
 
+    private let table = "Before\n\n| Name | Link |\n|---|--:|\n| one | [After](https://example.com) |\n| | `x` |"
+
+    func testATableIsLaidOutInCellsWithWorkingLinks() throws {
+        let text = ConversationAttributedText().answer(ConversationMarkdown.blocks(table + "\n\nNext"))
+        XCTAssertFalse(text.string.contains("|"))
+        XCTAssertEqual(link(in: text, over: "After")?.host(), "example.com")
+        let block = try XCTUnwrap((text.attribute(
+            .paragraphStyle, at: (text.string as NSString).range(of: "After").location, effectiveRange: nil)
+            as? NSParagraphStyle)?.textBlocks.first as? NSTextTableBlock)
+        XCTAssertEqual([block.startingRow, block.startingColumn, block.table.numberOfColumns], [1, 1, 2])
+    }
+
+    func testATablesColumnsWrapBetweenWordsAndFitTheWidth() throws {
+        let long = "a column that is long enough to need several lines when there is little room for it"
+        let text = ConversationAttributedText().answer(
+            ConversationMarkdown.blocks("| Cost | Notes |\n|---|---|\n| 1,204 | \(long) |"))
+        let style = try XCTUnwrap(text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let table = try XCTUnwrap((style.textBlocks.last as? NSTextTableBlock)?.table as? ConversationTextTable)
+        XCTAssertEqual(table.columns(fitting: 2_000), table.natural)
+        let squeezed = table.columns(fitting: 300)
+        XCTAssertEqual(squeezed[0], table.natural[0], "the short column keeps its line")
+        XCTAssertLessThan(squeezed[1], table.natural[1])
+        for width in [CGFloat(60), 300, 2_000] {
+            XCTAssertLessThanOrEqual(ConversationTextMeasure.size(text, width: width).width, width)
+        }
+        XCTAssertGreaterThan(ConversationTextMeasure.size(text, width: 300).height,
+                             ConversationTextMeasure.size(text, width: 2_000).height)
+        #if os(macOS)
+        let view = ConversationNSTextView.make()
+        view.frame = NSRect(x: 0, y: 0, width: 2_000, height: 400)
+        view.show(text)
+        view.selectAll(nil)
+        view.setFrameSize(NSSize(width: 300, height: 400))
+        let shown = try XCTUnwrap(view.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
+            as? NSParagraphStyle)
+        XCTAssertEqual(shown.textBlocks.last?.contentWidth, squeezed[0])
+        XCTAssertEqual(view.selectedRange().length, text.length, "resizing keeps the selection")
+        #endif
+    }
+
+    func testCopyingATableSeparatesItsCells() {
+        for (tail, copied) in [("", ""), ("\n\nNext", "\n\nNext")] {
+            let text = ConversationAttributedText().answer(ConversationMarkdown.blocks(table + tail))
+            XCTAssertEqual(ConversationAttributedText.copyText(text, range: NSRange(location: 0, length: text.length)),
+                           "Before\nName\tLink\none\tAfter\n\tx" + copied)
+        }
+        let odd = ConversationAttributedText().answer(ConversationMarkdown.blocks("a\u{200B}b"))
+        XCTAssertEqual(ConversationAttributedText.copyText(odd, range: NSRange(location: 0, length: odd.length)), "a\u{200B}b")
+        XCTAssertEqual(ConversationHTML.body(ConversationMarkdown.blocks("A|B\n-|:-:\n~~1~~|2")),
+                       "<table><thead><tr><th>A</th><th style=\"text-align:center\">B</th></tr></thead><tbody>"
+                           + "<tr><td><del>1</del></td><td style=\"text-align:center\">2</td></tr></tbody></table>")
+    }
+
     func testACodeBlockCopiesItsCodeOnly() {
         let text = ConversationAttributedText().answer(
             ConversationMarkdown.blocks("Before\n\n```\nlet a = 1\n\nlet b = 2\n```\n\nAfter"))
@@ -558,7 +611,7 @@ final class ConversationViewModelTests: XCTestCase {
     }
 
     func testAnswerParsedAsItStreamsMatchesTheWholeParse() {
-        let text = "Intro\n\n```\na\n\nb\n```\n\n1. one\n\n2. two\n\n   more\n\n> quote\n\n# Head\ntail"
+        let text = "```foo`bar\n\nIntro\n\n```\na\n\nb\n```\n\n1. one\n\n2. two\n\n   more\n\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n# Head\ntail"
         let cache = ConversationStreamingMarkdown()
         for end in text.indices {
             let partial = String(text[...end])

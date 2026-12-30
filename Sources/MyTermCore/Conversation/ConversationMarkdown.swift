@@ -6,14 +6,16 @@ public struct ConversationInline: Hashable, Sendable {
     public var isBold: Bool
     public var isItalic: Bool
     public var isCode: Bool
+    public var isStruck: Bool
     public var link: URL?
 
     public init(_ text: String, isBold: Bool = false, isItalic: Bool = false, isCode: Bool = false,
-                link: URL? = nil) {
+                isStruck: Bool = false, link: URL? = nil) {
         self.text = text
         self.isBold = isBold
         self.isItalic = isItalic
         self.isCode = isCode
+        self.isStruck = isStruck
         self.link = link
     }
 }
@@ -21,11 +23,14 @@ public struct ConversationInline: Hashable, Sendable {
 public struct ConversationList: Hashable, Sendable {
     public struct Item: Hashable, Sendable {
         public var content: [ConversationInline]
+        /// Set for a task: whether its box is ticked.
+        public var isDone: Bool?
         /// One level of nesting; anything deeper is shown at that level.
         public var children: ConversationList?
 
-        public init(content: [ConversationInline], children: ConversationList? = nil) {
+        public init(content: [ConversationInline], isDone: Bool? = nil, children: ConversationList? = nil) {
             self.content = content
+            self.isDone = isDone
             self.children = children
         }
     }
@@ -41,12 +46,29 @@ public struct ConversationList: Hashable, Sendable {
     }
 }
 
+public struct ConversationTable: Hashable, Sendable {
+    public enum Alignment: Hashable, Sendable { case natural, left, center, right }
+
+    /// One per column.
+    public var alignments: [Alignment]
+    public var header: [[ConversationInline]]
+    /// Each with a cell for every column.
+    public var rows: [[[ConversationInline]]]
+
+    public init(alignments: [Alignment], header: [[ConversationInline]], rows: [[[ConversationInline]]]) {
+        self.alignments = alignments
+        self.header = header
+        self.rows = rows
+    }
+}
+
 public enum ConversationMarkdownBlock: Hashable, Sendable {
     case paragraph([ConversationInline])
     case heading(level: Int, [ConversationInline])
     case list(ConversationList)
     case code(language: String?, text: String)
     case quote([ConversationMarkdownBlock])
+    case table(ConversationTable)
     case rule
 }
 
@@ -54,6 +76,9 @@ public enum ConversationMarkdownBlock: Hashable, Sendable {
 /// mid-construct, as a stream often is, still renders as far as it goes.
 public enum ConversationMarkdown {
     private static let maximumQuoteDepth = 3
+    /// Every row gets a cell for each column, so a wide header over short rows would cost far more
+    /// than its text.
+    private static let maximumColumns = 50
 
     public static func blocks(_ text: String) -> [ConversationMarkdownBlock] {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
@@ -111,6 +136,9 @@ public enum ConversationMarkdown {
             } else if marker(line) != nil {
                 flush()
                 result.append(.list(list(lines, &index)))
+            } else if let alignments = tableColumns(lines, at: index) {
+                flush()
+                result.append(.table(table(lines, &index, alignments: alignments)))
             } else {
                 paragraph.append(trimmed)
                 index += 1
@@ -213,7 +241,7 @@ public enum ConversationMarkdown {
                 }
                 index += 1
             } else if line.first == " " || line.first == "\t", !drafts.isEmpty,
-                      fence(line.trimmingCharacters(in: .whitespaces)) == nil {
+                      fence(line.trimmingCharacters(in: .whitespaces)) == nil, tableColumns(lines, at: index) == nil {
                 let text = "\n" + line.trimmingCharacters(in: .whitespaces)
                 if drafts[drafts.count - 1].children.isEmpty {
                     drafts[drafts.count - 1].text += text
@@ -229,9 +257,109 @@ public enum ConversationMarkdown {
         return ConversationList(isOrdered: first.isOrdered, start: first.number, items: drafts.map { draft in
             let children = draft.children.isEmpty ? nil : ConversationList(
                 isOrdered: draft.childrenOrdered, start: draft.childrenStart,
-                items: draft.children.map { ConversationList.Item(content: inlines($0)) })
-            return ConversationList.Item(content: inlines(draft.text), children: children)
+                items: draft.children.map { item($0) })
+            return item(draft.text, children: children)
         })
+    }
+
+    private static func item(_ text: String, children: ConversationList? = nil) -> ConversationList.Item {
+        let box = text.prefix(3).lowercased()
+        guard box == "[ ]" || box == "[x]", let space = text.dropFirst(3).first,
+              space == " " || space == "\t" else {
+            return ConversationList.Item(content: inlines(text), children: children)
+        }
+        return ConversationList.Item(content: inlines(text.dropFirst(4).trimmingCharacters(in: .whitespaces)), isDone: box == "[x]",
+                                     children: children)
+    }
+
+    // MARK: Tables
+
+    /// The columns of the table whose header is at `index`, if one starts there: a header row needs
+    /// a delimiter row under it with as many cells.
+    private static func tableColumns(_ lines: [String], at index: Int) -> [ConversationTable.Alignment]? {
+        guard index + 1 < lines.count, lines[index].contains("|"), lines[index + 1].contains("|"),
+              lines[index + 1].allSatisfy({ "|-: \t".contains($0) }), let header = cells(lines[index]),
+              let delimiters = cells(lines[index + 1]), delimiters.count == header.count,
+              header.count <= maximumColumns else { return nil }
+        var alignments: [ConversationTable.Alignment] = []
+        for cell in delimiters {
+            let dashes = cell.drop { $0 == ":" }.prefix { $0 == "-" }.count
+            let left = cell.hasPrefix(":")
+            let right = cell.hasSuffix(":") && cell.count > 1
+            guard dashes > 0, cell.count == dashes + (left ? 1 : 0) + (right ? 1 : 0) else { return nil }
+            alignments.append(left && right ? .center : left ? .left : right ? .right : .natural)
+        }
+        return alignments
+    }
+
+    private static func table(_ lines: [String], _ index: inout Int,
+                              alignments: [ConversationTable.Alignment]) -> ConversationTable {
+        let header = (cells(lines[index]) ?? []).map(cell)
+        var rows: [[[ConversationInline]]] = []
+        index += 2
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard var row = cells(line), fence(trimmed) == nil, heading(trimmed) == nil, !trimmed.hasPrefix(">"),
+                  marker(line) == nil else { break }
+            if row.count > alignments.count {
+                // Usually a pipe that should have been escaped, so the words are kept.
+                let last = alignments.count - 1
+                row = row[..<last] + [row[last...].joined(separator: " | ")]
+            }
+            row += Array(repeating: "", count: alignments.count - row.count)
+            rows.append(row.map(cell))
+            index += 1
+        }
+        return ConversationTable(alignments: alignments, header: header, rows: rows)
+    }
+
+    /// A row's cells, or nothing for a line without a pipe between or around them. A pipe that is
+    /// escaped or inside a code span belongs to its cell.
+    private static func cells(_ line: String) -> [String]? {
+        let characters = Array(line.trimmingCharacters(in: .whitespaces))
+        var cells: [String] = []
+        var cell = ""
+        var hasPipe = false
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            if character == "\\", index + 1 < characters.count {
+                cell += String(characters[index...index + 1])
+                index += 2
+            } else if character == "`" {
+                let end = codeSpan(characters, at: index)?.end ?? index + runLength(characters, at: index)
+                cell += String(characters[index..<end])
+                index = end
+            } else if character == "|" {
+                hasPipe = true
+                if index > 0 { cells.append(cell) }
+                cell = ""
+                index += 1
+            } else {
+                cell.append(character)
+                index += 1
+            }
+        }
+        // Empty only after a closing pipe, which no cell follows.
+        if !cell.isEmpty { cells.append(cell) }
+        guard hasPipe, !cells.isEmpty else { return nil }
+        return cells.map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func cell(_ text: String) -> [ConversationInline] {
+        inlines(text).map { run in
+            var run = run
+            if run.isCode {
+                // Code keeps its backslashes, except the one that kept the pipe out of the table.
+                run.text = run.text.replacingOccurrences(of: "\\|", with: "|")
+            } else {
+                // The only way to break a line in a cell.
+                run.text = run.text.replacingOccurrences(of: #"\s*<br\s*/?>\s*"#, with: "\n",
+                                                         options: [.regularExpression, .caseInsensitive])
+            }
+            return run
+        }
     }
 
     // MARK: Inline runs
@@ -250,7 +378,7 @@ public enum ConversationMarkdown {
         func emit(_ run: ConversationInline) {
             guard !run.text.isEmpty else { return }
             if var last = runs.last, last.isBold == run.isBold, last.isItalic == run.isItalic,
-               last.isCode == run.isCode, last.link == run.link {
+               last.isCode == run.isCode, last.isStruck == run.isStruck, last.link == run.link {
                 last.text += run.text
                 runs[runs.count - 1] = last
             } else {
@@ -284,6 +412,22 @@ public enum ConversationMarkdown {
                 inner.link = link.url
                 parse(link.label, style: inner, into: &runs)
                 index = link.end
+            } else if character == "!", index + 1 < characters.count,
+                      characters[index + 1] == "[", let image = link(characters, at: index + 1) {
+                // A picture is offered as a link to it, named by its description, unless it is
+                // itself the label of a link.
+                flush()
+                var inner = style
+                inner.link = style.link ?? image.url
+                parse(image.label.isEmpty ? Array("Image") : image.label, style: inner, into: &runs)
+                index = image.end
+            } else if character == "~", !style.isStruck, runLength(characters, at: index) == 2,
+                      let span = emphasis(characters, at: index) {
+                flush()
+                var inner = style
+                inner.isStruck = true
+                parse(span.body, style: inner, into: &runs)
+                index = span.end
             } else if character == "*" || character == "_", let span = emphasis(characters, at: index) {
                 flush()
                 var inner = style
@@ -300,7 +444,7 @@ public enum ConversationMarkdown {
                 index = link.end
             } else {
                 // A delimiter that opened nothing is kept whole, so `**` is not re-read as `*`.
-                let width = character == "*" || character == "_" || character == "`"
+                let width = character == "*" || character == "_" || character == "`" || character == "~"
                     ? runLength(characters, at: index) : 1
                 plain.append(contentsOf: characters[index..<index + width])
                 index += width
@@ -350,6 +494,10 @@ public enum ConversationMarkdown {
         while cursor < characters.count {
             if characters[cursor] == "`", let span = codeSpan(characters, at: cursor) {
                 cursor = span.end
+                continue
+            }
+            if characters[cursor] == "\\" {
+                cursor += 2
                 continue
             }
             guard characters[cursor] == delimiter else {

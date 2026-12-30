@@ -448,6 +448,12 @@ impl Translator {
         self.commands.retain(|command| !gone(&command.id));
         self.outlived.retain(|id| !gone(id));
         self.tell_background(&mut output.events);
+        // A command that is stopped later may end without a word too. A newer question covers
+        // everything this one did.
+        let is_newest = id == format!("{TERMINALS}{}", self.asks);
+        if is_newest && !self.outlived.is_empty() {
+            output.later = Some(self.ask_terminals(self.outlived.clone(), 1));
+        }
     }
 
     /// Learns which threads are this conversation's helpers, and what to call them.
@@ -1498,10 +1504,29 @@ mod tests {
         // One started since was not asked about.
         command(&mut translator, "started", "4");
         let answer = json!({"id": ask["id"], "result": {"data": [{"itemId": "2"}]}});
-        assert_eq!(background(&translator.message(&answer)), [["sleep 2"]]);
+        let listed = translator.message(&answer);
+        assert_eq!(background(&listed), [["sleep 2"]]);
         let none: [&str; 0] = [];
         let done = command(&mut translator, "completed", "2");
         assert_eq!(background(&done), [none]);
+        let answer = json!({"id": listed.later.unwrap()["id"], "result": {"data": []}});
+        assert!(translator.message(&answer).later.is_none());
+    }
+
+    #[test]
+    fn a_command_stopped_without_a_word_is_noticed_later() {
+        let mut translator = translator();
+        command(&mut translator, "started", "1");
+        let end = json!({"threadId": "ours", "turn": {"status": "completed"}});
+        let first = tell(&mut translator, "turn/completed", end.clone()).replies;
+        let second = tell(&mut translator, "turn/completed", end).replies;
+        let running = |ask: &Value| json!({"id": ask["id"], "result": {"data": [{"itemId": "1"}]}});
+        // Only the newest question is followed up, so they do not pile up turn after turn.
+        assert!(translator.message(&running(&first[0])).later.is_none());
+        let later = translator.message(&running(&second[0])).later.unwrap();
+        let gone = json!({"id": later["id"], "result": {"data": []}});
+        let none: [&str; 0] = [];
+        assert_eq!(background(&translator.message(&gone)), [none]);
     }
 
     #[test]

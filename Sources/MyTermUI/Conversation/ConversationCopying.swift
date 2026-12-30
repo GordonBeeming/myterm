@@ -14,6 +14,8 @@ struct ConversationCopy: Equatable {
     /// Set for a reply, so a rich editor keeps its headings, lists and code.
     var html: String?
 
+    private static let pageWidth: CGFloat = 468
+
     static func message(_ text: String) -> ConversationCopy { ConversationCopy(plain: text) }
 
     static func reply(_ markdown: String) -> ConversationCopy {
@@ -39,8 +41,10 @@ struct ConversationCopy: Equatable {
     /// Without the theme's colours, which would be unreadable on another app's background.
     @MainActor var rtf: Data? {
         guard html != nil else { return nil }
+        let answer = ConversationAttributedText(usesTheme: false).answer(ConversationMarkdown.blocks(plain))
+        // About the text of a page, since the width it is pasted into is not known.
         let text = NSMutableAttributedString(
-            attributedString: ConversationAttributedText().answer(ConversationMarkdown.blocks(plain)))
+            attributedString: ConversationTextTable.fit(answer, width: Self.pageWidth).text)
         let whole = NSRange(location: 0, length: text.length)
         text.removeAttribute(.foregroundColor, range: whole)
         text.removeAttribute(.backgroundColor, range: whole)
@@ -68,15 +72,32 @@ enum ConversationHTML {
             case .list(let list): self.list(list)
             case .code(_, let code): "<pre><code>\(escaped(code))</code></pre>"
             case .quote(let inner): "<blockquote>\(body(inner))</blockquote>"
+            case .table(let table): self.table(table)
             case .rule: "<hr>"
             }
         }.joined()
     }
 
+    private static func table(_ table: ConversationTable) -> String {
+        func row(_ cells: [[ConversationInline]], _ tag: String) -> String {
+            "<tr>" + zip(cells, table.alignments).map { content, alignment in
+                let align = switch alignment {
+                case .natural: ""
+                case .left: " style=\"text-align:left\""
+                case .center: " style=\"text-align:center\""
+                case .right: " style=\"text-align:right\""
+                }
+                return "<\(tag)\(align)>\(inline(content))</\(tag)>"
+            }.joined() + "</tr>"
+        }
+        let rows = table.rows.map { row($0, "td") }.joined()
+        return "<table><thead>\(row(table.header, "th"))</thead><tbody>\(rows)</tbody></table>"
+    }
+
     private static func list(_ list: ConversationList) -> String {
         let tag = list.isOrdered ? "ol" : "ul"
         let start = list.isOrdered && list.start != 1 ? " start=\"\(list.start)\"" : ""
-        let items = list.items.map { "<li>\(inline($0.content))\($0.children.map(self.list) ?? "")</li>" }
+        let items = list.items.map { "<li>\($0.isDone.map { $0 ? "☑ " : "☐ " } ?? "")\(inline($0.content))\($0.children.map(self.list) ?? "")</li>" }
         return "<\(tag)\(start)>\(items.joined())</\(tag)>"
     }
 
@@ -85,6 +106,7 @@ enum ConversationHTML {
             var html = escaped(run.text).replacingOccurrences(of: "\n", with: "<br>")
             if run.isCode { html = "<code>\(html)</code>" }
             if run.isItalic { html = "<em>\(html)</em>" }
+            if run.isStruck { html = "<del>\(html)</del>" }
             if run.isBold { html = "<strong>\(html)</strong>" }
             if let link = run.link { html = "<a href=\"\(escaped(link.absoluteString))\">\(html)</a>" }
             return html

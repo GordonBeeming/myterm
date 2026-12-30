@@ -15,6 +15,14 @@ typealias ConversationPlatformColor = UIColor
 struct ConversationAttributedText {
     static let marker = NSAttributedString.Key("MyTermListMarker")
     static let decoration = NSAttributedString.Key("MyTermBlockDecoration")
+    /// Over all the text of one row of a table.
+    static let tableRow = NSAttributedString.Key("MyTermTableRow")
+    /// What copying gives in place of the text, as for the newline that ends a table cell.
+    static let copied = NSAttributedString.Key("MyTermCopied")
+    /// On the empty line that sets a table apart from what follows, since a table has no spacing.
+    private static let tableGap = NSAttributedString.Key("MyTermTableGap")
+    /// Holds an empty cell's place.
+    private static let emptyCell = "\u{200B}"
 
     /// One per block, so two neighbouring blocks of a kind are drawn apart.
     final class Decoration: NSObject {
@@ -27,6 +35,8 @@ struct ConversationAttributedText {
     var scale: CGFloat = 1
     /// Without somewhere to open them, file links are plain text that says which file.
     var linksFiles = true
+    /// Off for text that goes to another app, whose background is not this theme's.
+    var usesTheme = true
 
     private static let gap: CGFloat = 10
     private static let indent: CGFloat = 20
@@ -35,6 +45,9 @@ struct ConversationAttributedText {
     func answer(_ blocks: [ConversationMarkdownBlock]) -> NSAttributedString {
         let result = NSMutableAttributedString()
         append(blocks, to: result, inset: 0, color: Theme.textPrimary)
+        if result.length > 0, result.attribute(Self.tableGap, at: result.length - 1, effectiveRange: nil) != nil {
+            result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1))
+        }
         // The last newline would be an empty line at the end of the view.
         if result.length > 0 { result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1)) }
         return result
@@ -49,9 +62,10 @@ struct ConversationAttributedText {
     /// What copying `range` puts on the pasteboard: the words, list markers and newlines.
     static func copyText(_ text: NSAttributedString, range: NSRange) -> String {
         var result = ""
-        text.enumerateAttribute(marker, in: range) { depth, piece, _ in
+        text.enumerateAttributes(in: range) { attributes, piece, _ in
             var part = (text.string as NSString).substring(with: piece)
-            if let depth = depth as? Int {
+            if let copied = attributes[copied] as? String { part = copied }
+            if let depth = attributes[marker] as? Int {
                 part = part.replacingOccurrences(of: "\t", with: " ")
                 // Only where the marker itself was selected from its start.
                 if piece.location == 0 || (text.string as NSString).character(at: piece.location - 1) == 10 {
@@ -83,6 +97,8 @@ struct ConversationAttributedText {
                 append(inner, to: result, inset: inset + Self.indent * 0.6, color: Theme.textSecondary)
                 result.addAttribute(Self.decoration, value: Decoration(.quote),
                                     range: NSRange(location: start, length: result.length - start))
+            case .table(let table):
+                append(table, to: result, inset: inset, color: color)
             case .rule:
                 result.append(NSAttributedString(string: "---\n", attributes: [
                     .font: font(ConversationMetrics.caption), .foregroundColor: ConversationPlatformColor.clear,
@@ -97,7 +113,7 @@ struct ConversationAttributedText {
         for (index, item) in list.items.enumerated() {
             let start = inset + CGFloat(depth) * Self.indent
             let paragraph = style(start, hanging: Self.indent, spacing: Self.gap * 0.4)
-            let mark = list.isOrdered ? "\(list.start + index)." : "•"
+            let mark = item.isDone.map { $0 ? "☑" : "☐" } ?? (list.isOrdered ? "\(list.start + index)." : "•")
             result.append(NSAttributedString(string: mark + "\t", attributes: [
                 .font: font(ConversationMetrics.body), .foregroundColor: ConversationPlatformColor(Theme.textTertiary),
                 .paragraphStyle: paragraph, Self.marker: depth,
@@ -116,6 +132,58 @@ struct ConversationAttributedText {
                 result.addAttribute(.paragraphStyle, value: spaced, range: last)
             }
         }
+    }
+
+    private func append(_ table: ConversationTable, to result: NSMutableAttributedString, inset: CGFloat,
+                        color: Color) {
+        let cells = ([table.header] + table.rows).enumerated().map { row, cells in
+            cells.map { content in
+                line(content.isEmpty ? [ConversationInline(Self.emptyCell)] : content, size: ConversationMetrics.body,
+                     weight: row == 0 ? .semibold : .regular, color: color, style: NSParagraphStyle())
+            }
+        }
+        let grid = ConversationTextTable(cells: cells, columns: table.alignments.count, inset: inset,
+                                         usesTheme: usesTheme)
+        // Inside a quote, a cell around the table keeps it clear of the quote's bar. It cannot be a
+        // plain block: a table's drawing takes any block around it for a cell.
+        var around: [NSTextBlock] = []
+        if inset > 0 {
+            let outer = NSTextTable()
+            outer.numberOfColumns = 1
+            let block = NSTextTableBlock(table: outer, startingRow: 0, rowSpan: 1, startingColumn: 0, columnSpan: 1)
+            block.setWidth(inset, type: ConversationTextTable.points, for: .padding)
+            around = [block]
+        }
+        for (row, texts) in cells.enumerated() {
+            let start = result.length
+            for (column, text) in texts.enumerated() {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.textBlocks = around + [grid.cell(row: row, column: column, width: grid.natural[column])]
+                paragraph.alignment = switch table.alignments[column] {
+                case .natural: .natural
+                case .left: .left
+                case .center: .center
+                case .right: .right
+                }
+                let cell = NSMutableAttributedString(attributedString: text)
+                cell.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: cell.length))
+                let end = cell.length - 1
+                if text.string.hasPrefix(Self.emptyCell) {
+                    cell.addAttribute(Self.copied, value: "", range: NSRange(location: 0, length: end))
+                }
+                cell.addAttribute(Self.copied, value: column == texts.count - 1 ? "\n" : "\t",
+                                  range: NSRange(location: end, length: 1))
+                result.append(cell)
+            }
+            result.addAttribute(Self.tableRow, value: row,
+                                range: NSRange(location: start, length: result.length - start))
+        }
+        let gap = NSMutableParagraphStyle()
+        gap.minimumLineHeight = Self.gap
+        gap.maximumLineHeight = Self.gap
+        result.append(NSAttributedString(string: "\n", attributes: [
+            .font: font(1), .paragraphStyle: gap, Self.tableGap: true,
+        ]))
     }
 
     private func appendCode(_ code: String, to result: NSMutableAttributedString, inset: CGFloat) {
@@ -145,6 +213,7 @@ struct ConversationAttributedText {
                 .foregroundColor: ConversationPlatformColor(color), .paragraphStyle: style,
             ]
             if inline.isCode { attributes[.backgroundColor] = ConversationPlatformColor(Theme.controlFill) }
+            if inline.isStruck { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if let link = inline.link {
                 if !link.isFileURL || linksFiles { attributes[.link] = link }
                 #if os(macOS)
@@ -211,7 +280,23 @@ struct ConversationAttributedText {
 final class ConversationLayoutManager: NSLayoutManager {
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
         drawDecorations(forGlyphRange: glyphsToShow, at: origin)
-        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        super.drawBackground(forGlyphRange: withWholeRows(glyphsToShow), at: origin)
+    }
+
+    /// A view may draw in strips, asking for the text in each. A cell taller than its text reaches
+    /// strips its text is not in, so its box is drawn wherever any of its row is.
+    private func withWholeRows(_ glyphs: NSRange) -> NSRange {
+        guard let storage = textStorage, storage.length > 0 else { return glyphs }
+        var range = characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        // A strip can end in a row's edge, before the text next to it.
+        let ends = [max(0, range.location - 1), min(storage.length - 1, NSMaxRange(range))]
+        for end in ends {
+            var row = NSRange()
+            guard storage.attribute(ConversationAttributedText.tableRow, at: end, longestEffectiveRange: &row,
+                                    in: NSRange(location: 0, length: storage.length)) != nil else { continue }
+            range = NSUnionRange(range, row)
+        }
+        return glyphRange(forCharacterRange: range, actualCharacterRange: nil)
     }
 
     private func drawDecorations(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
@@ -278,7 +363,7 @@ enum ConversationTextMeasure {
     static let verticalInset: CGFloat = 3
 
     static func size(_ text: NSAttributedString, width: CGFloat) -> CGSize {
-        let storage = NSTextStorage(attributedString: text)
+        let storage = NSTextStorage(attributedString: ConversationTextTable.fit(text, width: width).text)
         let manager = ConversationLayoutManager()
         let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
@@ -297,7 +382,7 @@ enum ConversationTextMeasure {
             if (value as? ConversationAttributedText.Decoration)?.kind == .code { ranges.append(range) }
         }
         guard !ranges.isEmpty, width > 0 else { return [] }
-        let storage = NSTextStorage(attributedString: text)
+        let storage = NSTextStorage(attributedString: ConversationTextTable.fit(text, width: width).text)
         let manager = ConversationLayoutManager()
         let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
@@ -353,6 +438,10 @@ struct ConversationSelectableText: View {
 
 #if os(macOS)
 final class ConversationNSTextView: NSTextView {
+    private var source: NSAttributedString?
+    /// The widths the shown tables have, or nothing before the text is shown.
+    private var columns: [[CGFloat]]?
+
     override func copy(_ sender: Any?) {
         guard let storage = textStorage, selectedRange().length > 0 else { return }
         NSPasteboard.general.clearContents()
@@ -382,10 +471,27 @@ final class ConversationNSTextView: NSTextView {
 
     /// Replaces the text, keeping a selection that the new text still has, as while an answer streams.
     func show(_ text: NSAttributedString) {
-        guard let storage = textStorage, !storage.isEqual(to: text) else { return }
+        guard source?.isEqual(to: text) != true else { return }
+        source = text
+        columns = nil
+        fit()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let isResized = newSize.width != frame.width
+        super.setFrameSize(newSize)
+        if isResized { fit() }
+    }
+
+    /// Only a table's columns depend on the width, so other text is left as it is.
+    private func fit() {
+        guard let storage = textStorage, let source else { return }
+        let fitted = ConversationTextTable.fit(source, width: frame.width)
+        guard columns != fitted.columns else { return }
+        columns = fitted.columns
         let selection = selectedRange()
         let selected = selection.length > 0 ? (string as NSString).substring(with: selection) : nil
-        storage.setAttributedString(text)
+        storage.setAttributedString(fitted.text)
         if let selected, NSMaxRange(selection) <= storage.length,
            (string as NSString).substring(with: selection) == selected {
             setSelectedRange(selection)
@@ -453,6 +559,35 @@ private struct ConversationTextRepresentable: NSViewRepresentable {
 }
 #else
 private final class ConversationUITextView: UITextView {
+    private var source: NSAttributedString?
+    /// The widths the shown tables have, or nothing before the text is shown.
+    private var columns: [[CGFloat]]?
+    private var fittedWidth: CGFloat = 0
+
+    func show(_ text: NSAttributedString) {
+        guard source?.isEqual(to: text) != true else { return }
+        source = text
+        columns = nil
+        fit()
+    }
+
+    override func layoutSubviews() {
+        if bounds.width != fittedWidth { fit() }
+        super.layoutSubviews()
+    }
+
+    /// Only a table's columns depend on the width, so other text is left as it is.
+    private func fit() {
+        guard let source else { return }
+        fittedWidth = bounds.width
+        let fitted = ConversationTextTable.fit(source, width: bounds.width)
+        guard columns != fitted.columns else { return }
+        columns = fitted.columns
+        let selection = selectedRange
+        textStorage.setAttributedString(fitted.text)
+        if NSMaxRange(selection) <= textStorage.length { selectedRange = selection }
+    }
+
     override func copy(_ sender: Any?) {
         guard selectedRange.length > 0 else { return }
         UIPasteboard.general.string = ConversationAttributedText.copyText(textStorage, range: selectedRange)
@@ -490,10 +625,7 @@ private struct ConversationTextRepresentable: UIViewRepresentable {
 
     func updateUIView(_ view: ConversationUITextView, context: Context) {
         context.coordinator.parent = self
-        guard !view.textStorage.isEqual(to: text) else { return }
-        let selection = view.selectedRange
-        view.textStorage.setAttributedString(text)
-        if NSMaxRange(selection) <= view.textStorage.length { view.selectedRange = selection }
+        view.show(text)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ConversationUITextView, context: Context) -> CGSize? {
