@@ -636,11 +636,12 @@ final class ConversationAppModelTests: XCTestCase {
     // MARK: What a project remembers
 
     /// A model whose settings and scripted server both differ from what the tests pick.
-    private func rememberingModel(_ transport: ScriptedConversationTransport) async throws -> AppModel {
+    private func rememberingModel(_ transport: ScriptedConversationTransport,
+                                  setupScript: String = "/tmp/setup.sh") async throws -> AppModel {
         server.next = transport
         let model = try makeModel()
         await model.setUsesConversations(true)
-        model.setConversationSetupScript("/tmp/setup.sh")
+        model.setConversationSetupScript(setupScript)
         model.updateGlobalSettings { $0.defaultConversationAgent = .scripted }
         return model
     }
@@ -710,8 +711,50 @@ final class ConversationAppModelTests: XCTestCase {
         second.createWorkspace()
         let inMoney = try await start(try await newConversation(in: second, on: money), on: again)
         XCTAssertEqual(inMoney.model, "script-2")
-        XCTAssertEqual(inMoney.reasoning, "high", "never picked, so still the server's")
+        XCTAssertEqual(inMoney.reasoning, "high", "used as it stood")
         XCTAssertEqual(inMoney.permissions, .ask)
+    }
+
+    func testWhatWasLeftAsItStoodIsRememberedButPermissionsFollowSettings() async throws {
+        let off = directory.appendingPathComponent("off").path, on = directory.appendingPathComponent("on").path
+        let transport = try fixtureTransport()
+        let first = try await rememberingModel(transport, setupScript: "")
+        let left = try await start(try await newConversation(in: first, on: off), on: transport)
+        XCTAssertEqual(left.model, "script-1")
+        let ticked = try await newConversation(in: first, on: on)
+        await ticked.choose(.model, "script-2")
+        ticked.setWorktree(true)
+        _ = try await start(ticked, on: transport)
+        try first.store.flush()
+
+        // Without a setup script these settings win wherever nothing is remembered.
+        let again = try fixtureTransport()
+        let second = try await rememberingModel(again, setupScript: "")
+        second.updateGlobalSettings {
+            $0.conversationWorktree = .on
+            $0[conversation: .model, agent: .scripted] = "script-2"
+            $0[conversation: .permissions, agent: .scripted] = "plan"
+        }
+        let inOff = try await start(try await newConversation(in: second, on: off), on: again)
+        XCTAssertEqual(inOff.model, "script-1")
+        XCTAssertEqual(inOff.worktree, false)
+        XCTAssertEqual(inOff.permissions, .plan)
+
+        second.updateGlobalSettings {
+            $0.conversationWorktree = .off
+            $0[conversation: .model, agent: .scripted] = "script-1"
+        }
+        let inOn = try await start(try await newConversation(in: second, on: on), on: again)
+        XCTAssertEqual(inOn.model, "script-2")
+        XCTAssertEqual(inOn.worktree, true)
+    }
+
+    func testOnlyChangingTheProjectMovesTheWorkspacesLastProject() async throws {
+        let model = try await rememberingModel(try fixtureTransport())
+        let earlier = try await newConversation(in: model, on: "/tmp/projects/a")
+        _ = try await newConversation(in: model, on: "/tmp/projects/b")
+        await earlier.choose(.model, "script-2")
+        XCTAssertEqual(model.conversations.memory.lastProject(for: model.store.selectedWorkspaceID), "/tmp/projects/b")
     }
 
     func testANewTabOpensOnTheLastProjectWithItsAgent() async throws {
@@ -726,7 +769,9 @@ final class ConversationAppModelTests: XCTestCase {
         let pane = try XCTUnwrap(model.store.selectedWorkspace.selectedTab?.conversationSession)
         XCTAssertEqual(pane.agent, .scripted)
         let opened = model.conversationViewModel(for: pane, workspaceID: model.store.selectedWorkspaceID)
-        XCTAssertEqual(opened.picks, ConversationPicks(agent: .scripted, project: "/tmp/projects/app", worktree: true))
+        XCTAssertEqual(opened.picks, ConversationPicks(
+            agent: .scripted, profile: "auto", model: "script-1", reasoning: "high",
+            project: "/tmp/projects/app", worktree: true))
     }
 
     func testAnUnusedPickIsNotRememberedAndARelaunchedTabMatchesItsProject() async throws {

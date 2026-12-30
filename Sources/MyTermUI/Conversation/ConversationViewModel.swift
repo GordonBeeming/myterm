@@ -119,6 +119,8 @@ public final class ConversationViewModel {
     /// Set when the host shows an existing conversation somewhere else, e.g. in its own tab.
     @ObservationIgnored public var onOpenExisting: (@MainActor (ConversationSummary) -> Void)?
     @ObservationIgnored public var onPicksChanged: (@MainActor (ConversationPicks) -> Void)?
+    /// The person moved the new conversation to another project; nil is the workspace folder.
+    @ObservationIgnored public var onProjectChanged: (@MainActor (String?) -> Void)?
     /// The first message went out from this folder with these choices, for a host that remembers
     /// them. Not called when the server turned the message down.
     @ObservationIgnored public var onChoicesUsed: (@MainActor (_ folder: String, ConversationPicks) -> Void)?
@@ -720,6 +722,7 @@ public final class ConversationViewModel {
         let target = conversationID
         let creation = target == nil || isFirst && createdPicks != picks ? creationRequest() : nil
         let chosen = picks
+        let used = usedChoices
         // A refusal gives back what was typed, not this.
         guard let outgoing = await translated(text), conversationID == target, !isShutDown else {
             isSending = false
@@ -759,7 +762,7 @@ public final class ConversationViewModel {
             }
         }
         // An uncertain send counts: the conversation exists, and these are the choices last used.
-        if isFirst, !wasRefused { onChoicesUsed?(chosen.project ?? baseFolder, chosen) }
+        if isFirst, !wasRefused { onChoicesUsed?(used.project ?? baseFolder, used) }
         // Settled; what is left is housekeeping that must not hold up the next message.
         isSending = false
         // Left unarchived: another client may have used it, and archiving would stop that work.
@@ -983,6 +986,22 @@ public final class ConversationViewModel {
         // A stored or picked "full" the server no longer offers becomes the nearest level it does.
         if choices.permissions == .full, !offeredPermissions.contains(.full) { choices.permissions = .skip }
         return choices
+    }
+
+    /// What a conversation started now runs with, for a host to remember: a choice that was left as
+    /// it stood was used as much as one that was changed.
+    private var usedChoices: ConversationPicks {
+        let starting = startingChoices
+        var used = picks
+        used.agent = agent
+        used.profile = starting.profile
+        used.model = starting.model
+        used.reasoning = starting.reasoning
+        if offersWorktree { used.worktree = usesWorktree }
+        // Permissions are only remembered where they were picked, so tightening the setting reaches
+        // every other project, and as they were granted, not as asked for.
+        if used.permissions != nil { used.permissions = starting.permissions }
+        return used
     }
 
     public var currentModel: String? {
@@ -1336,6 +1355,7 @@ public final class ConversationViewModel {
         guard picks.project != before else { return false }
         // Back on a project before the last one answered, its old answer would pass for the new one.
         loadedOptionsKey = nil
+        onProjectChanged?(project)
         return true
     }
 }

@@ -1346,7 +1346,11 @@ final class ConversationViewModelTests: XCTestCase {
     }
 
     func testRememberedFullAccessTheServerWithdrewStartsOnAutoAndSaysSo() async throws {
-        let (model, _, transport) = try await remembering([myTerm: .init(agent: .claude, permissions: .full)])
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, sendError: .internalError,
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering(
+            [myTerm: .init(agent: .claude, permissions: .full)], over: transport)
         await pick(myTerm, in: model)
         XCTAssertEqual(model.currentPermissions, .skip)
         XCTAssertNotNil(model.settingsSummary.warning)
@@ -1354,6 +1358,7 @@ final class ConversationViewModelTests: XCTestCase {
         await model.send()
         let body = try await transport.lastCreate()
         XCTAssertEqual(body.permissions, .skip)
+        XCTAssertEqual(memory.used.first?.picks.permissions, .skip, "full access was never given")
     }
 
     func testWithNothingRememberedAModelDoesNotPickAnAgent() async throws {

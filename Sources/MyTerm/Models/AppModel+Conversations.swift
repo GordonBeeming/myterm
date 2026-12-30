@@ -340,6 +340,10 @@ extension AppModel {
         model.onPicksChanged = { [weak self] picks in
             self?.conversationPicksChanged(picks, paneID: paneID)
         }
+        model.onProjectChanged = { [weak self] project in
+            guard let self, let location = self.conversationTab(paneID) else { return }
+            self.perform { try self.conversations.memory.saveProject(project, for: location.workspaceID) }
+        }
         model.onChoicesUsed = { [weak self] folder, picks in
             self?.perform { try self?.conversations.memory.saveChoices(picks, forFolder: folder) }
         }
@@ -398,13 +402,11 @@ extension AppModel {
 
     private func conversationPicksChanged(_ picks: ConversationPicks, paneID: PaneID) {
         guard let location = conversationTab(paneID) else { return }
+        guard let agent = picks.agent else { return }
         perform {
-            try conversations.memory.saveProject(picks.project, for: location.workspaceID)
-            if let agent = picks.agent {
-                try store.updateConversationSession(
-                    workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id
-                ) { $0.agent = agent }
-            }
+            try store.updateConversationSession(
+                workspaceID: location.workspaceID, tabGroupID: location.groupID, tabID: location.tab.id
+            ) { $0.agent = agent }
         }
     }
 
