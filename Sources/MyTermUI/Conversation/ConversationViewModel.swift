@@ -262,6 +262,8 @@ public final class ConversationViewModel {
     @ObservationIgnored private var optionsGeneration = 0
     /// The choices the conversation was made from, while its first message is still to be accepted.
     @ObservationIgnored private var createdPicks: ConversationPicks?
+    /// What that conversation runs with, whatever the defaults have become since.
+    @ObservationIgnored private var createdUse: ConversationPicks?
     @ObservationIgnored private var foldersRequest = 0
     @ObservationIgnored private var requestedFolderFilter = ""
     @ObservationIgnored private var pendingFolderFilter: Task<Void, Never>?
@@ -722,7 +724,7 @@ public final class ConversationViewModel {
         let target = conversationID
         let creation = target == nil || isFirst && createdPicks != picks ? creationRequest() : nil
         let chosen = picks
-        let used = usedChoices
+        let used = creation == nil ? createdUse ?? usedChoices : usedChoices
         // A refusal gives back what was typed, not this.
         guard let outgoing = await translated(text), conversationID == target, !isShutDown else {
             isSending = false
@@ -741,6 +743,7 @@ public final class ConversationViewModel {
                 return
             }
             conversation = created
+            createdUse = used
         }
         let request = UUID().uuidString
         var wasRefused = false

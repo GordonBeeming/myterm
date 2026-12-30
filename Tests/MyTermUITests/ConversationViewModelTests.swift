@@ -1414,6 +1414,40 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(model.usesWorktree)
     }
 
+    func testAWorktreeLeftOffIsRememberedAndBeatsALaterDefault() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, sendError: .internalError,
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering([:], over: transport)
+        model.draft = "Start"
+        await model.send()
+        XCTAssertEqual(memory.used.first?.picks.worktree, false)
+
+        let (later, _, second) = try await remembering(["/tmp/projects": try XCTUnwrap(memory.used.first?.picks)])
+        later.settingsDefaults = { _ in .init(worktree: true) }
+        later.draft = "Start"
+        await later.send()
+        let body = try await second.lastCreate()
+        XCTAssertEqual(body.worktree, false)
+    }
+
+    func testARetryRemembersWhatTheConversationWasCreatedWith() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 },
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering([:], over: transport)
+        model.settingsDefaults = { _ in .init(model: "c1") }
+        model.draft = "Start"
+        await model.send()
+        XCTAssertTrue(memory.used.isEmpty)
+        model.settingsDefaults = { _ in .init(model: "c2") }
+        await transport.failSends(with: .internalError)
+        await model.send()
+        let creates = await transport.count(.create)
+        XCTAssertEqual(creates, 1)
+        XCTAssertEqual(memory.used.first?.picks.model, "c1")
+    }
+
     func testARefusedFirstMessageLeavesNothingToRemember() async throws {
         let (model, memory, _) = try await remembering([:])
         model.draft = "Start"
@@ -1747,7 +1781,7 @@ private actor RefusingTransport: ConversationTransport {
     nonisolated let isRelayed = false
     private nonisolated let continuation: AsyncStream<ConversationTransportEvent>.Continuation
     private let scripted: ScriptedConversationTransport
-    private let sendError: ConversationErrorCode
+    private var sendError: ConversationErrorCode
     private let options: (@Sendable (_ project: String?) -> ConversationOptionsResult)?
     private let optionsForAgent: (@Sendable (ConversationAgent?) -> ConversationOptionsResult)?
     private let optionsForBoth: (@Sendable (ConversationAgent?, String?) -> ConversationOptionsResult)?
@@ -1801,6 +1835,8 @@ private actor RefusingTransport: ConversationTransport {
         nextOptions = result
         holdsNextOptions = true
     }
+
+    func failSends(with code: ConversationErrorCode) { sendError = code }
 
     /// The next message gets its answer only when released.
     func holdNextSend() { holdsNextSend = true }

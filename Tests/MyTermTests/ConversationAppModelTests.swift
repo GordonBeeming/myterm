@@ -731,7 +731,6 @@ final class ConversationAppModelTests: XCTestCase {
         let again = try fixtureTransport()
         let second = try await rememberingModel(again, setupScript: "")
         second.updateGlobalSettings {
-            $0.conversationWorktree = .on
             $0[conversation: .model, agent: .scripted] = "script-2"
             $0[conversation: .permissions, agent: .scripted] = "plan"
         }
@@ -740,10 +739,7 @@ final class ConversationAppModelTests: XCTestCase {
         XCTAssertEqual(inOff.worktree, false)
         XCTAssertEqual(inOff.permissions, .plan)
 
-        second.updateGlobalSettings {
-            $0.conversationWorktree = .off
-            $0[conversation: .model, agent: .scripted] = "script-1"
-        }
+        second.updateGlobalSettings { $0[conversation: .model, agent: .scripted] = "script-1" }
         let inOn = try await start(try await newConversation(in: second, on: on), on: again)
         XCTAssertEqual(inOn.model, "script-2")
         XCTAssertEqual(inOn.worktree, true)
