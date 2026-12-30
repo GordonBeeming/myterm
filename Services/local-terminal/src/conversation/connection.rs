@@ -22,7 +22,13 @@ use super::util::lock;
 
 /// What this server does beyond the first protocol. A client sends a new kind of request only
 /// when it is named here: an older server may close the stream on one it does not know.
-const FEATURES: [&str; 2] = ["catalogue", "promptGroups"];
+const FEATURES: [&str; 5] = [
+    "catalogue",
+    "images",
+    "promptGroups",
+    "steer",
+    "stopBackground",
+];
 const MAX_CONNECTIONS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const NAME_LIMIT: usize = 200;
@@ -394,13 +400,31 @@ impl Connection {
             kind::ITEM_DETAIL => reply(self.host.item_detail(body(value)?)),
             kind::SEND => {
                 let send: protocol::Send = body(value)?;
+                // They are paths on this computer, which only a client on it can mean.
+                if self.peer == PeerKind::Frontend && !send.images.is_empty() {
+                    return Err(Failure::invalid(
+                        "Images can only be sent on the server itself.",
+                    ));
+                }
                 self.host.command(
                     &send.conversation,
                     Command::Send {
                         request: accepted,
                         background: Arc::clone(&self.background),
                         text: send.text,
+                        images: send.images,
+                        steer: send.steer,
                         author,
+                        reply: self.responder(request),
+                    },
+                )?;
+            }
+            kind::STEER => {
+                let steer: protocol::Steer = body(value)?;
+                self.host.command(
+                    &steer.conversation,
+                    Command::Steer {
+                        message: steer.message,
                         reply: self.responder(request),
                     },
                 )?;
@@ -419,10 +443,11 @@ impl Connection {
                 )?;
             }
             kind::INTERRUPT => {
-                let target: protocol::Target = body(value)?;
+                let interrupt: protocol::Interrupt = body(value)?;
                 self.host.command(
-                    &target.conversation,
+                    &interrupt.conversation,
                     Command::Interrupt {
+                        background: interrupt.background,
                         reply: self.responder(request),
                     },
                 )?;

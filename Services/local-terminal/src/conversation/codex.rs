@@ -16,18 +16,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::agent::{
-    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue as Commands, Model,
-    StartOptions,
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue as Commands, Input, Model,
+    StartOptions, Steer,
 };
 use super::events::Permissions;
+use super::images;
 use super::protocol::{Decision, ErrorCode, Failure};
 use super::util::lock;
 use super::{environment, process};
-use rpc::{Client, Incoming};
-use translate::{Output, Translator};
+use rpc::{Client, Incoming, Replies};
+use translate::{Output, Translator, RETRY};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shorter, as a turn is running that the person may want to stop or answer meanwhile.
+const STEER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an availability answer is trusted, so that signing in is noticed without a restart.
 const INFO_LIFETIME: Duration = Duration::from_secs(30);
 /// Models and their reasoning levels change with the account and the installed version.
@@ -226,7 +229,9 @@ impl CodexProgram {
             .ok_or_else(|| unavailable(NOT_INSTALLED))?;
         let home = self.environment().get("HOME").map(PathBuf::from);
         let folder = home.unwrap_or_else(|| "/".into());
-        let client = Client::spawn(&program, &folder, self.environment(), |_| Vec::new())?;
+        let client = Client::spawn(&program, &folder, self.environment(), |_| {
+            Replies::default()
+        })?;
         initialize(&client, REQUEST_TIMEOUT)?;
         let mut catalogue = Catalogue::default();
         let mut cursor = Value::Null;
@@ -272,7 +277,7 @@ impl CodexProgram {
             .ok_or_else(|| unavailable(NOT_INSTALLED))?;
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let left = || deadline.saturating_duration_since(Instant::now());
-        let client = Client::spawn(&program, folder, environment, |_| Vec::new())?;
+        let client = Client::spawn(&program, folder, environment, |_| Replies::default())?;
         initialize(&client, left())?;
         let answer = client.request("skills/list", skills::params(folder), left())?;
         let mut catalogue = skills::catalogue(&answer);
@@ -333,14 +338,17 @@ impl AgentFactory for CodexProgram {
                     Incoming::Message(message) => lock(&translator).message(&message),
                     Incoming::Closed => {
                         events(AgentEvent::Exited);
-                        return Vec::new();
+                        return Replies::default();
                     }
                 };
                 output.events.into_iter().for_each(|event| events(event));
                 if let Some((listing, catalogue)) = output.skills {
                     read_hints(Arc::clone(&translator), listing, catalogue);
                 }
-                output.replies
+                Replies {
+                    now: output.replies,
+                    later: output.later.map(|ask| (RETRY, ask)),
+                }
             }
         };
         let client = Client::spawn(&program, &options.folder, &options.environment, incoming)?;
@@ -462,26 +470,22 @@ impl Codex {
         Ok(())
     }
 
-    /// Adds to the turn that is running.
-    fn steer(&self, turn: &str, text: &str) -> Result<(), Failure> {
+    /// Adds the words of an answer to the turn that is running.
+    fn add(&self, turn: &str, text: &str) -> Result<(), Failure> {
         self.client.send(
             "turn/steer",
-            json!({"threadId": self.thread, "expectedTurnId": turn, "input": input(text)}),
+            json!({"threadId": self.thread, "expectedTurnId": turn, "input": images::for_codex(text.into())}),
         )
     }
 }
 
-fn input(text: &str) -> Value {
-    json!([{"type": "text", "text": text}])
-}
-
 impl Agent for Codex {
-    fn send(&mut self, text: &str) -> Result<(), Failure> {
+    fn send(&mut self, input: Input) -> Result<(), Failure> {
         let (model, effort) = lock(&self.translator).settings();
         let (approval, sandbox) = turn_policy(self.permissions);
         let mut params = json!({
             "threadId": self.thread,
-            "input": input(text),
+            "input": images::for_codex(input),
             "approvalPolicy": approval,
             "sandboxPolicy": sandbox,
             "approvalsReviewer": "user",
@@ -498,6 +502,31 @@ impl Agent for Codex {
             .map(|_| ())
     }
 
+    fn steer(&mut self, key: &str, input: Input) -> Result<Steer, Failure> {
+        let Some(turn) = lock(&self.translator).steering(key) else {
+            return Ok(Steer::Refused);
+        };
+        let params = json!({
+            "threadId": self.thread,
+            "expectedTurnId": turn,
+            "clientUserMessageId": key,
+            "input": images::for_codex(input),
+        });
+        match self.client.ask("turn/steer", params, STEER_TIMEOUT) {
+            Ok(Ok(_)) => Ok(Steer::Taken),
+            Ok(Err(refusal)) => {
+                eprintln!("{refusal}");
+                lock(&self.translator).not_steered(key);
+                Ok(Steer::Refused)
+            }
+            Err(failure) => {
+                // It may have been taken. The turn goes on, and says so or ends without it.
+                eprintln!("Could not steer Codex: {}", failure.message);
+                Ok(Steer::Unanswered)
+            }
+        }
+    }
+
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure> {
         // Forgotten only once handed over, so that a failure leaves it there to answer again.
         let answered = lock(&self.translator).answer(prompt_key, decision)?;
@@ -508,8 +537,8 @@ impl Agent for Codex {
         if let Some(text) = answered.message {
             let turn = lock(&self.translator).turn();
             let sent = match turn {
-                Some(turn) => self.steer(&turn, &text),
-                None => self.send(&text),
+                Some(turn) => self.add(&turn, &text),
+                None => self.send(text.as_str().into()),
             };
             match sent {
                 // The decision has gone, so only the words that came with it are lost.
@@ -539,6 +568,19 @@ impl Agent for Codex {
             "turn/interrupt",
             json!({"threadId": self.thread, "turnId": turn}),
         )
+    }
+
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        let requests = lock(&self.translator).stop_background();
+        for request in requests {
+            if request["id"].is_string() {
+                self.client.write(request)?;
+            } else {
+                let method = request["method"].as_str().unwrap_or_default();
+                self.client.send(method, request["params"].clone())?;
+            }
+        }
+        Ok(())
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), Failure> {

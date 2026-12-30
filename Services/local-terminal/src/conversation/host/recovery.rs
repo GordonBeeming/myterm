@@ -28,6 +28,7 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
     // left, but sending it now would start work nobody is watching for.
     for (from, to) in [
         (Delivery::Sending, Delivery::Uncertain),
+        (Delivery::Steering, Delivery::Uncertain),
         (Delivery::Queued, Delivery::Undelivered),
     ] {
         for message in store.messages(&id, from)? {
@@ -56,6 +57,7 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
     let interrupted = !turns.is_empty()
         || !items.is_empty()
         || state.kind == StateKind::Working
+        || !state.background.is_empty()
         || (state.kind == StateKind::Waiting && state.waiting_for != Some(WaitingFor::Message));
     for prompt in prompts {
         append(

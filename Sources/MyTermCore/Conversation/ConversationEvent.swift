@@ -1,12 +1,14 @@
 import Foundation
 
 public enum ConversationDelivery: ConversationStringValue {
-    case queued, sending, delivered, undelivered, uncertain
+    /// `steering` is with the agent, which reads it at the next point its turn allows.
+    case queued, steering, sending, delivered, undelivered, uncertain
     case other(String)
 
     public init(_ value: String) {
         switch value {
         case "queued": self = .queued
+        case "steering": self = .steering
         case "sending": self = .sending
         case "delivered": self = .delivered
         case "undelivered": self = .undelivered
@@ -18,6 +20,7 @@ public enum ConversationDelivery: ConversationStringValue {
     public var value: String {
         switch self {
         case .queued: "queued"
+        case .steering: "steering"
         case .sending: "sending"
         case .delivered: "delivered"
         case .undelivered: "undelivered"
@@ -167,18 +170,31 @@ public enum ConversationArtifactKind: ConversationStringValue {
     }
 }
 
+/// An image sent with a message, as a file on the server. The text refers to it as `[name]`.
+public struct ConversationImage: Codable, Hashable, Sendable {
+    public var name: String
+    public var path: String
+
+    public init(name: String, path: String) {
+        self.name = name
+        self.path = path
+    }
+}
+
 public struct ConversationUserMessage: Codable, Hashable, Sendable {
     public var message: String
     public var text: String
+    public var images: [ConversationImage]?
     public var author: ConversationAuthor
     public var delivery: ConversationDelivery
     /// The id of the send request that made this message.
     public var request: String?
 
-    public init(message: String, text: String, author: ConversationAuthor, delivery: ConversationDelivery,
-                request: String? = nil) {
+    public init(message: String, text: String, images: [ConversationImage]? = nil, author: ConversationAuthor,
+                delivery: ConversationDelivery, request: String? = nil) {
         self.message = message
         self.text = text
+        self.images = images
         self.author = author
         self.delivery = delivery
         self.request = request

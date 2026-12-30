@@ -200,6 +200,20 @@ A conversation pane shows Claude Code or Codex as messages, work and prompts rat
 
 Turn on **Use conversations (beta)** in Settings, under Conversations. MyTerm starts the server's conversation host and keeps the setting on only if the host answers. Then use **New Conversation** in a pane's add menu, the Tabs menu or **Jump to…**. A new conversation lists the ones the server already has for the folder under **Project:**, so pick another folder there to reach its conversations. Turning the setting off hides the commands that start a new one. Conversations already open keep working.
 
+MyTerm on the Mac remembers the agent, profile, model, reasoning, permissions and worktree choice you last started a conversation with in each project. Opening a new conversation there, or switching **Project:** to it, brings them back. Anything you change in the new conversation first stays as you set it when you switch project, except **auto** and **full access**, which only hold for the project you picked them in. Permissions you never picked keep following Settings and the setup script.
+
+With **full access** on, MyTerm accepts what Claude Code asks to do. It still shows you a plan to approve, a question the agent asks, and anything your own hooks or `ask` rules say to check with you.
+
+While the agent is working, <kbd>Return</kbd> queues your message until it finishes. <kbd>⌘↩</kbd>, or **Steer**, sends it into the work under way instead. Claude Code reads it when its current tool finishes, and Codex takes it straight away. To steer messages you have already queued, use the button on the last one. The whole queue goes together, in the order you wrote it, and steering a new message takes anything queued ahead of it too. A message the agent can't take stays queued.
+
+Messages still waiting are listed just above the message box. Each one moves into the conversation when the agent takes it, so it sits next to the work it affected.
+
+Replies show Markdown as formatted text: headings, lists, task lists, tables, quotes, links and code. A Mermaid diagram appears as its source in a code block.
+
+When an agent finishes its reply but still has commands or subagents running in the background, the conversation keeps showing as working, in its tab and lists too. Click **1 in background** beside the state to see what is running and for how long. You can send a message meanwhile. The server keeps that agent running until the work ends, however long that takes, so a dev server the agent leaves running keeps its conversation showing as working. **Stop background work** ends all of it; <kbd>Esc</kbd> only stops a reply.
+
+On the Mac, paste an image or an image file with <kbd>⌘V</kbd>. It shows as a preview at the top of the message box, and the text gets a placeholder such as `[Image 1]` at the cursor. Delete the placeholder, or press the preview's close button, to leave the image out. A message can have up to ten images. MyTerm keeps its own copy of each for 30 days, so a screenshot straight from the clipboard works too, and shrinks anything over 2,000 pixels.
+
 Under **Conversations** you can also choose the agent for new conversations and each agent's model, reasoning and permissions, for everything, a folder or one workspace. A session setup script, if set there, runs on the server before a conversation's first message. Whether a new workspace or a new pane starts as a terminal, a browser or a conversation is under **General**, in the Workspaces card.
 
 A paired Companion does not show the Mac's conversation tabs. For a server it connects to directly, it lists that server's conversations under **Conversations**, once they have been turned on here.

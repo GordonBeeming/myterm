@@ -75,7 +75,8 @@ public struct ConversationView: View {
     private var announcement: String? {
         switch model.stateLine {
         case .connection(let text): text
-        case .state(let state): ConversationWording.stateDescription(.init(kind: state.kind, waitingFor: state.waitingFor))
+        case .state(let state): ConversationWording.stateDescription(.init(
+            kind: state.kind, waitingFor: state.waitingFor, background: state.background))
         case nil: nil
         }
     }
@@ -130,6 +131,7 @@ public struct ConversationView: View {
                 if let error = model.actionError {
                     ConversationErrorBanner(message: error, dismiss: { model.dismissError() })
                 }
+                if !model.messageQueue.isEmpty { ConversationMessageQueue(model: model) }
                 ConversationComposer(model: model, isPaneFocused: isPaneFocused, onFocus: onFocus)
                 if model.status != nil || model.artifactCount > 0 {
                     bottomRow
@@ -202,6 +204,7 @@ struct ConversationStateLineView: View {
             words
             // Outside the words, whose spoken label stands for everything inside them.
             timer
+            if !model.state.background.isEmpty { ConversationBackgroundButton(tasks: model.state.background) }
             if isExpanded { Spacer(minLength: 0) }
         }
     }

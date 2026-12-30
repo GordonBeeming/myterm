@@ -14,7 +14,8 @@ use crate::conversation::agent::{
     AgentEvent, Catalogue, ItemEnd, ItemStart, Model, PromptAsk, PromptGroup,
 };
 use crate::conversation::events::{
-    Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status, TurnStatus,
+    BackgroundKind, BackgroundTask, Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status,
+    TurnStatus,
 };
 use crate::conversation::protocol::{Decision, ErrorCode, Failure};
 use crate::conversation::util::prefix;
@@ -56,6 +57,8 @@ struct Permission {
     tool: String,
     /// Whether "allow for this conversation" was offered.
     lasting: bool,
+    /// A subagent asked, which can go on waiting after the turn.
+    subagent: bool,
 }
 
 struct Questions {
@@ -64,12 +67,22 @@ struct Questions {
     asked: Vec<(String, Vec<String>, Option<String>)>,
     /// What the person added to an answer, in the shape the CLI takes it back.
     annotations: Map<String, Value>,
+    subagent: bool,
 }
 
 #[derive(Default)]
 pub struct Protocol {
     in_turn: bool,
+    /// The turn is only there for what a subagent asked and still waits on. The CLI has none of
+    /// its own then and will not say that it ended.
+    lent: bool,
+    /// How the CLI's own turn ended, when it was lent on from there.
+    ended: Option<TurnStatus>,
     interrupted: bool,
+    /// Messages steered in that the CLI has not echoed, which it does when the model gets them.
+    steers: Vec<String>,
+    /// How many of `steers` this turn was begun for, until one of them is echoed in it.
+    following: usize,
     next_request: u64,
     message: Option<String>,
     /// Streamed blocks of each message that its complete copy has not been held against yet.
@@ -96,16 +109,40 @@ pub struct Protocol {
     /// The request whose answer will replace the catalogue, and how long it is waited for.
     refreshing: Option<(String, Instant)>,
     skipped: u64,
+    /// The ids in the last list of background tasks.
+    background: Vec<String>,
+}
+
+/// Allowing edits for a session has no setting of its own here.
+fn level(mode: &str) -> Option<Permissions> {
+    match mode {
+        "default" => Some(Permissions::Ask),
+        "plan" => Some(Permissions::Plan),
+        "auto" => Some(Permissions::Skip),
+        "bypassPermissions" => Some(Permissions::Full),
+        _ => None,
+    }
+}
+
+/// What is still asked with full access: a plan to approve, and anything not known to be one of
+/// the CLI's own checks. A hook, a rule or an organisation's policy was set up to be asked.
+fn needs_person(tool: &str, request: &Value) -> bool {
+    tool == "ExitPlanMode"
+        || request["server_policy_ask_only"] == true
+        || !matches!(
+            text_of(request, "decision_reason_type"),
+            "mode" | "workingDir" | "safetyCheck" | "sandboxOverride"
+        )
 }
 
 fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn user_line(text: &str) -> Value {
+fn user_line(content: impl Into<Value>) -> Value {
     json!({
         "type": "user",
-        "message": {"role": "user", "content": text},
+        "message": {"role": "user", "content": content.into()},
         "parent_tool_use_id": null,
         "session_id": "",
     })
@@ -205,20 +242,56 @@ impl Protocol {
         self.mode = Some(spelled(mode));
     }
 
-    pub fn send(&mut self, text: &str) -> Output {
+    pub fn send(&mut self, content: impl Into<Value>) -> Output {
         let mut output = Output::default();
         self.begin(&mut output);
-        output.writes.push(user_line(text));
+        self.lent = false;
+        output.writes.push(user_line(content));
         output
+    }
+
+    /// The CLI takes a message sent mid-turn at the next tool result. One too late for that
+    /// starts a turn of its own.
+    pub fn steer(&mut self, key: &str, content: impl Into<Value>) -> Option<Output> {
+        if !self.in_turn {
+            return None;
+        }
+        self.steers.push(key.to_owned());
+        // With no turn of its own the CLI starts one for this, and says when that ends.
+        self.lent = false;
+        let mut line = user_line(content);
+        line["uuid"] = json!(key);
+        Some(Output {
+            writes: vec![line],
+            ..Output::default()
+        })
     }
 
     pub fn interrupt(&mut self) -> Output {
         self.interrupted = self.in_turn;
         let (_, line) = self.control(json!({"subtype": "interrupt"}));
-        Output {
+        let mut output = Output {
             writes: vec![line],
             ..Output::default()
+        };
+        if self.lent {
+            let asked = self.permissions.keys().chain(self.questions.keys());
+            for request in asked.cloned().collect::<Vec<_>>() {
+                self.cancel(&request, &mut output);
+            }
+            self.give_back(TurnStatus::Interrupted, &mut output);
         }
+        output
+    }
+
+    pub fn has_background(&self) -> bool {
+        !self.background.is_empty()
+    }
+
+    /// What runs in the background. An interrupt ends the subagents among it but not the
+    /// commands.
+    pub fn background(&self) -> &[String] {
+        &self.background
     }
 
     pub fn answer(&mut self, key: &str, decision: &Decision) -> Result<Output, Failure> {
@@ -294,13 +367,15 @@ impl Protocol {
             if !questions.annotations.is_empty() {
                 input["annotations"] = Value::Object(questions.annotations);
             }
-            return Ok(Output {
+            let mut output = Output {
                 writes: vec![control_reply(
                     request,
                     json!({"behavior": "allow", "updatedInput": input}),
                 )],
                 ..Output::default()
-            });
+            };
+            self.give_back(TurnStatus::Completed, &mut output);
+            return Ok(output);
         }
         let choice = decision.choice.as_deref().unwrap_or_default();
         if !["allow", "allowSession", "deny"].contains(&choice) {
@@ -328,10 +403,12 @@ impl Protocol {
             }
             response
         };
-        Ok(Output {
+        let mut output = Output {
             writes: vec![control_reply(key, response)],
             ..Output::default()
-        })
+        };
+        self.give_back(TurnStatus::Completed, &mut output);
+        Ok(output)
     }
 
     pub fn receive(&mut self, line: &str) -> Output {
@@ -355,6 +432,7 @@ impl Protocol {
             "control_response" => self.response(&message["response"], &mut output),
             "control_cancel_request" => {
                 self.cancel(text_of(&message, "request_id"), &mut output);
+                self.give_back(TurnStatus::Completed, &mut output);
             }
             "rate_limit_event" => self.rate_limit(&message["rate_limit_info"], &mut output),
             _ => self.skipped += 1,
@@ -368,6 +446,33 @@ impl Protocol {
             self.interrupted = false;
             output.events.push(AgentEvent::TurnStarted);
         }
+    }
+
+    /// A subagent can work on after the turn that started it. Only the background list tells of
+    /// that: a turn begun for it would have no end.
+    fn is_between_turns(&self, parent: Option<&str>) -> bool {
+        parent.is_some() && (!self.in_turn || self.lent)
+    }
+
+    /// Ends a turn that was lent once nothing asked in it is still open.
+    fn give_back(&mut self, status: TurnStatus, output: &mut Output) {
+        if self.lent && self.permissions.is_empty() && self.questions.is_empty() {
+            self.lent = false;
+            self.in_turn = false;
+            self.interrupted = false;
+            let ended = self
+                .ended
+                .take()
+                .filter(|_| status == TurnStatus::Completed);
+            output.events.push(AgentEvent::TurnCompleted {
+                status: ended.unwrap_or(status),
+            });
+        }
+    }
+
+    /// As the CLI last had them.
+    pub fn permissions(&self) -> Option<Permissions> {
+        self.mode.as_deref().and_then(level)
     }
 
     fn system(&mut self, message: &Value, output: &mut Output) {
@@ -406,15 +511,32 @@ impl Protocol {
                     return;
                 }
                 self.mode = Some(mode.clone());
-                let permissions = match mode.as_str() {
-                    "default" => Permissions::Ask,
-                    "plan" => Permissions::Plan,
-                    "auto" => Permissions::Skip,
-                    "bypassPermissions" => Permissions::Full,
-                    // Allowing edits for a session has no setting of its own here.
-                    _ => return,
+                let Some(permissions) = level(&mode) else {
+                    return;
                 };
                 output.events.push(AgentEvent::Permissions(permissions));
+            }
+            "background_tasks_changed" => {
+                let tasks = message.get("tasks").and_then(Value::as_array);
+                let tasks = tasks.into_iter().flatten().filter_map(|task| {
+                    let kind = match text_of(task, "task_type") {
+                        "local_bash" => BackgroundKind::Command,
+                        "local_agent" | "remote_agent" | "in_process_teammate" => {
+                            BackgroundKind::Agent
+                        }
+                        _ => BackgroundKind::Other,
+                    };
+                    let id = text_of(task, "task_id");
+                    (!id.is_empty()).then(|| BackgroundTask {
+                        id: id.to_owned(),
+                        kind,
+                        title: text_of(task, "description").to_owned(),
+                        started_at: task.get("start_time").and_then(Value::as_u64),
+                    })
+                });
+                let tasks: Vec<_> = tasks.collect();
+                self.background = tasks.iter().map(|task| task.id.clone()).collect();
+                output.events.push(AgentEvent::Background(tasks));
             }
             "task_progress" => {
                 let key = text_of(message, "tool_use_id");
@@ -453,6 +575,7 @@ impl Protocol {
         match text_of(event, "type") {
             "message_start" => {
                 self.begin(output);
+                self.lent = false;
                 self.message = event["message"]
                     .get("id")
                     .and_then(Value::as_str)
@@ -558,6 +681,9 @@ impl Protocol {
             self.skipped += 1;
             return;
         };
+        if self.is_between_turns(parent.as_deref()) {
+            return;
+        }
         for (index, block) in blocks.iter().enumerate() {
             match text_of(block, "type") {
                 "tool_use" => self.tool(block, parent.clone(), output),
@@ -670,6 +796,17 @@ impl Protocol {
     }
 
     fn user(&mut self, message: &Value, output: &mut Output) {
+        if message["isReplay"] == true {
+            let echoed = text_of(message, "uuid");
+            if let Some(index) = self.steers.iter().position(|key| key == echoed) {
+                let key = self.steers.remove(index);
+                // One steered since says nothing of those the turn was begun for.
+                if index < self.following {
+                    self.following = 0;
+                }
+                output.events.push(AgentEvent::Steered { key });
+            }
+        }
         // A string is a prompt, replayed or injected; only blocks carry tool results.
         let Some(blocks) = message["message"]["content"].as_array() else {
             return;
@@ -752,15 +889,42 @@ impl Protocol {
             output.events.push(failure(message));
         }
         self.in_turn = false;
+        self.lent = false;
         self.interrupted = false;
         self.message = None;
         self.streamed.clear();
         // The host closes whatever is still open, so nothing here will be asked for again.
         self.tools.clear();
         self.denied.clear();
-        self.permissions.clear();
-        self.questions.clear();
+        // Except what a subagent asked: it waits for an answer however long the turn is over.
+        let ends_all = status == TurnStatus::Interrupted;
+        let permissions = self.permissions.iter().map(|(id, it)| (id, it.subagent));
+        let questions = self.questions.iter().map(|(id, it)| (id, it.subagent));
+        let over: Vec<_> = permissions
+            .chain(questions)
+            .filter(|(_, subagent)| ends_all || !subagent)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for request in over {
+            self.cancel(&request, output);
+        }
+        // A whole turn went by for these without an echo, so none is coming. Any steered since
+        // have still to be read.
+        let lost = self.steers.drain(..std::mem::take(&mut self.following));
+        let lost = lost.map(|key| AgentEvent::SteerLost { key });
+        output.events.extend(lost);
+        if !self.permissions.is_empty() || !self.questions.is_empty() {
+            self.in_turn = true;
+            self.lent = self.steers.is_empty();
+            self.ended = self.lent.then_some(status);
+            self.following = self.steers.len();
+            return;
+        }
         output.events.push(AgentEvent::TurnCompleted { status });
+        if !self.steers.is_empty() {
+            self.begin(output);
+            self.following = self.steers.len();
+        }
     }
 
     fn status(&self, output: &mut Output) {
@@ -807,8 +971,20 @@ impl Protocol {
         }
         let name = text_of(request, "tool_name");
         let input = request.get("input").cloned().unwrap_or(Value::Null);
+        // A mode the CLI has yet to agree to accepts nothing.
+        let is_full = self.moding.is_empty() && self.permissions() == Some(Permissions::Full);
+        if name != QUESTION && is_full && !needs_person(name, request) {
+            let response = json!({"behavior": "allow", "updatedInput": input});
+            output.writes.push(control_reply(id, response));
+            return;
+        }
+        if !self.in_turn {
+            self.lent = true;
+            self.ended = None;
+        }
         self.begin(output);
-        if name == QUESTION && self.ask(id, &input, output) {
+        let subagent = !text_of(request, "agent_id").is_empty();
+        if name == QUESTION && self.ask(id, &input, subagent, output) {
             return;
         }
         let command = input
@@ -850,6 +1026,7 @@ impl Protocol {
                 suggestions,
                 tool: text_of(request, "tool_use_id").to_owned(),
                 lasting,
+                subagent,
             },
         );
         let options = [
@@ -880,7 +1057,7 @@ impl Protocol {
     }
 
     /// One prompt per question. False when the input holds none that can be shown.
-    fn ask(&mut self, request: &str, input: &Value, output: &mut Output) -> bool {
+    fn ask(&mut self, request: &str, input: &Value, subagent: bool, output: &mut Output) -> bool {
         let Some(questions) = input["questions"]
             .as_array()
             .filter(|list| !list.is_empty())
@@ -939,6 +1116,7 @@ impl Protocol {
                 input: input.clone(),
                 asked,
                 annotations: Map::new(),
+                subagent,
             },
         );
         true

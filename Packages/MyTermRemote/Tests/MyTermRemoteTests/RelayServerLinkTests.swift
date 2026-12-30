@@ -285,9 +285,9 @@ func theCatalogueRequestCrossesTheRelay() async throws {
     await link.startConversations()
     try await eventually { await log.connects == 1 }
 
-    try await link.sendConversation(RelayConversationFrame(kind: 41, payload: Data("{}".utf8)))
+    try await link.sendConversation(RelayConversationFrame(kind: 42, payload: Data("{}".utf8)))
 
-    #expect(try server.streams.first?.requestKinds() == [41])
+    #expect(try server.streams.first?.requestKinds() == [42])
     await link.close()
 }
 

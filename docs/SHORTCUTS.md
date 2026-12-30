@@ -41,6 +41,18 @@ The jump palette searches folder, workspace, terminal and browser names. Press <
 | Previous / next tab in the focused pane | <kbd>⌃⇧Tab</kbd> / <kbd>⌃Tab</kbd> |
 | Select tab 1–9 | <kbd>⌃1</kbd> … <kbd>⌃9</kbd> |
 
+## Conversations
+
+| Action | Shortcut |
+| --- | --- |
+| Send, or queue while the agent is working | <kbd>↩</kbd> |
+| Send into the work under way (steer) | <kbd>⌘↩</kbd> |
+| Paste an image into the message | <kbd>⌘V</kbd> |
+| New line | <kbd>⇧↩</kbd> |
+| Stop the current reply | <kbd>esc</kbd> |
+
+<kbd>esc</kbd> leaves background work running. Use **Stop background work** to end that.
+
 ## Browser
 
 These commands apply only when the focused pane's selected tab is a browser. They do not intercept the same keystrokes while a terminal is selected.

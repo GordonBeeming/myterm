@@ -1,6 +1,7 @@
 //! A deterministic agent with no network and no child process, for tests and screenshots.
 
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::agent::{
     Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, CatalogueEntry, EntryKind,
-    EntrySource, ItemEnd, ItemStart, Listing, Model, PromptAsk, StartOptions,
+    EntrySource, Input, ItemEnd, ItemStart, Listing, Model, PromptAsk, StartOptions, Steer,
 };
 use super::events::{Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status, TurnStatus};
 use super::protocol::{Decision, Failure};
@@ -78,6 +79,7 @@ impl AgentFactory for ScriptedFactory {
             events,
             timing: self.timing,
             resumed,
+            steered: RefCell::default(),
         };
         thread::Builder::new()
             .name("scripted-agent".into())
@@ -89,6 +91,7 @@ impl AgentFactory for ScriptedFactory {
 
 enum Command {
     Send(String),
+    Steer(String, String),
     Answer(String),
     Interrupt,
 }
@@ -110,8 +113,13 @@ impl Agent for Scripted {
         catalogue()
     }
 
-    fn send(&mut self, text: &str) -> Result<(), Failure> {
-        self.command(Command::Send(text.to_owned()))
+    fn send(&mut self, input: Input) -> Result<(), Failure> {
+        self.command(Command::Send(input.text.to_owned()))
+    }
+
+    fn steer(&mut self, key: &str, input: Input) -> Result<Steer, Failure> {
+        self.command(Command::Steer(key.to_owned(), input.text.to_owned()))?;
+        Ok(Steer::Taken)
     }
 
     fn answer(&mut self, _: &str, decision: &Decision) -> Result<(), Failure> {
@@ -151,6 +159,8 @@ struct Turn {
     events: AgentSink,
     timing: Timing,
     resumed: bool,
+    /// What was steered into the turn, which its answer repeats.
+    steered: RefCell<Vec<String>>,
 }
 
 impl Turn {
@@ -158,6 +168,12 @@ impl Turn {
         while let Ok(command) = self.inbox.recv() {
             let text = match command {
                 Command::Send(text) => text,
+                // Too late for the turn it was meant for.
+                Command::Steer(key, text) => {
+                    (self.events)(AgentEvent::TurnStarted);
+                    (self.events)(AgentEvent::Steered { key });
+                    text
+                }
                 // Only a question nobody waited on can be answered between turns.
                 Command::Answer(choice) => {
                     self.note(&choice);
@@ -165,6 +181,7 @@ impl Turn {
                 }
                 _ => continue,
             };
+            self.steered.borrow_mut().clear();
             match self.play(&text) {
                 Ok(status) => (self.events)(AgentEvent::TurnCompleted { status }),
                 Err(Stop::Interrupted) => (self.events)(AgentEvent::TurnCompleted {
@@ -211,6 +228,10 @@ impl Turn {
                 Ok(Command::Answer(answer)) => return Ok(Some(answer)),
                 // The host sends the next message only once the turn has ended.
                 Ok(Command::Send(_)) => {}
+                Ok(Command::Steer(key, text)) => {
+                    self.steered.borrow_mut().push(text);
+                    (self.events)(AgentEvent::Steered { key });
+                }
                 Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => return Err(Stop::Closed),
             }
@@ -373,6 +394,16 @@ impl Turn {
         } else {
             vec!["Done. ".into(), "You said: ".into(), text.to_owned()]
         };
+        let steered = self
+            .steered
+            .borrow()
+            .iter()
+            .map(|text| format!(", then {text}"))
+            .collect::<String>();
+        let pieces = pieces
+            .into_iter()
+            .chain((!steered.is_empty()).then_some(steered))
+            .collect::<Vec<_>>();
         for piece in &pieces {
             self.step()?;
             emit(AgentEvent::ItemDelta {

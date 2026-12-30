@@ -217,6 +217,106 @@ final class ConversationTimelineTests: XCTestCase {
         XCTAssertFalse(done.isStreaming)
     }
 
+    func testAWaitingMessageStaysLastAndLandsWhereTheAgentTookIt() {
+        var timeline = ConversationTimeline()
+        func user(_ id: String) -> ConversationEvent {
+            .userMessage(.init(message: id, text: id, author: ConversationFixture.author, delivery: .queued))
+        }
+        func answer(_ id: String) -> ConversationEvent {
+            .itemStarted(.init(item: id, turn: "t", kind: .text, headline: "Answer"))
+        }
+        var seq = 0
+        func apply(_ event: ConversationEvent) {
+            seq += 1
+            timeline.apply(event, seq: seq)
+        }
+        // Sent to an agent at rest it is on its way straight in, whatever its delivery says.
+        apply(user("m0"))
+        XCTAssertEqual(timeline.settledEntries.map(\.id), ["message:m0"])
+        apply(.messageDelivery(message: "m0", delivery: .delivered))
+        timeline = ConversationTimeline()
+        seq = 0
+        apply(.stateChanged(.init(kind: .working)))
+        apply(.turnStarted(turn: "t"))
+        apply(user("m1"))
+        apply(user("m2"))
+        apply(answer("a1"))
+        XCTAssertEqual(timeline.settledEntries.map(\.id), ["work:t", "answer:a1"])
+        XCTAssertEqual(timeline.waitingMessages.map(\.id), ["m1", "m2"])
+        XCTAssertEqual(timeline.entries.map(\.id), ["work:t", "answer:a1", "message:m1", "message:m2"])
+
+        // Steered and handed back, it is still waiting.
+        apply(.messageDelivery(message: "m1", delivery: .steering))
+        apply(.messageDelivery(message: "m1", delivery: .queued))
+        XCTAssertEqual(timeline.waitingMessages.map(\.id), ["m1", "m2"])
+
+        apply(.messageDelivery(message: "m1", delivery: .steering))
+        apply(.messageDelivery(message: "m1", delivery: .delivered))
+        apply(answer("a2"))
+        XCTAssertEqual(timeline.entries.map(\.id),
+                       ["work:t", "answer:a1", "message:m1", "answer:a2", "message:m2"])
+
+        // Between turns it goes on waiting, and so does one that joins it there.
+        apply(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
+        apply(user("m3"))
+        XCTAssertEqual(timeline.waitingMessages.map(\.id), ["m2", "m3"])
+        apply(.messageDelivery(message: "m3", delivery: .undelivered))
+        timeline.addLocalMessage(id: "m4", text: "m4")
+        XCTAssertEqual(timeline.waitingMessages.map(\.id), ["m2", "m4"])
+        timeline.markLocalMessage(id: "m4", delivery: .undelivered)
+
+        // On its way into the next turn it has its place, which being delivered does not change.
+        apply(.messageDelivery(message: "m2", delivery: .sending))
+        apply(.turnStarted(turn: "t2"))
+        apply(.messageDelivery(message: "m2", delivery: .delivered))
+        XCTAssertEqual(timeline.settledEntries.map(\.id),
+                       ["work:t", "answer:a1", "message:m1", "answer:a2", "message:m3", "message:m2", "work:t2",
+                        "message:m4"])
+        XCTAssertEqual(timeline.waitingMessages, [])
+    }
+
+    func testAMessageSteeredTooLateGoesAboveTheTurnItGets() {
+        var timeline = ConversationTimeline()
+        var seq = 0
+        func apply(_ event: ConversationEvent) {
+            seq += 1
+            timeline.apply(event, seq: seq)
+        }
+        func log(_ id: String, request: String? = nil) {
+            apply(.userMessage(.init(message: id, text: id, author: ConversationFixture.author,
+                                     delivery: .queued, request: request)))
+        }
+        // Written at rest, and logged after another client's message had started a turn.
+        timeline.addLocalMessage(id: "r1", text: "m1")
+        apply(.stateChanged(.init(kind: .working)))
+        apply(.turnStarted(turn: "t1"))
+        apply(.itemStarted(.init(item: "i1", turn: "t1", kind: .tool, headline: "Run")))
+        log("m1", request: "r1")
+        log("m2")
+        XCTAssertEqual(timeline.waitingMessages.map(\.id), ["m1", "m2"])
+        for id in ["m1", "m2"] { apply(.messageDelivery(message: id, delivery: .steering)) }
+        apply(.turnCompleted(.init(turn: "t1", status: .completed)))
+        apply(.turnStarted(turn: "t2"))
+        for id in ["m1", "m2"] { apply(.messageDelivery(message: id, delivery: .delivered)) }
+        XCTAssertEqual(timeline.entries.map(\.id), ["work:t1", "message:m1", "message:m2", "work:t2"])
+    }
+
+    func testBackgroundWorkIsReadAndLeftOutWhenThereIsNone() throws {
+        let json = #"{"kind":"waiting","waitingFor":"message","background":[{"id":"b","kind":"command","title":"Tests","startedAt":1000},{"id":"n","kind":"new","title":""}]}"#
+        let state = try JSONDecoder().decode(ConversationState.self, from: Data(json.utf8))
+        XCTAssertEqual(state.background, [
+            .init(id: "b", kind: .command, title: "Tests", startedAt: 1000), .init(id: "n", kind: .other("new"), title: ""),
+        ])
+        XCTAssertEqual(try JSONDecoder().decode(ConversationState.self, from: JSONEncoder().encode(state)), state)
+        XCTAssertTrue(state.worksInBackground)
+        XCTAssertFalse(state.isInTurn)
+        XCTAssertFalse(state.needsPerson)
+
+        let quiet = try JSONDecoder().decode(ConversationState.self, from: Data(#"{"kind":"idle"}"#.utf8))
+        XCTAssertEqual(quiet, .idle)
+        XCTAssertEqual(String(decoding: try JSONEncoder().encode(quiet), as: UTF8.self), #"{"kind":"idle"}"#)
+    }
+
     func testAPendingSendIsMatchedByItsRequestBeforeItsText() {
         let client = ConversationClientInfo(name: "Tester", kind: .test)
         var timeline = ConversationTimeline(localClient: client)

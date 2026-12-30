@@ -3,11 +3,11 @@
 use base64::Engine;
 use myterm_server::conversation::agent::{
     Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, CatalogueEntry, EntryKind,
-    ItemEnd, ItemStart, Model, PromptAsk, PromptGroup, StartOptions,
+    Input, ItemEnd, ItemStart, Model, PromptAsk, PromptGroup, StartOptions, Steer,
 };
 use myterm_server::conversation::events::{
-    Choice, Delivery, Event, EventBody, ItemKind, ItemStatus, Permissions, PromptKind, Sequenced,
-    Status, TurnStatus,
+    BackgroundKind, BackgroundTask, Choice, Delivery, Event, EventBody, Image, ItemKind,
+    ItemStatus, Permissions, PromptKind, Sequenced, Status, TurnStatus,
 };
 use myterm_server::conversation::protocol::{kind, read_frame, Decision, Failure};
 use myterm_server::conversation::scripted::{ScriptedFactory, Timing};
@@ -539,6 +539,12 @@ fn a_frontend_must_vouch_first_and_its_client_is_the_author() {
     let mut log = phone.subscribe(&conversation);
     let send = json!({"id": "send-1", "conversation": conversation, "text": "hi"});
     phone.ok(kind::SEND, send);
+    // A path here means nothing on the phone, and could name any image on this computer.
+    let path = server.path("shot.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let images = json!([{"name": "Image 1", "path": path}]);
+    let send = json!({"conversation": conversation, "text": "look", "images": images});
+    assert_eq!(phone.error(kind::SEND, send).0, "invalid");
     let message = phone.until(&mut log, |event| event["type"] == "message.user");
     assert_eq!(message["request"], "send-1");
     assert_eq!(
@@ -1114,7 +1120,7 @@ fn a_restart_closes_the_turn_and_sends_nothing_again() {
     // A message the host was handing over when it died.
     let store = Store::open(&server.path("state")).unwrap();
     store
-        .add_message(&conversation, "m-cut", "cut off")
+        .add_message(&conversation, "m-cut", "cut off", &[])
         .unwrap();
     store
         .set_delivery(&conversation, "m-cut", Delivery::Sending)
@@ -1213,7 +1219,8 @@ impl AgentFactory for FlakyFactory {
 }
 
 impl Agent for Flaky {
-    fn send(&mut self, text: &str) -> Result<(), Failure> {
+    fn send(&mut self, input: Input) -> Result<(), Failure> {
+        let text = input.text;
         if text == "refuse" {
             return Err(Failure::internal("No answer in time."));
         }
@@ -2851,7 +2858,8 @@ impl Agent for ListerAgent {
         }
         Ok(())
     }
-    fn send(&mut self, text: &str) -> Result<(), Failure> {
+    fn send(&mut self, input: Input) -> Result<(), Failure> {
+        let text = input.text;
         (self.events)(AgentEvent::TurnStarted);
         if text == "plain" {
             (self.events)(AgentEvent::TurnCompleted {
@@ -2946,7 +2954,16 @@ fn hello_names_what_the_server_can_do() {
         kind::HELLO,
         json!({"protocol": 1, "client": {"name": "Studio Mac", "kind": "mac"}}),
     );
-    assert_eq!(reply.1["features"], json!(["catalogue", "promptGroups"]));
+    assert_eq!(
+        reply.1["features"],
+        json!([
+            "catalogue",
+            "images",
+            "promptGroups",
+            "steer",
+            "stopBackground"
+        ])
+    );
 }
 
 #[test]
@@ -3457,4 +3474,584 @@ fn a_replaced_agent_is_asked_what_it_lists() {
     assert_eq!(listed.starts.load(Ordering::SeqCst), 3);
     client.ok(kind::CATALOGUE, asked);
     assert_eq!(listed.refreshes.lock().unwrap().len(), 2);
+}
+
+fn steered_send(client: &mut Client, conversation: &str, text: &str) -> String {
+    client.ok(
+        kind::SEND,
+        json!({"conversation": conversation, "text": text, "steer": true}),
+    )["messageId"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn went_through(log: &[Value], message: &str) -> Vec<String> {
+    of_type(log, "message.delivery")
+        .into_iter()
+        .filter(|event| event["message"] == message)
+        .map(|event| event["delivery"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_steered_message_joins_the_turn_with_everything_queued_ahead_of_it() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "slow");
+    client.until(&mut log, |event| event["type"] == "turn.started");
+    let first = client.send(&conversation, "first");
+    let second = steered_send(&mut client, &conversation, "second");
+    turns_completed(&mut client, &mut log, 1);
+    client.until(&mut log, your_move);
+    for message in [&first, &second] {
+        assert_eq!(went_through(&log, message), ["steering", "delivered"]);
+    }
+    thread::sleep(Duration::from_millis(100));
+    let whole = server.client("Phone", "iphone").subscribe(&conversation);
+    assert_eq!(of_type(&whole, "turn.completed").len(), 1);
+    assert!(whole.iter().any(|line| line["event"]
+        .to_string()
+        .contains("You said: slow, then first, then second")));
+    contiguous(&whole);
+}
+
+#[test]
+fn steering_a_queued_message_leaves_those_behind_it_queued() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "slow");
+    client.until(&mut log, |event| event["type"] == "turn.started");
+    let sent: Vec<_> = ["one", "two", "three"]
+        .iter()
+        .map(|text| client.send(&conversation, text))
+        .collect();
+    let steer = json!({"conversation": conversation, "message": sent[1]});
+    client.ok(kind::STEER, steer.clone());
+    turns_completed(&mut client, &mut log, 2);
+    assert_eq!(went_through(&log, &sent[0]), ["steering", "delivered"]);
+    assert_eq!(went_through(&log, &sent[1]), ["steering", "delivered"]);
+    assert_eq!(went_through(&log, &sent[2]), ["sending", "delivered"]);
+    // Long gone from the queue: asking again changes nothing.
+    client.ok(kind::STEER, steer);
+}
+
+#[test]
+fn steering_with_nothing_running_is_an_ordinary_send() {
+    let server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    let message = steered_send(&mut client, &conversation, "hello");
+    client.until(&mut log, your_move);
+    assert_eq!(went_through(&log, &message), ["sending", "delivered"]);
+}
+
+/// An agent that does only what the test tells it to.
+struct Puppet {
+    steer: Steer,
+    sink: Arc<Mutex<Option<AgentSink>>>,
+    heard: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<Image>>>,
+}
+
+struct PuppetAgent {
+    steer: Steer,
+    sink: Arc<Mutex<Option<AgentSink>>>,
+    heard: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<Image>>>,
+}
+
+impl Puppet {
+    fn say(sink: &Mutex<Option<AgentSink>>, event: AgentEvent) {
+        let sink = sink.lock().unwrap().clone().unwrap();
+        sink(event);
+    }
+}
+
+impl AgentFactory for Puppet {
+    fn name(&self) -> &'static str {
+        "puppet"
+    }
+    fn info(&self) -> AgentInfo {
+        AgentInfo {
+            agent: "puppet".into(),
+            available: true,
+            version: None,
+            problem: None,
+        }
+    }
+    fn models(&self) -> Vec<Model> {
+        Vec::new()
+    }
+    fn reasonings(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn start(&self, _: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
+        *self.sink.lock().unwrap() = Some(events);
+        Ok(Box::new(PuppetAgent {
+            steer: self.steer,
+            sink: Arc::clone(&self.sink),
+            heard: Arc::clone(&self.heard),
+            seen: Arc::clone(&self.seen),
+        }))
+    }
+}
+
+impl Agent for PuppetAgent {
+    fn send(&mut self, input: Input) -> Result<(), Failure> {
+        let text = input.text;
+        self.heard.lock().unwrap().push(format!("send {text}"));
+        self.seen.lock().unwrap().extend(input.images.to_vec());
+        Puppet::say(&self.sink, AgentEvent::TurnStarted);
+        Ok(())
+    }
+    fn steer(&mut self, _: &str, input: Input) -> Result<Steer, Failure> {
+        self.heard
+            .lock()
+            .unwrap()
+            .push(format!("steer {}", input.text));
+        self.seen.lock().unwrap().extend(input.images.to_vec());
+        Ok(self.steer)
+    }
+    fn answer(&mut self, _: &str, _: &Decision) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn interrupt(&mut self) -> Result<(), Failure> {
+        self.heard.lock().unwrap().push("interrupt".into());
+        Ok(())
+    }
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        self.heard.lock().unwrap().push("stop background".into());
+        Ok(())
+    }
+    fn set_model(&mut self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn set_reasoning(&mut self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn set_permissions(&mut self, _: Permissions) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+/// A puppet in a turn, with a message steered at it and another queued behind.
+struct Steering {
+    server: Server,
+    client: Client,
+    conversation: String,
+    log: Vec<Value>,
+    steered: String,
+    sink: Arc<Mutex<Option<AgentSink>>>,
+    heard: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<Image>>>,
+}
+
+impl Steering {
+    fn new(steer: Steer) -> Self {
+        Self::with(steer, |_| {})
+    }
+
+    fn with(steer: Steer, configure: impl FnOnce(&mut Config)) -> Self {
+        let puppet = Puppet {
+            steer,
+            sink: Arc::default(),
+            heard: Arc::default(),
+            seen: Arc::default(),
+        };
+        let (sink, heard) = (Arc::clone(&puppet.sink), Arc::clone(&puppet.heard));
+        let seen = Arc::clone(&puppet.seen);
+        let server = Server::with(|config| {
+            config.agents.push(Arc::new(puppet));
+            configure(config);
+        });
+        let mut client = server.client("Studio Mac", "mac");
+        let folder = server.project();
+        let created = client.ok(
+            kind::CREATE,
+            json!({"agent": "puppet", "baseFolder": folder, "folder": folder}),
+        );
+        let conversation: String = created["summary"]["id"].as_str().unwrap().into();
+        let mut log = client.subscribe(&conversation);
+        client.send(&conversation, "go");
+        client.until(&mut log, |event| event["type"] == "turn.started");
+        let steered = steered_send(&mut client, &conversation, "now");
+        client.send(&conversation, "behind");
+        Self {
+            server,
+            client,
+            conversation,
+            log,
+            steered,
+            sink,
+            heard,
+            seen,
+        }
+    }
+
+    fn say(&self, event: AgentEvent) {
+        Puppet::say(&self.sink, event);
+    }
+
+    fn end_turn(&mut self, count: usize) {
+        self.say(AgentEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+        });
+        turns_completed(&mut self.client, &mut self.log, count);
+    }
+
+    /// What the agent has been told, once it is as much as `count` and has settled.
+    fn heard(&self, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.heard.lock().unwrap().len() < count && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(100));
+        self.heard.lock().unwrap().clone()
+    }
+}
+
+fn background(titles: &[&str]) -> AgentEvent {
+    let task = |title: &&str| BackgroundTask {
+        id: (*title).into(),
+        kind: BackgroundKind::Command,
+        title: (*title).into(),
+        started_at: Some(1),
+    };
+    AgentEvent::Background(titles.iter().map(task).collect())
+}
+
+/// The titles a state change says are in the background, or none for another event.
+fn in_background(event: &Value) -> Option<Vec<&str>> {
+    (event["type"] == "state.changed").then(|| {
+        let tasks = event["state"]["background"].as_array();
+        let titles = tasks.into_iter().flatten();
+        titles.filter_map(|task| task["title"].as_str()).collect()
+    })
+}
+
+/// Both messages behind the first have gone through and the turn is over, with work left running.
+fn left_running(configure: impl FnOnce(&mut Config)) -> Steering {
+    let mut test = Steering::with(Steer::Refused, configure);
+    test.say(background(&["suite"]));
+    for turn in 1..=3 {
+        test.end_turn(turn);
+        test.heard(4.min(turn + 2));
+    }
+    test
+}
+
+#[test]
+fn stopping_is_for_the_turn_or_for_the_background_work_as_asked() {
+    let mut test = left_running(|_| {});
+    let conversation = test.conversation.clone();
+    let mut stop = |background: bool| {
+        let request = json!({"conversation": conversation, "background": background});
+        test.client.ok(kind::INTERRUPT, request);
+        test.heard.lock().unwrap().last().cloned().unwrap()
+    };
+    // A stop that reaches a turn already over must not end the work it left.
+    assert!(stop(false).starts_with("send"));
+    assert_eq!(stop(true), "stop background");
+
+    // Nor may a stop for that work reach a turn begun since.
+    test.heard.lock().unwrap().clear();
+    test.say(AgentEvent::TurnStarted);
+    let event = |event: &Value| event["type"] == "turn.started" && event["turn"].is_string();
+    test.client.until(&mut test.log, event);
+    let request = json!({"conversation": conversation, "background": true});
+    let (kind, _) = test.client.request(kind::INTERRUPT, request);
+    assert_eq!(kind, kind::ERROR);
+    assert!(test.heard.lock().unwrap().is_empty());
+}
+
+#[test]
+fn work_in_the_background_shows_and_keeps_its_agent_until_it_ends() {
+    let mut test = left_running(|config| config.idle_timeout = Duration::from_millis(100));
+    thread::sleep(Duration::from_millis(400));
+    let list = test.client.ok(kind::LIST, json!({}));
+    let state = &list["conversations"][0]["state"];
+    assert_eq!(state["kind"], "waiting");
+    assert_eq!(state["waitingFor"], "message");
+    assert_eq!(state["background"][0]["title"], "suite");
+    assert_eq!(state["background"][0]["kind"], "command");
+
+    test.say(background(&[]));
+    let ended = test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles.is_empty()) && your_move(event)
+    });
+    assert!(ended["state"].get("background").is_none());
+}
+
+#[test]
+fn a_command_that_outlives_its_turn_ends_as_it_really_did() {
+    let mut test = left_running(|_| {});
+    test.client.send(&test.conversation, "more");
+    test.heard(5);
+    let start = |key: &str| {
+        AgentEvent::ItemStarted(ItemStart {
+            key: key.into(),
+            kind: ItemKind::Tool,
+            headline: key.into(),
+            tool: Some("shell".into()),
+            parent: None,
+            shell: false,
+            input: None,
+        })
+    };
+    for key in ["suite", "server", "lost"] {
+        test.say(start(key));
+    }
+    test.say(background(&["suite", "server"]));
+    test.end_turn(4);
+    let ended = |log: &[Value]| {
+        let items = of_type(log, "item.completed");
+        items
+            .iter()
+            .map(|item| (item["headline"].to_string(), item["status"].to_string()))
+            .collect::<Vec<_>>()
+    };
+    let is = |name: &str, status: &str| (format!("{name:?}"), format!("{status:?}"));
+    assert_eq!(ended(&test.log), [is("lost", "error")]);
+
+    // Its end is no sign that the agent has the message sent since.
+    let sent = steered_send(&mut test.client, &test.conversation, "next");
+    test.heard(6);
+    test.say(AgentEvent::ItemCompleted(ItemEnd {
+        key: "suite".into(),
+        status: ItemStatus::Ok,
+        headline: "suite".into(),
+        input: None,
+        output: None,
+        text: None,
+    }));
+    test.say(background(&["server"]));
+    // Said again after it left the list, it is nothing the host knows.
+    test.say(AgentEvent::ItemCompleted(ItemEnd {
+        key: "suite".into(),
+        status: ItemStatus::Ok,
+        headline: "suite".into(),
+        input: None,
+        output: None,
+        text: None,
+    }));
+    test.say(AgentEvent::Exited);
+    test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles.is_empty()) && your_move(event)
+    });
+    assert_eq!(
+        ended(&test.log),
+        [
+            is("lost", "error"),
+            is("suite", "ok"),
+            is("server", "error")
+        ]
+    );
+    assert_eq!(went_through(&test.log, &sent), ["sending", "uncertain"]);
+}
+
+#[test]
+fn background_work_goes_with_its_agent() {
+    let mut test = left_running(|_| {});
+    test.say(AgentEvent::Exited);
+    test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles.is_empty()) && your_move(event)
+    });
+}
+
+#[test]
+fn background_work_is_not_evicted_to_make_room() {
+    let mut test = left_running(|config| config.max_live_agents = 1);
+    let folder = test.server.project();
+    let another = json!({"agent": "scripted", "baseFolder": folder, "folder": folder});
+    thread::sleep(Duration::from_millis(100));
+    let refused = test.client.error(kind::CREATE, another.clone());
+    assert_eq!(refused.0, "busy");
+    test.say(background(&[]));
+    test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles.is_empty()) && your_move(event)
+    });
+    // The state goes out just before the agent is noted as one that can make room.
+    thread::sleep(Duration::from_millis(100));
+    let created = test.client.ok(kind::CREATE, another);
+    let other = created["summary"]["id"].as_str().unwrap();
+    let mut log = test.client.subscribe(other);
+    test.client.send(other, "hello");
+    test.client.until(&mut log, your_move);
+}
+
+#[test]
+fn a_new_build_waits_for_background_work() {
+    let test = left_running(|config| {
+        config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
+        config.retire_interval = Duration::from_millis(100);
+        config.build_line = Some(b"/old 1 1\n".to_vec());
+    });
+    std::fs::write(test.server.path("conversations.build"), b"/new 2 2\n").unwrap();
+    let running = || {
+        thread::sleep(Duration::from_millis(400));
+        !test.server.thread.as_ref().unwrap().is_finished()
+    };
+    assert!(running());
+    test.say(background(&[]));
+    assert!(!running());
+}
+
+#[test]
+fn background_work_a_crash_cut_off_is_not_shown_as_running() {
+    let mut test = left_running(|_| {});
+    test.server.halt();
+    let store = Store::open(&test.server.path("state")).unwrap();
+    let mut record = store.records().unwrap().remove(0);
+    record.summary.state.background = vec![BackgroundTask {
+        id: "suite".into(),
+        kind: BackgroundKind::Command,
+        title: "suite".into(),
+        started_at: None,
+    }];
+    store.save(&record).unwrap();
+    drop(store);
+    test.server.run(|_| {});
+    let mut client = test.server.client("Studio Mac", "mac");
+    let log = client.subscribe(&test.conversation);
+    let last = of_type(&log, "state.changed").pop().unwrap();
+    assert!(last["state"].get("background").is_none());
+    assert!(!of_type(&log, "error").is_empty());
+}
+
+#[test]
+fn nothing_queued_cuts_in_before_the_turn_a_late_steer_gets() {
+    let mut test = Steering::new(Steer::Taken);
+    test.end_turn(1);
+    assert_eq!(test.heard(2), ["send go", "steer now"]);
+    test.say(AgentEvent::TurnStarted);
+    test.say(AgentEvent::Steered {
+        key: test.steered.clone(),
+    });
+    test.end_turn(2);
+    assert_eq!(test.heard(3), ["send go", "steer now", "send behind"]);
+    assert_eq!(
+        went_through(&test.log, &test.steered),
+        ["steering", "delivered"]
+    );
+}
+
+#[test]
+fn a_message_the_turn_would_not_take_is_sent_after_it() {
+    let mut test = Steering::new(Steer::Refused);
+    test.end_turn(1);
+    assert_eq!(test.heard(3), ["send go", "steer now", "send now"]);
+    test.end_turn(2);
+    assert_eq!(test.heard(4).last().unwrap(), "send behind");
+    let log = test
+        .server
+        .client("Phone", "iphone")
+        .subscribe(&test.conversation);
+    assert_eq!(
+        went_through(&log, &test.steered),
+        ["steering", "queued", "sending", "delivered"]
+    );
+}
+
+#[test]
+fn a_steered_message_is_uncertain_once_its_agent_dies() {
+    let mut test = Steering::new(Steer::Taken);
+    test.say(AgentEvent::Exited);
+    let steered = test.steered.clone();
+    let event = test.client.until(&mut test.log, |event| {
+        event["message"] == steered
+            && event["delivery"] != "steering"
+            && event["type"] == "message.delivery"
+    });
+    assert_eq!(event["delivery"], "uncertain");
+}
+
+#[test]
+fn an_agent_too_slow_to_answer_is_not_handed_the_rest_of_the_queue() {
+    let mut test = Steering::new(Steer::Unanswered);
+    let last = steered_send(&mut test.client, &test.conversation, "last");
+    assert_eq!(test.heard(3), ["send go", "steer now", "steer behind"]);
+    let log = test
+        .server
+        .client("Phone", "iphone")
+        .subscribe(&test.conversation);
+    assert_eq!(went_through(&log, &test.steered), ["steering"]);
+    assert!(went_through(&log, &last).is_empty());
+}
+
+#[test]
+fn a_repeated_send_does_not_steer_what_was_refused_into_a_later_turn() {
+    let mut test = Steering::new(Steer::Refused);
+    let send = json!({
+        "id": "again", "conversation": test.conversation, "text": "again", "steer": true,
+    });
+    let answered = |client: &mut Client| {
+        client.write(kind::SEND, &send);
+        client.reply("again").1["result"]["messageId"].clone()
+    };
+    let first = answered(&mut test.client);
+    let tried = ["send go", "steer now", "steer now"];
+    assert_eq!(test.heard(3), tried);
+    assert_eq!(answered(&mut test.client), first);
+    assert_eq!(test.heard(3), tried);
+}
+
+#[test]
+fn images_reach_the_agent_whether_queued_or_steered_and_stay_in_the_log() {
+    let mut test = Steering::new(Steer::Taken);
+    let path = test.server.path("shot.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let image = |name: &str| json!({"name": name, "path": path});
+    let send = |images: Value| json!({"conversation": test.conversation, "text": "See [Image 1]", "images": images});
+    let mut steered = send(json!([image("Image 1"), image("Image 2")]));
+    steered["steer"] = true.into();
+    let queued = send(json!([image("Image 3")]));
+    let bad = send(json!([{"name": "Image 1", "path": "/nowhere/shot.png"}]));
+    test.client.ok(kind::SEND, steered);
+    test.client.ok(kind::SEND, queued);
+    assert_eq!(test.client.error(kind::SEND, bad).0, "invalid");
+
+    test.heard(4);
+    let names = |test: &Steering| {
+        let seen = test.seen.lock().unwrap();
+        seen.iter()
+            .map(|image| image.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&test), ["Image 1", "Image 2"]);
+    for key in [test.steered.clone()] {
+        test.say(AgentEvent::Steered { key });
+    }
+    let steering: Vec<_> = of_type(
+        &test
+            .server
+            .client("Phone", "iphone")
+            .subscribe(&test.conversation),
+        "message.delivery",
+    )
+    .into_iter()
+    .filter(|event| event["delivery"] == "steering")
+    .map(|event| event["message"].as_str().unwrap().to_owned())
+    .collect();
+    for key in steering {
+        test.say(AgentEvent::Steered { key });
+    }
+    test.end_turn(1);
+    test.heard(5);
+    assert_eq!(names(&test), ["Image 1", "Image 2", "Image 3"]);
+
+    let log = test
+        .server
+        .client("Phone", "iphone")
+        .subscribe(&test.conversation);
+    let shown: Vec<_> = of_type(&log, "message.user")
+        .into_iter()
+        .filter_map(|event| event["images"].as_array().map(Vec::len))
+        .collect();
+    assert_eq!(shown, [2, 1]);
 }

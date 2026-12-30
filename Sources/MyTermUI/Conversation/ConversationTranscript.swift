@@ -12,7 +12,7 @@ struct ConversationTranscript: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         LazyVStack(spacing: Theme.Spacing.lg) {
-                            ForEach(model.entries) { entry in
+                            ForEach(model.transcript) { entry in
                                 ConversationEntryView(model: model, entry: entry)
                             }
                         }
@@ -109,6 +109,7 @@ private struct ConversationMessageView: View {
                     .conversationFont(ConversationMetrics.caption)
                     .foregroundStyle(Theme.textTertiary)
             }
+            if !message.images.isEmpty { ConversationMessageImages(model: model, images: message.images) }
             ConversationSelectableText(text: ConversationAttributedText(scale: scale).plain(message.text),
                                        source: .message(message.text), hugs: true)
                 .padding(.horizontal, Theme.Spacing.lg)
@@ -126,8 +127,12 @@ private struct ConversationMessageView: View {
                 Text(label)
                     .conversationFont(ConversationMetrics.caption)
                     .foregroundStyle(failed ? Theme.danger : Theme.textTertiary)
-                if failed {
-                    Button("Send again…") { model.reuse(message.text) }
+                if failed, model.imageFiles == nil, !message.images.isEmpty {
+                    Text("Its images can only be sent again from the Mac.")
+                        .conversationFont(ConversationMetrics.caption)
+                        .foregroundStyle(Theme.textTertiary)
+                } else if failed {
+                    Button("Send again…") { model.reuse(message) }
                         .buttonStyle(ConversationButtonStyle())
                         .accessibilityHint("Puts the message back in the composer")
                 }

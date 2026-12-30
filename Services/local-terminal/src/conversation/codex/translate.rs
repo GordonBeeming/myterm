@@ -3,17 +3,23 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::skills;
 
 use crate::conversation::agent::{
     AgentEvent, Catalogue, CatalogueState, ItemEnd, ItemStart, PromptAsk, PromptGroup,
 };
-use crate::conversation::events::{Choice, ItemKind, ItemStatus, PromptKind, Status, TurnStatus};
+use crate::conversation::events::{
+    BackgroundKind, BackgroundTask, Choice, ItemKind, ItemStatus, PromptKind, Status, TurnStatus,
+};
 use crate::conversation::protocol::{Decision, Failure};
-use crate::conversation::util::prefix;
+use crate::conversation::util::{now_ms, prefix};
 
 const SKILLS: &str = "skills-";
+const TERMINALS: &str = "terminals-";
+const TERMINAL_ASKS: usize = 3;
+pub const RETRY: Duration = Duration::from_secs(30);
 const OPTION_LIMIT: usize = 64;
 const OPTION_BYTES: usize = 32 * 1024;
 const COMMAND_HEADLINE: usize = 80;
@@ -25,6 +31,8 @@ pub struct Output {
     pub replies: Vec<Value>,
     /// A skill list still to have its files read, away from this thread.
     pub skills: Option<(u64, Catalogue)>,
+    /// To be written after `RETRY`.
+    pub later: Option<Value>,
 }
 
 pub struct Answered {
@@ -89,6 +97,21 @@ pub struct Translator {
     efforts: HashMap<String, Vec<String>>,
     /// Progress notes still open, whose words are not part of the answer.
     notes: HashSet<String>,
+    /// Messages steered into the turn that it has not taken up yet.
+    steers: Vec<String>,
+    /// Commands that have not finished, oldest first.
+    commands: Vec<BackgroundTask>,
+    /// Those of `commands` that have outlived the turn that started them.
+    outlived: HashSet<String>,
+    /// The commands each question about what is still running was asked for, and how many times.
+    asked: HashMap<String, (HashSet<String>, usize)>,
+    asks: u64,
+    /// The other threads that are working. Only those in `helpers` are this conversation's.
+    threads: Vec<BackgroundTask>,
+    helpers: HashMap<String, String>,
+    /// The turn each other thread is in.
+    turns: HashMap<String, String>,
+    background: Vec<BackgroundTask>,
     /// Where the conversation works, once its skills have been asked for.
     folder: PathBuf,
     catalogue: Catalogue,
@@ -120,6 +143,15 @@ impl Translator {
             error_reported: false,
             efforts,
             notes: HashSet::new(),
+            steers: Vec::new(),
+            commands: Vec::new(),
+            outlived: HashSet::new(),
+            asked: HashMap::new(),
+            asks: 0,
+            threads: Vec::new(),
+            helpers: HashMap::new(),
+            turns: HashMap::new(),
+            background: Vec::new(),
             folder: PathBuf::new(),
             catalogue: Catalogue::loading(),
             listing: 0,
@@ -135,6 +167,17 @@ impl Translator {
             self.effort = text(&answer["reasoningEffort"]);
         }
         self.status()
+    }
+
+    /// The turn a message can be steered into, which from here on is expected to take it up.
+    pub fn steering(&mut self, key: &str) -> Option<String> {
+        let turn = self.turn.clone()?;
+        self.steers.push(key.to_owned());
+        Some(turn)
+    }
+
+    pub fn not_steered(&mut self, key: &str) {
+        self.steers.retain(|steer| steer != key);
     }
 
     /// The request for this folder's skills. Its answer is told apart by its id.
@@ -242,6 +285,9 @@ impl Translator {
                     }
                 }
             }
+            (None, Some(Value::String(id))) if id.starts_with(TERMINALS) => {
+                self.terminals(id, message, &mut output);
+            }
             (None, _) => self.response(&message["result"], &mut output),
         }
         output
@@ -262,6 +308,8 @@ impl Translator {
         // Subagents have threads of their own, whose turns are not this conversation's.
         if let (Some(ours), Some(theirs)) = (&self.thread, params["threadId"].as_str()) {
             if ours != theirs {
+                let theirs = theirs.to_owned();
+                self.other_thread(&theirs, method, params, &mut output.events);
                 return;
             }
         }
@@ -276,7 +324,18 @@ impl Translator {
                 self.error_reported = false;
                 events.push(AgentEvent::TurnStarted);
             }
-            "turn/completed" => self.completed(&params["turn"], events),
+            "turn/completed" => {
+                let ask = self.outlive(events);
+                self.completed(&params["turn"], events);
+                output.replies.extend(ask);
+            }
+            "item/started" if params["item"]["type"] == "userMessage" => {
+                let client = params["item"]["clientId"].as_str();
+                if let Some(index) = self.steers.iter().position(|key| Some(&**key) == client) {
+                    let key = self.steers.remove(index);
+                    events.push(AgentEvent::Steered { key });
+                }
+            }
             "item/started" => self.item_started(&params["item"], events),
             "item/completed" => self.item_completed(&params["item"], events),
             "item/agentMessage/delta" => {
@@ -337,6 +396,168 @@ impl Translator {
         }
     }
 
+    /// A command still going when its turn ends counts as running until Codex says otherwise, so
+    /// that nothing takes the agent for idle in between.
+    fn outlive(&mut self, events: &mut Vec<AgentEvent>) -> Option<Value> {
+        if self.commands.is_empty() {
+            return None;
+        }
+        self.outlived = self.commands.iter().map(|task| task.id.clone()).collect();
+        self.tell_background(events);
+        Some(self.ask_terminals(self.outlived.clone(), 1))
+    }
+
+    /// The requests that end what runs in the background, and then ask what is left: a command
+    /// that is stopped may end without a word.
+    pub fn stop_background(&mut self) -> Vec<Value> {
+        let mut requests = Vec::new();
+        let mut ask = |method: &str, params: Value| {
+            requests.push(json!({"method": method, "params": params}));
+        };
+        for task in &self.background {
+            if let Some(turn) = self.turns.get(&task.id) {
+                ask(
+                    "turn/interrupt",
+                    json!({"threadId": task.id, "turnId": turn}),
+                );
+            }
+            if self.helpers.contains_key(&task.id) {
+                ask(
+                    "thread/backgroundTerminals/clean",
+                    json!({"threadId": task.id}),
+                );
+            }
+        }
+        if !self.outlived.is_empty() {
+            ask(
+                "thread/backgroundTerminals/clean",
+                json!({"threadId": self.thread}),
+            );
+            requests.push(self.ask_terminals(self.outlived.clone(), 1));
+        }
+        requests
+    }
+
+    fn ask_terminals(&mut self, commands: HashSet<String>, tries: usize) -> Value {
+        self.asks += 1;
+        let id = format!("{TERMINALS}{}", self.asks);
+        self.asked.insert(id.clone(), (commands, tries));
+        json!({
+            "id": id,
+            "method": "thread/backgroundTerminals/list",
+            "params": {"threadId": self.thread},
+        })
+    }
+
+    /// Anything asked about and not listed has gone, as after a stop. A Codex that cannot list
+    /// them has none. One that only failed to is asked again, and until it answers they stay.
+    fn terminals(&mut self, id: &str, answer: &Value, output: &mut Output) {
+        let Some((asked, tries)) = self.asked.remove(id) else {
+            return;
+        };
+        let error = &answer["error"];
+        // The method is not there, or not in this shape.
+        let is_unsupported = matches!(error["code"].as_i64(), Some(-32602..=-32600));
+        if error.is_object() && !is_unsupported {
+            // Nothing need ever be said of a command that was stopped, so this has to go on until
+            // there is an answer or no command left to ask about.
+            if asked.is_disjoint(&self.outlived) {
+                return;
+            }
+            let ask = self.ask_terminals(asked, tries + 1);
+            if tries < TERMINAL_ASKS {
+                output.replies.push(ask);
+            } else {
+                output.later = Some(ask);
+            }
+            return;
+        }
+        let listed: HashSet<_> = answer["result"]["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|terminal| terminal["itemId"].as_str())
+            .collect();
+        let gone = |id: &String| asked.contains(id) && !listed.contains(id.as_str());
+        self.commands.retain(|command| !gone(&command.id));
+        self.outlived.retain(|id| !gone(id));
+        self.tell_background(&mut output.events);
+        // A command that is stopped later may end without a word too. A newer question covers
+        // everything this one did.
+        let is_newest = id == format!("{TERMINALS}{}", self.asks);
+        if is_newest && !self.outlived.is_empty() {
+            output.later = Some(self.ask_terminals(self.outlived.clone(), 1));
+        }
+    }
+
+    /// Learns which threads are this conversation's helpers, and what to call them.
+    fn helper(&mut self, item: &Value, events: &mut Vec<AgentEvent>) {
+        match item["type"].as_str() {
+            Some("subAgentActivity") => {
+                if let Some(thread) = text(&item["agentThreadId"]) {
+                    let path = item["agentPath"].as_str().unwrap_or_default();
+                    self.helpers.insert(thread, file_name(path).to_owned());
+                }
+            }
+            Some("collabAgentToolCall") => {
+                let prompt = item["prompt"].as_str().unwrap_or_default();
+                let title = prompt.lines().next().unwrap_or_default();
+                for thread in item["receiverThreadIds"].as_array().into_iter().flatten() {
+                    if let Some(thread) = text(thread) {
+                        self.helpers.entry(thread).or_insert_with(|| title.into());
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.tell_background(events);
+    }
+
+    fn other_thread(
+        &mut self,
+        thread: &str,
+        method: &str,
+        params: &Value,
+        events: &mut Vec<AgentEvent>,
+    ) {
+        let works = match method {
+            "turn/started" => true,
+            "turn/completed" | "thread/closed" => false,
+            "thread/status/changed" => params["status"]["type"] == "active",
+            _ => return,
+        };
+        if let (true, Some(turn)) = (works, text(&params["turn"]["id"])) {
+            self.turns.insert(thread.to_owned(), turn);
+        } else if !works {
+            self.turns.remove(thread);
+        }
+        let known = self.threads.iter().any(|task| task.id == thread);
+        if works && !known {
+            self.threads
+                .push(task(thread, BackgroundKind::Agent, String::new()));
+        } else if !works {
+            self.threads.retain(|task| task.id != thread);
+        }
+        self.tell_background(events);
+    }
+
+    fn tell_background(&mut self, events: &mut Vec<AgentEvent>) {
+        let helpers = self.threads.iter().filter_map(|task| {
+            let title = self.helpers.get(&task.id)?.clone();
+            Some(BackgroundTask {
+                title,
+                ..task.clone()
+            })
+        });
+        let commands = self.commands.iter();
+        let commands = commands.filter(|command| self.outlived.contains(&command.id));
+        let background: Vec<_> = commands.cloned().chain(helpers).collect();
+        if background != self.background {
+            self.background.clone_from(&background);
+            events.push(AgentEvent::Background(background));
+        }
+    }
+
     fn error(&mut self, error: &Value, events: &mut Vec<AgentEvent>) {
         let code = text(&error["codexErrorInfo"]);
         let message = if code.as_deref() == Some("unauthorized") {
@@ -374,6 +595,8 @@ impl Translator {
         self.batches.retain(|request, _| open.contains(request));
         self.changes.clear();
         self.turn = None;
+        let lost = self.steers.drain(..);
+        events.extend(lost.map(|key| AgentEvent::SteerLost { key }));
         events.push(AgentEvent::TurnCompleted { status });
     }
 
@@ -498,6 +721,13 @@ impl Translator {
         let Some(key) = text(&item["id"]) else {
             return;
         };
+        self.helper(item, events);
+        if item["type"] == "commandExecution" {
+            let command = unwrap_shell(item["command"].as_str().unwrap_or_default());
+            let title = command.lines().next().unwrap_or_default().to_owned();
+            self.commands
+                .push(task(&key, BackgroundKind::Command, title));
+        }
         let Some(described) = describe(item, false) else {
             return;
         };
@@ -522,6 +752,9 @@ impl Translator {
         let Some(key) = text(&item["id"]) else {
             return;
         };
+        self.helper(item, events);
+        self.commands.retain(|command| command.id != key);
+        let outlived = self.outlived.remove(&key);
         let Some(described) = describe(item, true) else {
             return;
         };
@@ -536,6 +769,10 @@ impl Translator {
             text: described.text,
         }));
         self.asides(&key, item, events);
+        // After how it ended, which the host would otherwise take as never coming.
+        if outlived {
+            self.tell_background(events);
+        }
     }
 
     /// The questions a message asks without stopping for the answers. Several make one card.
@@ -1243,9 +1480,193 @@ fn describe(item: &Value, done: bool) -> Option<Described> {
     Some(described)
 }
 
+fn task(id: &str, kind: BackgroundKind, title: String) -> BackgroundTask {
+    BackgroundTask {
+        id: id.to_owned(),
+        kind,
+        title,
+        started_at: Some(now_ms()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::unwrap_shell;
+    use super::*;
+
+    fn translator() -> Translator {
+        let mut translator = Translator::new(None, None, HashMap::new());
+        translator.opened("ours", &json!({}));
+        translator
+    }
+
+    fn tell(translator: &mut Translator, method: &str, params: Value) -> Output {
+        translator.message(&json!({"method": method, "params": params}))
+    }
+
+    /// The titles of each snapshot sent.
+    fn background(output: &Output) -> Vec<Vec<&str>> {
+        let snapshots = output.events.iter().filter_map(|event| match event {
+            AgentEvent::Background(tasks) => Some(tasks),
+            _ => None,
+        });
+        snapshots
+            .map(|tasks| tasks.iter().map(|task| task.title.as_str()).collect())
+            .collect()
+    }
+
+    fn command(translator: &mut Translator, what: &str, id: &str) -> Output {
+        let item = json!({"type": "commandExecution", "id": id, "command": format!("sleep {id}")});
+        let method = format!("item/{what}");
+        tell(
+            translator,
+            &method,
+            json!({"threadId": "ours", "item": item}),
+        )
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_turn_is_in_the_background_until_it_ends() {
+        let mut translator = translator();
+        for id in ["1", "2", "3"] {
+            assert!(background(&command(&mut translator, "started", id)).is_empty());
+        }
+        assert!(background(&command(&mut translator, "completed", "1")).is_empty());
+        let end = json!({"threadId": "ours", "turn": {"status": "completed"}});
+        let ended = tell(&mut translator, "turn/completed", end);
+        assert_eq!(background(&ended), [["sleep 2", "sleep 3"]]);
+        // Said first, so that the host never sees the agent with nothing to do.
+        assert!(matches!(ended.events[0], AgentEvent::Background(_)));
+        let ask = &ended.replies[0];
+        assert_eq!(ask["method"], "thread/backgroundTerminals/list");
+        assert_eq!(ask["params"]["threadId"], "ours");
+
+        // One started since was not asked about.
+        command(&mut translator, "started", "4");
+        let answer = json!({"id": ask["id"], "result": {"data": [{"itemId": "2"}]}});
+        let listed = translator.message(&answer);
+        assert_eq!(background(&listed), [["sleep 2"]]);
+        let none: [&str; 0] = [];
+        let done = command(&mut translator, "completed", "2");
+        assert_eq!(background(&done), [none]);
+        let answer = json!({"id": listed.later.unwrap()["id"], "result": {"data": []}});
+        assert!(translator.message(&answer).later.is_none());
+    }
+
+    #[test]
+    fn stopping_the_background_reaches_commands_and_helpers() {
+        let mut translator = translator();
+        let begun = json!({"threadId": "helper", "turn": {"id": "t"}});
+        tell(&mut translator, "turn/started", begun);
+        // Another conversation's thread is not this one's to stop.
+        let begun = json!({"threadId": "stranger", "turn": {"id": "s"}});
+        tell(&mut translator, "turn/started", begun);
+        let item = json!({"type": "subAgentActivity", "id": "i", "agentThreadId": "helper"});
+        let started = json!({"threadId": "ours", "item": item});
+        tell(&mut translator, "item/started", started);
+        command(&mut translator, "started", "1");
+        assert!(translator
+            .stop_background()
+            .iter()
+            .all(|request| request["params"]["threadId"] == "helper"));
+
+        let end = json!({"threadId": "ours", "turn": {"status": "completed"}});
+        tell(&mut translator, "turn/completed", end);
+        let requests = translator.stop_background();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let thread = request["params"]["threadId"].as_str().unwrap();
+                (request["method"].as_str().unwrap(), thread)
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("turn/interrupt", "helper"),
+                ("thread/backgroundTerminals/clean", "helper"),
+                ("thread/backgroundTerminals/clean", "ours"),
+                ("thread/backgroundTerminals/list", "ours"),
+            ]
+        );
+        assert_eq!(requests[0]["params"]["turnId"], "t");
+    }
+
+    #[test]
+    fn a_command_stopped_without_a_word_is_noticed_later() {
+        let mut translator = translator();
+        command(&mut translator, "started", "1");
+        let end = json!({"threadId": "ours", "turn": {"status": "completed"}});
+        let first = tell(&mut translator, "turn/completed", end.clone()).replies;
+        let second = tell(&mut translator, "turn/completed", end).replies;
+        let running = |ask: &Value| json!({"id": ask["id"], "result": {"data": [{"itemId": "1"}]}});
+        // Only the newest question is followed up, so they do not pile up turn after turn.
+        assert!(translator.message(&running(&first[0])).later.is_none());
+        let later = translator.message(&running(&second[0])).later.unwrap();
+        let gone = json!({"id": later["id"], "result": {"data": []}});
+        let none: [&str; 0] = [];
+        assert_eq!(background(&translator.message(&gone)), [none]);
+    }
+
+    #[test]
+    fn a_codex_that_cannot_list_its_terminals_has_none() {
+        let mut translator = translator();
+        command(&mut translator, "started", "1");
+        let end = json!({"threadId": "ours", "turn": {"status": "interrupted"}});
+        let ended = tell(&mut translator, "turn/completed", end);
+        let answer = json!({"id": ended.replies[0]["id"], "error": {"code": -32601}});
+        let none: [&str; 0] = [];
+        assert_eq!(background(&translator.message(&answer)), [none]);
+    }
+
+    #[test]
+    fn a_failed_listing_is_asked_for_again_and_drops_nothing() {
+        let mut translator = translator();
+        command(&mut translator, "started", "1");
+        let end = json!({"threadId": "ours", "turn": {"status": "completed"}});
+        let mut ask = tell(&mut translator, "turn/completed", end).replies;
+        let mut asks = 0;
+        while let Some(request) = ask.pop() {
+            asks += 1;
+            let failed = json!({"id": request["id"], "error": {"code": -32603}});
+            let output = translator.message(&failed);
+            assert!(background(&output).is_empty());
+            ask = output.replies;
+        }
+        assert_eq!(asks, TERMINAL_ASKS);
+        // After those it is asked less often, for as long as the command may be running.
+        let id = format!("{TERMINALS}{}", translator.asks);
+        let failed = json!({"id": id, "error": {"code": -32603}});
+        let later = translator.message(&failed).later.unwrap();
+        let none: [&str; 0] = [];
+        let done = command(&mut translator, "completed", "1");
+        assert_eq!(background(&done), [none]);
+        assert!(matches!(done.events[0], AgentEvent::ItemCompleted(_)));
+        let failed = json!({"id": later["id"], "error": {"code": -32603}});
+        assert!(translator.message(&failed).later.is_none());
+    }
+
+    #[test]
+    fn a_helper_is_shown_by_name_while_its_thread_works() {
+        let mut translator = translator();
+        let started = json!({"threadId": "child", "turn": {"id": "t"}});
+        // Another thread on the connection is nobody's until an item says so.
+        assert!(background(&tell(&mut translator, "turn/started", started)).is_empty());
+        let item = json!({
+            "type": "subAgentActivity", "id": "a", "kind": "started",
+            "agentThreadId": "child", "agentPath": "/root/reviewer",
+        });
+        let named = json!({"threadId": "ours", "item": item});
+        let named = tell(&mut translator, "item/started", named);
+        assert_eq!(background(&named), [["reviewer"]]);
+        let still = json!({"threadId": "child", "status": {"type": "active"}});
+        assert!(background(&tell(&mut translator, "thread/status/changed", still)).is_empty());
+        let idle = json!({"threadId": "child", "status": {"type": "idle"}});
+        let none: [&str; 0] = [];
+        assert_eq!(
+            background(&tell(&mut translator, "thread/status/changed", idle)),
+            [none]
+        );
+    }
 
     #[test]
     fn a_login_shell_wrapper_is_removed() {

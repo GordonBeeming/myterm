@@ -54,7 +54,9 @@ struct ConversationComposer: View {
                         ConversationSettingsEditor(model: model)
                     } else {
                         let reserved = model.stateLine != nil && !model.isStateLineExpanded
-                            ? ConversationMetrics.stateLineReserve : 0
+                            ? ConversationMetrics.stateLineReserve
+                                + (model.state.background.isEmpty ? 0 : ConversationMetrics.backgroundReserve)
+                            : 0
                         ConversationSettingsButton(model: model, available: summaryRowWidth - reserved)
                     }
                 }
@@ -103,6 +105,7 @@ struct ConversationComposer: View {
 
     private var box: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            if !model.draftImages.isEmpty { ConversationDraftImages(model: model) }
             field
             HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
                 if model.canBrowseCatalogue {
@@ -160,11 +163,13 @@ struct ConversationComposer: View {
                 .accessibilityLabel(placeholder)
                 .onKeyPress(keys: [.return]) { press in
                     guard press.modifiers.isDisjoint(with: [.shift, .option]) else { return .ignored }
-                    if model.insertSelected() { return .handled }
-                    Task { await model.send() }
+                    let steer = press.modifiers.contains(.command)
+                    if !steer, model.insertSelected() { return .handled }
+                    Task { await model.send(steer: steer) }
                     return .handled
                 }
                 .modifier(ConversationMenuKeys(model: model))
+                .modifier(ConversationImagePaste(model: model, isFocused: isFocused))
                 .onKeyPress(.escape) {
                     if model.suggestions != nil {
                         model.dismissMenu()
@@ -221,6 +226,28 @@ struct ConversationComposer: View {
                 #if os(macOS)
                 .help("Stop (Esc)")
                 #endif
+            } else if model.canStopBackground {
+                // Without Escape, which is too easily pressed for work that nobody is watching.
+                Button { Task { await model.stopBackground() } } label: {
+                    ConversationChipLabel(caption: nil, value: "Stop background work")
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.isConnected)
+                #if os(macOS)
+                .help("Stop everything \(model.agentName) left running")
+                #endif
+            }
+            if model.canSteer {
+                Button { Task { await model.send(steer: true) } } label: {
+                    ConversationChipLabel(caption: nil, value: "Steer")
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canSend)
+                .keyboardShortcut(sendNow)
+                .accessibilityHint("Sends this into the work \(model.agentName) is doing now")
+                #if os(macOS)
+                .help("Send into the current work (⌘↩)")
+                #endif
             }
             Button { Task { await model.send() } } label: {
                 Text(model.canInterrupt ? "Queue" : "Send")
@@ -234,7 +261,13 @@ struct ConversationComposer: View {
             }
             .buttonStyle(.plain)
             .disabled(!model.canSend)
+            .keyboardShortcut(model.canSteer ? nil : sendNow)
         }
+    }
+
+    /// Only where the cursor is: another pane's composer has the same shortcut.
+    private var sendNow: KeyboardShortcut? {
+        isFocused ? KeyboardShortcut(.return, modifiers: .command) : nil
     }
 
     private var projectRow: some View {

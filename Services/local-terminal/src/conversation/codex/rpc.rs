@@ -26,8 +26,16 @@ pub enum Incoming {
     Closed,
 }
 
+/// What to write back.
+#[derive(Default)]
+pub struct Replies {
+    pub now: Vec<Value>,
+    pub later: Option<(Duration, Value)>,
+}
+
 enum Waiter {
-    Reply(Sender<Result<Value, Failure>>),
+    /// Told the answer, or why Codex refused.
+    Reply(Sender<Result<Value, String>>),
     /// Nobody waits, but a refusal is still passed on as a message.
     Report,
 }
@@ -52,7 +60,7 @@ impl Client {
         program: &Path,
         folder: &Path,
         environment: &BTreeMap<String, String>,
-        incoming: impl FnMut(Incoming) -> Vec<Value> + Send + 'static,
+        incoming: impl FnMut(Incoming) -> Replies + Send + 'static,
     ) -> Result<Self, Failure> {
         let mut child = Command::new(program)
             // Without the feature, newer models ask questions that do not wait for an answer.
@@ -141,10 +149,20 @@ impl Client {
     }
 
     pub fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value, Failure> {
+        self.ask(method, params, limit)?.map_err(Failure::internal)
+    }
+
+    /// Like `request`, but tells a refusal, after which nothing was done, from not knowing.
+    pub fn ask(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Result<Value, String>, Failure> {
         let (sender, receiver) = mpsc::channel();
         let id = self.call(method, params, Waiter::Reply(sender))?;
         match receiver.recv_timeout(limit) {
-            Ok(answer) => answer,
+            Ok(answer) => Ok(answer),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 lock(&self.shared.waiting).remove(&id);
@@ -202,11 +220,24 @@ fn watch(child: Arc<Mutex<Child>>, shared: Arc<Shared>) {
     }
 }
 
+fn write_later(lines: Sender<String>, wait: Duration, message: Value) {
+    let started = thread::Builder::new()
+        .name("codex-later".into())
+        .spawn(move || {
+            thread::sleep(wait);
+            // Codex may have gone meanwhile, and then there is nobody to ask.
+            let _ = lines.send(format!("{message}\n"));
+        });
+    if let Err(error) = started {
+        eprintln!("Could not write to Codex later: {error}.");
+    }
+}
+
 fn read(
     mut reader: impl BufRead,
     shared: Arc<Shared>,
     lines: Sender<String>,
-    mut incoming: impl FnMut(Incoming) -> Vec<Value>,
+    mut incoming: impl FnMut(Incoming) -> Replies,
 ) {
     let mut line = Vec::new();
     loop {
@@ -232,7 +263,11 @@ fn read(
             format!("Codex refused: {}", prefix(text, 500))
         });
         // The translator sees answers too, before their sender goes on.
-        for reply in incoming(Incoming::Message(message.clone())) {
+        let replies = incoming(Incoming::Message(message.clone()));
+        if let Some((wait, reply)) = replies.later {
+            write_later(lines.clone(), wait, reply);
+        }
+        for reply in replies.now {
             // The writer only goes once the child has.
             if lines.send(format!("{reply}\n")).is_err() {
                 break;
@@ -241,7 +276,7 @@ fn read(
         match waiter {
             Some(Waiter::Reply(sender)) => {
                 let answer = match refusal {
-                    Some(refusal) => Err(Failure::internal(refusal)),
+                    Some(refusal) => Err(refusal),
                     None => Ok(message["result"].clone()),
                 };
                 // The requester may have given up.

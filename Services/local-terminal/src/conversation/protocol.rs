@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
-use super::events::{Permissions, Summary};
+use super::events::{Image, Permissions, Summary};
 
 pub const VERSION: u32 = 1;
 pub const MAX_PAYLOAD: usize = 65_536;
@@ -35,6 +35,7 @@ pub mod kind {
     pub const UNSUBSCRIBE: u8 = 39;
     pub const SET_PERMISSIONS: u8 = 40;
     pub const CATALOGUE: u8 = 41;
+    pub const STEER: u8 = 42;
     /// Only a frontend sends this, as its first frame, to say which client it is forwarding.
     pub const VOUCH: u8 = 64;
 
@@ -135,6 +136,15 @@ pub struct Target {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct Interrupt {
+    pub conversation: String,
+    /// Stops what runs in the background instead of the turn. Said outright, so that a stop meant
+    /// for a turn that has just ended does not end that work.
+    #[serde(default)]
+    pub background: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct Subscribe {
     pub conversation: String,
     pub after: u64,
@@ -159,6 +169,18 @@ pub struct ItemDetail {
 pub struct Send {
     pub conversation: String,
     pub text: String,
+    /// Into the turn that is running, with everything queued ahead of it.
+    #[serde(default)]
+    pub steer: bool,
+    #[serde(default)]
+    pub images: Vec<Image>,
+}
+
+/// Steers a queued message, and everything queued ahead of it.
+#[derive(Debug, Deserialize)]
+pub struct Steer {
+    pub conversation: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

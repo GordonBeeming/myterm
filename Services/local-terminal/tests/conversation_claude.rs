@@ -60,8 +60,11 @@ fn line(event: &AgentEvent) -> Option<String> {
         AgentEvent::PromptCleared { .. } => "cleared".into(),
         AgentEvent::Error { message, .. } => format!("error {message}"),
         AgentEvent::Exited => "exited".into(),
+        AgentEvent::Steered { key } => format!("steered {key}"),
+        AgentEvent::SteerLost { key } => format!("lost {key}"),
         AgentEvent::Permissions(permissions) => format!("permissions {}", name(permissions)),
         AgentEvent::Status(_)
+        | AgentEvent::Background(_)
         | AgentEvent::ItemDelta { .. }
         | AgentEvent::ItemHeadline { .. }
         | AgentEvent::OpenUrl { .. } => return None,
@@ -417,7 +420,7 @@ fn a_crash_ends_with_what_it_said() {
          read hello\nread message\n\
          echo 'the model fell over' >&2\nexit 3\n",
     );
-    agent.send("hi").unwrap();
+    agent.send("hi".into()).unwrap();
     assert_eq!(next(&events), "turn");
     let error = next(&events);
     assert!(error.contains("exit status: 3"), "{error}");
@@ -432,7 +435,7 @@ fn a_crash_ends_with_what_it_said() {
 #[test]
 fn dropping_the_agent_stops_everything_it_started() {
     let (root, mut agent, events) = stand_in("sleep 30 &\necho $! > child\nwait\n");
-    agent.send("hi").unwrap();
+    agent.send("hi".into()).unwrap();
     assert_eq!(next(&events), "turn");
     let child = root.path().join("child");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -605,6 +608,331 @@ fn conversation_claude_live_turn_through_the_host() {
 }
 
 #[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_background_work_is_stopped() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("live").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    // This process is the server too, which would otherwise make its own client a frontend.
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    request(
+        &mut stream,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+        "1",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "1"
+    });
+    let folder = project.to_string_lossy();
+    request(
+        &mut stream,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder, "model": "haiku",
+               "permissions": "skip"}),
+        "2",
+    );
+    let created = until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "2"
+    });
+    let conversation = created["result"]["summary"]["id"].clone();
+    request(
+        &mut stream,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+        "3",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "3"
+    });
+    request(
+        &mut stream,
+        kind::SEND,
+        json!({"conversation": conversation,
+               "text": "In one go: use the Agent tool with run_in_background true to have a \
+                        general-purpose agent run `sleep 90` in the foreground, and use Bash with \
+                        run_in_background true to run `sleep 91`. Then just say launched."}),
+        "4",
+    );
+    let left = |kind: u8, body: &Value| {
+        let state = &body["event"]["state"];
+        (kind == kind::EVENT && state["waitingFor"] == "message")
+            .then(|| state["background"].as_array().map_or(0, Vec::len))
+    };
+    until(&mut stream, &mut events, |kind, body| {
+        left(kind, body) == Some(2)
+    });
+    // Long enough for the subagent to have done something of its own.
+    thread::sleep(Duration::from_secs(4));
+    request(
+        &mut stream,
+        kind::INTERRUPT,
+        json!({"conversation": conversation, "background": true}),
+        "5",
+    );
+    let ended = until(&mut stream, &mut events, |kind, body| {
+        left(kind, body) == Some(0)
+    });
+    assert_eq!(ended["event"]["state"]["kind"], "waiting");
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_background_command_is_shown_until_it_ends() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("live").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    // This process is the server too, which would otherwise make its own client a frontend.
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    request(
+        &mut stream,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+        "1",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "1"
+    });
+    let folder = project.to_string_lossy();
+    request(
+        &mut stream,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder, "model": "haiku",
+               "permissions": "skip"}),
+        "2",
+    );
+    let created = until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "2"
+    });
+    let conversation = created["result"]["summary"]["id"].clone();
+    request(
+        &mut stream,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+        "3",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "3"
+    });
+    let shows = |event: &Value, count: usize| {
+        event["type"] == "state.changed"
+            && event["state"]["waitingFor"] == "message"
+            && event["state"]["background"].as_array().map_or(0, Vec::len) == count
+    };
+    let send = json!({
+        "conversation": conversation,
+        "text": "Run the shell command `sleep 12` as a background task, so that you do not wait for it. As soon as it has started, reply with just: started",
+    });
+    request(&mut stream, kind::SEND, send, "first");
+    let running = until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT && shows(&body["event"], 1)
+    });
+    println!("live background: {}", running["event"]["state"]);
+    assert_eq!(
+        running["event"]["state"]["background"][0]["kind"],
+        "command"
+    );
+    until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT && shows(&body["event"], 0)
+    });
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_queue_is_steered_into_the_running_turn() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("live").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    // This process is the server too, which would otherwise make its own client a frontend.
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    request(
+        &mut stream,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+        "1",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "1"
+    });
+    let folder = project.to_string_lossy();
+    request(
+        &mut stream,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder, "model": "haiku",
+               "permissions": "skip"}),
+        "2",
+    );
+    let created = until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "2"
+    });
+    let conversation = created["result"]["summary"]["id"].clone();
+    request(
+        &mut stream,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+        "3",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "3"
+    });
+    // A red square.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsKZeS0BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsqnc8OJg6Ln3AAAAAElFTkSuQmCC";
+    let picture = root.path().join("red.png");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .unwrap();
+    std::fs::write(&picture, png).unwrap();
+    let first = json!({
+        "conversation": conversation,
+        "text": "Run the shell command `sleep 8` on its own in the foreground. After it finishes, \
+                 run `echo finished` as a second command. Then reply with one short line that names the colour of [Image 1].",
+        "images": [{"name": "Image 1", "path": picture}],
+    });
+    request(&mut stream, kind::SEND, first, "first");
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "first"
+    });
+    until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT
+            && body["event"]["type"] == "item.started"
+            && body["event"]["tool"].is_string()
+    });
+    let mut queued = Vec::new();
+    for fruit in ["mango", "papaya"] {
+        let send = json!({
+            "conversation": conversation,
+            "text": format!("Also put the word {fruit} in that one line."),
+        });
+        request(&mut stream, kind::SEND, send, fruit);
+        let reply = until(&mut stream, &mut events, |_, body: &Value| {
+            body["id"] == fruit
+        });
+        queued.push(reply["result"]["messageId"].clone());
+    }
+    let steer = json!({"conversation": conversation, "message": queued[1]});
+    request(&mut stream, kind::STEER, steer, "steer");
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "steer"
+    });
+    until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT && body["event"]["type"] == "turn.completed"
+    });
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    let of = |name: &str| {
+        events
+            .iter()
+            .filter(|event| event["type"] == name)
+            .collect::<Vec<_>>()
+    };
+    let delivered: Vec<_> = of("message.delivery")
+        .into_iter()
+        .filter(|event| event["delivery"] == "delivered" && queued.contains(&event["message"]))
+        .map(|event| event["message"].clone())
+        .collect();
+    let answer = of("item.completed")
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .next_back()
+        .unwrap_or_default()
+        .to_lowercase();
+    println!(
+        "live steer: answered {answer:?}, {}ms",
+        of("turn.completed")[0]["durationMs"]
+    );
+    assert_eq!(of("turn.started").len(), 1, "{events:#?}");
+    assert_eq!(delivered, queued, "{events:#?}");
+    assert!(answer.to_lowercase().contains("red"), "{events:#?}");
+    assert!(
+        answer.contains("mango") && answer.contains("papaya"),
+        "{events:#?}"
+    );
+}
+
+#[test]
 fn a_signed_out_profile_is_refused_by_name() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("claude");
@@ -691,6 +1019,180 @@ fn a_lasting_grant_is_only_offered_when_it_can_be_named() {
 }
 
 #[test]
+fn full_access_asks_only_what_the_person_set_up_to_be_asked() {
+    let asks = |mode: &str, tool: &str, reason: Value| {
+        let mut request = permission_request(Value::Null);
+        request["request"]["tool_name"] = tool.into();
+        request["request"]["decision_reason_type"] = reason;
+        let mut replay = Replay::default();
+        replay.protocol.launched(mode);
+        let output = replay.protocol.receive(&request.to_string());
+        let asked = output
+            .events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::PromptRequested(_)));
+        if !asked {
+            let response = &output.writes[0]["response"];
+            assert_eq!(response["request_id"], "r");
+            assert_eq!(response["response"]["behavior"], "allow");
+            assert_eq!(response["response"]["updatedInput"]["file_path"], "a.txt");
+        }
+        asked
+    };
+    let full = "bypassPermissions";
+    for reason in ["workingDir", "safetyCheck"] {
+        assert!(!asks(full, "Edit", reason.into()), "{reason}");
+        assert!(asks("default", "Edit", reason.into()), "{reason}");
+        assert!(asks(full, "ExitPlanMode", reason.into()), "{reason}");
+    }
+    for reason in ["hook".into(), "rule".into(), "other".into(), Value::Null] {
+        assert!(asks(full, "Edit", reason));
+    }
+
+    // Asked for, but the CLI has yet to agree to it.
+    let mut replay = Replay::default();
+    replay.protocol.launched("plan");
+    let full = json!({"subtype": "set_permission_mode", "mode": full});
+    replay.protocol.control(full);
+    let mut request = permission_request(Value::Null);
+    request["request"]["decision_reason_type"] = "mode".into();
+    let output = replay.protocol.receive(&request.to_string());
+    assert!(output.writes.is_empty());
+}
+
+fn turn_over() -> Value {
+    json!({"type": "result", "subtype": "success"})
+}
+
+fn asked_by_a_subagent() -> Value {
+    let mut request = permission_request(Value::Null);
+    request["request"]["agent_id"] = "helper".into();
+    request
+}
+
+/// What the lines after the first turn's own say of turns and prompts.
+fn marks(replay: &Replay) -> Vec<&str> {
+    let lines = replay.lines.iter().map(String::as_str);
+    lines
+        .filter(|line| line.starts_with("turn") || line.starts_with("ask"))
+        .map(|line| if line.starts_with("ask") { "ask" } else { line })
+        .collect()
+}
+
+#[test]
+fn a_subagent_working_on_after_the_turn_starts_no_turn() {
+    let block = |block: Value| {
+        json!({"type": "assistant", "parent_tool_use_id": "agent",
+               "message": {"id": "m", "content": [block]}})
+    };
+    let replay = fed(&[
+        turn_over(),
+        block(json!({"type": "text", "text": "Reading"})),
+        block(json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {}})),
+        json!({"type": "user", "parent_tool_use_id": "agent", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "x"}]}}),
+    ]);
+    assert_eq!(marks(&replay), ["turn", "turn completed"]);
+    assert!(matches!(
+        replay.events.last(),
+        Some(AgentEvent::TurnCompleted { .. })
+    ));
+}
+
+#[test]
+fn what_a_subagent_asks_outlasts_the_turn_and_ends_with_its_answer() {
+    let allow = Decision {
+        choice: Some("allow".into()),
+        ..Decision::default()
+    };
+    // Asked in the turn, which ends first, and asked after it.
+    let during = fed(&[asked_by_a_subagent(), turn_over()]);
+    assert_eq!(marks(&during), ["turn", "ask"]);
+    let after = fed(&[turn_over(), asked_by_a_subagent()]);
+    assert_eq!(marks(&after), ["turn", "turn completed", "turn", "ask"]);
+    for mut replay in [during, after] {
+        let output = replay.protocol.answer("r", &allow).unwrap();
+        assert_eq!(output.writes[0]["response"]["request_id"], "r");
+        replay.take(output);
+        assert_eq!(marks(&replay).last(), Some(&"turn completed"));
+    }
+
+    // The CLI says nothing of a turn that ends here, as it has none.
+    let mut stopped = fed(&[turn_over(), asked_by_a_subagent()]);
+    let output = stopped.protocol.interrupt();
+    let cleared =
+        |event: &AgentEvent| matches!(event, AgentEvent::PromptCleared { key } if key == "r");
+    assert!(output.events.iter().any(cleared));
+    stopped.take(output);
+    assert_eq!(marks(&stopped).last(), Some(&"turn interrupted"));
+
+    // Claude taking up something else meanwhile is a turn like any other.
+    let start = stream(json!({"type": "message_start", "message": {"id": "m"}}));
+    let mut busy = fed(&[turn_over(), asked_by_a_subagent(), start]);
+    let output = busy.protocol.answer("r", &allow).unwrap();
+    assert!(output.events.is_empty());
+    busy.take(output);
+    let output = busy.protocol.receive(&turn_over().to_string());
+    busy.take(output);
+    assert_eq!(marks(&busy).last(), Some(&"turn completed"));
+}
+
+#[test]
+fn what_claude_asked_itself_is_cleared_when_a_subagent_keeps_the_turn_open() {
+    let mut own = permission_request(Value::Null);
+    own["request_id"] = "own".into();
+    let mut replay = fed(&[own, asked_by_a_subagent()]);
+    let output = replay.protocol.receive(&turn_over().to_string());
+    let cleared: Vec<_> = output
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::PromptCleared { key } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cleared, ["own"]);
+    replay.take(output);
+    assert_eq!(marks(&replay), ["turn", "ask", "ask"]);
+}
+
+#[test]
+fn a_turn_kept_open_for_a_subagent_ends_as_claude_ended_it() {
+    let allow = Decision {
+        choice: Some("allow".into()),
+        ..Decision::default()
+    };
+    let failed = json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+    let mut replay = fed(&[asked_by_a_subagent(), failed]);
+    let output = replay.protocol.answer("r", &allow).unwrap();
+    replay.take(output);
+    assert_eq!(marks(&replay).last(), Some(&"turn failed"));
+
+    // Claude takes a message steered into it as a turn of its own, however little it says.
+    let mut replay = fed(&[turn_over(), asked_by_a_subagent()]);
+    replay.protocol.steer("key", "more").unwrap();
+    let output = replay.protocol.answer("r", &allow).unwrap();
+    assert!(output.events.is_empty());
+    let echo = json!({"type": "user", "isReplay": true, "uuid": "key",
+                      "message": {"content": "more"}});
+    for line in [echo, turn_over()] {
+        let output = replay.protocol.receive(&line.to_string());
+        replay.take(output);
+    }
+    assert_eq!(marks(&replay).last(), Some(&"turn completed"));
+}
+
+#[test]
+fn each_background_task_can_be_named_to_stop_it() {
+    let replay = fed(&[
+        json!({"type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{"task_id": "a", "task_type": "local_agent"},
+                  {"task_id": "b", "task_type": "local_bash"}]}),
+    ]);
+    assert_eq!(replay.protocol.background(), ["a", "b"]);
+}
+
+#[test]
 fn context_counts_input_and_output_from_both_events() {
     let replay = fed(&[
         stream(
@@ -754,6 +1256,48 @@ fn a_tool_left_open_by_a_turn_is_forgotten() {
 }
 
 #[test]
+fn full_access_waits_for_what_a_restart_would_end() {
+    let tasks = |tasks: &str| {
+        format!(
+            r#"echo '{{"type":"system","subtype":"background_tasks_changed","tasks":[{tasks}]}}'"#
+        )
+    };
+    let script = format!(
+        "echo started >> starts\n{}\nuntil [ -e more ]; do sleep 0.02; done\n{}\nuntil [ -e done ]; do sleep 0.02; done\n{}\ncat > /dev/null\n",
+        tasks(""),
+        tasks(r#"{"task_id":"b","task_type":"local_bash","description":"Tests"}"#),
+        tasks(""),
+    );
+    let (root, mut agent, events) = stand_in(&script);
+    let running = || loop {
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        if let AgentEvent::Background(tasks) = event {
+            return tasks.len();
+        }
+    };
+    let starts = || std::fs::read_to_string(root.path().join("starts")).unwrap();
+    // Chosen first, and then work starts that the restart for it would end.
+    assert_eq!(running(), 0);
+    agent.set_permissions(Permissions::Full).unwrap();
+    std::fs::write(root.path().join("more"), "").unwrap();
+    assert_eq!(running(), 1);
+    agent.send("hi".into()).unwrap();
+    assert!(next(&events).contains("full access"));
+    assert_eq!(next(&events), "permissions ask");
+    assert_eq!(starts(), "started\n");
+
+    let refused = agent.set_permissions(Permissions::Full).unwrap_err();
+    assert!(refused.message.contains("background"), "{refused:?}");
+
+    std::fs::write(root.path().join("done"), "").unwrap();
+    assert_eq!(running(), 0);
+    agent.set_permissions(Permissions::Full).unwrap();
+    agent.send("hi".into()).unwrap();
+    // The replaced process can say nothing more, so its list is emptied for it.
+    assert_eq!(running(), 0);
+}
+
+#[test]
 fn a_message_the_process_cannot_take_is_not_delivered() {
     let (root, mut agent, _events) = stand_in("exec 0<&-\n: > closed\nsleep 30\n");
     let closed = root.path().join("closed");
@@ -762,7 +1306,7 @@ fn a_message_the_process_cannot_take_is_not_delivered() {
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(agent.send("hi").is_err());
+    assert!(agent.send("hi".into()).is_err());
 }
 
 #[test]
@@ -1656,4 +2200,147 @@ fn a_note_on_one_of_two_choices_says_which_it_is_about() {
         output.writes[0]["response"]["response"]["updatedInput"]["annotations"]["Where?"]["notes"],
         "B: staging only"
     );
+}
+
+/// The shapes the CLI was seen to answer a message sent mid-turn with.
+fn echo(key: &str, text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text},
+           "parent_tool_use_id": null, "uuid": key, "isReplay": true})
+}
+
+fn ended(reason: &str) -> Value {
+    json!({"type": "result", "subtype": "success", "is_error": false, "terminal_reason": reason})
+}
+
+fn steer(replay: &mut Replay, key: &str, text: &str) {
+    let output = replay.protocol.steer(key, text).expect("a turn is running");
+    replay.take(output);
+}
+
+fn hear(replay: &mut Replay, line: &Value) {
+    let output = replay.protocol.receive(&line.to_string());
+    replay.take(output);
+}
+
+#[test]
+fn what_runs_in_the_background_is_the_last_list_claude_sent() {
+    let changed = |tasks: Value| json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks});
+    let replay = fed(&[
+        changed(json!([
+            {"task_id": "b", "task_type": "local_bash", "description": "Run the suite", "start_time": 1_798_600_000_000_u64},
+            {"task_id": "a", "task_type": "local_agent", "description": "Review the diff"},
+            {"task_id": "m", "task_type": "something_new", "description": "Watch"},
+        ])),
+        changed(json!([])),
+    ]);
+    let snapshots: Vec<_> = replay
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Background(tasks) => Some(json!(tasks)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        snapshots,
+        [
+            json!([
+                {"id": "b", "kind": "command", "title": "Run the suite", "startedAt": 1_798_600_000_000_u64},
+                {"id": "a", "kind": "agent", "title": "Review the diff"},
+                {"id": "m", "kind": "other", "title": "Watch"},
+            ]),
+            json!([]),
+        ]
+    );
+}
+
+#[test]
+fn a_steered_message_is_named_and_read_within_the_turn() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "also this");
+    let written = replay.written.last().unwrap();
+    assert_eq!(written["uuid"], "one");
+    assert_eq!(written["message"]["content"], "also this");
+    // Another message's echo is not this one's.
+    hear(&mut replay, &echo("other", "also this"));
+    let before = replay.lines.len();
+    hear(&mut replay, &echo("one", "also this"));
+    hear(&mut replay, &ended("completed"));
+    assert_eq!(replay.lines[before], "steered one");
+    assert_eq!(
+        replay
+            .text()
+            .iter()
+            .filter(|line| **line == "steered one")
+            .count(),
+        1
+    );
+    assert_eq!(turns(&replay), (1, 1));
+    // With no turn there is nothing to steer.
+    assert!(replay.protocol.steer("late", "too late").is_none());
+}
+
+/// How many turns were started and ended.
+fn turns(replay: &Replay) -> (usize, usize) {
+    let count = |wanted: fn(&AgentEvent) -> bool| {
+        replay.events.iter().filter(|event| wanted(event)).count()
+    };
+    (
+        count(|event| matches!(event, AgentEvent::TurnStarted)),
+        count(|event| matches!(event, AgentEvent::TurnCompleted { .. })),
+    )
+}
+
+#[test]
+fn messages_too_late_for_a_turn_get_the_next_one() {
+    for reason in ["completed", "aborted_tools"] {
+        let mut replay = fed(&[]);
+        steer(&mut replay, "one", "first");
+        steer(&mut replay, "two", "second");
+        hear(&mut replay, &ended(reason));
+        assert_eq!(turns(&replay), (2, 1), "{reason}");
+        hear(&mut replay, &echo("one", "first"));
+        hear(&mut replay, &echo("two", "first\nsecond"));
+        hear(&mut replay, &ended("completed"));
+        assert_eq!(turns(&replay), (2, 2), "{reason}");
+        assert!(replay.text().contains(&"steered two"));
+    }
+}
+
+#[test]
+fn a_steered_message_never_echoed_does_not_hold_the_conversation() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "first");
+    hear(&mut replay, &ended("completed"));
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"lost one"));
+    assert_eq!(turns(&replay), (2, 2));
+}
+
+#[test]
+fn a_message_steered_into_a_turn_begun_for_another_outlives_it() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "first");
+    hear(&mut replay, &ended("completed"));
+    steer(&mut replay, "two", "second");
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"lost one"));
+    assert!(!replay.text().contains(&"lost two"));
+    hear(&mut replay, &echo("two", "second"));
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"steered two"));
+    assert_eq!(turns(&replay), (3, 3));
+}
+
+#[test]
+fn an_echo_for_a_newer_message_does_not_keep_an_older_one_waiting() {
+    let mut replay = fed(&[]);
+    steer(&mut replay, "one", "first");
+    hear(&mut replay, &ended("completed"));
+    steer(&mut replay, "two", "second");
+    hear(&mut replay, &echo("two", "second"));
+    hear(&mut replay, &ended("completed"));
+    assert!(replay.text().contains(&"steered two"));
+    assert!(replay.text().contains(&"lost one"));
+    assert_eq!(turns(&replay), (2, 2));
 }

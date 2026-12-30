@@ -36,7 +36,7 @@ struct ConversationAnswerView: View {
         case .heading(let level, let content):
             blocks[blocks.count - 1] = .heading(level: level, content + [caret])
         case .code(let language, let text): blocks[blocks.count - 1] = .code(language: language, text: text + "▍")
-        case .list, .quote, .rule, nil: blocks.append(.paragraph([caret]))
+        case .list, .quote, .table, .rule, nil: blocks.append(.paragraph([caret]))
         }
         return blocks
     }
@@ -79,7 +79,7 @@ final class ConversationStreamingMarkdown {
                 if let run, run.0 == open.character, run.1 >= open.length, run.1 == trimmed.count { fence = nil }
             } else if !trimmed.isEmpty {
                 if afterBlank, line.first?.isWhitespace == false, !startsListItem(trimmed) { cut = offset }
-                if let run, run.0 == "`" || run.0 == "~", run.1 >= 3 { fence = (run.0, run.1) }
+                if let run, run.0 == "~" || run.0 == "`" && !trimmed.dropFirst(run.1).contains("`"), run.1 >= 3 { fence = (run.0, run.1) }
             }
             afterBlank = fence == nil && trimmed.isEmpty
             offset += line.count + 1

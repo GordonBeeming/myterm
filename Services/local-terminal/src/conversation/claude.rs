@@ -18,9 +18,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::agent::{
-    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, Model, StartOptions,
+    Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, Input, Model, StartOptions,
+    Steer,
 };
 use super::events::Permissions;
+use super::images;
 use super::process::{end_group, signal_group, GROUP_TIMEOUT};
 use super::protocol::{Decision, ErrorCode, Failure};
 use super::util::lock;
@@ -445,6 +447,9 @@ impl Drop for Process {
     }
 }
 
+const NEEDS_RESTART: &str = "Claude has to restart for full access, which would stop what it has \
+     running in the background. Choose it again when that has finished.";
+
 struct Claude {
     options: StartOptions,
     events: AgentSink,
@@ -456,12 +461,31 @@ struct Claude {
 }
 
 impl Claude {
+    fn has_background(&self) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|process| lock(&process.shared.protocol).has_background())
+    }
+
+    /// What the running process goes by, which a restart still to come leaves behind.
+    fn applied(&self) -> Permissions {
+        self.process
+            .as_ref()
+            .and_then(|process| lock(&process.shared.protocol).permissions())
+            .unwrap_or(Permissions::Ask)
+    }
+
     fn launch(&mut self) -> Result<(), Failure> {
         let unavailable = |message: String| Failure::new(ErrorCode::AgentUnavailable, message);
         let path =
             executable(&self.options.environment).ok_or_else(|| unavailable(MISSING.into()))?;
         // The old process goes first: two must never write the same session.
+        let is_replacing = self.process.is_some();
         self.stop()?;
+        if is_replacing {
+            // What it had running went with it, and it can no longer say so.
+            (self.events)(AgentEvent::Background(Vec::new()));
+        }
         let session = lock(&self.session).clone();
         let mut child = Command::new(path)
             .args(arguments(&self.options, session.as_deref()))
@@ -522,10 +546,19 @@ impl Claude {
             .ok_or_else(|| Failure::internal("Claude is not running."))
     }
 
-    fn apply(&self, process: &Process, output: Output) -> Result<(), Failure> {
+    /// Reports what a change to the protocol did before anything read after it can be, then
+    /// writes what it has to say.
+    fn apply(
+        &self,
+        process: &Process,
+        change: impl FnOnce(&mut Protocol) -> Result<Output, Failure>,
+    ) -> Result<(), Failure> {
+        let mut protocol = lock(&process.shared.protocol);
+        let output = change(&mut protocol)?;
         for event in output.events {
             (self.events)(event);
         }
+        drop(protocol);
         process.write(&output.writes)
     }
 }
@@ -552,28 +585,60 @@ impl Agent for Claude {
         }
     }
 
-    fn send(&mut self, text: &str) -> Result<(), Failure> {
+    fn send(&mut self, input: Input) -> Result<(), Failure> {
+        if self.restart && self.has_background() {
+            // Started since full access was chosen. Nothing may show it as given when it is not.
+            self.restart = false;
+            self.options.permissions = self.applied();
+            (self.events)(AgentEvent::Error {
+                message: NEEDS_RESTART.into(),
+                code: None,
+            });
+            (self.events)(AgentEvent::Permissions(self.options.permissions));
+        }
         if self.restart || self.process.as_ref().is_none_or(Process::stopping) {
             self.launch()?;
         }
         let process = self.running()?;
-        let output = lock(&process.shared.protocol).send(text);
+        let output = lock(&process.shared.protocol).send(images::for_claude(input));
         for event in output.events {
             (self.events)(event);
         }
         process.deliver(&output.writes)
     }
 
+    fn steer(&mut self, key: &str, input: Input) -> Result<Steer, Failure> {
+        let content = images::for_claude(input);
+        let process = self.running()?;
+        let Some(output) = lock(&process.shared.protocol).steer(key, content) else {
+            return Ok(Steer::Refused);
+        };
+        process.deliver(&output.writes)?;
+        Ok(Steer::Taken)
+    }
+
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure> {
         let process = self.running()?;
-        let output = lock(&process.shared.protocol).answer(prompt_key, decision)?;
-        self.apply(process, output)
+        self.apply(process, |protocol| protocol.answer(prompt_key, decision))
     }
 
     fn interrupt(&mut self) -> Result<(), Failure> {
         let process = self.running()?;
-        let output = lock(&process.shared.protocol).interrupt();
-        self.apply(process, output)
+        self.apply(process, |protocol| Ok(protocol.interrupt()))
+    }
+
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        let process = self.running()?;
+        let tasks = lock(&process.shared.protocol).background().to_vec();
+        for task in tasks {
+            let stopped = process.control(json!({"subtype": "stop_task", "task_id": task}));
+            // One that ended by itself meanwhile is refused too, and is no longer listed.
+            let is_running = lock(&process.shared.protocol).background().contains(&task);
+            if is_running {
+                stopped?;
+            }
+        }
+        Ok(())
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), Failure> {
@@ -612,6 +677,9 @@ impl Agent for Claude {
     fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Failure> {
         let process = self.running()?;
         if permissions == Permissions::Full && !process.can_bypass {
+            if self.has_background() {
+                return Err(Failure::invalid(NEEDS_RESTART));
+            }
             // Only a process started for it may bypass, so the next message starts one.
             self.restart = true;
         } else {
@@ -728,14 +796,12 @@ fn read(
                 break;
             }
         }
-        let output = {
-            let mut protocol = lock(&shared.protocol);
-            let output = protocol.receive(&String::from_utf8_lossy(&line));
-            if output.response.is_some() && !protocol.models().is_empty() {
-                *lock(&MODELS) = protocol.models().to_vec();
-            }
-            output
-        };
+        // Held until the events are out, or those of an answer given meanwhile could pass them.
+        let mut protocol = lock(&shared.protocol);
+        let output = protocol.receive(&String::from_utf8_lossy(&line));
+        if output.response.is_some() && !protocol.models().is_empty() {
+            *lock(&MODELS) = protocol.models().to_vec();
+        }
         // A process that was replaced or stopped has nothing left to say.
         if lock(&shared.gone).stopped {
             continue;
@@ -752,6 +818,7 @@ fn read(
             }
             events(event);
         }
+        drop(protocol);
         for reply in output.writes {
             // The writer only stops when the process is ending.
             let _ = input.send((bytes(&reply), None));
@@ -1007,7 +1074,7 @@ mod tests {
         assert!(claude.stop().is_err());
         assert!(claude.process.is_some());
         // The next message tries to stop it again, and starts nothing while it is there.
-        assert!(claude.send("hello").is_err());
+        assert!(claude.send("hello".into()).is_err());
         assert!(claude.process.is_some());
         assert_eq!(starts(root.path()), 1);
 

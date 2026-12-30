@@ -7,7 +7,8 @@ use std::fs::OpenOptions;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use super::events::{Delivery, Event, EventBody, Sequenced, Summary};
+use super::agent::Input;
+use super::events::{Delivery, Event, EventBody, Image, Sequenced, Summary};
 use super::protocol::{ErrorCode, Failure};
 use super::util::prefix;
 
@@ -42,7 +43,17 @@ pub struct Detail {
 pub struct Message {
     pub message: String,
     pub text: String,
+    pub images: Vec<Image>,
     pub delivery: Delivery,
+}
+
+impl Message {
+    pub fn input(&self) -> Input<'_> {
+        Input {
+            text: &self.text,
+            images: &self.images,
+        }
+    }
 }
 
 pub struct Store {
@@ -94,6 +105,9 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS messages (
                      conversation TEXT NOT NULL, message TEXT NOT NULL, text TEXT NOT NULL,
                      delivery TEXT NOT NULL, position INTEGER NOT NULL,
+                     PRIMARY KEY (conversation, message));
+                 CREATE TABLE IF NOT EXISTS message_images (
+                     conversation TEXT NOT NULL, message TEXT NOT NULL, images TEXT NOT NULL,
                      PRIMARY KEY (conversation, message));
                  CREATE TABLE IF NOT EXISTS prompts (
                      conversation TEXT NOT NULL, prompt TEXT NOT NULL,
@@ -246,8 +260,12 @@ impl Store {
         self.connection
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM open_work)
-                     OR EXISTS (SELECT 1 FROM messages WHERE delivery IN (?1, ?2))",
-                [encode(&Delivery::Queued)?, encode(&Delivery::Sending)?],
+                     OR EXISTS (SELECT 1 FROM messages WHERE delivery IN (?1, ?2, ?3))",
+                [
+                    encode(&Delivery::Queued)?,
+                    encode(&Delivery::Sending)?,
+                    encode(&Delivery::Steering)?,
+                ],
                 |row| row.get(0),
             )
             .map_err(failed)
@@ -407,6 +425,7 @@ impl Store {
         conversation: &str,
         message: &str,
         text: &str,
+        images: &[Image],
     ) -> Result<(), Failure> {
         self.connection
             .execute(
@@ -416,6 +435,14 @@ impl Store {
                 params![conversation, message, text, encode(&Delivery::Queued)?],
             )
             .map_err(failed)?;
+        if !images.is_empty() {
+            self.connection
+                .execute(
+                    "INSERT INTO message_images (conversation, message, images) VALUES (?1, ?2, ?3)",
+                    params![conversation, message, encode(&images)?],
+                )
+                .map_err(failed)?;
+        }
         Ok(())
     }
 
@@ -460,20 +487,26 @@ impl Store {
         let mut statement = self
             .connection
             .prepare_cached(
-                "SELECT message, text FROM messages
+                "SELECT message, text, images FROM messages
+                 LEFT JOIN message_images USING (conversation, message)
                  WHERE conversation = ?1 AND delivery = ?2 ORDER BY position LIMIT ?3",
             )
             .map_err(failed)?;
         let rows = statement
             .query_map(params![conversation, encode(&delivery)?, limit], |row| {
-                Ok(Message {
-                    message: row.get(0)?,
-                    text: row.get(1)?,
-                    delivery,
-                })
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?))
             })
             .map_err(failed)?;
-        rows.map(|row| row.map_err(failed)).collect()
+        rows.map(|row| {
+            let (message, text, images) = row.map_err(failed)?;
+            Ok(Message {
+                message,
+                text,
+                images: images.map_or_else(|| Ok(Vec::new()), |images| decode(&images))?,
+                delivery,
+            })
+        })
+        .collect()
     }
 
     pub fn add_prompt(&self, conversation: &str, prompt: &str) -> Result<(), Failure> {

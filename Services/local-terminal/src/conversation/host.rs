@@ -117,6 +117,8 @@ pub(crate) struct Core {
     pub leaving: bool,
     /// The answers still being written, by conversation and item, for whoever subscribes midway.
     streaming: HashMap<String, HashMap<String, String>>,
+    /// The conversations whose agents have work running in the background.
+    pub background: HashSet<String>,
 }
 
 enum Held {
@@ -306,6 +308,7 @@ impl Host {
                 held: None,
                 leaving: false,
                 streaming: HashMap::new(),
+                background: HashSet::new(),
             }),
             actors: Mutex::default(),
             live: Mutex::default(),
@@ -368,7 +371,10 @@ impl Host {
             return false;
         }
         let mut core = lock(&self.core);
-        if self.background.load(Ordering::SeqCst) != 0 || !matches!(core.store.busy(), Ok(false)) {
+        if self.background.load(Ordering::SeqCst) != 0
+            || !matches!(core.store.busy(), Ok(false))
+            || !core.background.is_empty()
+        {
             return false;
         }
         core.leaving = true;

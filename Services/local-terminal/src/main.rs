@@ -1,5 +1,7 @@
 mod authentication;
 mod checkpoint_stream;
+#[cfg(target_os = "macos")]
+mod cloud_files;
 #[path = "conversation/relay_route.rs"]
 mod conversation_route;
 mod direct;
@@ -35,6 +37,11 @@ mod tests;
 mod restore_tests;
 
 fn main() -> ExitCode {
+    // First, so that everything started from here inherits it. The server is still of use without.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = cloud_files::download_when_read() {
+        eprintln!("MyTerm local terminal: files kept in the cloud cannot be read: {error}");
+    }
     match run() {
         Ok(Exit::Finished) => ExitCode::SUCCESS,
         Ok(Exit::RestartRequested) => ExitCode::from(restart::RESTART_EXIT_CODE),
@@ -100,7 +107,13 @@ fn run() -> io::Result<Exit> {
         };
         let number = |value: std::ffi::OsString| value.into_string().ok()?.parse::<u64>().ok();
         let socket = second.ok_or_else(usage)?;
-        let (pid, started) = match (args.next(), args.next(), args.next(), args.next(), args.next()) {
+        let (pid, started) = match (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) {
             (Some(pid_flag), Some(pid), Some(started_flag), Some(started), None)
                 if pid_flag == "--pid" && started_flag == "--started" =>
             {
@@ -125,9 +138,10 @@ fn run() -> io::Result<Exit> {
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("conversation-host")) {
         return match (second, args.next(), args.next()) {
-            (Some(socket), Some(state), None) => {
-                finished(run_conversation_host(Path::new(&socket), PathBuf::from(state)))
-            }
+            (Some(socket), Some(state), None) => finished(run_conversation_host(
+                Path::new(&socket),
+                PathBuf::from(state),
+            )),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Usage: myterm-server conversation-host <socket-path> <state-directory>",
@@ -141,8 +155,11 @@ fn run() -> io::Result<Exit> {
             let attempt = args.next().and_then(|value| value.into_string().ok());
             if let (Some(directory), Some(attempt), None) = (directory, attempt, args.next()) {
                 return finished(
-                    myterm_server::enrollment::command::single_use_holder(&PathBuf::from(directory), &attempt)
-                        .map_err(io::Error::other),
+                    myterm_server::enrollment::command::single_use_holder(
+                        &PathBuf::from(directory),
+                        &attempt,
+                    )
+                    .map_err(io::Error::other),
                 );
             }
             return Err(io::Error::new(
@@ -150,7 +167,9 @@ fn run() -> io::Result<Exit> {
                 "Usage: myterm-server enrollment single-use-holder <state-directory> <attempt-uuid>",
             ));
         }
-        if let Some(operation @ ("provision-server" | "provision-single-use")) = operation.as_deref() {
+        if let Some(operation @ ("provision-server" | "provision-single-use")) =
+            operation.as_deref()
+        {
             let pin = args.next().and_then(|value| value.into_string().ok());
             let name = args.next().and_then(|value| value.into_string().ok());
             let relay_access = match args.next().as_deref() {
@@ -239,7 +258,9 @@ fn run() -> io::Result<Exit> {
             &path,
             Shell::for_user()?,
             idle_grace,
-            service.as_ref().map(|service| service as &dyn restart::ServiceRestarter),
+            service
+                .as_ref()
+                .map(|service| service as &dyn restart::ServiceRestarter),
             |stream| {
                 authentication.authenticate_server(stream)?;
                 socket::peer_pid(stream)
@@ -290,18 +311,26 @@ fn conversations(
 ) -> Option<frontend::Conversations> {
     let durable = std::env::var_os("MYTERM_RESTORE_DIRECTORY").map(PathBuf::from);
     let Some(paths) = conversation_supervisor::Paths::new(path, durable.as_deref()) else {
-        eprintln!("This server has no conversations, because its socket has another name than usual.");
+        eprintln!(
+            "This server has no conversations, because its socket has another name than usual."
+        );
         return None;
     };
     Some(frontend::Conversations {
         host: conversation_route::HostEndpoint {
             socket: paths.socket.clone(),
-            authenticate: std::rc::Rc::new(move |stream| authentication.authenticate_server(stream)),
+            authenticate: std::rc::Rc::new(move |stream| {
+                authentication.authenticate_server(stream)
+            }),
         },
-        supervisor: conversation_supervisor::Supervisor::new(paths, std::env::current_exe, |paths| {
-            let executable = std::env::current_exe()?;
-            spawn_detached(conversation_supervisor::host_command(&executable, paths))
-        }),
+        supervisor: conversation_supervisor::Supervisor::new(
+            paths,
+            std::env::current_exe,
+            |paths| {
+                let executable = std::env::current_exe()?;
+                spawn_detached(conversation_supervisor::host_command(&executable, paths))
+            },
+        ),
     })
 }
 
@@ -332,11 +361,14 @@ fn run_conversation_host(path: &Path, state: PathBuf) -> io::Result<()> {
     if !cfg!(feature = "production")
         || std::env::var_os("MYTERM_CONVERSATION_SCRIPTED").is_some_and(|value| value == "1")
     {
-        config.agents.push(std::sync::Arc::new(scripted::ScriptedFactory {
-            timing: scripted::Timing::default(),
-        }));
+        config
+            .agents
+            .push(std::sync::Arc::new(scripted::ScriptedFactory {
+                timing: scripted::Timing::default(),
+            }));
     }
-    let host = conversation::Host::new(config).map_err(|failure| io::Error::other(failure.message))?;
+    let host =
+        conversation::Host::new(config).map_err(|failure| io::Error::other(failure.message))?;
     conversation::serve(
         host,
         socket.listener.try_clone()?,
@@ -355,10 +387,16 @@ fn speaks_for_clients(own: &ClientAuthentication, peer: &std::os::unix::net::Uni
 #[test]
 fn running_the_same_program_is_not_enough_to_speak_for_clients() -> io::Result<()> {
     let (peer, _this_process) = std::os::unix::net::UnixStream::pair()?;
-    assert!(myterm_server::conversation::Config::new(PathBuf::new(), Default::default())
-        .is_frontend
-        .as_ref()(&peer));
-    assert!(!speaks_for_clients(&ClientAuthentication::for_team("ABCDEFGHIJ")?, &peer));
+    assert!(myterm_server::conversation::Config::new(
+        PathBuf::new(),
+        Default::default()
+    )
+    .is_frontend
+    .as_ref()(&peer));
+    assert!(!speaks_for_clients(
+        &ClientAuthentication::for_team("ABCDEFGHIJ")?,
+        &peer
+    ));
     Ok(())
 }
 

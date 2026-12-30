@@ -401,7 +401,8 @@ final class ConversationCatalogueSessionTests: XCTestCase {
         let (olderHost, _) = try await start(features: [], route: [catalogue, groups], relayed: true)
         XCTAssertEqual(olderHost.serverFeatures, [])
         let (direct, _) = try await start()
-        XCTAssertEqual(direct.serverFeatures, [catalogue, groups])
+        XCTAssertEqual(direct.serverFeatures, [catalogue, ConversationFeature.images, groups, ConversationFeature.steer,
+                                               ConversationFeature.stopBackground])
     }
 
     func testAServerWithoutTheFeatureIsNeverAsked() async throws {

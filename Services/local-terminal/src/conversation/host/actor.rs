@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 use super::{Core, Host, DELTA_LIMIT};
 use crate::conversation::agent::AgentFactory;
 use crate::conversation::agent::{
-    Agent, AgentEvent, AgentSink, Catalogue, ItemEnd, ItemStart, PromptAsk, StartOptions,
+    Agent, AgentEvent, AgentSink, Catalogue, ItemEnd, ItemStart, PromptAsk, StartOptions, Steer,
 };
 use crate::conversation::artifacts::{self, Found, Origin};
 use crate::conversation::connection::Work;
 use crate::conversation::events::{
-    ArtifactKind, Author, Choice, Delivery, EventBody, ItemKind, ItemStatus, Permissions,
-    PromptKind, PromptOutcome, State, StateKind, Status, TurnStatus, WaitingFor,
+    ArtifactKind, Author, BackgroundTask, Choice, Delivery, EventBody, Image, ItemKind, ItemStatus,
+    Permissions, PromptKind, PromptOutcome, State, StateKind, Status, TurnStatus, WaitingFor,
 };
 use crate::conversation::gh;
+use crate::conversation::images;
 use crate::conversation::protocol::{Decision, ErrorCode, Failure};
 use crate::conversation::setup;
 use crate::conversation::status;
@@ -31,6 +32,8 @@ const TICK: Duration = Duration::from_millis(200);
 /// How long a new conversation waits for an idle agent to stop and make room.
 const ROOM_WAIT: Duration = Duration::from_secs(2);
 const HEADLINE_LIMIT: usize = 200;
+/// More than anyone reads, and it goes out with every change of state.
+const BACKGROUND_LIMIT: usize = 50;
 const PROMPT_LIMIT: usize = 32 * 1024;
 const OPTION_LIMIT: usize = 64;
 const OPTION_BYTES: usize = 32 * 1024;
@@ -47,6 +50,13 @@ pub enum Change {
     Permissions(Permissions),
 }
 
+/// A message as it was sent.
+struct Said {
+    text: String,
+    images: Vec<Image>,
+    author: Author,
+}
+
 pub enum Command {
     Start {
         request: Request,
@@ -57,7 +67,14 @@ pub enum Command {
         /// The sending client's requests in progress, which a setup script counts against.
         background: Arc<AtomicUsize>,
         text: String,
+        images: Vec<Image>,
+        /// Into the turn that is running, rather than after it.
+        steer: bool,
         author: Author,
+        reply: Reply,
+    },
+    Steer {
+        message: String,
         reply: Reply,
     },
     Answer {
@@ -68,6 +85,7 @@ pub enum Command {
         reply: Reply,
     },
     Interrupt {
+        background: bool,
         reply: Reply,
     },
     Set {
@@ -156,6 +174,10 @@ pub struct Running {
     awaiting_turn: bool,
     items: Vec<Item>,
     prompts: Vec<Prompt>,
+    /// What the agent has running that its turns do not wait for.
+    background: Vec<BackgroundTask>,
+    /// Items of `background` whose turn is over, still to be told how they end.
+    outliving: Vec<Item>,
     review: bool,
     spoken: bool,
     waiting_for_room: bool,
@@ -163,6 +185,10 @@ pub struct Running {
     may_queue: bool,
     /// The message handed to the agent that it has not yet shown it received.
     sending: Option<String>,
+    /// The last queued message to go into the running turn; those ahead of it go too.
+    steer_through: Option<String>,
+    /// Messages steered in that the agent has not yet said anything of.
+    steered: Vec<String>,
     retry_at: Option<Instant>,
     /// Writes the log refused about things that have already happened.
     owed: Vec<Owed>,
@@ -198,11 +224,15 @@ impl Running {
             awaiting_turn: false,
             items: Vec::new(),
             prompts: Vec::new(),
+            background: Vec::new(),
+            outliving: Vec::new(),
             review: false,
             spoken,
             waiting_for_room: false,
             may_queue: true,
             sending: None,
+            steer_through: None,
+            steered: Vec::new(),
             retry_at: None,
             owed: Vec::new(),
             owed_at: None,
@@ -276,7 +306,7 @@ impl Running {
         if let Some(at) = self.retry_at.into_iter().chain(self.owed_at).min() {
             return Wake::After(at.saturating_duration_since(Instant::now()));
         }
-        if !self.is_quiet() || (self.may_queue && self.spoken && !self.record.summary.archived) {
+        if !self.is_idle() || (self.may_queue && self.spoken && !self.record.summary.archived) {
             return Wake::Command;
         }
         match (&self.agent, self.idle_since) {
@@ -328,6 +358,18 @@ impl Running {
         if self.record.summary.archived {
             return State::idle();
         }
+        State {
+            background: self
+                .background
+                .iter()
+                .take(BACKGROUND_LIMIT)
+                .cloned()
+                .collect(),
+            ..self.foreground()
+        }
+    }
+
+    fn foreground(&self) -> State {
         if let Some(prompt) = self.prompts.iter().find(|prompt| prompt.blocking) {
             let waiting = match prompt.kind {
                 PromptKind::Permission => WaitingFor::Permission,
@@ -430,10 +472,21 @@ impl Running {
                 request,
                 background,
                 text,
+                images,
+                steer,
                 author,
                 reply,
             } => {
-                let result = self.accept(&request, &background, text, author);
+                let said = Said {
+                    text,
+                    images,
+                    author,
+                };
+                let result = self.accept(&request, &background, said, steer);
+                reply(result);
+            }
+            Command::Steer { message, reply } => {
+                let result = self.request_steer(message);
                 reply(result);
             }
             Command::Answer {
@@ -446,8 +499,16 @@ impl Running {
                 let result = self.answer(&request, &prompt, decision, author);
                 reply(result);
             }
-            Command::Interrupt { reply } => {
+            Command::Interrupt { background, reply } => {
                 let result = match &mut self.agent {
+                    // Codex cannot tell the commands of a turn from those left by an earlier one.
+                    Some(_) if background && (self.turn.is_some() || self.awaiting_turn) => Err(
+                        Failure::invalid("The agent is working again. Stop that first."),
+                    ),
+                    Some(agent) if background && !self.background.is_empty() => {
+                        agent.stop_background()
+                    }
+                    _ if background => Ok(()),
                     Some(agent) if self.turn.is_some() || self.awaiting_turn => agent.interrupt(),
                     _ => Ok(()),
                 };
@@ -476,7 +537,7 @@ impl Running {
             }
             Command::Open { url } => self.open(url),
             Command::Evict => {
-                if self.is_quiet() {
+                if self.is_idle() {
                     self.end_agent();
                 }
             }
@@ -585,7 +646,11 @@ impl Running {
             self.clear_prompt(prompt.id);
         }
         self.group.clear();
+        self.set_background(Vec::new());
         self.late_answer = None;
+        for message in std::mem::take(&mut self.steered) {
+            self.record_delivery(message, Delivery::Uncertain);
+        }
         if let Some(agent) = self.agent.take() {
             self.stale = Some(agent);
             self.outdated = Status::default();
@@ -622,15 +687,21 @@ impl Running {
     fn end_agent(&mut self) {
         let stopped = self.stop_agent();
         self.report(stopped);
+        self.update_state();
     }
 
     fn accept(
         &mut self,
         request: &Request,
         background: &Arc<AtomicUsize>,
-        text: String,
-        author: Author,
+        said: Said,
+        steer: bool,
     ) -> Result<Value, Failure> {
+        let Said {
+            text,
+            images,
+            author,
+        } = said;
         let _claim = self.host.claim(request)?;
         if let Some(result) = self.replay(request)? {
             return Ok(result);
@@ -641,6 +712,7 @@ impl Running {
         if text.trim().is_empty() {
             return Err(Failure::invalid("The message is empty."));
         }
+        images::check(&images)?;
         // Asked of every send, so that turning the setting off stops the next one.
         self.host.permit(self.record.summary.permissions)?;
         // Held until the message is stored: a replaced server waits for a setup script at work.
@@ -665,13 +737,14 @@ impl Running {
         let id = self.record.summary.id.clone();
         let stored = lock(&self.host.core).atomically(|core| {
             core.staying()?;
-            core.store.add_message(&id, &message, &text)?;
+            core.store.add_message(&id, &message, &text, &images)?;
             core.append(
                 &id,
                 EventBody::MessageUser {
                     message: message.clone(),
                     request: Some(request.id.clone()),
                     text: text.clone(),
+                    images,
                     author,
                     delivery: Delivery::Queued,
                 },
@@ -686,6 +759,9 @@ impl Running {
         }
         self.spoken = true;
         self.may_queue = true;
+        if steer {
+            self.steer_through = Some(message);
+        }
         Ok(result)
     }
 
@@ -765,17 +841,7 @@ impl Running {
 
     /// Records where a message has got to. The caller acts only if this succeeded.
     fn set_delivery(&self, message: &str, delivery: Delivery) -> Result<(), Failure> {
-        lock(&self.host.core).atomically(|core| {
-            core.store.set_delivery(self.id(), message, delivery)?;
-            core.append(
-                self.id(),
-                EventBody::MessageDelivery {
-                    message: message.to_owned(),
-                    delivery,
-                },
-            )
-            .map(|_| ())
-        })
+        lock(&self.host.core).atomically(|core| core.deliver(self.id(), message, delivery))
     }
 
     /// Says what became of the message the agent was handed, if that is still open. It is never
@@ -798,7 +864,15 @@ impl Running {
         if self.stale.is_some() {
             return;
         }
-        if self.turn.is_some() || self.awaiting_turn || self.late_answer.is_some() {
+        // One on its way back to the queue goes before those behind it.
+        let returning = |owed: &Owed| matches!(owed, Owed::Delivery(_, Delivery::Queued));
+        if self.owed.iter().any(returning) {
+            return;
+        }
+        if self.turn.is_some() {
+            return self.steer_queued();
+        }
+        if self.awaiting_turn || self.late_answer.is_some() {
             return;
         }
         if self.record.summary.archived {
@@ -845,18 +919,90 @@ impl Running {
         if let Err(failure) = self.set_delivery(&message.message, Delivery::Sending) {
             return self.back_off(failure);
         }
-        self.sending = Some(message.message);
+        self.sending = Some(message.message.clone());
         self.awaiting_turn = true;
         self.update_state();
         let Some(agent) = &mut self.agent else {
             return;
         };
-        if let Err(failure) = agent.send(&message.text) {
+        if let Err(failure) = agent.send(message.input()) {
             // The agent may have received it before failing to say so.
             self.awaiting_turn = false;
             self.end_agent();
             self.settle(Delivery::Uncertain);
             self.agent_failed(failure);
+        }
+    }
+
+    fn request_steer(&mut self, message: String) -> Result<Value, Failure> {
+        if self.record.summary.archived {
+            return Err(Failure::invalid("This conversation is archived."));
+        }
+        self.host.permit(self.record.summary.permissions)?;
+        // One that has just left the queue by itself needs nothing more.
+        self.steer_through = Some(message);
+        Ok(json!({}))
+    }
+
+    /// Hands the running turn what the person asked to put into it, in the order it was queued.
+    fn steer_queued(&mut self) {
+        let Some(through) = self.steer_through.clone() else {
+            return;
+        };
+        if self.retry_at.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        self.retry_at = None;
+        let queued = lock(&self.host.core)
+            .store
+            .messages(self.id(), Delivery::Queued);
+        let mut queued = match queued {
+            Ok(queued) => queued,
+            Err(failure) => return self.back_off(failure),
+        };
+        let last = queued.iter().position(|queued| queued.message == through);
+        queued.truncate(last.map_or(0, |last| last + 1));
+        for handed in queued {
+            let message = handed.message.clone();
+            let Some(agent) = &mut self.agent else {
+                return;
+            };
+            // Claimed before the agent sees it, so it can never be picked up twice.
+            let claimed = lock(&self.host.core).atomically(|core| {
+                core.deliver(&self.record.summary.id, &message, Delivery::Steering)
+            });
+            if let Err(failure) = claimed {
+                return self.back_off(failure);
+            }
+            match agent.steer(&message, handed.input()) {
+                Ok(Steer::Taken) => self.steered.push(message),
+                Ok(Steer::Unanswered) => {
+                    self.steered.push(message);
+                    break;
+                }
+                Ok(Steer::Refused) => {
+                    // It and those behind it wait for the turn to end, as if never steered.
+                    self.record_delivery(message, Delivery::Queued);
+                    break;
+                }
+                Err(failure) => {
+                    self.steered.push(message);
+                    self.steer_through = None;
+                    self.finish_turn(TurnStatus::Failed);
+                    self.end_agent();
+                    self.agent_failed(failure);
+                    return;
+                }
+            }
+        }
+        self.steer_through = None;
+    }
+
+    /// Says what became of a steered message, once.
+    fn settle_steered(&mut self, message: &str, delivery: Delivery) {
+        if let Some(index) = self.steered.iter().position(|steered| steered == message) {
+            let message = self.steered.remove(index);
+            self.record_delivery(message, delivery);
         }
     }
 
@@ -1140,9 +1286,40 @@ impl Running {
         self.review = false;
         self.waiting_for_room = false;
         self.may_queue = false;
+        self.steer_through = None;
+        for owed in &mut self.owed {
+            // It is not going back to a queue that nothing will be sent from.
+            if let Owed::Delivery(_, delivery @ Delivery::Queued) = owed {
+                *delivery = Delivery::Undelivered;
+            }
+        }
         self.retry_at = None;
         self.update_state();
         Ok(json!({}))
+    }
+
+    /// Goes out with the state, which the caller updates.
+    fn set_background(&mut self, mut tasks: Vec<BackgroundTask>) {
+        for task in &mut tasks {
+            task.title = util::prefix(&task.title, HEADLINE_LIMIT).to_owned();
+        }
+        let mut core = lock(&self.host.core);
+        if tasks.is_empty() {
+            core.background.remove(self.id());
+        } else if !core.background.contains(self.id()) {
+            core.background.insert(self.id().to_owned());
+        }
+        drop(core);
+        self.background = tasks;
+        let gone: Vec<_> = self
+            .outliving
+            .iter()
+            .filter(|item| !self.background.iter().any(|task| task.id == item.key))
+            .map(|item| item.key.clone())
+            .collect();
+        for key in gone {
+            self.fail_item(key);
+        }
     }
 
     fn is_quiet(&self) -> bool {
@@ -1152,11 +1329,16 @@ impl Running {
             && !self.prompts.iter().any(|prompt| prompt.blocking)
     }
 
+    /// Whether stopping the agent would lose nothing.
+    fn is_idle(&self) -> bool {
+        self.is_quiet() && self.background.is_empty()
+    }
+
     fn check_idle(&mut self) {
         if self.agent.is_none() {
             return;
         }
-        if !self.is_quiet() {
+        if !self.is_idle() {
             if self.idle_since.take().is_some() {
                 self.host.agent_idle(self.id(), None);
             }
@@ -1190,24 +1372,36 @@ impl Running {
 
     fn agent_event(&mut self, event: AgentEvent) {
         // Only the agent doing something with the message shows it arrived. A turn starting
-        // does not: an adapter can say that as soon as the message is queued to be written.
-        if matches!(
-            event,
-            AgentEvent::ItemStarted(_)
-                | AgentEvent::ItemDelta { .. }
-                | AgentEvent::ItemCompleted(_)
-                | AgentEvent::PromptRequested(_)
-                | AgentEvent::OpenUrl { .. }
-                | AgentEvent::TurnCompleted {
-                    status: TurnStatus::Completed
-                }
-        ) {
+        // does not: an adapter can say that as soon as the message is queued to be written. Nor
+        // does the end of anything this turn did not start.
+        let is_late = matches!(&event, AgentEvent::ItemCompleted(end)
+            if !self.items.iter().any(|item| item.key == end.key));
+        if !is_late
+            && matches!(
+                event,
+                AgentEvent::ItemStarted(_)
+                    | AgentEvent::ItemDelta { .. }
+                    | AgentEvent::ItemCompleted(_)
+                    | AgentEvent::PromptRequested(_)
+                    | AgentEvent::OpenUrl { .. }
+                    | AgentEvent::TurnCompleted {
+                        status: TurnStatus::Completed
+                    }
+            )
+        {
             self.settle(Delivery::Delivered);
         }
-        if !matches!(
-            event,
-            AgentEvent::OpenUrl { .. } | AgentEvent::Status(_) | AgentEvent::Session { .. }
-        ) {
+        if !is_late
+            && !matches!(
+                event,
+                AgentEvent::OpenUrl { .. }
+                    | AgentEvent::Status(_)
+                    | AgentEvent::Background(_)
+                    | AgentEvent::Session { .. }
+                    | AgentEvent::Steered { .. }
+                    | AgentEvent::SteerLost { .. }
+            )
+        {
             self.review = false;
         }
         match event {
@@ -1225,7 +1419,11 @@ impl Running {
             AgentEvent::TurnCompleted { status } => {
                 self.abandon_group();
                 self.finish_turn(status);
+                // The agent goes on to these by itself; nothing queued may cut in.
+                self.awaiting_turn = !self.steered.is_empty();
             }
+            AgentEvent::Steered { key } => self.settle_steered(&key, Delivery::Delivered),
+            AgentEvent::SteerLost { key } => self.settle_steered(&key, Delivery::Uncertain),
             AgentEvent::ItemStarted(start) => self.start_item(start),
             AgentEvent::ItemDelta { key, text } => self.delta(&key, &text),
             AgentEvent::ItemHeadline { key, headline } => {
@@ -1253,6 +1451,7 @@ impl Running {
                 self.update_status();
             }
             AgentEvent::Permissions(permissions) => self.agent_changed_permissions(permissions),
+            AgentEvent::Background(tasks) => self.set_background(tasks),
             AgentEvent::OpenUrl { url } => {
                 self.open(url);
                 return;
@@ -1338,10 +1537,14 @@ impl Running {
     }
 
     fn complete_item(&mut self, end: ItemEnd) {
-        let Some(index) = self.items.iter().position(|item| item.key == end.key) else {
+        let named = |item: &Item| item.key == end.key;
+        let item = if let Some(index) = self.items.iter().position(named) {
+            self.items.remove(index)
+        } else if let Some(index) = self.outliving.iter().position(named) {
+            self.outliving.remove(index)
+        } else {
             return;
         };
-        let item = self.items.remove(index);
         let input = end.input.or(item.input);
         let is_text = item.kind == ItemKind::Text;
         let mut files = Vec::new();
@@ -1523,6 +1726,23 @@ impl Running {
         });
     }
 
+    /// Closes an item the agent will say no more of.
+    fn fail_item(&mut self, key: String) {
+        let mut items = self.items.iter().chain(&self.outliving);
+        let headline = items
+            .find(|item| item.key == key)
+            .map(|item| item.headline.clone())
+            .unwrap_or_default();
+        self.complete_item(ItemEnd {
+            key,
+            status: ItemStatus::Error,
+            headline,
+            input: None,
+            output: None,
+            text: None,
+        });
+    }
+
     fn finish_turn(&mut self, status: TurnStatus) {
         // A turn that ended without the agent showing anything may never have had the message.
         self.settle(match status {
@@ -1546,20 +1766,13 @@ impl Running {
         }
         let unfinished: Vec<_> = self.items.iter().map(|item| item.key.clone()).collect();
         for key in unfinished {
-            let headline = self
-                .items
-                .iter()
-                .find(|item| item.key == key)
-                .map(|item| item.headline.clone())
-                .unwrap_or_default();
-            self.complete_item(ItemEnd {
-                key,
-                status: ItemStatus::Error,
-                headline,
-                input: None,
-                output: None,
-                text: None,
-            });
+            if self.background.iter().any(|task| task.id == key) {
+                let index = self.items.iter().position(|item| item.key == key);
+                self.outliving
+                    .extend(index.map(|index| self.items.remove(index)));
+            } else {
+                self.fail_item(key);
+            }
         }
         self.review = false;
         if let Some(turn) = self.turn.take() {
@@ -1701,6 +1914,18 @@ impl Core {
             ));
         }
         Ok(())
+    }
+
+    fn deliver(&mut self, id: &str, message: &str, delivery: Delivery) -> Result<(), Failure> {
+        self.store.set_delivery(id, message, delivery)?;
+        self.append(
+            id,
+            EventBody::MessageDelivery {
+                message: message.to_owned(),
+                delivery,
+            },
+        )
+        .map(|_| ())
     }
 
     /// What archiving writes: nothing still waiting will be sent.

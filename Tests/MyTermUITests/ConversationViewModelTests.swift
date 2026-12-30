@@ -289,6 +289,62 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertNil(ConversationCopy.message("hello").html)
     }
 
+    private let table = "Before\n\n| Name | Link |\n|---|--:|\n| one | [After](https://example.com) |\n| | `x` |"
+
+    func testATableIsLaidOutInCellsWithWorkingLinks() throws {
+        let text = ConversationAttributedText().answer(ConversationMarkdown.blocks(table + "\n\nNext"))
+        XCTAssertFalse(text.string.contains("|"))
+        XCTAssertEqual(link(in: text, over: "After")?.host(), "example.com")
+        let block = try XCTUnwrap((text.attribute(
+            .paragraphStyle, at: (text.string as NSString).range(of: "After").location, effectiveRange: nil)
+            as? NSParagraphStyle)?.textBlocks.first as? NSTextTableBlock)
+        XCTAssertEqual([block.startingRow, block.startingColumn, block.table.numberOfColumns], [1, 1, 2])
+    }
+
+    func testATablesColumnsWrapBetweenWordsAndFitTheWidth() throws {
+        let long = "a column that is long enough to need several lines when there is little room for it"
+        let text = ConversationAttributedText().answer(
+            ConversationMarkdown.blocks("| Cost | Notes |\n|---|---|\n| 1,204 | \(long) |"))
+        let style = try XCTUnwrap(text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let table = try XCTUnwrap((style.textBlocks.last as? NSTextTableBlock)?.table as? ConversationTextTable)
+        XCTAssertEqual(table.columns(fitting: 2_000), table.natural)
+        let squeezed = table.columns(fitting: 300)
+        XCTAssertEqual(squeezed[0], table.natural[0], "the short column keeps its line")
+        XCTAssertLessThan(squeezed[1], table.natural[1])
+        for width in [CGFloat(60), 300, 2_000] {
+            XCTAssertLessThanOrEqual(ConversationTextMeasure.size(text, width: width).width, width)
+        }
+        XCTAssertGreaterThan(ConversationTextMeasure.size(text, width: 300).height,
+                             ConversationTextMeasure.size(text, width: 2_000).height)
+        #if os(macOS)
+        let view = ConversationNSTextView.make()
+        view.frame = NSRect(x: 0, y: 0, width: 2_000, height: 400)
+        view.show(text)
+        view.selectAll(nil)
+        view.setFrameSize(NSSize(width: 300, height: 400))
+        let shown = try XCTUnwrap(view.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
+            as? NSParagraphStyle)
+        XCTAssertEqual(shown.textBlocks.last?.contentWidth, squeezed[0])
+        XCTAssertEqual(view.selectedRange().length, text.length, "resizing keeps the selection")
+        #endif
+    }
+
+    func testCopyingATableSeparatesItsCells() {
+        for (tail, copied) in [("", ""), ("\n\nNext", "\n\nNext")] {
+            let text = ConversationAttributedText().answer(ConversationMarkdown.blocks(table + tail))
+            XCTAssertEqual(ConversationAttributedText.copyText(text, range: NSRange(location: 0, length: text.length)),
+                           "Before\nName\tLink\none\tAfter\n\tx" + copied)
+        }
+        let odd = ConversationAttributedText().answer(ConversationMarkdown.blocks("a\u{200B}b"))
+        XCTAssertEqual(ConversationAttributedText.copyText(odd, range: NSRange(location: 0, length: odd.length)), "a\u{200B}b")
+        let spaced = ConversationAttributedText().answer(ConversationMarkdown.blocks("A|B\n-|-\n**\u{200B}value**|x"))
+        XCTAssertEqual(ConversationAttributedText.copyText(spaced, range: NSRange(location: 0, length: spaced.length)),
+                       "A\tB\n\u{200B}value\tx")
+        XCTAssertEqual(ConversationHTML.body(ConversationMarkdown.blocks("A|B\n-|:-:\n~~1~~|2")),
+                       "<table><thead><tr><th>A</th><th style=\"text-align:center\">B</th></tr></thead><tbody>"
+                           + "<tr><td><del>1</del></td><td style=\"text-align:center\">2</td></tr></tbody></table>")
+    }
+
     func testACodeBlockCopiesItsCodeOnly() {
         let text = ConversationAttributedText().answer(
             ConversationMarkdown.blocks("Before\n\n```\nlet a = 1\n\nlet b = 2\n```\n\nAfter"))
@@ -558,7 +614,7 @@ final class ConversationViewModelTests: XCTestCase {
     }
 
     func testAnswerParsedAsItStreamsMatchesTheWholeParse() {
-        let text = "Intro\n\n```\na\n\nb\n```\n\n1. one\n\n2. two\n\n   more\n\n> quote\n\n# Head\ntail"
+        let text = "```foo`bar\n\nIntro\n\n```\na\n\nb\n```\n\n1. one\n\n2. two\n\n   more\n\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n# Head\ntail"
         let cache = ConversationStreamingMarkdown()
         for end in text.indices {
             let partial = String(text[...end])
@@ -739,6 +795,18 @@ final class ConversationViewModelTests: XCTestCase {
             model.openTerminalInFolder?(path)
         }
         XCTAssertEqual(asked, ["/tmp/projects/demo", "/tmp/worktrees/fix-input"])
+    }
+
+    func testAShorterTranscriptKeepsFollowing() async throws {
+        let (model, _) = try await make()
+        model.scrollChanged(offset: 30, contentHeight: 608, viewportHeight: 578)
+        // What the scroll view reports as the queue takes some of its height.
+        model.scrollChanged(offset: 98, contentHeight: 608, viewportHeight: 510)
+        model.scrollChanged(offset: 30, contentHeight: 608, viewportHeight: 510)
+        XCTAssertTrue(model.isPinnedToBottom)
+        model.scrollChanged(offset: 98, contentHeight: 608, viewportHeight: 510)
+        model.scrollChanged(offset: 60, contentHeight: 608, viewportHeight: 510)
+        XCTAssertFalse(model.isPinnedToBottom)
     }
 
     func testOnlyScrollingUpUnpinsTheTranscript() async throws {
@@ -1225,6 +1293,254 @@ final class ConversationViewModelTests: XCTestCase {
         assertStarts(model, "c3", "low", .ask)
     }
 
+    // MARK: What a project remembers
+
+    private final class Memory {
+        var sets: [String: ConversationPicks] = [:]
+        var used: [(folder: String, picks: ConversationPicks)] = []
+    }
+
+    private let myTerm = "/tmp/projects/myterm", pokemon = "/tmp/projects/pokemon", finance = "/tmp/projects/finance"
+
+    /// Claude is the host's agent for a folder nothing was used in, and a setup script makes worktrees.
+    private func remembering(
+        _ sets: [String: ConversationPicks], over given: RefusingTransport? = nil
+    ) async throws -> (ConversationViewModel, Memory, RefusingTransport) {
+        let transport = try given ?? RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 },
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let memory = Memory()
+        memory.sets = sets
+        let model = ConversationViewModel(
+            session: ConversationSession(transport: transport, client: .init(name: "Test Mac", kind: .mac)),
+            baseFolder: "/tmp/projects",
+            rememberedChoices: { memory.sets[$0] ?? ConversationPicks(agent: .claude) },
+            openURL: { _, _ in }, pickFolderElsewhere: { nil })
+        model.usesSetupScript = { true }
+        model.onChoicesUsed = { memory.used.append(($0, $1)) }
+        await model.activate()
+        return (model, memory, transport)
+    }
+
+    func testAChangeStaysAndTheRestFollowsTheProject() async throws {
+        let (model, _, _) = try await remembering([
+            myTerm: .init(agent: .claude, model: "c2", worktree: true),
+            pokemon: .init(agent: .claude, worktree: false),
+        ])
+        await model.choose(.agent, "codex")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.agent, .codex)
+        XCTAssertNil(model.picks.model, "c2 was used with Claude")
+        XCTAssertTrue(model.usesWorktree)
+        await pick(pokemon, in: model)
+        XCTAssertEqual(model.agent, .codex)
+        XCTAssertFalse(model.usesWorktree)
+    }
+
+    func testEachProjectBringsItsOwnSet() async throws {
+        let (model, _, transport) = try await remembering([
+            myTerm: .init(agent: .codex, profile: "home", model: "x2", reasoning: "high", permissions: .plan, worktree: true),
+            finance: .init(agent: .claude, model: "c3", worktree: false),
+        ])
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .codex, profile: "home", model: "x2", reasoning: "high",
+                                          permissions: .plan, project: myTerm, worktree: true))
+        await pick(finance, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .claude, model: "c3", project: finance, worktree: false))
+        model.draft = "Start"
+        await model.send()
+        let body = try await transport.lastCreate()
+        XCTAssertEqual(body.agent, .claude)
+        XCTAssertEqual(body.model, "c3")
+        XCTAssertEqual(body.folder, finance)
+        XCTAssertNotEqual(body.worktree, true)
+    }
+
+    func testAProjectNeverUsedStartsFromTheHostsDefaults() async throws {
+        let (model, _, _) = try await remembering([
+            myTerm: .init(agent: .codex, model: "x2", permissions: .skip, worktree: true),
+        ])
+        await pick(myTerm, in: model)
+        await pick(pokemon, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .claude, project: pokemon))
+    }
+
+    func testAChangedModelKeepsItsAgent() async throws {
+        let (model, _, _) = try await remembering([myTerm: .init(agent: .codex, model: "x2", worktree: true)])
+        await model.choose(.model, "c1")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .claude, model: "c1", project: myTerm, worktree: true))
+    }
+
+    func testAutoHoldsNothingInAnotherProjectButAProjectsOwnIsRemembered() async throws {
+        let (model, _, _) = try await remembering([myTerm: .init(agent: .codex, permissions: .skip)])
+        await model.choose(.permissions, "skip")
+        await pick(pokemon, in: model)
+        XCTAssertNil(model.picks.permissions)
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.agent, .codex)
+        XCTAssertEqual(model.currentPermissions, .skip)
+    }
+
+    func testAProfileTheProjectDoesNotOfferGivesWayToItsOwn() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { project in
+            Self.options(profile: project == nil ? "home" : "work")
+        })
+        let (model, _, _) = try await remembering(
+            ["/tmp/projects": .init(agent: .scripted), myTerm: .init(agent: .scripted, profile: "work")], over: transport)
+        await model.choose(.profile, "home")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks.profile, "work")
+    }
+
+    func testAModelTheProjectDoesNotOfferGivesTheAgentBack() async throws {
+        let project = myTerm
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, optionsForBoth: { agent, folder in
+            var result = Self.options(for: agent ?? .claude, scripted: false)
+            if folder == project, agent == .claude {
+                result.models.removeAll { $0.id == "c1" }
+                result.profiles.removeAll { $0.id == "home" }
+            }
+            return result
+        })
+        let (model, _, _) = try await remembering([myTerm: .init(agent: .codex, model: "x2")], over: transport)
+        await model.choose(.model, "c1")
+        await model.choose(.profile, "home")
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.picks, .init(agent: .codex, profile: "home", model: "x2", project: myTerm))
+        XCTAssertEqual(model.chips.first { $0.kind == .model }?.choices.map(\.id), ["x1", "x2", "x3"])
+        model.draft = "Start"
+        XCTAssertTrue(model.canSend)
+    }
+
+    func testRememberedFullAccessTheServerWithdrewStartsOnAutoAndSaysSo() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, sendError: .internalError,
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering(
+            [myTerm: .init(agent: .claude, permissions: .full)], over: transport)
+        await pick(myTerm, in: model)
+        XCTAssertEqual(model.currentPermissions, .skip)
+        XCTAssertNotNil(model.settingsSummary.warning)
+        model.draft = "Start"
+        await model.send()
+        let body = try await transport.lastCreate()
+        XCTAssertEqual(body.permissions, .skip)
+        XCTAssertEqual(memory.used.first?.picks.permissions, .skip, "full access was never given")
+    }
+
+    func testWithNothingRememberedAModelDoesNotPickAnAgent() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 },
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let model = await model(over: transport)
+        await model.choose(.model, "c1")
+        await pick(myTerm, in: model)
+        XCTAssertNil(model.picks.agent)
+        let asked = try await transport.lastOptions()
+        XCTAssertNil(asked.agent)
+    }
+
+    func testARememberedModelNoLongerOfferedStaysGone() async throws {
+        let (model, _, _) = try await remembering(["/tmp/projects": .init(agent: .claude, model: "gone")])
+        XCTAssertNil(model.picks.model)
+        model.setWorktree(true)
+        XCTAssertNil(model.picks.model)
+    }
+
+    func testGoingStraightBackToAProjectWaitsForItsNewAnswer() async throws {
+        let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 },
+                                              options: { _ in Self.options(profile: "home") })
+        let (model, _, _) = try await remembering(
+            ["/tmp/projects": .init(agent: .scripted, profile: "home"), myTerm: .init(agent: .scripted)], over: transport)
+        XCTAssertEqual(model.picks.profile, "home")
+        await transport.holdNextOptions(answeringWith: Self.options(profile: "work"))
+        await model.showProjectPicker()
+        await model.choose(.folder(path: myTerm, name: "", isRepository: false, branch: nil))
+        model.closeProjectPicker()
+        await model.showProjectPicker()
+        await model.choose(.workspace)
+        let reload = model.closeProjectPicker()
+        model.draft = "Start"
+        XCTAssertFalse(model.canSend)
+        await reload?.value
+        XCTAssertTrue(model.canSend)
+        XCTAssertNil(model.picks.profile, "the project has stopped offering it")
+    }
+
+    func testSwitchingAgentAwayAndBackFindsTheProjectsSet() async throws {
+        let (model, memory, _) = try await remembering([
+            "/tmp/projects": .init(agent: .claude, model: "c2", reasoning: "high", worktree: true),
+        ])
+        await model.choose(.agent, "codex")
+        XCTAssertNil(model.picks.model)
+        // Another pane starting a conversation here must not move this one.
+        memory.sets["/tmp/projects"] = .init(agent: .claude, model: "c3", worktree: false)
+        await model.choose(.agent, "claude")
+        XCTAssertEqual(model.picks.model, "c2")
+        XCTAssertEqual(model.picks.reasoning, "high")
+        XCTAssertTrue(model.usesWorktree)
+    }
+
+    func testAWorktreeLeftOffIsRememberedAndBeatsALaterDefault() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, sendError: .internalError,
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering([:], over: transport)
+        model.draft = "Start"
+        await model.send()
+        XCTAssertEqual(memory.used.first?.picks.worktree, false)
+
+        let (later, _, second) = try await remembering(["/tmp/projects": try XCTUnwrap(memory.used.first?.picks)])
+        later.settingsDefaults = { _ in .init(worktree: true) }
+        later.draft = "Start"
+        await later.send()
+        let body = try await second.lastCreate()
+        XCTAssertEqual(body.worktree, false)
+    }
+
+    func testARetryRemembersWhatTheConversationWasCreatedWith() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 },
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering([:], over: transport)
+        model.settingsDefaults = { _ in .init(model: "c1") }
+        model.draft = "Start"
+        await model.send()
+        XCTAssertTrue(memory.used.isEmpty)
+        model.settingsDefaults = { _ in .init(model: "c2") }
+        await transport.failSends(with: .internalError)
+        await model.send()
+        let creates = await transport.count(.create)
+        XCTAssertEqual(creates, 1)
+        XCTAssertEqual(memory.used.first?.picks.model, "c1")
+    }
+
+    func testARefusedFirstMessageLeavesNothingToRemember() async throws {
+        let (model, memory, _) = try await remembering([:])
+        model.draft = "Start"
+        await model.send()
+        XCTAssertTrue(model.choicesAreOpen)
+        XCTAssertTrue(memory.used.isEmpty)
+    }
+
+    func testAFirstMessageWithNoClearAnswerIsRememberedOnce() async throws {
+        let transport = try RefusingTransport(
+            log: fixture().filter { $0.seq <= 1 }, sendError: .internalError,
+            optionsForAgent: { Self.options(for: $0 ?? .claude, scripted: false) })
+        let (model, memory, _) = try await remembering([:], over: transport)
+        await pick(pokemon, in: model)
+        await model.choose(.model, "c3")
+        model.setWorktree(false)
+        model.draft = "Start"
+        await model.send()
+        model.draft = "More"
+        await model.send()
+        XCTAssertEqual(memory.used.map(\.folder), [pokemon])
+        XCTAssertEqual(memory.used.first?.picks,
+                       .init(agent: .claude, model: "c3", project: pokemon, worktree: false))
+    }
+
     private func profileModel(scriptProfile: String?) async throws -> (ConversationViewModel, RefusingTransport) {
         let transport = try RefusingTransport(log: fixture().filter { $0.seq <= 1 }, options: { _ in
             ConversationOptionsResult(
@@ -1524,6 +1840,129 @@ final class ConversationViewModelTests: XCTestCase {
         let answers = await transport.requests(of: .answer)
         XCTAssertEqual(answers.count, 1)
     }
+
+    func testBackgroundWorkKeepsTheConversationFromReadingAsIdle() async throws {
+        let (model, transport) = try await make()
+        let tasks = [ConversationBackgroundTask(id: "b", kind: .command, title: "Run the suite"),
+                     ConversationBackgroundTask(id: "a", kind: .agent, title: "")]
+        try await transport.append(.stateChanged(.init(kind: .waiting, waitingFor: .message, background: tasks)))
+        try await until { !model.state.background.isEmpty }
+        XCTAssertEqual(model.stateLineText, "Working · Run the suite, Subagent")
+        XCTAssertEqual(ConversationWording.stateDescription(model.state), "Working · 2 in background")
+        // It is free to take a message, and only a stop for that work reaches it.
+        XCTAssertFalse(model.canInterrupt)
+        XCTAssertFalse(model.isWorking)
+        await model.interrupt()
+        await model.stopBackground()
+        let stops = try await transport.requests(of: .interrupt).map {
+            try JSONDecoder().decode(ConversationRequest.Interrupt.self, from: $0.payload).background
+        }
+        XCTAssertEqual(stops, [true])
+
+        try await transport.append(.stateChanged(.init(kind: .working, headline: "Reading", background: tasks)))
+        try await until { model.isWorking }
+        XCTAssertEqual(model.stateLineText, "Working · Reading")
+        XCTAssertFalse(model.canStopBackground)
+
+        try await transport.append(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
+        try await until { model.stateLineText == "Idle" }
+    }
+
+    // MARK: Steering
+
+    private func queue(_ ids: String..., in transport: ScriptedConversationTransport) async throws {
+        let author = ConversationAuthor(clientId: "c", name: "Test Mac", kind: .mac)
+        try await transport.append(.stateChanged(.init(kind: .working)))
+        for id in ids {
+            try await transport.append(.userMessage(.init(message: id, text: id, author: author, delivery: .queued)))
+        }
+    }
+
+    private func message(_ id: String, in model: ConversationViewModel) -> ConversationMessageEntry? {
+        model.entries.lazy.compactMap {
+            if case .userMessage(let message) = $0, message.id == id { message } else { nil }
+        }.first
+    }
+
+    private func label(_ id: String, in model: ConversationViewModel) -> String? {
+        message(id, in: model).flatMap { model.steerLabel(for: $0) }
+    }
+
+    func testOnlyTheLastQueuedMessageSteersAndItTakesTheWholeQueue() async throws {
+        let (model, transport) = try await make()
+        try await queue("q1", in: transport)
+        try await until { message("q1", in: model) != nil }
+        XCTAssertEqual(label("q1", in: model), "Steer now")
+        try await queue("q2", "q3", in: transport)
+        try await until { message("q3", in: model) != nil }
+        XCTAssertNil(label("q1", in: model))
+        XCTAssertNil(label("q2", in: model))
+        XCTAssertEqual(label("q3", in: model), "Steer all 3 now")
+
+        await model.steerQueue()
+        let frames = await transport.requests(of: .steer)
+        XCTAssertEqual(frames.count, 1)
+        let sent = try JSONDecoder().decode(ConversationRequest.Steer.self, from: XCTUnwrap(frames.first).payload)
+        XCTAssertEqual(sent.message, "q3")
+
+        for id in ["q1", "q2", "q3"] { try await transport.append(.messageDelivery(message: id, delivery: .steering)) }
+        try await until { message("q3", in: model)?.delivery == .steering }
+        XCTAssertNil(label("q3", in: model))
+        XCTAssertNotNil(ConversationWording.deliveryLabel(.steering))
+    }
+
+    func testWhatIsQueuedIsKeptOutOfTheConversationWhileTheAgentWorks() async throws {
+        let (model, transport) = try await make()
+        try await queue("q1", in: transport)
+        try await until { model.messageQueue.map(\.id) == ["q1"] }
+        XCTAssertFalse(model.transcript.contains { $0.id == "message:q1" })
+
+        // Between turns nothing has taken it yet, so it does not show in the conversation and leave.
+        try await transport.append(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
+        try await until { !model.canInterrupt }
+        XCTAssertEqual(model.messageQueue.map(\.id), ["q1"])
+        try await transport.append(.messageDelivery(message: "q1", delivery: .sending))
+        try await until { model.messageQueue.isEmpty }
+        XCTAssertEqual(model.transcript.last?.id, "message:q1")
+    }
+
+    private func steers(_ transport: ScriptedConversationTransport) async throws -> [Bool?] {
+        try await transport.requests(of: .send).map {
+            try JSONDecoder().decode(ConversationRequest.Send.self, from: $0.payload).steer
+        }
+    }
+
+    func testSendingQueuesUnlessAskedToSteer() async throws {
+        let (model, transport) = try await make()
+        try await queue(in: transport)
+        try await until { model.canSteer }
+        model.draft = "after"
+        await model.send()
+        model.draft = "now"
+        await model.send(steer: true)
+        let sent = try await steers(transport)
+        XCTAssertEqual(sent, [nil, true])
+    }
+
+    func testAServerThatCannotSteerQueuesInstead() async throws {
+        let (model, transport) = try await make()
+        await transport.setFeatures([])
+        await transport.disconnect()
+        try await until { !model.isConnected }
+        await transport.reconnect()
+        try await until { model.isLive }
+        try await queue("q1", in: transport)
+        try await until { message("q1", in: model) != nil }
+        XCTAssertFalse(model.canSteer)
+        XCTAssertNil(label("q1", in: model))
+        await model.steerQueue()
+        model.draft = "now"
+        await model.send(steer: true)
+        let sent = try await steers(transport)
+        XCTAssertEqual(sent, [nil])
+        let steerRequests = await transport.requests(of: .steer)
+        XCTAssertTrue(steerRequests.isEmpty)
+    }
 }
 
 /// A server that turns every message down, gives each create its own conversation, and can
@@ -1533,9 +1972,10 @@ private actor RefusingTransport: ConversationTransport {
     nonisolated let isRelayed = false
     private nonisolated let continuation: AsyncStream<ConversationTransportEvent>.Continuation
     private let scripted: ScriptedConversationTransport
-    private let sendError: ConversationErrorCode
+    private var sendError: ConversationErrorCode
     private let options: (@Sendable (_ project: String?) -> ConversationOptionsResult)?
     private let optionsForAgent: (@Sendable (ConversationAgent?) -> ConversationOptionsResult)?
+    private let optionsForBoth: (@Sendable (ConversationAgent?, String?) -> ConversationOptionsResult)?
     private var kinds: [UInt8] = []
     private var created: [Data] = []
     private var asked: [Data] = []
@@ -1552,10 +1992,12 @@ private actor RefusingTransport: ConversationTransport {
     init(log: [ConversationSequencedEvent], sendError: ConversationErrorCode = .invalid,
          options: (@Sendable (String?) -> ConversationOptionsResult)? = nil, list: [ConversationSummary]? = nil,
          optionsForAgent: (@Sendable (ConversationAgent?) -> ConversationOptionsResult)? = nil,
+         optionsForBoth: (@Sendable (ConversationAgent?, String?) -> ConversationOptionsResult)? = nil,
          folders: (@Sendable (String) -> [String]?)? = nil) {
         self.folders = folders
         self.list = list
         self.optionsForAgent = optionsForAgent
+        self.optionsForBoth = optionsForBoth
         (events, continuation) = AsyncStream.makeStream(of: ConversationTransportEvent.self)
         scripted = ScriptedConversationTransport(events: log)
         self.sendError = sendError
@@ -1584,6 +2026,8 @@ private actor RefusingTransport: ConversationTransport {
         nextOptions = result
         holdsNextOptions = true
     }
+
+    func failSends(with code: ConversationErrorCode) { sendError = code }
 
     /// The next message gets its answer only when released.
     func holdNextSend() { holdsNextSend = true }
@@ -1655,7 +2099,8 @@ private actor RefusingTransport: ConversationTransport {
         case .options:
             self.asked.append(frame.payload)
             let asked = try JSONDecoder().decode(ConversationRequest.Options.self, from: frame.payload)
-            guard let result = nextOptions ?? optionsForAgent?(asked.agent) ?? options?(asked.project) else {
+            guard let result = nextOptions ?? optionsForBoth?(asked.agent, asked.project)
+                ?? optionsForAgent?(asked.agent) ?? options?(asked.project) else {
                 try await scripted.send(frame)
                 return
             }

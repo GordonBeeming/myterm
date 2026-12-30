@@ -158,6 +158,90 @@ final class ConversationMarkdownTests: XCTestCase {
         ])
     }
 
+    private func cells(_ texts: String...) -> [[ConversationInline]] {
+        texts.map { $0.isEmpty ? [] : [ConversationInline($0)] }
+    }
+
+    func testATableKeepsItsAlignmentLinksAndEveryCell() throws {
+        let link = try XCTUnwrap(URL(string: "https://example.com/a"))
+        let text = #"""
+        Results
+        | Name | Count | State | Link |
+        |:-----|------:|:---:|---|
+        | a \| b | 1 | `x | y` | [After](https://example.com/a) |
+        short | row
+        | too | many | cells | in | here |
+        | one<br>two | | `p \| q` |
+        After
+        """#
+        XCTAssertEqual(ConversationMarkdown.blocks(text), [
+            .paragraph(plain("Results")),
+            .table(ConversationTable(
+                alignments: [.left, .right, .center, .natural], header: cells("Name", "Count", "State", "Link"),
+                rows: [
+                    cells("a | b", "1") + [[.init("x | y", isCode: true)], [.init("After", link: link)]],
+                    cells("short", "row", "", ""),
+                    cells("too", "many", "cells", "in | here"),
+                    cells("one\ntwo", "") + [[.init("p | q", isCode: true)], []],
+                ])),
+            .paragraph(plain("After")),
+        ])
+    }
+
+    func testPipesWithoutADelimiterRowAreNotATable() {
+        for text in ["a | b", "a | b\nc | d", "a | b\n---|---|---", "| a |\n| :: |", "a | b\n| --- | -:- |"] {
+            XCTAssertEqual(ConversationMarkdown.blocks(text), [.paragraph(plain(text))], text)
+        }
+        let wide = String(repeating: "|a", count: 51) + "|\n" + String(repeating: "|-", count: 51) + "|"
+        XCTAssertEqual(ConversationMarkdown.blocks(wide), [.paragraph(plain(wide))])
+        XCTAssertEqual(ConversationMarkdown.blocks("a | b\n---"), [.paragraph(plain("a | b")), .rule])
+    }
+
+    func testATableInsideAListOrAQuoteIsStillATable() {
+        let table = ConversationMarkdownBlock.table(
+            ConversationTable(alignments: [.natural, .natural], header: cells("A", "B"), rows: [cells("1", "2")]))
+        XCTAssertEqual(ConversationMarkdown.blocks("1. one\n   | A | B |\n   |---|---|\n   | 1 | 2 |\n2. two"), [
+            .list(ConversationList(isOrdered: true, items: [.init(content: plain("one"))])), table,
+            .list(ConversationList(isOrdered: true, start: 2, items: [.init(content: plain("two"))])),
+        ])
+        XCTAssertEqual(ConversationMarkdown.blocks("> A | B\n> ---|---\n> 1 | 2"), [.quote([table])])
+    }
+
+    func testTasksStrikethroughAndPictures() throws {
+        XCTAssertEqual(ConversationMarkdown.blocks("- [x] done\n- [ ]\tto do\n- [link] x"), [
+            .list(ConversationList(isOrdered: false, items: [
+                .init(content: plain("done"), isDone: true), .init(content: plain("to do"), isDone: false),
+                .init(content: plain("[link] x")),
+            ])),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines("~~old **bold**~~ ~5 ~~cut"), [
+            .init("old ", isStruck: true), .init("bold", isBold: true, isStruck: true), .init(" ~5 ~~cut"),
+        ])
+        let url = try XCTUnwrap(URL(string: "https://example.com/a.png"))
+        XCTAssertEqual(ConversationMarkdown.inlines("![Shot](https://example.com/a.png)![](https://example.com/a.png) wow!"), [
+            .init("ShotImage", link: url), .init(" wow!"),
+        ])
+        let report = try XCTUnwrap(URL(string: "https://example.com/report"))
+        XCTAssertEqual(ConversationMarkdown.inlines("[![Preview](https://example.com/a.png)](https://example.com/report)"),
+                       [.init("Preview", link: report)])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"~~a\~~b~~ **c\"#), [
+            .init("a~~b", isStruck: true), .init(#" **c\"#),
+        ])
+    }
+
+    func testLabelsNestedTooDeepAreShownAsWritten() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com"))
+        XCTAssertEqual(ConversationMarkdown.inlines("![a ![b ![c](d)](e)](https://example.com)"),
+                       [.init("a b ![c](d)", link: url)])
+        let depth = 50_000
+        for (opener, target) in [("![", "](https://example.com)"), ("[", "](other:x)"), ("![", "](other:x)")] {
+            let nested = String(repeating: opener, count: depth) + "x" + String(repeating: target, count: depth)
+            let runs = ConversationMarkdown.inlines(nested)
+            XCTAssertEqual(runs.count, 1)
+            XCTAssertEqual(runs.first?.text.count, nested.count - 2 * (opener.count + target.count))
+        }
+    }
+
     func testCutOffCodeFenceRendersAsFarAsItGoes() {
         XCTAssertEqual(ConversationMarkdown.blocks("Before\n```rust\nwrite_all("),
                        [.paragraph(plain("Before")), .code(language: "rust", text: "write_all(")])

@@ -26,6 +26,7 @@ enum ConversationMetrics {
     static let bubbleShare: CGFloat = 0.7
     /// What the state line keeps of the shared row: its label and timer.
     static let stateLineReserve: CGFloat = 140
+    static let backgroundReserve: CGFloat = 130
     #if os(iOS)
     static let resizeHandle: CGFloat = 24
     #else

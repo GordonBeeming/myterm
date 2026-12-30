@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::events::{Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status, TurnStatus};
+use super::events::{
+    BackgroundTask, Choice, Image, ItemKind, ItemStatus, Permissions, PromptKind, Status,
+    TurnStatus,
+};
 use super::protocol::{Decision, Failure};
 
 pub struct StartOptions {
@@ -97,6 +100,8 @@ pub enum AgentEvent {
     Status(Status),
     /// The agent changed permission mode itself, such as by leaving plan mode.
     Permissions(Permissions),
+    /// All that is running in the background now, whenever that changes.
+    Background(Vec<BackgroundTask>),
     OpenUrl {
         url: String,
     },
@@ -104,16 +109,59 @@ pub enum AgentEvent {
         message: String,
         code: Option<String>,
     },
+    /// The model has read a message that was steered in.
+    Steered {
+        key: String,
+    },
+    /// A message that was steered in will not be read, or not provably.
+    SteerLost {
+        key: String,
+    },
     Exited,
 }
 
 pub type AgentSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
+/// What a person sends an agent.
+#[derive(Debug, Clone, Copy)]
+pub struct Input<'a> {
+    pub text: &'a str,
+    pub images: &'a [Image],
+}
+
+impl<'a> From<&'a str> for Input<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, images: &[] }
+    }
+}
+
+/// What became of handing over a message to steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steer {
+    Taken,
+    /// The agent may have it, but is too slow to say so to be handed more.
+    Unanswered,
+    /// The agent certainly did not take it.
+    Refused,
+}
+
 /// One running agent session. Dropping it stops the agent.
 pub trait Agent: Send {
-    fn send(&mut self, text: &str) -> Result<(), Failure>;
+    fn send(&mut self, input: Input) -> Result<(), Failure>;
+    /// Puts a message into the turn that is running. Unless it was refused, the agent goes on to
+    /// report `Steered` or `SteerLost` for `key`; if the turn ends with neither said, the agent
+    /// starts the next turn with it by itself.
+    fn steer(&mut self, _key: &str, _input: Input) -> Result<Steer, Failure> {
+        Ok(Steer::Refused)
+    }
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure>;
     fn interrupt(&mut self) -> Result<(), Failure>;
+    /// Ends what the agent left running in the background, which `Background` then reports.
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        Err(Failure::invalid(
+            "This agent cannot stop its background work.",
+        ))
+    }
     /// Gives up on one question nobody can be shown. An adapter that cannot say no to a
     /// question has only stopping the turn.
     fn decline_question(&mut self, _key: &str) -> Result<(), Failure> {

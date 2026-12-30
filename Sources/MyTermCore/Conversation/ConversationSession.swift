@@ -190,13 +190,21 @@ public final class ConversationSession {
     /// Sends a message. If no reply comes the message is shown as uncertain and left to the person.
     /// `id` names the send: it is the entry's `request` in the timeline, before and after the
     /// server logs it, and passing it again repeats this send rather than making another.
-    public func send(_ text: String, to conversation: String, id: String = UUID().uuidString) async throws {
+    /// `steer` puts it into the running turn; a server that cannot do that queues it. One that takes
+    /// no images is told in the text where they are.
+    public func send(_ text: String, images: [ConversationImage] = [], to conversation: String, steer: Bool = false,
+                     id: String = UUID().uuidString) async throws {
+        let attaches = !images.isEmpty && supports(ConversationFeature.images)
+        let text = attaches || images.isEmpty
+            ? text : text + "\n\n" + images.map { "[\($0.name)]: \($0.path)" }.joined(separator: "\n")
         if timelines[conversation] == nil { timelines[conversation] = makeTimeline(conversation) }
-        timelines[conversation]?.addLocalMessage(id: id, text: text)
+        timelines[conversation]?.addLocalMessage(id: id, text: text, images: attaches ? images : [])
         do {
             // A conversation's first send can wait on its setup script.
-            _ = try await request(ConversationRequest.Send(conversation: conversation, text: text), id: id,
-                                  timeout: max(timeout, .seconds(180)), as: ConversationSendResult.self) { [weak self] result in
+            let body = ConversationRequest.Send(
+                conversation: conversation, text: text, images: attaches ? images : nil,
+                steer: steer && supports(ConversationFeature.steer) ? true : nil)
+            _ = try await request(body, id: id, timeout: max(timeout, .seconds(180)), as: ConversationSendResult.self) { [weak self] result in
                 self?.timelines[conversation]?.acceptLocalMessage(id: id, messageID: result.messageId)
             }
         } catch let error as ConversationSessionError {
@@ -215,6 +223,12 @@ public final class ConversationSession {
         }
     }
 
+    /// Steers a queued message along with everything queued ahead of it.
+    public func steer(through message: String, in conversation: String) async throws {
+        _ = try await request(ConversationRequest.Steer(conversation: conversation, message: message),
+                              as: ConversationEmptyResult.self)
+    }
+
     public func answer(_ prompt: String, in conversation: String, decision: ConversationDecision) async throws {
         _ = try await request(
             ConversationRequest.Answer(conversation: conversation, prompt: prompt, decision: decision),
@@ -223,6 +237,11 @@ public final class ConversationSession {
 
     public func interrupt(_ conversation: String) async throws {
         _ = try await request(ConversationRequest.Interrupt(conversation: conversation),
+                              as: ConversationEmptyResult.self)
+    }
+
+    public func stopBackground(_ conversation: String) async throws {
+        _ = try await request(ConversationRequest.Interrupt(conversation: conversation, background: true),
                               as: ConversationEmptyResult.self)
     }
 
