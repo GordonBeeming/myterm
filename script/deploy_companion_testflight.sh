@@ -130,12 +130,24 @@ validate_optional_push_origin() {
 
 render_ci_spec() {
   ditto "$WORKSPACE_ROOT/Companion" "$CI_COMPANION"
-  ruby -ryaml - "$CI_COMPANION/project.yml" "$CI_SPEC" "$WORKSPACE_ROOT" <<'RUBY'
+  ruby -ryaml -rfileutils - "$CI_COMPANION/project.yml" "$CI_SPEC" "$WORKSPACE_ROOT" <<'RUBY'
 source, destination, root = ARGV
 spec = YAML.load_file(source)
 spec.fetch("packages").fetch("MyTerm")["path"] = root
 spec.fetch("packages").fetch("MyTermRemote")["path"] = File.join(root, "Packages/MyTermRemote")
 spec.fetch("packages").fetch("SwiftTerm")["path"] = File.join(root, "Vendor/SwiftTerm")
+# Only Companion is copied, so a source the spec reaches for outside that folder is staged at the
+# same place beside the copy, and the spec's own paths stay as they are.
+spec.fetch("targets").each_value do |target|
+  Array(target["sources"]).each do |entry|
+    next unless entry.is_a?(Hash) && entry["path"].to_s.start_with?("../")
+    original = File.expand_path(entry["path"], File.join(root, "Companion"))
+    abort "a source outside the checkout: #{entry["path"]}" unless original.start_with?(File.join(root, ""))
+    staged = File.expand_path(entry["path"], File.dirname(destination))
+    FileUtils.mkdir_p(File.dirname(staged))
+    FileUtils.cp_r(original, staged)
+  end
+end
 base = spec.fetch("settings").fetch("base")
 base["DEVELOPMENT_TEAM"] = ENV.fetch("APPLE_TEAM_ID")
 base["MARKETING_VERSION"] = ENV.fetch("RELEASE_VERSION")
