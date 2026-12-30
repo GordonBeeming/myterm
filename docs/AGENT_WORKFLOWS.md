@@ -216,7 +216,7 @@ On the Mac, paste an image or an image file with <kbd>⌘V</kbd>. It shows as a 
 
 Under **Conversations** you can also choose the agent for new conversations and each agent's model, reasoning and permissions, for everything, a folder or one workspace. A session setup script, if set there, runs on the server before a conversation's first message. Whether a new workspace or a new pane starts as a terminal, a browser or a conversation is under **General**, in the Workspaces card.
 
-A paired Companion does not show the Mac's conversation tabs. For a server it connects to directly, it lists that server's conversations under **Conversations**, once they have been turned on here.
+A paired iPhone or iPad shows the Mac's conversation tabs beside its terminals and browsers, once both apps are up to date. Start one from **New conversation** in the tab overview, or use **Open a conversation** there to return to one whose tab was closed. The Mac's own setting decides whether new ones can be started. The Companion's **Use conversations (beta)** switch only covers MyTerm servers it connects to directly, whose conversations it lists under **Conversations**.
 
 ### Commands and skills
 
