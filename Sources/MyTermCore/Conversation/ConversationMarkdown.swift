@@ -370,7 +370,12 @@ public enum ConversationMarkdown {
         return runs
     }
 
-    private static func parse(_ characters: [Character], style: ConversationInline,
+    /// Enough for a picture inside a link. Labels nested deeper are shown as written, because each
+    /// level is another call and an answer can hold enough of them to run out of stack.
+    private static let deepestLabel = 2
+
+    /// `labels` counts the link and picture labels these characters are inside.
+    private static func parse(_ characters: [Character], style: ConversationInline, labels: Int = 0,
                               into runs: inout [ConversationInline]) {
         var plain = ""
         var index = 0
@@ -406,34 +411,36 @@ public enum ConversationMarkdown {
                 run.isCode = true
                 emit(run)
                 index = span.end
-            } else if character == "[", style.link == nil, let link = link(characters, at: index) {
+            } else if character == "[", style.link == nil, labels < deepestLabel,
+                      let link = link(characters, at: index) {
                 flush()
                 var inner = style
                 inner.link = link.url
-                parse(link.label, style: inner, into: &runs)
+                parse(link.label, style: inner, labels: labels + 1, into: &runs)
                 index = link.end
-            } else if character == "!", index + 1 < characters.count,
+            } else if character == "!", labels < deepestLabel, index + 1 < characters.count,
                       characters[index + 1] == "[", let image = link(characters, at: index + 1) {
                 // A picture is offered as a link to it, named by its description, unless it is
                 // itself the label of a link.
                 flush()
                 var inner = style
                 inner.link = style.link ?? image.url
-                parse(image.label.isEmpty ? Array("Image") : image.label, style: inner, into: &runs)
+                parse(image.label.isEmpty ? Array("Image") : image.label, style: inner, labels: labels + 1,
+                      into: &runs)
                 index = image.end
             } else if character == "~", !style.isStruck, runLength(characters, at: index) == 2,
                       let span = emphasis(characters, at: index) {
                 flush()
                 var inner = style
                 inner.isStruck = true
-                parse(span.body, style: inner, into: &runs)
+                parse(span.body, style: inner, labels: labels, into: &runs)
                 index = span.end
             } else if character == "*" || character == "_", let span = emphasis(characters, at: index) {
                 flush()
                 var inner = style
                 if span.width >= 2 { inner.isBold = true }
                 if span.width != 2 { inner.isItalic = true }
-                parse(span.body, style: inner, into: &runs)
+                parse(span.body, style: inner, labels: labels, into: &runs)
                 index = span.end
             } else if character == "h", style.link == nil, let link = bareURL(characters, at: index) {
                 flush()

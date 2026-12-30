@@ -136,7 +136,8 @@ struct ConversationAttributedText {
 
     private func append(_ table: ConversationTable, to result: NSMutableAttributedString, inset: CGFloat,
                         color: Color) {
-        let cells = ([table.header] + table.rows).enumerated().map { row, cells in
+        let contents = [table.header] + table.rows
+        let cells = contents.enumerated().map { row, cells in
             cells.map { content in
                 line(content.isEmpty ? [ConversationInline(Self.emptyCell)] : content, size: ConversationMetrics.body,
                      weight: row == 0 ? .semibold : .regular, color: color, style: NSParagraphStyle())
@@ -168,7 +169,7 @@ struct ConversationAttributedText {
                 let cell = NSMutableAttributedString(attributedString: text)
                 cell.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: cell.length))
                 let end = cell.length - 1
-                if text.string.hasPrefix(Self.emptyCell) {
+                if contents[row][column].isEmpty {
                     cell.addAttribute(Self.copied, value: "", range: NSRange(location: 0, length: end))
                 }
                 cell.addAttribute(Self.copied, value: column == texts.count - 1 ? "\n" : "\t",

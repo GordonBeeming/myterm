@@ -1138,6 +1138,25 @@ fn what_a_subagent_asks_outlasts_the_turn_and_ends_with_its_answer() {
 }
 
 #[test]
+fn what_claude_asked_itself_is_cleared_when_a_subagent_keeps_the_turn_open() {
+    let mut own = permission_request(Value::Null);
+    own["request_id"] = "own".into();
+    let mut replay = fed(&[own, asked_by_a_subagent()]);
+    let output = replay.protocol.receive(&turn_over().to_string());
+    let cleared: Vec<_> = output
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::PromptCleared { key } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cleared, ["own"]);
+    replay.take(output);
+    assert_eq!(marks(&replay), ["turn", "ask", "ask"]);
+}
+
+#[test]
 fn a_turn_kept_open_for_a_subagent_ends_as_claude_ended_it() {
     let allow = Decision {
         choice: Some("allow".into()),

@@ -898,10 +898,16 @@ impl Protocol {
         self.denied.clear();
         // Except what a subagent asked: it waits for an answer however long the turn is over.
         let ends_all = status == TurnStatus::Interrupted;
-        self.permissions
-            .retain(|_, asked| asked.subagent && !ends_all);
-        self.questions
-            .retain(|_, asked| asked.subagent && !ends_all);
+        let permissions = self.permissions.iter().map(|(id, it)| (id, it.subagent));
+        let questions = self.questions.iter().map(|(id, it)| (id, it.subagent));
+        let over: Vec<_> = permissions
+            .chain(questions)
+            .filter(|(_, subagent)| ends_all || !subagent)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for request in over {
+            self.cancel(&request, output);
+        }
         // A whole turn went by for these without an echo, so none is coming. Any steered since
         // have still to be read.
         let lost = self.steers.drain(..std::mem::take(&mut self.following));

@@ -49,7 +49,9 @@ The jump palette searches folder, workspace, terminal and browser names. Press <
 | Send into the work under way (steer) | <kbd>⌘↩</kbd> |
 | Paste an image into the message | <kbd>⌘V</kbd> |
 | New line | <kbd>⇧↩</kbd> |
-| Stop the agent | <kbd>esc</kbd> |
+| Stop the current reply | <kbd>esc</kbd> |
+
+<kbd>esc</kbd> leaves background work running. Use **Stop background work** to end that.
 
 ## Browser
 

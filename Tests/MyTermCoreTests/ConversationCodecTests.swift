@@ -229,6 +229,19 @@ final class ConversationMarkdownTests: XCTestCase {
         ])
     }
 
+    func testLabelsNestedTooDeepAreShownAsWritten() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com"))
+        XCTAssertEqual(ConversationMarkdown.inlines("![a ![b ![c](d)](e)](https://example.com)"),
+                       [.init("a b ![c](d)", link: url)])
+        let depth = 50_000
+        for (opener, target) in [("![", "](https://example.com)"), ("[", "](other:x)"), ("![", "](other:x)")] {
+            let nested = String(repeating: opener, count: depth) + "x" + String(repeating: target, count: depth)
+            let runs = ConversationMarkdown.inlines(nested)
+            XCTAssertEqual(runs.count, 1)
+            XCTAssertEqual(runs.first?.text.count, nested.count - 2 * (opener.count + target.count))
+        }
+    }
+
     func testCutOffCodeFenceRendersAsFarAsItGoes() {
         XCTAssertEqual(ConversationMarkdown.blocks("Before\n```rust\nwrite_all("),
                        [.paragraph(plain("Before")), .code(language: "rust", text: "write_all(")])
