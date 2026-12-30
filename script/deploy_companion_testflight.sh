@@ -141,8 +141,9 @@ spec.fetch("packages").fetch("SwiftTerm")["path"] = File.join(root, "Vendor/Swif
 spec.fetch("targets").each_value do |target|
   Array(target["sources"]).each do |entry|
     next unless entry.is_a?(Hash) && entry["path"].to_s.start_with?("../")
-    original = File.expand_path(entry["path"], File.join(root, "Companion"))
-    abort "a source outside the checkout: #{entry["path"]}" unless original.start_with?(File.join(root, ""))
+    # Resolved through any link, so a folder that points out of the checkout is caught as well.
+    original = File.realpath(File.expand_path(entry["path"], File.join(root, "Companion")))
+    abort "a source outside the checkout: #{entry["path"]}" unless original.start_with?(File.join(File.realpath(root), ""))
     staged = File.expand_path(entry["path"], File.dirname(destination))
     FileUtils.mkdir_p(File.dirname(staged))
     FileUtils.cp_r(original, staged)
