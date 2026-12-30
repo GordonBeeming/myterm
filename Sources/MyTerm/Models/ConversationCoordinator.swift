@@ -25,6 +25,8 @@ final class ConversationCoordinator {
     @ObservationIgnored let server: (any ConversationServer)?
     @ObservationIgnored let memory: ConversationMemoryStore
     @ObservationIgnored var connectTimeout: Duration = .seconds(10)
+    /// How long a Companion's attach waits for the host to describe a conversation.
+    @ObservationIgnored var lookupTimeout: Duration = .seconds(10)
     @ObservationIgnored private var transport: (any ConversationTransport)?
     @ObservationIgnored private var fixtureTransport: (any ConversationTransport)?
     @ObservationIgnored private var models: [PaneID: ConversationViewModel] = [:]

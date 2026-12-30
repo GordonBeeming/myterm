@@ -257,6 +257,7 @@ final class AppModel {
     var newFolderDraft = ""
     var settingsScope = TerminalSettingsScope.global
     private(set) var stateVersion = 0
+    @ObservationIgnored var companionConversationTabs: [CompanionConversationTab] = []
     @ObservationIgnored var updateWindow: NSWindow?
     @ObservationIgnored var updateRestartTask: Task<Void, Never>?
     var waitsToRestartAfterUpdate = false
@@ -4276,6 +4277,16 @@ final class AppModel {
         try performCompanionMutation {
             let tabID: TabID
             switch payload.kind {
+            case .conversation:
+                let settings = try store.resolvedSettings(for: workspaceID)
+                let source = store.workspaces.first { $0.id == workspaceID }?.group(id: groupID)?.selectedTab
+                guard let content = try newConversationContent(
+                    settings: settings, workspaceID: workspaceID,
+                    baseFolder: { try conversationBaseFolder(from: source, in: workspaceID) }) else {
+                    throw CompanionCommandError.conversationsUnavailable
+                }
+                tabID = try store.addTab(
+                    to: workspaceID, tabGroupID: groupID, content: content, selectsCreatedTab: false)
             case .terminal:
                 let directory = try newSessionWorkingDirectory(for: workspaceID)
                 tabID = try store.addTerminalTab(

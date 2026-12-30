@@ -103,6 +103,7 @@ extension AppModel {
         guard isOn else {
             updateGlobalSettings { $0.usesConversations = false }
             conversations.refreshOptions()
+            companionHost.workspaceDidChange()
             await recordWhetherServerHasConversations()
             return
         }
@@ -121,6 +122,7 @@ extension AppModel {
             conversations.recordUsed()
             updateGlobalSettings { $0.usesConversations = true }
             conversations.refreshOptions()
+            companionHost.workspaceDidChange()
         } catch {
             errorDescription = error.localizedDescription
             if !wasEnabled, conversationTabs.isEmpty, !conversations.memory.hasUsedConversations {
@@ -199,7 +201,7 @@ extension AppModel {
         }
     }
 
-    private func newConversationContent(
+    func newConversationContent(
         settings: TerminalPreferences,
         workspaceID: WorkspaceID,
         baseFolder: () throws -> URL
@@ -300,7 +302,14 @@ extension AppModel {
         for pane: ConversationPaneSession,
         workspaceID: WorkspaceID
     ) -> ConversationViewModel {
-        if let model = conversations.model(for: pane.paneID) { return model }
+        // A paired Companion can bind a tab while this pane already has a model for it.
+        if let model = conversations.model(for: pane.paneID),
+           pane.conversationID == nil || model.conversationID == pane.conversationID || model.isSending {
+            return model
+        }
+        let replaced = conversations.model(for: pane.paneID)
+        let carriedDraft = replaced?.draft ?? ""
+        if replaced != nil { conversations.release(pane.paneID) }
         let paneID = pane.paneID
         let model = ConversationViewModel(
             session: conversations.start(),
@@ -334,7 +343,7 @@ extension AppModel {
         model.usesSetupScript = { [weak self] in
             self?.store.globalSettings.conversationSetupScript.isEmpty == false
         }
-        model.onConversationCreated = { [weak self] summary in
+        model.onConversationCreated = { [weak self] summary, _ in
             self?.conversationWasCreated(summary, paneID: paneID)
         }
         model.onPicksChanged = { [weak self] picks in
@@ -359,6 +368,8 @@ extension AppModel {
             self?.splitConversationPane(paneID, withTerminalAt: folder)
         }
         conversations.keep(model, for: paneID)
+        if !carriedDraft.isEmpty { model.draft = carriedDraft }
+        if replaced != nil { Task { await model.activate() } }
         if pane.conversationID == nil, model.picks.agent != pane.agent {
             // Later, because a pane makes its model while SwiftUI is drawing it.
             Task { [weak self, weak model] in
@@ -368,6 +379,22 @@ extension AppModel {
         }
         watchAgentPages(of: model, paneID: paneID)
         return model
+    }
+
+    /// Moves an open pane over to the conversation its tab was bound to. A message being sent
+    /// finishes first: the model holding it is the only place it can come back to.
+    func refreshConversationModel(paneID: PaneID) {
+        guard let location = conversationTab(paneID), let bound = location.pane.conversationID,
+              let model = conversations.model(for: paneID), model.conversationID != bound else { return }
+        guard model.isSending else {
+            _ = conversationViewModel(for: location.pane, workspaceID: location.workspaceID)
+            return
+        }
+        withObservationTracking {
+            _ = model.isSending
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.refreshConversationModel(paneID: paneID) }
+        }
     }
 
     /// Pages an agent asks for open even while its tab is not the one on screen.
@@ -573,9 +600,22 @@ extension AppModel {
                 self.conversations.refreshReadConversations()
                 self.forgetRowReadsOfMovedOnConversations()
                 self.markConversationsInFrontOfUserRead()
+                self.tellCompanionsAboutConversations()
                 self.trackConversationStates(of: session)
             }
         }
+    }
+
+    /// Changes nothing else would report to a paired Companion: what a tab shows and how it is doing.
+    private func tellCompanionsAboutConversations() {
+        let shown = conversationTabs.map { location in
+            CompanionConversationTab(
+                tabID: location.tab.id, pane: location.pane,
+                activity: conversationState(for: location.tab)?.agentActivity)
+        }
+        guard shown != companionConversationTabs else { return }
+        companionConversationTabs = shown
+        companionHost.workspaceDidChange()
     }
 
     private func forgetRowReadsOfMovedOnConversations() {

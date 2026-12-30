@@ -93,6 +93,15 @@ final class CompanionHostModel {
         var attachingSessions: [TerminalSessionID: [TerminalRemoteOutput]] = [:]
         var attachingOverflow: Set<TerminalSessionID> = []
         let outboundQueue = CompanionConnectionWorkQueue(limits: .outbound)
+        var conversationTunnel: CompanionConversationTunnel?
+        /// Which tab list this peer was last sent, so its positions are read against that one.
+        var sawConversationTabs = false
+        var attachTasks: [UUID: Task<Void, Never>] = [:]
+        /// The newest attach, which the next one waits for.
+        var attachTail: Task<Void, Never>?
+        var supportsConversations: Bool {
+            clientHello.capabilities.contains(ConversationTunnelParameters.capability)
+        }
 
         init(connectionID: UUID, peer: PairedPeer, helloChannel: SecureRelayChannel, helloEpoch: UUID,
              clientHello: HelloParameters, hostHello: HelloParameters) {
@@ -1489,7 +1498,8 @@ final class CompanionHostModel {
             agreementKey: identity.agreementKey.publicKey,
             notificationSigningKey: identity.notificationSigningKey.publicKey,
             capabilities: ["workspace-v1", "terminal-checkpoint-v1", "control-lease-v1", "browser-proxy-v1",
-                           RemoteBrowserCookiePullRequest.capability, RemoteImageAbortPayload.capability]
+                           RemoteBrowserCookiePullRequest.capability, RemoteImageAbortPayload.capability,
+                           ConversationTunnelParameters.capability]
         )
         try requireConnectionGeneration(generation)
         if let existingPeer, peersByConnection[connectionID] === existingPeer {
@@ -1539,6 +1549,8 @@ final class CompanionHostModel {
                     send(.browserTunnel(metadata, .init(streamID: parameters.streamID, action: .close)), to: peer)
                 }
             }
+        case .conversationTunnel(_, let parameters):
+            handleConversationTunnel(parameters, peer: peer)
         case .workspaceRequest(let metadata, _):
             sendWorkspaceSnapshot(to: peer, requestID: metadata.requestID)
         case .command(let metadata, let command):
@@ -1751,6 +1763,10 @@ final class CompanionHostModel {
             }
             let result: Data?
             switch command.operation {
+            case .conversationAttach:
+                // Replies when it is done.
+                try startConversationAttach(metadata: metadata, command: command, peer: peer)
+                return
             case .terminalAbortImage:
                 let payload = try JSONDecoder().decode(RemoteImageAbortPayload.self, from: command.payload)
                 let target = try terminalTarget(metadata, allowingAttachedPeer: peer)
@@ -1839,7 +1855,10 @@ final class CompanionHostModel {
                 result = nil
             default:
                 guard let appModel else { throw RemoteError.offline }
-                result = try await appModel.performCompanionCommandAwaitingTerminalStop(metadata: metadata, command: command)
+                result = try await appModel.performCompanionCommandAwaitingTerminalStop(
+                    metadata: metadata, command: command,
+                    peerSupportsConversations: peer.supportsConversations,
+                    peerSeesConversations: peer.sawConversationTabs)
                 workspaceRevision &+= 1
                 for connection in peersByConnection.values { connection.browserSessions.prune(model: appModel) }
             }
@@ -2422,28 +2441,50 @@ final class CompanionHostModel {
     }
 
     private func sendWorkspaceSnapshot(to peer: PeerConnection, requestID: UUID?) {
-        guard let model = encodedWorkspaceProjection() else { return }
-        sendWorkspaceSnapshot(model, to: peer, requestID: requestID)
+        guard let projection = encodedWorkspaceProjection(supportsConversations: peer.supportsConversations) else {
+            return
+        }
+        sendWorkspaceSnapshot(projection, to: peer, requestID: requestID)
     }
 
-    /// Builds and encodes the projection once. Each peer used to get its own rebuild and its own
-    /// JSON encode of identical bytes, on the main actor, for every change.
-    private func encodedWorkspaceProjection() -> Data? {
+    /// Builds and encodes the projection once for every peer that takes the same shape. Each peer
+    /// used to get its own rebuild and its own JSON encode of identical bytes, on the main actor,
+    /// for every change.
+    private func encodedWorkspaceProjection(supportsConversations: Bool)
+        -> (model: Data, includesConversations: Bool)? {
         guard let appModel else { return nil }
         do {
-            return try JSONEncoder().encode(appModel.companionWorkspaceProjection())
+            return try appModel.companionProjectionModel(
+                supportsConversations: supportsConversations,
+                fits: { self.fitsOneWorkspacesMessage($0) })
         } catch {
             logger.error("Workspace projection encoding failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
 
-    private func sendWorkspaceSnapshot(_ model: Data, to peer: PeerConnection, requestID: UUID?) {
+    private func fitsOneWorkspacesMessage(_ model: Data) -> Bool {
+        // Base64 grows the model by a third, so only one near the limit needs encoding to find out.
+        let limit = min(InnerMessageCodec.maximumBytes, AuthenticatedSender.maximumPlaintextBytes)
+        if model.count / 3 * 4 + 1_024 < limit { return true }
+        do {
+            return try InnerMessageCodec.encode(.workspaces(
+                makeMetadata(requestID: UUID()),
+                WorkspacesParameters(generation: runtimeID, revision: workspaceRevision, model: model)
+            )).count <= limit
+        } catch {
+            return false
+        }
+    }
+
+    private func sendWorkspaceSnapshot(_ projection: (model: Data, includesConversations: Bool),
+                                       to peer: PeerConnection, requestID: UUID?) {
         guard peer.applicationChannel != nil else { return }
+        peer.sawConversationTabs = projection.includesConversations
         send(
             .workspaces(
                 makeMetadata(requestID: requestID),
-                WorkspacesParameters(generation: runtimeID, revision: workspaceRevision, model: model)
+                WorkspacesParameters(generation: runtimeID, revision: workspaceRevision, model: projection.model)
             ),
             to: peer
         )
@@ -2451,8 +2492,11 @@ final class CompanionHostModel {
 
     private func broadcastWorkspaceSnapshot() {
         let peers = peersByConnection.values.filter { $0.applicationChannel != nil }
-        guard !peers.isEmpty, let model = encodedWorkspaceProjection() else { return }
-        for peer in peers { sendWorkspaceSnapshot(model, to: peer, requestID: nil) }
+        for (supportsConversations, group) in Dictionary(grouping: peers, by: \.supportsConversations) {
+            guard let projection = encodedWorkspaceProjection(
+                supportsConversations: supportsConversations) else { continue }
+            for peer in group { sendWorkspaceSnapshot(projection, to: peer, requestID: nil) }
+        }
     }
 
     private func send(_ message: InnerMessage, to peer: PeerConnection) {
@@ -2460,26 +2504,117 @@ final class CompanionHostModel {
               let channel = peer.applicationChannel, let transport else { return }
         do {
             let cost = try InnerMessageCodec.encode(message).count
-            try peer.outboundQueue.enqueue(cost: cost) { [weak self] in
-                do {
-                    try await channel.send(
-                        message,
-                        destinationConnectionID: peer.connectionID,
-                        over: transport
-                    )
-                } catch {
-                    self?.logger.error(
-                        "Companion message delivery failed: \(error.localizedDescription, privacy: .public)"
-                    )
-                    await self?.disconnectConnection(
-                        peer.connectionID,
-                        drainOutbound: false
-                    )
-                }
-            }
+            try peer.outboundQueue.enqueue(
+                cost: cost, operation: delivery(of: message, over: channel, transport, to: peer))
         } catch {
             logger.error("Companion outbound queue overflow: \(error.localizedDescription, privacy: .public)")
             Task { [weak self] in await self?.disconnectConnection(peer.connectionID) }
+        }
+    }
+
+    private func delivery(of message: InnerMessage, over channel: SecureRelayChannel,
+                          _ transport: any CompanionRelayTransport, to peer: PeerConnection)
+        -> @MainActor () async -> Void {
+        { [weak self] in
+            do {
+                try await channel.send(message, destinationConnectionID: peer.connectionID, over: transport)
+            } catch {
+                self?.logger.error(
+                    "Companion message delivery failed: \(error.localizedDescription, privacy: .public)")
+                await self?.disconnectConnection(peer.connectionID, drainOutbound: false)
+            }
+        }
+    }
+
+    // MARK: Conversations
+
+    private func handleConversationTunnel(_ parameters: ConversationTunnelParameters, peer: PeerConnection) {
+        guard peer.supportsConversations, peersByConnection[peer.connectionID] === peer else {
+            logger.error("Ignored a conversation message from a peer that cannot use conversations.")
+            return
+        }
+        let tunnel: CompanionConversationTunnel
+        if let existing = peer.conversationTunnel {
+            tunnel = existing
+        } else {
+            tunnel = CompanionConversationTunnel(
+                connectionID: peer.connectionID,
+                makeTransport: { [weak self] in self?.appModel?.makeCompanionConversationTransport() },
+                allowsCreating: { [weak self] in self?.appModel?.offersNewCompanionConversations == true },
+                deliver: { [weak self, weak peer] parameters in
+                    guard let self, let peer else { throw CancellationError() }
+                    try await self.sendWaiting(parameters, to: peer)
+                })
+            peer.conversationTunnel = tunnel
+        }
+        tunnel.handle(parameters)
+    }
+
+    /// Conversation output waits for room rather than overflowing the queue terminals also use.
+    private func sendWaiting(_ parameters: ConversationTunnelParameters, to peer: PeerConnection) async throws {
+        guard peersByConnection[peer.connectionID] === peer,
+              let channel = peer.applicationChannel, let transport else { throw RemoteError.disconnected }
+        let message = InnerMessage.conversationTunnel(makeMetadata(), parameters)
+        try await peer.outboundQueue.enqueueWaiting(
+            cost: try InnerMessageCodec.encode(message).count,
+            operation: delivery(of: message, over: channel, transport, to: peer))
+    }
+
+    /// Runs outside the peer's inbound queue, so a slow conversation host never holds terminal
+    /// input, and one at a time, so an attach the Companion gave up on cannot finish after the next.
+    private func startConversationAttach(metadata: MessageMetadata, command: CommandParameters,
+                                         peer: PeerConnection) throws {
+        guard peer.supportsConversations else { throw CompanionCommandError.unsupportedOperation }
+        guard let rawWorkspaceID = metadata.workspaceID, let rawGroupID = metadata.groupID else {
+            throw CompanionCommandError.wrongTarget
+        }
+        guard command.payload.count <= 1_024 else { throw CompanionCommandError.invalidPayload }
+        let payload: RemoteConversationAttachPayload
+        do { payload = try JSONDecoder().decode(RemoteConversationAttachPayload.self, from: command.payload) }
+        catch { throw CompanionCommandError.invalidPayload }
+        guard peer.attachTasks.count < 16 else { throw RemoteError.messageTooLarge }
+        let previous = peer.attachTail
+        let taskID = UUID()
+        let tabID = metadata.tabID.map { TabID(rawValue: $0) }
+        let task = Task { [weak self, weak peer] in
+            await previous?.value
+            guard let self, let peer else { return }
+            defer { peer.attachTasks[taskID] = nil }
+            guard !Task.isCancelled else { return }
+            await self.attachConversation(
+                payload, requestID: metadata.requestID, workspaceID: WorkspaceID(rawValue: rawWorkspaceID),
+                groupID: TabGroupID(rawValue: rawGroupID), tabID: tabID, peer: peer)
+        }
+        peer.attachTasks[taskID] = task
+        peer.attachTail = task
+    }
+
+    private func attachConversation(_ payload: RemoteConversationAttachPayload, requestID: UUID?,
+                                    workspaceID: WorkspaceID, groupID: TabGroupID, tabID: TabID?,
+                                    peer: PeerConnection) async {
+        let isCurrent: () -> Bool = { [weak self, weak peer] in
+            guard let self, let peer else { return false }
+            return self.peersByConnection[peer.connectionID] === peer
+        }
+        do {
+            guard let appModel else { throw RemoteError.offline }
+            let result = try await appModel.attachCompanionConversation(
+                workspaceID: workspaceID, groupID: groupID, tabID: tabID, payload: payload,
+                isCurrent: isCurrent)
+            workspaceRevision &+= 1
+            send(.commandResult(
+                makeMetadata(requestID: requestID),
+                CommandResultParameters(succeeded: true, result: try JSONEncoder().encode(result))), to: peer)
+            broadcastWorkspaceSnapshot()
+        } catch {
+            guard isCurrent(), !(error is CancellationError) else { return }
+            logger.error("Conversation attach failed: \(error.localizedDescription, privacy: .public)")
+            let code = (error as? CompanionCommandError)?.code
+                ?? (error is CompanionConversationAttachError ? "conversation_unavailable" : "command_failed")
+            send(.commandResult(
+                makeMetadata(requestID: requestID),
+                CommandResultParameters(succeeded: false, errorCode: code,
+                                        errorMessage: error.localizedDescription)), to: peer)
         }
     }
 
@@ -2600,6 +2735,7 @@ final class CompanionHostModel {
         }
         let removedPeer = peersByConnection.removeValue(forKey: connectionID)
         removedPeer?.browserSessions.closeAll()
+        if let removedPeer { endConversationWork(of: removedPeer) }
         var affectedSessions = removedPeer?.attachedSessions ?? []
         if let removedPeer {
             affectedSessions.formUnion(removedPeer.attachingSessions.keys)
@@ -2621,6 +2757,12 @@ final class CompanionHostModel {
             }
         }
         for sessionID in affectedSessions { updateRemoteCapture(sessionID: sessionID) }
+    }
+
+    private func endConversationWork(of peer: PeerConnection) {
+        peer.conversationTunnel?.tearDown()
+        for task in peer.attachTasks.values { task.cancel() }
+        peer.attachTasks.removeAll()
     }
 
     private func removeWorkerPeer(_ connectionID: UUID) {
@@ -2671,7 +2813,11 @@ final class CompanionHostModel {
         for queue in workQueues.values { queue.cancel() }
         workQueues.removeAll()
         cancelPendingPairingApproval()
-        for peer in peersByConnection.values { peer.outboundQueue.cancel(); peer.browserSessions.closeAll() }
+        for peer in peersByConnection.values {
+            endConversationWork(of: peer)
+            peer.outboundQueue.cancel()
+            peer.browserSessions.closeAll()
+        }
         peersByConnection.removeAll()
         for sessionID in Array(leases.keys) { clearLease(sessionID: sessionID) }
         for sessionID in affectedSessions {

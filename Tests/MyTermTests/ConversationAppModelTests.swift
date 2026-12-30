@@ -1125,8 +1125,13 @@ final class ConversationAppModelTests: XCTestCase {
             .workspaces.flatMap(\.groups).flatMap(\.tabs)
 
         XCTAssertEqual(sent.map(\.kind), [.terminal])
-        XCTAssertFalse(sent.contains { $0.isConversation == true })
-        XCTAssertEqual(local.filter { $0.isConversation == true }.count, 1)
+        XCTAssertFalse(sent.contains { $0.isConversation })
+        XCTAssertEqual(local.filter { $0.isConversation }.count, 1)
+
+        let capable = try JSONDecoder().decode(
+            RemoteWorkspaceProjection.self,
+            from: model.companionProjectionModel(supportsConversations: true) { _ in true }.model)
+        XCTAssertEqual(capable.workspaces.flatMap(\.groups).flatMap(\.tabs).map(\.kind), [.terminal, .conversation])
     }
 
     func testAPageTheAgentAsksForOpensBesideWithoutTakingFocus() async throws {

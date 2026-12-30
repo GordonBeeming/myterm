@@ -168,13 +168,20 @@ extension AppModel {
     }
 
     private func jumpPaletteTab(_ tab: RemoteTabProjection) -> RemoteTabProjection {
-        guard tab.kind == .terminal else { return tab }
+        let activity: AgentActivity?
+        switch tab.kind {
+        case .browser: return tab
+        case .terminal: activity = agentLastReportedActivity[tab.id]
+        // The palette's state filters are about terminal agents, so a conversation carries only
+        // what was reported for its tab.
+        case .conversation: activity = agentAttention[tab.id]
+        }
         return RemoteTabProjection(
             id: tab.id, title: tab.title, kind: tab.kind, terminalSessionID: tab.terminalSessionID,
             browserURL: tab.browserURL, workingDirectory: tab.workingDirectory, isRunning: tab.isRunning,
-            agentActivity: agentLastReportedActivity[tab.id], agentActivityDate: tab.agentActivityDate,
+            agentActivity: activity, agentActivityDate: tab.agentActivityDate,
             agentStatusLine: tab.agentStatusLine, agentLastChangeDate: tab.agentLastChangeDate,
-            browserProfileStoreID: tab.browserProfileStoreID
+            browserProfileStoreID: tab.browserProfileStoreID, conversation: tab.conversation
         )
     }
 
@@ -299,7 +306,7 @@ extension AppModel {
     /// rather than waiting for WebKit to answer pages nobody will search.
     func jumpPalettePageSources() async -> JumpPalettePageSnapshot {
         let items = SessionNavigationItem.items(in: jumpPaletteProjection(), prioritizeAttention: false)
-            .filter { $0.tab.kind == .browser }
+            .filter { $0.tab.kind != .terminal }
         let browserSessionIDs = Dictionary(
             workspaces.flatMap(\.allTabs).compactMap { tab in
                 tab.browserSession.map { (tab.id, $0.id) }
@@ -455,6 +462,8 @@ extension AppModel {
                                     lineTitle: String, line: JumpPaletteLineIdentity) {
         guard let firstWord = query.words.first else { return }
         switch item.tab.kind {
+        case .conversation:
+            return
         case .terminal:
             guard let sessionID = item.tab.terminalSessionID,
                   let session = terminalSession(for: sessionID) else { return }

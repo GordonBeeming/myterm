@@ -8,6 +8,8 @@ final class CompanionConnectionWorkQueue {
 
         static let incoming = Limits(maximumItems: 64, maximumBytes: 8 * 1_024 * 1_024)
         static let outbound = Limits(maximumItems: 4_096, maximumBytes: 32 * 1_024 * 1_024)
+        /// Frames for one conversation host, held apart so a stalled one holds nothing else up.
+        static let conversation = Limits(maximumItems: 64, maximumBytes: 4 * 1_024 * 1_024)
     }
 
     struct Overflow: LocalizedError {
@@ -35,6 +37,8 @@ final class CompanionConnectionWorkQueue {
     private struct Item {
         let cost: Int
         let operation: @MainActor () async -> Void
+        /// Yields once the operation has run; finishes without yielding if it was dropped.
+        var completion: AsyncStream<Void>.Continuation?
     }
 
     private var items: [Item?] = []
@@ -43,12 +47,42 @@ final class CompanionConnectionWorkQueue {
     var hasPendingOperations: Bool { queuedItems > 0 }
     private var queuedBytes = 0
     private var worker: Task<Void, Never>?
+    private var cancellations = 0
+    /// Callers waiting for the queue to have room again.
+    private var roomWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     nonisolated init(limits: Limits = .incoming) {
         self.limits = limits
     }
 
     func enqueue(cost: Int, operation: @escaping @MainActor () async -> Void) throws {
+        try append(Item(cost: cost, operation: operation))
+    }
+
+    /// Waits until the queue is under a quarter of both limits, adds the operation and returns once
+    /// it has run. A caller that sends one thing at a time this way can never overflow the queue and
+    /// leaves the rest of it to everyone else. Throws if the queue or the caller is cancelled.
+    func enqueueWaiting(cost: Int, operation: @escaping @MainActor () async -> Void) async throws {
+        let cancellationsBefore = cancellations
+        while queuedItems >= limits.maximumItems / 4 || queuedBytes >= limits.maximumBytes / 4 {
+            let id = UUID()
+            let (room, continuation) = AsyncStream<Void>.makeStream()
+            roomWaiters[id] = continuation
+            for await _ in room { break }
+            roomWaiters[id] = nil
+            try Task.checkCancellation()
+            guard cancellations == cancellationsBefore else { throw CancellationError() }
+        }
+        try Task.checkCancellation()
+        guard cancellations == cancellationsBefore else { throw CancellationError() }
+        let (done, continuation) = AsyncStream<Void>.makeStream()
+        try append(Item(cost: cost, operation: operation, completion: continuation))
+        for await _ in done { return }
+        throw CancellationError()
+    }
+
+    private func append(_ item: Item) throws {
+        let cost = item.cost
         let reason: Overflow.Reason?
         if cost < 0 { reason = .invalidCost }
         else if cost > limits.maximumBytes { reason = .messageSize }
@@ -59,7 +93,7 @@ final class CompanionConnectionWorkQueue {
             throw Overflow(reason: reason, queuedItems: queuedItems, queuedBytes: queuedBytes,
                            incomingBytes: cost, limits: limits)
         }
-        items.append(Item(cost: cost, operation: operation))
+        items.append(item)
         queuedBytes += cost
         if worker == nil {
             worker = Task { [weak self] in await self?.drain() }
@@ -69,15 +103,22 @@ final class CompanionConnectionWorkQueue {
     func cancel() {
         worker?.cancel()
         worker = nil
+        for item in items[head...] { item?.completion?.finish() }
         items.removeAll()
         head = 0
         queuedBytes = 0
+        cancellations += 1
+        signalRoom()
     }
 
     func cancelAndWaitForCurrentOperation() async {
         let activeWorker = worker
         cancel()
         await activeWorker?.value
+    }
+
+    private func signalRoom() {
+        for waiter in roomWaiters.values { waiter.yield() }
     }
 
     private func drain() async {
@@ -96,9 +137,14 @@ final class CompanionConnectionWorkQueue {
                 head = 0
             }
             await item.operation()
+            item.completion?.yield()
+            item.completion?.finish()
+            signalRoom()
         }
+        // A cancelled worker has already been replaced or cleared; it must not forget a newer one.
+        guard !Task.isCancelled else { return }
         worker = nil
-        if queuedItems > 0, !Task.isCancelled {
+        if queuedItems > 0 {
             worker = Task { [weak self] in await self?.drain() }
         }
     }
