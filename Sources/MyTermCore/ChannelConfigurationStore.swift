@@ -242,8 +242,11 @@ public final class ChannelConfigurationStore {
         let url = scratch.appendingPathComponent("workspace-state.json")
         try workspace.write(to: url)
         let report = try WorkspaceStore(persistenceURL: url).loadReport
-        guard try WorkspaceStore.unrecognizedKeyCount(in: workspace) == 0 else {
-            throw failure("This configuration contains beta fields that this app cannot preserve.")
+        let unrecognized = try WorkspaceStore.unrecognizedKeys(in: workspace)
+        guard unrecognized.isEmpty else {
+            let more = unrecognized.count > 3 ? " and \(unrecognized.count - 3) more" : ""
+            throw failure("This configuration contains beta fields that this app cannot preserve: "
+                + unrecognized.prefix(3).joined(separator: ", ") + more + ".")
         }
         guard report.droppedElementCount == 0, report.identifierRepairCount == 0, report.structuralRepairCount == 0 else {
             throw failure("This configuration requires repairs that could discard beta settings or workspaces.")

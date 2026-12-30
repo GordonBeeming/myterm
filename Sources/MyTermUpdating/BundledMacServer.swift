@@ -64,6 +64,9 @@ public struct BundledMacServer: Sendable {
         return recovered
     }
 
+    /// An update keeps the session owner, and every shell inherits what that was started with.
+    static let restartAdvice = " Some fixes reach terminals only after Servers > Local Server > Restart Server."
+
     /// How the app restarts a session owner that cannot restart itself.
     public var legacyOwner: any LegacyOwnerRestarting {
         let socket = (try? paths().publicSocket) ?? location.runtime.appendingPathComponent("terminal.sock")
@@ -167,7 +170,13 @@ public struct BundledMacServer: Sendable {
         let current = try transaction.read()
         let restart = try activation(paths, forRestart: true).read()
         guard current?.phase == .switching || current?.phase == .repair
-                || restart?.phase == .switching || restart?.phase == .repair else { return current?.message }
+                || restart?.phase == .switching || restart?.phase == .repair else {
+            guard let current else { return nil }
+            // Only while the owner this update kept is still the one running.
+            let keepsOwner = current.phase == .activated && current.owner != nil
+                && (try? transaction.runtime.observe().owner) == current.owner
+            return current.message + (keepsOwner ? Self.restartAdvice : "")
+        }
         let lock = try location.reserveFrontendRegistration(waiting: 5)
         defer { close(lock) }
         let recoveredRestart = try recoverRestart(paths)
@@ -338,6 +347,7 @@ public struct BundledMacServer: Sendable {
             }
             pruneAfterSelection()
             return "Local server \(candidate.manifest.version) activated. Terminal sessions reconnect automatically."
+                + Self.restartAdvice
         }
         guard live.frontend == nil else {
             throw MacServerError("Legacy terminal sessions stay on their current server. Retry after those sessions finish.")

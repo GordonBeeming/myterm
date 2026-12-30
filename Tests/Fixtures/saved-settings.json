@@ -1,0 +1,235 @@
+{
+  "folders": [
+    {
+      "color": "blue",
+      "id": "5d6f897d-cc6a-414e-a86f-c02e5d00779d",
+      "isExpanded": true,
+      "settingsOverrides": {
+        "allowsLocalFileJavaScript": false,
+        "browserDataScope": "workspace",
+        "browserFilePatterns": [
+          "*.two"
+        ],
+        "compactSidebar": true,
+        "companionBrowserMode": "macRendered",
+        "conversationDefaults": {
+          "claude": {
+            "model": "opus",
+            "permissions": "full"
+          },
+          "codex": {
+            "reasoning": "medium"
+          }
+        },
+        "conversationWorktree": "on",
+        "cursorBlink": false,
+        "cursorShape": "block",
+        "defaultConversationAgent": "codex",
+        "fontPostScriptName": "Menlo-Regular",
+        "fontSize": 17,
+        "lineEditingMode": "vi",
+        "markdownOpenCommand": "vi",
+        "namesTabsFromAgentSessions": false,
+        "nativeTextFilePatterns": [
+          "*.one"
+        ],
+        "newPaneContent": "conversation",
+        "newSessionWorkingDirectory": {
+          "directory": "file:///tmp",
+          "type": "custom"
+        },
+        "newWorkspaceContent": "browser",
+        "optionAsMeta": false,
+        "restoresAgentSessions": false,
+        "scrollbackLines": 1234,
+        "sharesBrowserSignInsWithCompanion": false,
+        "shell": {
+          "path": "/bin/zsh",
+          "type": "custom"
+        },
+        "terminalAppearance": "dark",
+        "terminalTheme": "basic",
+        "webLinkDestination": {
+          "bundleIdentifier": "com.example.browser",
+          "type": "application"
+        },
+        "webLinkRules": [
+          {
+            "destination": {
+              "type": "myterm"
+            },
+            "domain": "example.com",
+            "pathPrefix": "/docs"
+          }
+        ]
+      },
+      "title": "Folder"
+    }
+  ],
+  "globalSettings": {
+    "acceptsNewTabLinks": true,
+    "allowsFullConversationAccess": true,
+    "allowsLocalFileJavaScript": false,
+    "browserDataScope": "workspace",
+    "browserFilePatterns": [
+      "*.two"
+    ],
+    "claudeAccountLabel": "profile",
+    "compactSidebar": true,
+    "companionBrowserMode": "nativeProxy",
+    "conversationDefaults": {
+      "claude": {
+        "model": "opus",
+        "permissions": "full"
+      },
+      "codex": {
+        "reasoning": "medium"
+      }
+    },
+    "conversationSetupScript": "/tmp/setup",
+    "conversationWorktree": "on",
+    "cursorBlink": false,
+    "cursorShape": "block",
+    "defaultConversationAgent": "codex",
+    "finishedIndicatorColor": "gray",
+    "finishedIndicatorIcon": "tick",
+    "fontPostScriptName": "Menlo-Regular",
+    "fontSize": 17,
+    "gpuRendering": true,
+    "lineEditingMode": "vi",
+    "markdownOpenCommand": "vi",
+    "namesTabsFromAgentSessions": false,
+    "nativeTextFilePatterns": [
+      "*.one"
+    ],
+    "newPaneContent": "conversation",
+    "newSessionWorkingDirectory": {
+      "directory": "file:///tmp",
+      "type": "custom"
+    },
+    "newWorkspaceContent": "browser",
+    "optionAsMeta": false,
+    "questionIndicatorColor": "blue",
+    "questionIndicatorIcon": "wobble",
+    "restoresAgentSessions": false,
+    "scrollbackLines": 1234,
+    "sharesBrowserSignInsWithCompanion": false,
+    "shell": {
+      "path": "/bin/zsh",
+      "type": "custom"
+    },
+    "showsAgentNotificationBell": false,
+    "showsClaudeAccount": false,
+    "showsDefaultClaudeAccount": true,
+    "showsIdleAgentIcon": true,
+    "terminalAppearance": "dark",
+    "terminalTheme": "basic",
+    "unifiesSkillTrigger": true,
+    "usesConversationReadingWidth": true,
+    "usesConversations": true,
+    "webLinkDestination": {
+      "bundleIdentifier": "com.example.browser",
+      "type": "application"
+    },
+    "webLinkRules": [
+      {
+        "destination": {
+          "type": "myterm"
+        },
+        "domain": "example.com",
+        "pathPrefix": "/docs"
+      }
+    ],
+    "workingIndicatorColor": "purple",
+    "workingIndicatorIcon": "spinner"
+  },
+  "selectedWorkspaceID": "ce61358d-1f80-4e21-99ef-104044212ea7",
+  "version": 2,
+  "workspaces": [
+    {
+      "focusedTabGroupID": "45e556d3-cb23-4b22-bb16-a2b7f0523653",
+      "folderID": "5d6f897d-cc6a-414e-a86f-c02e5d00779d",
+      "id": "ce61358d-1f80-4e21-99ef-104044212ea7",
+      "isPinned": false,
+      "layout": {
+        "group": {
+          "id": "45e556d3-cb23-4b22-bb16-a2b7f0523653",
+          "selectedTabID": "cfc20282-e4fa-4fe4-b13a-a6e7b9478bb1",
+          "tabs": [
+            {
+              "content": {
+                "session": {
+                  "id": "c9c6ce21-f6c1-448a-a390-a3adf04d682d",
+                  "paneID": "3434bae1-9894-4989-9a66-db7f2134cbd4"
+                },
+                "type": "terminal"
+              },
+              "id": "cfc20282-e4fa-4fe4-b13a-a6e7b9478bb1"
+            }
+          ]
+        },
+        "type": "group"
+      },
+      "settingsOverrides": {
+        "allowsLocalFileJavaScript": false,
+        "browserDataScope": "workspace",
+        "browserFilePatterns": [
+          "*.two"
+        ],
+        "compactSidebar": true,
+        "companionBrowserMode": "macRendered",
+        "conversationDefaults": {
+          "claude": {
+            "model": "opus",
+            "permissions": "full"
+          },
+          "codex": {
+            "reasoning": "medium"
+          }
+        },
+        "conversationWorktree": "on",
+        "cursorBlink": false,
+        "cursorShape": "block",
+        "defaultConversationAgent": "codex",
+        "fontPostScriptName": "Menlo-Regular",
+        "fontSize": 17,
+        "lineEditingMode": "vi",
+        "markdownOpenCommand": "vi",
+        "namesTabsFromAgentSessions": false,
+        "nativeTextFilePatterns": [
+          "*.one"
+        ],
+        "newPaneContent": "conversation",
+        "newSessionWorkingDirectory": {
+          "directory": "file:///tmp",
+          "type": "custom"
+        },
+        "newWorkspaceContent": "browser",
+        "optionAsMeta": false,
+        "restoresAgentSessions": false,
+        "scrollbackLines": 1234,
+        "sharesBrowserSignInsWithCompanion": false,
+        "shell": {
+          "path": "/bin/zsh",
+          "type": "custom"
+        },
+        "terminalAppearance": "dark",
+        "terminalTheme": "basic",
+        "webLinkDestination": {
+          "bundleIdentifier": "com.example.browser",
+          "type": "application"
+        },
+        "webLinkRules": [
+          {
+            "destination": {
+              "type": "myterm"
+            },
+            "domain": "example.com",
+            "pathPrefix": "/docs"
+          }
+        ]
+      },
+      "title": "Every setting"
+    }
+  ]
+}
