@@ -4,6 +4,7 @@ import Foundation
 public enum InnerMessageKind: String, Codable, CaseIterable, Sendable {
     case hello
     case browserTunnel = "browser_tunnel"
+    case conversationTunnel = "conversation_tunnel"
     case workspaceRequest = "workspace_request"
     case workspaces
     case command
@@ -118,6 +119,7 @@ public enum CommandOperation: String, Codable, CaseIterable, Sendable {
     case browserCookiePull = "browser_cookie_pull"
     case browserCookiePush = "browser_cookie_push"
     case diagnosticsUpload = "diagnostics_upload"
+    case conversationAttach = "conversation_attach"
 }
 
 public struct CommandParameters: Codable, Equatable, Sendable {
@@ -428,6 +430,7 @@ extension ErrorParameters {
 
 public enum InnerMessage: Equatable, Sendable {
     case browserTunnel(MessageMetadata, BrowserTunnelParameters)
+    case conversationTunnel(MessageMetadata, ConversationTunnelParameters)
     case hello(MessageMetadata, HelloParameters)
     case workspaceRequest(MessageMetadata, WorkspaceRequestParameters)
     case workspaces(MessageMetadata, WorkspacesParameters)
@@ -447,6 +450,7 @@ public enum InnerMessage: Equatable, Sendable {
     public var kind: InnerMessageKind {
         switch self {
         case .browserTunnel: .browserTunnel
+        case .conversationTunnel: .conversationTunnel
         case .hello: .hello
         case .workspaceRequest: .workspaceRequest
         case .workspaces: .workspaces
@@ -467,7 +471,7 @@ public enum InnerMessage: Equatable, Sendable {
 
     public var metadata: MessageMetadata {
         switch self {
-        case .browserTunnel(let value, _), .hello(let value, _), .workspaceRequest(let value, _), .workspaces(let value, _),
+        case .browserTunnel(let value, _), .conversationTunnel(let value, _), .hello(let value, _), .workspaceRequest(let value, _), .workspaces(let value, _),
              .command(let value, _), .commandResult(let value, _),
              .attach(let value, _), .detach(let value, _), .checkpointChunk(let value, _), .output(let value, _),
              .input(let value, _), .resize(let value, _), .controlRequest(let value, _),
@@ -507,6 +511,7 @@ extension InnerMessage: Codable {
         )
         switch kind {
         case .browserTunnel: self = .browserTunnel(metadata, try container.decode(BrowserTunnelParameters.self, forKey: .parameters))
+        case .conversationTunnel: self = .conversationTunnel(metadata, try container.decode(ConversationTunnelParameters.self, forKey: .parameters))
         case .hello: self = .hello(metadata, try container.decode(HelloParameters.self, forKey: .parameters))
         case .workspaceRequest: self = .workspaceRequest(metadata, try container.decode(WorkspaceRequestParameters.self, forKey: .parameters))
         case .workspaces: self = .workspaces(metadata, try container.decode(WorkspacesParameters.self, forKey: .parameters))
@@ -542,6 +547,7 @@ extension InnerMessage: Codable {
         try container.encodeIfPresent(value.tabID, forKey: .tabID)
         switch self {
         case .browserTunnel(_, let payload): try container.encode(payload, forKey: .parameters)
+        case .conversationTunnel(_, let payload): try container.encode(payload, forKey: .parameters)
         case .hello(_, let payload): try container.encode(payload, forKey: .parameters)
         case .workspaceRequest(_, let payload): try container.encode(payload, forKey: .parameters)
         case .workspaces(_, let payload): try container.encode(payload, forKey: .parameters)
@@ -565,6 +571,9 @@ extension InnerMessage: Codable {
         switch self {
         case .browserTunnel(_, let value):
             guard metadata.runtimeID != nil, metadata.workspaceID != nil, metadata.groupID != nil, metadata.tabID != nil else { throw RemoteError.invalidMessage }
+            try value.validate()
+        case .conversationTunnel(_, let value):
+            guard metadata.runtimeID != nil else { throw RemoteError.invalidMessage }
             try value.validate()
         case .hello(_, let value):
             guard value.agreementPublicKey.count == 65,
@@ -631,6 +640,9 @@ extension InnerMessage: Codable {
             case .browserCookiePull, .browserCookiePush:
                 guard metadata.runtimeID != nil, metadata.workspaceID != nil, metadata.groupID != nil,
                       metadata.tabID != nil, value.payload.count <= 16 * 1024 else { throw RemoteError.invalidMessage }
+            case .conversationAttach:
+                // No tab means the conversation opens in a new one in that pane.
+                guard metadata.workspaceID != nil, metadata.groupID != nil else { throw RemoteError.invalidMessage }
             case .diagnosticsUpload:
                 // Compressed log text carried as JSON, so the encoded form is larger than the
                 // payload's own limit; it still has to sit inside the command bound above.

@@ -5,12 +5,21 @@ public struct RemoteWorkspaceProjection: Codable, Equatable, Sendable {
     public let workspaces: [RemoteWorkspaceItem]
     /// nil identifies an older host without a shared snippet catalog.
     public let terminalSnippets: [TerminalSnippet]?
+    /// Whether a new conversation can be started. nil identifies an older host that cannot carry
+    /// conversations over the link; false still allows reopening existing ones.
+    public let offersConversations: Bool?
+    /// True when conversation tabs were left out because the full description would not fit in one
+    /// message, so the Companion can say why they are missing.
+    public let conversationsOmitted: Bool?
 
     public init(folders: [RemoteFolderProjection], workspaces: [RemoteWorkspaceItem],
-                terminalSnippets: [TerminalSnippet]? = nil) {
+                terminalSnippets: [TerminalSnippet]? = nil, offersConversations: Bool? = nil,
+                conversationsOmitted: Bool? = nil) {
         self.folders = folders
         self.workspaces = workspaces
         self.terminalSnippets = terminalSnippets
+        self.offersConversations = offersConversations
+        self.conversationsOmitted = conversationsOmitted
     }
 }
 
@@ -129,6 +138,25 @@ public indirect enum RemotePaneLayout: Codable, Equatable, Hashable, Sendable {
 public enum RemoteTabKind: String, Codable, Equatable, Sendable {
     case terminal
     case browser
+    /// An older peer cannot decode this, so it is only sent where conversations are supported.
+    case conversation
+}
+
+/// What a conversation tab shows. The transcript itself travels over the conversation tunnel.
+public struct RemoteConversationProjection: Codable, Equatable, Sendable {
+    /// nil until the first message creates the conversation.
+    public let conversationID: String?
+    public let agent: ConversationAgent
+    public let baseFolder: String
+    public let folder: String
+
+    public init(conversationID: String? = nil, agent: ConversationAgent, baseFolder: String,
+                folder: String) {
+        self.conversationID = conversationID
+        self.agent = agent
+        self.baseFolder = baseFolder
+        self.folder = folder
+    }
 }
 
 public struct RemoteTabProjection: Codable, Equatable, Sendable {
@@ -152,16 +180,17 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
     /// key its own store the same way and inherit the workspace's browser-data boundary instead of
     /// inventing one. Absent from hosts that predate companion cookie sharing.
     public let browserProfileStoreID: UUID?
-    /// Set only in the projection the Mac builds for its own lists. Conversations are never sent
-    /// to a Companion here, so this never crosses the link.
-    public let isConversation: Bool?
+    /// Present on conversation tabs only, and absent from older hosts.
+    public let conversation: RemoteConversationProjection?
+
+    public var isConversation: Bool { kind == .conversation }
 
     public init(id: TabID, title: String, kind: RemoteTabKind,
                 terminalSessionID: TerminalSessionID?, browserURL: URL? = nil,
                 workingDirectory: URL? = nil, isRunning: Bool? = nil,
                 agentActivity: AgentActivity? = nil, agentActivityDate: Date? = nil,
                 agentStatusLine: String? = nil, agentLastChangeDate: Date? = nil,
-                browserProfileStoreID: UUID? = nil, isConversation: Bool? = nil) {
+                browserProfileStoreID: UUID? = nil, conversation: RemoteConversationProjection? = nil) {
         self.id = id
         self.title = title
         self.kind = kind
@@ -174,7 +203,7 @@ public struct RemoteTabProjection: Codable, Equatable, Sendable {
         self.agentStatusLine = agentStatusLine
         self.agentLastChangeDate = agentLastChangeDate
         self.browserProfileStoreID = browserProfileStoreID
-        self.isConversation = isConversation
+        self.conversation = conversation
     }
 }
 
@@ -386,6 +415,53 @@ public struct RemoteImageChunkPayload: Codable, Equatable, Sendable {
             totalBytes: container.decode(Int.self, forKey: .totalBytes),
             bytes: container.decode(Data.self, forKey: .bytes)
         )
+    }
+}
+
+/// Binds a tab to a conversation the Companion created or picked.
+public struct RemoteConversationAttachPayload: Codable, Equatable, Sendable {
+    public static let maximumConversationIDBytes = 256
+
+    public let conversationID: String
+    /// The conversation this one takes over from, when a refused first message led to a second.
+    public let replacing: String?
+
+    public init(conversationID: String, replacing: String? = nil) {
+        self.conversationID = conversationID
+        self.replacing = replacing
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID, replacing
+    }
+
+    /// Peer-supplied IDs are bounded here so no handler sees an unchecked one.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        func boundedID(_ id: String, forKey key: CodingKeys) throws -> String {
+            guard !id.isEmpty, id.utf8.count <= Self.maximumConversationIDBytes else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: key, in: container, debugDescription: "Conversation ID is empty or too long.")
+            }
+            return id
+        }
+        conversationID = try boundedID(
+            container.decode(String.self, forKey: .conversationID), forKey: .conversationID)
+        replacing = try container.decodeIfPresent(String.self, forKey: .replacing)
+            .map { try boundedID($0, forKey: .replacing) }
+    }
+}
+
+/// Where the Mac put the conversation, which may not be the tab that asked.
+public struct RemoteConversationAttachResult: Codable, Equatable, Sendable {
+    public let workspaceID: WorkspaceID
+    public let groupID: TabGroupID
+    public let tabID: TabID
+
+    public init(workspaceID: WorkspaceID, groupID: TabGroupID, tabID: TabID) {
+        self.workspaceID = workspaceID
+        self.groupID = groupID
+        self.tabID = tabID
     }
 }
 

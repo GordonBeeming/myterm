@@ -62,6 +62,16 @@ final class CompanionPaneSwitcherTests: XCTestCase {
     }
 
     @MainActor
+    func testEvidenceOverview() throws {
+        let app = launch(forgettingPanes: true, splitLayout: true)
+        let picker = app.buttons["workspace-terminal-picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 20))
+        picker.tap()
+        XCTAssertTrue(app.scrollViews["workspace-tab-overview"].waitForExistence(timeout: 10))
+        attach(XCUIScreen.main.screenshot(), named: "tab-overview")
+    }
+
+    @MainActor
     func testDuoOuterDisplayUsesOnlyTheToolbarPicker() throws {
         let app = launch(forgettingPanes: true, splitLayout: true)
         let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
