@@ -570,6 +570,19 @@ impl Agent for Codex {
         )
     }
 
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        let requests = lock(&self.translator).stop_background();
+        for request in requests {
+            if request["id"].is_string() {
+                self.client.write(request)?;
+            } else {
+                let method = request["method"].as_str().unwrap_or_default();
+                self.client.send(method, request["params"].clone())?;
+            }
+        }
+        Ok(())
+    }
+
     fn set_model(&mut self, model: &str) -> Result<(), Failure> {
         lock(&self.translator).set_model(model)
     }

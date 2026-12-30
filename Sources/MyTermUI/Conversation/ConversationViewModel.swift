@@ -354,6 +354,11 @@ public final class ConversationViewModel {
     /// A turn is in flight, whether it is running or stopped on the person.
     public var canInterrupt: Bool { state.isInTurn }
 
+    /// Only work the agent left running is still going.
+    public var canStopBackground: Bool {
+        state.worksInBackground && session.supports(ConversationFeature.stopBackground)
+    }
+
     /// A message can go into the turn that is running rather than wait for it to end.
     public var canSteer: Bool {
         canInterrupt && !choicesAreOpen && session.supports(ConversationFeature.steer)
@@ -884,6 +889,11 @@ public final class ConversationViewModel {
     public func interrupt() async {
         guard let conversationID, canInterrupt else { return }
         await perform { try await self.session.interrupt(conversationID) }
+    }
+
+    public func stopBackground() async {
+        guard let conversationID, canStopBackground else { return }
+        await perform { try await self.session.stopBackground(conversationID) }
     }
 
     /// Steers the whole queue.

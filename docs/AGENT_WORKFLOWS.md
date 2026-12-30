@@ -210,7 +210,7 @@ Messages still waiting are listed just above the message box. Each one moves int
 
 Replies show Markdown as formatted text: headings, lists, task lists, tables, quotes, links and code. A Mermaid diagram appears as its source in a code block.
 
-When an agent finishes its reply but still has commands or subagents running in the background, the conversation keeps showing as working, in its tab and lists too. Click **1 in background** beside the state to see what is running and for how long. You can send a message meanwhile. The server keeps that agent running until the work ends, however long that takes, so a dev server the agent leaves running keeps its conversation showing as working.
+When an agent finishes its reply but still has commands or subagents running in the background, the conversation keeps showing as working, in its tab and lists too. Click **1 in background** beside the state to see what is running and for how long. You can send a message meanwhile. The server keeps that agent running until the work ends, however long that takes, so a dev server the agent leaves running keeps its conversation showing as working. **Stop background work** ends all of it; <kbd>Esc</kbd> only stops a reply.
 
 On the Mac, paste an image or an image file with <kbd>⌘V</kbd>. It shows as a preview at the top of the message box, and the text gets a placeholder such as `[Image 1]` at the cursor. Delete the placeholder, or press the preview's close button, to leave the image out. A message can have up to ten images. MyTerm keeps its own copy of each for 30 days, so a screenshot straight from the clipboard works too, and shrinks anything over 2,000 pixels.
 

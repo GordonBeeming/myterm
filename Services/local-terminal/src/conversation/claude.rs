@@ -464,7 +464,7 @@ impl Claude {
     fn has_background(&self) -> bool {
         self.process
             .as_ref()
-            .is_some_and(|process| lock(&process.shared.protocol).background)
+            .is_some_and(|process| lock(&process.shared.protocol).has_background())
     }
 
     /// What the running process goes by, which a restart still to come leaves behind.
@@ -618,6 +618,12 @@ impl Agent for Claude {
         let process = self.running()?;
         let output = lock(&process.shared.protocol).interrupt();
         self.apply(process, output)
+    }
+
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        let process = self.running()?;
+        let lines = lock(&process.shared.protocol).stop_background();
+        process.deliver(&lines)
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), Failure> {

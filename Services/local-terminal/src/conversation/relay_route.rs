@@ -412,7 +412,7 @@ impl Leg {
 /// What this route carries beyond the first protocol. The host can outlive the frontend and be
 /// newer than it, so its own list does not say what gets through: an older frontend closes the
 /// stream, and its terminals, on a kind it does not know. Only the route itself can add this.
-const ROUTE_FEATURES: [&str; 3] = ["catalogue", "promptGroups", "steer"];
+const ROUTE_FEATURES: [&str; 4] = ["catalogue", "promptGroups", "steer", "stopBackground"];
 
 /// The hello answer with the route's features on it, or as it came if it cannot take them: a
 /// client then uses nothing new.

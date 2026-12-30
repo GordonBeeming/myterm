@@ -156,6 +156,12 @@ pub trait Agent: Send {
     }
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure>;
     fn interrupt(&mut self) -> Result<(), Failure>;
+    /// Ends what the agent left running in the background, which `Background` then reports.
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        Err(Failure::invalid(
+            "This agent cannot stop its background work.",
+        ))
+    }
     /// Gives up on one question nobody can be shown. An adapter that cannot say no to a
     /// question has only stopping the turn.
     fn decline_question(&mut self, _key: &str) -> Result<(), Failure> {

@@ -240,6 +240,11 @@ public final class ConversationSession {
                               as: ConversationEmptyResult.self)
     }
 
+    public func stopBackground(_ conversation: String) async throws {
+        _ = try await request(ConversationRequest.Interrupt(conversation: conversation, background: true),
+                              as: ConversationEmptyResult.self)
+    }
+
     public func setModel(_ model: String, in conversation: String) async throws {
         _ = try await request(ConversationRequest.SetModel(conversation: conversation, model: model),
                               as: ConversationEmptyResult.self)

@@ -226,6 +226,16 @@ struct ConversationComposer: View {
                 #if os(macOS)
                 .help("Stop (Esc)")
                 #endif
+            } else if model.canStopBackground {
+                // Without Escape, which is too easily pressed for work that nobody is watching.
+                Button { Task { await model.stopBackground() } } label: {
+                    ConversationChipLabel(caption: nil, value: "Stop background work")
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.isConnected)
+                #if os(macOS)
+                .help("Stop everything \(model.agentName) left running")
+                #endif
             }
             if model.canSteer {
                 Button { Task { await model.send(steer: true) } } label: {

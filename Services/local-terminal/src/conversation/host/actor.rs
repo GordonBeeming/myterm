@@ -85,6 +85,7 @@ pub enum Command {
         reply: Reply,
     },
     Interrupt {
+        background: bool,
         reply: Reply,
     },
     Set {
@@ -498,8 +499,12 @@ impl Running {
                 let result = self.answer(&request, &prompt, decision, author);
                 reply(result);
             }
-            Command::Interrupt { reply } => {
+            Command::Interrupt { background, reply } => {
                 let result = match &mut self.agent {
+                    Some(agent) if background && !self.background.is_empty() => {
+                        agent.stop_background()
+                    }
+                    _ if background => Ok(()),
                     Some(agent) if self.turn.is_some() || self.awaiting_turn => agent.interrupt(),
                     _ => Ok(()),
                 };

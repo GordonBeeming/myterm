@@ -1846,13 +1846,20 @@ final class ConversationViewModelTests: XCTestCase {
         try await until { !model.state.background.isEmpty }
         XCTAssertEqual(model.stateLineText, "Working · Run the suite, Subagent")
         XCTAssertEqual(ConversationWording.stateDescription(model.state), "Working · 2 in background")
-        // It is free to take a message, and has nothing to stop.
+        // It is free to take a message, and only a stop for that work reaches it.
         XCTAssertFalse(model.canInterrupt)
         XCTAssertFalse(model.isWorking)
+        await model.interrupt()
+        await model.stopBackground()
+        let stops = try await transport.requests(of: .interrupt).map {
+            try JSONDecoder().decode(ConversationRequest.Interrupt.self, from: $0.payload).background
+        }
+        XCTAssertEqual(stops, [true])
 
         try await transport.append(.stateChanged(.init(kind: .working, headline: "Reading", background: tasks)))
         try await until { model.isWorking }
         XCTAssertEqual(model.stateLineText, "Working · Reading")
+        XCTAssertFalse(model.canStopBackground)
 
         try await transport.append(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
         try await until { model.stateLineText == "Idle" }

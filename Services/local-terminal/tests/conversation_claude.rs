@@ -609,6 +609,103 @@ fn conversation_claude_live_turn_through_the_host() {
 
 #[test]
 #[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_background_work_is_stopped() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("live").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    // This process is the server too, which would otherwise make its own client a frontend.
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    request(
+        &mut stream,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+        "1",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "1"
+    });
+    let folder = project.to_string_lossy();
+    request(
+        &mut stream,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder, "model": "haiku",
+               "permissions": "skip"}),
+        "2",
+    );
+    let created = until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "2"
+    });
+    let conversation = created["result"]["summary"]["id"].clone();
+    request(
+        &mut stream,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+        "3",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "3"
+    });
+    request(
+        &mut stream,
+        kind::SEND,
+        json!({"conversation": conversation,
+               "text": "In one go: use the Agent tool with run_in_background true to have a \
+                        general-purpose agent run `sleep 90` in the foreground, and use Bash with \
+                        run_in_background true to run `sleep 91`. Then just say launched."}),
+        "4",
+    );
+    let left = |kind: u8, body: &Value| {
+        let state = &body["event"]["state"];
+        (kind == kind::EVENT && state["waitingFor"] == "message")
+            .then(|| state["background"].as_array().map_or(0, Vec::len))
+    };
+    until(&mut stream, &mut events, |kind, body| {
+        left(kind, body) == Some(2)
+    });
+    // Long enough for the subagent to have done something of its own.
+    thread::sleep(Duration::from_secs(4));
+    request(
+        &mut stream,
+        kind::INTERRUPT,
+        json!({"conversation": conversation, "background": true}),
+        "5",
+    );
+    let ended = until(&mut stream, &mut events, |kind, body| {
+        left(kind, body) == Some(0)
+    });
+    assert_eq!(ended["event"]["state"]["kind"], "waiting");
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
 fn conversation_claude_live_background_command_is_shown_until_it_ends() {
     if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
         return;
@@ -943,14 +1040,114 @@ fn full_access_asks_only_what_the_person_set_up_to_be_asked() {
         asked
     };
     let full = "bypassPermissions";
-    for reason in ["workingDir", "safetyCheck", "other"] {
+    for reason in ["workingDir", "safetyCheck"] {
         assert!(!asks(full, "Edit", reason.into()), "{reason}");
         assert!(asks("default", "Edit", reason.into()), "{reason}");
         assert!(asks(full, "ExitPlanMode", reason.into()), "{reason}");
     }
-    for reason in ["hook".into(), "rule".into(), Value::Null] {
+    for reason in ["hook".into(), "rule".into(), "other".into(), Value::Null] {
         assert!(asks(full, "Edit", reason));
     }
+
+    // Asked for, but the CLI has yet to agree to it.
+    let mut replay = Replay::default();
+    replay.protocol.launched("plan");
+    let full = json!({"subtype": "set_permission_mode", "mode": full});
+    replay.protocol.control(full);
+    let mut request = permission_request(Value::Null);
+    request["request"]["decision_reason_type"] = "mode".into();
+    let output = replay.protocol.receive(&request.to_string());
+    assert!(output.writes.is_empty());
+}
+
+fn turn_over() -> Value {
+    json!({"type": "result", "subtype": "success"})
+}
+
+fn asked_by_a_subagent() -> Value {
+    let mut request = permission_request(Value::Null);
+    request["request"]["agent_id"] = "helper".into();
+    request
+}
+
+/// What the lines after the first turn's own say of turns and prompts.
+fn marks(replay: &Replay) -> Vec<&str> {
+    let lines = replay.lines.iter().map(String::as_str);
+    lines
+        .filter(|line| line.starts_with("turn") || line.starts_with("ask"))
+        .map(|line| if line.starts_with("ask") { "ask" } else { line })
+        .collect()
+}
+
+#[test]
+fn a_subagent_working_on_after_the_turn_starts_no_turn() {
+    let block = |block: Value| {
+        json!({"type": "assistant", "parent_tool_use_id": "agent",
+               "message": {"id": "m", "content": [block]}})
+    };
+    let replay = fed(&[
+        turn_over(),
+        block(json!({"type": "text", "text": "Reading"})),
+        block(json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {}})),
+        json!({"type": "user", "parent_tool_use_id": "agent", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "x"}]}}),
+    ]);
+    assert_eq!(marks(&replay), ["turn", "turn completed"]);
+    assert!(matches!(
+        replay.events.last(),
+        Some(AgentEvent::TurnCompleted { .. })
+    ));
+}
+
+#[test]
+fn what_a_subagent_asks_outlasts_the_turn_and_ends_with_its_answer() {
+    let allow = Decision {
+        choice: Some("allow".into()),
+        ..Decision::default()
+    };
+    // Asked in the turn, which ends first, and asked after it.
+    let during = fed(&[asked_by_a_subagent(), turn_over()]);
+    assert_eq!(marks(&during), ["turn", "ask"]);
+    let after = fed(&[turn_over(), asked_by_a_subagent()]);
+    assert_eq!(marks(&after), ["turn", "turn completed", "turn", "ask"]);
+    for mut replay in [during, after] {
+        let output = replay.protocol.answer("r", &allow).unwrap();
+        assert_eq!(output.writes[0]["response"]["request_id"], "r");
+        replay.take(output);
+        assert_eq!(marks(&replay).last(), Some(&"turn completed"));
+    }
+
+    // The CLI says nothing of a turn that ends here, as it has none.
+    let mut stopped = fed(&[turn_over(), asked_by_a_subagent()]);
+    let output = stopped.protocol.interrupt();
+    let cleared =
+        |event: &AgentEvent| matches!(event, AgentEvent::PromptCleared { key } if key == "r");
+    assert!(output.events.iter().any(cleared));
+    stopped.take(output);
+    assert_eq!(marks(&stopped).last(), Some(&"turn interrupted"));
+
+    // Claude taking up something else meanwhile is a turn like any other.
+    let start = stream(json!({"type": "message_start", "message": {"id": "m"}}));
+    let mut busy = fed(&[turn_over(), asked_by_a_subagent(), start]);
+    let output = busy.protocol.answer("r", &allow).unwrap();
+    assert!(output.events.is_empty());
+    busy.take(output);
+    let output = busy.protocol.receive(&turn_over().to_string());
+    busy.take(output);
+    assert_eq!(marks(&busy).last(), Some(&"turn completed"));
+}
+
+#[test]
+fn stopping_background_work_stops_each_task() {
+    let mut replay = fed(&[
+        json!({"type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{"task_id": "a", "task_type": "local_agent"},
+                  {"task_id": "b", "task_type": "local_bash"}]}),
+    ]);
+    let lines = replay.protocol.stop_background();
+    let stopped: Vec<_> = lines.iter().map(|line| &line["request"]).collect();
+    let stop = |task: &str| json!({"subtype": "stop_task", "task_id": task});
+    assert_eq!(stopped, [&stop("a"), &stop("b")]);
 }
 
 #[test]

@@ -2956,7 +2956,13 @@ fn hello_names_what_the_server_can_do() {
     );
     assert_eq!(
         reply.1["features"],
-        json!(["catalogue", "images", "promptGroups", "steer"])
+        json!([
+            "catalogue",
+            "images",
+            "promptGroups",
+            "steer",
+            "stopBackground"
+        ])
     );
 }
 
@@ -3616,6 +3622,11 @@ impl Agent for PuppetAgent {
         Ok(())
     }
     fn interrupt(&mut self) -> Result<(), Failure> {
+        self.heard.lock().unwrap().push("interrupt".into());
+        Ok(())
+    }
+    fn stop_background(&mut self) -> Result<(), Failure> {
+        self.heard.lock().unwrap().push("stop background".into());
         Ok(())
     }
     fn set_model(&mut self, _: &str) -> Result<(), Failure> {
@@ -3733,6 +3744,20 @@ fn left_running(configure: impl FnOnce(&mut Config)) -> Steering {
         test.heard(4.min(turn + 2));
     }
     test
+}
+
+#[test]
+fn stopping_is_for_the_turn_or_for_the_background_work_as_asked() {
+    let mut test = left_running(|_| {});
+    let conversation = test.conversation.clone();
+    let mut stop = |background: bool| {
+        let request = json!({"conversation": conversation, "background": background});
+        test.client.ok(kind::INTERRUPT, request);
+        test.heard.lock().unwrap().last().cloned().unwrap()
+    };
+    // A stop that reaches a turn already over must not end the work it left.
+    assert!(stop(false).starts_with("send"));
+    assert_eq!(stop(true), "stop background");
 }
 
 #[test]

@@ -22,7 +22,13 @@ use super::util::lock;
 
 /// What this server does beyond the first protocol. A client sends a new kind of request only
 /// when it is named here: an older server may close the stream on one it does not know.
-const FEATURES: [&str; 4] = ["catalogue", "images", "promptGroups", "steer"];
+const FEATURES: [&str; 5] = [
+    "catalogue",
+    "images",
+    "promptGroups",
+    "steer",
+    "stopBackground",
+];
 const MAX_CONNECTIONS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const NAME_LIMIT: usize = 200;
@@ -437,10 +443,11 @@ impl Connection {
                 )?;
             }
             kind::INTERRUPT => {
-                let target: protocol::Target = body(value)?;
+                let interrupt: protocol::Interrupt = body(value)?;
                 self.host.command(
-                    &target.conversation,
+                    &interrupt.conversation,
                     Command::Interrupt {
+                        background: interrupt.background,
                         reply: self.responder(request),
                     },
                 )?;

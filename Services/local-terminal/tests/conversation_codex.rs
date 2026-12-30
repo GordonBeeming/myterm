@@ -1355,7 +1355,7 @@ fn a_live_turn_runs_through_the_host() {
 /// Spends real tokens, so it only runs when asked for.
 #[test]
 #[ignore = "runs a real Codex turn"]
-fn a_live_background_command_is_shown_until_it_ends() {
+fn a_live_background_command_is_shown_until_it_ends_or_is_stopped() {
     if std::env::var_os("MYTERM_LIVE_AGENT").is_none() {
         return;
     }
@@ -1406,20 +1406,26 @@ fn a_live_background_command_is_shown_until_it_ends() {
             && event["state"]["waitingFor"] == "message"
             && event["state"]["background"].as_array().map_or(0, Vec::len) == count
     };
-    let first = json!({
-        "id": "first", "conversation": conversation,
-        "text": "Run the shell command `sleep 12` as a background task, so that you do not wait for it. As soon as it has started, reply with just: started",
-    });
-    write(&mut stream, kind::SEND, &first);
-    for count in [1, 0] {
-        loop {
-            let (frame, payload) = read_frame(&mut stream).unwrap().expect("the host hung up");
-            let body: Value = serde_json::from_slice(&payload).unwrap();
-            if frame == kind::EVENT && shows(&body["event"], count) {
-                println!("live background: {}", body["event"]["state"]);
-                break;
-            }
+    let wait = |stream: &mut UnixStream, count: usize| loop {
+        let (frame, payload) = read_frame(stream).unwrap().expect("the host hung up");
+        let body: Value = serde_json::from_slice(&payload).unwrap();
+        if frame == kind::EVENT && shows(&body["event"], count) {
+            println!("live background: {}", body["event"]["state"]);
+            break;
         }
+    };
+    for (id, seconds) in [("ends", 12), ("stopped", 300)] {
+        let send = json!({
+            "id": id, "conversation": conversation,
+            "text": format!("Run the shell command `sleep {seconds}` as a background task, so that you do not wait for it. As soon as it has started, reply with just: started"),
+        });
+        write(&mut stream, kind::SEND, &send);
+        wait(&mut stream, 1);
+        if id == "stopped" {
+            let request = json!({"id": "stop", "conversation": conversation, "background": true});
+            write(&mut stream, kind::INTERRUPT, &request);
+        }
+        wait(&mut stream, 0);
     }
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();

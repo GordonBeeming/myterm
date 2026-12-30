@@ -136,6 +136,15 @@ pub struct Target {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct Interrupt {
+    pub conversation: String,
+    /// Stops what runs in the background instead of the turn. Said outright, so that a stop meant
+    /// for a turn that has just ended does not end that work.
+    #[serde(default)]
+    pub background: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct Subscribe {
     pub conversation: String,
     pub after: u64,

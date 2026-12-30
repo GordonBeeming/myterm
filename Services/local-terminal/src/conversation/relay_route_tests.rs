@@ -531,11 +531,17 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
     assert_eq!(reply, kind::HELLO_OK);
     assert_eq!(
         answer["features"],
-        json!(["catalogue", "images", "promptGroups", "steer"])
+        json!([
+            "catalogue",
+            "images",
+            "promptGroups",
+            "steer",
+            "stopBackground"
+        ])
     );
     assert_eq!(
         answer["routeFeatures"],
-        json!(["catalogue", "promptGroups", "steer"])
+        json!(["catalogue", "promptGroups", "steer", "stopBackground"])
     );
     let ask = json!({"id": "c", "agent": "scripted", "baseFolder": "/"});
     phone.send(kind::CATALOGUE, ask.to_string().as_bytes())?;

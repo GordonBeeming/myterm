@@ -14,6 +14,7 @@ public enum ConversationFeature {
     public static let images = "images"
     public static let promptGroups = "promptGroups"
     public static let steer = "steer"
+    public static let stopBackground = "stopBackground"
 }
 
 public enum ConversationRequestKind: UInt8, Sendable, CaseIterable {
@@ -564,7 +565,12 @@ public enum ConversationRequest {
     public struct Interrupt: ConversationRequestBody {
         public static let kind = ConversationRequestKind.interrupt
         public var conversation: String
-        public init(conversation: String) { self.conversation = conversation }
+        /// Stops what runs in the background instead of the turn.
+        public var background: Bool?
+        public init(conversation: String, background: Bool? = nil) {
+            self.conversation = conversation
+            self.background = background
+        }
     }
 
     public struct SetModel: ConversationRequestBody {

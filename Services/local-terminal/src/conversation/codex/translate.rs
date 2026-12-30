@@ -109,6 +109,8 @@ pub struct Translator {
     /// The other threads that are working. Only those in `helpers` are this conversation's.
     threads: Vec<BackgroundTask>,
     helpers: HashMap<String, String>,
+    /// The turn each other thread is in.
+    turns: HashMap<String, String>,
     background: Vec<BackgroundTask>,
     /// Where the conversation works, once its skills have been asked for.
     folder: PathBuf,
@@ -148,6 +150,7 @@ impl Translator {
             asks: 0,
             threads: Vec::new(),
             helpers: HashMap::new(),
+            turns: HashMap::new(),
             background: Vec::new(),
             folder: PathBuf::new(),
             catalogue: Catalogue::loading(),
@@ -404,6 +407,37 @@ impl Translator {
         Some(self.ask_terminals(self.outlived.clone(), 1))
     }
 
+    /// The requests that end what runs in the background, and then ask what is left: a command
+    /// that is stopped may end without a word.
+    pub fn stop_background(&mut self) -> Vec<Value> {
+        let mut requests = Vec::new();
+        let mut ask = |method: &str, params: Value| {
+            requests.push(json!({"method": method, "params": params}));
+        };
+        for task in &self.background {
+            if let Some(turn) = self.turns.get(&task.id) {
+                ask(
+                    "turn/interrupt",
+                    json!({"threadId": task.id, "turnId": turn}),
+                );
+            }
+            if self.helpers.contains_key(&task.id) {
+                ask(
+                    "thread/backgroundTerminals/clean",
+                    json!({"threadId": task.id}),
+                );
+            }
+        }
+        if !self.outlived.is_empty() {
+            ask(
+                "thread/backgroundTerminals/clean",
+                json!({"threadId": self.thread}),
+            );
+            requests.push(self.ask_terminals(self.outlived.clone(), 1));
+        }
+        requests
+    }
+
     fn ask_terminals(&mut self, commands: HashSet<String>, tries: usize) -> Value {
         self.asks += 1;
         let id = format!("{TERMINALS}{}", self.asks);
@@ -492,6 +526,11 @@ impl Translator {
             "thread/status/changed" => params["status"]["type"] == "active",
             _ => return,
         };
+        if let (true, Some(turn)) = (works, text(&params["turn"]["id"])) {
+            self.turns.insert(thread.to_owned(), turn);
+        } else if !works {
+            self.turns.remove(thread);
+        }
         let known = self.threads.iter().any(|task| task.id == thread);
         if works && !known {
             self.threads
@@ -1511,6 +1550,45 @@ mod tests {
         assert_eq!(background(&done), [none]);
         let answer = json!({"id": listed.later.unwrap()["id"], "result": {"data": []}});
         assert!(translator.message(&answer).later.is_none());
+    }
+
+    #[test]
+    fn stopping_the_background_reaches_commands_and_helpers() {
+        let mut translator = translator();
+        let begun = json!({"threadId": "helper", "turn": {"id": "t"}});
+        tell(&mut translator, "turn/started", begun);
+        // Another conversation's thread is not this one's to stop.
+        let begun = json!({"threadId": "stranger", "turn": {"id": "s"}});
+        tell(&mut translator, "turn/started", begun);
+        let item = json!({"type": "subAgentActivity", "id": "i", "agentThreadId": "helper"});
+        let started = json!({"threadId": "ours", "item": item});
+        tell(&mut translator, "item/started", started);
+        command(&mut translator, "started", "1");
+        assert!(translator
+            .stop_background()
+            .iter()
+            .all(|request| request["params"]["threadId"] == "helper"));
+
+        let end = json!({"threadId": "ours", "turn": {"status": "completed"}});
+        tell(&mut translator, "turn/completed", end);
+        let requests = translator.stop_background();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let thread = request["params"]["threadId"].as_str().unwrap();
+                (request["method"].as_str().unwrap(), thread)
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("turn/interrupt", "helper"),
+                ("thread/backgroundTerminals/clean", "helper"),
+                ("thread/backgroundTerminals/clean", "ours"),
+                ("thread/backgroundTerminals/list", "ours"),
+            ]
+        );
+        assert_eq!(requests[0]["params"]["turnId"], "t");
     }
 
     #[test]
