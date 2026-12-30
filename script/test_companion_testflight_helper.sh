@@ -39,6 +39,11 @@ abort "team missing" unless spec.dig("settings", "base", "DEVELOPMENT_TEAM") == 
 abort "release version missing" unless spec.dig("settings", "base", "MARKETING_VERSION") == "1.0.0"
 abort "push origin missing" unless spec.dig("settings", "base", "MYTERM_PUSH_GATEWAY_ORIGIN") == "https://push.example.test"
 abort "app package is not absolute" unless spec.dig("packages", "MyTerm", "path").start_with?("/")
+outside = spec.fetch("targets").values.flat_map { |target| Array(target["sources"]) }
+  .select { |entry| entry.is_a?(Hash) }.map { |entry| entry["path"].to_s }.select { |path| path.start_with?("../") }
+abort "the spec names no source outside Companion, so this check proves nothing" if outside.empty?
+missing = outside.reject { |path| File.exist?(File.expand_path(path, File.dirname(ARGV[0]))) }
+abort "not staged beside the copy: #{missing.join(", ")}" unless missing.empty?
 RUBY
 
 EXPORT_OPTIONS="$TEST_ROOT/output/ExportOptions.plist"
