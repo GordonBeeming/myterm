@@ -76,6 +76,8 @@ pub struct Protocol {
     /// The turn is only there for what a subagent asked and still waits on. The CLI has none of
     /// its own then and will not say that it ended.
     lent: bool,
+    /// How the CLI's own turn ended, when it was lent on from there.
+    ended: Option<TurnStatus>,
     interrupted: bool,
     /// Messages steered in that the CLI has not echoed, which it does when the model gets them.
     steers: Vec<String>,
@@ -255,6 +257,8 @@ impl Protocol {
             return None;
         }
         self.steers.push(key.to_owned());
+        // With no turn of its own the CLI starts one for this, and says when that ends.
+        self.lent = false;
         let mut line = user_line(content);
         line["uuid"] = json!(key);
         Some(Output {
@@ -284,17 +288,10 @@ impl Protocol {
         !self.background.is_empty()
     }
 
-    /// Ends what runs in the background. An interrupt would end the subagents but not the
+    /// What runs in the background. An interrupt ends the subagents among it but not the
     /// commands.
-    pub fn stop_background(&mut self) -> Vec<Value> {
-        let tasks = self.background.clone();
-        tasks
-            .into_iter()
-            .map(|task| {
-                self.control(json!({"subtype": "stop_task", "task_id": task}))
-                    .1
-            })
-            .collect()
+    pub fn background(&self) -> &[String] {
+        &self.background
     }
 
     pub fn answer(&mut self, key: &str, decision: &Decision) -> Result<Output, Failure> {
@@ -463,7 +460,13 @@ impl Protocol {
             self.lent = false;
             self.in_turn = false;
             self.interrupted = false;
-            output.events.push(AgentEvent::TurnCompleted { status });
+            let ended = self
+                .ended
+                .take()
+                .filter(|_| status == TurnStatus::Completed);
+            output.events.push(AgentEvent::TurnCompleted {
+                status: ended.unwrap_or(status),
+            });
         }
     }
 
@@ -907,6 +910,7 @@ impl Protocol {
         if !self.permissions.is_empty() || !self.questions.is_empty() {
             self.in_turn = true;
             self.lent = self.steers.is_empty();
+            self.ended = self.lent.then_some(status);
             self.following = self.steers.len();
             return;
         }
@@ -968,7 +972,10 @@ impl Protocol {
             output.writes.push(control_reply(id, response));
             return;
         }
-        self.lent |= !self.in_turn;
+        if !self.in_turn {
+            self.lent = true;
+            self.ended = None;
+        }
         self.begin(output);
         let subagent = !text_of(request, "agent_id").is_empty();
         if name == QUESTION && self.ask(id, &input, subagent, output) {

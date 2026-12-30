@@ -1138,16 +1138,39 @@ fn what_a_subagent_asks_outlasts_the_turn_and_ends_with_its_answer() {
 }
 
 #[test]
-fn stopping_background_work_stops_each_task() {
-    let mut replay = fed(&[
+fn a_turn_kept_open_for_a_subagent_ends_as_claude_ended_it() {
+    let allow = Decision {
+        choice: Some("allow".into()),
+        ..Decision::default()
+    };
+    let failed = json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+    let mut replay = fed(&[asked_by_a_subagent(), failed]);
+    let output = replay.protocol.answer("r", &allow).unwrap();
+    replay.take(output);
+    assert_eq!(marks(&replay).last(), Some(&"turn failed"));
+
+    // Claude takes a message steered into it as a turn of its own, however little it says.
+    let mut replay = fed(&[turn_over(), asked_by_a_subagent()]);
+    replay.protocol.steer("key", "more").unwrap();
+    let output = replay.protocol.answer("r", &allow).unwrap();
+    assert!(output.events.is_empty());
+    let echo = json!({"type": "user", "isReplay": true, "uuid": "key",
+                      "message": {"content": "more"}});
+    for line in [echo, turn_over()] {
+        let output = replay.protocol.receive(&line.to_string());
+        replay.take(output);
+    }
+    assert_eq!(marks(&replay).last(), Some(&"turn completed"));
+}
+
+#[test]
+fn each_background_task_can_be_named_to_stop_it() {
+    let replay = fed(&[
         json!({"type": "system", "subtype": "background_tasks_changed",
         "tasks": [{"task_id": "a", "task_type": "local_agent"},
                   {"task_id": "b", "task_type": "local_bash"}]}),
     ]);
-    let lines = replay.protocol.stop_background();
-    let stopped: Vec<_> = lines.iter().map(|line| &line["request"]).collect();
-    let stop = |task: &str| json!({"subtype": "stop_task", "task_id": task});
-    assert_eq!(stopped, [&stop("a"), &stop("b")]);
+    assert_eq!(replay.protocol.background(), ["a", "b"]);
 }
 
 #[test]

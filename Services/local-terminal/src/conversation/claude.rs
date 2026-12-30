@@ -546,10 +546,19 @@ impl Claude {
             .ok_or_else(|| Failure::internal("Claude is not running."))
     }
 
-    fn apply(&self, process: &Process, output: Output) -> Result<(), Failure> {
+    /// Reports what a change to the protocol did before anything read after it can be, then
+    /// writes what it has to say.
+    fn apply(
+        &self,
+        process: &Process,
+        change: impl FnOnce(&mut Protocol) -> Result<Output, Failure>,
+    ) -> Result<(), Failure> {
+        let mut protocol = lock(&process.shared.protocol);
+        let output = change(&mut protocol)?;
         for event in output.events {
             (self.events)(event);
         }
+        drop(protocol);
         process.write(&output.writes)
     }
 }
@@ -610,20 +619,26 @@ impl Agent for Claude {
 
     fn answer(&mut self, prompt_key: &str, decision: &Decision) -> Result<(), Failure> {
         let process = self.running()?;
-        let output = lock(&process.shared.protocol).answer(prompt_key, decision)?;
-        self.apply(process, output)
+        self.apply(process, |protocol| protocol.answer(prompt_key, decision))
     }
 
     fn interrupt(&mut self) -> Result<(), Failure> {
         let process = self.running()?;
-        let output = lock(&process.shared.protocol).interrupt();
-        self.apply(process, output)
+        self.apply(process, |protocol| Ok(protocol.interrupt()))
     }
 
     fn stop_background(&mut self) -> Result<(), Failure> {
         let process = self.running()?;
-        let lines = lock(&process.shared.protocol).stop_background();
-        process.deliver(&lines)
+        let tasks = lock(&process.shared.protocol).background().to_vec();
+        for task in tasks {
+            let stopped = process.control(json!({"subtype": "stop_task", "task_id": task}));
+            // One that ended by itself meanwhile is refused too, and is no longer listed.
+            let is_running = lock(&process.shared.protocol).background().contains(&task);
+            if is_running {
+                stopped?;
+            }
+        }
+        Ok(())
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), Failure> {
@@ -781,14 +796,12 @@ fn read(
                 break;
             }
         }
-        let output = {
-            let mut protocol = lock(&shared.protocol);
-            let output = protocol.receive(&String::from_utf8_lossy(&line));
-            if output.response.is_some() && !protocol.models().is_empty() {
-                *lock(&MODELS) = protocol.models().to_vec();
-            }
-            output
-        };
+        // Held until the events are out, or those of an answer given meanwhile could pass them.
+        let mut protocol = lock(&shared.protocol);
+        let output = protocol.receive(&String::from_utf8_lossy(&line));
+        if output.response.is_some() && !protocol.models().is_empty() {
+            *lock(&MODELS) = protocol.models().to_vec();
+        }
         // A process that was replaced or stopped has nothing left to say.
         if lock(&shared.gone).stopped {
             continue;
@@ -805,6 +818,7 @@ fn read(
             }
             events(event);
         }
+        drop(protocol);
         for reply in output.writes {
             // The writer only stops when the process is ending.
             let _ = input.send((bytes(&reply), None));

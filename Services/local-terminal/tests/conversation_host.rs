@@ -3758,6 +3758,16 @@ fn stopping_is_for_the_turn_or_for_the_background_work_as_asked() {
     // A stop that reaches a turn already over must not end the work it left.
     assert!(stop(false).starts_with("send"));
     assert_eq!(stop(true), "stop background");
+
+    // Nor may a stop for that work reach a turn begun since.
+    test.heard.lock().unwrap().clear();
+    test.say(AgentEvent::TurnStarted);
+    let event = |event: &Value| event["type"] == "turn.started" && event["turn"].is_string();
+    test.client.until(&mut test.log, event);
+    let request = json!({"conversation": conversation, "background": true});
+    let (kind, _) = test.client.request(kind::INTERRUPT, request);
+    assert_eq!(kind, kind::ERROR);
+    assert!(test.heard.lock().unwrap().is_empty());
 }
 
 #[test]

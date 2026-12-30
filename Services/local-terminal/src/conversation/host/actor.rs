@@ -501,6 +501,10 @@ impl Running {
             }
             Command::Interrupt { background, reply } => {
                 let result = match &mut self.agent {
+                    // Codex cannot tell the commands of a turn from those left by an earlier one.
+                    Some(_) if background && (self.turn.is_some() || self.awaiting_turn) => Err(
+                        Failure::invalid("The agent is working again. Stop that first."),
+                    ),
                     Some(agent) if background && !self.background.is_empty() => {
                         agent.stop_background()
                     }
