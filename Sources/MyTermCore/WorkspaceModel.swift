@@ -1128,6 +1128,17 @@ internal final class RecoveryDecodingTracker: @unchecked Sendable {
         retiredKeysByPath[path, default: []].formUnion(keys.map(\.stringValue))
     }
 
+    /// For a dictionary whose keys are data, all of which this build keeps. An empty entry is
+    /// dropped on load, which is no loss and no repair.
+    func recordOpenDictionary(_ entries: [String: [String: String]], at codingPath: [CodingKey]) {
+        let path = codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }
+        knownKeysByPath[path, default: []].formUnion(entries.filter { !$0.value.isEmpty }.keys)
+        retiredKeysByPath[path, default: []].formUnion(entries.filter(\.value.isEmpty).keys)
+        for (key, fields) in entries {
+            knownKeysByPath[path + [key], default: []].formUnion(fields.keys)
+        }
+    }
+
     func recordIdentifierRepair() {
         identifierRepairCount += 1
     }
@@ -1148,6 +1159,13 @@ internal extension Decoder {
     /// rejected as a newer build's field nor counted as a repair when it is dropped.
     func recordRetiredKeys<Key: CodingKey>(_ keys: [Key]) {
         (userInfo[.recoveryDecodingTracker] as? RecoveryDecodingTracker)?.recordRetiredKeys(keys, at: codingPath)
+    }
+
+    /// Only for entries that decoded whole: a shape this build cannot read is a newer build's.
+    func recordOpenDictionary(_ entries: [String: [String: String]]?, forKey key: CodingKey) {
+        guard let entries else { return }
+        (userInfo[.recoveryDecodingTracker] as? RecoveryDecodingTracker)?
+            .recordOpenDictionary(entries, at: codingPath + [key])
     }
 }
 

@@ -30,6 +30,13 @@ public enum TerminalLineEditingMode: String, Codable, CaseIterable, Equatable, H
 enum RetiredSettingsCodingKeys: String, CodingKey {
     /// The companion browser always uses its own web view through the Mac now.
     case companionBrowserMode
+    /// The sidebar has one width now.
+    case compactSidebar
+}
+
+/// The same for settings a workspace or folder could once override, and can no longer.
+private enum RetiredOverrideCodingKeys: String, CodingKey {
+    case restoresAgentSessions, namesTabsFromAgentSessions
 }
 
 /// Where a web link opens when MyTerm is asked to show one.
@@ -526,6 +533,8 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
         decoder.recordKnownKeys(legacyContainer.allKeys)
         decoder.recordRetiredKeys(try decoder.container(keyedBy: RetiredSettingsCodingKeys.self).allKeys)
+        let conversationDefaults = try? container.decode([String: [String: String]].self, forKey: .conversationDefaults)
+        decoder.recordOpenDictionary(conversationDefaults, forKey: CodingKeys.conversationDefaults)
         self.init(
             browserDataScope: (try? container.decode(BrowserDataScope.self, forKey: .browserDataScope)) ?? Self.legacy.browserDataScope,
             webLinkDestination: (try? container.decode(WebLinkDestination.self, forKey: .webLinkDestination)) ?? .myterm,
@@ -568,8 +577,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
             newWorkspaceContent: (try? container.decode(NewPaneContent.self, forKey: .newWorkspaceContent)) ?? .terminal,
             newPaneContent: (try? container.decode(NewPaneContent.self, forKey: .newPaneContent)) ?? .terminal,
             conversationSetupScript: (try? container.decode(String.self, forKey: .conversationSetupScript)) ?? "",
-            conversationDefaults: (try? container.decode(
-                [String: [String: String]].self, forKey: .conversationDefaults)) ?? [:],
+            conversationDefaults: conversationDefaults ?? [:],
             conversationWorktree: (try? container.decode(
                 ConversationWorktreeDefault.self, forKey: .conversationWorktree)) ?? .script,
             allowsFullConversationAccess: (try? container.decode(
@@ -694,6 +702,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         decoder.recordKnownKeys(container.allKeys)
         decoder.recordKnownKeys(legacyContainer.allKeys)
         decoder.recordRetiredKeys(try decoder.container(keyedBy: RetiredSettingsCodingKeys.self).allKeys)
+        decoder.recordRetiredKeys(try decoder.container(keyedBy: RetiredOverrideCodingKeys.self).allKeys)
         browserDataScope = try? container.decodeIfPresent(BrowserDataScope.self, forKey: .browserDataScope)
         webLinkDestination = try? container.decodeIfPresent(WebLinkDestination.self, forKey: .webLinkDestination)
         webLinkRules = try? container.decodeIfPresent([WebLinkRule].self, forKey: .webLinkRules)
@@ -719,6 +728,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
         newPaneContent = try? container.decodeIfPresent(NewPaneContent.self, forKey: .newPaneContent)
         conversationDefaults = try? container.decodeIfPresent(
             [String: [String: String]].self, forKey: .conversationDefaults)
+        decoder.recordOpenDictionary(conversationDefaults, forKey: CodingKeys.conversationDefaults)
         conversationWorktree = try? container.decodeIfPresent(
             ConversationWorktreeDefault.self, forKey: .conversationWorktree)
     }

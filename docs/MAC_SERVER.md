@@ -71,7 +71,7 @@ For a bundled workspace profile in a signed rehearsal, use the destination manag
 
 ## Restart the server
 
-"Restart Server" in MyTerm restarts the whole server, the session owner included, so a new owner picks up the current launch settings such as its priority. Updates still replace only the frontend.
+"Restart Server" in MyTerm restarts the whole server, the session owner included, so a new owner picks up the current launch settings such as its priority. Updates still replace only the frontend. Shells inherit from the owner, so a fix to what they inherit, such as being able to open files a cloud drive has moved off the Mac, reaches terminal tabs only after a restart, new tabs included.
 
 By default the server waits until no agent is working or waiting for input. While it waits, MyTerm shows how many agents it is waiting for, and you can choose Restart Now or Cancel. When the restart starts, the owner saves every pane, sends each shell a hangup, gives them 10 seconds to exit, and stops whatever is still running. The server then comes back through its service manager, and the panes and agent conversations return as described below. Other programs a pane was running, such as a dev server or an editor, aren't restarted. Their panes come back as fresh shells in the same folder.
 

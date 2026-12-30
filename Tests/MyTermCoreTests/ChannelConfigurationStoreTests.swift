@@ -36,6 +36,8 @@ final class ChannelConfigurationStoreTests: XCTestCase {
         overrides.webLinkDestination = settings.webLinkDestination
         overrides.webLinkRules = settings.webLinkRules
         overrides.newSessionWorkingDirectory = settings.newSessionWorkingDirectory
+        settings.conversationDefaults = ["claude": ["model": "opus"]]
+        overrides.conversationDefaults = settings.conversationDefaults
         let folder = WorkspaceFolder(title: "Folder", settingsOverrides: overrides)
         let terminals = try [ClaudeConfiguration.standard, .directory(URL(fileURLWithPath: "/tmp/claude-test"))]
             .map { configuration in
@@ -45,13 +47,15 @@ final class ChannelConfigurationStoreTests: XCTestCase {
             }
         let browser = Tab(content: .browser(BrowserSession(url: URL(string: "https://example.com")!,
             profile: BrowserDataProfile(scope: .workspace, persistentStoreID: UUID()))))
-        let first = TabGroup(tabs: terminals + [browser])
+        let conversation = Tab(content: .conversation(ConversationPaneSession(
+            conversationID: "conversation", baseFolder: "/tmp", title: "Conversation")))
+        let first = TabGroup(tabs: terminals + [browser, conversation])
         let workspace = Workspace(title: "Nested", layout: .split(id: SplitNodeID(), orientation: .horizontal,
             children: [.group(first), .group(TabGroup())], weights: [0.5, 0.5]), folderID: folder.id,
             settingsOverrides: overrides)
         let data = try JSONEncoder().encode(WorkspaceStoreSnapshot(folders: [folder], globalSettings: settings,
             workspaces: [workspace], selectedWorkspaceID: workspace.id))
-        XCTAssertEqual(try WorkspaceStore.unrecognizedKeyCount(in: data), 0)
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeys(in: data), [])
         let object = try JSONSerialization.jsonObject(with: data)
         func mutations(_ value: Any, path: String) -> [(String, Any)] {
             if let dictionary = value as? [String: Any] {
@@ -82,10 +86,145 @@ final class ChannelConfigurationStoreTests: XCTestCase {
         XCTAssertGreaterThan(variants.count, 20)
         for (path, mutated) in variants {
             let changed = try JSONSerialization.data(withJSONObject: mutated)
-            XCTAssertGreaterThan(try WorkspaceStore.unrecognizedKeyCount(in: changed), 0, path)
+            XCTAssertFalse(try WorkspaceStore.unrecognizedKeys(in: changed).isEmpty, path)
             try changed.write(to: directory.appendingPathComponent("workspace-state.json"))
             XCTAssertThrowsError(try config.checkIncomingConfiguration(mode: "current"), path)
         }
+    }
+
+    /// An update is refused when the incoming app does not recognise a saved setting, so every
+    /// setting is checked with a value of its own, and one added without a value here fails.
+    func testEverySettingSavedByThisBuildPassesUpdatePreflight() throws {
+        let (directory, _, config) = try fixture()
+        let data = try everySetting()
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeys(in: data), [])
+        try data.write(to: directory.appendingPathComponent("workspace-state.json"))
+        XCTAssertNoThrow(try config.checkIncomingConfiguration(mode: "current"))
+    }
+
+    /// The fixture is every setting any release has saved. A setting this build removed is still in
+    /// the files of people updating to it, so it belongs in `RetiredSettingsCodingKeys`, not out of
+    /// the fixture. A setting this build adds goes into the fixture.
+    func testSettingsSavedByEarlierBuildsPassUpdatePreflight() throws {
+        let (directory, _, config) = try fixture()
+        let saved = try Data(contentsOf: URL(filePath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "Fixtures/saved-settings.json"))
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeys(in: saved), [])
+        try saved.write(to: directory.appendingPathComponent("workspace-state.json"))
+        XCTAssertNoThrow(try config.checkIncomingConfiguration(mode: "current"))
+
+        func settings(_ data: Data) throws -> (global: Set<String>, overrides: Set<String>) {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let workspace = try XCTUnwrap((object["workspaces"] as? [[String: Any]])?.first)
+            return (Set(try XCTUnwrap(object["globalSettings"] as? [String: Any]).keys),
+                    Set(try XCTUnwrap(workspace["settingsOverrides"] as? [String: Any]).keys))
+        }
+        let current = try settings(everySetting()), earlier = try settings(saved)
+        XCTAssertEqual(current.global.subtracting(earlier.global), [], "add these to saved-settings.json")
+        XCTAssertEqual(current.overrides.subtracting(earlier.overrides), [], "add these to saved-settings.json")
+    }
+
+    /// Choosing an agent's own default again leaves an empty entry behind until the next launch.
+    func testClearedConversationDefaultsPassUpdatePreflight() throws {
+        let (directory, _, config) = try fixture()
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: workspace("Cleared", at: directory)) as? [String: Any])
+        var settings = try XCTUnwrap(object["globalSettings"] as? [String: Any])
+        settings["conversationDefaults"] = ["claude": [:], "codex": ["model": "test"]]
+        object["globalSettings"] = settings
+        try JSONSerialization.data(withJSONObject: object)
+            .write(to: directory.appendingPathComponent("workspace-state.json"))
+        XCTAssertNoThrow(try config.checkIncomingConfiguration(mode: "current"))
+    }
+
+    func testARefusedUpdateNamesTheSettings() throws {
+        let (directory, _, config) = try fixture()
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: workspace("Newer", at: directory)) as? [String: Any])
+        var settings = try XCTUnwrap(object["globalSettings"] as? [String: Any])
+        for name in ["newA", "newB", "newC", "newD"] { settings[name] = true }
+        object["globalSettings"] = settings
+        try JSONSerialization.data(withJSONObject: object)
+            .write(to: directory.appendingPathComponent("workspace-state.json"))
+        XCTAssertThrowsError(try config.checkIncomingConfiguration(mode: "current")) { error in
+            XCTAssertTrue(error.localizedDescription.hasSuffix(
+                "globalSettings.newA, globalSettings.newB, globalSettings.newC and 1 more."), error.localizedDescription)
+        }
+
+        // Without listing the parts of it this build does know.
+        for name in ["newA", "newB", "newC", "newD"] { settings[name] = nil }
+        settings["conversationDefaults"] = ["claude": ["model": "opus", "newField": true]]
+        object["globalSettings"] = settings
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeys(in: JSONSerialization.data(withJSONObject: object)),
+                       ["globalSettings.conversationDefaults"])
+    }
+
+    /// Removing a setting that holds an object must not leave its contents to be refused.
+    func testARetiredSettingIsAcceptedWhateverItHolds() throws {
+        let (directory, _, _) = try fixture()
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: workspace("Older", at: directory)) as? [String: Any])
+        var settings = try XCTUnwrap(object["globalSettings"] as? [String: Any])
+        settings["companionBrowserMode"] = ["mode": ["nested": true]]
+        object["globalSettings"] = settings
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeys(in: JSONSerialization.data(withJSONObject: object)), [])
+    }
+
+    /// A saved file in which no setting has its default value.
+    private func everySetting() throws -> Data {
+        let settings = TerminalPreferences(
+            browserDataScope: .workspace, webLinkDestination: .application(bundleIdentifier: "com.example.browser"),
+            webLinkRules: [WebLinkRule(domain: "example.com", pathPrefix: "/docs", destination: .myterm)],
+            textFileOpenCommand: "vi", nativeTextFilePatterns: ["*.one"], browserFilePatterns: ["*.two"],
+            allowsLocalFileJavaScript: false, sharesBrowserSignInsWithCompanion: false,
+            fontPostScriptName: "Menlo-Regular", fontSize: 17, terminalAppearance: .dark, terminalTheme: .basic,
+            shell: .custom(path: "/bin/zsh"), newSessionWorkingDirectory: .custom(URL(fileURLWithPath: "/tmp")),
+            restoresAgentSessions: false, namesTabsFromAgentSessions: false, showsIdleAgentIcon: true,
+            showsClaudeAccount: false, showsDefaultClaudeAccount: true, claudeAccountLabel: .profile,
+            showsAgentNotificationBell: false, acceptsNewTabLinks: true, workingIndicatorIcon: .spinner,
+            workingIndicatorColor: .purple, finishedIndicatorIcon: .tick, finishedIndicatorColor: .gray,
+            questionIndicatorIcon: .wobble, questionIndicatorColor: .blue, scrollbackLines: 1_234, cursorShape: .block,
+            cursorBlink: false, optionAsMeta: false, lineEditingMode: .vi, gpuRendering: true, usesConversations: true,
+            defaultConversationAgent: .codex, newWorkspaceContent: .browser, newPaneContent: .conversation,
+            conversationSetupScript: "/tmp/setup",
+            conversationDefaults: ["claude": ["model": "opus", "permissions": "full"], "codex": ["reasoning": "medium"]],
+            conversationWorktree: .on, allowsFullConversationAccess: true, unifiesSkillTrigger: true,
+            usesConversationReadingWidth: true)
+        let defaults = Mirror(reflecting: TerminalPreferences.default).children.map { String(describing: $0.value) }
+        for (child, usual) in zip(Mirror(reflecting: settings).children, defaults) {
+            XCTAssertNotEqual(String(describing: child.value), usual, "give \(child.label ?? "") a value above")
+        }
+
+        var overrides = TerminalPreferencesOverrides()
+        overrides.browserDataScope = settings.browserDataScope
+        overrides.webLinkDestination = settings.webLinkDestination
+        overrides.webLinkRules = settings.webLinkRules
+        overrides.textFileOpenCommand = settings.textFileOpenCommand
+        overrides.nativeTextFilePatterns = settings.nativeTextFilePatterns
+        overrides.browserFilePatterns = settings.browserFilePatterns
+        overrides.allowsLocalFileJavaScript = settings.allowsLocalFileJavaScript
+        overrides.sharesBrowserSignInsWithCompanion = settings.sharesBrowserSignInsWithCompanion
+        overrides.fontPostScriptName = settings.fontPostScriptName
+        overrides.fontSize = settings.fontSize
+        overrides.terminalAppearance = settings.terminalAppearance
+        overrides.terminalTheme = settings.terminalTheme
+        overrides.shell = settings.shell
+        overrides.newSessionWorkingDirectory = settings.newSessionWorkingDirectory
+        overrides.scrollbackLines = settings.scrollbackLines
+        overrides.cursorShape = settings.cursorShape
+        overrides.cursorBlink = settings.cursorBlink
+        overrides.optionAsMeta = settings.optionAsMeta
+        overrides.lineEditingMode = settings.lineEditingMode
+        overrides.defaultConversationAgent = settings.defaultConversationAgent
+        overrides.newWorkspaceContent = settings.newWorkspaceContent
+        overrides.newPaneContent = settings.newPaneContent
+        overrides.conversationDefaults = settings.conversationDefaults
+        overrides.conversationWorktree = settings.conversationWorktree
+        for child in Mirror(reflecting: overrides).children {
+            XCTAssertFalse(Mirror(reflecting: child.value).children.isEmpty, "give \(child.label ?? "") a value above")
+        }
+
+        let folder = WorkspaceFolder(title: "Folder", settingsOverrides: overrides)
+        let workspace = Workspace(title: "Every setting", folderID: folder.id, settingsOverrides: overrides)
+        return try JSONEncoder().encode(WorkspaceStoreSnapshot(folders: [folder], globalSettings: settings,
+            workspaces: [workspace], selectedWorkspaceID: workspace.id))
     }
 
     /// Legacy metadata must recognize its version and nested sessions without accepting newer fields.
@@ -99,12 +238,12 @@ final class ChannelConfigurationStoreTests: XCTestCase {
             "id":"\(sessionID)","paneID":"\(paneID)"}}}}],"selectedTabID":"\(tabID)"}],
           "selectedWorkspaceID":"\(workspaceID)"}
         """.utf8)
-        XCTAssertEqual(try WorkspaceStore.unrecognizedKeyCount(in: source), 0)
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeys(in: source), [])
         try source.write(to: directory.appendingPathComponent("workspace-state.json"))
         XCTAssertNoThrow(try config.checkIncomingConfiguration(mode: "current"))
         let changed = Data(String(decoding: source, as: UTF8.self)
             .replacingOccurrences(of: "\"paneID\":\"\(paneID)\"", with: "\"paneID\":\"\(paneID)\",\"betaOnlySessionField\":true").utf8)
-        XCTAssertGreaterThan(try WorkspaceStore.unrecognizedKeyCount(in: changed), 0)
+        XCTAssertFalse(try WorkspaceStore.unrecognizedKeys(in: changed).isEmpty)
     }
 
     /// A setting an earlier build saved and this build removed must not block the update that removes it.
@@ -129,7 +268,7 @@ final class ChannelConfigurationStoreTests: XCTestCase {
         }
         let earlier = try JSONSerialization.data(withJSONObject: object)
 
-        XCTAssertEqual(try WorkspaceStore.unrecognizedKeyCount(in: earlier), 0)
+        XCTAssertEqual(try WorkspaceStore.unrecognizedKeys(in: earlier), [])
         let url = directory.appendingPathComponent("workspace-state.json")
         try earlier.write(to: url)
         XCTAssertNoThrow(try config.checkIncomingConfiguration(mode: "current"))

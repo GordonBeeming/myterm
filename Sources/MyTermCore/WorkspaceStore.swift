@@ -335,28 +335,34 @@ public final class WorkspaceStore {
     }
 
     /// A rollback must not drop fields from a newer build that kept the same schema version.
-    public static func unrecognizedKeyCount(in data: Data) throws -> Int {
+    /// Names each one by its path in the file, and an object no decoder here read by its own path.
+    public static func unrecognizedKeys(in data: Data) throws -> [String] {
         let tracker = RecoveryDecodingTracker()
         let decoder = JSONDecoder()
         decoder.userInfo[.recoveryDecodingTracker] = tracker
         _ = try decoder.decode(WorkspaceStoreSnapshot.self, from: data)
         let object = try JSONSerialization.jsonObject(with: data)
-        func count(_ object: Any, at path: [String]) -> Int {
+        func unknown(_ object: Any, at path: [String]) -> [String] {
             if let dictionary = object as? [String: Any] {
                 // Persisted workspace objects have fixed schemas. An unrecorded object must fail
                 // closed rather than silently accept fields that stable would discard on save.
                 let retired = tracker.retiredKeysByPath[path, default: []]
-                let unknown = tracker.knownKeysByPath[path].map { known in
-                    dictionary.keys.filter { !known.contains($0) && !retired.contains($0) }.count
-                } ?? dictionary.count
-                return unknown + dictionary.reduce(0) { $0 + count($1.value, at: path + [$1.key]) }
+                guard let known = tracker.knownKeysByPath[path] else {
+                    let isAccepted = dictionary.keys.allSatisfy(retired.contains)
+                    return isAccepted ? [] : [path.joined(separator: ".")]
+                }
+                return dictionary.sorted { $0.key < $1.key }.flatMap { key, value -> [String] in
+                    let place = path + [key]
+                    if known.contains(key) { return unknown(value, at: place) }
+                    return retired.contains(key) ? [] : [place.joined(separator: ".")]
+                }
             }
             if let array = object as? [Any] {
-                return array.enumerated().reduce(0) { $0 + count($1.element, at: path + [String($1.offset)]) }
+                return array.enumerated().flatMap { unknown($0.element, at: path + [String($0.offset)]) }
             }
-            return 0
+            return []
         }
-        return count(object, at: [])
+        return unknown(object, at: [])
     }
 
     public var migrationBackupURL: URL { persistenceURL.appendingPathExtension("v1-backup") }
