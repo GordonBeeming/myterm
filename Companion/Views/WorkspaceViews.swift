@@ -9,6 +9,8 @@ struct WorkspaceDetail: View {
     let scene: SceneModel
     @State private var browserRenameRoute: BrowserRoute?
     @State private var browserRenameTitle = ""
+    @State private var isCreatingTab = false
+    @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
 
     var body: some View {
         Group {
@@ -26,12 +28,20 @@ struct WorkspaceDetail: View {
                             .navigationTitle(workspace.title)
                             .toolbar {
                                 ToolbarItemGroup(placement: .primaryAction) {
+                                    if scene.projection?.offersConversations == true {
+                                        Button("New conversation", systemImage: RemoteTabKind.conversation.companionSymbol) {
+                                            Task { await createTab(kind: .conversation) }
+                                        }
+                                        .disabled(isCreatingTab)
+                                    }
                                     Button("New terminal", systemImage: "plus.rectangle.on.rectangle") {
                                         Task { await createTab(kind: .terminal) }
                                     }
+                                    .disabled(isCreatingTab)
                                     Button("New browser tab", systemImage: "globe.badge.chevron.backward") {
                                         Task { await createTab(kind: .browser) }
                                     }
+                                    .disabled(isCreatingTab)
                                 }
                             }
                     }
@@ -70,6 +80,9 @@ struct WorkspaceDetail: View {
 
     private func terminalList(_ workspace: RemoteWorkspaceItem) -> some View {
         List {
+            if let notice = scene.conversationNotice(usesConversations: usesConversations) {
+                Label(notice, systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
+            }
             ForEach(workspace.groups, id: \.id) { group in
                 Section("Terminal group") {
                     ForEach(group.tabs, id: \.id) { tab in
@@ -110,11 +123,22 @@ struct WorkspaceDetail: View {
                 groupID: group.id.rawValue, tabID: tab.id.rawValue,
                 title: tab.title, url: tab.browserURL
             )))
+        case .conversation:
+            guard let route = scene.conversationRoute(for: tab, groupID: group.id,
+                                                      workspaceID: workspace.id) else { return }
+            scene.path.append(.conversation(route))
         }
     }
 
     @ViewBuilder
     private func tabMenu(tab: RemoteTabProjection, group: RemoteTabGroupProjection) -> some View {
+        // A conversation is titled by the Mac from its transcript.
+        if tab.kind != .conversation {
+            renameButton(tab: tab, group: group)
+        }
+    }
+
+    private func renameButton(tab: RemoteTabProjection, group: RemoteTabGroupProjection) -> some View {
         Button("Rename") {
             guard let workspace, let connectionID = scene.selectedConnectionID else { return }
             if tab.kind == .terminal, let sessionID = tab.terminalSessionID?.rawValue {
@@ -145,19 +169,24 @@ struct WorkspaceDetail: View {
     }
 
     private func createTab(kind: RemoteTabKind) async {
+        guard !isCreatingTab else { return }
+        isCreatingTab = true
+        defer { isCreatingTab = false }
         // The list shows every pane's tabs, so the Mac's focused pane is the least surprising
         // target when the user is not looking at one in particular.
-        guard let workspace, let hostID = scene.selectedHostID,
+        guard let workspace,
               let group = workspace.groups.first(where: { $0.id == workspace.focusedGroupID })
                   ?? workspace.groups.first else {
             scene.errorMessage = "This workspace has no pane to add a tab to."
             return
         }
         do {
-            _ = try await scene.command(.tabCreate, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue,
-                groupID: group.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteTabCreatePayload(kind: kind)))
+            let tabID = try await scene.createTab(kind, in: group.id, of: workspace.id)
+            guard kind == .conversation, scene.path.isEmpty,
+                  scene.selectedWorkspaceID == workspace.id.rawValue else { return }
+            // Its composer is the point of making one, and the list shows only what is pushed.
+            scene.openWhenListed = tabID
+            if let projection = scene.projection { scene.pushRequestedConversation(in: projection) }
         } catch { scene.errorMessage = error.localizedDescription }
     }
 }
@@ -167,11 +196,13 @@ private struct TabProjectionRow: View {
 
     var body: some View {
         HStack {
-            Image(systemName: tab.kind == .terminal ? "terminal" : "globe")
+            Image(systemName: tab.kind.companionSymbol)
             VStack(alignment: .leading, spacing: 3) {
                 Text(tab.title)
                 if let path = tab.workingDirectory?.path(percentEncoded: false) {
                     Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                } else if let folder = tab.conversation?.folder {
+                    Text(folder).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 } else if let url = tab.browserURL {
                     Text(url.absoluteString).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }

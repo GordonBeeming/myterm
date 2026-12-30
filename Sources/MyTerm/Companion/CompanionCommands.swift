@@ -9,6 +9,7 @@ enum CompanionCommandError: Error, LocalizedError, Equatable {
     case activeProcessRequiresDesktopConfirmation
     case browserCookieSharingDisabled
     case diagnosticsTooFrequent
+    case conversationsUnavailable
 
     var code: String {
         switch self {
@@ -18,6 +19,7 @@ enum CompanionCommandError: Error, LocalizedError, Equatable {
         case .activeProcessRequiresDesktopConfirmation: "active_process"
         case .browserCookieSharingDisabled: RemoteBrowserCookieTransfer.sharingDisabledCode
         case .diagnosticsTooFrequent: "diagnostics_too_frequent"
+        case .conversationsUnavailable: "unsupported_operation"
         }
     }
 
@@ -32,6 +34,7 @@ enum CompanionCommandError: Error, LocalizedError, Equatable {
             "This workspace does not share browser sign-ins with companion devices."
         case .diagnosticsTooFrequent:
             "These logs were already sent in the last 30 seconds. Wait a moment, then send again."
+        case .conversationsUnavailable: "Conversations are turned off on this Mac."
         }
     }
 }
@@ -39,8 +42,9 @@ enum CompanionCommandError: Error, LocalizedError, Equatable {
 @MainActor
 extension AppModel {
     /// What a paired Companion is told about. The Mac's own lists build on the same shape and ask
-    /// for conversations too; nothing that goes to a Companion may.
-    func companionWorkspaceProjection(includingConversations: Bool = false) -> RemoteWorkspaceProjection {
+    /// for conversations too, as does a Companion that can show them; an older one must not get them.
+    func companionWorkspaceProjection(includingConversations: Bool = false,
+                                      offersConversations: Bool? = nil) -> RemoteWorkspaceProjection {
         RemoteWorkspaceProjection(
             folders: store.folders.map {
                 RemoteFolderProjection(id: $0.id, title: $0.title, color: $0.color)
@@ -63,7 +67,9 @@ extension AppModel {
                             id: group.id,
                             selectedTabID: group.selectedTabID,
                             tabs: group.tabs.map { tab in
-                                let kind: RemoteTabKind = tab.terminalSession == nil ? .browser : .terminal
+                                let conversation = tab.conversationSession
+                                let kind: RemoteTabKind = conversation != nil ? .conversation
+                                    : tab.terminalSession == nil ? .browser : .terminal
                                 return RemoteTabProjection(
                                     id: tab.id,
                                     title: tab.customTitle ?? tab.automaticDisplayTitle,
@@ -72,25 +78,33 @@ extension AppModel {
                                     browserURL: tab.browserSession?.url,
                                     workingDirectory: tab.terminalSession?.workingDirectory,
                                     isRunning: tab.terminalSession.flatMap { terminalSessions[$0.id]?.isRunning },
-                                    agentActivity: agentAttention[tab.id],
+                                    agentActivity: conversation == nil ? agentAttention[tab.id]
+                                        : conversationState(for: tab)?.agentActivity,
                                     agentActivityDate: agentInbox.history.first { $0.tabID == tab.id }?.date,
                                     agentStatusLine: agentStatusLines[tab.id],
                                     agentLastChangeDate: agentLastChangeDates[tab.id],
                                     browserProfileStoreID: tab.browserSession?.profile?.persistentStoreID,
-                                    isConversation: tab.isConversation ? true : nil
+                                    conversation: conversation.map {
+                                        RemoteConversationProjection(
+                                            conversationID: $0.conversationID, agent: $0.agent,
+                                            baseFolder: $0.baseFolder, folder: $0.folder)
+                                    }
                                 )
                             }
                         )
                     }
                 )
             },
-            terminalSnippets: terminalSnippetStore.snippets
+            terminalSnippets: terminalSnippetStore.snippets,
+            offersConversations: offersConversations
         )
     }
 
     func performCompanionCommandAwaitingTerminalStop(
         metadata: MessageMetadata,
-        command: CommandParameters
+        command: CommandParameters,
+        peerSupportsConversations: Bool = false,
+        peerSeesConversations: Bool = false
     ) async throws -> Data? {
         switch command.operation {
         case .workspaceClose:
@@ -106,14 +120,20 @@ extension AppModel {
                 confirmedActiveProcesses: payload.confirmedActiveProcesses
             )
         default:
-            return try performCompanionCommand(metadata: metadata, command: command)
+            return try performCompanionCommand(
+                metadata: metadata, command: command,
+                peerSupportsConversations: peerSupportsConversations,
+                peerSeesConversations: peerSeesConversations)
         }
         return nil
     }
 
+    /// `peerSeesConversations` says which tab list the peer's positions count in.
     func performCompanionCommand(
         metadata: MessageMetadata,
-        command: CommandParameters
+        command: CommandParameters,
+        peerSupportsConversations: Bool = false,
+        peerSeesConversations: Bool = false
     ) throws -> Data? {
         switch command.operation {
         case .browserInteract, .browserCookiePull, .browserCookiePush:
@@ -297,6 +317,9 @@ extension AppModel {
             let workspaceID = try companionWorkspaceID(metadata)
             let groupID = try companionGroupID(metadata, workspaceID: workspaceID)
             let payload: RemoteTabCreatePayload = try decodeCompanionPayload(command.payload)
+            if payload.kind == .conversation, !peerSupportsConversations {
+                throw CompanionCommandError.unsupportedOperation
+            }
             let id = try createCompanionTab(workspaceID: workspaceID, groupID: groupID, payload: payload)
             return try encodeCompanionResult(RemoteIdentifierResult(id: id.rawValue))
 
@@ -336,7 +359,7 @@ extension AppModel {
                     workspaceID: target.workspaceID,
                     tabGroupID: target.groupID,
                     tabID: target.tabID,
-                    to: group.index(forCompanionIndex: payload.index)
+                    to: peerSeesConversations ? payload.index : group.index(forCompanionIndex: payload.index)
                 )
             }
             return nil
@@ -350,7 +373,9 @@ extension AppModel {
                 sourceGroupID: target.groupID,
                 tabID: target.tabID,
                 destinationGroupID: payload.destinationGroupID,
-                index: payload.index.map { destination.index(forCompanionIndex: $0) }
+                index: payload.index.map {
+                    peerSeesConversations ? $0 : destination.index(forCompanionIndex: $0)
+                }
             )
             return nil
 
@@ -379,7 +404,7 @@ extension AppModel {
             return nil
 
         // Handled by CompanionHostModel, which is where the paired peer's identity is known.
-        case .folderPin, .tabPin, .tabColor, .notificationRegister, .notificationRevoke,
+        case .conversationAttach, .folderPin, .tabPin, .tabColor, .notificationRegister, .notificationRevoke,
              .terminalPasteImage, .terminalPasteImageChunk, .terminalAbortImage, .diagnosticsUpload:
             throw CompanionCommandError.unsupportedOperation
         }

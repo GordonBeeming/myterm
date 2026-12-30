@@ -199,6 +199,24 @@ final class ConversationImageTests: XCTestCase {
 
     // MARK: Pasting
 
+    func testAMessageMovedToAnotherPaneTakesItsImagesEvenOnesStillBeingCopied() async throws {
+        let (first, _) = try await make()
+        let (second, _) = try await make()
+        let (third, _) = try await make()
+        first.draft = try XCTUnwrap(first.attach([.data(try image(40, 20))])) + "look"
+        let written = first.draft
+        XCTAssertNil(first.draftImages.first?.path)
+
+        second.takeDraft(from: first)
+        third.takeDraft(from: second)
+
+        XCTAssertEqual(third.draft, written)
+        try await until { third.draftImages.first?.path != nil }
+        XCTAssertEqual(third.sendableImages.count, 1)
+        XCTAssertTrue(first.draft.isEmpty && first.attachedImages.isEmpty)
+        XCTAssertTrue(second.draft.isEmpty && second.attachedImages.isEmpty)
+    }
+
     func testAPasteOfImageFilesOrImageDataIsAnImage() throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let png = try image(4, 4)

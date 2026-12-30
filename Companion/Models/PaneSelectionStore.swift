@@ -40,12 +40,19 @@ struct PaneSelectionStore {
         var selection: PaneSelection?
         var sequence: Int
         var maximizedGroupID: TabGroupID?
+        /// Each pane's own last tab, keyed by pane, so returning to a pane returns to it.
+        var paneTabs: [String: TabID]?
 
         var isEmpty: Bool { selection == nil && maximizedGroupID == nil }
     }
 
     func selection(for workspaceID: WorkspaceID) -> PaneSelection? {
         entries()[workspaceID.description]?.selection
+    }
+
+    /// The tab last looked at in one pane, wherever this device was afterwards.
+    func lastTab(in groupID: TabGroupID, of workspaceID: WorkspaceID) -> TabID? {
+        entries()[workspaceID.description]?.paneTabs?[groupID.description]
     }
 
     /// The pane the wide layout was left maximised to, if any.
@@ -56,7 +63,12 @@ struct PaneSelectionStore {
     func select(_ selection: PaneSelection, for workspaceID: WorkspaceID) {
         // Rewritten even when the choice is unchanged: picking a workspace again is what makes it
         // recent, and the cap evicts in that order.
-        update(workspaceID, bumpingRecency: true) { $0.selection = selection }
+        update(workspaceID, bumpingRecency: true) { entry in
+            entry.selection = selection
+            if let tabID = selection.tabID {
+                entry.paneTabs = (entry.paneTabs ?? [:]).merging([selection.groupID.description: tabID]) { $1 }
+            }
+        }
     }
 
     /// Stores the maximised pane, or clears it when `groupID` is nil.
@@ -66,7 +78,10 @@ struct PaneSelectionStore {
 
     /// Forgets the pane this workspace was left on, keeping anything else remembered about it.
     func clearSelection(for workspaceID: WorkspaceID) {
-        update(workspaceID, bumpingRecency: false) { $0.selection = nil }
+        update(workspaceID, bumpingRecency: false) { entry in
+            entry.selection = nil
+            entry.paneTabs = nil
+        }
     }
 
     func clear(for workspaceID: WorkspaceID) {
@@ -75,17 +90,26 @@ struct PaneSelectionStore {
         write(stored)
     }
 
-    /// Resolves the pane and terminal to show, repairing a remembered choice the Mac has since closed.
+    /// Resolves the pane and tab to show. The remembered tab is followed wherever it now sits, since
+    /// moving a tab keeps its ID. Without it the remembered pane, or else the first one, opens at
+    /// its first tab: the Mac's selected tab would move this device about with the desktop.
     func resolve(in workspace: RemoteWorkspaceItem,
                  preferring override: PaneSelection? = nil) -> (RemoteTabGroupProjection, RemoteTabProjection)? {
         let remembered = override ?? selection(for: workspace.id)
+        if let tabID = remembered?.tabID {
+            for group in workspace.groups {
+                if let tab = group.tabs.first(where: { $0.id == tabID }) { return (group, tab) }
+            }
+        }
         let group = workspace.groups.first { $0.id == remembered?.groupID } ?? workspace.groups.first
-        guard let group else { return nil }
-        let tab = group.tabs.first { $0.id == remembered?.tabID }
-            ?? group.tabs.first { $0.id == group.selectedTabID }
-            ?? group.tabs.first
-        guard let tab else { return nil }
+        guard let group, let tab = group.tabs.first else { return nil }
         return (group, tab)
+    }
+
+    /// The tab a pane opens at when the person picks the pane rather than a tab in it.
+    func tab(openingPane group: RemoteTabGroupProjection, in workspaceID: WorkspaceID) -> RemoteTabProjection? {
+        let last = lastTab(in: group.id, of: workspaceID)
+        return group.tabs.first { $0.id == last } ?? group.tabs.first
     }
 
     private func update(_ workspaceID: WorkspaceID, bumpingRecency: Bool,
@@ -93,7 +117,7 @@ struct PaneSelectionStore {
         var stored = entries()
         let key = workspaceID.description
         let existing = stored[key]
-        var entry = existing ?? Entry(selection: nil, sequence: 0, maximizedGroupID: nil)
+        var entry = existing ?? Entry(selection: nil, sequence: 0, maximizedGroupID: nil, paneTabs: nil)
         change(&entry)
         if bumpingRecency {
             entry.sequence = (stored.values.map(\.sequence).max() ?? 0) + 1

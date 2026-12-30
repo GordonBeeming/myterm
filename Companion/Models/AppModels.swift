@@ -264,6 +264,14 @@ enum CompanionRoute: Hashable {
     case terminal(TerminalRoute)
     case browser(BrowserRoute)
     case conversation(ConversationRoute)
+
+    var tabID: UUID? {
+        switch self {
+        case .terminal(let route): route.tabID
+        case .browser(let route): route.tabID
+        case .conversation(let route): route.tabID
+        }
+    }
 }
 
 enum CompanionSheet: Identifiable {
@@ -367,22 +375,108 @@ final class SceneModel {
     /// matching the `now` seam `CompanionHostModel` already takes.
     @ObservationIgnored let now: () -> ContinuousClock.Instant
 
-    init(now: @escaping () -> ContinuousClock.Instant = { ContinuousClock().now }) {
+    init(now: @escaping () -> ContinuousClock.Instant = { ContinuousClock().now },
+         paneSelections: PaneSelectionStore = PaneSelectionStore()) {
         self.now = now
+        self.paneSelections = paneSelections
     }
+
+    // MARK: What this device last looked at
+
+    @ObservationIgnored private let paneSelections: PaneSelectionStore
+    /// Bumped on every write, so views read the store as observable state instead of keeping a copy.
+    private(set) var paneSelectionRevision = 0
+    /// Tabs made from this device that the Mac has not listed yet. Until it does, what is on screen
+    /// is a stand-in and must not replace the remembered choice.
+    var tabsAwaitingProjection: Set<TabID> = []
+    /// The tab the workspace view is showing, when no route is pushed over it.
+    var shownWorkspaceTab: UUID?
+    /// A tab the workspace view should move to; a wide layout keeps its own per-pane choice.
+    var requestedTab: PaneSelection?
+    /// A tab to push once the Mac lists it, for a layout that only shows what is pushed.
+    var openWhenListed: TabID?
+    /// What the last list said about new conversations.
+    @ObservationIgnored var lastConversationOffer: Bool?
+
+    var onScreenTab: UUID? {
+        guard let last = path.last else { return shownWorkspaceTab }
+        return last.tabID
+    }
+
+    func paneSelection(for workspaceID: WorkspaceID) -> PaneSelection? {
+        _ = paneSelectionRevision
+        return paneSelections.selection(for: workspaceID)
+    }
+
+    func paneTab(openingPane group: RemoteTabGroupProjection, in workspaceID: WorkspaceID) -> RemoteTabProjection? {
+        paneSelections.tab(openingPane: group, in: workspaceID)
+    }
+
+    func resolvedPaneSelection(in workspace: RemoteWorkspaceItem)
+        -> (RemoteTabGroupProjection, RemoteTabProjection)? {
+        _ = paneSelectionRevision
+        return paneSelections.resolve(in: workspace)
+    }
+
+    func selectPane(_ selection: PaneSelection, for workspaceID: WorkspaceID) {
+        paneSelections.select(selection, for: workspaceID)
+        paneSelectionRevision += 1
+    }
+
+    /// Saves what the compact layout has on screen, however it got there.
+    func rememberOnScreen(_ selection: PaneSelection, in workspaceID: WorkspaceID) {
+        let remembered = paneSelections.selection(for: workspaceID)
+        if let awaited = remembered?.tabID, tabsAwaitingProjection.contains(awaited) { return }
+        // A conversation left out of the list is hidden, not closed.
+        if projection?.conversationsOmitted == true, let hidden = remembered?.tabID,
+           projection?.workspaces.contains(where: { $0.groups.contains { $0.tabs.contains { $0.id == hidden } } })
+            == false { return }
+        guard remembered != selection else { return }
+        selectPane(selection, for: workspaceID)
+    }
+
+    // MARK: A paired Mac's conversations
+
+    var macConversations: CompanionConversationServer?
+    @ObservationIgnored var macTransport: HostConversationTransport?
+    @ObservationIgnored var pendingBinds: [String: PendingConversationBind] = [:]
+    @ObservationIgnored var bindTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var bindRetrySleep: @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+    /// Stands in for the connection's commands in fixtures and tests.
+    @ObservationIgnored var commandOverride: (
+        @MainActor (CommandOperation, MessageMetadata, Data) async throws -> Data?)?
 
     var path: [CompanionRoute] = [] {
         didSet {
             guard let destination = path.last else { return }
+            // Whatever is opened meanwhile is where the person went.
+            openWhenListed = nil
             let connection: SavedConnectionID
             let tabID: TabID
+            let workspaceID: UUID
+            let groupID: UUID
             switch destination {
             case .terminal(let route):
                 connection = route.connectionID; tabID = TabID(rawValue: route.tabID)
+                workspaceID = route.workspaceID; groupID = route.groupID
             case .browser(let route):
                 connection = route.connectionID; tabID = TabID(rawValue: route.tabID)
-            case .conversation:
-                return
+                workspaceID = route.workspaceID; groupID = route.groupID
+            case .conversation(let route):
+                // A server's conversations are not tabs of any workspace.
+                guard let tab = route.tabID, let workspace = route.workspaceID, let group = route.groupID,
+                      let selected = selectedConnectionID else { return }
+                connection = selected; tabID = TabID(rawValue: tab)
+                workspaceID = workspace; groupID = group
+            }
+            // Opening from the inbox or a notification pushes a route past the workspace view, so
+            // the choice is saved here as well. It was asked for, so it outranks a tab still to arrive.
+            if projection?.workspaces.contains(where: { $0.id.rawValue == workspaceID }) == true {
+                let selection = PaneSelection(groupID: TabGroupID(rawValue: groupID), tabID: tabID)
+                let workspace = WorkspaceID(rawValue: workspaceID)
+                if paneSelections.selection(for: workspace) != selection { selectPane(selection, for: workspace) }
             }
             var recent = recentSessionDestinations[connection] ?? []
             recent.removeAll { $0 == tabID }
@@ -472,7 +566,9 @@ final class SceneModel {
         }
     }
     var selectedHostID: UUID? { selectedConnectionID?.hostID }
-    var selectedWorkspaceID: UUID?
+    var selectedWorkspaceID: UUID? {
+        didSet { if selectedWorkspaceID != oldValue { openWhenListed = nil } }
+    }
     var secondaryTerminal: TerminalRoute?
     var connectionPhase: ConnectionPhase = .disconnected {
         didSet {
@@ -614,6 +710,7 @@ final class SceneModel {
         eventTask?.cancel()
         reconnectTask?.cancel()
         for renewal in leaseRenewals.values { renewal.task.cancel() }
+        for bind in bindTasks.values { bind.cancel() }
     }
 
     func connect(to host: SavedHostDescriptor, services: CompanionServices,
@@ -645,6 +742,7 @@ final class SceneModel {
         let previousConnection = connection
         connection = nil
         connectionPhase = .connecting
+        await suspendMacConversationLink()
         Task { await DiagnosticsLog.shared.record(category: "connection", "connecting",
                                                   detail: "host=\(DiagnosticsLog.short(host.hostID))") }
         // The last known workspaces stay on screen while this host is reconnected. Clearing them
@@ -670,6 +768,9 @@ final class SceneModel {
             let connection = try await services.connection(for: host)
             guard connectionGeneration == generation else { return }
             self.connection = connection
+            await connection.setConversationHandler { [weak self] parameters in
+                await self?.receiveConversationTunnel(parameters, generation: generation)
+            }
             let events = try await connection.connect()
             guard connectionGeneration == generation else {
                 await connection.disconnect()
@@ -704,6 +805,7 @@ final class SceneModel {
         clearSelectionAndNavigation()
         await stopConnection()
         await closeConversations()
+        await closeMacConversations()
     }
 
     func disconnect(ifConnectedTo connectionID: SavedConnectionID) async {
@@ -714,6 +816,7 @@ final class SceneModel {
     func prepareNavigation(replacing previous: SavedConnectionID?,
                            with next: SavedConnectionID) {
         guard let previous, previous != next else { return }
+        dropMacConversations()
         path.removeAll()
         selectedWorkspaceID = nil
         secondaryTerminal = nil
@@ -724,6 +827,7 @@ final class SceneModel {
     }
 
     func clearSelectionAndNavigation() {
+        dropMacConversations()
         selectedConnectionID = nil
         selectedWorkspaceID = nil
         path.removeAll()
@@ -744,6 +848,8 @@ final class SceneModel {
             case .terminal(let route) where route.workspaceID == workspaceID:
                 return
             case .browser(let route) where route.workspaceID == workspaceID:
+                return
+            case .conversation(let route) where route.workspaceID == workspaceID:
                 return
             default:
                 break
@@ -817,7 +923,10 @@ final class SceneModel {
         let needsConnection = connectionPhase == .disconnected || connectionPhase.hasFailed
         guard isSceneActive != active || (active && needsConnection) else { return }
         isSceneActive = active
-        if active { await conversationServer?.resume() }
+        if active {
+            await conversationServer?.resume()
+            await macConversations?.resume()
+        }
         if let selected = nativeTerminal, selected.route.connectionID == selectedConnectionID {
             await withWorkspaceVisibilityLock {
                 guard isSceneActive == active, nativeTerminal?.route.id == selected.route.id else { return }
@@ -832,6 +941,7 @@ final class SceneModel {
         }
         if !active {
             await conversationServer?.suspend()
+            await macConversations?.suspend()
             await stopConnection()
         } else if let connectionID = selectedConnectionID,
                   let host = services.savedHosts.first(where: { $0.connectionID == connectionID }) {
@@ -853,6 +963,7 @@ final class SceneModel {
         connectionID = nil
         onlineSince = nil
         disableAllInput()
+        await suspendMacConversationLink()
         if let previousConnection { await previousConnection.disconnect() }
     }
 
@@ -981,6 +1092,8 @@ final class SceneModel {
         serverID: String, name: String,
         discoverTransport: @escaping @MainActor @Sendable () async throws -> CloudflareRelayTerminal
     ) async {
+        // A server and a paired Mac cannot both hold this device's relay connection.
+        await closeMacConversations()
         if conversationServer?.serverID != serverID {
             await closeConversations()
             guard !Task.isCancelled, conversationServer == nil else { return }
@@ -1001,7 +1114,9 @@ final class SceneModel {
             serversWaitingForPerson.remove(server.serverID)
         }
         conversationServer = nil
-        path.removeAll { if case .conversation = $0 { true } else { false } }
+        path.removeAll {
+            if case .conversation(let route) = $0 { route.serverID == server.serverID } else { false }
+        }
         await server.close()
     }
 
@@ -1819,8 +1934,25 @@ final class SceneModel {
     func command(_ operation: CommandOperation, metadata: MessageMetadata,
                  payload: Data) async throws -> Data? {
         guard metadata.hostID == selectedHostID else { throw RemoteError.wrongPeer }
+        if let commandOverride { return try await commandOverride(operation, metadata, payload) }
         guard let connection else { throw RemoteError.disconnected }
         return try await connection.command(operation, metadata: metadata, payload: payload)
+    }
+
+    func isCurrentConnection(_ generation: UUID) -> Bool { connectionGeneration == generation }
+
+    func macName(for connectionID: SavedConnectionID) -> String {
+        activeHost?.connectionID == connectionID ? activeHost?.name ?? "the Mac" : "the Mac"
+    }
+
+    /// nil unless the live connection's Mac advertised that it can carry conversations.
+    func conversationSender() async -> HostConversationTransport.Sender? {
+        guard connectionPhase == .online, let connection,
+              await connection.supports(ConversationTunnelParameters.capability) else { return nil }
+        return { [weak connection] parameters in
+            guard let connection else { throw RemoteError.disconnected }
+            try await connection.sendConversationTunnel(parameters)
+        }
     }
 
     func routeNotification(_ destination: NotificationDestination) {
@@ -1844,6 +1976,10 @@ final class SceneModel {
             // Only the arrival time is recorded here. Whether this connection counts as a success
             // is decided when it ends, by how long it lasted.
             if phase == .online, onlineSince == nil { onlineSince = now() }
+            if phase == .online {
+                await attachMacConversationLink()
+                resumePendingBinds()
+            }
         case .connectionID(let id):
             connectionID = id
             Task { await DiagnosticsLog.shared.record(category: "connection", "connected",
@@ -1854,6 +1990,8 @@ final class SceneModel {
             if let connectionID = activeHost?.connectionID {
                 TerminalDraftStore.shared.pruneClosedTerminals(for: connectionID, projection: projection)
             }
+            await applyConversations(in: projection)
+            guard connectionGeneration == generation else { return }
             await reconcileRoutes(in: projection)
             guard connectionGeneration == generation else { return }
             resolveNotification(in: projection)
@@ -2092,6 +2230,7 @@ final class SceneModel {
         connection = nil
         connectionID = nil
         disableAllInput()
+        Task { await suspendMacConversationLink() }
         connectionPhase = .failed(error.localizedDescription)
         // The message is the relay's or the system's own wording, not user content.
         Task { await DiagnosticsLog.shared.record(category: "connection", "dropped",
@@ -2155,19 +2294,32 @@ final class SceneModel {
             pendingNotification = nil
             return
         }
-        if tab.kind == .terminal, let sessionID = destination.sessionID ?? tab.terminalSessionID?.rawValue {
+        switch tab.kind {
+        case .terminal:
+            guard let sessionID = destination.sessionID ?? tab.terminalSessionID?.rawValue else {
+                path.removeAll()
+                break
+            }
             path = [.terminal(TerminalRoute(connectionID: destination.connectionID,
                                             workspaceID: workspaceID,
                                             groupID: group.id.rawValue,
                                             tabID: tabID, sessionID: sessionID,
                                             title: tab.title))]
-        } else {
+        case .browser:
             path = [.browser(BrowserRoute(connectionID: destination.connectionID,
                                           workspaceID: workspaceID,
                                           groupID: group.id.rawValue,
                                           tabID: tabID, title: tab.title,
                                           url: tab.browserURL))]
+        case .conversation:
+            if let route = conversationRoute(for: tab, groupID: group.id, workspaceID: workspace.id,
+                                             connectionID: destination.connectionID) {
+                path = [.conversation(route)]
+            } else {
+                path.removeAll()
+            }
         }
+        rememberOnScreen(PaneSelection(groupID: group.id, tabID: tab.id), in: workspace.id)
         pendingNotification = nil
     }
 
@@ -2235,6 +2387,23 @@ final class SceneModel {
         }
         if removedBrowser {
             errorMessage = "A browser tab that was open here is no longer available on the Mac."
+        }
+
+        var removedConversation = false
+        path = path.compactMap { route in
+            guard case .conversation(let existing) = route, let tabID = existing.tabID,
+                  let connectionID = selectedConnectionID else { return route }
+            guard let updated = conversationRoute(tabID: TabID(rawValue: tabID),
+                                                  connectionID: connectionID, projection: projection) else {
+                // Left out of a list too big to send, it is still open on the Mac.
+                if projection.conversationsOmitted == true { return route }
+                removedConversation = true
+                return nil
+            }
+            return .conversation(updated)
+        }
+        if removedConversation {
+            errorMessage = "A conversation that was open here is no longer available on the Mac."
         }
     }
 

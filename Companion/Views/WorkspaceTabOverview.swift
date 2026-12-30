@@ -1,5 +1,6 @@
 import MyTermCore
 import MyTermRemote
+import MyTermUI
 import SwiftUI
 
 struct WorkspaceTabOverview: View {
@@ -9,6 +10,7 @@ struct WorkspaceTabOverview: View {
     let terminalRoute: (RemoteTabProjection, RemoteTabGroupProjection) -> TerminalRoute?
     let onSelect: (RemoteTabProjection, RemoteTabGroupProjection) -> Void
     let onCreate: (RemoteTabKind, RemoteTabGroupProjection) async throws -> Void
+    let onOpenConversation: (ConversationSummary, RemoteTabGroupProjection) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -17,6 +19,13 @@ struct WorkspaceTabOverview: View {
     @State private var closeRequest: CloseRequest?
     @State private var terminalActions: TerminalRoute?
     @State private var errorMessage: String?
+    @State private var choosesConversationFor: ConversationTarget?
+    @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
+
+    private struct ConversationTarget: Identifiable {
+        let group: RemoteTabGroupProjection
+        var id: TabGroupID { group.id }
+    }
 
     private struct CloseRequest {
         let tab: RemoteTabProjection
@@ -28,7 +37,7 @@ struct WorkspaceTabOverview: View {
         if dynamicTypeSize.isAccessibilitySize { return [GridItem(.flexible())] }
         if horizontalSizeClass == .regular {
             return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
-                         count: min(group.tabs.count + 1, 4))
+                         count: max(1, min(group.tabs.count, 4)))
         }
         return [GridItem(.adaptive(minimum: 145, maximum: 260), spacing: 12, alignment: .top)]
     }
@@ -37,6 +46,12 @@ struct WorkspaceTabOverview: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
+                    if let notice = scene.conversationNotice(usesConversations: usesConversations) {
+                        Label(notice, systemImage: "info.circle")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("conversation-notice")
+                    }
                     ForEach(Array(workspace.groups.enumerated()), id: \.element.id) { index, group in
                         paneSection(index: index, group: group)
                     }
@@ -60,6 +75,14 @@ struct WorkspaceTabOverview: View {
         .interactiveDismissDisabled(operationInFlight)
         .onChange(of: workspace.groups.contains { !$0.tabs.isEmpty }) { _, hasTabs in
             if !hasTabs { dismiss() }
+        }
+        .sheet(item: $choosesConversationFor) { target in
+            if let server = scene.macConversations {
+                OpenConversationSheet(server: server) { summary in
+                    onOpenConversation(summary, target.group)
+                    dismiss()
+                }
+            }
         }
         .sheet(item: $terminalActions) { route in
             TerminalActionsView(scene: scene, route: route)
@@ -91,39 +114,26 @@ struct WorkspaceTabOverview: View {
 
     private func paneSection(index: Int, group: RemoteTabGroupProjection) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Pane \(index + 1)")
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("New browser tab in pane \(index + 1)", systemImage: "globe.badge.chevron.backward") {
-                    Task { await create(.browser, in: group) }
-                }
-                .labelStyle(.iconOnly)
-                .frame(minWidth: 44, minHeight: 44)
-                .disabled(operationInFlight)
-            }
+            Text("Pane \(index + 1)")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             LazyVGrid(columns: columns(for: group), spacing: 12) {
                 ForEach(group.tabs, id: \.id) { tab in
                     tabCard(tab, in: group)
                 }
-                Button {
-                    Task { await create(.terminal, in: group) }
-                } label: {
-                    Label("New terminal", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 136)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground),
-                                    in: RoundedRectangle(cornerRadius: 14))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14)
-                                .strokeBorder(.secondary, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 14))
+            }
+            NewTabBlock(paneNumber: index + 1,
+                        offersConversation: scene.projection?.offersConversations == true,
+                        isDisabled: operationInFlight) { kind in
+                Task { await create(kind, in: group) }
+            }
+            // Listed whenever the Mac answers, even with new conversations turned off there.
+            if scene.macConversations?.listStatus == .live, scene.projection?.conversationsOmitted != true {
+                Button("Open a conversation", systemImage: "text.bubble") {
+                    choosesConversationFor = ConversationTarget(group: group)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .accessibilityLabel("New terminal in pane \(index + 1)")
+                .frame(minHeight: 44)
+                .accessibilityLabel("Open a conversation in pane \(index + 1)")
                 .disabled(operationInFlight)
             }
         }
@@ -144,7 +154,7 @@ struct WorkspaceTabOverview: View {
                 WorkspaceTabPreview(tab: tab, state: state)
                     .accessibilityHidden(true)
                 HStack(spacing: 6) {
-                    Image(systemName: tab.kind == .terminal ? "terminal" : "globe")
+                    Image(systemName: tab.kind.companionSymbol)
                         .foregroundStyle(.secondary)
                     Text(tab.title)
                         .lineLimit(2)
@@ -244,7 +254,11 @@ private struct WorkspaceTabPreview: View {
             ZStack(alignment: .topLeading) {
                 Color(white: 0.08)
                 if tab.kind == .browser {
-                    placeholder(tab.browserURL?.host() ?? "Browser tab", icon: "globe")
+                    placeholder(tab.browserURL?.host() ?? "Browser tab", icon: tab.kind.companionSymbol)
+                } else if let conversation = tab.conversation {
+                    placeholder([ConversationWording.agentName(conversation.agent),
+                                 URL(filePath: conversation.folder).lastPathComponent].joined(separator: " · "),
+                                icon: tab.kind.companionSymbol)
                 } else if let preview, !preview.isEmpty {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(preview.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in

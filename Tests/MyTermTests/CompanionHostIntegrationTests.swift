@@ -287,6 +287,260 @@ final class CompanionHostIntegrationTests: XCTestCase {
         XCTAssertFalse(description.contains("Authorization"))
     }
 
+    private static let olderPhoneCapabilities = ["workspace-v1", "terminal-checkpoint-v1", "control-lease-v1"]
+
+    func testConversationsReachACapablePhoneOverTheRealRelay() async throws {
+        let launched = try await launchRelayFixture()
+        defer {
+            launched.process.terminate()
+            launched.process.waitUntilExit()
+            try? FileManager.default.removeItem(at: launched.tempDirectory)
+        }
+        let fixture = launched.fixture
+        let endpoint = try RelayEndpoint(fixture.url)
+        let diagnostics = FixtureNetworkDiagnostics()
+        func session() throws -> URLSession {
+            try fixtureSession(fixture: fixture, endpoint: endpoint, diagnostics: diagnostics)
+        }
+        let hostSession = try session()
+        let secrets = MemorySecrets()
+        let defaultsSuite = "myterm-companion-conversations-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
+        defaults.set(false, forKey: "automaticallyChecksForUpdates")
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+        let support = launched.tempDirectory.appendingPathComponent("app-support", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let control = FakeConversationHostControl()
+        defer { control.release() }
+        control.transcript = fakeSummary("made", folder: support.path)
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: support,
+            terminalEngine: ShellEngine(),
+            browserSettings: BrowserSettingsStore(channel: .development, defaults: defaults),
+            browserLauncherURL: nil,
+            updates: UpdateController(
+                channel: .development, currentVersion: "0.0.0-test", defaults: defaults,
+                fetch: { _ in Data() }),
+            conversationServer: FakeHostServer(directory: support.appendingPathComponent("server")) {
+                FakeConversationHost(control)
+            },
+            agentNotifications: AgentNotificationSettings(channel: .development, defaults: defaults),
+            makeCompanionHost: { model, channel, namespace in
+                CompanionHostModel(
+                    appModel: model, channel: channel, storageNamespace: namespace,
+                    sleep: { _ in }, jitter: { 0.5 }, secrets: secrets, defaults: defaults,
+                    makeHTTPClient: { RelayHTTPClient(endpoint: $0, timeout: 5, session: hostSession) },
+                    makeTransport: {
+                        RelayWebSocketClient(endpoint: $0, hostID: $1, role: $2, session: hostSession)
+                    })
+            })
+        await model.setUsesConversations(true)
+        XCTAssertNil(model.errorDescription)
+        let host = model.companionHost
+        try await host.installAuthenticatedSessionForTesting(TokenRecord(
+            relay: endpoint, accountID: fixture.accountID, deviceID: fixture.hostDeviceID,
+            accessToken: fixture.hostToken, refreshToken: "unused-by-fixture",
+            expiresAt: Date().addingTimeInterval(3_600)))
+        host.startIfEnabled()
+        try await waitUntil { host.status == .connected }
+
+        let identity = try await host.hostIdentityForTesting()
+        let ticket = try await host.beginPairingForTesting()
+        let agreementKey = P256.KeyAgreement.PrivateKey()
+        let signingKey = P256.Signing.PrivateKey()
+        let socket = RelayWebSocketClient(
+            endpoint: endpoint, hostID: identity.hostID, role: .client, session: try session())
+        let reader = RelayEventReader(try await socket.connect(accessToken: fixture.clientToken))
+        _ = try await requireReady(reader)
+        try await socket.send(
+            destinationConnectionID: RelayFrame.broadcastDestination,
+            payload: RelayApplicationPacket.pairingProposal(try PairingCrypto.sealProposal(
+                PairingProposal(
+                    ticketID: ticket.ticketID, secret: ticket.secret,
+                    clientDeviceID: fixture.clientDeviceID,
+                    clientPublicKey: agreementKey.publicKey.x963Representation,
+                    clientNotificationSigningPublicKey: signingKey.publicKey.x963Representation,
+                    clientName: "Conversation Phone"),
+                ticket: ticket)).encoded())
+        try await waitUntil { host.pendingPairing?.id == ticket.ticketID }
+        host.answerPairing(approved: true)
+        _ = try await requireApplication(reader)
+        let capable = Self.olderPhoneCapabilities + [ConversationTunnelParameters.capability]
+        let phone = try await authenticate(
+            socket: socket, reader: reader, endpoint: endpoint, fixture: fixture, hostIdentity: identity,
+            clientAgreementKey: agreementKey, clientSigningKey: signingKey, capabilities: capable)
+        defer { Task { await socket.disconnect() } }
+        let first = try await requireWorkspaceProjection(phone)
+        XCTAssertEqual(first.offersConversations, true)
+        let terminal = try terminalTarget(in: first)
+        let workspaceID = WorkspaceID(rawValue: terminal.workspaceID)
+        let groupID = TabGroupID(rawValue: terminal.groupID)
+
+        func send(_ message: InnerMessage, on connection: PhoneConnection) async throws {
+            try await connection.channel.send(
+                message, destinationConnectionID: RelayFrame.broadcastDestination, over: connection.socket)
+        }
+        func receive(on connection: PhoneConnection,
+                     until matches: (InnerMessage) throws -> Bool) async throws {
+            for _ in 0..<400 {
+                let message = try await connection.channel.open(try await requireApplication(connection.reader))
+                if try matches(message) { return }
+            }
+            throw RemoteError.timedOut
+        }
+        func command(_ operation: CommandOperation, payload: Data, tabID: TabID? = nil,
+                     on connection: PhoneConnection) async throws -> MessageMetadata {
+            let metadata = MessageMetadata(
+                requestID: UUID(), hostID: identity.hostID, runtimeID: connection.runtimeID,
+                workspaceID: workspaceID.rawValue, groupID: groupID.rawValue, tabID: tabID?.rawValue)
+            try await send(.command(metadata, CommandParameters(operation: operation, payload: payload)),
+                           on: connection)
+            return metadata
+        }
+        func reply(to request: MessageMetadata,
+                   on connection: PhoneConnection) async throws -> CommandResultParameters {
+            var found: CommandResultParameters?
+            try await receive(on: connection) { message in
+                guard case .commandResult(let metadata, let result) = message,
+                      metadata.requestID == request.requestID else { return false }
+                found = result
+                return true
+            }
+            return try XCTUnwrap(found)
+        }
+        func projection(on connection: PhoneConnection,
+                        until matches: (RemoteWorkspaceProjection) -> Bool) async throws
+            -> RemoteWorkspaceProjection {
+            var found: RemoteWorkspaceProjection?
+            try await receive(on: connection) { message in
+                guard case .workspaces(_, let workspaces) = message else { return false }
+                let value = try JSONDecoder().decode(RemoteWorkspaceProjection.self, from: workspaces.model)
+                guard matches(value) else { return false }
+                found = value
+                return true
+            }
+            return try XCTUnwrap(found)
+        }
+        func tabs(_ value: RemoteWorkspaceProjection) -> [RemoteTabProjection] {
+            value.workspaces.flatMap(\.groups).flatMap(\.tabs)
+        }
+
+        let create = try await command(
+            .tabCreate, payload: try JSONEncoder().encode(RemoteTabCreatePayload(kind: .conversation)),
+            on: phone)
+        let created = try await reply(to: create, on: phone)
+        XCTAssertTrue(created.succeeded, created.errorMessage ?? "")
+        let tabID = TabID(rawValue: try JSONDecoder().decode(
+            RemoteIdentifierResult.self, from: try XCTUnwrap(created.result)).id)
+
+        let stream = UUID()
+        let tunnelMetadata = MessageMetadata(hostID: identity.hostID, runtimeID: phone.runtimeID)
+        func tunnel(_ parameters: ConversationTunnelParameters) async throws {
+            try await send(.conversationTunnel(tunnelMetadata, parameters), on: phone)
+        }
+        func tunnelReply(_ matches: (ConversationTunnelParameters) -> Bool) async throws {
+            try await receive(on: phone) { message in
+                guard case .conversationTunnel(_, let parameters) = message else { return false }
+                XCTAssertEqual(parameters.streamID, stream)
+                return matches(parameters)
+            }
+        }
+        func request(_ body: some ConversationRequestBody) async throws {
+            let frame = try ConversationFrameCodec.frame(body, id: UUID().uuidString)
+            try await tunnel(.init(streamID: stream, action: .frame, kind: frame.kind, payload: frame.payload))
+        }
+        try await tunnel(.init(streamID: stream, action: .open))
+        try await tunnelReply { $0.action == .connected }
+        try await request(ConversationRequest.Hello(client: ConversationClientInfo(name: "Phone", kind: .iphone)))
+        try await tunnelReply { $0.kind == ConversationReplyKind.helloOk.rawValue }
+        try await request(ConversationRequest.Create(agent: .codex, baseFolder: support.path, folder: support.path))
+        try await tunnelReply { $0.kind == ConversationReplyKind.ok.rawValue }
+
+        let bind = try JSONEncoder().encode(RemoteConversationAttachPayload(conversationID: "made"))
+        let attach = try await command(.conversationAttach, payload: bind, tabID: tabID, on: phone)
+        let attached = try await reply(to: attach, on: phone)
+        XCTAssertTrue(attached.succeeded, attached.errorMessage ?? "")
+        let destination = try JSONDecoder().decode(
+            RemoteConversationAttachResult.self, from: try XCTUnwrap(attached.result))
+        XCTAssertEqual(destination.tabID, tabID)
+        let bound = try await projection(on: phone) {
+            tabs($0).contains { $0.conversation?.conversationID == "made" }
+        }
+        XCTAssertEqual(tabs(bound).first { $0.id == tabID }?.kind, .conversation)
+
+        // A host that has not answered an attach holds nothing else up.
+        control.hold()
+        let held = try await command(
+            .conversationAttach,
+            payload: try JSONEncoder().encode(RemoteConversationAttachPayload(conversationID: "missing")),
+            on: phone)
+        let terminalMetadata = metadata(target: terminal, hostID: identity.hostID, runtimeID: phone.runtimeID)
+        try await send(.attach(terminalMetadata, AttachParameters()), on: phone)
+        let checkpoint = try await requireCheckpoint(phone, sessionID: terminal.sessionID)
+        try await send(.controlRequest(terminalMetadata, ControlRequestParameters(action: .acquire)), on: phone)
+        let lease = try await requireControlState(phone) { $0.leaseID != nil }
+        let marker = "MYTERM-TYPED-DURING-ATTACH"
+        try await sendInput(
+            "printf '\(marker)\\n'\n", leaseID: try XCTUnwrap(lease.leaseID),
+            generation: checkpoint.identity.generation, metadata: terminalMetadata, connection: phone)
+        try await requireOutput(phone, containing: marker)
+        control.release()
+        let unknown = try await reply(to: held, on: phone)
+        XCTAssertEqual(unknown.errorCode, "wrong_target")
+
+        // The reply to an attach can be lost with its connection; asking again finds the same tab.
+        let again = try await makeAuthenticatedConnection(
+            endpoint: endpoint, fixture: fixture, session: try session(), hostIdentity: identity,
+            clientAgreementKey: agreementKey, clientSigningKey: signingKey, capabilities: capable)
+        defer { Task { await again.socket.disconnect() } }
+        _ = try await requireWorkspaceProjection(again)
+        let repeated = try await reply(
+            to: try await command(.conversationAttach, payload: bind, on: again), on: again)
+        XCTAssertEqual(try JSONDecoder().decode(
+            RemoteConversationAttachResult.self, from: try XCTUnwrap(repeated.result)), destination)
+
+        let older = try await makeAuthenticatedConnection(
+            endpoint: endpoint, fixture: fixture, session: try session(), hostIdentity: identity,
+            clientAgreementKey: agreementKey, clientSigningKey: signingKey)
+        defer { Task { await older.socket.disconnect() } }
+        let olderView = try await requireWorkspaceProjection(older)
+        XCTAssertNil(olderView.offersConversations)
+        XCTAssertFalse(tabs(olderView).contains { $0.kind == .conversation })
+        let hostsBefore = control.frames.count
+        try await send(.conversationTunnel(
+            MessageMetadata(hostID: identity.hostID, runtimeID: older.runtimeID),
+            .init(streamID: UUID(), action: .open)), on: older)
+        let refusedCreate = try await reply(
+            to: try await command(
+                .tabCreate, payload: try JSONEncoder().encode(RemoteTabCreatePayload(kind: .conversation)),
+                on: older),
+            on: older)
+        XCTAssertEqual(refusedCreate.errorCode, "unsupported_operation")
+        let refusedAttach = try await reply(
+            to: try await command(.conversationAttach, payload: bind, on: older), on: older)
+        XCTAssertEqual(refusedAttach.errorCode, "unsupported_operation")
+        XCTAssertEqual(control.frames.count, hostsBefore)
+
+        // Too big to describe: the terminals still arrive and the connection stays.
+        try model.store.renameTab(
+            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID,
+            customTitle: String(repeating: "x", count: 1_100_000))
+        let latest = try await makeAuthenticatedConnection(
+            endpoint: endpoint, fixture: fixture, session: try session(), hostIdentity: identity,
+            clientAgreementKey: agreementKey, clientSigningKey: signingKey, capabilities: capable)
+        defer { Task { await latest.socket.disconnect() } }
+        let omitted = try await requireWorkspaceProjection(latest)
+        XCTAssertEqual(omitted.conversationsOmitted, true)
+        XCTAssertTrue(tabs(omitted).contains { $0.kind == .terminal })
+        XCTAssertFalse(tabs(omitted).contains { $0.kind == .conversation })
+        try await send(.workspaceRequest(
+            MessageMetadata(requestID: UUID(), hostID: identity.hostID, runtimeID: latest.runtimeID),
+            WorkspaceRequestParameters()), on: latest)
+        _ = try await requireWorkspaceProjection(latest)
+        host.disconnect()
+    }
+
     func testRealRelayHostPairingCheckpointLeaseGeometryAndPTYIO() async throws {
         let launched = try await launchRelayFixture()
         let process = launched.process
@@ -1110,13 +1364,14 @@ final class CompanionHostIntegrationTests: XCTestCase {
         fixture: RelayFixture,
         hostIdentity: CompanionHostIdentity,
         clientAgreementKey: P256.KeyAgreement.PrivateKey,
-        clientSigningKey: P256.Signing.PrivateKey
+        clientSigningKey: P256.Signing.PrivateKey,
+        capabilities: [String] = CompanionHostIntegrationTests.olderPhoneCapabilities
     ) async throws -> PhoneConnection {
         let challenge = HelloHandshake.challenge(
             deviceID: fixture.clientDeviceID,
             agreementKey: clientAgreementKey.publicKey,
             notificationSigningKey: clientSigningKey.publicKey,
-            capabilities: ["workspace-v1", "terminal-checkpoint-v1", "control-lease-v1"]
+            capabilities: capabilities
         )
         let helloChannel = SecureRelayChannel(
             identity: clientAgreementKey,
@@ -1211,7 +1466,8 @@ final class CompanionHostIntegrationTests: XCTestCase {
         session: URLSession,
         hostIdentity: CompanionHostIdentity,
         clientAgreementKey: P256.KeyAgreement.PrivateKey,
-        clientSigningKey: P256.Signing.PrivateKey
+        clientSigningKey: P256.Signing.PrivateKey,
+        capabilities: [String] = CompanionHostIntegrationTests.olderPhoneCapabilities
     ) async throws -> PhoneConnection {
         let socket = RelayWebSocketClient(
             endpoint: endpoint,
@@ -1228,7 +1484,8 @@ final class CompanionHostIntegrationTests: XCTestCase {
             fixture: fixture,
             hostIdentity: hostIdentity,
             clientAgreementKey: clientAgreementKey,
-            clientSigningKey: clientSigningKey
+            clientSigningKey: clientSigningKey,
+            capabilities: capabilities
         )
     }
 

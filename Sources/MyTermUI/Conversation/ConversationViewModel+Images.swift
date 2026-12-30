@@ -56,13 +56,21 @@ extension ConversationViewModel {
                          in files: ConversationImageFiles) async {
         do {
             let path = try await files.save(source).path
-            guard let index = attachedImages.firstIndex(where: { $0.id == image.id }) else { return }
-            attachedImages[index].path = path
+            let holder = holder(of: image)
+            guard let index = holder.attachedImages.firstIndex(where: { $0.id == image.id }) else { return }
+            holder.attachedImages[index].path = path
         } catch {
-            guard attachedImages.contains(where: { $0.id == image.id }) else { return }
-            removeImage(image)
-            actionError = "\(image.name) could not be added. \(error.localizedDescription)"
+            let holder = holder(of: image)
+            guard holder.attachedImages.contains(where: { $0.id == image.id }) else { return }
+            holder.removeImage(image)
+            holder.actionError = "\(image.name) could not be added. \(error.localizedDescription)"
         }
+    }
+
+    private func holder(of image: ConversationAttachedImage) -> ConversationViewModel {
+        var holder = self
+        while let next = holder.imageHeirs.removeValue(forKey: image.id) { holder = next }
+        return holder
     }
 
     /// Takes the image, and what stands for it, out of the message.
@@ -72,6 +80,16 @@ extension ConversationViewModel {
             .replacingOccurrences(of: image.placeholder + " ", with: "")
             .replacingOccurrences(of: image.placeholder, with: "")
         attachedImages.removeAll { $0.id == image.id }
+    }
+
+    /// Takes over the message another pane state was being written in, with its images. A copy
+    /// still being made is finished by the pane state that started it, for this one.
+    public func takeDraft(from other: ConversationViewModel) {
+        draft = other.draft
+        attachedImages = other.draftImages
+        for image in attachedImages where image.path == nil { other.imageHeirs[image.id] = self }
+        other.attachedImages = []
+        other.draft = ""
     }
 
     /// Attaches a message's images again, and returns its text with any renamed whose name the

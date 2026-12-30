@@ -11,7 +11,7 @@ struct ConversationUITestFixture: View {
     @State private var preferredColumn = NavigationSplitViewColumn.sidebar
     @State private var failure: String?
 
-    static func makeServer() async throws -> CompanionConversationServer {
+    static func makeServer(serverID: String = serverID) async throws -> CompanionConversationServer {
         guard let url = Bundle.main.url(forResource: "basic-events", withExtension: "jsonl") else {
             throw CocoaError(.fileNoSuchFile)
         }

@@ -11,14 +11,16 @@ struct ConversationPaneView: View {
     let isFocused: Bool
 
     var body: some View {
+        let conversation = model.conversationViewModel(for: pane, workspaceID: workspaceID)
         ConversationView(
-            model: model.conversationViewModel(for: pane, workspaceID: workspaceID),
+            model: conversation,
             isPaneFocused: isFocused,
             onFocus: select
         )
         // A click anywhere in the pane selects it, as it does in a terminal or browser pane.
         .simultaneousGesture(TapGesture().onEnded { select() })
-        .id(pane.paneID)
+        // The model changes when a paired Companion binds the tab to another conversation.
+        .id(ObjectIdentifier(conversation))
     }
 
     func select() {

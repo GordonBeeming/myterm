@@ -102,8 +102,8 @@ public extension Tab {
     }
 }
 
-/// A workspace as a paired Companion may see it. A Companion built before conversations cannot
-/// decode the tab kind, so those tabs are left out and everything pointing at them is repaired.
+/// A workspace as a Companion that does not support conversations may see it. It cannot decode
+/// the tab kind, so those tabs are left out and everything pointing at them is repaired.
 public struct CompanionWorkspaceView: Equatable, Sendable {
     public let layout: WorkspaceLayout?
     public let groups: [TabGroup]
@@ -149,7 +149,8 @@ private extension WorkspaceLayout {
 }
 
 public extension TabGroup {
-    /// Where a position in the list a Companion sees falls in this group's own tabs.
+    /// Where a position in the list an older Companion sees, without conversations, falls in this
+    /// group's own tabs.
     func index(forCompanionIndex companionIndex: Int) -> Int {
         let visible = tabs.indices.filter { !tabs[$0].isConversation }
         guard visible.indices.contains(companionIndex) else {

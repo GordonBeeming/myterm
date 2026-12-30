@@ -115,7 +115,9 @@ public final class ConversationViewModel {
     public var autoOpensAgentPages = false
     /// Whether this device can reach a URL; a page on the server's own loopback may not be.
     @ObservationIgnored public var canOpen: @MainActor (URL) -> Bool
-    @ObservationIgnored public var onConversationCreated: (@MainActor (ConversationSummary) -> Void)?
+    /// `replacing` is the conversation the new one takes over from, when the server turned down the
+    /// first message of an earlier one, so whatever shows that one can move over.
+    @ObservationIgnored public var onConversationCreated: (@MainActor (ConversationSummary, _ replacing: String?) -> Void)?
     /// Set when the host shows an existing conversation somewhere else, e.g. in its own tab.
     @ObservationIgnored public var onOpenExisting: (@MainActor (ConversationSummary) -> Void)?
     @ObservationIgnored public var onPicksChanged: (@MainActor (ConversationPicks) -> Void)?
@@ -176,6 +178,8 @@ public final class ConversationViewModel {
     // Images pasted into the message; see ConversationViewModel+Images.
     /// Everything pasted since the last send, including what has since been deleted from the text.
     var attachedImages: [ConversationAttachedImage] = []
+    /// Who holds an image now, for one still being copied when its message moved.
+    @ObservationIgnored var imageHeirs: [UUID: ConversationViewModel] = [:]
     /// Set by a host on the same computer as the server, which can then take pasted images.
     @ObservationIgnored public var imageFiles: ConversationImageFiles?
 
@@ -872,13 +876,14 @@ public final class ConversationViewModel {
         defer { isCreating = false }
         do {
             let summary = try await session.create(request, id: createRequestID)
+            let replaced = conversationID == summary.id ? nil : conversationID
             conversationID = summary.id
             createdPicks = chosen
             firstSendWasRefused = false
             // Everything this conversation opens is new to this pane.
             seenPages = []
             session.open(summary.id)
-            onConversationCreated?(summary)
+            onConversationCreated?(summary, replaced)
             return summary.id
         } catch {
             actionError = error.localizedDescription

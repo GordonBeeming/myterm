@@ -190,14 +190,16 @@ private struct ServerFolderPicker: View {
 struct ConversationScreen: View {
     let scene: SceneModel
     let route: ConversationRoute
+    /// Inside a workspace pane the workspace owns the navigation title.
+    var embedded = false
 
     var body: some View {
-        if let server = scene.conversationServer, server.serverID == route.serverID,
+        if let server = scene.conversations(for: route.serverID),
            let model = server.model(for: route) {
-            ConversationPane(server: server, model: model)
+            ConversationPane(server: server, model: model, embedded: embedded)
                 .onAppear { server.appeared(model, for: route) }
                 .onDisappear { server.disappeared(model, for: route) }
-                .id(route)
+                .id(ObjectIdentifier(model))
         } else {
             ContentUnavailableView("This conversation is not connected", systemImage: "bubble.left.and.bubble.right")
         }
@@ -207,28 +209,73 @@ struct ConversationScreen: View {
 private struct ConversationPane: View {
     @Bindable var server: CompanionConversationServer
     let model: ConversationViewModel
+    let embedded: Bool
+
+    private var isPresenting: Bool { server.presentingModel == ObjectIdentifier(model) }
 
     var body: some View {
-        ConversationView(model: model)
+        titled
             .sheet(isPresented: Binding(
-                get: { server.isPickingFolder },
+                get: { isPresenting && server.isPickingFolder },
                 set: { if !$0 { server.finishPickingFolder(nil) } }
             )) {
                 ServerFolderPicker(server: server) { server.finishPickingFolder($0) }
             }
-            .navigationTitle(model.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .sheet(item: $server.presentedPage) { page in
+            .sheet(item: Binding(get: { isPresenting ? server.presentedPage : nil },
+                                 set: { server.presentedPage = $0 })) { page in
                 SafariPage(url: page.url).ignoresSafeArea()
             }
             .alert("MyTerm", isPresented: Binding(
-                get: { server.openProblem != nil },
+                get: { isPresenting && server.openProblem != nil },
                 set: { if !$0 { server.openProblem = nil } }
             )) {
                 Button("OK", role: .cancel) { server.openProblem = nil }
             } message: {
                 Text(server.openProblem ?? "")
             }
+    }
+
+    @ViewBuilder
+    private var titled: some View {
+        if embedded {
+            ConversationView(model: model)
+        } else {
+            ConversationView(model: model)
+                .navigationTitle(model.title)
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+/// The conversations a paired Mac already has, for opening one in a pane.
+struct OpenConversationSheet: View {
+    let server: CompanionConversationServer
+    let open: (ConversationSummary) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if server.conversations.isEmpty {
+                    Text("No conversations yet.").foregroundStyle(.secondary)
+                }
+                ForEach(server.conversations) { summary in
+                    Button {
+                        open(summary)
+                        dismiss()
+                    } label: {
+                        CompanionConversationRow(summary: summary)
+                    }
+                    .accessibilityIdentifier("conversation-\(summary.id)")
+                }
+                if let notice = server.olderConversationsNotice {
+                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Open a conversation")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Cancel") { dismiss() } }
+        }
     }
 }
 
