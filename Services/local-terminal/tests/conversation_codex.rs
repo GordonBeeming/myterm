@@ -359,7 +359,18 @@ fn a_question_blocks_until_answered_and_the_turn_resumes() {
 
 #[test]
 fn a_question_that_does_not_stop_the_model_is_answered_with_a_message() {
-    let mut session = Session::replay("question-async");
+    // Without the end of the turn, which the replay could otherwise reach before the answer.
+    let folder = tempfile::tempdir().unwrap();
+    let recording = folder.path().join("open.jsonl");
+    let lines = std::fs::read_to_string(fixtures().join("question-async.jsonl")).unwrap();
+    let is_end = |line: &&str| {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        entry["msg"]["method"] == "turn/completed"
+    };
+    let open: Vec<_> = lines.lines().take_while(|line| !is_end(line)).collect();
+    assert!(open.len() < lines.lines().count());
+    std::fs::write(&recording, open.join("\n")).unwrap();
+    let mut session = Session::of(&recording, None, Permissions::Ask, &[]);
     session.agent.send("go".into()).unwrap();
     let (key, kind, _, options) = session.prompt();
     assert_eq!(kind, PromptKind::Question);
