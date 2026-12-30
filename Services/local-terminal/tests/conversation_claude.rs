@@ -922,6 +922,38 @@ fn a_lasting_grant_is_only_offered_when_it_can_be_named() {
 }
 
 #[test]
+fn full_access_asks_only_what_the_person_set_up_to_be_asked() {
+    let asks = |mode: &str, tool: &str, reason: Value| {
+        let mut request = permission_request(Value::Null);
+        request["request"]["tool_name"] = tool.into();
+        request["request"]["decision_reason_type"] = reason;
+        let mut replay = Replay::default();
+        replay.protocol.launched(mode);
+        let output = replay.protocol.receive(&request.to_string());
+        let asked = output
+            .events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::PromptRequested(_)));
+        if !asked {
+            let response = &output.writes[0]["response"];
+            assert_eq!(response["request_id"], "r");
+            assert_eq!(response["response"]["behavior"], "allow");
+            assert_eq!(response["response"]["updatedInput"]["file_path"], "a.txt");
+        }
+        asked
+    };
+    let full = "bypassPermissions";
+    for reason in ["workingDir", "safetyCheck", "other"] {
+        assert!(!asks(full, "Edit", reason.into()), "{reason}");
+        assert!(asks("default", "Edit", reason.into()), "{reason}");
+        assert!(asks(full, "ExitPlanMode", reason.into()), "{reason}");
+    }
+    for reason in ["hook".into(), "rule".into(), Value::Null] {
+        assert!(asks(full, "Edit", reason));
+    }
+}
+
+#[test]
 fn context_counts_input_and_output_from_both_events() {
     let replay = fed(&[
         stream(

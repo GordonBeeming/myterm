@@ -116,6 +116,17 @@ fn level(mode: &str) -> Option<Permissions> {
     }
 }
 
+/// What is still asked with full access: a plan to approve, and whatever a hook or a rule of the
+/// person's own says to ask about. Anything that does not say why it asks is asked too.
+fn needs_person(tool: &str, request: &Value) -> bool {
+    tool == "ExitPlanMode"
+        || request["server_policy_ask_only"] == true
+        || matches!(
+            text_of(request, "decision_reason_type"),
+            "" | "hook" | "rule"
+        )
+}
+
 fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
@@ -884,6 +895,11 @@ impl Protocol {
         let input = request.get("input").cloned().unwrap_or(Value::Null);
         self.begin(output);
         if name == QUESTION && self.ask(id, &input, output) {
+            return;
+        }
+        if self.permissions() == Some(Permissions::Full) && !needs_person(name, request) {
+            let response = json!({"behavior": "allow", "updatedInput": input});
+            output.writes.push(control_reply(id, response));
             return;
         }
         let command = input
