@@ -337,7 +337,7 @@ final class ConversationViewModelTests: XCTestCase {
         }
         let odd = ConversationAttributedText().answer(ConversationMarkdown.blocks("a\u{200B}b"))
         XCTAssertEqual(ConversationAttributedText.copyText(odd, range: NSRange(location: 0, length: odd.length)), "a\u{200B}b")
-        let spaced = ConversationAttributedText().answer(ConversationMarkdown.blocks("A|B\n-|-\n\u{200B}value|x"))
+        let spaced = ConversationAttributedText().answer(ConversationMarkdown.blocks("A|B\n-|-\n**\u{200B}value**|x"))
         XCTAssertEqual(ConversationAttributedText.copyText(spaced, range: NSRange(location: 0, length: spaced.length)),
                        "A\tB\n\u{200B}value\tx")
         XCTAssertEqual(ConversationHTML.body(ConversationMarkdown.blocks("A|B\n-|:-:\n~~1~~|2")),
