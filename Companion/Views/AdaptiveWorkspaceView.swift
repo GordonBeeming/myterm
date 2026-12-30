@@ -214,9 +214,11 @@ struct AdaptiveWorkspaceView: View {
             } else if !isWide, focusedGroupID != nil, let group = focusedGroup {
                 // Only what was focused on this device moves the saved choice. A pane the wide layout
                 // was given by it, with no tab picked since, already has the right one saved.
-                if selectedTabs[group.id] == nil,
-                   scene.paneSelection(for: workspace.id)?.groupID == group.id { return }
-                select(group: group, tab: selectedTab(in: group))
+                let picked = selectedTabs[group.id]
+                let open = group.tabs.first { $0.id == picked }
+                if open == nil, scene.paneSelection(for: workspace.id)?.groupID == group.id { return }
+                // A picked tab closed since leaves the pane at its first one, not at the Mac's.
+                select(group: group, tab: picked == nil ? selectedTab(in: group) : open)
             }
         }
         .task(id: visibility) {

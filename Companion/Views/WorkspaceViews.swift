@@ -9,6 +9,7 @@ struct WorkspaceDetail: View {
     let scene: SceneModel
     @State private var browserRenameRoute: BrowserRoute?
     @State private var browserRenameTitle = ""
+    @State private var isCreatingTab = false
     @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
 
     var body: some View {
@@ -31,13 +32,16 @@ struct WorkspaceDetail: View {
                                         Button("New conversation", systemImage: RemoteTabKind.conversation.companionSymbol) {
                                             Task { await createTab(kind: .conversation) }
                                         }
+                                        .disabled(isCreatingTab)
                                     }
                                     Button("New terminal", systemImage: "plus.rectangle.on.rectangle") {
                                         Task { await createTab(kind: .terminal) }
                                     }
+                                    .disabled(isCreatingTab)
                                     Button("New browser tab", systemImage: "globe.badge.chevron.backward") {
                                         Task { await createTab(kind: .browser) }
                                     }
+                                    .disabled(isCreatingTab)
                                 }
                             }
                     }
@@ -165,6 +169,9 @@ struct WorkspaceDetail: View {
     }
 
     private func createTab(kind: RemoteTabKind) async {
+        guard !isCreatingTab else { return }
+        isCreatingTab = true
+        defer { isCreatingTab = false }
         // The list shows every pane's tabs, so the Mac's focused pane is the least surprising
         // target when the user is not looking at one in particular.
         guard let workspace,
