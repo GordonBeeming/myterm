@@ -450,10 +450,30 @@ final class CompanionConversationServer {
     func move(from origin: ConversationRoute, to destination: ConversationRoute) {
         guard origin.id != destination.id, let model = models[origin.id],
               model.conversationID == destination.conversationID else { return }
+        let displaced = models[destination.id]
         models[origin.id] = nil
         models[destination.id] = model
         modelRoutes[ObjectIdentifier(model)] = destination
         modelRevision += 1
+        if let displaced, displaced !== model { handOver(displaced, to: destination) }
+    }
+
+    /// Gives what was typed in a replaced pane to the one now showing its conversation.
+    private func handOver(_ displaced: ConversationViewModel, to route: ConversationRoute) {
+        if displaced.isSending {
+            // Looked at again when the send settles, which can put the text back.
+            withObservationTracking {
+                _ = displaced.isSending
+            } onChange: { [weak self] in
+                Task { @MainActor in self?.handOver(displaced, to: route) }
+            }
+            return
+        }
+        if !displaced.draft.isEmpty, let model = models[route.id], model !== displaced {
+            model.draft = model.draft.isEmpty ? displaced.draft : "\(displaced.draft)\n\(model.draft)"
+            displaced.draft = ""
+        }
+        releaseIfDone(displaced)
     }
 
     /// The new conversation still being written, for the sidebar's entry to reopen. nil when there

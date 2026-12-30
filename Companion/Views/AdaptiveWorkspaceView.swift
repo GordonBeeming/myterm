@@ -21,9 +21,35 @@ private struct WorkspaceVisibilityRequest: Hashable {
     let routes: [TerminalRoute]
 }
 
+/// A conversation on screen, and where its tab sat.
+struct OpenConversationTab: Equatable {
+    let groupID: TabGroupID
+    let index: Int
+    let tab: RemoteTabProjection
+}
+
+extension RemoteWorkspaceItem {
+    /// Puts back conversations the Mac left out of its list, at the places they had.
+    func keeping(_ open: [OpenConversationTab]) -> RemoteWorkspaceItem {
+        let listed = Set(groups.flatMap(\.tabs).map(\.id))
+        let missing = open.filter { !listed.contains($0.tab.id) }
+        guard !missing.isEmpty else { return self }
+        return RemoteWorkspaceItem(
+            id: id, title: title, folderID: folderID, isPinned: isPinned, color: color, emoji: emoji,
+            preferences: preferences, layout: layout, focusedGroupID: focusedGroupID,
+            groups: groups.map { group in
+                var tabs = group.tabs
+                for kept in missing where kept.groupID == group.id {
+                    tabs.insert(kept.tab, at: min(kept.index, tabs.count))
+                }
+                return RemoteTabGroupProjection(id: group.id, selectedTabID: group.selectedTabID, tabs: tabs)
+            })
+    }
+}
+
 struct AdaptiveWorkspaceView: View {
     let scene: SceneModel
-    let workspace: RemoteWorkspaceItem
+    private let listedWorkspace: RemoteWorkspaceItem
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.self) private var environment
     @AppStorage("showTerminalKeys") private var showTerminalKeys = false
@@ -37,7 +63,30 @@ struct AdaptiveWorkspaceView: View {
     @State private var focusedGroupID: TabGroupID?
     @State private var maximizedGroupID: TabGroupID?
     @State private var showsTabOverview = false
+    @State private var openConversations: [OpenConversationTab] = []
+    @State private var hasShownCompact = false
 
+    init(scene: SceneModel, workspace: RemoteWorkspaceItem) {
+        self.scene = scene
+        listedWorkspace = workspace
+    }
+
+    private var omitsConversations: Bool { scene.projection?.conversationsOmitted == true }
+    /// The Mac's list, with what is open here kept while conversations are left out of it. Only this
+    /// view sees the difference: positions sent to the Mac are read against the list it sent.
+    private var workspace: RemoteWorkspaceItem {
+        omitsConversations ? listedWorkspace.keeping(openConversations) : listedWorkspace
+    }
+    private var conversationsOnScreen: [OpenConversationTab] {
+        let shown: [(RemoteTabGroupProjection, RemoteTabProjection)] = usesWideLayout
+            ? workspace.groups.compactMap { group in selectedTab(in: group).map { (group, $0) } }
+            : resolvedCompactSelection.map { [$0] } ?? []
+        return shown.compactMap { group, tab in
+            guard tab.kind == .conversation,
+                  let index = group.tabs.firstIndex(where: { $0.id == tab.id }) else { return nil }
+            return OpenConversationTab(groupID: group.id, index: index, tab: tab)
+        }
+    }
     private var usesWideLayout: Bool { horizontalSizeClass == .regular && workspace.layout != nil }
     private var usesVerticalToolbar: Bool { environment.usesVerticalToolbar }
     private var validMaximizedGroupID: TabGroupID? {
@@ -190,8 +239,18 @@ struct AdaptiveWorkspaceView: View {
                 if focusedGroupID == nil { focusedGroupID = remembered }
             }
         }
+        .onChange(of: conversationsOnScreen, initial: true) { _, shown in openConversations = shown }
         .onChange(of: compactOnScreen, initial: true) { _, selection in
-            if let selection { scene.rememberOnScreen(selection, in: workspace.id) }
+            guard let selection else { return }
+            if !hasShownCompact {
+                hasShownCompact = true
+                // Read before it is saved below: a tab this device was left on is its own choice,
+                // and the first tab of a workspace never opened here is not.
+                if tabChosenHere == nil, scene.paneSelection(for: workspace.id)?.tabID == selection.tabID {
+                    tabChosenHere = selection.tabID
+                }
+            }
+            scene.rememberOnScreen(selection, in: workspace.id)
         }
         .onChange(of: toolbarSelection?.1.id, initial: true) { _, tabID in
             reportedTab = tabID?.rawValue
@@ -352,6 +411,7 @@ struct AdaptiveWorkspaceView: View {
 
     private func selectedTab(in group: RemoteTabGroupProjection) -> RemoteTabProjection? {
         group.tabs.first { $0.id == selectedTabs[group.id] }
+            ?? (omitsConversations ? group.tabs.first { tab in openConversations.contains { $0.tab.id == tab.id } } : nil)
             ?? group.tabs.first { $0.id == group.selectedTabID }
             ?? group.tabs.first
     }

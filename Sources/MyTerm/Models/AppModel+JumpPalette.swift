@@ -306,7 +306,7 @@ extension AppModel {
     /// rather than waiting for WebKit to answer pages nobody will search.
     func jumpPalettePageSources() async -> JumpPalettePageSnapshot {
         let items = SessionNavigationItem.items(in: jumpPaletteProjection(), prioritizeAttention: false)
-            .filter { $0.tab.kind != .terminal }
+            .filter { $0.tab.kind == .browser }
         let browserSessionIDs = Dictionary(
             workspaces.flatMap(\.allTabs).compactMap { tab in
                 tab.browserSession.map { (tab.id, $0.id) }

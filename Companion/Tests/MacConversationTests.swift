@@ -169,7 +169,51 @@ final class MacConversationTests: XCTestCase {
         await scene.closeMacConversations()
     }
 
+    func testAnOpenConversationKeepsItsPlaceWhileLeftOutOfTheList() throws {
+        let mac = Mac(tabsPerPane: [1, 1])
+        let tab = mac.addConversationTab(conversationID: "conv-1")
+        let full = mac.workspace
+        let group = mac.groups[0]
+        let filtered = RemoteWorkspaceItem(
+            id: full.id, title: full.title, folderID: nil, isPinned: false, color: nil, emoji: nil,
+            focusedGroupID: group.id, groups: full.groups.map {
+                RemoteTabGroupProjection(id: $0.id, selectedTabID: $0.selectedTabID,
+                                         tabs: $0.tabs.filter { !$0.isConversation })
+            })
+        let open = OpenConversationTab(groupID: group.id, index: 1, tab: tab)
+
+        XCTAssertEqual(filtered.keeping([open]), full)
+        XCTAssertEqual(full.keeping([open]), full, "A listed tab is not shown twice")
+        XCTAssertEqual(filtered.keeping([]), filtered)
+    }
+
     // MARK: Binding
+
+    func testMovingIntoATabKeepsWhatWasTypedThere() async throws {
+        let mac = Mac(tabsPerPane: [0])
+        let blank = mac.addConversationTab(conversationID: nil)
+        let bound = mac.addConversationTab(conversationID: "conv-1")
+        let scene = makeScene()
+        let server = try await adopt(on: scene)
+        await mac.show(on: scene)
+        let origin = try XCTUnwrap(mac.route(blank, in: scene))
+        let destination = try XCTUnwrap(mac.route(bound, in: scene))
+        let displaced = try XCTUnwrap(server.model(for: destination))
+        displaced.draft = "typed in the other tab"
+        // The tab that asked holds the conversation the Mac then names the other tab for.
+        let moving = try XCTUnwrap(server.model(for: ConversationRoute(
+            serverID: server.serverID, conversationID: "conv-1", baseFolder: "/demo")))
+        moving.draft = "typed here"
+        server.appeared(moving, for: origin)
+
+        server.move(from: origin, to: destination)
+
+        let shown = try XCTUnwrap(server.model(for: destination))
+        XCTAssertTrue(shown === moving)
+        XCTAssertEqual(shown.draft, "typed in the other tab\ntyped here")
+        XCTAssertEqual(displaced.draft, "")
+        await scene.closeMacConversations()
+    }
 
     func testAReconnectBetweenCreationAndAttachBindsTheSameTab() async throws {
         let mac = Mac(tabsPerPane: [0])

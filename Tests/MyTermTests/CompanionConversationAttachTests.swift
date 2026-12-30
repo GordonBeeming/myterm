@@ -155,8 +155,18 @@ final class CompanionConversationAttachTests: XCTestCase {
             return model.store.selectedWorkspace.allTabs.map(\.id)
         }
 
+        XCTAssertEqual(try move(sees: false).firstIndex(of: browser), 2)
         XCTAssertEqual(try move(sees: true).firstIndex(of: browser), 1)
         XCTAssertEqual(try move(sees: true).first, terminal)
+    }
+
+    func testAConversationIsNotCountedAsAPageThatCouldNotBeSearched() async throws {
+        let model = try await makeModel()
+        _ = try blankTab(model)
+
+        let pages = await model.jumpPalettePageSources()
+
+        XCTAssertEqual(pages.skippedCount, 0)
     }
 
     func testAttachingBindsTheUnboundTabAndARepeatChangesNothing() async throws {
