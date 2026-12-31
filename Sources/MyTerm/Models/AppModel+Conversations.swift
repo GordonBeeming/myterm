@@ -38,6 +38,11 @@ extension AppModel {
         }
     }
 
+    func conversationLocations(_ conversationID: String)
+        -> [(workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab, pane: ConversationPaneSession)] {
+        conversationTabs.filter { $0.pane.conversationID == conversationID }
+    }
+
     private func conversationTab(_ paneID: PaneID)
         -> (workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab, pane: ConversationPaneSession)? {
         conversationTabs.first { $0.pane.paneID == paneID }
@@ -573,6 +578,7 @@ extension AppModel {
         observedConversationSession = session
         trackConversationSummaries(of: session)
         trackConversationStates(of: session)
+        watchForResumeFailures(in: session)
     }
 
     private func trackConversationSummaries(of session: ConversationSession) {

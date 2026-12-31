@@ -61,6 +61,8 @@ private struct ConversationEntryView: View {
 
     var body: some View {
         switch entry {
+        case .userMessage(let message) where message.isFromMyTerm:
+            ConversationMyTermNote(model: model, message: message)
         case .userMessage(let message): ConversationMessageView(model: model, message: message)
         case .work(let group): ConversationWorkGroupView(model: model, group: group)
         case .answer(let answer): ConversationAnswerView(answer: answer, linksFiles: model.openFile != nil)
@@ -91,6 +93,43 @@ private struct ConversationNote: View {
                 .multilineTextAlignment(.center)
                 .layoutPriority(1)
             Rectangle().fill(Theme.hairline).frame(height: 1)
+        }
+    }
+}
+
+private struct ConversationMyTermNote: View {
+    let model: ConversationViewModel
+    let message: ConversationMessageEntry
+
+    var body: some View {
+        let isOpen = model.openNotes.contains(message.id)
+        VStack(spacing: Theme.Spacing.xs) {
+            Button { model.toggleNote(message.id) } label: {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Rectangle().fill(Theme.hairline).frame(height: 1)
+                    HStack(spacing: Theme.Spacing.xs) {
+                        Text(ConversationWording.myTermNoteTitle(message.delivery))
+                            .multilineTextAlignment(.center)
+                        Image(systemName: isOpen ? "chevron.down" : "chevron.right").accessibilityHidden(true)
+                    }
+                    .conversationFont(ConversationMetrics.small)
+                    .foregroundStyle(Theme.textSecondary)
+                    .layoutPriority(1)
+                    Rectangle().fill(Theme.hairline).frame(height: 1)
+                }
+                .frame(minHeight: ConversationMetrics.target)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(ConversationWording.myTermNoteTitle(message.delivery))
+            .accessibilityValue(isOpen ? "expanded" : "collapsed")
+            if isOpen {
+                Text(message.text)
+                    .conversationFont(ConversationMetrics.small)
+                    .foregroundStyle(Theme.textSecondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 }

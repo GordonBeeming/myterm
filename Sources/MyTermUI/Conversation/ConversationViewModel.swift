@@ -221,6 +221,8 @@ public final class ConversationViewModel {
     /// The server turned down the first message, so the conversation made for it holds nothing.
     private var firstSendWasRefused = false
     public private(set) var openGroups: Set<String> = []
+    /// MyTerm's own notes opened out to their full text.
+    public private(set) var openNotes: Set<String> = []
     public private(set) var openItems: Set<String> = []
     public private(set) var rawItems: Set<String> = []
     public private(set) var expandedDetails: Set<String> = []
@@ -379,17 +381,16 @@ public final class ConversationViewModel {
         messageQueue.filter { $0.delivery == .queued }.map(\.id)
     }
 
-    /// What steering `message` would send, when it is the one to steer from: the last queued, which
-    /// takes the whole queue with it so that nothing arrives out of order.
-    public func steerLabel(for message: ConversationMessageEntry) -> String? {
-        guard canSteer, message.delivery == .queued else { return nil }
-        let queued = queuedMessages
-        guard queued.last == message.id else { return nil }
-        return queued.count == 1 ? "Steer now" : "Steer all \(queued.count) now"
+    /// Whether `message` is the one to steer from: the last queued, which takes the whole queue
+    /// with it so that nothing arrives out of order.
+    public func offersSteer(from message: ConversationMessageEntry) -> Bool {
+        canSteer && message.delivery == .queued && queuedMessages.last == message.id
     }
 
     private var hasLoggedMessage: Bool {
-        entries.contains { if case .userMessage(let message) = $0 { message.author != nil } else { false } }
+        entries.contains {
+            if case .userMessage(let message) = $0 { message.author != nil && !message.isFromMyTerm } else { false }
+        }
     }
 
     /// Agent, profile and project can still change: nothing has been accepted by an agent yet.
@@ -631,16 +632,6 @@ public final class ConversationViewModel {
         }
     }
 
-    static let quietAfter: TimeInterval = 10 * 60
-
-    /// Whole minutes a working agent has sent nothing for, once that is long enough to mention.
-    public func quietMinutes(at now: Date) -> Int? {
-        guard isConnected, let conversationID, isWorking || state.worksInBackground,
-              let last = [session.lastHeard[conversationID], workingSince].compactMap({ $0 }).max() else { return nil }
-        let quiet = now.timeIntervalSince(last)
-        return quiet >= Self.quietAfter ? Int(quiet / 60) : nil
-    }
-
     // MARK: Opening links
 
     /// Links come from agent output, so only web and file addresses are ever handed to the host app.
@@ -755,6 +746,10 @@ public final class ConversationViewModel {
                 isPinnedToBottom = false
             }
         }
+    }
+
+    public func toggleNote(_ id: String) {
+        if openNotes.remove(id) == nil { openNotes.insert(id) }
     }
 
     public func jumpToLatest() {

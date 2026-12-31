@@ -297,6 +297,12 @@ final class ActiveFlag {
 final class RecordingNotificationPoster: AgentNotificationPosting {
     var openTab: ((WorkspaceID, TabID) -> Void)?
     var openRestartResult: (() -> Void)?
+    var openConversation: ((String) -> Void)?
+    private(set) var conversationPosts: [ConversationNotification] = []
+
+    func post(_ notification: ConversationNotification) {
+        conversationPosts.append(notification)
+    }
     private(set) var restartResults: [(title: String, body: String)] = []
 
     func postRestartResult(title: String, body: String) {

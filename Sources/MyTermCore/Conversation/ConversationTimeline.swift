@@ -14,9 +14,13 @@ public struct ConversationMessageEntry: Hashable, Sendable {
     /// an agent at rest passes through the same deliveries on its way straight in.
     public var isBehindTurn = false
 
+    /// MyTerm wrote it, not a person.
+    public var isFromMyTerm: Bool { author?.kind == .server }
+
     /// The agent has not taken it up, so it has no place in the conversation yet.
     public var isWaiting: Bool {
-        guard isBehindTurn else { return false }
+        // MyTerm's note is not something the person can steer or take back.
+        guard isBehindTurn, !isFromMyTerm else { return false }
         return switch delivery {
         case .queued, .steering: true
         // Once logged, this is a message on its way into the agent.
@@ -292,6 +296,8 @@ public struct ConversationTimeline: Sendable {
             guard let index = local.firstIndex(where: { $0.entry.id == request }) else { return nil }
             return local.remove(at: index).entry
         }
+        // Nothing MyTerm wrote can be a message this client is still sending.
+        guard message.author.kind != .server else { return nil }
         // A server that does not echo the request leaves nothing to match when the reply is lost or
         // late. The same text from a client with this one's name, logged after the send, is that message.
         guard let localClient, message.author.name == localClient.name,

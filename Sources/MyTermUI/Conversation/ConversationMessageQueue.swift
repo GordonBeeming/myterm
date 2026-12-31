@@ -57,8 +57,8 @@ private struct ConversationQueuedMessageView: View {
                         .conversationFont(ConversationMetrics.caption)
                         .foregroundStyle(Theme.textTertiary)
                 }
-                if let steer = model.steerLabel(for: message) {
-                    Button(steer) { Task { await model.steerQueue() } }
+                if model.offersSteer(from: message) {
+                    Button("Steer") { Task { await model.steerQueue() } }
                         .buttonStyle(ConversationButtonStyle())
                         .disabled(!model.isConnected)
                         .accessibilityHint("Puts what is queued into the work \(model.agentName) is doing now")

@@ -70,6 +70,8 @@ public enum ConversationAgent: ConversationStringValue {
 
 public enum ConversationClientKind: ConversationStringValue {
     case mac, iphone, ipad, test
+    /// MyTerm itself, speaking to an agent on the person's behalf.
+    case server
     case other(String)
 
     public init(_ value: String) {
@@ -78,6 +80,7 @@ public enum ConversationClientKind: ConversationStringValue {
         case "iphone": self = .iphone
         case "ipad": self = .ipad
         case "test": self = .test
+        case "server": self = .server
         default: self = .other(value)
         }
     }
@@ -88,6 +91,7 @@ public enum ConversationClientKind: ConversationStringValue {
         case .iphone: "iphone"
         case .ipad: "ipad"
         case .test: "test"
+        case .server: "server"
         case .other(let value): value
         }
     }
@@ -225,6 +229,14 @@ public struct ConversationState: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey { case kind, waitingFor, headline, background }
+
+    /// The server has no other field for having given up, so the app matches on its words.
+    public static let couldNotResumeHeadline = "The agent could not be resumed"
+
+    /// The server gave up restarting the agent, and stays so until the person writes to it.
+    public var couldNotResume: Bool {
+        kind == .waiting && waitingFor == .message && headline == Self.couldNotResumeHeadline
+    }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
