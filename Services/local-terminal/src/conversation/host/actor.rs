@@ -354,8 +354,12 @@ impl Running {
         }
         let result = lock(&self.host.core).append(&self.record.summary.id, body.clone());
         if let Err(failure) = result {
+            // One the log will never take must not hold back everything after it.
+            let refused = failure.code == ErrorCode::TooLarge;
             self.report(Err(failure));
-            self.owe(body);
+            if !refused {
+                self.owe(body);
+            }
         }
     }
 

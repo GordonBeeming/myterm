@@ -1186,6 +1186,43 @@ fn a_run_requested_after_someone_typed_is_refused() -> io::Result<()> {
 }
 
 #[test]
+fn a_failed_resume_runs_again_when_a_person_asks_and_once_for_each_ask() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let command = "echo x >> runs; false";
+    let (owner, mut terminal) = restart_with_command(&directory, &work, command, online())?;
+    let gave_up = "The shell is ready.";
+    read_until(&mut terminal, gave_up)?;
+    assert_eq!(runs(&work, "runs"), 4, "one attempt and three retries");
+    // Someone typed since, and left a line unfinished.
+    send(&mut terminal, 3, b"echo prompt-works\n")?;
+    read_until(&mut terminal, "prompt-works\r\n")?;
+    send(&mut terminal, 3, b"touch half-typed ")?;
+    read_until(&mut terminal, "half-typed ")?;
+    let ask = |rearm: &str, retry: bool, revision: u64| {
+        set_restore(
+            &owner,
+            &format!(
+                r#"{{"command":"{command}","run":true,"retry":{retry},"rearm":"{rearm}","revision":{revision}}}"#
+            ),
+        )
+    };
+    let far = u64::MAX - 10;
+    assert_eq!(ask("again-0", false, far)?, b"Terminal restore saved");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(runs(&work, "runs"), 4, "only a person asking again starts it again");
+    assert_eq!(ask("again-1", true, far + 1)?, b"Terminal restore saved");
+    read_until(&mut terminal, gave_up)?;
+    assert_eq!(runs(&work, "runs"), 8, "the ask gets the usual attempts");
+    assert!(!work.join("half-typed").exists(), "the unfinished line was cleared, not run");
+    // The first reply was lost, so the client repeats itself.
+    assert_eq!(ask("again-1", true, far + 1)?, b"Terminal restore saved");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(runs(&work, "runs"), 8, "a repeat of one ask starts nothing");
+    Ok(())
+}
+
+#[test]
 fn specs_saved_beside_the_socket_move_to_the_durable_store_once() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;

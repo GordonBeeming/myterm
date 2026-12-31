@@ -622,6 +622,22 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.displayTitle, "Terminal", "and the tab is back to its plain label")
     }
 
+    func testAnAgentWhoseShellWasReplacedKeepsItsConversation() throws {
+        let fixture = try makeFixture(isActive: false)
+        fixture.session.shellProcessID = 100
+        fixture.session.activeForegroundProcessName = "claude"
+        fixture.emit(.working, session: "abc")
+
+        // The server restarted: the pane is on a new shell, which is at its prompt.
+        fixture.session.shellProcessID = 200
+        fixture.session.activeForegroundProcessName = nil
+        fixture.session.emit(.foregroundProcessChanged(nil))
+
+        XCTAssertNil(fixture.model.liveAgentTabs[fixture.tabID])
+        XCTAssertEqual(fixture.savedSession?.sessionID, "abc", "the server may still be resuming it")
+        XCTAssertNotNil(fixture.session.restoreCommands.last?.command, "so its command is not withdrawn")
+    }
+
     func testTheShellInFrontOfAPaneWithNoAgentChangesNothing() throws {
         // A relaunch types the resume command into the shell, and the shell is in front until
         // the agent starts. Nothing has reported yet, so there is nothing to retire.
@@ -1486,6 +1502,7 @@ private final class CapturingSession: TerminalProcessSession {
     var isStarting = false
     var isTransportAttached = true
     var activeForegroundProcessName: String?
+    var shellProcessID: pid_t?
     var onEvent: (@MainActor (TerminalSessionEvent) -> Void)?
 
     func terminalView() -> NSView { NSView() }

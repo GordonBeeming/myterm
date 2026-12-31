@@ -70,7 +70,8 @@ final class ServerRestartLiveTests: XCTestCase {
             let descriptor: Int32
             do { descriptor = try SessionHostSocket.connect(path: socket.path) }
             catch SessionHostError.system("connect", let code) where code == ENOENT || code == ECONNREFUSED {
-                throw LocalRustTerminalError.missingServer
+                // As for the installed server, whose service is still registered while it restarts.
+                throw LocalRustTerminalError.serviceNotListening("The test server is not running.")
             }
             do {
                 return LocalRustTerminalConnection(
@@ -105,11 +106,12 @@ final class ServerRestartLiveTests: XCTestCase {
         let back = try await agent("claude busy \(UUID().uuidString.lowercased())", in: model)
         let gone = try await agent("cd '\(removed.path)' && claude idle \(UUID().uuidString.lowercased())", in: model)
         let unsaved = try await agent("claude idle", in: model)
-        try await until("the app has saved the two sessions that can be resumed") {
-            [back, gone].allSatisfy { self.tab($0, in: model)?.terminalSession?.agentSession != nil }
+        let refused = try await agent("claude idle \(UUID().uuidString.lowercased())", in: model)
+        try await until("the app has saved the three sessions that can be resumed") {
+            [back, gone, refused].allSatisfy { self.tab($0, in: model)?.terminalSession?.agentSession != nil }
         }
         let inventory = model.restartInventory()
-        XCTAssertEqual(inventory.agents.count, 3)
+        XCTAssertEqual(inventory.agents.count, 4)
         XCTAssertEqual(inventory.agents.first { $0.tab.tabID == unsaved }?.problem, .noSavedSession)
         XCTAssertNil(inventory.agents.first { $0.tab.tabID == back }?.problem)
 
@@ -134,6 +136,9 @@ final class ServerRestartLiveTests: XCTestCase {
         XCTAssertEqual(updates.restartReport?.blockerRows.first?.state, .working)
         XCTAssertEqual(updates.restartReport?.unidentifiedBlockers, 0)
         try files.removeItem(at: removed)
+        let refusal = directory.appendingPathComponent("refuse-resume")
+        let refusedSession = try XCTUnwrap(tab(refused, in: model)?.terminalSession?.agentSession?.sessionID)
+        try Data(refusedSession.utf8).write(to: refusal)
         await updates.restartLocalServerNow()
         // The server exits for whatever runs it to start it again, as launchd does.
         try await until("the server exits to be restarted") { !server.isRunning }
@@ -154,7 +159,18 @@ final class ServerRestartLiveTests: XCTestCase {
         XCTAssertEqual(states[back], .back)
         XCTAssertEqual(states[unsaved], .problem(.noSavedSession))
         XCTAssertEqual(states[gone]?.isProblem, true)
-        XCTAssertEqual(report.headline, "1 of 3 agents are back")
+        XCTAssertEqual(states[refused], .problem(.resumeFailed(.agentFailed)))
+        XCTAssertEqual(report.headline, "1 of 4 agents are back")
+
+        // Try Again, once what stopped the agent has been put right.
+        let failed = try XCTUnwrap(report.resumeRows.first { $0.tab.tabID == refused })
+        try await until("the tab can be tried again") { model.canRetryRestart(failed.tab) }
+        try files.removeItem(at: refusal)
+        model.retryRestart(failed.tab)
+        try await until("the retried agent is back", within: 60) {
+            updates.restartReport?.resumeRows.first { $0.tab.tabID == refused }?.state == .back
+        }
+        XCTAssertEqual(updates.restartReport?.headline, "2 of 4 agents are back")
     }
 
     /// `claude [busy|idle] [session]` starts one, and `claude --resume <session>` is what a restart runs.
@@ -167,7 +183,8 @@ final class ServerRestartLiveTests: XCTestCase {
           case "$1" in
             busy) activity=working;;
             idle) activity=ready;;
-            --resume) session=$2; shift;;
+            --resume) session=$2; shift
+              [ "$(cat "$HOME/refuse-resume" 2>/dev/null)" != "$session" ] || exit 1;;
             *-*-*-*-*) session=$1;;
           esac
           shift
@@ -211,6 +228,7 @@ final class ServerRestartLiveTests: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(seconds)
         while !condition() {
             if ContinuousClock.now >= deadline {
+                print("TIMED OUT: \(description)")
                 throw TerminalSessionFailure(message: "Timed out waiting for \(description).")
             }
             try await Task.sleep(for: .milliseconds(50))

@@ -100,7 +100,14 @@ final class UserNotificationPoster: NSObject, AgentNotificationPosting {
                 guard let self else { return }
                 switch status {
                 case .notDetermined:
-                    self.requestAuthorization()
+                    // Asked for the first time by this banner, so it is still shown once allowed.
+                    self.center.requestAuthorization(options: [.alert, .sound]) { @Sendable [weak self] granted, _ in
+                        guard granted else { return }
+                        Task { @MainActor in
+                            guard let self else { return }
+                            post(self)
+                        }
+                    }
                 case .authorized, .provisional:
                     post(self)
                 default:

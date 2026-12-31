@@ -791,7 +791,7 @@ final class UpdateController {
             return
         }
         report.beginResuming(at: now())
-        report.recordResumes(nil, live: restartEvidence(report.resumingSince ?? now()), now: now())
+        report.recordResumes(nil, live: restartEvidence(report.evidenceSince ?? now()), now: now())
         publish(report)
         follow()
     }
@@ -841,7 +841,7 @@ final class UpdateController {
                     Self.restartLog.debug("Could not ask about resumed agents: \(error.localizedDescription, privacy: .public)")
                 }
                 guard !Task.isCancelled, let self, attempt == self.serverRestartAttempt,
-                      var current = self.restartReport, let since = current.resumingSince else { return }
+                      var current = self.restartReport, let since = current.evidenceSince else { return }
                 current.recordResumes(resumes, live: self.restartEvidence(since), now: self.now())
                 self.publish(current)
             }
@@ -874,6 +874,7 @@ final class UpdateController {
             guard attempt == serverRestartAttempt else { return }
             // A restart that begins at once closes the connection its answer travels on.
             serverRestartLostConnection = true
+            restartReport?.shellsMayStop(at: self.now())
             serverRestartReconnecting = true
         } catch {
             guard attempt == serverRestartAttempt else { return }
@@ -913,6 +914,7 @@ final class UpdateController {
             } catch is ServerRestartAcknowledgementLost {
                 guard attempt == serverRestartAttempt else { return }
                 serverRestartLostConnection = true
+                restartReport?.shellsMayStop(at: self.now())
                 serverRestartReconnecting = true
             } catch {
                 guard attempt == serverRestartAttempt else { return }
@@ -942,7 +944,7 @@ final class UpdateController {
             serverRestartPhase = .waiting(busy: status.busy)
         case .restarting:
             serverRestartBegan = true
-            restartReport?.beginRestarting()
+            restartReport?.beginRestarting(at: now())
             serverRestartPhase = .restarting
         }
     }
@@ -1016,6 +1018,7 @@ final class UpdateController {
             } catch is ServerRestartAcknowledgementLost {
                 // A fast restart closes the connection its answer travels on.
                 serverRestartLostConnection = true
+                restartReport?.shellsMayStop(at: self.now())
                 serverRestartReconnecting = true
                 serverRestartPhase = .waiting(busy: baseline.busy)
             } catch {
@@ -1053,6 +1056,7 @@ final class UpdateController {
                     return .failed("The local server did not come back after restarting: \(error.localizedDescription)")
                 }
                 serverRestartLostConnection = true
+                restartReport?.shellsMayStop(at: self.now())
                 serverRestartReconnecting = true
             }
         }
@@ -1104,7 +1108,7 @@ final class UpdateController {
         if serverRestartCancelled { return .cancelled }
         serverRestartPhase = .restarting
         serverRestartBegan = true
-        restartReport?.beginRestarting()
+        restartReport?.beginRestarting(at: now())
         do {
             let ready: LegacyRetirement
             if let retirement { ready = retirement }

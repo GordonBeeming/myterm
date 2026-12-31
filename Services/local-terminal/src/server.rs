@@ -773,12 +773,19 @@ impl Server {
         // saved command now has, which a request without one inherits from the earlier save.
         let mut staged = None;
         if let (true, Some(command)) = (settings.run, command) {
-            // A person already working in the pane has moved on from where this would type.
-            if !session.restore_ran && !session.user_input_seen {
+            // A person already working in the pane has moved on from where this would type, unless
+            // they are the one asking. Their request names a new run, so a repeat of it whose first
+            // reply was lost starts nothing.
+            let retry = settings.retry
+                && session.restore_run.is_none()
+                && spec.command_rearm().is_some()
+                && spec.command_rearm() != backup.command_rearm();
+            if retry || (!session.restore_ran && !session.user_input_seen) {
                 let missing = spec.missing_integration(self.shell.executable());
                 staged = Some(
                     RestoreRun::new(command, spec.expected_directory(), hex_token(&attachment.session))
                         .with_rearm(spec.command_rearm())
+                        .clearing_line(retry)
                         .without_integration(missing),
                 );
             }
@@ -2210,7 +2217,7 @@ struct ManagedSession {
     readiness: Option<ShellReadiness>,
     agent: AgentActivityScanner,
     restore_run: Option<RestoreRun>,
-    /// A resume is typed at most once for each shell, whoever asked for it.
+    /// A resume is typed at most once for each shell, unless a person asks for it again.
     restore_ran: bool,
     restore_revision: u64,
     /// The line that starts a resume, kept apart from the person's own input so that a
@@ -2260,6 +2267,9 @@ struct RestoreSettings {
     /// Run the command now instead of waiting for a restart.
     #[serde(default)]
     run: bool,
+    /// With `run`, a person asked for a resume that already ran, or that they typed ahead of.
+    #[serde(default)]
+    retry: bool,
     /// Orders requests from one client, so a late one cannot undo a newer one.
     #[serde(default)]
     revision: u64,

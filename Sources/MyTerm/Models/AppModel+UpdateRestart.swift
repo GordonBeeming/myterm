@@ -169,7 +169,9 @@ extension AppModel {
               let command = AgentSessionResume.command(for: handle, name: found.customTitle),
               let process = terminalSessions[session.id],
               process.isRunning, !process.isStarting, process.isTransportAttached,
-              process.activeForegroundProcessName == nil, liveAgentTabs[tab.tabID] == nil else { return nil }
+              // The agent that ran before the restart is still listed as live here until another
+              // reports, so only what holds the terminal now says whether one is running.
+              process.activeForegroundProcessName == nil else { return nil }
         return (process, command, directory)
     }
 
@@ -185,6 +187,8 @@ extension AppModel {
         let runID = UUID().uuidString
         guard retry.process.retryRestoreCommand(retry.command, directory: retry.directory, rearmID: runID) else { return }
         agentRunIDs[tab.tabID] = runID
+        // What the failed run reported says nothing about this one.
+        agentHookReportDates[tab.tabID] = nil
         updates.recordRestartRetry(tab.tabID)
     }
 

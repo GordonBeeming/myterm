@@ -684,11 +684,11 @@ final class LocalRustTerminalConnection: Sendable {
     /// does not know the way it answers one sent before an attachment, which is how an older
     /// pairing is told apart from a real failure.
     func saveWorkspaceRestore(sessionID: UUID, clientID: UUID, command: String?, directory: URL?,
-                              runNow: Bool = false, revision: UInt64 = 0,
+                              runNow: Bool = false, retry: Bool = false, revision: UInt64 = 0,
                               rearm: String? = nil) async throws -> RestoreOutcome {
         let settings = try JSONEncoder().encode(
             RestoreSettings(command: command, directory: directory?.path, run: runNow ? true : nil,
-                            revision: revision, rearm: rearm))
+                            retry: retry ? true : nil, revision: revision, rearm: rearm))
         return try await receive { connection in
             try connection.send(.setRestore, bytes: Self.uuidBytes(sessionID) + Self.uuidBytes(clientID) + settings)
             let (kind, payload) = try connection.readFrame()
@@ -715,6 +715,8 @@ final class LocalRustTerminalConnection: Sendable {
         let command: String?
         let directory: String?
         let run: Bool?
+        /// Only sent when true: a server that predates it refuses a request with a field it does not know.
+        let retry: Bool?
         let revision: UInt64
         /// Names the agent run the command belongs to. A run that already finished is not
         /// started again by a repeat of its own name, and a new name is a new decision.

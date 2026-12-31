@@ -616,6 +616,8 @@ pub(crate) struct RestoreRun {
     /// Set when the shell's startup integration is known to be absent, so no prompt will ever be
     /// announced and waiting would only delay the explanation.
     missing_integration: Option<String>,
+    /// Whether a half-typed line may be waiting at the prompt, which must go before the launcher.
+    clears_line: bool,
     state: ResumeState,
 }
 
@@ -634,6 +636,7 @@ impl RestoreRun {
             offline_notice_sent: false,
             injection_cancelled: false,
             missing_integration: None,
+            clears_line: false,
             state: ResumeState::Waiting,
         }
     }
@@ -665,6 +668,12 @@ impl RestoreRun {
 
     pub(crate) fn without_integration(mut self, reason: Option<String>) -> Self {
         self.missing_integration = reason;
+        self
+    }
+
+    /// For a run asked for at a prompt someone may have typed at.
+    pub(crate) fn clearing_line(mut self, clears: bool) -> Self {
+        self.clears_line = clears;
         self
     }
 
@@ -898,7 +907,8 @@ impl RestoreRun {
                 // Handed to sh as an argument rather than executed, so it needs no execute bit, works
                 // from a volume mounted noexec, and cannot hit a "text file busy" race with a fork
                 // that still holds the file it was just written through.
-                let line = format!("/bin/sh {}\n", files.script.display()).into_bytes();
+                let clear = if self.clears_line { "\x15" } else { "" };
+                let line = format!("{clear}/bin/sh {}\n", files.script.display()).into_bytes();
                 self.phase = Phase::Running {
                     started: now,
                     started_at: SystemTime::now(),

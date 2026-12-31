@@ -15,7 +15,7 @@ enum ServerRestartFixtures {
         ], now: now)
 
         var restarting = waiting
-        restarting.beginRestarting()
+        restarting.beginRestarting(at: now)
 
         var resuming = restarting
         resuming.beginResuming(at: now)

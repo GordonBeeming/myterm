@@ -1227,6 +1227,16 @@ impl Agent for Flaky {
             return Err(Failure::internal("No answer in time."));
         }
         (self.events)(AgentEvent::TurnStarted);
+        if text == "too much" {
+            (self.events)(AgentEvent::Status(Status {
+                usage_limit: Some(json!("x".repeat(2 * 1024 * 1024))),
+                ..Status::default()
+            }));
+            (self.events)(AgentEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+            });
+            return Ok(());
+        }
         if text == "third model" {
             (self.events)(AgentEvent::Status(Status {
                 model: Some("third".into()),
@@ -1532,6 +1542,17 @@ fn an_end_the_log_refuses_is_shown_at_once_and_logged_later() {
     let log = client.subscribe(&conversation);
     let place = |name: &str| log.iter().position(|line| line["event"]["type"] == name);
     assert!(place("error").unwrap() < place("turn.completed").unwrap());
+    contiguous(&log);
+}
+
+#[test]
+fn an_event_too_large_to_keep_does_not_hold_back_the_rest() {
+    let (server, _) = flaky(Duration::ZERO);
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "too much");
+    client.until(&mut log, |event| event["type"] == "turn.completed");
     contiguous(&log);
 }
 

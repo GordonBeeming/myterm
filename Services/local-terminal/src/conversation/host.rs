@@ -612,7 +612,13 @@ impl Host {
             };
             match closed {
                 Ok(()) => return,
-                Err(failure) => log_error!("Conversation {conversation}: {}", failure.message),
+                Err(failure) => {
+                    log_error!("Conversation {conversation}: {}", failure.message);
+                    // It failed before it was ever saved, so there is nothing to close.
+                    if failure.code == ErrorCode::NotFound {
+                        return;
+                    }
+                }
             }
             let next = Instant::now() + self.config.retry_after;
             while Instant::now() < next && !self.stopping.load(Ordering::SeqCst) {

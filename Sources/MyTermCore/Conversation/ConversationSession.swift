@@ -577,6 +577,9 @@ public final class ConversationSession {
                 }
                 // Cancelled means a newer catch-up has taken over.
                 guard !Task.isCancelled else { return }
+                // Quiet is counted from here when nothing has been pushed yet. Reconnecting to an
+                // agent that said nothing meanwhile does not restart the count.
+                if lastHeard[conversation] == nil || !page.events.isEmpty { hear(conversation) }
                 let timeline = timeline(for: conversation)
                 if page.live, timeline.needsCatchUp == nil {
                     // The log's opening summary can be older than the list's, e.g. after a setup

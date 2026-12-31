@@ -71,6 +71,9 @@ struct RestartReport: Equatable, Sendable {
     /// A working agent whose tab has printed nothing for this long is probably wedged.
     static let stuckAfterSeconds = 30 * 60
     static let resumeTimeout: TimeInterval = 5 * 60
+    /// An agent can report and still fail early, which the server then retries. Longer than the
+    /// server's early failure window, so that is seen before the report is final.
+    static let settleWindow: TimeInterval = 60
     /// The server can still be reporting the failure a retry is replacing for this long.
     private static let retryGrace: TimeInterval = 10
 
@@ -79,11 +82,16 @@ struct RestartReport: Equatable, Sendable {
     private(set) var connecting: [RestartTabRef] = []
     private(set) var now: Date
     private(set) var resumingSince: Date?
+    /// When the old shells may first have stopped. An agent can report from its new shell before
+    /// the app has heard from the new server, and that report counts.
+    private(set) var evidenceSince: Date?
     private let timeout: TimeInterval
     private var blockers: [ServerRestartAgent]?
     private var blockingCount = 0
     private var resumes: [UUID: ServerRestartResume] = [:]
-    private var backTabs: Set<TabID> = []
+    /// Tabs whose agent reported to the app. The server's own answer for a tab outranks this.
+    private var reportedTabs: Set<TabID> = []
+    private var backSince: [TabID: Date] = [:]
     private var retries: [TabID: (at: Date, replaced: ServerRestartResume?)] = [:]
 
     init(inventory: RestartInventory, now: Date, timeout: TimeInterval = RestartReport.resumeTimeout) {
@@ -95,7 +103,7 @@ struct RestartReport: Equatable, Sendable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.stage == rhs.stage && lhs.agents == rhs.agents && lhs.connecting == rhs.connecting && lhs.now == rhs.now
             && lhs.blockers == rhs.blockers && lhs.blockingCount == rhs.blockingCount && lhs.resumes == rhs.resumes
-            && lhs.backTabs == rhs.backTabs && lhs.retries.mapValues(\.at) == rhs.retries.mapValues(\.at)
+            && lhs.reportedTabs == rhs.reportedTabs && lhs.backSince == rhs.backSince && lhs.retries.mapValues(\.at) == rhs.retries.mapValues(\.at)
     }
 
     // MARK: Updates
@@ -114,15 +122,23 @@ struct RestartReport: Equatable, Sendable {
         self.blockingCount = blockingCount
         self.blockers = blockers
         self.now = now
+        // The old server still answers, so whatever looked like the restart was not it.
+        evidenceSince = nil
     }
 
-    mutating func beginRestarting() {
+    mutating func shellsMayStop(at date: Date) {
+        if evidenceSince == nil { evidenceSince = date }
+    }
+
+    mutating func beginRestarting(at date: Date) {
+        shellsMayStop(at: date)
         if stage == .waiting { stage = .restarting }
     }
 
     mutating func beginResuming(at date: Date) {
         stage = .resuming
         resumingSince = date
+        shellsMayStop(at: date)
         now = date
     }
 
@@ -132,7 +148,7 @@ struct RestartReport: Equatable, Sendable {
 
     /// - Parameters:
     ///   - resumes: The new owner's list, when it sends one.
-    ///   - live: Tabs whose agent has reported through its hook since the resume began.
+    ///   - live: Tabs whose agent has reported through its hook since `evidenceSince`.
     mutating func recordResumes(_ resumes: [ServerRestartResume]?, live: Set<TabID>, now: Date) {
         self.now = now
         for resume in resumes ?? [] {
@@ -143,10 +159,11 @@ struct RestartReport: Equatable, Sendable {
             }
             self.resumes[resume.session] = resume
         }
+        reportedTabs.formUnion(live)
         for agent in agents {
             let tab = agent.tab.tabID
-            let serverSaysBack = agent.tab.serverSession.flatMap { self.resumes[$0] }?.state == .back
-            if live.contains(tab) || serverSaysBack { backTabs.insert(tab) }
+            if state(of: agent) != .back { backSince[tab] = nil }
+            else if backSince[tab] == nil { backSince[tab] = now }
         }
     }
 
@@ -155,7 +172,8 @@ struct RestartReport: Equatable, Sendable {
         let session = agents.first { $0.tab.tabID == tab }?.tab.serverSession
         retries[tab] = (date, session.flatMap { resumes[$0] })
         if let session { resumes[session] = nil }
-        backTabs.remove(tab)
+        reportedTabs.remove(tab)
+        backSince[tab] = nil
         now = date
     }
 
@@ -170,8 +188,11 @@ struct RestartReport: Equatable, Sendable {
         return agents.allSatisfy { let state = state(of: $0); return state == .back || state.isProblem }
     }
 
-    /// Whether anything could still change: a late success, or a retry.
-    var needsFollowing: Bool { stage == .resuming && backCount < total }
+    /// Whether anything could still change: a late success, a retry, or an early failure.
+    var needsFollowing: Bool {
+        guard stage == .resuming else { return false }
+        return backCount < total || backSince.values.contains { now.timeIntervalSince($0) < Self.settleWindow }
+    }
 
     /// Agents that will not come back by themselves, to say before anything is stopped.
     var unresumable: [RestartExpectedAgent] { agents.filter { $0.problem != nil } }
@@ -223,8 +244,9 @@ struct RestartReport: Equatable, Sendable {
 
     private func state(of agent: RestartExpectedAgent) -> RestartRowState {
         let tab = agent.tab.tabID
-        if backTabs.contains(tab) { return .back }
         let resume = agent.tab.serverSession.flatMap { resumes[$0] }
+        if resume?.state == .back { return .back }
+        if resume == nil || resume?.state == .unknown, reportedTabs.contains(tab) { return .back }
         if resume?.state == .failed { return .problem(.resumeFailed(resume?.reason)) }
         let retry = retries[tab]
         if resume == nil, retry == nil, let problem = agent.problem {

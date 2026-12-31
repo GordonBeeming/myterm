@@ -222,6 +222,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         rustConnection != nil && rustController?.ownerConnected == true && rustController?.owner == rustSelection?.clientID
     }
     #endif
+    public var shellProcessID: pid_t? { attachedShellPID }
+
     private var attachedShellPID: pid_t? {
         #if DEBUG || MYTERM_RUST_WORKSPACES
         if let rustShellPID { return rustShellPID }
@@ -648,7 +650,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         fallbackResume = DeferredResume(command: command)
         // The shell is already at its prompt, so no readiness report is coming.
         fallbackResume.shellReady()
-        publishRestoreCommand(runningNow: command)
+        publishRestoreCommand(runningNow: command, retry: true)
         return true
     }
 
@@ -663,7 +665,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// arrives late cannot undo a newer one, and a request whose reply was lost is repeated, not
     /// replaced by typing the command here. Only a server that says it cannot do this leaves the
     /// typing to the app, and only for the attachment the request was made for.
-    private func publishRestoreCommand(runningNow: String? = nil, force: Bool = false) {
+    private func publishRestoreCommand(runningNow: String? = nil, retry: Bool = false, force: Bool = false) {
         guard let rustWorkspace, let selection = rustSelection else { return }
         // A shell that attaches with nothing to say needs no request. A change, even to nothing,
         // always goes out, because the server may still hold what it replaces.
@@ -682,7 +684,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 do {
                     let outcome = try await rustWorkspace.backend.saveRestore(
                         selection: selection, command: command ?? runningNow, directory: directory,
-                        runNow: runningNow != nil, revision: revision, rearm: rearm)
+                        runNow: runningNow != nil, retry: retry, revision: revision, rearm: rearm)
                     logger.trace("Server restore command \(String(describing: outcome), privacy: .public)")
                     guard rustSelection == selection else { return }
                     switch outcome {

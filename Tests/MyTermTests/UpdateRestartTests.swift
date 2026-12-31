@@ -176,7 +176,7 @@ final class RestartInventoryTests: XCTestCase {
             tab: RestartTabRef(workspaceID: model.selectedWorkspace.id, tabID: TabID(rawValue: UUID()),
                                workspaceName: "game", tabName: "prototype", serverSession: nil),
             agent: .codex, problem: .noSavedSession)]), now: Date())
-        report.beginRestarting()
+        report.beginRestarting(at: Date())
         report.beginResuming(at: Date())
 
         model.isRestartWindowVisible = { true }

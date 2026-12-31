@@ -1152,6 +1152,29 @@ final class UpdateControllerTests: XCTestCase {
         XCTAssertEqual(updater.restartReport?.headline, "1 agent is back")
     }
 
+    func testAReportFromBeforeTheNewServerAnswersCounts() async throws {
+        let agent = expectedAgent("checkout", .claude)
+        let answers = Script()
+        let restarter = FakeRestarter { action, _ in
+            if action == .whenIdle { return .status(.init(state: .restarting, busy: 0, ownerPid: 100)) }
+            return .status(.init(state: .none, busy: 0, ownerPid: answers.current == 0 ? 100 : 200))
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.restartInventory = { RestartInventory(agents: [agent]) }
+        var asked: [Date] = []
+        updater.restartEvidence = { asked.append($0); return [] }
+        updater.beginLocalServerRestart()
+        let before = Date()
+        answers.current = 1
+        await updater.confirmLocalServerRestart()
+        let report = try XCTUnwrap(updater.restartReport)
+        let since = try XCTUnwrap(report.evidenceSince)
+        XCTAssertGreaterThanOrEqual(since, before)
+        XCTAssertLessThan(since, try XCTUnwrap(report.resumingSince))
+        XCTAssertEqual(asked.first, since)
+        updater.dismissRestartReport()
+    }
+
     func testAnOldResultIsReplacedByTheNextRestartAndACancelledOneLeavesNothing() async throws {
         let restarter = FakeRestarter { action, _ in
             action == .cancel ? .status(.init(state: .none, busy: 0, ownerPid: 100))

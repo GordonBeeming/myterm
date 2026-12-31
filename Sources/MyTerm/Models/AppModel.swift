@@ -132,6 +132,8 @@ final class AppModel {
     /// When each tab's agent last spoke through a hook. Reports replayed from a saved screen do not
     /// count, so a restart can tell an agent that came back from one that was only here before.
     @ObservationIgnored var agentHookReportDates: [TabID: Date] = [:]
+    /// The shell each tab's agent last reported from.
+    @ObservationIgnored var agentShells: [TabID: pid_t] = [:]
     /// Overrides whether the restart window is on screen, for tests.
     @ObservationIgnored var isRestartWindowVisible: (@MainActor () -> Bool)?
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
@@ -3457,13 +3459,16 @@ final class AppModel {
             // The shell back in front of a pane that held an agent means the agent left without
             // its own hook saying so. Everything that hook would have retired is retired here.
             guard name == nil, liveAgentTabs[tabID] != nil else { return }
-            if isSystemPoweringOff {
+            // An agent whose shell was replaced, as in a server restart, never left its
+            // conversation. Forgetting it would also withdraw the resume the server may be retrying.
+            let shell = terminalSessions[sessionID]?.shellProcessID
+            let lostItsShell = shell != nil && agentShells[tabID] != nil && agentShells[tabID] != shell
+            if isSystemPoweringOff || lostItsShell {
                 retireAgentKeepingConversation(forTab: tabID)
             } else {
                 forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
             }
         case .agentActivity(let incomingReport), .restoredAgentActivity(let incomingReport):
-            if case .agentActivity = event, incomingReport.activity != .exited { agentHookReportDates[tabID] = Date() }
             var report = incomingReport
             // A session host older than the account marker replays reports without it after a
             // relaunch, and the account would be forgotten until Claude's next hook. What a hook
@@ -3484,6 +3489,10 @@ final class AppModel {
             let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession
             if let terminal, isReportOfALeftConversation(report, tabID: tabID, in: terminal) {
                 return
+            }
+            if !isRestoration, report.activity != .exited {
+                agentHookReportDates[tabID] = Date()
+                agentShells[tabID] = terminalSessions[sessionID]?.shellProcessID
             }
             if !isRestoration, report.activity == .ready, let saved = terminal?.agentSession,
                terminal?.id == sessionID, saved.resumeDispatchFailed == true,

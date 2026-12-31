@@ -24,7 +24,7 @@ final class RestartReportTests: XCTestCase {
 
     private func resuming(_ agents: [RestartExpectedAgent]) -> RestartReport {
         var report = RestartReport(inventory: RestartInventory(agents: agents), now: start)
-        report.beginRestarting()
+        report.beginRestarting(at: start)
         report.beginResuming(at: start)
         return report
     }
@@ -52,7 +52,34 @@ final class RestartReportTests: XCTestCase {
         XCTAssertFalse(report.isFinished)
         report.recordResumes([try resume(agents[0], .back)], live: [agents[1].tab.tabID], now: start)
         XCTAssertEqual(report.headline, "All 2 agents are back")
+        XCTAssertTrue(report.needsFollowing, "an agent can still fail just after it reports")
+        report.recordResumes(nil, live: [], now: start.addingTimeInterval(RestartReport.settleWindow))
         XCTAssertFalse(report.needsFollowing)
+    }
+
+    func testAnAgentThatReportsAndThenFailsIsNoLongerBack() throws {
+        let one = agent("one")
+        var report = resuming([one])
+        report.recordResumes([try resume(one, .back)], live: [one.tab.tabID], now: start)
+        XCTAssertEqual(report.backCount, 1)
+        report.recordResumes([try resume(one, .resuming)], live: [one.tab.tabID], now: start.addingTimeInterval(5))
+        XCTAssertEqual(report.resumeRows.first?.state, .resuming)
+        XCTAssertFalse(report.isFinished)
+        report.recordResumes([try resume(one, .failed, .agentFailed)], live: [], now: start.addingTimeInterval(20))
+        XCTAssertEqual(report.resumeRows.first?.state, .problem(.resumeFailed(.agentFailed)))
+        XCTAssertEqual(report.headline, "The agent didn’t come back")
+    }
+
+    func testAReportCountsFromWhenTheOldShellsMayHaveStopped() {
+        var report = RestartReport(inventory: RestartInventory(agents: [agent("one")]), now: start)
+        report.shellsMayStop(at: start)
+        report.recordWaiting(blockingCount: 1, blockers: nil, now: start.addingTimeInterval(1))
+        XCTAssertNil(report.evidenceSince, "the old server answered, so nothing had stopped")
+        report.shellsMayStop(at: start.addingTimeInterval(2))
+        report.beginRestarting(at: start.addingTimeInterval(3))
+        report.beginResuming(at: start.addingTimeInterval(9))
+        XCTAssertEqual(report.evidenceSince, start.addingTimeInterval(2))
+        XCTAssertEqual(report.resumingSince, start.addingTimeInterval(9), "the timeout still starts at the reconnect")
     }
 
     func testFailuresWaitingForTheNetworkAndATimeoutThatALateSuccessOverturns() throws {
@@ -122,7 +149,7 @@ final class RestartReportTests: XCTestCase {
         var report = RestartReport(inventory: RestartInventory(agents: [one, one], connecting: [one.tab]), now: start)
         XCTAssertEqual(report.total, 1)
         XCTAssertTrue(report.connectingRows.isEmpty)
-        report.beginRestarting()
+        report.beginRestarting(at: start)
         report.refresh(RestartInventory())
         XCTAssertEqual(report.total, 1)
     }

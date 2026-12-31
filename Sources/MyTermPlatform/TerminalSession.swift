@@ -19,6 +19,9 @@ public protocol TerminalProcessSession: AnyObject {
     var isTransportAttached: Bool { get }
     var survivesApplicationTermination: Bool { get }
     var activeForegroundProcessName: String? { get }
+    /// The shell this pane is attached to, where the engine knows it. A shell brought back after a
+    /// restart is a different process.
+    var shellProcessID: pid_t? { get }
     /// The sign-in of the Claude Code running in this terminal, read from the process. Nil when no
     /// Claude runs here or the engine cannot see its processes.
     var foregroundClaudeConfiguration: ClaudeConfiguration? { get }
@@ -151,6 +154,7 @@ public extension TerminalProcessSession {
     var survivesApplicationTermination: Bool { false }
     var activeForegroundProcessName: String? { nil }
     var foregroundClaudeConfiguration: ClaudeConfiguration? { nil }
+    var shellProcessID: pid_t? { nil }
 
     func showFind() {}
 
