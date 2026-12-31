@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Core, Host, DELTA_LIMIT};
+use super::{recovery, Core, Host, DELTA_LIMIT};
 use crate::conversation::agent::AgentFactory;
 use crate::conversation::agent::{
     Agent, AgentEvent, AgentSink, Catalogue, ItemEnd, ItemStart, PromptAsk, StartOptions, Steer,
@@ -25,7 +25,7 @@ use crate::conversation::images;
 use crate::conversation::protocol::{Decision, ErrorCode, Failure};
 use crate::conversation::setup;
 use crate::conversation::status;
-use crate::conversation::store::{Detail, Message, Record, Request, MAX_EVENT};
+use crate::conversation::store::{Detail, Message, Record, Request, Resume, MAX_EVENT};
 use crate::conversation::util::{self, lock};
 
 /// How often a conversation waiting for a free agent asks again.
@@ -110,6 +110,8 @@ pub enum Command {
         url: String,
     },
     Evict,
+    /// Only makes the thread look at what it owes.
+    Wake,
     Stop,
 }
 
@@ -154,6 +156,8 @@ enum Owed {
     Event(Box<EventBody>),
     Delivery(String, Delivery),
     Answered(Box<EventBody>, Request),
+    /// Whatever is remembered of the resume by the time the log takes it.
+    Resume,
 }
 
 enum Wake {
@@ -212,6 +216,12 @@ pub struct Running {
     /// What the agent has reported about itself.
     figures: Status,
     status: Status,
+    /// The log's row, or what it should be while the log will not take it.
+    resume: Resume,
+    /// Resuming was given up on, and nobody has said anything since.
+    given_up: bool,
+    /// The resume that is due is waiting for disk space.
+    resume_held: bool,
 }
 
 /// Below this a build or a large download can use up what is left.
@@ -222,6 +232,7 @@ const SPACE_RECOVERED: u64 = 4_000_000_000;
 impl Running {
     pub fn new(host: Arc<Host>, record: Record, commands: Sender<Command>) -> Self {
         let spoken = record.summary.state.kind != StateKind::Idle;
+        let given_up = recovery::has_given_up(&record.summary.state);
         Self {
             host,
             record,
@@ -255,10 +266,18 @@ impl Running {
             idle_since: None,
             figures: Status::default(),
             status: Status::default(),
+            resume: Resume::default(),
+            given_up,
+            resume_held: false,
         }
     }
 
     pub fn run(mut self, inbox: Receiver<Command>) {
+        let resume = lock(&self.host.core).store.resume(self.id());
+        match resume {
+            Ok(resume) => self.resume = resume,
+            Err(failure) => self.report(Err(failure)),
+        }
         let mut next = None;
         loop {
             let (command, retiring) = match next.take() {
@@ -279,7 +298,15 @@ impl Running {
                 },
             };
             match command {
-                Some(Command::Stop) => break,
+                Some(Command::Stop) => {
+                    // Cut off by the server leaving: remembered while the background work is
+                    // still known.
+                    let working = self.turn.is_some() || self.awaiting_turn;
+                    if working || (!self.background.is_empty() && !self.resume.failed) {
+                        self.owe_resume(&lost_work(&self.background));
+                    }
+                    break;
+                }
                 Some(command) => self.handle(command),
                 None => {}
             }
@@ -315,6 +342,9 @@ impl Running {
         }
         if let Some(at) = self.retry_at.into_iter().chain(self.owed_at).min() {
             return Wake::After(at.saturating_duration_since(Instant::now()));
+        }
+        if let Some(due) = self.resume_due() {
+            return Wake::After(self.wait_until(due));
         }
         if !self.is_idle() || (self.may_queue && self.spoken && !self.record.summary.archived) {
             return Wake::Command;
@@ -417,8 +447,19 @@ impl Running {
         if self.turn.is_some() || self.awaiting_turn {
             return State::working(self.items.last().map(|item| item.headline.clone()));
         }
+        if self.resume_due().is_some() && !self.tries_used() {
+            let headline = if self.resume_held {
+                recovery::WAITING_FOR_SPACE
+            } else {
+                recovery::RESUMING
+            };
+            return State::working(Some(headline.into()));
+        }
         if self.waiting_for_room {
             return State::working(Some("Waiting for a free agent".into()));
+        }
+        if self.given_up {
+            return recovery::given_up();
         }
         if self.spoken {
             State::waiting(WaitingFor::Message, None)
@@ -477,6 +518,7 @@ impl Running {
                 Owed::Event(body) => self.append(*body),
                 Owed::Delivery(message, delivery) => self.record_delivery(message, delivery),
                 Owed::Answered(body, request) => self.record_answer(*body, request),
+                Owed::Resume => self.write_resume(),
             }
         }
         self.update_state();
@@ -510,6 +552,258 @@ impl Running {
             self.report(Err(failure));
             self.owed.push(Owed::Delivery(message, delivery));
             self.owe_later();
+        }
+    }
+
+    /// The time the resume that is owed is due, if one is owed and nothing is running.
+    fn resume_due(&self) -> Option<u64> {
+        let idle = self.turn.is_none() && !self.awaiting_turn && !self.record.summary.archived;
+        self.resume.due_ms.filter(|_| idle)
+    }
+
+    /// How long until a resume due at `due`. One further off than any wait there is means the
+    /// clock was set back, and it is due now.
+    fn wait_until(&self, due: u64) -> Duration {
+        let config = &self.host.config;
+        let longest = config.resume_delays.iter().max().copied();
+        let longest = longest.unwrap_or_default().max(config.space_interval);
+        let wait = Duration::from_millis(due.saturating_sub(recovery::now_ms()));
+        if wait > longest {
+            Duration::ZERO
+        } else {
+            wait
+        }
+    }
+
+    fn tries_used(&self) -> bool {
+        self.resume.attempts as usize >= self.host.config.resume_delays.len()
+    }
+
+    fn set_resume(&mut self, resume: Resume) {
+        if resume != self.resume {
+            self.resume = resume;
+            self.write_resume();
+        }
+    }
+
+    fn write_resume(&mut self) {
+        let result = lock(&self.host.core)
+            .store
+            .save_resume(self.id(), &self.resume);
+        if result.is_err() {
+            // A full disk must not lose the resume.
+            if !self.owed.iter().any(|owed| matches!(owed, Owed::Resume)) {
+                self.owed.push(Owed::Resume);
+            }
+            self.owe_later();
+        }
+        self.report(result);
+    }
+
+    /// Records that the agent cut off just now is to be resumed. Called while its turn is still
+    /// open, so that nothing reads as finished in between.
+    fn owe_resume(&mut self, lost: &str) {
+        if recovery::eligible(&self.record, &self.resume) {
+            let delays = &self.host.config.resume_delays;
+            let next = recovery::next_try(&self.resume, delays, lost);
+            self.resume_held = false;
+            self.set_resume(next);
+        }
+    }
+
+    /// The turn has ended, so a stop asked of it is spent.
+    fn turn_ended(&mut self, status: TurnStatus) {
+        let mut resume = self.resume.clone();
+        resume.stopped = false;
+        if status == TurnStatus::Completed {
+            resume = Resume::default();
+        }
+        resume.failed = status == TurnStatus::Failed;
+        self.set_resume(resume);
+    }
+
+    /// Makes the resume that is due, or says why it will not be made.
+    fn try_resume(&mut self) {
+        if self.retry_at.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        self.retry_at = None;
+        if self.tries_used() {
+            let tries = self.host.config.resume_delays.len();
+            return self.give_up(recovery::gave_up(tries));
+        }
+        if self
+            .resume
+            .due_ms
+            .is_some_and(|due| !self.wait_until(due).is_zero())
+        {
+            return;
+        }
+        // The server is leaving for a new build, which will make it.
+        if lock(&self.host.core).leaving {
+            self.retry_at = Some(Instant::now() + self.host.config.retry_after);
+            return;
+        }
+        if let Err(failure) = self.host.permit(self.record.summary.permissions) {
+            return self.give_up(failure.message);
+        }
+        if self.short_of_space() {
+            self.resume_held = true;
+            let mut resume = self.resume.clone();
+            let wait = recovery::millis(self.host.config.space_interval);
+            resume.due_ms = Some(recovery::now_ms().saturating_add(wait));
+            self.set_resume(resume);
+            return self.update_state();
+        }
+        self.resume_held = false;
+        if self.agent.is_none() {
+            if !self.host.acquire_agent(self.id()) {
+                self.host.evict_idle_agent();
+                self.waiting_for_room = true;
+                return self.update_state();
+            }
+            self.waiting_for_room = false;
+            if let Err(failure) = self.start_agent() {
+                return self.resume_would_not_start(failure);
+            }
+        }
+        let message = recovery::own_message_id();
+        let text = recovery::instruction(&self.resume.lost);
+        let mut resume = self.resume.clone();
+        resume.attempts += 1;
+        resume.due_ms = None;
+        let id = self.record.summary.id.clone();
+        // Swapped together, so that a crash either side of this leaves one message to send.
+        let stored = lock(&self.host.core).atomically(|core| {
+            core.store.add_message_first(&id, &message, &text)?;
+            core.append(
+                &id,
+                EventBody::MessageUser {
+                    message: message.clone(),
+                    request: None,
+                    text: text.clone(),
+                    images: Vec::new(),
+                    author: recovery::author(),
+                    delivery: Delivery::Queued,
+                },
+            )?;
+            core.store.save_resume(&id, &resume)
+        });
+        if let Err(failure) = stored {
+            return self.back_off(failure);
+        }
+        self.resume = resume;
+        self.spoken = true;
+        self.may_queue = true;
+        self.deliver();
+    }
+
+    fn resume_would_not_start(&mut self, failure: Failure) {
+        log_error!(
+            "Conversation {}: could not resume the agent: {}",
+            self.id(),
+            failure.message
+        );
+        let mut used = self.resume.clone();
+        used.attempts += 1;
+        let next = recovery::next_try(&used, &self.host.config.resume_delays, "");
+        self.set_resume(next);
+        self.update_state();
+    }
+
+    fn short_of_space(&self) -> bool {
+        self.free_space()
+            .is_some_and(|free| free < self.host.config.resume_space_floor)
+    }
+
+    fn free_space(&self) -> Option<u64> {
+        let config = &self.host.config;
+        let folder = Path::new(&self.record.summary.folder);
+        [folder, &config.state_directory]
+            .into_iter()
+            .filter_map(|path| (config.free_space)(path))
+            .min()
+    }
+
+    /// Leaves the conversation for a person: what was waiting is not sent, and says so.
+    fn give_up(&mut self, reason: String) {
+        // What is owed happened first. The resume stays due until it has been said.
+        if self.owes_events() {
+            self.retry_at = Some(Instant::now() + self.host.config.retry_after);
+            return;
+        }
+        if let Err(failure) = self.abandon_resume(Some(reason)) {
+            self.back_off(failure);
+        }
+        self.update_state();
+    }
+
+    /// Forgets the resume and settles what was waiting behind it, all or nothing. `failure` says
+    /// why it was given up on; a person's stop has nothing to say.
+    fn abandon_resume(&mut self, failure: Option<String>) -> Result<(), Failure> {
+        let id = self.record.summary.id.clone();
+        let mut record = self.record.clone();
+        lock(&self.host.core).atomically(|core| {
+            core.undeliver_queued(&id)?;
+            core.store.save_resume(&id, &Resume::default())?;
+            let Some(message) = failure.clone() else {
+                return Ok(());
+            };
+            core.append(
+                &id,
+                EventBody::Error {
+                    message,
+                    code: Some(recovery::RESUME_FAILED.into()),
+                },
+            )?;
+            record.summary.state = recovery::given_up();
+            record.summary.updated_at = util::now_iso();
+            let state = record.summary.state.clone();
+            core.append(&id, EventBody::StateChanged { state })?;
+            core.save(&record)
+        })?;
+        self.record = record;
+        self.given_up = failure.is_some();
+        self.resume = Resume::default();
+        self.resume_held = false;
+        self.waiting_for_room = false;
+        self.may_queue = false;
+        self.steer_through = None;
+        Ok(())
+    }
+
+    /// A person's stop. One that arrives before a resume has started cancels it.
+    fn interrupt(&mut self, background: bool) -> Result<(), Failure> {
+        let running = self.turn.is_some() || self.awaiting_turn;
+        match &self.agent {
+            // Codex cannot tell the commands of a turn from those left by an earlier one.
+            Some(_) if background && running => {
+                return Err(Failure::invalid(
+                    "The agent is working again. Stop that first.",
+                ))
+            }
+            _ => {}
+        }
+        if !background && !running {
+            let unsent = self
+                .next_queued()?
+                .is_some_and(|message| recovery::is_own_message(&message.message));
+            if self.resume_due().is_some() || unsent {
+                self.abandon_resume(None)?;
+                self.update_state();
+                return Ok(());
+            }
+        }
+        if !background && running {
+            // Kept before the agent hears of it, so that a crash from here on does not undo it.
+            let mut resume = self.resume.clone();
+            resume.stopped = true;
+            self.set_resume(resume);
+        }
+        match &mut self.agent {
+            Some(agent) if background && !self.background.is_empty() => agent.stop_background(),
+            Some(agent) if !background && running => agent.interrupt(),
+            _ => Ok(()),
         }
     }
 
@@ -551,18 +845,7 @@ impl Running {
                 reply(result);
             }
             Command::Interrupt { background, reply } => {
-                let result = match &mut self.agent {
-                    // Codex cannot tell the commands of a turn from those left by an earlier one.
-                    Some(_) if background && (self.turn.is_some() || self.awaiting_turn) => Err(
-                        Failure::invalid("The agent is working again. Stop that first."),
-                    ),
-                    Some(agent) if background && !self.background.is_empty() => {
-                        agent.stop_background()
-                    }
-                    _ if background => Ok(()),
-                    Some(agent) if self.turn.is_some() || self.awaiting_turn => agent.interrupt(),
-                    _ => Ok(()),
-                };
+                let result = self.interrupt(background);
                 reply(result.map(|()| json!({})));
             }
             Command::Set {
@@ -592,7 +875,7 @@ impl Running {
                     self.end_agent();
                 }
             }
-            Command::Stop => {}
+            Command::Wake | Command::Stop => {}
         }
     }
 
@@ -810,7 +1093,21 @@ impl Running {
         }
         self.spoken = true;
         self.may_queue = true;
-        if steer {
+        // Only then: otherwise a send would announce "your move" before it is delivered.
+        if std::mem::take(&mut self.given_up) {
+            self.update_state();
+        }
+        // A person speaking starts the count again, and does not wait out the delay.
+        let mut resume = self.resume.clone();
+        resume.attempts = 0;
+        if resume.due_ms.is_some() {
+            resume.due_ms = Some(recovery::now_ms());
+            self.retry_at = None;
+        }
+        let resuming = resume.due_ms.is_some();
+        self.set_resume(resume);
+        // Behind MyTerm's message, not into a turn ahead of it.
+        if steer && !resuming {
             self.steer_through = Some(message);
         }
         Ok(result)
@@ -929,6 +1226,10 @@ impl Running {
         if self.record.summary.archived {
             return;
         }
+        // The queue waits until the session is back.
+        if self.resume.due_ms.is_some() {
+            return self.try_resume();
+        }
         // Only a conversation that has been spoken to can have anything queued.
         if !self.spoken || !self.may_queue {
             return;
@@ -958,6 +1259,10 @@ impl Running {
             if let Err(failure) = self.start_agent() {
                 // Nothing was handed over, so this one is certain.
                 match self.set_delivery(&message.message, Delivery::Undelivered) {
+                    Ok(()) if recovery::is_own_message(&message.message) => {
+                        self.owe_resume("");
+                        self.agent_failed(failure);
+                    }
                     Ok(()) => self.agent_failed(failure),
                     Err(failure) => self.back_off(failure),
                 }
@@ -979,6 +1284,9 @@ impl Running {
         if let Err(failure) = agent.send(message.input()) {
             // The agent may have received it before failing to say so.
             self.awaiting_turn = false;
+            if recovery::is_own_message(&message.message) {
+                self.owe_resume(&lost_work(&self.background));
+            }
             self.end_agent();
             self.settle(Delivery::Uncertain);
             self.agent_failed(failure);
@@ -990,8 +1298,11 @@ impl Running {
             return Err(Failure::invalid("This conversation is archived."));
         }
         self.host.permit(self.record.summary.permissions)?;
-        // One that has just left the queue by itself needs nothing more.
-        self.steer_through = Some(message);
+        // One that has just left the queue by itself needs nothing more. One waiting behind a
+        // resume stays behind it.
+        if self.resume_due().is_none() {
+            self.steer_through = Some(message);
+        }
         Ok(json!({}))
     }
 
@@ -1039,6 +1350,7 @@ impl Running {
                 Err(failure) => {
                     self.steered.push(message);
                     self.steer_through = None;
+                    self.owe_resume(&lost_work(&self.background));
                     self.finish_turn(TurnStatus::Failed);
                     self.end_agent();
                     self.agent_failed(failure);
@@ -1334,6 +1646,8 @@ impl Running {
         record.summary.updated_at = util::now_iso();
         lock(&self.host.core).atomically(|core| core.write_archive(&record))?;
         self.record = record;
+        self.resume = Resume::default();
+        self.given_up = false;
         self.review = false;
         self.waiting_for_room = false;
         self.may_queue = false;
@@ -1405,6 +1719,12 @@ impl Running {
     fn begin_turn(&mut self) -> String {
         self.awaiting_turn = false;
         self.late_answer = None;
+        if self.resume.failed {
+            let mut resume = self.resume.clone();
+            resume.failed = false;
+            self.set_resume(resume);
+        }
+        self.given_up = false;
         if let Some(turn) = &self.turn {
             return turn.id.clone();
         }
@@ -1472,6 +1792,7 @@ impl Running {
                 self.finish_turn(status);
                 // The agent goes on to these by itself; nothing queued may cut in.
                 self.awaiting_turn = !self.steered.is_empty();
+                self.turn_ended(status);
             }
             AgentEvent::Steered { key } => self.settle_steered(&key, Delivery::Delivered),
             AgentEvent::SteerLost { key } => self.settle_steered(&key, Delivery::Uncertain),
@@ -1519,10 +1840,19 @@ impl Running {
                         message: format!("The agent stopped unexpectedly.{lost}"),
                         code: None,
                     });
+                    // Background work left by a turn the agent failed is not worth repeating.
+                    if working || !self.resume.failed {
+                        self.owe_resume(&lost);
+                    }
                 }
                 if working {
                     self.finish_turn(TurnStatus::Failed);
                 }
+                // What was known of its last turn ends with the agent.
+                let mut resume = self.resume.clone();
+                resume.stopped = false;
+                resume.failed = false;
+                self.set_resume(resume);
                 self.end_agent();
             }
         }
@@ -1674,12 +2004,9 @@ impl Running {
             return;
         }
         self.space_checked = Some(Instant::now());
-        let folder = Path::new(&self.record.summary.folder);
-        let free = [folder, &config.state_directory]
-            .into_iter()
-            .filter_map(|path| (config.free_space)(path))
-            .min();
-        let Some(free) = free else { return };
+        let Some(free) = self.free_space() else {
+            return;
+        };
         if free >= SPACE_RECOVERED {
             self.space_low = false;
         } else if free < SPACE_LOW && !std::mem::replace(&mut self.space_low, true) {
@@ -2019,6 +2346,12 @@ impl Core {
     /// What archiving writes: nothing still waiting will be sent.
     fn write_archive(&mut self, record: &Record) -> Result<(), Failure> {
         let id = &record.summary.id;
+        self.undeliver_queued(id)?;
+        self.store.save_resume(id, &Resume::default())?;
+        self.save(record)
+    }
+
+    fn undeliver_queued(&mut self, id: &str) -> Result<(), Failure> {
         for message in self.store.messages(id, Delivery::Queued)? {
             self.store
                 .set_delivery(id, &message.message, Delivery::Undelivered)?;
@@ -2030,7 +2363,7 @@ impl Core {
                 },
             )?;
         }
-        self.save(record)
+        Ok(())
     }
 
     /// Lists what is new to the conversation. A guess made from a command's number is replaced,

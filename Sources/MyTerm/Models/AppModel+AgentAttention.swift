@@ -191,7 +191,7 @@ extension AppModel {
 
     /// The folder's colour identifies a group of workspaces, so it wins. A workspace outside a
     /// folder falls back to its own.
-    private func notificationColor(for workspace: Workspace) -> WorkspaceColor? {
+    func notificationColor(for workspace: Workspace) -> WorkspaceColor? {
         if let folderID = workspace.folderID,
            let folder = store.folders.first(where: { $0.id == folderID }) {
             return folder.color

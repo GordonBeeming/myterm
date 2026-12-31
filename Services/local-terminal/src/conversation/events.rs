@@ -76,7 +76,10 @@ pub fn lost_work(tasks: &[BackgroundTask]) -> String {
     let mut names: Vec<_> = tasks
         .iter()
         .take(NAMED)
-        .map(|task| match (task.title.trim(), task.kind) {
+        // A title is whatever the agent wrote, and is told back to it: it must stay a name
+        // inside its quotes, on one line.
+        .map(|task| (quotable(&task.title), task.kind))
+        .map(|(title, kind)| match (title.trim(), kind) {
             ("", BackgroundKind::Command) => "a command".to_owned(),
             ("", BackgroundKind::Agent) => "a subagent".to_owned(),
             ("", BackgroundKind::Other) => "a background task".to_owned(),
@@ -90,6 +93,17 @@ pub fn lost_work(tasks: &[BackgroundTask]) -> String {
         " This background work stopped with it: {}.",
         names.join(", ")
     )
+}
+
+fn quotable(title: &str) -> String {
+    title
+        .chars()
+        .map(|character| match character {
+            '\u{201c}' | '\u{201d}' => '"',
+            other if other.is_control() => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 impl State {

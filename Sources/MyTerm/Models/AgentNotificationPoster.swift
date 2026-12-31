@@ -11,8 +11,12 @@ protocol AgentNotificationPosting: AnyObject {
     /// Called when the user clicks the banner about a restart that lost agents.
     var openRestartResult: (() -> Void)? { get set }
 
+    /// Called when the user clicks a banner about a conversation.
+    var openConversation: ((String) -> Void)? { get set }
+
     func requestAuthorization()
     func post(_ notification: AgentNotification)
+    func post(_ notification: ConversationNotification)
     func postRestartResult(title: String, body: String)
 }
 
@@ -36,8 +40,11 @@ final class SilentAgentNotificationPoster: AgentNotificationPosting {
 
     var openRestartResult: (() -> Void)?
 
+    var openConversation: ((String) -> Void)?
+
     func requestAuthorization() {}
     func post(_ notification: AgentNotification) {}
+    func post(_ notification: ConversationNotification) {}
     func postRestartResult(title: String, body: String) {}
 }
 
@@ -48,6 +55,7 @@ private enum AgentNotificationKey {
     static let workspace = "workspaceID"
     static let tab = "tabID"
     static let restartResult = "restartResult"
+    static let conversation = "conversationID"
 }
 
 @MainActor
@@ -55,6 +63,8 @@ final class UserNotificationPoster: NSObject, AgentNotificationPosting {
     var openTab: ((WorkspaceID, TabID) -> Void)?
 
     var openRestartResult: (() -> Void)?
+
+    var openConversation: ((String) -> Void)?
 
     private let center: UNUserNotificationCenter
     /// One file per colour, written once and reused. Notification Centre reads the attachment from
@@ -76,6 +86,23 @@ final class UserNotificationPoster: NSObject, AgentNotificationPosting {
 
     func post(_ notification: AgentNotification) {
         whenAuthorized { $0.send(notification) }
+    }
+
+    func post(_ notification: ConversationNotification) {
+        whenAuthorized { poster in
+            let content = UNMutableNotificationContent()
+            content.title = notification.title
+            content.body = notification.body
+            content.sound = .default
+            content.threadIdentifier = notification.workspaceID?.rawValue.uuidString ?? notification.conversationID
+            content.userInfo = [AgentNotificationKey.conversation: notification.conversationID]
+            if let color = notification.color, let attachment = poster.swatchAttachment(for: color) {
+                content.attachments = [attachment]
+            }
+            // One banner for each conversation: a later failure replaces the earlier.
+            poster.center.add(UNNotificationRequest(
+                identifier: "conversation-\(notification.conversationID)", content: content, trigger: nil))
+        }
     }
 
     func postRestartResult(title: String, body: String) {
@@ -182,6 +209,14 @@ extension UserNotificationPoster: UNUserNotificationCenterDelegate {
             Task { @MainActor [weak self] in
                 NSApp.activate(ignoringOtherApps: true)
                 self?.openRestartResult?()
+            }
+            completionHandler()
+            return
+        }
+        if let conversation = userInfo[AgentNotificationKey.conversation] as? String {
+            Task { @MainActor [weak self] in
+                NSApp.activate(ignoringOtherApps: true)
+                self?.openConversation?(conversation)
             }
             completionHandler()
             return

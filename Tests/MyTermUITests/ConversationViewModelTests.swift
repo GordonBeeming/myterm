@@ -206,6 +206,25 @@ final class ConversationViewModelTests: XCTestCase {
         }
     }
 
+    func testAGivenUpConversationSaysSoInTheStateLineAndLists() async throws {
+        let gaveUp = ConversationState(kind: .waiting, waitingFor: .message,
+                                       headline: ConversationState.couldNotResumeHeadline)
+        XCTAssertEqual(ConversationWording.stateDetail(gaveUp), "The agent could not be resumed")
+        XCTAssertEqual(ConversationWording.stateDescription(gaveUp),
+                       "Waiting for you · The agent could not be resumed")
+        var summary = ConversationSummary(id: "c", title: "Fix input", agent: .claude, baseFolder: "/tmp",
+                                          folder: "/tmp", updatedAt: "")
+        summary.state = gaveUp
+        XCTAssertEqual(ConversationListRow.accessibilityLabel(summary),
+                       "Fix input, Waiting for you · The agent could not be resumed, Claude")
+
+        let (model, transport) = try await make()
+        try await transport.append(.stateChanged(gaveUp))
+        try await until { model.state.couldNotResume }
+        XCTAssertEqual(model.stateLine, .state(gaveUp))
+        XCTAssertEqual(model.stateLineText, "Waiting for you · The agent could not be resumed")
+    }
+
     func testOnlyABlockedAgentIsShownAsWaitingForThePerson() {
         for waitingFor in [ConversationWaitingFor.permission, .question, .review, .other("signature")] {
             let state = ConversationState(kind: .waiting, waitingFor: waitingFor)
@@ -362,37 +381,6 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(opened.map(\.0.scheme), ["mailto"])
     }
 
-    func testAWorkingAgentThatGoesQuietSaysForHowLong() async throws {
-        let (model, transport) = try await make()
-        XCTAssertNil(model.quietMinutes(at: Date() + 3600), "it is not working")
-
-        try await transport.append(.stateChanged(.init(kind: .working, headline: "Run tests")))
-        try await until { model.isWorking }
-        model.noteWorking()
-        XCTAssertNil(model.quietMinutes(at: Date() + 590))
-        XCTAssertEqual(model.quietMinutes(at: Date() + 725), 12)
-
-        await transport.disconnect()
-        try await until { !model.isConnected }
-        XCTAssertNil(model.quietMinutes(at: Date() + 3600), "the lost connection is what matters")
-    }
-
-    func testBackgroundWorkAlreadyRunningWhenOpenedIsTimedFromThen() async throws {
-        var events = try fixture()
-        let task = ConversationBackgroundTask(id: "b", kind: .command, title: "Run the suite")
-        events.append(ConversationSequencedEvent(
-            seq: try XCTUnwrap(events.last).seq + 1,
-            event: .stateChanged(.init(kind: .waiting, waitingFor: .message, background: [task]))))
-        let session = ConversationSession(transport: ScriptedConversationTransport(events: events),
-                                          client: .init(name: "Test Mac", kind: .mac))
-        let model = ConversationViewModel(session: session, conversationID: "conv-1", baseFolder: "/tmp/projects",
-                                          serverName: "Studio", openURL: { _, _ in }, pickFolderElsewhere: { nil })
-        await model.activate()
-        try await until { model.isLive }
-        XCTAssertNil(model.quietMinutes(at: Date() + 590))
-        XCTAssertEqual(model.quietMinutes(at: Date() + 725), 12)
-    }
-
     func testAStateTheServerCouldNotSaveIsStillShown() async throws {
         let (model, transport) = try await make()
         try await transport.append(.stateChanged(.init(kind: .working)))
@@ -427,6 +415,22 @@ final class ConversationViewModelTests: XCTestCase {
         await transport.disconnect()
         try await until { !finished.isConnected }
         guard case .connection = finished.stateLine else { return XCTFail("a lost connection is worth saying") }
+    }
+
+    func testMyTermsMessageIsANoteAndNotAPersonsMessage() async throws {
+        let (model, transport) = try await make(upTo: 1)
+        let author = ConversationAuthor(clientId: "myterm-server", name: "MyTerm", kind: .server)
+        try await transport.append(.userMessage(.init(
+            message: "s1", text: "The agent was cut off.", author: author, delivery: .delivered)))
+        try await until { !model.entries.isEmpty }
+        guard case .userMessage(let note) = try XCTUnwrap(model.transcript.last) else { return XCTFail("no note") }
+        XCTAssertTrue(note.isFromMyTerm)
+        XCTAssertEqual(ConversationWording.myTermNoteTitle(note.delivery), "MyTerm resumed this session")
+        XCTAssertNotEqual(ConversationWording.myTermNoteTitle(.undelivered), "MyTerm resumed this session")
+        XCTAssertFalse(model.offersSteer(from: note))
+        XCTAssertFalse(model.openNotes.contains("s1"))
+        model.toggleNote("s1")
+        XCTAssertTrue(model.openNotes.contains("s1"))
     }
 
     func testAListRowSaysTheStateItsGlyphShows() {
@@ -1923,20 +1927,20 @@ final class ConversationViewModelTests: XCTestCase {
         }.first
     }
 
-    private func label(_ id: String, in model: ConversationViewModel) -> String? {
-        message(id, in: model).flatMap { model.steerLabel(for: $0) }
+    private func offersSteer(_ id: String, in model: ConversationViewModel) -> Bool {
+        message(id, in: model).map { model.offersSteer(from: $0) } ?? false
     }
 
     func testOnlyTheLastQueuedMessageSteersAndItTakesTheWholeQueue() async throws {
         let (model, transport) = try await make()
         try await queue("q1", in: transport)
         try await until { message("q1", in: model) != nil }
-        XCTAssertEqual(label("q1", in: model), "Steer now")
+        XCTAssertTrue(offersSteer("q1", in: model))
         try await queue("q2", "q3", in: transport)
         try await until { message("q3", in: model) != nil }
-        XCTAssertNil(label("q1", in: model))
-        XCTAssertNil(label("q2", in: model))
-        XCTAssertEqual(label("q3", in: model), "Steer all 3 now")
+        XCTAssertFalse(offersSteer("q1", in: model))
+        XCTAssertFalse(offersSteer("q2", in: model))
+        XCTAssertTrue(offersSteer("q3", in: model))
 
         await model.steerQueue()
         let frames = await transport.requests(of: .steer)
@@ -1946,7 +1950,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         for id in ["q1", "q2", "q3"] { try await transport.append(.messageDelivery(message: id, delivery: .steering)) }
         try await until { message("q3", in: model)?.delivery == .steering }
-        XCTAssertNil(label("q3", in: model))
+        XCTAssertFalse(offersSteer("q3", in: model))
         XCTAssertNotNil(ConversationWording.deliveryLabel(.steering))
     }
 
@@ -1993,7 +1997,7 @@ final class ConversationViewModelTests: XCTestCase {
         try await queue("q1", in: transport)
         try await until { message("q1", in: model) != nil }
         XCTAssertFalse(model.canSteer)
-        XCTAssertNil(label("q1", in: model))
+        XCTAssertFalse(offersSteer("q1", in: model))
         await model.steerQueue()
         model.draft = "now"
         await model.send(steer: true)

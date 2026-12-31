@@ -808,6 +808,144 @@ fn conversation_claude_live_background_command_is_shown_until_it_ends() {
     server.join().unwrap();
 }
 
+/// The programs this process started, which for a test with one conversation is its agent.
+fn children() -> Vec<i32> {
+    let parent = std::process::id().to_string();
+    let listed = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-P", &parent, "-f", "claude"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(|pid| pid.parse().unwrap())
+        .collect()
+}
+
+#[test]
+#[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
+fn conversation_claude_live_killed_agent_is_resumed_and_finishes() {
+    if std::env::var("MYTERM_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let root = tempfile::Builder::new().prefix("live").tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut config = Config::new(
+        root.path().join("state"),
+        myterm_server::conversation::environment::login_shell(),
+    );
+    // This process is the server too, which would otherwise make its own client a frontend.
+    config.is_frontend = Box::new(|_| false);
+    let host = Host::new(config).unwrap();
+    let socket = root.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        serve(
+            host,
+            listener,
+            |_| Ok(()),
+            || stopping.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut events = Vec::new();
+    request(
+        &mut stream,
+        kind::HELLO,
+        json!({"protocol": 1, "client": {"name": "live", "kind": "test"}}),
+        "1",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "1"
+    });
+    let folder = project.to_string_lossy();
+    request(
+        &mut stream,
+        kind::CREATE,
+        json!({"agent": "claude", "baseFolder": folder, "folder": folder, "model": "haiku",
+               "permissions": "skip"}),
+        "2",
+    );
+    let created = until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "2"
+    });
+    let conversation = created["result"]["summary"]["id"].clone();
+    request(
+        &mut stream,
+        kind::SUBSCRIBE,
+        json!({"conversation": conversation, "after": 0}),
+        "3",
+    );
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "3"
+    });
+    let task = json!({
+        "conversation": conversation,
+        "text": "Run `echo one > one.txt`. Then, as a separate command in the foreground, run \
+                 `sleep 15`. Then, as a third command, run `echo two > two.txt`. Then say done.",
+    });
+    request(&mut stream, kind::SEND, task, "task");
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "task"
+    });
+    until(&mut stream, &mut events, |kind, body| {
+        kind == kind::EVENT
+            && body["event"]["type"] == "item.started"
+            && body["event"]["headline"]
+                .as_str()
+                .is_some_and(|headline| headline.contains("sleep"))
+    });
+    let queued = json!({
+        "conversation": conversation,
+        "text": "Now run `echo three > three.txt`.",
+    });
+    request(&mut stream, kind::SEND, queued, "queued");
+    until(&mut stream, &mut events, |_, body: &Value| {
+        body["id"] == "queued"
+    });
+    let agents = children();
+    assert!(!agents.is_empty(), "no agent was found to kill");
+    for agent in agents {
+        // SAFETY: a signal to a process this test started.
+        assert_eq!(unsafe { libc::kill(agent, libc::SIGKILL) }, 0);
+    }
+    // The turn cut off, the resumed one, then the queued message's.
+    for _ in 0..3 {
+        until(&mut stream, &mut events, |kind, body| {
+            kind == kind::EVENT && body["event"]["type"] == "turn.completed"
+        });
+    }
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    let of = |name: &str| {
+        events
+            .iter()
+            .filter(|event| event["type"] == name)
+            .collect::<Vec<_>>()
+    };
+    let statuses: Vec<_> = of("turn.completed")
+        .iter()
+        .map(|turn| turn["status"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(statuses, ["failed", "completed", "completed"]);
+    let from_myterm = of("message.user")
+        .iter()
+        .filter(|message| message["author"]["kind"] == "server")
+        .count();
+    assert_eq!(from_myterm, 1);
+    assert_eq!(of("agent.session").len(), 1, "it must be the same session");
+    for file in ["one.txt", "two.txt", "three.txt"] {
+        assert!(project.join(file).is_file(), "{file} was never written");
+    }
+}
+
 #[test]
 #[ignore = "runs a real Claude turn; set MYTERM_LIVE_AGENT=1"]
 fn conversation_claude_live_queue_is_steered_into_the_running_turn() {

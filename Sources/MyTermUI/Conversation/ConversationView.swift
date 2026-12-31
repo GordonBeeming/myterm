@@ -76,7 +76,8 @@ public struct ConversationView: View {
         switch model.stateLine {
         case .connection(let text): text
         case .state(let state): ConversationWording.stateDescription(.init(
-            kind: state.kind, waitingFor: state.waitingFor, background: state.background))
+            kind: state.kind, waitingFor: state.waitingFor,
+            headline: state.couldNotResume ? state.headline : nil, background: state.background))
         case nil: nil
         }
     }
@@ -204,7 +205,6 @@ struct ConversationStateLineView: View {
             words
             // Outside the words, whose spoken label stands for everything inside them.
             timer
-            quiet
             if !model.state.background.isEmpty { ConversationBackgroundButton(tasks: model.state.background) }
             if isExpanded { Spacer(minLength: 0) }
         }
@@ -233,20 +233,6 @@ struct ConversationStateLineView: View {
                 .foregroundStyle(Theme.textTertiary)
                 .lineLimit(1)
                 .fixedSize()
-        }
-    }
-
-    /// A running clock alone looks the same whether the agent is busy or gone.
-    private var quiet: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            if let minutes = model.quietMinutes(at: context.date) {
-                Text(ConversationWording.quiet(minutes: minutes))
-                    .conversationFont(ConversationMetrics.small)
-                    .foregroundStyle(Theme.accent)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .help(ConversationWording.quietHelp)
-            }
         }
     }
 

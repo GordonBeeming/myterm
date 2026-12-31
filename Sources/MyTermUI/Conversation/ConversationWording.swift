@@ -19,6 +19,8 @@ public enum ConversationWording {
     /// unless the agent has work running in the background.
     public static func shownKind(_ state: ConversationState) -> ConversationStateKind {
         if state.worksInBackground { return .working }
+        // Nothing carries on until the person writes, so it is not idle.
+        if state.couldNotResume { return .waiting }
         return state.kind == .waiting && !state.needsPerson ? .idle : state.kind
     }
 
@@ -37,6 +39,7 @@ public enum ConversationWording {
         case .working:
             return state.worksInBackground ? backgroundCount(state.background) : state.headline
         case .waiting:
+            if state.couldNotResume { return state.headline }
             guard let waitingFor = state.waitingFor else { return nil }
             return switch waitingFor {
             case .permission: "a permission"
@@ -55,14 +58,14 @@ public enum ConversationWording {
         [stateTitle(state), stateDetail(state)].compactMap { $0 }.joined(separator: " · ")
     }
 
-    public static func quiet(minutes: Int) -> String {
-        "No activity for \(minutes) min"
+    /// The one line MyTerm's own message is folded into.
+    public static func myTermNoteTitle(_ delivery: ConversationDelivery) -> String {
+        switch delivery {
+        case .undelivered: "MyTerm tried to resume this session. Not delivered."
+        case .uncertain: "MyTerm tried to resume this session. It may not have arrived."
+        default: "MyTerm resumed this session"
+        }
     }
-
-    public static let quietHelp = """
-        The agent has sent nothing for this long. A long command can be the reason. \
-        If it seems stuck, stop it and send a message.
-        """
 
     public static func backgroundCount(_ tasks: [ConversationBackgroundTask]) -> String {
         "\(tasks.count) in background"

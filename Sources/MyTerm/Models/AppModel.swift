@@ -164,6 +164,8 @@ final class AppModel {
     let isApplicationActive: @MainActor () -> Bool
     @ObservationIgnored private let makeAgentNotificationPoster: @MainActor () -> any AgentNotificationPosting
     @ObservationIgnored private var createdAgentNotificationPoster: (any AgentNotificationPosting)?
+    /// Whether each conversation had been given up on when last seen.
+    @ObservationIgnored var conversationResumeFailures: [String: Bool] = [:]
 
     /// Built the first time something needs it. Opening Notification Centre is a side effect worth
     /// avoiding in a process that never posts anything, a test run above all.
@@ -174,6 +176,9 @@ final class AppModel {
             self?.revealTab(tabID, in: workspaceID)
         }
         poster.openRestartResult = { [weak self] in self?.presentRestartResult() }
+        poster.openConversation = { [weak self] id in
+            Task { await self?.openNotifiedConversation(id) }
+        }
         createdAgentNotificationPoster = poster
         return poster
     }
