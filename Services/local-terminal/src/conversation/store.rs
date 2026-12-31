@@ -68,11 +68,14 @@ pub struct Resume {
     pub lost: String,
     /// A person asked the running turn to stop, so its end is not to be undone.
     pub stopped: bool,
+    /// The agent itself ended its last turn as failed, so background work left over from it is
+    /// not worth repeating.
+    pub failed: bool,
 }
 
 impl Resume {
     fn forgettable(&self) -> bool {
-        self.attempts == 0 && self.due_ms.is_none() && !self.stopped
+        self.attempts == 0 && self.due_ms.is_none() && !self.stopped && !self.failed
     }
 }
 
@@ -143,7 +146,7 @@ impl Store {
                      PRIMARY KEY (conversation, kind, id));
                  CREATE TABLE IF NOT EXISTS resumes (
                      conversation TEXT PRIMARY KEY, attempts INTEGER NOT NULL, due_ms INTEGER,
-                     lost TEXT NOT NULL, stopped INTEGER NOT NULL);
+                     lost TEXT NOT NULL, stopped INTEGER NOT NULL, failed INTEGER NOT NULL);
                  CREATE INDEX IF NOT EXISTS queued_messages
                      ON messages (conversation, delivery, position);",
             )
@@ -492,7 +495,7 @@ impl Store {
     pub fn resume(&self, conversation: &str) -> Result<Resume, Failure> {
         self.connection
             .query_row(
-                "SELECT attempts, due_ms, lost, stopped FROM resumes WHERE conversation = ?1",
+                "SELECT attempts, due_ms, lost, stopped, failed FROM resumes WHERE conversation = ?1",
                 [conversation],
                 |row| {
                     Ok(Resume {
@@ -500,6 +503,7 @@ impl Store {
                         due_ms: row.get::<_, Option<i64>>(1)?.map(i64::unsigned_abs),
                         lost: row.get(2)?,
                         stopped: row.get(3)?,
+                        failed: row.get(4)?,
                     })
                 },
             )
@@ -520,9 +524,16 @@ impl Store {
                 .due_ms
                 .map(|due| i64::try_from(due).unwrap_or(i64::MAX));
             self.connection.execute(
-                "INSERT OR REPLACE INTO resumes (conversation, attempts, due_ms, lost, stopped)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![conversation, resume.attempts, due, resume.lost, resume.stopped],
+                "INSERT OR REPLACE INTO resumes (conversation, attempts, due_ms, lost, stopped, failed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    conversation,
+                    resume.attempts,
+                    due,
+                    resume.lost,
+                    resume.stopped,
+                    resume.failed
+                ],
             )
         };
         written.map(|_| ()).map_err(failed)

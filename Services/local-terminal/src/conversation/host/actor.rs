@@ -222,8 +222,6 @@ pub struct Running {
     given_up: bool,
     /// The resume that is due is waiting for disk space.
     resume_held: bool,
-    /// The agent itself ended its last turn as failed.
-    turn_failed: bool,
 }
 
 /// Below this a build or a large download can use up what is left.
@@ -271,7 +269,6 @@ impl Running {
             resume: Resume::default(),
             given_up,
             resume_held: false,
-            turn_failed: false,
         }
     }
 
@@ -304,7 +301,8 @@ impl Running {
                 Some(Command::Stop) => {
                     // Cut off by the server leaving: remembered while the background work is
                     // still known.
-                    if self.turn.is_some() || self.awaiting_turn || !self.background.is_empty() {
+                    let working = self.turn.is_some() || self.awaiting_turn;
+                    if working || (!self.background.is_empty() && !self.resume.failed) {
                         self.owe_resume(&lost_work(&self.background));
                     }
                     break;
@@ -346,14 +344,7 @@ impl Running {
             return Wake::After(at.saturating_duration_since(Instant::now()));
         }
         if let Some(due) = self.resume_due() {
-            let wait = Duration::from_millis(due.saturating_sub(recovery::now_ms()));
-            // A clock set back must not put a resume off for longer than it was ever to wait.
-            let longest = self.host.config.resume_delays.iter().max();
-            let longest = longest
-                .copied()
-                .unwrap_or_default()
-                .max(self.host.config.space_interval);
-            return Wake::After(wait.min(longest));
+            return Wake::After(self.wait_until(due));
         }
         if !self.is_idle() || (self.may_queue && self.spoken && !self.record.summary.archived) {
             return Wake::Command;
@@ -570,6 +561,20 @@ impl Running {
         self.resume.due_ms.filter(|_| idle)
     }
 
+    /// How long until a resume due at `due`. One further off than any wait there is means the
+    /// clock was set back, and it is due now.
+    fn wait_until(&self, due: u64) -> Duration {
+        let config = &self.host.config;
+        let longest = config.resume_delays.iter().max().copied();
+        let longest = longest.unwrap_or_default().max(config.space_interval);
+        let wait = Duration::from_millis(due.saturating_sub(recovery::now_ms()));
+        if wait > longest {
+            Duration::ZERO
+        } else {
+            wait
+        }
+    }
+
     fn tries_used(&self) -> bool {
         self.resume.attempts as usize >= self.host.config.resume_delays.len()
     }
@@ -613,7 +618,7 @@ impl Running {
         if status == TurnStatus::Completed {
             resume = Resume::default();
         }
-        self.turn_failed = status == TurnStatus::Failed;
+        resume.failed = status == TurnStatus::Failed;
         self.set_resume(resume);
     }
 
@@ -630,7 +635,7 @@ impl Running {
         if self
             .resume
             .due_ms
-            .is_some_and(|due| due > recovery::now_ms())
+            .is_some_and(|due| !self.wait_until(due).is_zero())
         {
             return;
         }
@@ -1714,7 +1719,11 @@ impl Running {
     fn begin_turn(&mut self) -> String {
         self.awaiting_turn = false;
         self.late_answer = None;
-        self.turn_failed = false;
+        if self.resume.failed {
+            let mut resume = self.resume.clone();
+            resume.failed = false;
+            self.set_resume(resume);
+        }
         self.given_up = false;
         if let Some(turn) = &self.turn {
             return turn.id.clone();
@@ -1832,16 +1841,17 @@ impl Running {
                         code: None,
                     });
                     // Background work left by a turn the agent failed is not worth repeating.
-                    if working || !self.turn_failed {
+                    if working || !self.resume.failed {
                         self.owe_resume(&lost);
                     }
                 }
                 if working {
                     self.finish_turn(TurnStatus::Failed);
                 }
-                // A stop asked of this turn ends with it.
+                // What was known of its last turn ends with the agent.
                 let mut resume = self.resume.clone();
                 resume.stopped = false;
+                resume.failed = false;
                 self.set_resume(resume);
                 self.end_agent();
             }

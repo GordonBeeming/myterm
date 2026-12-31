@@ -28,7 +28,7 @@ The limits:
 
 After giving up, the conversation's saved state says "The agent could not be resumed", so lists show it and a restart keeps it. A person's message or archiving clears it. A person's stop doesn't set it.
 
-What is owed is kept in its own table, `resumes`, one row for each affected conversation. It holds the number of tries, when the next is due, the lost background work and whether a person's stop is under way. The row is removed when a turn completes or the conversation is archived. Taking the due time off the row and queueing MyTerm's message happen in one transaction, so a crash on either side leaves one message.
+What is owed is kept in its own table, `resumes`, one row for each affected conversation. It holds the number of tries, when the next is due, the lost background work, whether a person's stop is under way and whether the agent ended its last turn as failed. The row is removed when a turn completes or the conversation is archived. Taking the due time off the row and queueing MyTerm's message happen in one transaction, so a crash on either side leaves one message.
 
 This covers agents that died. An agent that is alive but has gone silent is not covered yet.
 

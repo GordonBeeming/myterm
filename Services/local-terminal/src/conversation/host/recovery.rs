@@ -85,6 +85,7 @@ pub fn next_try(resume: &Resume, delays: &[Duration], lost: &str) -> Resume {
             lost.to_owned()
         },
         stopped: false,
+        failed: false,
     }
 }
 
@@ -158,6 +159,7 @@ pub fn close(
             _ => prompts.push(open),
         }
     }
+    let mut resume = store.resume(&id)?;
     // What the log says is open counts, whatever the saved summary last managed to say. A
     // question on its own does not: the agent was not waiting for it.
     let working = !turns.is_empty()
@@ -168,10 +170,12 @@ pub fn close(
             state.waiting_for,
             Some(WaitingFor::Permission | WaitingFor::Question)
         );
+    // Background work left by a turn the agent ended as failed is not worth repeating.
+    let cut_off =
+        working && (!turns.is_empty() || state.kind == StateKind::Working || !resume.failed);
     let interrupted = failed || working || state.waiting_for == Some(WaitingFor::Review);
     let lost = lost_work(&state.background);
 
-    let mut resume = store.resume(&id)?;
     let eligible = eligible(&record, &resume);
     let queued = store.messages(&id, Delivery::Queued)?;
     // MyTerm's own message still to be sent is the resume, already counted.
@@ -196,7 +200,7 @@ pub fn close(
     if eligible && !failed && nothing_open && (pending || unsent) {
         return Ok(Closed { record, events });
     }
-    let owed = eligible && (pending || working || unsent);
+    let owed = eligible && (pending || cut_off || unsent);
     let mut give_up = false;
     if owed {
         // A thread that failed with a resume already owed has used that try.

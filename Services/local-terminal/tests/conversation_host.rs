@@ -4769,6 +4769,36 @@ fn a_turn_the_agent_ended_as_failed_is_not_resumed() {
 }
 
 #[test]
+fn a_restart_does_not_resume_background_work_of_a_failed_turn() {
+    let mut cut = Cut::new(SOON);
+    cut.frail.say(background(&["suite"]));
+    cut.frail.done(TurnStatus::Failed);
+    cut.client.until(&mut cut.log, your_move);
+    assert!(cut.row().failed);
+    cut.server.halt();
+    assert_eq!(cut.row().due_ms, None);
+    cut.restart(SOON);
+    cut.frail.heard_only(1);
+    assert_eq!(cut.row(), Default::default());
+    cut.send("again");
+    cut.frail.heard(2);
+    cut.die();
+    assert!(cut.frail.heard(3)[2].contains("resumed this session"));
+}
+
+#[test]
+fn a_clock_set_back_does_not_put_a_resume_off() {
+    let mut cut = Cut::new(NEVER);
+    cut.die();
+    cut.resuming();
+    cut.server.halt();
+    // Due far beyond any delay, as it is once the clock has gone back.
+    cut.sql("UPDATE resumes SET due_ms = due_ms + 864000000000");
+    cut.restart(NEVER);
+    cut.frail.heard_only(2);
+}
+
+#[test]
 fn a_full_disk_holds_the_resume_without_using_a_try() {
     let free = Arc::new(Mutex::new(u64::MAX));
     let shown = Arc::clone(&free);
