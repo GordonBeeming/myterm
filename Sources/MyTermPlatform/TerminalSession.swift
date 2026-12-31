@@ -56,10 +56,14 @@ public protocol TerminalProcessSession: AnyObject {
     /// `rearmID` names the agent run the command belongs to. A run that already finished is not
     /// started again by a repeat of its own ID, and a new ID is a new decision.
     func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?)
+    /// Runs the saved restore command again in a shell that is waiting at its prompt. False when
+    /// the terminal cannot take it, in which case nothing is sent.
+    func retryRestoreCommand(_ command: String, directory: URL, rearmID: String) -> Bool
 }
 
 public extension TerminalProcessSession {
     func setRestoreCommand(_ command: String?, directory: URL?, rearmID: String?) {}
+    func retryRestoreCommand(_ command: String, directory: URL, rearmID: String) -> Bool { false }
 
     func setRestoreCommand(_ command: String?, directory: URL?) {
         setRestoreCommand(command, directory: directory, rearmID: nil)

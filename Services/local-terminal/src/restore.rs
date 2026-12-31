@@ -384,7 +384,7 @@ impl RestoreStore {
         for id in ids {
             if let Err(error) = fs::remove_file(directory.join(hex::encode(id))) {
                 if error.kind() != io::ErrorKind::NotFound {
-                    eprintln!("Could not remove a closed-pane marker: {error}");
+                    log_error!("Could not remove a closed-pane marker: {error}");
                 }
             }
         }
@@ -517,7 +517,7 @@ impl ScriptFiles {
         for path in [&self.script, &self.command, &self.status, &self.pid] {
             if let Err(error) = fs::remove_file(path) {
                 if error.kind() != io::ErrorKind::NotFound {
-                    eprintln!("Could not remove a terminal restore launcher: {error}");
+                    log_error!("Could not remove a terminal restore launcher: {error}");
                 }
             }
         }
@@ -542,6 +542,61 @@ impl ScriptFiles {
     }
 }
 
+/// Where a resume stands, as reported to a client watching a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeState {
+    Waiting,
+    Resuming,
+    WaitingForNetwork,
+    /// The agent reported through its hook, or its launcher outlived the early failure window.
+    Back,
+    Failed(ResumeFailure),
+}
+
+impl ResumeState {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Resuming => "resuming",
+            Self::WaitingForNetwork => "waitingForNetwork",
+            Self::Back => "back",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeFailure {
+    NoPrompt,
+    NoShellIntegration,
+    PaneBusy,
+    FolderMissing,
+    WrongFolder,
+    NetworkTimeout,
+    LaunchFailed,
+    AgentFailed,
+    Cancelled,
+    /// A clean exit before the agent ever counted as back.
+    Ended,
+}
+
+impl ResumeFailure {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::NoPrompt => "noPrompt",
+            Self::NoShellIntegration => "noShellIntegration",
+            Self::PaneBusy => "paneBusy",
+            Self::FolderMissing => "folderMissing",
+            Self::WrongFolder => "wrongFolder",
+            Self::NetworkTimeout => "networkTimeout",
+            Self::LaunchFailed => "launchFailed",
+            Self::AgentFailed => "agentFailed",
+            Self::Cancelled => "cancelled",
+            Self::Ended => "ended",
+        }
+    }
+}
+
 /// One restored shell's resume command. It is held for a verified prompt, the right folder and
 /// the network, run once through a launcher that reports its exit status out of band, and retried
 /// while it keeps failing early. It lives with the shell, so no client has to be attached.
@@ -561,6 +616,7 @@ pub(crate) struct RestoreRun {
     /// Set when the shell's startup integration is known to be absent, so no prompt will ever be
     /// announced and waiting would only delay the explanation.
     missing_integration: Option<String>,
+    state: ResumeState,
 }
 
 impl RestoreRun {
@@ -578,7 +634,28 @@ impl RestoreRun {
             offline_notice_sent: false,
             injection_cancelled: false,
             missing_integration: None,
+            state: ResumeState::Waiting,
         }
+    }
+
+    pub(crate) fn state(&self) -> ResumeState {
+        self.state
+    }
+
+    /// The agent's hook reported in this pane. Before the launcher is typed, or between attempts,
+    /// a report cannot be from the resume, so only a running or already failed run is changed.
+    pub(crate) fn agent_reported(&mut self) {
+        match (&self.phase, self.state) {
+            (Phase::Running { .. }, _) | (Phase::Finished, ResumeState::Failed(_)) => {
+                self.state = ResumeState::Back;
+            }
+            _ => {}
+        }
+    }
+
+    fn fail(&mut self, reason: ResumeFailure) {
+        self.phase = Phase::Finished;
+        self.state = ResumeState::Failed(reason);
     }
 
     pub(crate) fn with_rearm(mut self, rearm: Option<String>) -> Self {
@@ -617,8 +694,15 @@ impl RestoreRun {
     /// outcome is still worth recording, so it is left alone.
     pub(crate) fn cancel_injection(&mut self) {
         self.injection_cancelled = true;
-        if !matches!(self.phase, Phase::Running { .. }) {
-            self.phase = Phase::Finished;
+        if matches!(
+            self.phase,
+            Phase::AwaitingPrompt | Phase::Ready | Phase::Backoff { .. }
+        ) {
+            if matches!(self.state, ResumeState::Back | ResumeState::Failed(_)) {
+                self.phase = Phase::Finished;
+            } else {
+                self.fail(ResumeFailure::Cancelled);
+            }
         }
     }
 
@@ -631,7 +715,7 @@ impl RestoreRun {
                         "{reason}, so the saved command was not run. Run it when ready: {}",
                         self.command
                     );
-                    self.phase = Phase::Finished;
+                    self.fail(ResumeFailure::NoShellIntegration);
                     return vec![Effect::Notice(notice)];
                 }
                 if shell.prompt_ready {
@@ -639,7 +723,7 @@ impl RestoreRun {
                     return self.advance(shell, timing);
                 }
                 if now.duration_since(self.created) >= timing.prompt_wait {
-                    self.phase = Phase::Finished;
+                    self.fail(ResumeFailure::NoPrompt);
                     return vec![Effect::Notice(format!(
                         "this shell did not report a prompt, so the saved command was not run. Run it when ready: {}",
                         self.command
@@ -664,10 +748,11 @@ impl RestoreRun {
                 if let Some(status) = files.read_status() {
                     let elapsed = ran_for(files);
                     files.remove();
-                    return self.finish_attempt(status, elapsed, timing);
+                    return self.finish_attempt(status, elapsed, true, timing);
                 }
                 // A launcher that died, or never started, would otherwise be waited for forever.
-                let lost = match files.launcher_alive() {
+                let alive = files.launcher_alive();
+                let lost = match alive {
                     Some(alive) => !alive,
                     None => started.elapsed() >= timing.launch_wait,
                 };
@@ -676,7 +761,10 @@ impl RestoreRun {
                     let status = files.read_status().unwrap_or(255);
                     let elapsed = ran_for(files);
                     files.remove();
-                    return self.finish_attempt(status, elapsed, timing);
+                    return self.finish_attempt(status, elapsed, alive.is_some(), timing);
+                }
+                if alive == Some(true) && started.elapsed() >= timing.early_failure_window {
+                    self.state = ResumeState::Back;
                 }
                 if let Phase::Running { next_check, .. } = &mut self.phase {
                     *next_check = now + timing.launcher_poll;
@@ -691,10 +779,17 @@ impl RestoreRun {
         &mut self,
         status: i32,
         elapsed: Duration,
+        launched: bool,
         timing: &RestoreTiming,
     ) -> Vec<Effect> {
+        let outlasted = launched && elapsed >= timing.early_failure_window;
         if status == 0 {
             self.phase = Phase::Finished;
+            self.state = if outlasted || self.state == ResumeState::Back {
+                ResumeState::Back
+            } else {
+                ResumeState::Failed(ResumeFailure::Ended)
+            };
             return vec![Effect::Completed {
                 command: self.command.clone(),
                 rearm: self.rearm.clone(),
@@ -703,6 +798,15 @@ impl RestoreRun {
         // Someone interrupting the agent is not a failure to retry.
         if elapsed >= timing.early_failure_window || self.injection_cancelled {
             self.phase = Phase::Finished;
+            if outlasted {
+                self.state = ResumeState::Back;
+            } else if self.state != ResumeState::Back {
+                self.state = ResumeState::Failed(if self.injection_cancelled {
+                    ResumeFailure::Cancelled
+                } else {
+                    ResumeFailure::LaunchFailed
+                });
+            }
             return Vec::new();
         }
         match timing.backoff.get(self.retries) {
@@ -711,10 +815,16 @@ impl RestoreRun {
                     until: Instant::now() + *delay,
                 };
                 self.retries += 1;
+                // An agent that reported and then died early is not back while it is retried.
+                self.state = ResumeState::Resuming;
                 Vec::new()
             }
             None => {
-                self.phase = Phase::Finished;
+                self.fail(if launched {
+                    ResumeFailure::AgentFailed
+                } else {
+                    ResumeFailure::LaunchFailed
+                });
                 vec![Effect::Notice(
                     "the agent could not be resumed automatically. The shell is ready.".to_owned(),
                 )]
@@ -729,7 +839,7 @@ impl RestoreRun {
             // go to the wrong place.
             let since = *self.busy_since.get_or_insert(now);
             if now.duration_since(since) >= timing.prompt_wait {
-                self.phase = Phase::Finished;
+                self.fail(ResumeFailure::PaneBusy);
                 return vec![Effect::Notice(
                     "the pane is busy, so the saved command was not run.".to_owned(),
                 )];
@@ -738,18 +848,18 @@ impl RestoreRun {
         }
         self.busy_since = None;
         let mut physical = None;
-        if let Some(expected) = &self.expected_directory {
+        if let Some(expected) = self.expected_directory.clone() {
             // Resolved once. The shell's folder is compared with this, and the launcher is given
             // this, so a link retargeted in between cannot make the two disagree.
             let Ok(resolved) = expected.canonicalize() else {
-                self.phase = Phase::Finished;
+                self.fail(ResumeFailure::FolderMissing);
                 return vec![Effect::Notice(format!(
                     "{} cannot be resolved, so the saved command was not run.",
                     expected.display()
                 ))];
             };
             if !same_directory(&resolved, process_directory(shell.pid).as_deref()) {
-                self.phase = Phase::Finished;
+                self.fail(ResumeFailure::WrongFolder);
                 return vec![Effect::Notice(format!(
                     "the shell is not in {}, so the saved command was not run.",
                     expected.display()
@@ -760,8 +870,9 @@ impl RestoreRun {
         if !shell.network {
             let since = *self.waiting_for_network_since.get_or_insert(now);
             let waited = now.duration_since(since);
+            self.state = ResumeState::WaitingForNetwork;
             if waited >= timing.network_expiry {
-                self.phase = Phase::Finished;
+                self.fail(ResumeFailure::NetworkTimeout);
                 return vec![Effect::Notice(
                     "the network did not return, so the saved command was not run.".to_owned(),
                 )];
@@ -775,8 +886,9 @@ impl RestoreRun {
             return Vec::new();
         }
         self.waiting_for_network_since = None;
+        self.state = ResumeState::Waiting;
         let Some(directory) = shell.scripts else {
-            self.phase = Phase::Finished;
+            self.fail(ResumeFailure::LaunchFailed);
             return vec![Effect::Notice(
                 "no safe place to start the saved command, so it was not run.".to_owned(),
             )];
@@ -793,11 +905,12 @@ impl RestoreRun {
                     files,
                     next_check: now + timing.launcher_poll,
                 };
+                self.state = ResumeState::Resuming;
                 vec![Effect::Type(line)]
             }
             Err(error) => {
-                eprintln!("Could not prepare the terminal restore launcher: {error}");
-                self.phase = Phase::Finished;
+                log_error!("Could not prepare the terminal restore launcher: {error}");
+                self.fail(ResumeFailure::LaunchFailed);
                 vec![Effect::Notice(
                     "the saved command could not be prepared, so it was not run.".to_owned(),
                 )]
@@ -950,7 +1063,7 @@ pub(crate) fn remove_stale_launchers(directory: &Path) {
         let name = entry.file_name();
         if name.to_string_lossy().starts_with("run-") {
             if let Err(error) = fs::remove_file(entry.path()) {
-                eprintln!("Could not remove a stale terminal restore launcher: {error}");
+                log_error!("Could not remove a stale terminal restore launcher: {error}");
             }
         }
     }

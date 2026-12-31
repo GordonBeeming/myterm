@@ -60,7 +60,7 @@ final class AppModel {
     let browserSettings: BrowserSettingsStore
     let companionStorageNamespace: String
 
-    private let terminalEngine: (any TerminalEngine)?
+    let terminalEngine: (any TerminalEngine)?
 
     /// Answers for the server that launches shells, or nil when this build has no such server.
     var serverPermissionProbe: (any ServerPermissionProbing)? {
@@ -129,6 +129,11 @@ final class AppModel {
     var agentActivityFiledByStatus: Set<TabID> = []
     /// When each tab's agent last changed state. Runtime only.
     var agentLastChangeDates: [TabID: Date] = [:]
+    /// When each tab's agent last spoke through a hook. Reports replayed from a saved screen do not
+    /// count, so a restart can tell an agent that came back from one that was only here before.
+    @ObservationIgnored var agentHookReportDates: [TabID: Date] = [:]
+    /// Overrides whether the restart window is on screen, for tests.
+    @ObservationIgnored var isRestartWindowVisible: (@MainActor () -> Bool)?
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
     /// Runtime only: it says what is running now, which is the one thing a saved handle cannot say.
     var liveAgentTabs: [TabID: String] = [:]
@@ -166,6 +171,7 @@ final class AppModel {
         poster.openTab = { [weak self] workspaceID, tabID in
             self?.revealTab(tabID, in: workspaceID)
         }
+        poster.openRestartResult = { [weak self] in self?.presentRestartResult() }
         createdAgentNotificationPoster = poster
         return poster
     }
@@ -865,6 +871,11 @@ final class AppModel {
                 await updates.check()
                 return
             }
+            if updates.restartReport != nil {
+                presentUpdateDialog()
+                await updates.check()
+                return
+            }
             switch await updates.check() {
             case .available(let release): presentUpdateAvailable(release)
             case .upToDate(let version):
@@ -943,6 +954,7 @@ final class AppModel {
         if let updateWindow { updateWindow.makeKeyAndOrderFront(nil) }
         else { presentUpdateDialog() }
         if restart {
+            connectRestartReporting()
             // An owner that cannot restart itself is waited on with the app's own agent state.
             updates.agentBlockingCount = { [weak self] in self?.legacyRestartBlockingCount ?? 0 }
             updates.blockerChangedAt = { [weak self] in self?.legacyRestartBlockerChangedAt }
@@ -1192,6 +1204,11 @@ final class AppModel {
             return
         }
         presentUpdateDialog(release: release)
+    }
+
+    func presentRestartResult() {
+        if let updateWindow { updateWindow.makeKeyAndOrderFront(nil) }
+        else { presentUpdateDialog() }
     }
 
     private func presentUpdateDialog(release: AppRelease? = nil) {
@@ -3446,6 +3463,7 @@ final class AppModel {
                 forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
             }
         case .agentActivity(let incomingReport), .restoredAgentActivity(let incomingReport):
+            if case .agentActivity = event, incomingReport.activity != .exited { agentHookReportDates[tabID] = Date() }
             var report = incomingReport
             // A session host older than the account marker replays reports without it after a
             // relaunch, and the account would be forgotten until Claude's next hook. What a hook

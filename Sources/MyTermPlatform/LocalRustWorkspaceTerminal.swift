@@ -61,6 +61,11 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
         try backend.selection(paneID: paneID) != nil
     }
 
+    /// The server's session for a pane, which is how its restart reports name it.
+    public func serverSessionID(paneID: UUID) throws -> UUID? {
+        try backend.selection(paneID: paneID)?.sessionID
+    }
+
     public func stopExisting(paneID: UUID, beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
         try await backend.stopExisting(paneID: paneID, beforeStopping: beforeStopping)
     }

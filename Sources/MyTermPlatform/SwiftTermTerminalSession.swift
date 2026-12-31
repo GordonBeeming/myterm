@@ -637,6 +637,21 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
     }
 
+    public func retryRestoreCommand(_ command: String, directory: URL, rearmID: String) -> Bool {
+        guard isRunning, !isStarting, rustWorkspace != nil, rustConnection != nil, rustSelection != nil,
+              !remoteControllerActive, activeForegroundProcessName == nil else { return false }
+        restorePublishTask?.cancel()
+        restoreRearmID = rearmID
+        restoreCommand = command
+        restoreDirectory = directory
+        deferredRestoreRun = nil
+        fallbackResume = DeferredResume(command: command)
+        // The shell is already at its prompt, so no readiness report is coming.
+        fallbackResume.shellReady()
+        publishRestoreCommand(runningNow: command)
+        return true
+    }
+
     private func nextRestoreRevision() -> UInt64 {
         // Time-based, so a later run of the app is ahead of an earlier one the server still knows.
         restoreRevision = max(restoreRevision + 1, UInt64(Date().timeIntervalSince1970 * 1_000))

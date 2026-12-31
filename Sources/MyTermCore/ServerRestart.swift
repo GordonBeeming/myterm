@@ -17,6 +17,84 @@ public enum ServerRestartState: String, Codable, Equatable, Sendable {
     case none, waiting, restarting
 }
 
+/// What a busy agent is doing, as the server sees it.
+public enum ServerRestartActivity: String, Codable, Equatable, Sendable {
+    case working, awaitingInput, unknown
+
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+/// Where one conversation the new owner tried to resume has got to.
+public enum ServerRestartResumeState: String, Codable, Equatable, Sendable {
+    case waiting, resuming, waitingForNetwork, back, failed, unknown
+
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+/// Why a resume failed.
+public enum ServerRestartFailureReason: String, Codable, Equatable, Sendable {
+    case noPrompt, noShellIntegration, paneBusy, folderMissing, wrongFolder, networkTimeout
+    case launchFailed, agentFailed, cancelled, ended, unknown
+
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+/// One agent that is holding a restart up.
+public struct ServerRestartAgent: Codable, Equatable, Sendable {
+    public let session: UUID
+    public let activity: ServerRestartActivity
+    /// How long it has been doing that.
+    public let forSeconds: Int
+    /// How long since its pane last printed anything.
+    public let quietSeconds: Int
+    /// Whether a resume command is saved for it.
+    public let resumable: Bool
+
+    public init(session: UUID, activity: ServerRestartActivity, forSeconds: Int, quietSeconds: Int, resumable: Bool) {
+        self.session = session
+        self.activity = activity
+        self.forSeconds = forSeconds
+        self.quietSeconds = quietSeconds
+        self.resumable = resumable
+    }
+}
+
+/// One conversation the current owner tried to resume.
+public struct ServerRestartResume: Codable, Equatable, Sendable {
+    public let session: UUID
+    public let state: ServerRestartResumeState
+    public let reason: ServerRestartFailureReason?
+
+    public init(session: UUID, state: ServerRestartResumeState, reason: ServerRestartFailureReason? = nil) {
+        self.session = session
+        self.state = state
+        self.reason = reason
+    }
+}
+
+/// Reads a list one entry at a time, so an entry this build cannot read costs only itself.
+private struct LossyList<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    private struct Entry: Decodable {
+        let value: Element?
+        init(from decoder: any Decoder) {
+            do { value = try Element(from: decoder) }
+            catch { value = nil }
+        }
+    }
+
+    init(from decoder: any Decoder) throws {
+        elements = try decoder.singleValueContainer().decode([Entry].self).compactMap(\.value)
+    }
+}
+
 /// The server's restart state and how many agents it is still waiting on.
 public struct ServerRestartStatus: Codable, Equatable, Sendable {
     public let state: ServerRestartState
@@ -27,11 +105,25 @@ public struct ServerRestartStatus: Codable, Equatable, Sendable {
     /// Why the owner withdrew a restart it had accepted, as one plain sentence.
     public let error: String?
 
-    public init(state: ServerRestartState, busy: Int, ownerPid: UInt32? = nil, error: String? = nil) {
+    /// The busy agents. Nil from a server that predates the list, which is not the same as none.
+    public let agents: [ServerRestartAgent]?
+    /// The conversations this owner tried to resume. Nil from a server that predates the list.
+    public let resumes: [ServerRestartResume]?
+    /// The full counts, which exceed the lists when the server capped them.
+    public let agentsTotal: Int?
+    public let resumesTotal: Int?
+
+    public init(state: ServerRestartState, busy: Int, ownerPid: UInt32? = nil, error: String? = nil,
+                agents: [ServerRestartAgent]? = nil, resumes: [ServerRestartResume]? = nil,
+                agentsTotal: Int? = nil, resumesTotal: Int? = nil) {
         self.state = state
         self.busy = busy
         self.ownerPid = ownerPid
         self.error = error
+        self.agents = agents
+        self.resumes = resumes
+        self.agentsTotal = agentsTotal
+        self.resumesTotal = resumesTotal
     }
 
     public init(from decoder: any Decoder) throws {
@@ -40,6 +132,10 @@ public struct ServerRestartStatus: Codable, Equatable, Sendable {
         busy = try values.decode(Int.self, forKey: .busy)
         ownerPid = try values.decodeIfPresent(UInt32.self, forKey: .ownerPid)
         error = try values.decodeIfPresent(String.self, forKey: .error)
+        agents = try values.decodeIfPresent(LossyList<ServerRestartAgent>.self, forKey: .agents)?.elements
+        resumes = try values.decodeIfPresent(LossyList<ServerRestartResume>.self, forKey: .resumes)?.elements
+        agentsTotal = try values.decodeIfPresent(Int.self, forKey: .agentsTotal)
+        resumesTotal = try values.decodeIfPresent(Int.self, forKey: .resumesTotal)
     }
 
     /// The owner's pid when the server reported a real one.
