@@ -188,6 +188,7 @@ struct WorkspaceUITestFixture: View {
     }
 
     private func startConversations(in workspace: RemoteWorkspaceItem) async throws -> RemoteWorkspaceItem {
+        #if DEBUG
         let server = try await ConversationUITestFixture.makeServer(
             serverID: SceneModel.macServerID(Self.connectionID))
         while server.conversations.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
@@ -208,6 +209,10 @@ struct WorkspaceUITestFixture: View {
             try await answer(operation, metadata: metadata, payload: payload)
         }
         return updated
+        #else
+        // The recorded conversation is only in debug builds.
+        throw CocoaError(.featureUnsupported)
+        #endif
     }
 
     private func publish(_ workspace: RemoteWorkspaceItem) async {

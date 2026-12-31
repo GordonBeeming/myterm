@@ -229,6 +229,32 @@ jobs:
           path: dist/companion-${{ matrix.device }}.xcresult
           if-no-files-found: warn
 
+  release-build:
+    # The tests build for debugging, so code missing from a release build first shows here. On main
+    # the TestFlight archive does the same.
+    name: Release build
+    needs: source
+    if: github.event_name == 'pull_request' && needs.source.outputs.sha != ''
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - name: Install the matching Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain
+      - name: Build Companion as TestFlight does, unsigned
+        run: |
+          python3 -B Vendor/MyTermApproval/prepare.py --apple
+          xcodebuild build \
+            -project Companion/MyTermCompanion.xcodeproj \
+            -scheme MyTermCompanion \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO
+
   deploy-beta:
     name: Deploy to TestFlight
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
