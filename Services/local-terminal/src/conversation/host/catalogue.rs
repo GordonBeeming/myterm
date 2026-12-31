@@ -411,7 +411,7 @@ fn size(catalogue: &Catalogue) -> usize {
 
 fn reply(agent: &str, catalogue: Catalogue) -> Value {
     // Counts and states only: descriptions are the person's own files.
-    eprintln!(
+    log_error!(
         "Catalogue for {agent}: {} entries, {:?}.",
         catalogue.entries.len(),
         catalogue.state

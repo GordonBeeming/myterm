@@ -42,6 +42,21 @@ struct ConversationAnswerView: View {
     }
 }
 
+/// Finished markdown outside a reply, such as a plan to approve, drawn as a reply is.
+struct ConversationMarkdownText: View {
+    let markdown: String
+    var linksFiles = false
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+
+    var body: some View {
+        ConversationReplyText(
+            text: ConversationAttributedText(scale: scale, linksFiles: linksFiles)
+                .answer(ConversationMarkdown.blocks(markdown)),
+            markdown: markdown, offersCopy: false)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 /// Parses a growing answer without reading the finished part again. Text up to a blank line
 /// outside a code fence, where no list carries on, parses the same alone as in the whole.
 @MainActor

@@ -96,7 +96,7 @@ fn fresh_marker_pid(owner: &Path) -> Option<u32> {
         Ok(pid) => pid,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
-            eprintln!("Ignoring the restart marker: {error}");
+            log_error!("Ignoring the restart marker: {error}");
             None
         }
     }
@@ -165,7 +165,7 @@ pub fn remove_marker(owner: &Path) {
     match fs::remove_file(marker_path(owner)) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("Could not remove the restart marker: {error}"),
+        Err(error) => log_error!("Could not remove the restart marker: {error}"),
     }
 }
 
@@ -392,17 +392,17 @@ impl FrontendRestart {
 pub fn reload_or_exit(who: &str, service: Option<&dyn ServiceRestarter>) -> Exit {
     match service.map(ServiceRestarter::restart) {
         Some(Ok(())) => {
-            eprintln!("{who} is being reloaded from its service definition.");
+            log_error!("{who} is being reloaded from its service definition.");
             Exit::Reloading
         }
         Some(Err(error)) => {
-            eprintln!(
+            log_error!(
                 "{who} could not be reloaded from its service definition ({error}). It exits for its supervisor, which may start it from a stale definition."
             );
             Exit::RestartRequested
         }
         None => {
-            eprintln!("{who} exits for its supervisor to restart it.");
+            log_error!("{who} exits for its supervisor to restart it.");
             Exit::RestartRequested
         }
     }

@@ -826,6 +826,7 @@ impl Translator {
                 kind: PromptKind::Question,
                 title,
                 detail: None,
+                detail_format: None,
                 command: None,
                 options,
                 multi: false,
@@ -984,6 +985,7 @@ impl Translator {
                 kind: PromptKind::Question,
                 title,
                 detail: text(&question["header"]),
+                detail_format: None,
                 command: None,
                 options,
                 multi: false,
@@ -1196,6 +1198,7 @@ fn permission(
         kind: PromptKind::Permission,
         title: title.into(),
         detail,
+        detail_format: None,
         command,
         options: vec![
             choice("allow", "Allow once", None),

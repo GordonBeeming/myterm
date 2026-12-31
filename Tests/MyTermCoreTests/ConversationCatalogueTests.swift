@@ -115,6 +115,17 @@ final class ConversationCommandQueryTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(ConversationDecision.self, from: try encoder.encode(decision)), decision)
     }
 
+    func testOnlyAPromptMarkedAsMarkdownIsReadAsMarkdown() throws {
+        func prompt(_ format: String) throws -> ConversationPrompt {
+            try JSONDecoder().decode(ConversationPrompt.self, from: Data("""
+            {"prompt":"p","turn":"t","kind":"permission","title":"T","detail":"## A"\(format),"options":[],"blocking":true}
+            """.utf8))
+        }
+        XCTAssertTrue(try prompt(#","detailFormat":"markdown""#).isDetailMarkdown)
+        XCTAssertFalse(try prompt("").isDetailMarkdown)
+        XCTAssertFalse(try prompt(#","detailFormat":"later""#).isDetailMarkdown)
+    }
+
     func testAPromptGroupIsInIndexOrderAndAnsweredOnlyWhenAllOfItIs() throws {
         func prompt(_ index: Int) -> ConversationEvent {
             .promptRequested(ConversationPrompt(

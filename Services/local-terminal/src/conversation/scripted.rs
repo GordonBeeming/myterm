@@ -309,6 +309,7 @@ impl Turn {
                 kind: PromptKind::Permission,
                 title: "Run a command".into(),
                 detail: None,
+                detail_format: None,
                 command: Some("echo scripted".into()),
                 options: vec![
                     choice("allow", "Allow once"),
@@ -327,6 +328,7 @@ impl Turn {
                 kind: PromptKind::Question,
                 title: "Which colour?".into(),
                 detail: None,
+                detail_format: None,
                 command: None,
                 options: vec![
                     choice("red", "Red"),
@@ -345,6 +347,7 @@ impl Turn {
                 kind: PromptKind::Question,
                 title: "Which size, when you have a moment?".into(),
                 detail: None,
+                detail_format: None,
                 command: None,
                 options: vec![choice("small", "Small"), choice("large", "Large")],
                 multi: false,

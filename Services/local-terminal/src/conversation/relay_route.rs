@@ -199,7 +199,7 @@ impl HostRoute {
                 Ok(leg) => self.leg = Some(leg),
                 Err(error) => {
                     if !absent(&error) {
-                        eprintln!("Could not reach the conversation host: {error}");
+                        log_error!("Could not reach the conversation host: {error}");
                     }
                     let failure = Failure::new(
                         ErrorCode::Unsupported,
@@ -250,7 +250,7 @@ impl HostRoute {
         let Err(error) = result else {
             return;
         };
-        eprintln!("Lost a client's connection to the conversation host: {error}");
+        log_error!("Lost a client's connection to the conversation host: {error}");
         let unanswered = self.leg.take().map(|leg| leg.unanswered);
         for id in unanswered.unwrap_or_default() {
             self.refuse(&id, &lost());
@@ -287,7 +287,7 @@ impl HostRoute {
             return;
         }
         if self.reply_bytes + reply.len() > MAX_REPLY_BYTES {
-            eprintln!("A client does not read its conversation replies, so it lost the host");
+            log_error!("A client does not read its conversation replies, so it lost the host");
             self.fenced = true;
             self.leg = None;
             return;

@@ -69,13 +69,13 @@ pub fn retire(public: &Path, pid: u32, started: u64, processes: &dyn Processes) 
             format!("Could not stop the session owner {pid}: {error}"),
         ));
     }
-    eprintln!("Retiring the session owner {pid} so that the server restarts.");
+    log_error!("Retiring the session owner {pid} so that the server restarts.");
     Ok(())
 }
 
 /// Once the marker is written, an owner that has gone is the retirement the caller asked for.
 fn stopped_after_marker() {
-    eprintln!("The session owner already stopped; the server is restarting.");
+    log_error!("The session owner already stopped; the server is restarting.");
 }
 
 fn refusal(pid: u32, reason: &str) -> io::Error {

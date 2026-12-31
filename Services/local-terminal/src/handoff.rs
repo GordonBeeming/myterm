@@ -81,7 +81,7 @@ pub fn run_owner(
                     lease = None;
                 }
                 Err(error) => {
-                    eprintln!("Discarding local terminal frontend lease: {error}");
+                    log_error!("Discarding local terminal frontend lease: {error}");
                     server.disconnect_clients();
                     lease = None;
                 }
@@ -90,14 +90,14 @@ pub fn run_owner(
         if listener_ready & POLL_FAILURE != 0 {
             // Keep the ownership lock and PTYs even if the listener cannot
             // accept a new frontend. Polling the failed descriptor would spin.
-            eprintln!("Local terminal owner listener failed. Existing terminal sessions are still running.");
+            log_error!("Local terminal owner listener failed. Existing terminal sessions are still running.");
             listener_available = false;
         } else if listener_ready & libc::POLLIN != 0 {
             match listener.listener.accept() {
                 Ok((stream, _)) if lease.is_none() => {
                     match Lease::new(stream, &authenticate_frontend) {
                         Ok(next) => lease = Some(next),
-                        Err(error) => eprintln!("Rejected local terminal frontend: {error}"),
+                        Err(error) => log_error!("Rejected local terminal frontend: {error}"),
                     }
                 }
                 Ok((stream, _)) => {
@@ -112,7 +112,7 @@ pub fn run_owner(
                 Err(error)
                     if retryable(&error) || error.kind() == io::ErrorKind::ConnectionAborted => {}
                 Err(error) => {
-                    eprintln!("Could not accept local terminal frontend: {error}");
+                    log_error!("Could not accept local terminal frontend: {error}");
                     server.defer_accept();
                 }
             }
@@ -144,12 +144,12 @@ fn restart_owner(
 ) -> Option<Exit> {
     // The saved panes go to disk first: they are what the next owner brings back.
     if let Err(error) = server.prepare_restart() {
-        eprintln!("Not restarting: could not save terminal restore state: {error}");
+        log_error!("Not restarting: could not save terminal restore state: {error}");
         return None;
     }
     if leave_marker {
         if let Err(error) = restart::write_marker(owner) {
-            eprintln!("Not restarting: could not leave the restart marker: {error}");
+            log_error!("Not restarting: could not leave the restart marker: {error}");
             server.abandon_restart("The restart was cancelled because it could not be recorded.");
             return None;
         }
@@ -160,7 +160,7 @@ fn restart_owner(
         socket.withdraw();
     }
     let report = server.stop_for_restart();
-    eprintln!(
+    log_error!(
         "Restarting the session owner: {} busy agents, {} shells stopped, {} killed, {} left running",
         report.busy_agents, report.stopped, report.forced, report.abandoned
     );
@@ -536,7 +536,7 @@ fn wait_for_previous_owner(owner: &Path) -> bool {
             PreviousOwner::NotRestarting => return false,
             PreviousOwner::Gone if !crate::socket::lock_is_held(owner) => return true,
             _ if Instant::now() >= deadline => {
-                eprintln!("The previous session owner did not leave in time.");
+                log_error!("The previous session owner did not leave in time.");
                 return false;
             }
             _ => std::thread::sleep(Duration::from_millis(50)),

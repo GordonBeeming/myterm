@@ -94,25 +94,25 @@ pub fn serve(
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
             Err(error) => {
-                eprintln!("Could not accept a conversation client: {error}");
+                log_error!("Could not accept a conversation client: {error}");
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
         if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-            eprintln!("Refused a conversation client: too many are connected.");
+            log_error!("Refused a conversation client: too many are connected.");
             continue;
         }
         let peer = if (host.config.is_frontend)(&stream) {
             PeerKind::Frontend
         } else if let Err(error) = authenticate(&stream) {
-            eprintln!("Rejected a conversation client: {error}");
+            log_error!("Rejected a conversation client: {error}");
             continue;
         } else {
             PeerKind::LocalClient
         };
         if let Err(error) = start(&host, stream, peer, &open) {
-            eprintln!("Could not serve a conversation client: {error}");
+            log_error!("Could not serve a conversation client: {error}");
         }
     }
     host.shutdown();
@@ -159,7 +159,7 @@ fn start(
                 background: Arc::default(),
             };
             if let Err(error) = connection.read(stream) {
-                eprintln!("Closed a conversation client: {error}");
+                log_error!("Closed a conversation client: {error}");
             }
             lock(&connection.host.core).hub.leave(connection.id);
         })?;
@@ -177,6 +177,24 @@ fn accepted(author: &Author, frame: u8, id: &str, body: &Value) -> Request {
         client: author.client_id.clone(),
         id: id.to_owned(),
         fingerprint: hex::encode(digest),
+    }
+}
+
+/// A reply still to be given. A thread that fails while it holds one answers as it unwinds, so
+/// the client is not left waiting.
+struct Owed {
+    outbox: Arc<Outbox>,
+    request: String,
+    answered: bool,
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        // Dropped any other way, whoever dropped it refuses the request itself.
+        if !self.answered && thread::panicking() {
+            let failure = Failure::internal("The conversation stopped unexpectedly.");
+            self.outbox.reply(&self.request, Err(failure));
+        }
     }
 }
 
@@ -270,14 +288,20 @@ impl Connection {
     fn refuse(&self, request: &str, failure: Failure) {
         match protocol::encode(kind::ERROR, &failure.body(request)) {
             Ok(frames) => self.outbox.push(frames),
-            Err(failure) => eprintln!("Could not refuse a request: {}", failure.message),
+            Err(failure) => log_error!("Could not refuse a request: {}", failure.message),
         }
     }
 
     fn responder(&self, request: &str) -> Reply {
-        let outbox = Arc::clone(&self.outbox);
-        let request = request.to_owned();
-        Box::new(move |result| outbox.reply(&request, result))
+        let mut owed = Owed {
+            outbox: Arc::clone(&self.outbox),
+            request: request.to_owned(),
+            answered: false,
+        };
+        Box::new(move |result| {
+            owed.answered = true;
+            owed.outbox.reply(&owed.request, result);
+        })
     }
 
     /// For requests that can take as long as a script or an agent start.
@@ -536,6 +560,9 @@ impl Connection {
         if live {
             // Under the same lock, so the next delta follows on from these.
             for frames in core.answers_so_far(conversation)? {
+                self.outbox.push(frames);
+            }
+            if let Some(frames) = core.unsaved_state(conversation)? {
                 self.outbox.push(frames);
             }
         }

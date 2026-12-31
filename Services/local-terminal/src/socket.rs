@@ -118,13 +118,13 @@ impl Socket {
                 if socket_identity(&current).is_ok_and(|identity| identity == self.identity) =>
             {
                 if let Err(error) = fs::remove_file(&self.path) {
-                    eprintln!("Could not remove local terminal socket: {error}");
+                    log_error!("Could not remove local terminal socket: {error}");
                 }
             }
-            Ok(_) => eprintln!("Local terminal socket was replaced while the server was running"),
+            Ok(_) => log_error!("Local terminal socket was replaced while the server was running"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                eprintln!("Could not inspect local terminal socket during cleanup: {error}")
+                log_error!("Could not inspect local terminal socket during cleanup: {error}")
             }
         }
     }
@@ -226,11 +226,11 @@ impl Drop for StagingSocket {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_file(&self.path) {
             if error.kind() != io::ErrorKind::NotFound {
-                eprintln!("Could not remove staged local terminal socket: {error}");
+                log_error!("Could not remove staged local terminal socket: {error}");
             }
         }
         if let Err(error) = fs::remove_dir(&self.directory) {
-            eprintln!("Could not remove local terminal socket staging directory: {error}");
+            log_error!("Could not remove local terminal socket staging directory: {error}");
         }
     }
 }

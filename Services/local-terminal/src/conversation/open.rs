@@ -100,14 +100,14 @@ impl Drop for ListenerStop {
         let _wake = match woken {
             Ok(stream) => stream,
             Err(error) => {
-                eprintln!("Could not stop the page opening socket: {error}");
+                log_error!("Could not stop the page opening socket: {error}");
                 return;
             }
         };
         // The host can be dropped from the listener's own report, which cannot join itself.
         if let Some(thread) = self.thread.take() {
             if thread.thread().id() != thread::current().id() && thread.join().is_err() {
-                eprintln!("The page opening socket stopped unexpectedly.");
+                log_error!("The page opening socket stopped unexpectedly.");
             }
         }
     }
@@ -120,7 +120,7 @@ fn listen(listener: UnixListener, report: impl Fn(&str, String) -> bool) {
             continue;
         };
         if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(2))) {
-            eprintln!("Could not read a page opening request: {error}");
+            log_error!("Could not read a page opening request: {error}");
             continue;
         }
         let mut lines = BufReader::new((&stream).take(8 * 1024)).lines();
@@ -133,7 +133,7 @@ fn listen(listener: UnixListener, report: impl Fn(&str, String) -> bool) {
         let web = url.starts_with("http://") || url.starts_with("https://");
         if web && url.len() <= URL_LIMIT && report(&conversation, url) {
             if let Err(error) = stream.write_all(b"ok\n") {
-                eprintln!("Could not answer a page opening request: {error}");
+                log_error!("Could not answer a page opening request: {error}");
             }
         }
     }

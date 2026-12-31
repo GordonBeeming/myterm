@@ -46,7 +46,7 @@ impl Outbox {
         });
         match encoded.or_else(|failure| protocol::encode(kind::ERROR, &failure.body(id))) {
             Ok(frames) => self.push(frames),
-            Err(failure) => eprintln!(
+            Err(failure) => log_error!(
                 "Could not reply to a conversation client: {}",
                 failure.message
             ),
@@ -147,7 +147,7 @@ impl Hub {
             body["conversation"] = Value::from(conversation);
             match protocol::encode(kind::ERROR, &body) {
                 Ok(notice) => client.outbox.push(notice),
-                Err(failure) => eprintln!("{}", failure.message),
+                Err(failure) => log_error!("{}", failure.message),
             }
         }
     }

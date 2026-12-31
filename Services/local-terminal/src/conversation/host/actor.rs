@@ -16,8 +16,9 @@ use crate::conversation::agent::{
 use crate::conversation::artifacts::{self, Found, Origin};
 use crate::conversation::connection::Work;
 use crate::conversation::events::{
-    ArtifactKind, Author, BackgroundTask, Choice, Delivery, EventBody, Image, ItemKind, ItemStatus,
-    Permissions, PromptKind, PromptOutcome, State, StateKind, Status, TurnStatus, WaitingFor,
+    lost_work, ArtifactKind, Author, BackgroundTask, Choice, Delivery, EventBody, Image, ItemKind,
+    ItemStatus, Permissions, PromptKind, PromptOutcome, State, StateKind, Status, TurnStatus,
+    WaitingFor,
 };
 use crate::conversation::gh;
 use crate::conversation::images;
@@ -193,6 +194,8 @@ pub struct Running {
     /// Writes the log refused about things that have already happened.
     owed: Vec<Owed>,
     owed_at: Option<Instant>,
+    space_checked: Option<Instant>,
+    space_low: bool,
     /// The folder last asked about, and what git said of it.
     /// Set after an answer between turns. No turn may follow it, so it lapses; while it
     /// stands nothing is delivered and neither eviction nor a new build takes the agent.
@@ -210,6 +213,11 @@ pub struct Running {
     figures: Status,
     status: Status,
 }
+
+/// Below this a build or a large download can use up what is left.
+const SPACE_LOW: u64 = 2_000_000_000;
+/// Well above it, so that hovering around the limit warns once.
+const SPACE_RECOVERED: u64 = 4_000_000_000;
 
 impl Running {
     pub fn new(host: Arc<Host>, record: Record, commands: Sender<Command>) -> Self {
@@ -236,6 +244,8 @@ impl Running {
             retry_at: None,
             owed: Vec::new(),
             owed_at: None,
+            space_checked: None,
+            space_low: false,
             late_answer: None,
             stale: None,
             stop_retry_at: Instant::now(),
@@ -331,13 +341,33 @@ impl Running {
 
     fn report(&self, result: Result<(), Failure>) {
         if let Err(failure) = result {
-            eprintln!("Conversation {}: {}", self.id(), failure.message);
+            log_error!("Conversation {}: {}", self.id(), failure.message);
         }
     }
 
-    fn append(&self, body: EventBody) {
-        let result = lock(&self.host.core).append(&self.record.summary.id, body);
-        self.report(result.map(|_| ()));
+    /// Appends something that has happened whether or not the log will take it now.
+    fn append(&mut self, body: EventBody) {
+        // What is owed happened first, and is said first.
+        if self.owes_events() {
+            self.owe(body);
+            return;
+        }
+        let result = lock(&self.host.core).append(&self.record.summary.id, body.clone());
+        if let Err(failure) = result {
+            self.report(Err(failure));
+            self.owe(body);
+        }
+    }
+
+    fn owes_events(&self) -> bool {
+        self.owed
+            .iter()
+            .any(|owed| matches!(owed, Owed::Event(_) | Owed::Answered(..)))
+    }
+
+    fn owe(&mut self, body: EventBody) {
+        self.owed.push(Owed::Event(Box::new(body)));
+        self.owe_later();
     }
 
     fn live(&self, body: EventBody) {
@@ -396,24 +426,41 @@ impl Running {
     fn update_state(&mut self) {
         let state = self.state();
         if state == self.record.summary.state {
+            let result = lock(&self.host.core).show_saved(&self.record);
+            self.report(result);
+            return;
+        }
+        if self.owes_events() {
+            self.show_unsaved(state);
+            self.owe_later();
             return;
         }
         let previous = std::mem::replace(&mut self.record.summary.state, state.clone());
         self.record.summary.updated_at = util::now_iso();
         let result = lock(&self.host.core).atomically(|core| {
+            let state = state.clone();
             core.append(&self.record.summary.id, EventBody::StateChanged { state })?;
             core.save(&self.record)
         });
         if result.is_err() {
             // Still to be said. A finished agent may give no other reason to try again.
             self.record.summary.state = previous;
+            self.show_unsaved(state);
             self.owe_later();
         }
         self.report(result);
     }
 
+    /// Tells whoever is watching now. The log says it again once it can.
+    fn show_unsaved(&self, state: State) {
+        let result = lock(&self.host.core).show_unsaved(&self.record, state);
+        self.report(result);
+    }
+
+    /// A busy agent keeps adding to what is owed, which must not keep putting the retry off.
     fn owe_later(&mut self) {
-        self.owed_at = Some(Instant::now() + self.host.config.retry_after);
+        let next = Instant::now() + self.host.config.retry_after;
+        self.owed_at.get_or_insert(next);
     }
 
     fn retry_owed(&mut self) {
@@ -423,7 +470,7 @@ impl Running {
         self.owed_at = None;
         for owed in std::mem::take(&mut self.owed) {
             match owed {
-                Owed::Event(body) => self.record_event(*body),
+                Owed::Event(body) => self.append(*body),
                 Owed::Delivery(message, delivery) => self.record_delivery(message, delivery),
                 Owed::Answered(body, request) => self.record_answer(*body, request),
             }
@@ -431,18 +478,13 @@ impl Running {
         self.update_state();
     }
 
-    /// Appends something that has happened whether or not the log will take it now.
-    fn record_event(&mut self, body: EventBody) {
-        let result = lock(&self.host.core).append(&self.record.summary.id, body.clone());
-        if let Err(failure) = result {
-            self.report(Err(failure));
-            self.owed.push(Owed::Event(Box::new(body)));
-            self.owe_later();
-        }
-    }
-
     /// The request's result and the prompt's end are written together, or both are owed.
     fn record_answer(&mut self, body: EventBody, request: Request) {
+        if self.owes_events() {
+            self.owed.push(Owed::Answered(Box::new(body), request));
+            self.owe_later();
+            return;
+        }
         let result = lock(&self.host.core).atomically(|core| {
             core.append(&self.record.summary.id, body.clone())?;
             core.store.confirm(&request, &json!({}))
@@ -455,6 +497,11 @@ impl Running {
     }
 
     fn record_delivery(&mut self, message: String, delivery: Delivery) {
+        if self.owes_events() {
+            self.owed.push(Owed::Delivery(message, delivery));
+            self.owe_later();
+            return;
+        }
         if let Err(failure) = self.set_delivery(&message, delivery) {
             self.report(Err(failure));
             self.owed.push(Owed::Delivery(message, delivery));
@@ -1133,14 +1180,14 @@ impl Running {
         if let Err(failure) = answered {
             // Not offered again, as that could say the same thing to the agent twice.
             self.report(Err(failure));
-            self.record_event(EventBody::PromptResolved {
+            self.append(EventBody::PromptResolved {
                 prompt: open.id,
                 outcome: PromptOutcome::Cleared,
                 by: None,
                 choices: None,
                 label: None,
             });
-            self.record_event(EventBody::Error {
+            self.append(EventBody::Error {
                 message: unknown_answer().message,
                 code: None,
             });
@@ -1461,15 +1508,22 @@ impl Running {
                 code,
             }),
             AgentEvent::Exited => {
-                if self.turn.is_some() || self.awaiting_turn {
+                let working = self.turn.is_some() || self.awaiting_turn;
+                if working || !self.background.is_empty() {
+                    let lost = lost_work(&self.background);
                     self.append(EventBody::Error {
-                        message: "The agent stopped unexpectedly.".into(),
+                        message: format!("The agent stopped unexpectedly.{lost}"),
                         code: None,
                     });
+                }
+                if working {
                     self.finish_turn(TurnStatus::Failed);
                 }
                 self.end_agent();
             }
+        }
+        if self.turn.is_some() {
+            self.check_space();
         }
         self.update_state();
     }
@@ -1606,6 +1660,36 @@ impl Running {
         self.add_artifacts(files, Some(&item.id), None);
     }
 
+    /// Warns once as the disk runs low, while there is still room to say so.
+    fn check_space(&mut self) {
+        let config = &self.host.config;
+        if self
+            .space_checked
+            .is_some_and(|at| at.elapsed() < config.space_interval)
+        {
+            return;
+        }
+        self.space_checked = Some(Instant::now());
+        let folder = Path::new(&self.record.summary.folder);
+        let free = [folder, &config.state_directory]
+            .into_iter()
+            .filter_map(|path| (config.free_space)(path))
+            .min();
+        let Some(free) = free else { return };
+        if free >= SPACE_RECOVERED {
+            self.space_low = false;
+        } else if free < SPACE_LOW && !std::mem::replace(&mut self.space_low, true) {
+            self.append(EventBody::Error {
+                message: format!(
+                    "The disk is almost full: {:.1} GB left. Agents can stop, and their work \
+                     can be lost, when it runs out.",
+                    free as f64 / 1e9
+                ),
+                code: Some("lowDiskSpace".into()),
+            });
+        }
+    }
+
     fn save_detail(
         &self,
         item: &str,
@@ -1717,7 +1801,7 @@ impl Running {
     }
 
     fn clear_prompt(&mut self, prompt: String) {
-        self.record_event(EventBody::PromptResolved {
+        self.append(EventBody::PromptResolved {
             prompt,
             outcome: PromptOutcome::Cleared,
             by: None,
@@ -2020,6 +2104,7 @@ fn shown(ask: PromptAsk, turn: String) -> Result<(Prompt, EventBody), Failure> {
         kind: ask.kind,
         title: ask.title.clone(),
         detail: ask.detail,
+        detail_format: ask.detail_format,
         command: ask.command,
         options: options.clone(),
         multi: ask.multi.then_some(true),

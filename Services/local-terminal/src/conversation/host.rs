@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 use super::agent::{AgentFactory, AgentInfo};
 use super::claude::ClaudeFactory;
 use super::codex::CodexFactory;
-use super::events::{Event, EventBody, Permissions, State, Summary};
+use super::events::{Event, EventBody, Permissions, State, Summary, WaitingFor};
 use super::fanout::Hub;
 use super::open::Shims;
 use super::protocol::{self, kind, ErrorCode, Failure};
@@ -60,6 +61,10 @@ pub struct Config {
     pub setup_timeout: Duration,
     /// How long after the log refused a write before it is tried again.
     pub retry_after: Duration,
+    /// Bytes free where a path is kept, or nothing when that cannot be told.
+    pub free_space: Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>,
+    /// How often a busy conversation looks at how much space is left.
+    pub space_interval: Duration,
     /// How long an answer given between turns holds its conversation for the turn it may start.
     pub turn_start_grace: Duration,
     /// Slow requests (create, options, folders) worked on at once, in all and for one client.
@@ -92,6 +97,8 @@ impl Config {
             idle_timeout: Duration::from_secs(30 * 60),
             setup_timeout: Duration::from_secs(20),
             retry_after: Duration::from_secs(5),
+            free_space: Box::new(util::free_space),
+            space_interval: Duration::from_secs(30),
             turn_start_grace: Duration::from_secs(10),
             max_background: 32,
             max_background_per_client: 8,
@@ -101,12 +108,15 @@ impl Config {
             catalogue_deadline: Duration::from_secs(20),
             build_line: std::env::current_exe()
                 .and_then(|program| supervisor::build_line(&program))
-                .map_err(|error| eprintln!("Could not identify this server's build: {error}."))
+                .map_err(|error| log_error!("Could not identify this server's build: {error}."))
                 .ok(),
             is_frontend: Box::new(peer::runs_this_executable),
         }
     }
 }
+
+const FAILED: &str = "MyTerm had a problem with this conversation, so its agent was stopped. \
+                      Send a message to carry on.";
 
 pub(crate) struct Core {
     pub store: Store,
@@ -119,6 +129,8 @@ pub(crate) struct Core {
     streaming: HashMap<String, HashMap<String, String>>,
     /// The conversations whose agents have work running in the background.
     pub background: HashSet<String>,
+    /// States that were shown but that the log has yet to take, by conversation.
+    unsaved: HashMap<String, State>,
 }
 
 enum Held {
@@ -164,13 +176,72 @@ impl Core {
                 answers.remove(item);
             }
         }
+        let logs_state = matches!(body, EventBody::StateChanged { .. });
         let event = event(body)?;
         let seq = self.store.append(conversation, &event)?;
+        if logs_state {
+            self.unsaved.remove(conversation);
+        }
         self.push(conversation, Some(seq), &event);
         Ok(seq)
     }
 
-    /// Pushes an event that is never stored.
+    /// Shows a state the log will not take now, to whoever is watching and whoever looks later.
+    pub fn show_unsaved(&mut self, record: &Record, state: State) -> Result<(), Failure> {
+        let mut shown = record.clone();
+        shown.summary.state = state.clone();
+        self.unsaved.insert(shown.summary.id.clone(), state.clone());
+        self.push_summary(&shown);
+        self.live(&shown.summary.id, EventBody::StateChanged { state })
+    }
+
+    /// Shows the state the log has again, if something else was shown since.
+    pub fn show_saved(&mut self, record: &Record) -> Result<(), Failure> {
+        if self.unsaved.remove(&record.summary.id).is_none() {
+            return Ok(());
+        }
+        self.push_summary(record);
+        let state = record.summary.state.clone();
+        self.live(&record.summary.id, EventBody::StateChanged { state })
+    }
+
+    /// The frames that bring someone who has just read the log up to a state it does not have.
+    pub fn unsaved_state(&self, conversation: &str) -> Result<Option<Vec<u8>>, Failure> {
+        let Some(state) = self.unsaved.get(conversation).cloned() else {
+            return Ok(None);
+        };
+        let event = event(EventBody::StateChanged { state })?;
+        let body = json!({"conversation": conversation, "event": event.raw()});
+        protocol::encode(kind::EVENT, &body).map(Some)
+    }
+
+    /// Shows that a conversation whose thread failed has stopped, and gives back what it was
+    /// last shown to be doing.
+    fn show_failed(&mut self, conversation: &str) -> Result<State, Failure> {
+        // It may have failed part way through a write, which would hold back everyone's events.
+        if self.held.take().is_some() {
+            self.store.rollback();
+        }
+        let record = self.store.record(conversation)?;
+        let last = self.unsaved.get(conversation).cloned();
+        self.show_unsaved(&record, State::waiting(WaitingFor::Message, None))?;
+        Ok(last.unwrap_or(record.summary.state))
+    }
+
+    fn close_failed(&mut self, conversation: &str, last: State) -> Result<(), Failure> {
+        let mut record = self.store.record(conversation)?;
+        record.summary.state = last;
+        let closed = self
+            .store
+            .atomically(|| recovery::close(&self.store, record, FAILED, true))?;
+        self.unsaved.remove(conversation);
+        for (seq, event) in &closed.events {
+            self.push(conversation, Some(*seq), event);
+        }
+        self.push_summary(&closed.record);
+        Ok(())
+    }
+
     /// Sends a piece of an answer and remembers the answer so far.
     pub fn stream(&mut self, conversation: &str, body: EventBody) -> Result<(), Failure> {
         if let EventBody::ItemDelta { item, offset, text } = &body {
@@ -208,6 +279,7 @@ impl Core {
         Ok(frames)
     }
 
+    /// Pushes an event that is never stored.
     pub fn live(&mut self, conversation: &str, body: EventBody) -> Result<(), Failure> {
         let event = event(body)?;
         self.push(conversation, None, &event);
@@ -221,17 +293,23 @@ impl Core {
         }
         match protocol::encode(kind::EVENT, &body) {
             Ok(frames) => self.publish(Held::Event(conversation.to_owned(), frames)),
-            Err(failure) => eprintln!("Could not send a conversation event: {}", failure.message),
+            Err(failure) => log_error!("Could not send a conversation event: {}", failure.message),
         }
     }
 
     pub fn save(&mut self, record: &Record) -> Result<(), Failure> {
         self.store.save(record)?;
+        self.push_summary(record);
+        Ok(())
+    }
+
+    fn push_summary(&mut self, record: &Record) {
         match protocol::encode(kind::LIST_UPDATE, &json!({"summary": record.summary})) {
             Ok(frames) => self.publish(Held::Summary(frames)),
-            Err(failure) => eprintln!("Could not send a conversation summary: {}", failure.message),
+            Err(failure) => {
+                log_error!("Could not send a conversation summary: {}", failure.message)
+            }
         }
-        Ok(())
     }
 }
 
@@ -273,6 +351,7 @@ pub struct Host {
     catalogues: catalogue::Catalogues,
     probes: (Mutex<Probes>, Condvar),
     pub(crate) shims: Shims,
+    stopping: AtomicBool,
 }
 
 #[derive(Default)]
@@ -309,6 +388,7 @@ impl Host {
                 leaving: false,
                 streaming: HashMap::new(),
                 background: HashSet::new(),
+                unsaved: HashMap::new(),
             }),
             actors: Mutex::default(),
             live: Mutex::default(),
@@ -317,6 +397,7 @@ impl Host {
             catalogues: Default::default(),
             probes: Default::default(),
             shims,
+            stopping: AtomicBool::new(false),
         });
         *lock(&slot) = Arc::downgrade(&host);
         // Asked early, so the first hello usually has the answer.
@@ -326,6 +407,7 @@ impl Host {
 
     /// Stops every agent. Turns still running are closed off at the next start.
     pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
         let actors: Vec<_> = lock(&self.actors).drain().map(|(_, actor)| actor).collect();
         for actor in &actors {
             // An actor that already ended has nothing left to stop.
@@ -333,7 +415,7 @@ impl Host {
         }
         for actor in actors {
             if actor.thread.join().is_err() {
-                eprintln!("A conversation stopped unexpectedly.");
+                log_error!("A conversation stopped unexpectedly.");
             }
         }
     }
@@ -484,9 +566,15 @@ impl Host {
         }
         let (commands, inbox) = mpsc::channel();
         let running = actor::Running::new(Arc::clone(self), record, commands.clone());
+        let (host, conversation) = (Arc::clone(self), id.clone());
         let thread = thread::Builder::new()
             .name("conversation".into())
-            .spawn(move || running.run(inbox))
+            .spawn(move || {
+                // Its agent is dropped as this unwinds, which ends it.
+                if catch_unwind(AssertUnwindSafe(|| running.run(inbox))).is_err() {
+                    host.close_failed(&conversation);
+                }
+            })
             .map_err(|_| Failure::internal("The conversation could not be started."))?;
         actors.insert(
             id,
@@ -496,6 +584,41 @@ impl Host {
             },
         );
         Ok(commands)
+    }
+
+    /// Says that a conversation whose thread failed has stopped. Nothing else would, and it would
+    /// show as working for good. Tried until the log takes it; no new thread starts meanwhile.
+    fn close_failed(&self, conversation: &str) {
+        log_error!("Conversation {conversation} failed and its agent was stopped.");
+        self.release_agent(conversation);
+        self.forget_catalogue(conversation);
+        {
+            let mut core = lock(&self.core);
+            core.background.remove(conversation);
+            core.streaming.remove(conversation);
+        }
+        let mut last = None;
+        while !self.stopping.load(Ordering::SeqCst) {
+            let closed = {
+                let mut core = lock(&self.core);
+                let shown = match last.take() {
+                    Some(state) => Ok(state),
+                    None => core.show_failed(conversation),
+                };
+                shown.and_then(|state| {
+                    last = Some(state.clone());
+                    core.close_failed(conversation, state)
+                })
+            };
+            match closed {
+                Ok(()) => return,
+                Err(failure) => log_error!("Conversation {conversation}: {}", failure.message),
+            }
+            let next = Instant::now() + self.config.retry_after;
+            while Instant::now() < next && !self.stopping.load(Ordering::SeqCst) {
+                thread::sleep(self.config.retry_after.min(Duration::from_millis(100)));
+            }
+        }
     }
 
     /// Hands a command to the conversation's actor, starting one if it has none. Sent under the
@@ -578,7 +701,7 @@ impl Host {
             .min();
         if let Some((_, conversation)) = oldest {
             if let Err(failure) = self.command(&conversation, Command::Evict) {
-                eprintln!("Could not stop an idle agent: {}", failure.message);
+                log_error!("Could not stop an idle agent: {}", failure.message);
             }
         }
     }
@@ -719,7 +842,16 @@ impl Host {
 
     /// Summaries that fit one reply: conversations in use first, then the newest archived ones.
     pub(crate) fn list(&self) -> Result<Value, Failure> {
-        let mut summaries = lock(&self.core).store.summaries()?;
+        let mut summaries = {
+            let core = lock(&self.core);
+            let mut summaries = core.store.summaries()?;
+            for summary in &mut summaries {
+                if let Some(state) = core.unsaved.get(&summary.id) {
+                    summary.state = state.clone();
+                }
+            }
+            summaries
+        };
         summaries.sort_by(|a, b| {
             a.archived
                 .cmp(&b.archived)

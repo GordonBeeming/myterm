@@ -102,6 +102,8 @@ impl Server {
         // Every test client runs this executable, so a test says which one is the frontend.
         let peers = Arc::clone(&self.peers);
         config.is_frontend = Box::new(move |_| peers.load(Ordering::SeqCst) == 1);
+        // How full this computer's disk is has nothing to do with most tests.
+        config.free_space = Box::new(|_| None);
         configure(&mut config);
         let host = Host::new(config).unwrap();
         self.host = Some(Arc::clone(&host));
@@ -1241,6 +1243,7 @@ impl Agent for Flaky {
                 kind: PromptKind::Question,
                 title: "When you have a moment".into(),
                 detail: None,
+                detail_format: None,
                 command: None,
                 options: vec![Choice {
                     id: "0".into(),
@@ -1281,6 +1284,25 @@ impl Agent for Flaky {
             }
             return Ok(());
         }
+        if text.starts_with("background") {
+            let task = |id: &str, kind, title: &str| BackgroundTask {
+                id: id.into(),
+                kind,
+                title: title.into(),
+                started_at: None,
+            };
+            (self.events)(AgentEvent::Background(vec![
+                task("1", BackgroundKind::Agent, "Build the docs"),
+                task("2", BackgroundKind::Command, ""),
+            ]));
+        }
+        if text == "background" {
+            return Ok(());
+        }
+        if text == "background then vanish" {
+            (self.events)(AgentEvent::Exited);
+            return Ok(());
+        }
         if text == "vanish" {
             (self.events)(AgentEvent::Exited);
             return Ok(());
@@ -1295,6 +1317,7 @@ impl Agent for Flaky {
             kind: PromptKind::Permission,
             title: "Run a command".into(),
             detail: None,
+            detail_format: None,
             command: Some(command),
             options: (0..options)
                 .map(|number| Choice {
@@ -1340,6 +1363,8 @@ impl Agent for Flaky {
         Ok(())
     }
     fn interrupt(&mut self) -> Result<(), Failure> {
+        let broken = self.broken.load(Ordering::SeqCst);
+        assert!(!broken, "as a bug in MyTerm would");
         (self.events)(AgentEvent::ItemDelta {
             key: "a".into(),
             text: " more".into(),
@@ -1441,6 +1466,186 @@ fn refuse_writes(server: &Server, table_and_event: &str) -> rusqlite::Connection
 
 fn allow_writes(database: &rusqlite::Connection) {
     database.execute_batch("DROP TRIGGER refuse").unwrap();
+}
+
+const LOST: &str =
+    " This background work stopped with it: \u{201c}Build the docs\u{201d}, a command.";
+
+fn not_working(event: &Value) -> bool {
+    your_move(event) && event["state"]["background"].is_null()
+}
+
+#[test]
+fn an_agent_that_ends_says_what_it_took_with_it() {
+    let (server, _) = flaky(Duration::ZERO);
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "background then vanish");
+    client.until(&mut log, not_working);
+    let errors = of_type(&log, "error");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0]["message"],
+        format!("The agent stopped unexpectedly.{LOST}")
+    );
+    assert_eq!(of_type(&log, "turn.completed")[0]["status"], "failed");
+    contiguous(&log);
+}
+
+#[test]
+fn an_end_the_log_refuses_is_shown_at_once_and_logged_later() {
+    let answers = Arc::default();
+    let server = Server::with(|config| {
+        config.retry_after = Duration::from_millis(100);
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: Arc::default(),
+            answers,
+            probe: Duration::ZERO,
+        })];
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    let database = refuse_writes(
+        &server,
+        r#"INSERT ON events WHEN NEW.body LIKE '%"type":"error"%'"#,
+    );
+    client.send(&conversation, "vanish");
+    client.until(&mut log, not_working);
+    let last = log.last().unwrap();
+    assert!(last["seq"].is_null(), "it cannot be in the log yet: {last}");
+    assert!(of_type(&log, "error").is_empty());
+    assert!(of_type(&log, "turn.completed").is_empty());
+    // Someone who looks only now is told the same.
+    let mut late = server.client("Other Mac", "mac");
+    let mut seen = late.subscribe(&conversation);
+    late.until(&mut seen, not_working);
+    let listed = late.ok(kind::LIST, json!({}));
+    let state = &listed["conversations"][0]["state"];
+    assert_eq!(state["kind"], "waiting");
+    assert_eq!(state["waitingFor"], "message");
+    allow_writes(&database);
+    let mut later = Vec::new();
+    client.until(&mut later, |event| event["type"] == "turn.completed");
+    assert_eq!(of_type(&later, "error").len(), 1);
+    let log = client.subscribe(&conversation);
+    let place = |name: &str| log.iter().position(|line| line["event"]["type"] == name);
+    assert!(place("error").unwrap() < place("turn.completed").unwrap());
+    contiguous(&log);
+}
+
+#[test]
+fn a_conversation_that_fails_says_so_and_can_carry_on() {
+    let answers = Arc::default();
+    let broken = Arc::new(AtomicBool::new(false));
+    let breaks = Arc::clone(&broken);
+    let server = Server::with(|config| {
+        config.retry_after = Duration::from_millis(100);
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: breaks,
+            answers,
+            probe: Duration::ZERO,
+        })];
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    // The disk is still full when it first tries to say so.
+    let database = refuse_writes(
+        &server,
+        r#"INSERT ON events WHEN NEW.body LIKE '%"type":"error"%'"#,
+    );
+    client.send(&conversation, "background");
+    client.until(&mut log, |event| {
+        event["type"] == "state.changed" && !event["state"]["background"].is_null()
+    });
+    broken.store(true, Ordering::SeqCst);
+    let stop = json!({"conversation": conversation});
+    client.error(kind::INTERRUPT, stop);
+    client.until(&mut log, not_working);
+    assert!(of_type(&log, "error").is_empty(), "it cannot be logged yet");
+    allow_writes(&database);
+    client.until(&mut log, |event| event["type"] == "error");
+    let errors = of_type(&log, "error");
+    assert_eq!(errors.len(), 1);
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.starts_with("MyTerm had a problem"), "{message}");
+    assert!(message.ends_with(LOST), "{message}");
+    assert_eq!(of_type(&log, "turn.completed")[0]["status"], "failed");
+    contiguous(&log);
+
+    broken.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let again = json!({"conversation": conversation, "text": "vanish"});
+    client.ok(kind::SEND, again);
+    while of_type(&log, "turn.completed").len() < 2 {
+        assert!(Instant::now() < deadline);
+        log.push(client.next_event());
+    }
+}
+
+#[test]
+fn a_failure_is_logged_even_if_the_log_never_heard_of_the_turn() {
+    let broken = Arc::new(AtomicBool::new(false));
+    let (breaks, answers) = (Arc::clone(&broken), Arc::default());
+    let server = Server::with(|config| {
+        config.retry_after = Duration::from_millis(100);
+        config.agents = vec![Arc::new(FlakyFactory {
+            broken: breaks,
+            answers,
+            probe: Duration::ZERO,
+        })];
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = create_flaky(&mut client, &server.project());
+    let mut log = client.subscribe(&conversation);
+    let database = refuse_writes(
+        &server,
+        r#"INSERT ON events WHEN NEW.body NOT LIKE '%"type":"message%'"#,
+    );
+    client.send(&conversation, "background");
+    client.until(&mut log, |event| {
+        event["type"] == "state.changed" && !event["state"]["background"].is_null()
+    });
+    broken.store(true, Ordering::SeqCst);
+    client.error(kind::INTERRUPT, json!({"conversation": conversation}));
+    client.until(&mut log, not_working);
+    allow_writes(&database);
+    client.until(&mut log, |event| event["type"] == "error");
+    let log = client.subscribe(&conversation);
+    let errors = of_type(&log, "error");
+    assert_eq!(errors.len(), 1);
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.ends_with(LOST), "{message}");
+    contiguous(&log);
+}
+
+#[test]
+fn a_disk_running_low_is_said_once_until_it_recovers() {
+    let free = Arc::new(Mutex::new(1_900_000_000));
+    let shown = Arc::clone(&free);
+    let server = Server::with(move |config| {
+        config.space_interval = Duration::ZERO;
+        config.free_space = Box::new(move |_| Some(*shown.lock().unwrap()));
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    let mut warned = |space, turns| {
+        *free.lock().unwrap() = space;
+        client.send(&conversation, "hello");
+        turns_completed(&mut client, &mut log, turns);
+        of_type(&log, "error").len()
+    };
+    assert_eq!(warned(1_900_000_000, 1), 1);
+    assert_eq!(warned(2_500_000_000, 2), 1);
+    assert_eq!(warned(1_500_000_000, 3), 1);
+    assert_eq!(warned(9_000_000_000, 4), 1);
+    assert_eq!(warned(1_500_000_000, 5), 2);
+    let first = of_type(&log, "error")[0].clone();
+    assert_eq!(first["code"], "lowDiskSpace");
+    assert!(first["message"].as_str().unwrap().contains("1.9 GB left"));
 }
 
 #[test]
@@ -2878,6 +3083,7 @@ impl Agent for ListerAgent {
                 kind: PromptKind::Question,
                 title: "Which?".into(),
                 detail: None,
+                detail_format: None,
                 command: None,
                 options: options
                     .into_iter()

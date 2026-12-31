@@ -128,7 +128,7 @@ impl AgentFactory for ClaudeFactory {
         ) {
             Ok(output) => output,
             Err(error) => {
-                eprintln!("Could not ask Claude for its commands: {}", error.kind());
+                log_error!("Could not ask Claude for its commands: {}", error.kind());
                 return Catalogue::unavailable(NO_CATALOGUE);
             }
         };
@@ -409,7 +409,7 @@ impl Process {
             .wait_timeout_while(gone, self.ending.exit, |gone| !gone.exited)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let (false, Err(error)) = (gone.exited, signalled) {
-            eprintln!("Could not stop Claude: {error}");
+            log_error!("Could not stop Claude: {error}");
         }
         gone.exited && !gone.left_behind
     }
@@ -442,7 +442,7 @@ impl Default for Ending {
 impl Drop for Process {
     fn drop(&mut self) {
         if !self.stop() {
-            eprintln!("Claude did not exit when it was stopped.");
+            log_error!("Claude did not exit when it was stopped.");
         }
     }
 }
@@ -503,7 +503,7 @@ impl Claude {
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             if let Err(error) = signal_group(group) {
-                eprintln!("Could not stop Claude: {error}");
+                log_error!("Could not stop Claude: {error}");
             }
             return Err(Failure::internal("Claude started without its pipes."));
         };
@@ -743,7 +743,7 @@ fn watch(
             // Anything it left behind would hold the pipes open.
             let ended = end_group(|| (ending.signal)(group), GROUP_TIMEOUT);
             if let Err(error) = &ended {
-                eprintln!("Could not stop everything Claude started: {error}");
+                log_error!("Could not stop everything Claude started: {error}");
             }
             {
                 let mut gone = lock(&shared.gone);
@@ -752,10 +752,10 @@ fn watch(
             }
             shared.ended.notify_all();
             if reader.join().is_err() {
-                eprintln!("The reader of Claude's output failed.");
+                log_error!("The reader of Claude's output failed.");
             }
             if errors.join().is_err() {
-                eprintln!("The reader of Claude's errors failed.");
+                log_error!("The reader of Claude's errors failed.");
             }
             lock(&shared.waiting).clear();
             lock(&shared.protocol).abandon_refresh();
@@ -763,7 +763,7 @@ fn watch(
                 return;
             }
             let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
-            eprintln!("Claude stopped ({status}).");
+            log_error!("Claude stopped ({status}).");
             events(AgentEvent::Error {
                 message: format!("Claude stopped ({status}). Send a message to carry on."),
                 code: None,
@@ -792,7 +792,7 @@ fn read(
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
-                eprintln!("Could not read from Claude: {error}");
+                log_error!("Could not read from Claude: {error}");
                 break;
             }
         }
@@ -830,7 +830,7 @@ fn read(
 /// output and environment values, so none of it is kept or logged.
 fn drain(mut stderr: ChildStderr) {
     if let Err(error) = io::copy(&mut stderr, &mut io::sink()) {
-        eprintln!("Could not read Claude's errors: {}", error.kind());
+        log_error!("Could not read Claude's errors: {}", error.kind());
     }
 }
 

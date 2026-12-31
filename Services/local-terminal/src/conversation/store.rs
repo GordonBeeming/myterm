@@ -238,7 +238,7 @@ impl Store {
                 .connection
                 .execute_batch("ROLLBACK TO work; RELEASE work")
             {
-                eprintln!("Could not undo a conversation log change: {error}");
+                log_error!("Could not undo a conversation log change: {error}");
             }
         }
     }

@@ -576,7 +576,7 @@ impl StoppingShell {
             signal_group(shell_group(&child)?, libc::SIGHUP)
         });
         if let Err(error) = result {
-            eprintln!("Could not hang up local terminal shell: {error}");
+            log_error!("Could not hang up local terminal shell: {error}");
         }
         let mut shell = Self {
             child,
@@ -618,7 +618,7 @@ impl StoppingShell {
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return true,
             Err(error) => {
                 if !self.wait_error_logged {
-                    eprintln!(
+                    log_error!(
                         "Could not wait for local terminal shell {}: {error}",
                         self.child.id()
                     );
@@ -640,7 +640,7 @@ impl StoppingShell {
                 }
                 Err(error) => {
                     if !self.kill_error_logged {
-                        eprintln!(
+                        log_error!(
                             "Could not kill local terminal shell {}: {error}",
                             self.child.id()
                         );
@@ -666,7 +666,7 @@ impl StoppingShell {
                 Err(error) if error.raw_os_error() == Some(libc::ECHILD) => self.child_gone = true,
                 Err(error) => {
                     if !self.wait_error_logged {
-                        eprintln!(
+                        log_error!(
                             "Could not wait for local terminal shell {}: {error}",
                             self.child.id()
                         );
@@ -702,7 +702,7 @@ impl StoppingShell {
             // anything still belongs to the session.
             if let Err(error) = signal_group(session, libc::SIGKILL) {
                 if !self.kill_error_logged {
-                    eprintln!("Could not kill local terminal shell {session}: {error}");
+                    log_error!("Could not kill local terminal shell {session}: {error}");
                     self.kill_error_logged = true;
                 }
             }
@@ -770,7 +770,7 @@ fn all_pids() -> Vec<libc::pid_t> {
         }
         capacity *= 2;
     }
-    eprintln!("The process list kept growing; some processes may be missing from it.");
+    log_error!("The process list kept growing; some processes may be missing from it.");
     Vec::new()
 }
 

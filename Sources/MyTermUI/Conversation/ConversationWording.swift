@@ -55,6 +55,15 @@ public enum ConversationWording {
         [stateTitle(state), stateDetail(state)].compactMap { $0 }.joined(separator: " · ")
     }
 
+    public static func quiet(minutes: Int) -> String {
+        "No activity for \(minutes) min"
+    }
+
+    public static let quietHelp = """
+        The agent has sent nothing for this long. A long command can be the reason. \
+        If it seems stuck, stop it and send a message.
+        """
+
     public static func backgroundCount(_ tasks: [ConversationBackgroundTask]) -> String {
         "\(tasks.count) in background"
     }

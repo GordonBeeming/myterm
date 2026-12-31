@@ -1,7 +1,8 @@
 //! Closes off what was running when the host last stopped. Nothing is sent or run again.
 
 use crate::conversation::events::{
-    Delivery, Event, EventBody, ItemStatus, PromptOutcome, State, StateKind, TurnStatus, WaitingFor,
+    lost_work, Delivery, Event, EventBody, ItemStatus, PromptOutcome, State, StateKind, TurnStatus,
+    WaitingFor,
 };
 use crate::conversation::protocol::Failure;
 use crate::conversation::store::{Record, Store};
@@ -11,18 +12,33 @@ const STOPPED: &str = "The conversation server stopped while this was running.";
 
 pub fn run(store: &mut Store) -> Result<(), Failure> {
     for record in store.records()? {
-        store.atomically(|| recover(store, record))?;
+        store.atomically(|| close(store, record, STOPPED, false))?;
     }
     Ok(())
 }
 
-fn append(store: &Store, conversation: &str, body: EventBody) -> Result<(), Failure> {
-    let event = Event::new(body)
-        .map_err(|_| Failure::internal("A conversation event could not be encoded."))?;
-    store.append(conversation, &event).map(|_| ())
+/// What closing a conversation off wrote, for whoever is watching it.
+pub struct Closed {
+    pub record: Record,
+    pub events: Vec<(u64, Event)>,
 }
 
-fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
+/// Closes off one conversation whose agent has gone, saying why with `reason`. `failed` says it was
+/// cut short even if the log never heard that anything had begun.
+pub fn close(
+    store: &Store,
+    mut record: Record,
+    reason: &str,
+    failed: bool,
+) -> Result<Closed, Failure> {
+    let mut events = Vec::new();
+    let mut append = |conversation: &str, body: EventBody| -> Result<(), Failure> {
+        let event = Event::new(body)
+            .map_err(|_| Failure::internal("A conversation event could not be encoded."))?;
+        let seq = store.append(conversation, &event)?;
+        events.push((seq, event));
+        Ok(())
+    };
     let id = record.summary.id.clone();
     // A message caught mid-send may or may not have reached the agent. One still queued never
     // left, but sending it now would start work nobody is watching for.
@@ -34,7 +50,6 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
         for message in store.messages(&id, from)? {
             store.set_delivery(&id, &message.message, to)?;
             append(
-                store,
                 &id,
                 EventBody::MessageDelivery {
                     message: message.message,
@@ -54,14 +69,14 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
     }
     // What the log says is open counts, whatever the saved summary last managed to say. A
     // question on its own does not: the agent was not waiting for it.
-    let interrupted = !turns.is_empty()
+    let interrupted = failed
+        || !turns.is_empty()
         || !items.is_empty()
         || state.kind == StateKind::Working
         || !state.background.is_empty()
         || (state.kind == StateKind::Waiting && state.waiting_for != Some(WaitingFor::Message));
     for prompt in prompts {
         append(
-            store,
             &id,
             EventBody::PromptResolved {
                 prompt,
@@ -73,11 +88,11 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
         )?;
     }
     if !interrupted {
-        return Ok(());
+        return Ok(Closed { record, events });
     }
+    let reason = format!("{reason}{}", lost_work(&state.background));
     for item in items {
         append(
-            store,
             &id,
             EventBody::ItemCompleted {
                 item,
@@ -91,7 +106,6 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
     }
     for turn in turns {
         append(
-            store,
             &id,
             EventBody::TurnCompleted {
                 turn,
@@ -102,21 +116,20 @@ fn recover(store: &Store, mut record: Record) -> Result<(), Failure> {
         )?;
     }
     append(
-        store,
         &id,
         EventBody::Error {
-            message: STOPPED.into(),
+            message: reason,
             code: None,
         },
     )?;
     record.summary.state = State::waiting(WaitingFor::Message, None);
     record.summary.updated_at = util::now_iso();
     append(
-        store,
         &id,
         EventBody::StateChanged {
             state: record.summary.state.clone(),
         },
     )?;
-    store.save(&record)
+    store.save(&record)?;
+    Ok(Closed { record, events })
 }
