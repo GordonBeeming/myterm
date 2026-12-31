@@ -77,6 +77,7 @@ impl Session {
         let agent = codex
             .start(
                 StartOptions {
+                    approve_all: None,
                     folder: folder.path().into(),
                     environment,
                     model: None,
@@ -1232,6 +1233,7 @@ fn a_signed_out_or_missing_codex_says_what_to_do() {
     let folder = tempfile::tempdir().unwrap();
     let refused = missing.start(
         StartOptions {
+            approve_all: None,
             folder: folder.path().into(),
             environment: environment(&[]),
             model: None,

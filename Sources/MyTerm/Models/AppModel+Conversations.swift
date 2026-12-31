@@ -80,6 +80,11 @@ extension AppModel {
         conversations.refreshOptions()
     }
 
+    func setApprovesAllInFullAccess(_ isOn: Bool) {
+        updateGlobalSettings { $0.approvesAllInFullAccess = isOn }
+        applyFullAccessSetting()
+    }
+
     func setUnifiesSkillTrigger(_ isOn: Bool) {
         updateGlobalSettings { $0.unifiesSkillTrigger = isOn }
         conversations.setUnifiedSkillTrigger(isOn)
@@ -96,7 +101,9 @@ extension AppModel {
     private func applyFullAccessSetting() {
         guard let server = conversations.server, !conversations.usesFixture else { return }
         do {
-            try server.files.setFullAccess(store.globalSettings.allowsFullConversationAccess)
+            let settings = store.globalSettings
+            try server.files.setFullAccess(settings.allowsFullConversationAccess,
+                                           approvesAll: settings.approvesAllInFullAccess)
         } catch {
             errorDescription = "Could not change full access for conversations: \(error.localizedDescription)"
         }

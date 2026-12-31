@@ -21,6 +21,8 @@ pub struct StartOptions {
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub permissions: Permissions,
+    /// While this file exists, full access also accepts what a hook or a rule says to ask about.
+    pub approve_all: Option<PathBuf>,
     pub profile: Option<String>,
     /// The agent's own session to resume, if it has had one.
     pub session_id: Option<String>,

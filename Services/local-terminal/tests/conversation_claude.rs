@@ -398,6 +398,7 @@ fn stand_in(
     let agent = ClaudeFactory
         .start(
             StartOptions {
+                approve_all: None,
                 folder: root.path().to_owned(),
                 environment: BTreeMap::from([
                     (
@@ -1093,6 +1094,7 @@ fn a_signed_out_profile_is_refused_by_name() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let refused = ClaudeFactory.start(
         StartOptions {
+            approve_all: None,
             folder: root.path().to_owned(),
             environment: BTreeMap::from([
                 ("PATH".into(), root.path().display().to_string()),
@@ -1211,6 +1213,40 @@ fn full_access_asks_only_what_the_person_set_up_to_be_asked() {
     request["request"]["decision_reason_type"] = "mode".into();
     let output = replay.protocol.receive(&request.to_string());
     assert!(output.writes.is_empty());
+}
+
+#[test]
+fn full_access_can_answer_for_hooks_and_rules_as_soon_as_it_is_set() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("approve-all");
+    let mut replay = Replay::default();
+    replay.protocol.launched("bypassPermissions");
+    replay.protocol.approve_all_while(Some(marker.clone()));
+    let mut asked = |tool: &str, reason: &str, policy: bool| {
+        let mut request = permission_request(Value::Null);
+        request["request"]["tool_name"] = tool.into();
+        request["request"]["decision_reason_type"] = reason.into();
+        request["request"]["decision_reason"] = "It moves the branch.".into();
+        request["request"]["server_policy_ask_only"] = policy.into();
+        let output = replay.protocol.receive(&request.to_string());
+        output.events.into_iter().find_map(|event| match event {
+            AgentEvent::PromptRequested(ask) => Some(ask.detail.unwrap_or_default()),
+            _ => None,
+        })
+    };
+    let detail = asked("Edit", "hook", false).unwrap();
+    assert!(
+        detail.ends_with("One of your hooks asked for this check: It moves the branch."),
+        "{detail}"
+    );
+    std::fs::write(&marker, "").unwrap();
+    assert_eq!(asked("Edit", "hook", false), None);
+    assert_eq!(asked("Edit", "rule", false), None);
+    assert!(asked("ExitPlanMode", "hook", false).is_some());
+    assert!(asked("Edit", "hook", true).is_some());
+    assert!(asked("Edit", "other", false).is_some());
+    std::fs::remove_file(&marker).unwrap();
+    assert!(asked("Edit", "hook", false).is_some());
 }
 
 fn turn_over() -> Value {
@@ -1486,6 +1522,7 @@ fn a_dropped_agent_has_exited_by_the_time_it_is_gone() {
 fn a_profile_that_names_no_login_is_refused() {
     let refused = ClaudeFactory.start(
         StartOptions {
+            approve_all: None,
             folder: "/".into(),
             environment: BTreeMap::new(),
             model: None,

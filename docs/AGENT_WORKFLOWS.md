@@ -202,7 +202,7 @@ Turn on **Use conversations (beta)** in Settings, under Conversations. MyTerm st
 
 MyTerm on the Mac remembers the agent, profile, model, reasoning, permissions and worktree choice you last started a conversation with in each project. Opening a new conversation there, or switching **Project:** to it, brings them back. Anything you change in the new conversation first stays as you set it when you switch project, except **auto** and **full access**, which only hold for the project you picked them in. Permissions you never picked keep following Settings and the setup script.
 
-With **full access** on, MyTerm accepts what Claude Code asks to do. It still shows you a plan to approve, a question the agent asks, and anything your own hooks or `ask` rules say to check with you.
+With **full access** on, MyTerm accepts what Claude Code asks to do. It still shows you a plan to approve, a question the agent asks, and anything your own hooks or `ask` rules say to check with you, with the reason they gave. To have those accepted too, turn on **Approve everything in full access** in Settings, under Conversations. It counts straight away for conversations already open.
 
 While the agent is working, <kbd>Return</kbd> queues your message until it finishes. <kbd>⌘↩</kbd>, or **Steer**, sends it into the work under way instead. Claude Code reads it when its current tool finishes, and Codex takes it straight away. To steer messages you have already queued, use the button on the last one. The whole queue goes together, in the order you wrote it, and steering a new message takes anything queued ahead of it too. A message the agent can't take stays queued.
 

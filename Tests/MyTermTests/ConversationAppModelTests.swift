@@ -472,6 +472,25 @@ final class ConversationAppModelTests: XCTestCase {
         XCTAssertNil(model.errorDescription)
     }
 
+    func testApprovingEverythingNeedsFullAccessAndIsOffUntilChosen() throws {
+        let model = try makeModel()
+        let marker = server.files.approveAll.path
+        XCTAssertEqual(server.files.approveAll.lastPathComponent, "conversations.approve-all")
+
+        model.setAllowsFullConversationAccess(true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+        model.setApprovesAllInFullAccess(true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+
+        model.setAllowsFullConversationAccess(false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "nothing to approve without it")
+        model.setAllowsFullConversationAccess(true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker), "the choice is kept")
+        model.setApprovesAllInFullAccess(false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+        XCTAssertNil(model.errorDescription)
+    }
+
     func testASettingsChangeAsksForTheChoicesAgain() async throws {
         let (model, transport, _, _) = try await openedConversation()
         func asked() async -> Int { await transport.requests(of: .options).count }
