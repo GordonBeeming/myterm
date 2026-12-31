@@ -189,7 +189,7 @@ impl Supervisor {
             .and_then(|program| build_line(&program))
             .and_then(|line| replace(&self.paths.build, &line));
         if let Err(error) = written {
-            eprintln!("Could not record which build the conversation host should run: {error}");
+            log_error!("Could not record which build the conversation host should run: {error}");
         }
     }
 
@@ -197,7 +197,7 @@ impl Supervisor {
         let delay = self.delay.unwrap_or(FIRST_DELAY);
         self.delay = Some((delay * 2).min(LONGEST_DELAY));
         self.retry_at = Some(now + delay);
-        eprintln!("{problem} Terminals are not affected. The next start waits {delay:?}.");
+        log_error!("{problem} Terminals are not affected. The next start waits {delay:?}.");
     }
 }
 

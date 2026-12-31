@@ -733,7 +733,7 @@ fn export_deployment_credential(
     let file_confirmed = match publish_file(temporary, destination, &bytes) {
         Ok(()) => true,
         Err(error) => {
-            eprintln!("Could not confirm deployment credential file: {error}");
+            log_error!("Could not confirm deployment credential file: {error}");
             false
         }
     };

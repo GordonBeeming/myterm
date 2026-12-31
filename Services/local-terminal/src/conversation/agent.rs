@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::events::{
-    BackgroundTask, Choice, Image, ItemKind, ItemStatus, Permissions, PromptKind, Status,
-    TurnStatus,
+    BackgroundTask, Choice, DetailFormat, Image, ItemKind, ItemStatus, Permissions, PromptKind,
+    Status, TurnStatus,
 };
 use super::protocol::{Decision, Failure};
 
@@ -55,6 +55,7 @@ pub struct PromptAsk {
     pub kind: PromptKind,
     pub title: String,
     pub detail: Option<String>,
+    pub detail_format: Option<DetailFormat>,
     pub command: Option<String>,
     pub options: Vec<Choice>,
     pub multi: bool,

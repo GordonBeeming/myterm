@@ -134,3 +134,58 @@ private actor RestartTestSleeper {
     func wait() async { await withCheckedContinuation { waiting.append($0) } }
     func resumeFirst() { waiting.removeFirst().resume() }
 }
+
+@MainActor
+final class RestartInventoryTests: XCTestCase {
+    private func harness() throws -> AgentTestHarness {
+        try AgentTestHarness { directory in
+            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        }
+    }
+
+    func testAnAgentInFrontWithNoSavedSessionIsExpectedAndWarnedAbout() throws {
+        let model = try harness().model
+        let tab = try XCTUnwrap(model.selectedWorkspace.selectedTab)
+        model.foregroundAgentTabs[tab.id] = .codex
+
+        let agents = model.restartInventory().agents
+        XCTAssertEqual(agents.map(\.agent), [.codex])
+        XCTAssertEqual(agents.first?.problem, .noSavedSession)
+    }
+
+    func testAPlainShellIsNotAnAgent() throws {
+        XCTAssertEqual(try harness().model.restartInventory(), RestartInventory())
+    }
+
+    func testEvidenceNeedsAHookReportSinceTheRestartFromAnAgentStillThere() throws {
+        let model = try harness().model
+        let tab = try XCTUnwrap(model.selectedWorkspace.selectedTab)
+        let since = Date()
+        model.agentHookReportDates[tab.id] = since.addingTimeInterval(1)
+        XCTAssertTrue(model.restartEvidence(since: since).isEmpty)
+        model.liveAgentTabs[tab.id] = "claude"
+        XCTAssertEqual(model.restartEvidence(since: since), [tab.id])
+        XCTAssertTrue(model.restartEvidence(since: since.addingTimeInterval(2)).isEmpty)
+    }
+
+    func testProblemsAreAnnouncedOnlyWhenTheRestartWindowIsNotOnScreen() throws {
+        let harness = try harness()
+        let model = harness.model
+        model.connectRestartReporting()
+        var report = RestartReport(inventory: RestartInventory(agents: [RestartExpectedAgent(
+            tab: RestartTabRef(workspaceID: model.selectedWorkspace.id, tabID: TabID(rawValue: UUID()),
+                               workspaceName: "game", tabName: "prototype", serverSession: nil),
+            agent: .codex, problem: .noSavedSession)]), now: Date())
+        report.beginRestarting(at: Date())
+        report.beginResuming(at: Date())
+
+        model.isRestartWindowVisible = { true }
+        model.updates.restartFinishedWithProblems(report)
+        XCTAssertTrue(harness.poster.restartResults.isEmpty)
+
+        model.isRestartWindowVisible = { false }
+        model.updates.restartFinishedWithProblems(report)
+        XCTAssertEqual(harness.poster.restartResults.map(\.title), ["The agent didn’t come back"])
+        XCTAssertEqual(harness.poster.restartResults.map(\.body), ["1 needs a look"])
+    }
+}

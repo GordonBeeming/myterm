@@ -1,4 +1,4 @@
-use crate::restore::RestoreTiming;
+use crate::restore::{RestoreTiming, ResumeFailure, ResumeState};
 use crate::server::{RestartReport, Server};
 use crate::session::Shell;
 use crate::tests::{receive, send, TestDirectory};
@@ -1186,6 +1186,43 @@ fn a_run_requested_after_someone_typed_is_refused() -> io::Result<()> {
 }
 
 #[test]
+fn a_failed_resume_runs_again_when_a_person_asks_and_once_for_each_ask() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let command = "echo x >> runs; false";
+    let (owner, mut terminal) = restart_with_command(&directory, &work, command, online())?;
+    let gave_up = "The shell is ready.";
+    read_until(&mut terminal, gave_up)?;
+    assert_eq!(runs(&work, "runs"), 4, "one attempt and three retries");
+    // Someone typed since, and left a line unfinished.
+    send(&mut terminal, 3, b"echo prompt-works\n")?;
+    read_until(&mut terminal, "prompt-works\r\n")?;
+    send(&mut terminal, 3, b"touch half-typed ")?;
+    read_until(&mut terminal, "half-typed ")?;
+    let ask = |rearm: &str, retry: bool, revision: u64| {
+        set_restore(
+            &owner,
+            &format!(
+                r#"{{"command":"{command}","run":true,"retry":{retry},"rearm":"{rearm}","revision":{revision}}}"#
+            ),
+        )
+    };
+    let far = u64::MAX - 10;
+    assert_eq!(ask("again-0", false, far)?, b"Terminal restore saved");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(runs(&work, "runs"), 4, "only a person asking again starts it again");
+    assert_eq!(ask("again-1", true, far + 1)?, b"Terminal restore saved");
+    read_until(&mut terminal, gave_up)?;
+    assert_eq!(runs(&work, "runs"), 8, "the ask gets the usual attempts");
+    assert!(!work.join("half-typed").exists(), "the unfinished line was cleared, not run");
+    // The first reply was lost, so the client repeats itself.
+    assert_eq!(ask("again-1", true, far + 1)?, b"Terminal restore saved");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(runs(&work, "runs"), 8, "a repeat of one ask starts nothing");
+    Ok(())
+}
+
+#[test]
 fn specs_saved_beside_the_socket_move_to_the_durable_store_once() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -2350,5 +2387,347 @@ fn bad_restart_requests_get_one_plain_sentence() -> io::Result<()> {
     }
     assert!(owner.restart_has_not_happened());
     assert_eq!(busy_agents(&owner), 0);
+    Ok(())
+}
+
+/// A run that has typed its launcher, and where that launcher is.
+fn typed_run(directory: &Path, timing: &RestoreTiming) -> (RestoreRun, PathBuf) {
+    let mut run = RestoreRun::new("agent".into(), None, "typed".into());
+    let launcher = typed_launcher(&run.advance(&idle_shell(directory), timing));
+    assert_eq!(run.state(), ResumeState::Resuming);
+    (run, launcher)
+}
+
+fn finished_with(
+    directory: &Path,
+    timing: &RestoreTiming,
+    status: &str,
+    prepare: impl FnOnce(&mut RestoreRun),
+) -> io::Result<ResumeState> {
+    let (mut run, launcher) = typed_run(directory, timing);
+    prepare(&mut run);
+    fs::write(launcher.with_extension("status"), status)?;
+    run.advance(&idle_shell(directory), timing);
+    Ok(run.state())
+}
+
+#[test]
+fn a_run_that_cannot_start_records_why() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let elsewhere = directory.0.join("elsewhere");
+    fs::create_dir(&elsewhere)?;
+    let timing = RestoreTiming {
+        prompt_wait: Duration::ZERO,
+        network_expiry: Duration::ZERO,
+        ..fast_timing()
+    };
+    let new = |folder: Option<PathBuf>| RestoreRun::new("agent".into(), folder, "why".into());
+    let state = |mut run: RestoreRun, shell: ShellState<'_>, timing: &RestoreTiming| {
+        run.advance(&shell, timing);
+        run.state()
+    };
+    let failed = ResumeState::Failed;
+    let shell = || idle_shell(&directory.0);
+    assert_eq!(new(None).state(), ResumeState::Waiting);
+    assert_eq!(
+        state(
+            new(None).without_integration(Some("none".into())),
+            shell(),
+            &timing
+        ),
+        failed(ResumeFailure::NoShellIntegration)
+    );
+    let silent = ShellState {
+        prompt_ready: false,
+        ..shell()
+    };
+    assert_eq!(
+        state(new(None), silent, &timing),
+        failed(ResumeFailure::NoPrompt)
+    );
+    let busy = ShellState {
+        foreground_idle: false,
+        ..shell()
+    };
+    assert_eq!(
+        state(new(None), busy, &timing),
+        failed(ResumeFailure::PaneBusy)
+    );
+    assert_eq!(
+        state(new(Some(directory.0.join("gone"))), shell(), &timing),
+        failed(ResumeFailure::FolderMissing)
+    );
+    assert_eq!(
+        state(new(Some(elsewhere)), shell(), &timing),
+        failed(ResumeFailure::WrongFolder)
+    );
+    let offline = ShellState {
+        network: false,
+        ..shell()
+    };
+    assert_eq!(
+        state(new(None), offline, &timing),
+        failed(ResumeFailure::NetworkTimeout)
+    );
+    let offline = ShellState {
+        network: false,
+        ..shell()
+    };
+    assert_eq!(
+        state(new(None), offline, &fast_timing()),
+        ResumeState::WaitingForNetwork
+    );
+    let nowhere = ShellState {
+        scripts: None,
+        ..shell()
+    };
+    assert_eq!(
+        state(new(None), nowhere, &timing),
+        failed(ResumeFailure::LaunchFailed)
+    );
+    let mut cancelled = new(None);
+    cancelled.cancel_injection();
+    assert_eq!(cancelled.state(), failed(ResumeFailure::Cancelled));
+    Ok(())
+}
+
+#[test]
+fn how_a_launcher_finishes_decides_the_outcome() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let path = directory.0.as_path();
+    let failed = ResumeState::Failed;
+    let mut timing = fast_timing();
+    timing.backoff = Vec::new();
+    let nothing = |_: &mut RestoreRun| {};
+    assert_eq!(
+        finished_with(path, &timing, "1", nothing)?,
+        failed(ResumeFailure::AgentFailed)
+    );
+    assert_eq!(
+        finished_with(path, &timing, "0", nothing)?,
+        failed(ResumeFailure::Ended)
+    );
+    assert_eq!(
+        finished_with(path, &timing, "130", RestoreRun::cancel_injection)?,
+        failed(ResumeFailure::Cancelled)
+    );
+    assert_eq!(
+        finished_with(path, &timing, "0", RestoreRun::agent_reported)?,
+        ResumeState::Back
+    );
+    assert_eq!(
+        finished_with(path, &timing, "1", RestoreRun::agent_reported)?,
+        failed(ResumeFailure::AgentFailed),
+        "a report does not outlast an early crash"
+    );
+    timing.early_failure_window = Duration::ZERO;
+    for status in ["0", "1"] {
+        assert_eq!(
+            finished_with(path, &timing, status, nothing)?,
+            ResumeState::Back
+        );
+    }
+
+    // Still alive past the window is back, before it has exited at all.
+    let (mut run, launcher) = typed_run(path, &timing);
+    fs::write(
+        launcher.with_extension("pid"),
+        std::process::id().to_string(),
+    )?;
+    run.advance(&idle_shell(path), &timing);
+    assert_eq!(run.state(), ResumeState::Back);
+
+    let mut timing = fast_timing();
+    timing.backoff = Vec::new();
+    timing.launch_wait = Duration::ZERO;
+    let (mut run, _launcher) = typed_run(path, &timing);
+    run.advance(&idle_shell(path), &timing);
+    assert_eq!(
+        run.state(),
+        failed(ResumeFailure::LaunchFailed),
+        "it never started"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_retry_in_backoff_is_still_resuming() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let mut timing = fast_timing();
+    timing.backoff = vec![Duration::from_secs(60)];
+    let state = finished_with(&directory.0, &timing, "1", RestoreRun::agent_reported)?;
+    assert_eq!(state, ResumeState::Resuming);
+    Ok(())
+}
+
+fn status(owner: &Owner) -> io::Result<serde_json::Value> {
+    let (kind, payload) = restart_reply(owner, &[0; 16], r#"{"action":"status"}"#)?;
+    assert_eq!(
+        kind,
+        RESTART_STATUS,
+        "{}",
+        String::from_utf8_lossy(&payload)
+    );
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+fn keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map_or_else(Vec::new, |object| object.keys().cloned().collect());
+    keys.sort();
+    keys
+}
+
+fn sample() -> io::Result<serde_json::Value> {
+    Ok(serde_json::from_str(include_str!(
+        "../tests/fixtures/restart-status.json"
+    ))?)
+}
+
+/// The one resume entry, as `(state, reason)`.
+fn resume_of(owner: &Owner) -> (String, String) {
+    let entry = status(owner)
+        .map(|status| status["resumes"][0].clone())
+        .unwrap_or_default();
+    let text = |key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+    (text("state"), text("reason"))
+}
+
+fn wait_for_resume(owner: &Owner, state: &str, reason: &str) {
+    wait_for(&format!("the resume to be {state} {reason}"), || {
+        resume_of(owner) == (state.to_owned(), reason.to_owned())
+    });
+}
+
+const RESTORED_SESSION: &str = "47474747-4747-4747-4747-474747474747";
+const REPORT_SCRIPT: &str = "printf '\\033]7337;agent=claude;event=working\\007'\n";
+
+#[test]
+fn a_resume_is_back_when_its_hook_reports_and_lists_the_working_agent() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    fs::write(work.join("agent.sh"), format!("{REPORT_SCRIPT}sleep 40\n"))?;
+    let (owner, _terminal) = restart_with_command(&directory, &work, "sh agent.sh", online())?;
+    // The window is 20 seconds, so only the report can have said so this soon.
+    let asked = Instant::now();
+    wait_for_resume(&owner, "back", "");
+    assert!(asked.elapsed() < Duration::from_secs(15));
+    let status = status(&owner)?;
+    let sample = sample()?;
+    let mut expected = keys(&sample);
+    expected.retain(|key| key != "error");
+    assert_eq!(keys(&status), expected);
+    assert_eq!(keys(&status["agents"][0]), keys(&sample["agents"][0]));
+    assert_eq!(keys(&status["resumes"][0]), keys(&sample["resumes"][3]));
+    assert_eq!(status["agents"][0]["session"], RESTORED_SESSION);
+    assert_eq!(status["resumes"][0]["session"], RESTORED_SESSION);
+    assert_eq!(status["agents"][0]["activity"], "working");
+    assert_eq!(status["agents"][0]["resumable"], true);
+    assert_eq!(status["busy"], 1);
+    assert_eq!(status["agentsTotal"], 1);
+    assert_eq!(status["resumesTotal"], 1);
+    Ok(())
+}
+
+#[test]
+fn a_resume_is_back_when_it_stays_alive_past_the_window() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let timing = RestoreTiming {
+        early_failure_window: Duration::from_millis(300),
+        ..fast_timing()
+    };
+    let (owner, _terminal) = restart_with_timing(&directory, &work, "sleep 40", online(), timing)?;
+    wait_for_resume(&owner, "back", "");
+    Ok(())
+}
+
+#[test]
+fn a_failure_outlives_its_run_until_an_agent_reports_in_the_pane() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    fs::write(work.join("report.sh"), REPORT_SCRIPT)?;
+    let (owner, mut terminal) = restart_with_command(&directory, &work, "false", online())?;
+    wait_for_resume(&owner, "failed", "agentFailed");
+    thread::sleep(Duration::from_millis(500));
+    let failed = status(&owner)?;
+    assert_eq!(keys(&failed["resumes"][0]), keys(&sample()?["resumes"][4]));
+    assert_eq!(failed["resumesTotal"], 1);
+    // A person resumes it by hand.
+    send(&mut terminal, 3, b"sh report.sh\n")?;
+    wait_for_resume(&owner, "back", "");
+    Ok(())
+}
+
+#[test]
+fn a_failure_is_still_listed_after_its_shell_exits() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let (owner, mut terminal) = restart_with_command(&directory, &work, "true", online())?;
+    wait_for_resume(&owner, "failed", "ended");
+    send(&mut terminal, 3, b"exit\n")?;
+    receive_end(&mut terminal)?;
+    assert_eq!(resume_of(&owner), ("failed".into(), "ended".into()));
+    Ok(())
+}
+
+#[test]
+fn a_held_resume_waits_for_the_network_and_is_cancelled_by_typing() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let network = Arc::new(AtomicBool::new(false));
+    let (owner, mut terminal) =
+        restart_with_command(&directory, &work, "sleep 40", Arc::clone(&network))?;
+    wait_for_resume(&owner, "waitingForNetwork", "");
+    send(&mut terminal, 3, b"echo mine\n")?;
+    wait_for_resume(&owner, "failed", "cancelled");
+    Ok(())
+}
+
+#[test]
+fn a_pane_that_could_not_be_restored_is_listed_as_failed() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let work = directory.0.join("gone-soon");
+    fs::create_dir(&work)?;
+    {
+        let owner = Owner::start(&directory.0, "first", &store, false)?;
+        let _terminal = launch(&owner, &work)?;
+        set_restore(&owner, r#"{"command":"echo should-not-run"}"#)?;
+        wait_for("the restore command to reach disk", || {
+            stored(&store).contains("should-not-run")
+        });
+    }
+    fs::remove_dir(&work)?;
+    let owner = Owner::start(&directory.0, "second", &store, true)?;
+    let status = status(&owner)?;
+    assert_eq!(status["resumesTotal"], 1);
+    assert_eq!(status["resumes"][0]["session"], RESTORED_SESSION);
+    assert_eq!(resume_of(&owner), ("failed".into(), "folderMissing".into()));
+    Ok(())
+}
+
+#[test]
+fn the_agent_list_follows_what_each_agent_is_doing() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("restore.json");
+    let owner = Owner::start(&directory.0, "first", &store, false)?;
+    let mut terminal = launch(&owner, &directory.0)?;
+    start_agent(&mut terminal)?;
+    report_agent(&mut terminal, "awaitingInput")?;
+    thread::sleep(Duration::from_millis(1100));
+    let waiting = status(&owner)?;
+    let agent = &waiting["agents"][0];
+    assert_eq!(agent["activity"], "awaitingInput");
+    assert_eq!(agent["resumable"], false);
+    assert!(agent["forSeconds"].as_u64() >= Some(1), "{agent}");
+    assert!(agent["quietSeconds"].as_u64() >= Some(1), "{agent}");
+    assert_eq!(waiting["resumesTotal"], 0);
+    report_agent(&mut terminal, "exited")?;
+    let gone = status(&owner)?;
+    assert_eq!(gone["busy"], 0);
+    assert_eq!(gone["agentsTotal"], 0);
+    assert_eq!(gone["agents"].as_array().map(Vec::len), Some(0));
     Ok(())
 }

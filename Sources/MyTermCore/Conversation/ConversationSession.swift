@@ -42,6 +42,8 @@ public final class ConversationSession {
     /// True when the last list left older conversations out.
     public private(set) var conversationsTruncated = false
     public private(set) var timelines: [String: ConversationTimeline] = [:]
+    /// When each open conversation last sent anything, to within a few seconds.
+    public private(set) var lastHeard: [String: Date] = [:]
     /// Why a conversation could not be caught up.
     public private(set) var subscriptionProblems: [String: String] = [:]
     /// Conversations whose transcript has caught up and is receiving live events.
@@ -145,6 +147,7 @@ public final class ConversationSession {
                 unlogged[candidate] = messages.isEmpty ? nil : messages
             }
             timelines[candidate] = nil
+            lastHeard[candidate] = nil
             subscriptionProblems[candidate] = nil
             closed.removeAll { $0 == candidate }
             excess -= 1
@@ -526,12 +529,19 @@ public final class ConversationSession {
             let push = try decoder.decode(ConversationEventPush.self, from: frame.payload)
             guard opened.contains(push.conversation) else { return }
             timelines[push.conversation]?.apply(push.event, seq: push.seq)
+            hear(push.conversation)
             if timelines[push.conversation]?.needsCatchUp != nil { synchronize(push.conversation) }
         case .listUpdate:
             upsert(try decoder.decode(ConversationListUpdate.self, from: frame.payload).summary)
         case .part, nil:
             throw ConversationSessionError.invalidReply("reply kind \(frame.kind)")
         }
+    }
+
+    /// Views read this, so an answer arriving in pieces does not change it with every piece.
+    private func hear(_ conversation: String, at now: Date = Date()) {
+        if let last = lastHeard[conversation], now.timeIntervalSince(last) < 5 { return }
+        lastHeard[conversation] = now
     }
 
     private struct ReplyID: Decodable {
@@ -567,6 +577,9 @@ public final class ConversationSession {
                 }
                 // Cancelled means a newer catch-up has taken over.
                 guard !Task.isCancelled else { return }
+                // Quiet is counted from here when nothing has been pushed yet. Reconnecting to an
+                // agent that said nothing meanwhile does not restart the count.
+                if lastHeard[conversation] == nil || !page.events.isEmpty { hear(conversation) }
                 let timeline = timeline(for: conversation)
                 if page.live, timeline.needsCatchUp == nil {
                     // The log's opening summary can be older than the list's, e.g. after a setup

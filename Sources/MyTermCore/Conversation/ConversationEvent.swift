@@ -274,6 +274,8 @@ public struct ConversationPrompt: Codable, Hashable, Sendable {
     public var kind: ConversationPromptKind
     public var title: String
     public var detail: String?
+    /// How `detail` is written: `markdown` for prose such as a plan. Absent for text to show as it is.
+    public var detailFormat: String?
     public var command: String?
     public var options: [ConversationPromptOption]
     public var multi: Bool?
@@ -284,13 +286,14 @@ public struct ConversationPrompt: Codable, Hashable, Sendable {
     public var count: Int?
 
     public init(prompt: String, turn: String, kind: ConversationPromptKind, title: String, detail: String? = nil,
-                command: String? = nil, options: [ConversationPromptOption], multi: Bool? = nil, blocking: Bool,
+                detailFormat: String? = nil, command: String? = nil, options: [ConversationPromptOption], multi: Bool? = nil, blocking: Bool,
                 group: String? = nil, index: Int? = nil, count: Int? = nil) {
         self.prompt = prompt
         self.turn = turn
         self.kind = kind
         self.title = title
         self.detail = detail
+        self.detailFormat = detailFormat
         self.command = command
         self.options = options
         self.multi = multi
@@ -299,6 +302,8 @@ public struct ConversationPrompt: Codable, Hashable, Sendable {
         self.index = index
         self.count = count
     }
+
+    public var isDetailMarkdown: Bool { detailFormat == "markdown" }
 }
 
 public struct ConversationPromptResolution: Codable, Hashable, Sendable {

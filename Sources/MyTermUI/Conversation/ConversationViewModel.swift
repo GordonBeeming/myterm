@@ -631,6 +631,16 @@ public final class ConversationViewModel {
         }
     }
 
+    static let quietAfter: TimeInterval = 10 * 60
+
+    /// Whole minutes a working agent has sent nothing for, once that is long enough to mention.
+    public func quietMinutes(at now: Date) -> Int? {
+        guard isConnected, let conversationID, isWorking || state.worksInBackground,
+              let last = [session.lastHeard[conversationID], workingSince].compactMap({ $0 }).max() else { return nil }
+        let quiet = now.timeIntervalSince(last)
+        return quiet >= Self.quietAfter ? Int(quiet / 60) : nil
+    }
+
     // MARK: Opening links
 
     /// Links come from agent output, so only web and file addresses are ever handed to the host app.

@@ -68,7 +68,7 @@ pub fn run_and_sweep(
     let output = run_in_group(command, input, timeout, stdout_limit, &mut group);
     if let Some(group) = group {
         if let Err(error) = end_group(|| signal_group(group), GROUP_TIMEOUT) {
-            eprintln!("Could not stop everything a helper started: {error}");
+            log_error!("Could not stop everything a helper started: {error}");
         }
     }
     output
@@ -138,7 +138,7 @@ fn kill_group(group: libc::pid_t) {
     if unsafe { libc::killpg(group, libc::SIGKILL) } == -1 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
-            eprintln!("Could not stop a helper process: {error}");
+            log_error!("Could not stop a helper process: {error}");
         }
     }
 }

@@ -1,4 +1,8 @@
 use rand::RngCore;
+use std::ffi::CString;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +69,21 @@ pub fn iso(seconds: i64) -> String {
     )
 }
 
+/// Bytes the volume holding `path` can still take, or nothing when that cannot be told.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut volume = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is a C string and the call fills in `volume` when it returns 0.
+    let volume = unsafe {
+        if libc::statvfs(path.as_ptr(), volume.as_mut_ptr()) != 0 {
+            return None;
+        }
+        volume.assume_init()
+    };
+    #[allow(clippy::unnecessary_cast)] // Their widths differ between systems.
+    Some(volume.f_bavail as u64 * volume.f_frsize as u64)
+}
+
 /// The longest prefix of at most `limit` bytes that ends on a character boundary.
 pub fn prefix(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
@@ -79,6 +98,15 @@ pub fn prefix(text: &str, limit: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tells_how_much_space_is_left() {
+        assert!(super::free_space(std::path::Path::new("/")).is_some());
+        assert_eq!(
+            super::free_space(std::path::Path::new("/no/such/place")),
+            None
+        );
+    }
+
     #[test]
     fn formats_utc_dates() {
         assert_eq!(super::iso(0), "1970-01-01T00:00:00Z");

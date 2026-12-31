@@ -3,7 +3,8 @@ use crate::checkpoint_stream::{
 };
 use crate::permissions;
 use crate::restore::{
-    self, Effect, RestoreRun, RestoreStore, RestoreTiming, SavedSession, ShellState,
+    self, Effect, RestoreRun, RestoreStore, RestoreTiming, ResumeFailure, ResumeState,
+    SavedSession, ShellState,
 };
 use crate::session::{check, LaunchOptions, Session, SessionTable, Shell, StoppingShell};
 use crate::socket::PeerEvents;
@@ -121,6 +122,9 @@ pub struct Server {
     /// is gone, so none of them starts a replacement for a conversation that will return.
     unavailable: std::collections::HashSet<Identifier>,
     session_limit: usize,
+    /// Resumes whose session is not running: never restored, or gone since. A restart is still
+    /// owed an answer for them.
+    lost_resumes: BTreeMap<Identifier, ResumeState>,
     restore_retry_at: Option<Instant>,
     run_directory: Option<std::path::PathBuf>,
     restart: RestartPhase,
@@ -237,6 +241,7 @@ impl Server {
             network_checked: None,
             unavailable: std::collections::HashSet::new(),
             session_limit: MAX_SESSIONS,
+            lost_resumes: BTreeMap::new(),
             restore_retry_at: None,
             run_directory: None,
             restart: RestartPhase::None,
@@ -309,7 +314,7 @@ impl Server {
                 restore::remove_stale_launchers(&directory);
                 self.run_directory = Some(directory);
             }
-            Err(error) => eprintln!("Resume launchers are unavailable: {error}"),
+            Err(error) => log_error!("Resume launchers are unavailable: {error}"),
         }
         self
     }
@@ -324,10 +329,10 @@ impl Server {
         let (mut generation, mut specs) = match restore.store.load() {
             Ok(loaded) => loaded,
             Err(error) => {
-                eprintln!("Could not read saved terminal sessions: {error}");
+                log_error!("Could not read saved terminal sessions: {error}");
                 if self.unavailable.is_empty() {
                     if let Err(error) = restore.store.quarantine() {
-                        eprintln!("Could not set aside unreadable terminal restore state: {error}");
+                        log_error!("Could not set aside unreadable terminal restore state: {error}");
                     }
                 } else {
                     // Panes are waiting on this file. Setting it aside would lose them, so the
@@ -348,7 +353,7 @@ impl Server {
                         generation = generation.max(older_generation);
                         restore.next_generation = generation;
                     }
-                    Err(error) => eprintln!("Could not read earlier saved terminal sessions: {error}"),
+                    Err(error) => log_error!("Could not read earlier saved terminal sessions: {error}"),
                 }
             }
         }
@@ -395,8 +400,12 @@ impl Server {
             // A shell that was already live, such as a pane opened since the last attempt, is not
             // this attempt's to stop or to roll back.
             let existed = id.is_some_and(|id| self.sessions.contains_key(&id));
+            let resumes = spec.command().is_some();
             if let Err(error) = self.restore_one(spec) {
-                eprintln!("Could not restore a saved terminal session: {error}");
+                log_error!("Could not restore a saved terminal session: {error}");
+                if let Some(id) = id.filter(|_| resumes) {
+                    self.lose_resume(id, ResumeState::Failed(ResumeFailure::LaunchFailed));
+                }
             }
             if !existed {
                 restored.extend(id.filter(|id| self.sessions.contains_key(id)));
@@ -415,14 +424,14 @@ impl Server {
                     if migrated {
                         if let Some(legacy) = &restore.legacy {
                             if let Err(error) = std::fs::remove_file(legacy.path()) {
-                                eprintln!("Could not remove earlier saved terminal sessions: {error}");
+                                log_error!("Could not remove earlier saved terminal sessions: {error}");
                             }
                         }
                     }
                 }
             }
             Err(error) => {
-                eprintln!("Could not save restored terminal sessions, so none are served yet: {error}");
+                log_error!("Could not save restored terminal sessions, so none are served yet: {error}");
                 for id in &restored {
                     if let Some(session) = self.sessions.remove(id) {
                         self.stopping_shells.push(session.pty.begin_stop());
@@ -488,6 +497,9 @@ impl Server {
         let Some(options) = spec.restart_options()? else {
             // The folder is gone, so neither a bare shell nor a resumed conversation belongs
             // there. Leaving the pane to its client keeps the choice with the person.
+            if spec.command().is_some() {
+                self.lose_resume(id, ResumeState::Failed(ResumeFailure::FolderMissing));
+            }
             return Ok(());
         };
         // The shell's startup integration announces its first prompt with this token. That
@@ -520,9 +532,14 @@ impl Server {
                 .with_rearm(spec.command_rearm())
                 .without_integration(missing)
         });
+        // A retry after a failed save restores again, so an earlier answer no longer applies.
+        self.lost_resumes.remove(&id);
+        let resume = restore_run.as_ref().map(RestoreRun::state);
         self.sessions.insert(
             id,
             ManagedSession {
+                resume,
+                last_output: Instant::now(),
                 pty,
                 controller: Controller::new(Some(client)),
                 pending_input: VecDeque::new(),
@@ -555,7 +572,7 @@ impl Server {
             }
         }
         if let Err(error) = self.persist_now() {
-            eprintln!("Could not save terminal restore state: {error}");
+            log_error!("Could not save terminal restore state: {error}");
         }
     }
 
@@ -645,7 +662,7 @@ impl Server {
                             let total = bytes.len();
                             session.injection.extend(bytes);
                             if let Err(error) = flush(&mut session.injection, &mut session.pty.master) {
-                                eprintln!("Could not type the saved command: {error}");
+                                log_error!("Could not type the saved command: {error}");
                                 drop_injection = true;
                             } else {
                                 session.injection_partial =
@@ -656,9 +673,14 @@ impl Server {
                         Effect::Completed { command, rearm } => completed = Some((command, rearm)),
                     }
                 }
-                if run.is_finished() {
-                    session.restore_run = None;
-                }
+            }
+            session.record_resume(id);
+            if session
+                .restore_run
+                .as_ref()
+                .is_some_and(RestoreRun::is_finished)
+            {
+                session.restore_run = None;
             }
             if drop_injection {
                 session.cancel_injection_buffer();
@@ -668,7 +690,7 @@ impl Server {
             for text in notices {
                 let line = format!("\r\n\x1b[33mMyTerm: {text}\x1b[0m\r\n");
                 if let Err(error) = self.publish_output(id, &mut session, line.as_bytes()) {
-                    eprintln!("Could not show a terminal restore notice: {error}");
+                    log_error!("Could not show a terminal restore notice: {error}");
                 }
             }
             if let Some((command, rearm)) = completed {
@@ -751,12 +773,19 @@ impl Server {
         // saved command now has, which a request without one inherits from the earlier save.
         let mut staged = None;
         if let (true, Some(command)) = (settings.run, command) {
-            // A person already working in the pane has moved on from where this would type.
-            if !session.restore_ran && !session.user_input_seen {
+            // A person already working in the pane has moved on from where this would type, unless
+            // they are the one asking. Their request names a new run, so a repeat of it whose first
+            // reply was lost starts nothing.
+            let retry = settings.retry
+                && session.restore_run.is_none()
+                && spec.command_rearm().is_some()
+                && spec.command_rearm() != backup.command_rearm();
+            if retry || (!session.restore_ran && !session.user_input_seen) {
                 let missing = spec.missing_integration(self.shell.executable());
                 staged = Some(
                     RestoreRun::new(command, spec.expected_directory(), hex_token(&attachment.session))
                         .with_rearm(spec.command_rearm())
+                        .clearing_line(retry)
                         .without_integration(missing),
                 );
             }
@@ -776,7 +805,12 @@ impl Server {
                     // Nothing more is typed for the old command, but an agent it already started
                     // keeps being tracked.
                     run.cancel();
-                    if run.is_finished() {
+                    session.record_resume(attachment.session);
+                    if session
+                        .restore_run
+                        .as_ref()
+                        .is_some_and(RestoreRun::is_finished)
+                    {
                         session.restore_run = None;
                     }
                 }
@@ -784,6 +818,7 @@ impl Server {
             if let Some(run) = staged {
                 session.restore_ran = true;
                 session.restore_run = Some(run);
+                session.record_resume(attachment.session);
             }
         }
         client.end("Terminal restore saved");
@@ -858,7 +893,7 @@ impl Server {
                         self.connections.insert(fd, client);
                     }
                     Ok(false) => {}
-                    Err(error) => eprintln!("Local terminal client disconnected: {error}"),
+                    Err(error) => log_error!("Local terminal client disconnected: {error}"),
                 }
             }
         }
@@ -871,7 +906,8 @@ impl Server {
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        eprintln!("Local terminal session {id:x?} failed: {error}");
+                        log_error!("Local terminal session {id:x?} failed: {error}");
+                        self.keep_resume(id, session.resume, ResumeFailure::Ended);
                         self.finish_session(id, "Terminal session failed", None);
                         self.stopping_shells.push(session.pty.begin_stop());
                     }
@@ -909,7 +945,7 @@ impl Server {
                 match test.socket.listener.accept() {
                     Ok((stream, _)) => {
                         if let Err(error) = (test.authenticate)(&stream) {
-                            eprintln!("Rejected local terminal peer: {error}");
+                            log_error!("Rejected local terminal peer: {error}");
                             send_rejection(stream, "Untrusted local terminal client");
                         } else {
                             self.admit(stream, std::process::id());
@@ -941,7 +977,7 @@ impl Server {
 
     pub fn admit(&mut self, stream: UnixStream, server_pid: u32) {
         if let Err(error) = stream.set_nonblocking(true) {
-            eprintln!("Could not configure local terminal client socket: {error}");
+            log_error!("Could not configure local terminal client socket: {error}");
             return;
         }
         if !self.can_admit(self.sessions.len(), self.connections.len() + 1) {
@@ -958,9 +994,9 @@ impl Server {
                 // The descriptor budget normally reserves space for this queue.
                 // A lower kernel limit may still reject the connection.
                 self.defer_accept();
-                eprintln!("Local terminal listener is temporarily out of descriptors: {error}");
+                log_error!("Local terminal listener is temporarily out of descriptors: {error}");
             }
-            Err(error) => eprintln!("Could not initialize local terminal client: {error}"),
+            Err(error) => log_error!("Could not initialize local terminal client: {error}"),
         }
     }
 
@@ -968,7 +1004,7 @@ impl Server {
     fn accept_error(&mut self, error: io::Error) -> io::Result<()> {
         if descriptor_exhausted(&error) {
             if self.accept_retry_at.is_none() {
-                eprintln!("Local terminal listener is temporarily out of descriptors: {error}");
+                log_error!("Local terminal listener is temporarily out of descriptors: {error}");
             }
             self.defer_accept();
             return Ok(());
@@ -1069,6 +1105,8 @@ impl Server {
             // dispatch so the grant and its response cannot get separated.
             let reply_size = if kind == LIST_SESSIONS {
                 HEADER_SIZE + 1 + 16 * SESSION_PAGE_SIZE
+            } else if kind == RESTART_SERVER {
+                HEADER_SIZE + MAX_FRAME
             } else {
                 CONTROL_FRAME_SIZE
             };
@@ -1199,12 +1237,17 @@ impl Server {
                 .client
                 .map(|client| SavedSession::new(id, client, attachment.checkpoint, &options));
             let pty = self.shell.start(options).map_err(|error| {
-                eprintln!("Could not start local terminal shell {id:x?}: {error}");
+                log_error!("Could not start local terminal shell {id:x?}: {error}");
                 io::Error::other("Could not start terminal shell. Check the configured shell and working directory.")
             })?;
+            // A pane reopened in place of one that could not be restored keeps its answer, so a
+            // resume typed there by hand can still clear it.
+            let resume = self.lost_resumes.remove(&id);
             self.sessions.insert(
                 id,
                 ManagedSession {
+                    resume,
+                    last_output: Instant::now(),
                     pty,
                     controller: Controller::new(attachment.client),
                     pending_input: VecDeque::new(),
@@ -1371,7 +1414,7 @@ impl Server {
         }
         // A status poll runs every second, so only requests that change something are logged.
         if action != "status" {
-            eprintln!(
+            log_error!(
                 "Restart request: {action} from client {}",
                 hex::encode(requester)
             );
@@ -1398,15 +1441,72 @@ impl Server {
     }
 
     fn restart_status(&self) -> serde_json::Value {
-        let mut status = serde_json::json!({
-            "state": self.restart.name(),
-            "busy": self.busy_agents(),
-            "ownerPid": std::process::id(),
-        });
-        if let Some(error) = &self.restart_error {
-            status["error"] = serde_json::Value::from(error.as_str());
+        let agents = self
+            .busy_sessions()
+            .map(|(id, session)| AgentEntry {
+                session: *id,
+                awaiting_input: session.agent.state == Some(AgentState::AwaitingInput),
+                for_seconds: session
+                    .agent
+                    .since
+                    .map_or(0, |since| since.elapsed().as_secs()),
+                quiet_seconds: session.last_output.elapsed().as_secs(),
+                resumable: self
+                    .restore
+                    .as_ref()
+                    .and_then(|restore| restore.saved.get(id))
+                    .is_some_and(|spec| spec.command().is_some()),
+            })
+            .collect();
+        status_reply(
+            self.restart.name(),
+            std::process::id(),
+            self.restart_error.as_deref(),
+            agents,
+            self.resume_entries(),
+        )
+    }
+
+    /// One entry per session this owner tried to resume.
+    fn resume_entries(&self) -> Vec<(Identifier, ResumeState)> {
+        let mut entries: BTreeMap<Identifier, ResumeState> = self.lost_resumes.clone();
+        // A pane waiting to be restored is coming back, whatever an earlier attempt said.
+        if let Some(restore) = &self.restore {
+            for id in &self.unavailable {
+                if restore
+                    .saved
+                    .get(id)
+                    .is_some_and(|spec| spec.command().is_some())
+                {
+                    entries.insert(*id, ResumeState::Waiting);
+                }
+            }
         }
-        status
+        for (id, session) in &self.sessions {
+            if let Some(state) = session.resume {
+                entries.insert(*id, state);
+            }
+        }
+        entries.into_iter().collect()
+    }
+
+    fn lose_resume(&mut self, id: Identifier, state: ResumeState) {
+        if self.lost_resumes.insert(id, state) != Some(state) {
+            log_resume_failure(id, state);
+        }
+    }
+
+    /// A session that is going away takes its answer with it unless it is kept here.
+    fn keep_resume(&mut self, id: Identifier, resume: Option<ResumeState>, reason: ResumeFailure) {
+        let state = match resume {
+            None => return,
+            Some(state @ (ResumeState::Back | ResumeState::Failed(_))) => {
+                self.lost_resumes.insert(id, state);
+                return;
+            }
+            Some(_) => ResumeState::Failed(reason),
+        };
+        self.lose_resume(id, state);
     }
 
     /// Agents that a restart would interrupt: working, or asking for input that only a person can
@@ -1414,10 +1514,13 @@ impl Server {
     /// agent that was killed never reports again, but the shell has its prompt back, which an
     /// agent still running would not allow.
     pub fn busy_agents(&self) -> usize {
+        self.busy_sessions().count()
+    }
+
+    fn busy_sessions(&self) -> impl Iterator<Item = (&Identifier, &ManagedSession)> {
         self.sessions
-            .values()
-            .filter(|session| session.agent.is_busy() && agent_may_be_running(session))
-            .count()
+            .iter()
+            .filter(|(_, session)| session.agent.is_busy() && agent_may_be_running(session))
     }
 
     /// A pane whose output is not being read has reports that no one has seen yet, so nothing can
@@ -1472,7 +1575,7 @@ impl Server {
             self.connections.retain(|_, client| match client.flush() {
                 Ok(()) => true,
                 Err(error) => {
-                    eprintln!("Local terminal client disconnected: {error}");
+                    log_error!("Local terminal client disconnected: {error}");
                     false
                 }
             });
@@ -1623,7 +1726,7 @@ impl Server {
         let backup = self.restore.as_ref().and_then(|restore| restore.saved.get(&id).cloned());
         self.remove_saved_session(id);
         if let Err(error) = self.persist_now() {
-            eprintln!("Could not save terminal restore state: {error}");
+            log_error!("Could not save terminal restore state: {error}");
             if let (Some(restore), Some(spec)) = (&mut self.restore, backup) {
                 restore.saved.insert(id, spec);
             }
@@ -1633,6 +1736,7 @@ impl Server {
         let mut final_sequence = None;
         if let Some(session) = self.sessions.remove(&id) {
             final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
+            self.keep_resume(id, session.resume, ResumeFailure::Cancelled);
             self.stopping_shells.push(session.pty.begin_stop());
         }
         self.finish_session(id, "Terminal session stopped", final_sequence);
@@ -1697,6 +1801,7 @@ impl Server {
                 if let Some(run) = &mut session.restore_run {
                     run.cancel_injection();
                 }
+                session.record_resume(id);
                 session.pending_input.extend(payload);
             }
             (RESIZE, [a, b, c, d], _) if !attachment.checkpoint => {
@@ -1751,6 +1856,7 @@ impl Server {
                     if let Some(run) = &mut session.restore_run {
                         run.cancel_injection();
                     }
+                    session.record_resume(id);
                 }
                 let response = if accepted { CONTROL } else { CONTROL_REJECTED };
                 client.control(response, self.control_state(attachment, Some(client)));
@@ -1828,6 +1934,7 @@ impl Server {
             let drained = self.read_output(id, session)?;
             if let Some(status) = status.filter(|_| drained) {
                 let final_sequence = session.state.as_ref().map(LiveTerminalState::sequence);
+                self.keep_resume(id, session.resume, ResumeFailure::Ended);
                 self.finish_session(
                     id,
                     &format!("Terminal shell ended ({status})"),
@@ -1855,7 +1962,7 @@ impl Server {
                     // Pausing reads here can deadlock a process writing queries
                     // before it reads replies. Keep the display current and
                     // report deliberate loss of replies past the hard bound.
-                    eprintln!("Local terminal session {id:x?} exceeded its reply budget; some query replies were dropped");
+                    log_error!("Local terminal session {id:x?} exceeded its reply budget; some query replies were dropped");
                     session.reply_overflow_logged = true;
                 }
             }
@@ -1908,7 +2015,10 @@ impl Server {
                             session.pty.settle_image();
                         }
                     }
-                    session.agent.observe(&bytes[..count]);
+                    session.last_output = Instant::now();
+                    if session.agent.observe(&bytes[..count]) {
+                        session.agent_reported(id);
+                    }
                     self.publish_output(id, session, &bytes[..count])?;
                 }
                 // Some Unix PTYs report EIO when the last slave descriptor closes.
@@ -2003,6 +2113,101 @@ fn reap_shells(shells: &mut Vec<StoppingShell>) {
     shells.retain_mut(|shell| !shell.reaped());
 }
 
+/// Entries in each list of a restart status, chosen so both full lists and the rest of the
+/// reply stay under `MAX_FRAME`. The totals say when a list was cut.
+const MAX_STATUS_ENTRIES: usize = 200;
+
+struct AgentEntry {
+    session: Identifier,
+    awaiting_input: bool,
+    for_seconds: u64,
+    quiet_seconds: u64,
+    resumable: bool,
+}
+
+fn status_reply(
+    state: &str,
+    owner_pid: u32,
+    error: Option<&str>,
+    mut agents: Vec<AgentEntry>,
+    mut resumes: Vec<(Identifier, ResumeState)>,
+) -> serde_json::Value {
+    let (agents_total, resumes_total) = (agents.len(), resumes.len());
+    // What a person has to act on is kept when a list is cut: the longest waits, then failures.
+    agents.sort_by_key(|agent| (std::cmp::Reverse(agent.for_seconds), agent.session));
+    resumes.sort_by_key(|(id, state)| {
+        let order = match state {
+            ResumeState::Failed(_) => 0,
+            ResumeState::Back => 2,
+            _ => 1,
+        };
+        (order, *id)
+    });
+    let agents: Vec<_> = agents
+        .iter()
+        .take(MAX_STATUS_ENTRIES)
+        .map(|agent| {
+            serde_json::json!({
+                "session": session_text(agent.session),
+                "activity": if agent.awaiting_input { "awaitingInput" } else { "working" },
+                "forSeconds": agent.for_seconds,
+                "quietSeconds": agent.quiet_seconds,
+                "resumable": agent.resumable,
+            })
+        })
+        .collect();
+    let resumes: Vec<_> = resumes
+        .iter()
+        .take(MAX_STATUS_ENTRIES)
+        .map(|(id, state)| {
+            let mut entry = serde_json::json!({
+                "session": session_text(*id),
+                "state": state.name(),
+            });
+            if let ResumeState::Failed(reason) = state {
+                entry["reason"] = serde_json::Value::from(reason.code());
+            }
+            entry
+        })
+        .collect();
+    let mut status = serde_json::json!({
+        "state": state,
+        "busy": agents_total,
+        "ownerPid": owner_pid,
+        "agentsTotal": agents_total,
+        "agents": agents,
+        "resumesTotal": resumes_total,
+        "resumes": resumes,
+    });
+    if let Some(error) = error {
+        status["error"] = serde_json::Value::from(error);
+    }
+    status
+}
+
+/// The session identifier as the app writes a UUID, lowercase and hyphenated.
+fn session_text(id: Identifier) -> String {
+    let text = hex::encode(id);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &text[..8],
+        &text[8..12],
+        &text[12..16],
+        &text[16..20],
+        &text[20..]
+    )
+}
+
+fn log_resume_failure(id: Identifier, state: ResumeState) {
+    if let ResumeState::Failed(reason) = state {
+        log_error!(
+            "Terminal restore resume failed: session {} code {}",
+            session_text(id),
+            reason.code()
+        );
+    }
+}
+
 struct ManagedSession {
     pty: Session,
     controller: Controller,
@@ -2012,7 +2217,7 @@ struct ManagedSession {
     readiness: Option<ShellReadiness>,
     agent: AgentActivityScanner,
     restore_run: Option<RestoreRun>,
-    /// A resume is typed at most once for each shell, whoever asked for it.
+    /// A resume is typed at most once for each shell, unless a person asks for it again.
     restore_ran: bool,
     restore_revision: u64,
     /// The line that starts a resume, kept apart from the person's own input so that a
@@ -2023,6 +2228,35 @@ struct ManagedSession {
     /// A person has typed in this pane, so the shell may no longer be where a saved command
     /// expects it.
     user_input_seen: bool,
+    /// Where this session's resume stands. It outlives `restore_run`.
+    resume: Option<ResumeState>,
+    last_output: Instant,
+}
+
+impl ManagedSession {
+    fn set_resume(&mut self, id: Identifier, state: ResumeState) {
+        if self.resume != Some(state) {
+            self.resume = Some(state);
+            log_resume_failure(id, state);
+        }
+    }
+
+    /// Call after anything that can move the run on.
+    fn record_resume(&mut self, id: Identifier) {
+        if let Some(state) = self.restore_run.as_ref().map(RestoreRun::state) {
+            self.set_resume(id, state);
+        }
+    }
+
+    /// A report is also how a resume a person typed later, after a failure, is seen.
+    fn agent_reported(&mut self, id: Identifier) {
+        if let Some(run) = &mut self.restore_run {
+            run.agent_reported();
+            self.record_resume(id);
+        } else if matches!(self.resume, Some(ResumeState::Failed(_))) {
+            self.set_resume(id, ResumeState::Back);
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -2033,6 +2267,9 @@ struct RestoreSettings {
     /// Run the command now instead of waiting for a restart.
     #[serde(default)]
     run: bool,
+    /// With `run`, a person asked for a resume that already ran, or that they typed ahead of.
+    #[serde(default)]
+    retry: bool,
     /// Orders requests from one client, so a late one cannot undo a newer one.
     #[serde(default)]
     revision: u64,
@@ -2090,6 +2327,10 @@ struct AgentActivityScanner {
     /// The sequence is not an agent report, or is too long to be one, so its bytes are dropped.
     skipping: bool,
     state: Option<AgentState>,
+    /// When `state` last changed.
+    since: Option<Instant>,
+    /// A report from a live agent arrived in the bytes being observed.
+    reported: bool,
     /// The newest observer sequence applied. A report numbered no higher describes the turn
     /// earlier than what is already known, whatever order the reports arrived in.
     last_sequence: Option<u64>,
@@ -2108,7 +2349,9 @@ impl AgentActivityScanner {
         self.state.is_some_and(AgentState::is_busy)
     }
 
-    fn observe(&mut self, bytes: &[u8]) {
+    /// Whether the bytes held a report from an agent that is there to make it.
+    fn observe(&mut self, bytes: &[u8]) -> bool {
+        self.reported = false;
         for &byte in bytes {
             self.phase = match (self.phase, byte) {
                 (ScanPhase::Ground | ScanPhase::Escape, Self::ESCAPE) => ScanPhase::Escape,
@@ -2139,6 +2382,7 @@ impl AgentActivityScanner {
                 (ScanPhase::OscEscape, _) => ScanPhase::Ground,
             };
         }
+        self.reported
     }
 
     fn begin(&mut self) {
@@ -2175,8 +2419,12 @@ impl AgentActivityScanner {
                 // A session that starts again mid-turn, as one does while compacting, reports
                 // `ready`. Only the turn ending or the agent leaving ends a busy state.
                 if !(state == AgentState::Ready && self.is_busy()) {
+                    if self.state != Some(state) {
+                        self.since = Some(Instant::now());
+                    }
                     self.state = Some(state);
                 }
+                self.reported |= state != AgentState::Exited;
             }
         }
         self.payload.clear();
@@ -2489,7 +2737,7 @@ pub(crate) fn send_rejection(mut stream: UnixStream, message: &str) {
     let mut outgoing = VecDeque::new();
     queue_frame(&mut outgoing, END, message.as_bytes());
     if let Err(error) = flush(&mut outgoing, &mut stream) {
-        eprintln!("Could not send local terminal rejection: {error}");
+        log_error!("Could not send local terminal rejection: {error}");
     }
 }
 

@@ -496,6 +496,7 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         let payload = try await server.value
         let settings = try JSONSerialization.jsonObject(with: payload.dropFirst(32)) as? [String: Any]
         XCTAssertEqual(settings?["run"] as? Bool, true)
+        XCTAssertNil(settings?["retry"], "a server that predates retries refuses the field")
         XCTAssertNotNil(settings?["revision"] as? UInt64, "every request is ordered, so a late one cannot win")
         XCTAssertEqual(settings?["command"] as? String, "codex resume 'abc'")
     }

@@ -265,12 +265,14 @@ final class UpdateControllerTests: XCTestCase {
     private func restartController(
         restarter: FakeRestarter?, activation: UpdateController.ServerActivationRunner? = nil,
         reconnectTimeout: Duration = .seconds(5), legacyOwner: FakeLegacyOwner? = nil,
-        legacyTimeout: Duration = .seconds(5), legacyQuiet: Duration = .zero
+        legacyTimeout: Duration = .seconds(5), legacyQuiet: Duration = .zero,
+        clock: RestartClock = .continuous
     ) throws -> UpdateController {
         UpdateController(currentVersion: "0.68", releaseChannel: .stable, upgradeRoute: .releasePage,
             defaults: try defaults(), serverActivation: activation, serverRestarter: restarter,
             legacyOwner: legacyOwner, legacyRestartTimeout: legacyTimeout, legacyQuietPeriod: legacyQuiet,
-            restartPollInterval: .milliseconds(10), restartReconnectTimeout: reconnectTimeout)
+            restartPollInterval: .milliseconds(10), restartReconnectTimeout: reconnectTimeout,
+            restartClock: clock)
     }
 
     /// An older server answers every restart request as unsupported, until its owner is replaced:
@@ -1048,39 +1050,210 @@ final class UpdateControllerTests: XCTestCase {
 
     func testAnIdleCountMustHoldForTheQuietPeriodBeforeTheOwnerIsRetired() async throws {
         let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let time = VirtualClock()
         let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner,
-                                            legacyQuiet: .milliseconds(150))
+                                            legacyQuiet: .milliseconds(150), clock: time.clock)
         let samples = Script()
-        samples.current = 0
         updater.agentBlockingCount = { samples.current }
+        var retiredAt: Duration?
+        time.onTick = { elapsed in
+            if elapsed == .milliseconds(60) { samples.current = 1 }
+            if elapsed == .milliseconds(120) { samples.current = 0 }
+            if retiredAt == nil, !owner.retired.isEmpty { retiredAt = elapsed }
+        }
         let flow = try await legacyAttempt(updater)
-
-        try await Task.sleep(for: .milliseconds(60))
-        XCTAssertEqual(owner.retired, [], "a report that is only missing must not count as idle")
-        samples.current = 1
-        try await Task.sleep(for: .milliseconds(60))
-        samples.current = 0
-        try await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(owner.retired, [], "a busy sample restarts the quiet period")
         await flow.value
+
         XCTAssertEqual(owner.retired, [100])
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(retiredAt), .milliseconds(270),
+                                    "a busy sample restarts the quiet period")
     }
 
     func testABlipBetweenPollsRestartsTheQuietPeriod() async throws {
         let owner = FakeLegacyOwner(pid: 100, replacement: 200)
+        let time = VirtualClock()
         let updater = try restartController(restarter: olderServer(replacedBy: owner), legacyOwner: owner,
-                                            legacyQuiet: .milliseconds(150))
+                                            legacyQuiet: .milliseconds(150), clock: time.clock)
         let lastBlocker = Instants()
         updater.agentBlockingCount = { 0 }
         updater.blockerChangedAt = { lastBlocker.value }
+        var retiredAt: Duration?
+        time.onTick = { elapsed in
+            if elapsed == .milliseconds(100) { lastBlocker.value = time.now }
+            if retiredAt == nil, !owner.retired.isEmpty { retiredAt = elapsed }
+        }
         let flow = try await legacyAttempt(updater)
-
-        try await Task.sleep(for: .milliseconds(100))
-        lastBlocker.value = .now
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(owner.retired, [], "an agent that was busy between two samples still restarts the wait")
         await flow.value
+
         XCTAssertEqual(owner.retired, [100])
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(retiredAt), .milliseconds(250),
+                                    "an agent that was busy between two samples still restarts the wait")
+    }
+
+    // MARK: Restart report
+
+    func testARestartWaitsNamesTheBlockerThenReportsTheAgentThatDidNotComeBack() async throws {
+        let present = expectedAgent("checkout", .claude)
+        let lost = expectedAgent("prototype", .codex, problem: .noSavedSession)
+        let session = try XCTUnwrap(present.tab.serverSession)
+        let script = Script()
+        let restarter = FakeRestarter { action, _ in
+            if action == .whenIdle || script.current == 0 {
+                return .status(.init(state: .waiting, busy: 1, ownerPid: 100, agents: [
+                    ServerRestartAgent(session: session, activity: .working, forSeconds: 240,
+                                       quietSeconds: 1, resumable: true),
+                ]))
+            }
+            return .status(.init(state: .none, busy: 0, ownerPid: 200, resumes: script.current == 1
+                ? [ServerRestartResume(session: session, state: .resuming)]
+                : [ServerRestartResume(session: session, state: .back)]))
+        }
+        let updater = try restartController(restarter: restarter)
+        let inventory = Inventory(RestartInventory(agents: [present, lost]))
+        updater.restartInventory = { inventory.value }
+        var announced: [String] = []
+        updater.restartFinishedWithProblems = { announced.append($0.headline) }
+
+        updater.beginLocalServerRestart()
+        XCTAssertEqual(updater.restartPreview.agents.filter { $0.problem != nil }.count, 1)
+        await Task.yield()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the named blocker") { updater.restartReport?.blockerRows.count == 1 }
+        script.current = 1
+        await flow.value
+
+        try await waitUntil("the resume") { updater.serverRestartPhase == .resuming }
+        XCTAssertFalse(updater.serverActivationInFlight, "following agents never blocks updates")
+        XCTAssertEqual(updater.restartReport?.headline, "0 of 2 agents back")
+        // The shells are gone, so what the app sees now must not shrink the list.
+        inventory.value = RestartInventory()
+        script.current = 2
+        try await waitUntil("the result") { updater.restartReport?.isFinished == true }
+
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+        XCTAssertEqual(updater.restartReport?.headline, "1 of 2 agents are back")
+        XCTAssertEqual(announced, ["1 of 2 agents are back"])
+        updater.dismissRestartReport()
+        XCTAssertNil(updater.restartReport)
+    }
+
+    func testAnOlderNewOwnerWithNoListIsFollowedThroughTheAppsHookReports() async throws {
+        let agent = expectedAgent("checkout", .claude)
+        let restarter = FakeRestarter { _, _ in .status(.init(state: .none, busy: 0, ownerPid: 200)) }
+        let updater = try restartController(restarter: restarter)
+        updater.restartInventory = { RestartInventory(agents: [agent]) }
+        let reported = Script()
+        updater.restartEvidence = { _ in reported.current == 1 ? [agent.tab.tabID] : [] }
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(updater.serverRestartPhase, .resuming)
+        reported.current = 1
+        try await waitUntil("the hook report") { updater.restartReport?.isFinished == true }
+        XCTAssertEqual(updater.restartReport?.headline, "1 agent is back")
+    }
+
+    func testAReportFromBeforeTheNewServerAnswersCounts() async throws {
+        let agent = expectedAgent("checkout", .claude)
+        let answers = Script()
+        let restarter = FakeRestarter { action, _ in
+            if action == .whenIdle { return .status(.init(state: .restarting, busy: 0, ownerPid: 100)) }
+            return .status(.init(state: .none, busy: 0, ownerPid: answers.current == 0 ? 100 : 200))
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.restartInventory = { RestartInventory(agents: [agent]) }
+        var asked: [Date] = []
+        updater.restartEvidence = { asked.append($0); return [] }
+        updater.beginLocalServerRestart()
+        let before = Date()
+        answers.current = 1
+        await updater.confirmLocalServerRestart()
+        let report = try XCTUnwrap(updater.restartReport)
+        let since = try XCTUnwrap(report.evidenceSince)
+        XCTAssertGreaterThanOrEqual(since, before)
+        XCTAssertLessThan(since, try XCTUnwrap(report.resumingSince))
+        XCTAssertEqual(asked.first, since)
+        updater.dismissRestartReport()
+    }
+
+    func testAnOldResultIsReplacedByTheNextRestartAndACancelledOneLeavesNothing() async throws {
+        let restarter = FakeRestarter { action, _ in
+            action == .cancel ? .status(.init(state: .none, busy: 0, ownerPid: 100))
+                : .status(.init(state: .waiting, busy: 1, ownerPid: 100))
+        }
+        let updater = try restartController(restarter: restarter)
+        updater.restartInventory = { [agent = expectedAgent("checkout", .claude)] in RestartInventory(agents: [agent]) }
+        updater.beginLocalServerRestart()
+        let flow = Task { await updater.confirmLocalServerRestart() }
+        try await waitUntil("the wait") { updater.serverRestartPhase == .waiting(busy: 1) }
+        await updater.cancelLocalServerRestart()
+        await flow.value
+        XCTAssertNil(updater.restartReport)
+    }
+
+    func testAServerThatNeverComesBackLeavesAResultSayingSo() async throws {
+        struct Down: LocalizedError { var errorDescription: String? { "Connection refused." } }
+        let restarter = FakeRestarter { action, _ in
+            if action == .whenIdle { return .status(.init(state: .restarting, busy: 0, ownerPid: 100)) }
+            throw Down()
+        }
+        let updater = try restartController(restarter: restarter, reconnectTimeout: .milliseconds(40))
+        updater.beginLocalServerRestart()
+        await updater.confirmLocalServerRestart()
+        XCTAssertEqual(updater.restartReport?.headline, "The local server didn’t restart")
+        XCTAssertEqual(updater.serverRestartPhase, .idle)
+    }
+
+    func testAnInstallFailureStopsShowingOnceANewerReleaseIsFound() async throws {
+        let latest = Script()
+        let updater = UpdateController(currentVersion: "0.23", upgradeRoute: .homebrew(command: "unused"),
+            defaults: try defaults(), environment: [:],
+            fetch: { _ in
+                let tag = latest.current == 0 ? "v0.24" : "v0.25"
+                return Data(#"{"tag_name":"\#(tag)","html_url":"https://example.com/release"}"#.utf8)
+            },
+            runUpgrade: { _, _ in 1 })
+        let first = try await { let status = await updater.check(); return try XCTUnwrap(status.release) }()
+        await updater.install()
+        guard case .failed = updater.installation(for: first) else { return XCTFail("the install failed") }
+
+        latest.current = 1
+        let status = await updater.check()
+        let newer = try XCTUnwrap(status.release)
+        XCTAssertEqual(newer.version, AppVersion("0.25"))
+        XCTAssertEqual(updater.installation(for: newer), .ready)
+        XCTAssertEqual(updater.installation, .ready)
+    }
+
+    private func expectedAgent(_ name: String, _ agent: AgentIdentity,
+                               problem: RestartResumeProblem? = nil) -> RestartExpectedAgent {
+        RestartExpectedAgent(tab: RestartTabRef(workspaceID: WorkspaceID(rawValue: UUID()),
+            tabID: TabID(rawValue: UUID()), workspaceName: "storefront", tabName: name, serverSession: UUID()),
+            agent: agent, problem: problem)
+    }
+
+    @MainActor
+    private final class Inventory {
+        var value: RestartInventory
+        init(_ value: RestartInventory) { self.value = value }
+    }
+
+    /// Time that only moves when the controller sleeps, so quiet periods do not depend on the machine.
+    @MainActor
+    private final class VirtualClock {
+        private let start = ContinuousClock.now
+        private(set) var now: ContinuousClock.Instant
+        var onTick: ((Duration) -> Void)?
+
+        init() { now = start }
+
+        var clock: RestartClock {
+            RestartClock(now: { self.now }, sleep: { duration in
+                try Task.checkCancellation()
+                self.now = self.now.advanced(by: duration)
+                self.onTick?(self.start.duration(to: self.now))
+                await Task.yield()
+            })
+        }
     }
 
     func testABlockerThatAppearsWhileTheReleaseIsBeingPreparedReturnsToTheWait() async throws {

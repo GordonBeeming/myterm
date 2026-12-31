@@ -25,9 +25,9 @@ pub fn login_shell() -> BTreeMap<String, String> {
         Ok(output) if output.status.success() && !output.overflowed => {
             environment.extend(parse(&output.stdout));
         }
-        Ok(_) => eprintln!("The login shell did not give its environment. Using the server's."),
+        Ok(_) => log_error!("The login shell did not give its environment. Using the server's."),
         Err(error) => {
-            eprintln!("Could not run the login shell: {error}. Using the server's environment.")
+            log_error!("Could not run the login shell: {error}. Using the server's environment.")
         }
     }
     environment

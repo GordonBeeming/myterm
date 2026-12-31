@@ -8,8 +8,12 @@ protocol AgentNotificationPosting: AnyObject {
     /// Called when the user clicks a banner, so the app can bring that tab forward.
     var openTab: ((WorkspaceID, TabID) -> Void)? { get set }
 
+    /// Called when the user clicks the banner about a restart that lost agents.
+    var openRestartResult: (() -> Void)? { get set }
+
     func requestAuthorization()
     func post(_ notification: AgentNotification)
+    func postRestartResult(title: String, body: String)
 }
 
 /// Builds the poster a process can actually use. Notification Centre raises an exception, which
@@ -30,8 +34,11 @@ enum AgentNotificationPosterFactory {
 final class SilentAgentNotificationPoster: AgentNotificationPosting {
     var openTab: ((WorkspaceID, TabID) -> Void)?
 
+    var openRestartResult: (() -> Void)?
+
     func requestAuthorization() {}
     func post(_ notification: AgentNotification) {}
+    func postRestartResult(title: String, body: String) {}
 }
 
 /// Posts agent banners through Notification Centre, and brings the tab forward when one is clicked.
@@ -40,11 +47,14 @@ final class SilentAgentNotificationPoster: AgentNotificationPosting {
 private enum AgentNotificationKey {
     static let workspace = "workspaceID"
     static let tab = "tabID"
+    static let restartResult = "restartResult"
 }
 
 @MainActor
 final class UserNotificationPoster: NSObject, AgentNotificationPosting {
     var openTab: ((WorkspaceID, TabID) -> Void)?
+
+    var openRestartResult: (() -> Void)?
 
     private let center: UNUserNotificationCenter
     /// One file per colour, written once and reused. Notification Centre reads the attachment from
@@ -65,6 +75,23 @@ final class UserNotificationPoster: NSObject, AgentNotificationPosting {
     }
 
     func post(_ notification: AgentNotification) {
+        whenAuthorized { $0.send(notification) }
+    }
+
+    func postRestartResult(title: String, body: String) {
+        whenAuthorized { poster in
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            content.userInfo = [AgentNotificationKey.restartResult: true]
+            // One identifier, so a second finish replaces the banner instead of stacking.
+            poster.center.add(UNNotificationRequest(identifier: AgentNotificationKey.restartResult,
+                                                    content: content, trigger: nil))
+        }
+    }
+
+    private func whenAuthorized(_ post: @escaping @MainActor @Sendable (UserNotificationPoster) -> Void) {
         center.getNotificationSettings { @Sendable [weak self] settings in
             // Only the status crosses back to the main actor. The settings object itself is not
             // safe to send.
@@ -73,9 +100,16 @@ final class UserNotificationPoster: NSObject, AgentNotificationPosting {
                 guard let self else { return }
                 switch status {
                 case .notDetermined:
-                    self.requestAuthorization()
+                    // Asked for the first time by this banner, so it is still shown once allowed.
+                    self.center.requestAuthorization(options: [.alert, .sound]) { @Sendable [weak self] granted, _ in
+                        guard granted else { return }
+                        Task { @MainActor in
+                            guard let self else { return }
+                            post(self)
+                        }
+                    }
                 case .authorized, .provisional:
-                    self.send(notification)
+                    post(self)
                 default:
                     // Denied, or turned off in System Settings. The cook in the tab still shows it.
                     break
@@ -144,6 +178,14 @@ extension UserNotificationPoster: UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
+        if userInfo[AgentNotificationKey.restartResult] != nil {
+            Task { @MainActor [weak self] in
+                NSApp.activate(ignoringOtherApps: true)
+                self?.openRestartResult?()
+            }
+            completionHandler()
+            return
+        }
         let workspace = (userInfo[AgentNotificationKey.workspace] as? String).flatMap(UUID.init(uuidString:))
         let tab = (userInfo[AgentNotificationKey.tab] as? String).flatMap(UUID.init(uuidString:))
         Task { @MainActor [weak self] in

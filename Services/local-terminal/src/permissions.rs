@@ -171,7 +171,7 @@ impl PendingCheck {
             });
         match worker {
             Ok(_) => pending.answer = Some(answer),
-            Err(error) => eprintln!("Could not start the permission check: {error}"),
+            Err(error) => log_error!("Could not start the permission check: {error}"),
         }
         pending
     }
@@ -235,7 +235,7 @@ fn begin_request_with(
                 return;
             };
             if let Err(error) = child.wait() {
-                eprintln!("Could not wait for the permission request: {error}");
+                log_error!("Could not wait for the permission request: {error}");
             }
         })?;
     let child = spawn_child()?;

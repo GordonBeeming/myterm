@@ -8,7 +8,7 @@ use myterm_server::conversation::agent::{
 };
 use myterm_server::conversation::claude::protocol::Protocol;
 use myterm_server::conversation::claude::ClaudeFactory;
-use myterm_server::conversation::events::{ItemStatus, Permissions, TurnStatus};
+use myterm_server::conversation::events::{DetailFormat, ItemStatus, Permissions, TurnStatus};
 use myterm_server::conversation::protocol::{kind, read_frame, Decision, ErrorCode, Failure};
 use myterm_server::conversation::{serve, Config, Host};
 use serde_json::{json, Value};
@@ -274,7 +274,22 @@ fn an_approved_plan_leaves_plan_mode() {
         .unwrap();
     let left = text.iter().position(|line| *line == "permissions ask");
     assert!(left.is_some_and(|left| left > asked), "{text:?}");
+    let format = replay.events.iter().find_map(|event| match event {
+        AgentEvent::PromptRequested(ask) => Some(ask.detail_format),
+        _ => None,
+    });
+    assert_eq!(format, Some(Some(DetailFormat::Markdown)));
     assert_wrote_the_recording(&replay);
+}
+
+#[test]
+fn only_a_plan_has_its_detail_marked_as_markdown() {
+    let replay = fed(&[permission_request(Value::Null)]);
+    let asks = replay.events.iter().filter_map(|event| match event {
+        AgentEvent::PromptRequested(ask) => Some(ask.detail_format),
+        _ => None,
+    });
+    assert_eq!(asks.collect::<Vec<_>>(), [None]);
 }
 
 #[test]

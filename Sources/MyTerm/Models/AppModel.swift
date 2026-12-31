@@ -60,7 +60,7 @@ final class AppModel {
     let browserSettings: BrowserSettingsStore
     let companionStorageNamespace: String
 
-    private let terminalEngine: (any TerminalEngine)?
+    let terminalEngine: (any TerminalEngine)?
 
     /// Answers for the server that launches shells, or nil when this build has no such server.
     var serverPermissionProbe: (any ServerPermissionProbing)? {
@@ -129,6 +129,13 @@ final class AppModel {
     var agentActivityFiledByStatus: Set<TabID> = []
     /// When each tab's agent last changed state. Runtime only.
     var agentLastChangeDates: [TabID: Date] = [:]
+    /// When each tab's agent last spoke through a hook. Reports replayed from a saved screen do not
+    /// count, so a restart can tell an agent that came back from one that was only here before.
+    @ObservationIgnored var agentHookReportDates: [TabID: Date] = [:]
+    /// The shell each tab's agent last reported from.
+    @ObservationIgnored var agentShells: [TabID: pid_t] = [:]
+    /// Overrides whether the restart window is on screen, for tests.
+    @ObservationIgnored var isRestartWindowVisible: (@MainActor () -> Bool)?
     /// Tabs that have an agent in them, by agent name, as the hooks last reported.
     /// Runtime only: it says what is running now, which is the one thing a saved handle cannot say.
     var liveAgentTabs: [TabID: String] = [:]
@@ -166,6 +173,7 @@ final class AppModel {
         poster.openTab = { [weak self] workspaceID, tabID in
             self?.revealTab(tabID, in: workspaceID)
         }
+        poster.openRestartResult = { [weak self] in self?.presentRestartResult() }
         createdAgentNotificationPoster = poster
         return poster
     }
@@ -865,6 +873,11 @@ final class AppModel {
                 await updates.check()
                 return
             }
+            if updates.restartReport != nil {
+                presentUpdateDialog()
+                await updates.check()
+                return
+            }
             switch await updates.check() {
             case .available(let release): presentUpdateAvailable(release)
             case .upToDate(let version):
@@ -943,6 +956,7 @@ final class AppModel {
         if let updateWindow { updateWindow.makeKeyAndOrderFront(nil) }
         else { presentUpdateDialog() }
         if restart {
+            connectRestartReporting()
             // An owner that cannot restart itself is waited on with the app's own agent state.
             updates.agentBlockingCount = { [weak self] in self?.legacyRestartBlockingCount ?? 0 }
             updates.blockerChangedAt = { [weak self] in self?.legacyRestartBlockerChangedAt }
@@ -1192,6 +1206,11 @@ final class AppModel {
             return
         }
         presentUpdateDialog(release: release)
+    }
+
+    func presentRestartResult() {
+        if let updateWindow { updateWindow.makeKeyAndOrderFront(nil) }
+        else { presentUpdateDialog() }
     }
 
     private func presentUpdateDialog(release: AppRelease? = nil) {
@@ -3440,7 +3459,11 @@ final class AppModel {
             // The shell back in front of a pane that held an agent means the agent left without
             // its own hook saying so. Everything that hook would have retired is retired here.
             guard name == nil, liveAgentTabs[tabID] != nil else { return }
-            if isSystemPoweringOff {
+            // An agent whose shell was replaced, as in a server restart, never left its
+            // conversation. Forgetting it would also withdraw the resume the server may be retrying.
+            let shell = terminalSessions[sessionID]?.shellProcessID
+            let lostItsShell = shell != nil && agentShells[tabID] != nil && agentShells[tabID] != shell
+            if isSystemPoweringOff || lostItsShell {
                 retireAgentKeepingConversation(forTab: tabID)
             } else {
                 forgetAgent(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, sessionID: sessionID)
@@ -3466,6 +3489,10 @@ final class AppModel {
             let terminal = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession
             if let terminal, isReportOfALeftConversation(report, tabID: tabID, in: terminal) {
                 return
+            }
+            if !isRestoration, report.activity != .exited {
+                agentHookReportDates[tabID] = Date()
+                agentShells[tabID] = terminalSessions[sessionID]?.shellProcessID
             }
             if !isRestoration, report.activity == .ready, let saved = terminal?.agentSession,
                terminal?.id == sessionID, saved.resumeDispatchFailed == true,

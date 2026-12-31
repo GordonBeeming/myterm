@@ -1,3 +1,8 @@
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
+#[macro_use(log_error)]
+extern crate myterm_server;
+
 mod authentication;
 mod checkpoint_stream;
 #[cfg(target_os = "macos")]
@@ -40,14 +45,14 @@ fn main() -> ExitCode {
     // First, so that everything started from here inherits it. The server is still of use without.
     #[cfg(target_os = "macos")]
     if let Err(error) = cloud_files::download_when_read() {
-        eprintln!("MyTerm local terminal: files kept in the cloud cannot be read: {error}");
+        log_error!("MyTerm local terminal: files kept in the cloud cannot be read: {error}");
     }
     match run() {
         Ok(Exit::Finished) => ExitCode::SUCCESS,
         Ok(Exit::RestartRequested) => ExitCode::from(restart::RESTART_EXIT_CODE),
         Ok(Exit::Reloading) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("MyTerm local terminal: {error}");
+            log_error!("MyTerm local terminal: {error}");
             ExitCode::FAILURE
         }
     }
@@ -240,7 +245,7 @@ fn run() -> io::Result<Exit> {
         _ => return Err(usage()),
     };
     if let Err(error) = session::raise_file_limit(server::FILE_LIMIT) {
-        eprintln!("Could not raise the open file limit: {error}. Fewer sessions can open.");
+        log_error!("Could not raise the open file limit: {error}. Fewer sessions can open.");
     }
     let authentication = ClientAuthentication::new()?;
     install_shutdown_handler()?;
@@ -272,7 +277,7 @@ fn run() -> io::Result<Exit> {
             match DirectListener::bind(address, &certificate, &key, &credential) {
                 Ok(listener) => Some(listener),
                 Err(error) => {
-                    eprintln!("Could not start the Direct listener: {error}. The local socket remains available.");
+                    log_error!("Could not start the Direct listener: {error}. The local socket remains available.");
                     None
                 }
             }
@@ -284,7 +289,7 @@ fn run() -> io::Result<Exit> {
             }) {
                 Ok(ingress) => Some(ingress),
                 Err(error) => {
-                    eprintln!("Could not start native relay ingress: {error}. The local socket remains available.");
+                    log_error!("Could not start native relay ingress: {error}. The local socket remains available.");
                     None
                 }
             }
@@ -311,7 +316,7 @@ fn conversations(
 ) -> Option<frontend::Conversations> {
     let durable = std::env::var_os("MYTERM_RESTORE_DIRECTORY").map(PathBuf::from);
     let Some(paths) = conversation_supervisor::Paths::new(path, durable.as_deref()) else {
-        eprintln!(
+        log_error!(
             "This server has no conversations, because its socket has another name than usual."
         );
         return None;

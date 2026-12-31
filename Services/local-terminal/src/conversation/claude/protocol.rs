@@ -14,8 +14,8 @@ use crate::conversation::agent::{
     AgentEvent, Catalogue, ItemEnd, ItemStart, Model, PromptAsk, PromptGroup,
 };
 use crate::conversation::events::{
-    BackgroundKind, BackgroundTask, Choice, ItemKind, ItemStatus, Permissions, PromptKind, Status,
-    TurnStatus,
+    BackgroundKind, BackgroundTask, Choice, DetailFormat, ItemKind, ItemStatus, Permissions,
+    PromptKind, Status, TurnStatus,
 };
 use crate::conversation::protocol::{Decision, ErrorCode, Failure};
 use crate::conversation::util::prefix;
@@ -1048,6 +1048,7 @@ impl Protocol {
             kind: PromptKind::Permission,
             title,
             detail,
+            detail_format: (name == "ExitPlanMode").then_some(DetailFormat::Markdown),
             command,
             options,
             multi: false,
@@ -1099,6 +1100,7 @@ impl Protocol {
                     .get("header")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                detail_format: None,
                 command: None,
                 options,
                 multi: question["multiSelect"].as_bool() == Some(true),

@@ -362,6 +362,45 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(opened.map(\.0.scheme), ["mailto"])
     }
 
+    func testAWorkingAgentThatGoesQuietSaysForHowLong() async throws {
+        let (model, transport) = try await make()
+        XCTAssertNil(model.quietMinutes(at: Date() + 3600), "it is not working")
+
+        try await transport.append(.stateChanged(.init(kind: .working, headline: "Run tests")))
+        try await until { model.isWorking }
+        model.noteWorking()
+        XCTAssertNil(model.quietMinutes(at: Date() + 590))
+        XCTAssertEqual(model.quietMinutes(at: Date() + 725), 12)
+
+        await transport.disconnect()
+        try await until { !model.isConnected }
+        XCTAssertNil(model.quietMinutes(at: Date() + 3600), "the lost connection is what matters")
+    }
+
+    func testBackgroundWorkAlreadyRunningWhenOpenedIsTimedFromThen() async throws {
+        var events = try fixture()
+        let task = ConversationBackgroundTask(id: "b", kind: .command, title: "Run the suite")
+        events.append(ConversationSequencedEvent(
+            seq: try XCTUnwrap(events.last).seq + 1,
+            event: .stateChanged(.init(kind: .waiting, waitingFor: .message, background: [task]))))
+        let session = ConversationSession(transport: ScriptedConversationTransport(events: events),
+                                          client: .init(name: "Test Mac", kind: .mac))
+        let model = ConversationViewModel(session: session, conversationID: "conv-1", baseFolder: "/tmp/projects",
+                                          serverName: "Studio", openURL: { _, _ in }, pickFolderElsewhere: { nil })
+        await model.activate()
+        try await until { model.isLive }
+        XCTAssertNil(model.quietMinutes(at: Date() + 590))
+        XCTAssertEqual(model.quietMinutes(at: Date() + 725), 12)
+    }
+
+    func testAStateTheServerCouldNotSaveIsStillShown() async throws {
+        let (model, transport) = try await make()
+        try await transport.append(.stateChanged(.init(kind: .working)))
+        try await until { model.isWorking }
+        try await transport.push(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
+        try await until { !model.isWorking }
+    }
+
     func testTheStateLineSpeaksOnlyWhenItHasSomethingToSay() async throws {
         let (new, _) = try await make(conversation: nil)
         XCTAssertNil(new.stateLine)

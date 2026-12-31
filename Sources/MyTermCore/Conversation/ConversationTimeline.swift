@@ -404,6 +404,10 @@ public struct ConversationTimeline: Sendable {
                 group.items[row].headline = headline
                 if group.isRunning { group.headline = headline }
             }
+        case .stateChanged(let new):
+            // The server could not save it yet. The log says it again once it can.
+            state = new
+            summary?.state = new
         default:
             break
         }

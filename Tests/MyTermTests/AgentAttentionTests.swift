@@ -296,6 +296,12 @@ final class ActiveFlag {
 @MainActor
 final class RecordingNotificationPoster: AgentNotificationPosting {
     var openTab: ((WorkspaceID, TabID) -> Void)?
+    var openRestartResult: (() -> Void)?
+    private(set) var restartResults: [(title: String, body: String)] = []
+
+    func postRestartResult(title: String, body: String) {
+        restartResults.append((title, body))
+    }
     private(set) var authorizationRequests = 0
     private(set) var posted: [AgentNotification] = []
 

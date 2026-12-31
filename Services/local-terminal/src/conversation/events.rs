@@ -67,6 +67,31 @@ pub struct BackgroundTask {
     pub started_at: Option<u64>,
 }
 
+/// Names the work that ended because its agent did, to follow what is said of the agent.
+pub fn lost_work(tasks: &[BackgroundTask]) -> String {
+    const NAMED: usize = 5;
+    if tasks.is_empty() {
+        return String::new();
+    }
+    let mut names: Vec<_> = tasks
+        .iter()
+        .take(NAMED)
+        .map(|task| match (task.title.trim(), task.kind) {
+            ("", BackgroundKind::Command) => "a command".to_owned(),
+            ("", BackgroundKind::Agent) => "a subagent".to_owned(),
+            ("", BackgroundKind::Other) => "a background task".to_owned(),
+            (title, _) => format!("\u{201c}{title}\u{201d}"),
+        })
+        .collect();
+    if tasks.len() > NAMED {
+        names.push(format!("{} more", tasks.len() - NAMED));
+    }
+    format!(
+        " This background work stopped with it: {}.",
+        names.join(", ")
+    )
+}
+
 impl State {
     pub fn idle() -> Self {
         Self {
@@ -171,6 +196,15 @@ pub enum ItemStatus {
 pub enum PromptKind {
     Permission,
     Question,
+}
+
+/// How a prompt's detail is written, when it is not plain text to show as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DetailFormat {
+    Markdown,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +329,8 @@ pub enum EventBody {
         title: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail_format: Option<DetailFormat>,
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         options: Vec<Choice>,

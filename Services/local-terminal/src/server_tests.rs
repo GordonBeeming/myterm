@@ -425,3 +425,122 @@ fn a_report_numbered_no_higher_than_the_last_is_ignored() {
     scanner.observe(b"\x1b]7337;agent=claude;event=finished;seq=007\x07");
     assert!(!scanner.is_busy());
 }
+
+/// Lists are compared by session, so the order the owner sends them in is not part of the shape.
+fn by_session(mut status: serde_json::Value) -> serde_json::Value {
+    for key in ["agents", "resumes"] {
+        if let Some(entries) = status[key].as_array_mut() {
+            entries.sort_by_key(|entry| entry["session"].as_str().map(str::to_owned));
+        }
+    }
+    status
+}
+
+fn fixture_id(first: u8) -> Identifier {
+    [
+        first, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ]
+}
+
+#[test]
+fn the_status_reply_matches_the_sample_the_app_decodes() -> io::Result<()> {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/restart-status.json"))?;
+    let agents = vec![
+        AgentEntry {
+            session: fixture_id(0x00),
+            awaiting_input: false,
+            for_seconds: 240,
+            quiet_seconds: 3,
+            resumable: true,
+        },
+        AgentEntry {
+            session: fixture_id(0x11),
+            awaiting_input: true,
+            for_seconds: 720,
+            quiet_seconds: 700,
+            resumable: false,
+        },
+    ];
+    let resumes = vec![
+        (fixture_id(0x22), ResumeState::Waiting),
+        (fixture_id(0x33), ResumeState::Resuming),
+        (fixture_id(0x44), ResumeState::WaitingForNetwork),
+        (fixture_id(0x55), ResumeState::Back),
+        (
+            fixture_id(0x66),
+            ResumeState::Failed(ResumeFailure::FolderMissing),
+        ),
+    ];
+    let status = status_reply("none", 4242, None, agents, resumes);
+    assert_eq!(by_session(status), by_session(fixture));
+    Ok(())
+}
+
+#[test]
+fn a_status_with_thousands_of_sessions_stays_within_a_frame() -> io::Result<()> {
+    let id = |number: u32| {
+        let mut id = [0xff; 16];
+        id[..4].copy_from_slice(&number.to_be_bytes());
+        id
+    };
+    let agents = (0..2000)
+        .map(|number| AgentEntry {
+            session: id(number),
+            awaiting_input: true,
+            for_seconds: u64::MAX - u64::from(number),
+            quiet_seconds: u64::MAX,
+            resumable: false,
+        })
+        .collect();
+    let resumes = (0..2000)
+        .map(|number| {
+            let state = if number >= 1900 {
+                ResumeState::Failed(ResumeFailure::NoShellIntegration)
+            } else {
+                ResumeState::WaitingForNetwork
+            };
+            (id(number), state)
+        })
+        .collect();
+    let error = "The restart was cancelled because the terminal sessions could not be saved.";
+    let status = status_reply("restarting", u32::MAX, Some(error), agents, resumes);
+    let length = serde_json::to_vec(&status)?.len();
+    assert!(length < MAX_FRAME, "{length}");
+    for key in ["busy", "agentsTotal", "resumesTotal"] {
+        assert_eq!(status[key], 2000, "{key}");
+    }
+    let listed = |key: &str| status[key].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        (listed("agents"), listed("resumes")),
+        (MAX_STATUS_ENTRIES, MAX_STATUS_ENTRIES)
+    );
+    let failed = status["resumes"].as_array().map_or(0, |entries| {
+        entries
+            .iter()
+            .filter(|entry| entry["state"] == "failed")
+            .count()
+    });
+    assert_eq!(failed, 100, "a cut list keeps every failure that fits");
+    Ok(())
+}
+
+#[test]
+fn the_activity_clock_restarts_only_when_the_activity_changes() {
+    let mut scanner = AgentActivityScanner::default();
+    assert!(scanner.observe(&report("working")));
+    let since = scanner.since;
+    assert!(since.is_some());
+    std::thread::sleep(Duration::from_millis(5));
+    scanner.observe(&report("working"));
+    scanner.observe(&report("ready"));
+    assert_eq!(scanner.since, since);
+    scanner.observe(&report("awaitingInput"));
+    assert!(scanner.since > since);
+    assert!(!scanner.observe(b"plain output"));
+    assert!(
+        !scanner.observe(&report("exited")),
+        "an agent leaving is not one that came back"
+    );
+}

@@ -92,7 +92,7 @@ pub fn run(
         .map(|conversations| conversations.host.clone())
         .filter(|_| conversations_fit(budget, pending_limit, limit));
     if relay.is_some() && conversations.is_some() && host_endpoint.is_none() {
-        eprintln!("The open-file limit leaves no room for conversations over the relay.");
+        log_error!("The open-file limit leaves no room for conversations over the relay.");
     }
     let mut connections = BTreeMap::<RawFd, Forwarder>::new();
     let mut accept_retry: Option<Instant> = None;
@@ -229,7 +229,7 @@ pub fn run(
                         Ok(owner) => proxy.attach_owner(owner),
                         Err(error) => {
                             // Only the terminal failed. The client hears so and may ask again.
-                            eprintln!("Could not open a relay terminal owner stream: {error}");
+                            log_error!("Could not open a relay terminal owner stream: {error}");
                             proxy.release_owner();
                         }
                     },
@@ -238,7 +238,7 @@ pub fn run(
                         connections.remove(&key);
                     }
                     Err(error) => {
-                        eprintln!("Local terminal client disconnected: {error}");
+                        log_error!("Local terminal client disconnected: {error}");
                         connections.remove(&key);
                     }
                 }
@@ -249,9 +249,9 @@ pub fn run(
             match public.listener.accept() {
                 Ok((client, _)) => {
                     if let Err(error) = client.set_nonblocking(true) {
-                        eprintln!("Could not configure public terminal client: {error}");
+                        log_error!("Could not configure public terminal client: {error}");
                     } else if let Err(error) = authenticate_client(&client) {
-                        eprintln!("Rejected local terminal peer: {error}");
+                        log_error!("Rejected local terminal peer: {error}");
                         send_rejection(client, "Untrusted local terminal client");
                     } else if connections.len() >= limit {
                         send_rejection(client, "Local terminal connection limit reached");
@@ -264,7 +264,7 @@ pub fn run(
                                 accept_retry = Some(Instant::now() + ACCEPT_BACKOFF);
                             }
                             Err(error) => {
-                                eprintln!("Could not open a terminal owner stream: {error}")
+                                log_error!("Could not open a terminal owner stream: {error}")
                             }
                         }
                     }
@@ -280,7 +280,7 @@ pub fn run(
 
         if stopping() || readiness[2].revents & FAILURE != 0 {
             if !stopping() {
-                eprintln!(
+                log_error!(
                     "Direct terminal listener failed. Local terminal sessions are still running."
                 );
             }
@@ -315,13 +315,13 @@ pub fn run(
                             connections.insert(proxy.client.as_raw_fd(), proxy);
                         }
                         Err(error) => {
-                            eprintln!("Could not open a relay terminal owner stream: {error}")
+                            log_error!("Could not open a relay terminal owner stream: {error}")
                         }
                     }
                 }
-                Ok(true) => eprintln!("Relay terminal connection limit reached"),
+                Ok(true) => log_error!("Relay terminal connection limit reached"),
                 Ok(false) => relay_pending.push_back(candidate),
-                Err(_) => eprintln!("Rejected relay terminal peer TLS handshake"),
+                Err(_) => log_error!("Rejected relay terminal peer TLS handshake"),
             }
         }
         if let Some(listener) = &direct {
@@ -340,13 +340,13 @@ pub fn run(
                                 connections.insert(proxy.client.as_raw_fd(), proxy);
                             }
                             Err(error) => {
-                                eprintln!("Could not open a direct terminal owner stream: {error}")
+                                log_error!("Could not open a direct terminal owner stream: {error}")
                             }
                         }
                     }
-                    Ok(true) => eprintln!("Direct terminal connection limit reached"),
+                    Ok(true) => log_error!("Direct terminal connection limit reached"),
                     Ok(false) => pending.push_back(candidate),
-                    Err(_) => eprintln!("Rejected direct terminal connection"),
+                    Err(_) => log_error!("Rejected direct terminal connection"),
                 }
             }
             if readiness[2].revents & libc::POLLIN != 0 {
@@ -371,7 +371,7 @@ pub fn run(
                     Err(error) => {
                         // Preserve the listener through temporary descriptor or
                         // kernel-buffer exhaustion without spinning the poll loop.
-                        eprintln!("Could not accept a direct terminal connection: {error}");
+                        log_error!("Could not accept a direct terminal connection: {error}");
                         direct_retry = Some(Instant::now() + ACCEPT_BACKOFF);
                     }
                 }
@@ -885,7 +885,7 @@ impl Forwarder {
                 Ok(ReadProgress::Pending) => {}
                 Ok(ReadProgress::Drained | ReadProgress::Closed) => self.owner_read_finished = true,
                 Err(error) => {
-                    eprintln!("Could not read the last replies of the owner: {error}");
+                    log_error!("Could not read the last replies of the owner: {error}");
                     return true;
                 }
             }
@@ -894,7 +894,7 @@ impl Forwarder {
             Ok(true) => {}
             Ok(false) => return true,
             Err(error) => {
-                eprintln!("Could not pass on the last replies of the owner: {error}");
+                log_error!("Could not pass on the last replies of the owner: {error}");
                 return true;
             }
         }

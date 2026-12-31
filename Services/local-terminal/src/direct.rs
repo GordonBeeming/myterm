@@ -124,7 +124,7 @@ impl DirectListener {
             .set_nonblocking(true)
             .and_then(|_| socket.set_nodelay(true))
         {
-            eprintln!("Could not configure a direct terminal client: {error}");
+            log_error!("Could not configure a direct terminal client: {error}");
             return Ok(None);
         }
 

@@ -161,7 +161,7 @@ impl CodexProgram {
         match process::run(&mut command, None, PROBE_TIMEOUT, 8 * 1024) {
             Ok(output) => Some(output),
             Err(error) => {
-                eprintln!("Could not ask Codex about itself: {error}.");
+                log_error!("Could not ask Codex about itself: {error}.");
                 None
             }
         }
@@ -209,7 +209,7 @@ impl CodexProgram {
         let (catalogue, lifetime) = match self.list_models() {
             Ok(catalogue) => (catalogue, self.catalogue_lifetime),
             Err(failure) => {
-                eprintln!("Could not list Codex models: {}", failure.message);
+                log_error!("Could not list Codex models: {}", failure.message);
                 // An older list is better than none.
                 let older = kept.take().map(|fetched| fetched.catalogue);
                 (older.unwrap_or_default(), CATALOGUE_RETRY)
@@ -407,7 +407,7 @@ fn read_hints(translator: Arc<Mutex<Translator>>, listing: u64, mut catalogue: C
             lock(&worker).listed(listing, catalogue);
         });
     if let Err(error) = started {
-        eprintln!("Could not read the skills' argument hints: {error}.");
+        log_error!("Could not read the skills' argument hints: {error}.");
         lock(&translator).listed(listing, unread);
     }
 }
@@ -515,13 +515,13 @@ impl Agent for Codex {
         match self.client.ask("turn/steer", params, STEER_TIMEOUT) {
             Ok(Ok(_)) => Ok(Steer::Taken),
             Ok(Err(refusal)) => {
-                eprintln!("{refusal}");
+                log_error!("{refusal}");
                 lock(&self.translator).not_steered(key);
                 Ok(Steer::Refused)
             }
             Err(failure) => {
                 // It may have been taken. The turn goes on, and says so or ends without it.
-                eprintln!("Could not steer Codex: {}", failure.message);
+                log_error!("Could not steer Codex: {}", failure.message);
                 Ok(Steer::Unanswered)
             }
         }
@@ -543,7 +543,7 @@ impl Agent for Codex {
             match sent {
                 // The decision has gone, so only the words that came with it are lost.
                 Err(failure) if replied => {
-                    eprintln!("Could not send Codex a note: {}", failure.message);
+                    log_error!("Could not send Codex a note: {}", failure.message);
                 }
                 sent => sent?,
             }

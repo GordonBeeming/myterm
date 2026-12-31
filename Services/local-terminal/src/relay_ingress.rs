@@ -56,7 +56,7 @@ impl RelayIngress {
                     }
                 });
                 if let Err(error) = result {
-                    eprintln!("Native relay ingress stopped: {error}");
+                    log_error!("Native relay ingress stopped: {error}");
                 }
             })?;
         Ok(Self {
@@ -169,7 +169,7 @@ async fn bridge(
                                         match open_lane(&server, peer, pin, generation, &offers,
                                             connection.clone(), outgoing.clone()) {
                                             Ok(lane) => { peers.insert(peer, lane); }
-                                            Err(error) => eprintln!("Rejected native relay terminal lane: {error}"),
+                                            Err(error) => log_error!("Rejected native relay terminal lane: {error}"),
                                         }
                                     }
                                 }

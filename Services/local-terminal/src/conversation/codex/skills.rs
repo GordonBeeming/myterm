@@ -119,7 +119,7 @@ impl HintReader {
                 listings: Some(listings),
             },
             Err(error) => {
-                eprintln!("Could not start reading skills' argument hints: {error}.");
+                log_error!("Could not start reading skills' argument hints: {error}.");
                 Self { listings: None }
             }
         }

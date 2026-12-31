@@ -1,5 +1,7 @@
 import AppKit
 import MyTermCore
+import MyTermPlatform
+import OSLog
 
 extension AppModel {
     /// Saving is synchronous; slow trust checks run off the main actor before termination is approved.
@@ -46,16 +48,148 @@ extension AppModel {
             return "Agent session restoration is off. Enable it in Settings before scheduling a restart."
         }
         for tab in workspaces.flatMap(\.allTabs) where liveAgentTabs[tab.id] != nil {
-            guard let session = tab.terminalSession, let handle = session.agentSession,
-                  AgentSessionResume.canResume(handle) else {
+            switch resumeProblem(for: tab.terminalSession) {
+            case .noSavedSession:
                 return "Some detected agents have not reported a resumable conversation. Automatic restart is unavailable until they do."
-            }
-            guard let directory = handle.workingDirectory ?? session.workingDirectory,
-                  validDirectory(directory) != nil else {
+            case .folderMissing:
                 return "An agent’s recovery directory is missing. Restore that directory before scheduling a restart."
+            case .restorationOff, nil:
+                continue
             }
         }
         return nil
+    }
+
+    /// Why the agent in this terminal could not be resumed, judged from what is saved for it.
+    func resumeProblem(for session: TerminalSession?) -> RestartResumeProblem? {
+        guard let session, let handle = session.agentSession, AgentSessionResume.canResume(handle) else {
+            return .noSavedSession
+        }
+        guard let directory = handle.workingDirectory ?? session.workingDirectory,
+              validDirectory(directory) != nil else { return .folderMissing }
+        return nil
+    }
+
+    // MARK: Restart report
+
+    func connectRestartReporting() {
+        updates.restartInventory = { [weak self] in self?.restartInventory() ?? RestartInventory() }
+        updates.restartEvidence = { [weak self] since in self?.restartEvidence(since: since) ?? [] }
+        updates.restartFinishedWithProblems = { [weak self] report in self?.announceRestartProblems(report) }
+    }
+
+    /// Every agent in every workspace, and the tabs still connecting. Conversation tabs have no
+    /// terminal, so they are never counted.
+    func restartInventory() -> RestartInventory {
+        var inventory = RestartInventory()
+        for workspace in workspaces {
+            let restores: Bool
+            do { restores = try store.resolvedSettings(for: workspace.id).restoresAgentSessions }
+            catch { restores = store.globalSettings.restoresAgentSessions }
+            for tab in workspace.allTabs {
+                guard let session = tab.terminalSession else { continue }
+                let process = terminalSessions[session.id]
+                let ref = RestartTabRef(
+                    workspaceID: workspace.id, tabID: tab.id, workspaceName: workspace.displayTitle,
+                    tabName: tab.customTitle ?? tab.automaticDisplayTitle,
+                    serverSession: serverSessionID(for: session)
+                )
+                if let process, process.isStarting || (process.isRunning && !process.isTransportAttached) {
+                    inventory.connecting.append(ref)
+                }
+                // A shell that has ended holds no agent, unless something stopped it.
+                if let process, !process.isRunning, !process.isStarting,
+                   !stoppedShellSessions.contains(session.id) { continue }
+                let present = liveAgentTabs[tab.id].flatMap(AgentIdentity.init(agentName:)) ?? foregroundAgentTabs[tab.id]
+                // A saved conversation that has to be resumed by hand is not one the restart brings back.
+                let saved = session.agentSession.flatMap {
+                    $0.requiresManualRecovery ? nil : AgentIdentity(agentName: $0.agent)
+                }
+                guard let agent = present ?? saved else { continue }
+                // Saved by a tab that has not been opened since: the server holds nothing to bring back.
+                guard present != nil || process != nil || ref.serverSession != nil else { continue }
+                let activity: ServerRestartActivity? = switch agentAttention[tab.id] {
+                case .working: .working
+                case .awaitingInput: .awaitingInput
+                default: nil
+                }
+                inventory.connecting.removeAll { $0.tabID == tab.id }
+                inventory.agents.append(RestartExpectedAgent(
+                    tab: ref, agent: agent,
+                    problem: restores ? resumeProblem(for: session) : .restorationOff,
+                    activity: activity, activitySince: activity == nil ? nil : agentLastChangeDates[tab.id]
+                ))
+            }
+        }
+        return inventory
+    }
+
+    private func serverSessionID(for session: TerminalSession) -> UUID? {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        guard let engine = terminalEngine as? LocalRustWorkspaceTerminalEngine else { return nil }
+        do { return try engine.serverSessionID(paneID: session.id.rawValue) }
+        catch {
+            // The row is still listed from what the app knows; only the server's news is lost.
+            Logger(subsystem: "com.gordonbeeming.myterm", category: "server-restart")
+                .error("Could not read a tab’s server session: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    func restartEvidence(since: Date) -> Set<TabID> {
+        Set(agentHookReportDates.filter { $0.value >= since && liveAgentTabs[$0.key] != nil }.keys)
+    }
+
+    private func announceRestartProblems(_ report: RestartReport) {
+        let visible = isRestartWindowVisible?() ?? (updateWindow?.isVisible == true)
+        guard !visible else { return }
+        let needs = report.problemCount
+        agentNotificationPoster.postRestartResult(
+            title: report.headline,
+            body: "\(needs) \(needs == 1 ? "needs" : "need") a look"
+        )
+    }
+
+    /// Brings the tab a restart row names to the front.
+    func showRestartTab(_ tab: RestartTabRef) {
+        revealTab(tab.tabID, in: tab.workspaceID)
+        NSApplication.shared.windows
+            .first { $0 !== updateWindow && $0.canBecomeMain && $0.isVisible }?
+            .makeKeyAndOrderFront(nil)
+    }
+
+    private func restartRetry(for tab: RestartTabRef) -> (process: any TerminalProcessSession, command: String, directory: URL)? {
+        guard let found = self.tab(workspaceID: tab.workspaceID, tabID: tab.tabID),
+              let session = found.terminalSession, let handle = session.agentSession,
+              resumeProblem(for: session) == nil,
+              let directory = (handle.workingDirectory ?? session.workingDirectory).flatMap(validDirectory),
+              let command = AgentSessionResume.command(for: handle, name: found.customTitle),
+              let process = terminalSessions[session.id],
+              process.isRunning, !process.isStarting, process.isTransportAttached,
+              // The agent that ran before the restart is still listed as live here until another
+              // reports, so only what holds the terminal now says whether one is running.
+              process.activeForegroundProcessName == nil else { return nil }
+        return (process, command, directory)
+    }
+
+    private func tab(workspaceID: WorkspaceID, tabID: TabID) -> Tab? {
+        workspaces.first { $0.id == workspaceID }?.allTabs.first { $0.id == tabID }
+    }
+
+    /// Whether Try Again may be offered: a saved conversation, its folder, and a tab at its prompt.
+    func canRetryRestart(_ tab: RestartTabRef) -> Bool { restartRetry(for: tab) != nil }
+
+    func retryRestart(_ tab: RestartTabRef) {
+        guard let retry = restartRetry(for: tab) else { return }
+        let runID = UUID().uuidString
+        guard retry.process.retryRestoreCommand(retry.command, directory: retry.directory, rearmID: runID) else { return }
+        agentRunIDs[tab.tabID] = runID
+        // What the failed run reported says nothing about this one.
+        agentHookReportDates[tab.tabID] = nil
+        updates.recordRestartRetry(tab.tabID)
     }
 
     func waitToRestartAfterUpdate(

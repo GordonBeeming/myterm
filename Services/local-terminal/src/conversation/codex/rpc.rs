@@ -99,7 +99,7 @@ impl Client {
             .spawn(move || {
                 for line in outbox {
                     if let Err(error) = stdin.write_all(line.as_bytes()) {
-                        eprintln!("Could not write to Codex: {error}.");
+                        log_error!("Could not write to Codex: {error}.");
                         return;
                     }
                 }
@@ -110,7 +110,7 @@ impl Client {
             .name("codex-stderr".into())
             .spawn(move || {
                 if let Err(error) = io::copy(&mut stderr, &mut io::sink()) {
-                    eprintln!("Could not read Codex's log: {error}.");
+                    log_error!("Could not read Codex's log: {error}.");
                 }
             })
             .map_err(failed)?;
@@ -178,7 +178,7 @@ impl Drop for Client {
         let mut child = lock(&self.child);
         kill_group(&child);
         if let Err(error) = child.wait() {
-            eprintln!("Could not wait for Codex to stop: {error}.");
+            log_error!("Could not wait for Codex to stop: {error}.");
         }
     }
 }
@@ -194,7 +194,7 @@ fn kill_group(child: &Child) {
         let error = io::Error::last_os_error();
         // macOS answers EPERM for a group that holds only a finished process.
         if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
-            eprintln!("Could not stop Codex: {error}.");
+            log_error!("Could not stop Codex: {error}.");
         }
     }
 }
@@ -211,7 +211,7 @@ fn watch(child: Arc<Mutex<Child>>, shared: Arc<Shared>) {
                     return;
                 }
                 Err(error) => {
-                    eprintln!("Could not check on Codex: {error}.");
+                    log_error!("Could not check on Codex: {error}.");
                     return;
                 }
             }
@@ -229,7 +229,7 @@ fn write_later(lines: Sender<String>, wait: Duration, message: Value) {
             let _ = lines.send(format!("{message}\n"));
         });
     if let Err(error) = started {
-        eprintln!("Could not write to Codex later: {error}.");
+        log_error!("Could not write to Codex later: {error}.");
     }
 }
 
@@ -246,7 +246,7 @@ fn read(
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
-                eprintln!("Could not read from Codex: {error}.");
+                log_error!("Could not read from Codex: {error}.");
                 break;
             }
         }

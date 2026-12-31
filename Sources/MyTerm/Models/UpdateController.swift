@@ -2,6 +2,18 @@ import Foundation
 import MyTermCore
 import MyTermUpdating
 import Observation
+import OSLog
+
+/// The time source for restart waits, so tests can drive them without real sleeps.
+struct RestartClock: Sendable {
+    var now: @MainActor @Sendable () -> ContinuousClock.Instant
+    var sleep: @MainActor @Sendable (Duration) async throws -> Void
+
+    static let continuous = RestartClock(
+        now: { ContinuousClock.now },
+        sleep: { try await Task.sleep(for: $0) }
+    )
+}
 
 /// Checks GitHub for a newer release and works out how this copy should be upgraded.
 ///
@@ -72,6 +84,8 @@ final class UpdateController {
         case requesting
         case waiting(busy: Int)
         case restarting
+        /// The server is back and agents are still coming back.
+        case resuming
     }
 
     private(set) var serverRestartPhase: ServerRestartPhase = .idle
@@ -102,6 +116,21 @@ final class UpdateController {
     /// When something last started to hold the restart up: an agent becoming busy, or a pane starting
     /// to connect. A blocker that came and went between two samples still counts.
     var blockerChangedAt: @MainActor () -> ContinuousClock.Instant? = { nil }
+    /// What the app can see of its agents and connecting tabs.
+    var restartInventory: @MainActor () -> RestartInventory = { RestartInventory() }
+    /// Tabs whose agent has reported through its hook since the given moment.
+    var restartEvidence: @MainActor (Date) -> Set<TabID> = { _ in [] }
+    /// Called once when a restart finishes with agents missing.
+    var restartFinishedWithProblems: @MainActor (RestartReport) -> Void = { _ in }
+    /// The current restart, or the result of the last one until it is dismissed.
+    private(set) var restartReport: RestartReport?
+    /// What the confirmation warns about, before there is a report.
+    private(set) var restartPreview = RestartInventory()
+    private var restartInventoryFrozen = false
+    private var restartResultAnnounced = false
+    private var restartFollow: Task<Void, Never>?
+    private let restartClock: RestartClock
+    private let restartResumeTimeout: TimeInterval
     /// The pid of a session owner that cannot restart itself, once the confirmation has looked.
     private(set) var serverRestartLegacyOwner: LegacyOwner?
     /// The confirmation is still finding out whether the owner can restart itself.
@@ -126,6 +155,8 @@ final class UpdateController {
 
     private(set) var installation: Installation = .ready
     private(set) var installationOutput = ""
+    /// The release the current install failure belongs to, so a newer one is not blamed for it.
+    private var failedInstallVersion: AppVersion?
     private var outputData = Data()
     private let runUpgrade: UpgradeRunner
     private let readInstalledVersion: @MainActor () throws -> String
@@ -212,7 +243,9 @@ final class UpdateController {
         legacyRestartTimeout: Duration = .seconds(60),
         legacyQuietPeriod: Duration = .seconds(3),
         restartPollInterval: Duration = .seconds(1),
-        restartReconnectTimeout: Duration = .seconds(60)
+        restartReconnectTimeout: Duration = .seconds(60),
+        restartClock: RestartClock = .continuous,
+        restartResumeTimeout: TimeInterval = RestartReport.resumeTimeout
     ) {
         let injectedDefaults = defaults != nil
         let baseSuite = environment["MYTERM_USER_DEFAULTS_SUITE"] ?? channel.bundleIdentifier
@@ -237,6 +270,8 @@ final class UpdateController {
         self.legacyQuietPeriod = legacyQuietPeriod
         self.restartPollInterval = restartPollInterval
         self.restartReconnectTimeout = restartReconnectTimeout
+        self.restartClock = restartClock
+        self.restartResumeTimeout = restartResumeTimeout
         self.configurationDirectory = configurationDirectory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/myterm", isDirectory: true)
         #if MYTERM_RUST_RELEASE_REHEARSAL
@@ -442,7 +477,13 @@ final class UpdateController {
             return .installed
         }
         if stagedUpdate == nil, let verifiedInstalledVersion, verifiedInstalledVersion >= release.version { return .installed }
+        if case .failed = installation, isSupersededFailure(by: release) { return .ready }
         return installation == .installed ? .ready : installation
+    }
+
+    private func isSupersededFailure(by release: AppRelease) -> Bool {
+        guard let failedInstallVersion else { return false }
+        return release.version > failedInstallVersion
     }
 
     /// Installation is independent of checking: a timer cannot erase progress or enable a second brew.
@@ -457,6 +498,7 @@ final class UpdateController {
             return
         }
         guard installation(for: release) != .installed else { return }
+        failedInstallVersion = release.version
         if needsStableConfigurationChoice && stableConfigurationChoice == .restoreStable && !hasStableConfiguration {
             installation = .failed("No stable configuration snapshot is available. Keep this app installed and restore a stable backup before switching.")
             return
@@ -602,6 +644,7 @@ final class UpdateController {
     /// agrees first.
     func beginLocalServerRestart() {
         guard canRestartLocalServer else { return }
+        restartPreview = restartInventory()
         serverRestartPhase = .confirming
         serverRestartLegacyOwner = nil
         serverRestartProbeToken += 1
@@ -635,7 +678,31 @@ final class UpdateController {
         serverRestartProbeToken += 1
         serverRestartProbing = false
         serverRestartLegacyOwner = nil
-        serverRestartPhase = .idle
+        serverRestartPhase = phaseAfterConfirmation
+    }
+
+    /// Where the window returns to when a confirmation is dismissed, which may be a restart still
+    /// bringing agents back.
+    private var phaseAfterConfirmation: ServerRestartPhase {
+        guard let restartReport, restartReport.stage == .resuming, !restartReport.isFinished else { return .idle }
+        return .resuming
+    }
+
+    /// Takes down the result. Nothing else does, so it can be read after the window was closed.
+    func dismissRestartReport() {
+        restartFollow?.cancel()
+        restartFollow = nil
+        restartReport = nil
+        if serverRestartPhase == .resuming { serverRestartPhase = .idle }
+    }
+
+    /// Marks a row as being resumed again and keeps following it.
+    func recordRestartRetry(_ tabID: TabID) {
+        guard var report = restartReport, report.stage == .resuming else { return }
+        report.retry(tabID, at: now())
+        restartResultAnnounced = false
+        publish(report)
+        follow()
     }
 
     /// Asks the server to restart once its agents are idle, then follows it until it is back.
@@ -659,6 +726,11 @@ final class UpdateController {
         serverRestartNowRequested = false
         serverRestartLegacyActive = false
         serverRestartAttempt += 1
+        restartFollow?.cancel()
+        restartFollow = nil
+        restartInventoryFrozen = false
+        restartResultAnnounced = false
+        restartReport = RestartReport(inventory: restartInventory(), now: now(), timeout: restartResumeTimeout)
         retryServerActivation = nil
         serverUpdateStatus = "Asking the local server to restart…"
         var outcome = await driveServerRestart()
@@ -672,6 +744,8 @@ final class UpdateController {
             // The person agreed to different wording. Ask again with the right one before anything
             // is stopped.
             serverRestartLegacyOwner = owner
+            restartReport = nil
+            restartPreview = restartInventory()
             serverRestartPhase = .confirming
             serverUpdateStatus = nil
             return
@@ -681,6 +755,7 @@ final class UpdateController {
         if case .useFrontendRestart = outcome {
             // A server that predates restart requests can still have its frontend restarted by the
             // installed manager, as before.
+            restartReport = nil
             if serverActivation != nil {
                 await activateServer(.restart)
                 return
@@ -690,17 +765,92 @@ final class UpdateController {
         switch outcome {
         case .restarted:
             serverUpdateStatus = "The local server restarted. Panes and agents resume as they reconnect."
+            beginFollowingResumes()
         case .cancelled:
             serverUpdateStatus = "Restart cancelled. The local server is still running."
+            restartReport = nil
         case .noLongerPending:
             serverUpdateStatus = "The restart is no longer pending."
+            restartReport = nil
         case .failed(let reason):
             serverUpdateStatus = "Local server restart: \(reason)"
+            // Shells only stop once a restart has begun, and only then is there anything to report.
+            if serverRestartBegan || serverRestartLostConnection { restartReport?.serverFailed(reason) }
+            else { restartReport = nil }
             if serverRestarter != nil, serverActivation != nil { retryServerActivation = .restart }
         case .useFrontendRestart, .needsLegacyConfirmation:
             break
         }
     }
+
+    private func beginFollowingResumes() {
+        guard var report = restartReport else { return }
+        // With no agents to account for there is nothing to follow.
+        guard report.total > 0 else {
+            restartReport = nil
+            return
+        }
+        report.beginResuming(at: now())
+        report.recordResumes(nil, live: restartEvidence(report.evidenceSince ?? now()), now: now())
+        publish(report)
+        follow()
+    }
+
+    private func publish(_ report: RestartReport) {
+        restartReport = report
+        if report.isFinished {
+            if serverRestartPhase == .resuming { serverRestartPhase = .idle }
+            if report.problemCount > 0, !restartResultAnnounced {
+                restartResultAnnounced = true
+                restartFinishedWithProblems(report)
+            }
+        } else if serverRestartPhase == .idle {
+            serverRestartPhase = .resuming
+        }
+    }
+
+    /// Keeps asking until every agent is back, the result is dismissed or another restart begins.
+    /// A finished result is asked about less often, since only a late success can change it.
+    private func follow() {
+        restartFollow?.cancel()
+        let attempt = serverRestartAttempt
+        let restarter = serverRestarter
+        let interval = restartPollInterval
+        let clock = restartClock
+        restartFollow = Task { @MainActor [weak self] in
+            var finishedAt: Date?
+            while !Task.isCancelled {
+                guard let report = self?.restartReport, let time = self?.now(), report.needsFollowing else { return }
+                if report.isFinished {
+                    let finished = finishedAt ?? time
+                    finishedAt = finished
+                    // The result can stay open for days, and most problems in it never change.
+                    guard time.timeIntervalSince(finished) < Self.lateSuccessWindow else { return }
+                } else {
+                    finishedAt = nil
+                }
+                do { try await clock.sleep(report.isFinished ? interval * 5 : interval) }
+                catch { return }
+                var resumes: [ServerRestartResume]?
+                do {
+                    if let restarter, case .status(let status) = try await restarter.send(.status) {
+                        resumes = status.resumes
+                    }
+                } catch {
+                    // The app's own hook reports and the timeout still move the report on.
+                    Self.restartLog.debug("Could not ask about resumed agents: \(error.localizedDescription, privacy: .public)")
+                }
+                guard !Task.isCancelled, let self, attempt == self.serverRestartAttempt,
+                      var current = self.restartReport, let since = current.evidenceSince else { return }
+                current.recordResumes(resumes, live: self.restartEvidence(since), now: self.now())
+                self.publish(current)
+            }
+        }
+    }
+
+    /// How long after the result an agent coming back by other means still updates it.
+    private static let lateSuccessWindow: TimeInterval = 10 * 60
+    private static let restartLog = Logger(subsystem: "com.gordonbeeming.myterm", category: "server-restart")
 
     /// Skips the wait for busy agents. Idempotent on the server, so a repeat click is harmless. It
     /// names the owner that was waited on, so it cannot restart a server that already restarted.
@@ -713,6 +863,8 @@ final class UpdateController {
         let attempt = serverRestartAttempt
         serverRestartActionInFlight = true
         serverRestartActionError = nil
+        // The agents about to be interrupted are the ones to account for.
+        restartInventoryFrozen = true
         defer { if attempt == serverRestartAttempt { serverRestartActionInFlight = false } }
         do {
             let answer = try await serverRestarter.send(.now, ownerPid: serverRestartOwner)
@@ -722,9 +874,11 @@ final class UpdateController {
             guard attempt == serverRestartAttempt else { return }
             // A restart that begins at once closes the connection its answer travels on.
             serverRestartLostConnection = true
+            restartReport?.shellsMayStop(at: self.now())
             serverRestartReconnecting = true
         } catch {
             guard attempt == serverRestartAttempt else { return }
+            restartInventoryFrozen = false
             serverRestartActionError = "Restart Now failed: \(error.localizedDescription) The restart is still waiting."
         }
     }
@@ -734,7 +888,7 @@ final class UpdateController {
     func cancelLocalServerRestart() async {
         switch serverRestartPhase {
         case .confirming:
-            serverRestartPhase = .idle
+            serverRestartPhase = phaseAfterConfirmation
         case .waiting:
             if serverRestartLegacyActive {
                 serverRestartCancelled = true
@@ -760,12 +914,13 @@ final class UpdateController {
             } catch is ServerRestartAcknowledgementLost {
                 guard attempt == serverRestartAttempt else { return }
                 serverRestartLostConnection = true
+                restartReport?.shellsMayStop(at: self.now())
                 serverRestartReconnecting = true
             } catch {
                 guard attempt == serverRestartAttempt else { return }
                 serverRestartActionError = "Cancel failed: \(error.localizedDescription) The restart is still pending."
             }
-        case .idle, .requesting, .restarting:
+        case .idle, .requesting, .restarting, .resuming:
             break
         }
     }
@@ -784,9 +939,12 @@ final class UpdateController {
         case .none: break
         case .waiting:
             guard !serverRestartBegan else { break }
+            if !restartInventoryFrozen { restartReport?.refresh(restartInventory()) }
+            restartReport?.recordWaiting(blockingCount: status.busy, blockers: status.agents, now: now())
             serverRestartPhase = .waiting(busy: status.busy)
         case .restarting:
             serverRestartBegan = true
+            restartReport?.beginRestarting(at: now())
             serverRestartPhase = .restarting
         }
     }
@@ -860,6 +1018,7 @@ final class UpdateController {
             } catch is ServerRestartAcknowledgementLost {
                 // A fast restart closes the connection its answer travels on.
                 serverRestartLostConnection = true
+                restartReport?.shellsMayStop(at: self.now())
                 serverRestartReconnecting = true
                 serverRestartPhase = .waiting(busy: baseline.busy)
             } catch {
@@ -870,7 +1029,7 @@ final class UpdateController {
         while true {
             if serverRestartCancelled { return .cancelled }
             if let concluded = serverRestartConcluded { return concluded }
-            do { try await Task.sleep(for: restartPollInterval) }
+            do { try await restartClock.sleep(restartPollInterval) }
             catch { return .failed("The restart was interrupted.") }
             if serverRestartCancelled { return .cancelled }
             if let concluded = serverRestartConcluded { return concluded }
@@ -890,13 +1049,14 @@ final class UpdateController {
                 // The server leaves while it restarts, so a lost connection is most likely the
                 // restart, but it may only be a stall. Keep the phase and keep asking: the owner's
                 // pid decides which it was once an answer arrives.
-                let now = ContinuousClock.now
+                let now = restartClock.now()
                 let since = unreachableSince ?? now
                 unreachableSince = since
                 if since.duration(to: now) > restartReconnectTimeout {
                     return .failed("The local server did not come back after restarting: \(error.localizedDescription)")
                 }
                 serverRestartLostConnection = true
+                restartReport?.shellsMayStop(at: self.now())
                 serverRestartReconnecting = true
             }
         }
@@ -908,7 +1068,7 @@ final class UpdateController {
     private func driveLegacyRestart(owner: LegacyOwner, via legacyOwner: any LegacyOwnerRestarting) async -> ServerRestartOutcome {
         serverRestartOwner = owner.pid
         serverRestartLegacyActive = true
-        let clock = ContinuousClock()
+        let clock = restartClock
         // Reports can be missing as well as zero, and a busy moment can fall between two samples, so
         // nothing counts as idle until the count has been zero, with no blocker appearing, for a stretch.
         var zeroSince: ContinuousClock.Instant?
@@ -917,11 +1077,15 @@ final class UpdateController {
             if serverRestartCancelled { return .cancelled }
             let blocking = agentBlockingCount()
             if serverRestartNowRequested { break }
+            let inventory = restartInventory()
+            restartReport?.refresh(inventory)
+            restartReport?.recordWaiting(blockingCount: max(0, blocking - inventory.connecting.count),
+                                         blockers: nil, now: now())
             if blocking == 0 {
-                let zero = zeroSince ?? clock.now
+                let zero = zeroSince ?? clock.now()
                 zeroSince = zero
                 let start = max(zero, blockerChangedAt() ?? zero)
-                if start.duration(to: clock.now) >= legacyQuietPeriod {
+                if start.duration(to: clock.now()) >= legacyQuietPeriod {
                     // Verification takes time, so readiness is checked again once it is done.
                     if retirement == nil {
                         do { retirement = try await legacyOwner.prepareRetirement(of: owner) }
@@ -938,22 +1102,23 @@ final class UpdateController {
                 zeroSince = nil
             }
             serverRestartPhase = .waiting(busy: blocking)
-            do { try await Task.sleep(for: restartPollInterval) }
+            do { try await clock.sleep(restartPollInterval) }
             catch { return .failed("The restart was interrupted.") }
         }
         if serverRestartCancelled { return .cancelled }
         serverRestartPhase = .restarting
         serverRestartBegan = true
+        restartReport?.beginRestarting(at: now())
         do {
             let ready: LegacyRetirement
             if let retirement { ready = retirement }
             else { ready = try await legacyOwner.prepareRetirement(of: owner) }
             try await ready.execute()
         } catch { return .failed("Could not stop the old local server: \(error.localizedDescription)") }
-        let deadline = clock.now.advanced(by: legacyRestartTimeout)
+        let deadline = clock.now().advanced(by: legacyRestartTimeout)
         var lastError: String?
         repeat {
-            do { try await Task.sleep(for: restartPollInterval) }
+            do { try await clock.sleep(restartPollInterval) }
             catch { return .failed("The restart was interrupted.") }
             var usable = false
             do {
@@ -965,8 +1130,8 @@ final class UpdateController {
                 lastError = error.localizedDescription
             }
             // A result that arrives after the deadline is a timeout, not a success.
-            if usable, clock.now < deadline { return .restarted }
-        } while clock.now < deadline
+            if usable, clock.now() < deadline { return .restarted }
+        } while clock.now() < deadline
         return .failed("The local server did not restart within a minute.\(lastError.map { " \($0)" } ?? "")")
     }
 
@@ -1078,6 +1243,10 @@ final class UpdateController {
             case .available(let release):
                 status = .available(release)
                 remember(release)
+                if case .failed = installation, isSupersededFailure(by: release) {
+                    installation = .ready
+                    failedInstallVersion = nil
+                }
             }
         } catch {
             guard generation == checkGeneration else { return status }

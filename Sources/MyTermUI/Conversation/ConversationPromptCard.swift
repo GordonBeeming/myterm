@@ -82,7 +82,9 @@ extension ConversationPromptCard {
                     .padding(Theme.Spacing.md)
                     .conversationCard(radius: Theme.Radius.control, fill: Theme.paneGround, border: Theme.hairline)
             }
-            if let detail = prompt.detail {
+            if let detail = prompt.detail, prompt.isDetailMarkdown {
+                ConversationMarkdownText(markdown: detail, linksFiles: model.openFile != nil)
+            } else if let detail = prompt.detail {
                 Text(detail).conversationFont().foregroundStyle(Theme.textSecondary).textSelection(.enabled)
             }
             if prompt.kind == .permission {

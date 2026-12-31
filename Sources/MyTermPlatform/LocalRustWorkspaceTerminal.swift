@@ -61,6 +61,11 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
         try backend.selection(paneID: paneID) != nil
     }
 
+    /// The server's session for a pane, which is how its restart reports name it.
+    public func serverSessionID(paneID: UUID) throws -> UUID? {
+        try backend.selection(paneID: paneID)?.sessionID
+    }
+
     public func stopExisting(paneID: UUID, beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
         try await backend.stopExisting(paneID: paneID, beforeStopping: beforeStopping)
     }
@@ -426,12 +431,12 @@ final class LocalRustWorkspaceBackend {
     /// The server keeps this for the pane's shell, so a restart can bring the work back without a
     /// client. False means the server could not take it and the app must do the restart itself.
     func saveRestore(selection: Selection, command: String?, directory: URL?, runNow: Bool = false,
-                     revision: UInt64 = 0, rearm: String? = nil) async throws -> LocalRustTerminalConnection.RestoreOutcome {
+                     retry: Bool = false, revision: UInt64 = 0, rearm: String? = nil) async throws -> LocalRustTerminalConnection.RestoreOutcome {
         let connection = try await connect(selection, starting: false)
         defer { connection.disconnect() }
         return try await connection.saveWorkspaceRestore(
             sessionID: selection.sessionID, clientID: selection.clientID, command: command, directory: directory,
-            runNow: runNow, revision: revision, rearm: rearm)
+            runNow: runNow, retry: retry, revision: revision, rearm: rearm)
     }
 
     /// Panes whose close or stop is under way. A launch that would otherwise begin for one of them
