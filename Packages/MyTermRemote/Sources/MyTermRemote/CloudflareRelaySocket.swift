@@ -12,16 +12,25 @@ public actor CloudflareRelaySocket {
     private enum DeliveryReply: Sendable { case queued, deferred, unavailable }
     private struct PeerUnavailable: Error {}
 
+    /// The relay sends a liveness challenge every 30 seconds and forgets a socket that has not
+    /// answered for 120. Three missed challenges mean this end is talking to nobody, which TCP alone
+    /// never reports to a side that only listens.
+    static let silenceLimit = Duration.seconds(90)
+
     private let client: CloudflareRelayClient
     private let account: CloudflareRelayAccount
     private let key: CloudflareRelayEndpointKey
     private let session: URLSession
     private let leaseScope: RelayEndpointSocketLease.Scope
     private let nativeToken: UUID?
+    private let silenceLimit: Duration
     private var legacyToken: UUID?
 
     private var socket: URLSessionWebSocketTask?
     private var reader: Task<Void, Never>?
+    private var silenceWatch: Task<Void, Never>?
+    /// Counts time asleep, so a socket that died while the device slept is dropped on waking.
+    private var lastReceived = ContinuousClock.now
     private var continuation: AsyncThrowingStream<CloudflareRelayEvent, Error>.Continuation?
     private var ready = false
     private var generation = UUID()
@@ -38,8 +47,10 @@ public actor CloudflareRelaySocket {
     }
 
     init(client: CloudflareRelayClient, account: CloudflareRelayAccount,
-         key: CloudflareRelayEndpointKey, nativeToken: UUID?) {
+         key: CloudflareRelayEndpointKey, nativeToken: UUID?,
+         silenceLimit: Duration = CloudflareRelaySocket.silenceLimit) {
         self.nativeToken = nativeToken
+        self.silenceLimit = silenceLimit
         leaseScope = RelayEndpointSocketLease.Scope(client: client, account: account, key: key)
         self.client = client
         self.account = account
@@ -52,6 +63,7 @@ public actor CloudflareRelaySocket {
     deinit {
         if let legacyToken { RelayEndpointSocketLease.endLegacy(leaseScope, token: legacyToken) }
         reader?.cancel()
+        silenceWatch?.cancel()
         writer?.cancel()
         deliveryWriter?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
@@ -88,7 +100,13 @@ public actor CloudflareRelaySocket {
         }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("Bearer \(ticket.ticket)", forHTTPHeaderField: "Authorization")
-        let task = Self.makeWebSocketTask(session: session, request: request)
+        return listen(on: Self.makeWebSocketTask(session: session, request: request), attempt: attempt)
+    }
+
+    /// Starts reading a socket for the attempt that owns it.
+    func listen(on task: URLSessionWebSocketTask,
+                attempt: UUID) -> AsyncThrowingStream<CloudflareRelayEvent, Error> {
+        generation = attempt
         socket = task
         let (stream, continuation) = AsyncThrowingStream<CloudflareRelayEvent, Error>.makeStream(
             bufferingPolicy: .bufferingOldest(24)
@@ -99,7 +117,23 @@ public actor CloudflareRelaySocket {
         }
         task.resume()
         reader = Task { [weak self] in await self?.read(task, attempt: attempt) }
+        lastReceived = .now
+        silenceWatch = Task { [weak self] in
+            while let deadline = await self?.silenceDeadline(attempt) {
+                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                await self?.endIfSilent(attempt)
+            }
+        }
         return stream
+    }
+
+    private func silenceDeadline(_ attempt: UUID) -> ContinuousClock.Instant? {
+        generation == attempt ? lastReceived.advanced(by: silenceLimit) : nil
+    }
+
+    private func endIfSilent(_ attempt: UUID) {
+        guard generation == attempt, lastReceived.advanced(by: silenceLimit) <= .now else { return }
+        end(failure: RemoteError.timedOut)
     }
 
     static func makeWebSocketTask(session: URLSession, request: URLRequest) -> URLSessionWebSocketTask {
@@ -201,6 +235,7 @@ public actor CloudflareRelaySocket {
             while !Task.isCancelled, generation == attempt {
                 let message = try await task.receive()
                 guard generation == attempt else { return }
+                lastReceived = .now
                 switch message {
                 case .string(let text):
                     try await handleControl(text, socket: task)
@@ -280,6 +315,8 @@ public actor CloudflareRelaySocket {
         deliveryWriter = nil
         reader?.cancel()
         reader = nil
+        silenceWatch?.cancel()
+        silenceWatch = nil
         writer?.cancel()
         writer = nil
         socket?.cancel(with: .goingAway, reason: nil)
