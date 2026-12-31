@@ -72,6 +72,11 @@ pub struct Config {
     pub max_background_per_client: usize,
     /// How long a conversation with nothing to do keeps its thread.
     pub actor_linger: Duration,
+    /// How long after an agent is cut off each try at resuming it waits. As many tries as
+    /// delays, then it is left for a person.
+    pub resume_delays: Vec<Duration>,
+    /// Below this many bytes free, a resume waits rather than being tried.
+    pub resume_space_floor: u64,
     /// How long a hello waits for the agents to say whether they can run.
     pub probe_wait: Duration,
     /// How long a request for what can be typed waits before answering "loading".
@@ -103,6 +108,8 @@ impl Config {
             max_background: 32,
             max_background_per_client: 8,
             actor_linger: Duration::from_secs(60),
+            resume_delays: [5, 30, 120].map(Duration::from_secs).into(),
+            resume_space_floor: 500_000_000,
             probe_wait: Duration::from_secs(1),
             catalogue_wait: Duration::from_secs(8),
             catalogue_deadline: Duration::from_secs(20),
@@ -115,8 +122,7 @@ impl Config {
     }
 }
 
-const FAILED: &str = "MyTerm had a problem with this conversation, so its agent was stopped. \
-                      Send a message to carry on.";
+const FAILED: &str = "MyTerm had a problem with this conversation, so its agent was stopped.";
 
 pub(crate) struct Core {
     pub store: Store,
@@ -228,12 +234,17 @@ impl Core {
         Ok(last.unwrap_or(record.summary.state))
     }
 
-    fn close_failed(&mut self, conversation: &str, last: State) -> Result<(), Failure> {
+    fn close_failed(
+        &mut self,
+        conversation: &str,
+        last: State,
+        delays: &[Duration],
+    ) -> Result<(), Failure> {
         let mut record = self.store.record(conversation)?;
         record.summary.state = last;
         let closed = self
             .store
-            .atomically(|| recovery::close(&self.store, record, FAILED, true))?;
+            .atomically(|| recovery::close(&self.store, delays, record, FAILED, true))?;
         self.unsaved.remove(conversation);
         for (seq, event) in &closed.events {
             self.push(conversation, Some(*seq), event);
@@ -370,7 +381,7 @@ impl Host {
                 Failure::internal(format!("Could not create the state folder: {error}."))
             })?;
         let mut store = Store::open(&config.state_directory)?;
-        recovery::run(&mut store)?;
+        recovery::run(&mut store, &config.resume_delays)?;
         let slot: Arc<Mutex<Weak<Host>>> = Arc::default();
         let report = Arc::clone(&slot);
         let shims = Shims::new(move |conversation, url| {
@@ -402,7 +413,25 @@ impl Host {
         *lock(&slot) = Arc::downgrade(&host);
         // Asked early, so the first hello usually has the answer.
         host.probe();
+        host.wake_waiting()?;
         Ok(host)
+    }
+
+    /// Starts a thread for each conversation that owes its agent something. Nobody else will.
+    fn wake_waiting(self: &Arc<Self>) -> Result<(), Failure> {
+        let waiting = lock(&self.core).store.waiting_to_send()?;
+        for conversation in waiting {
+            // One that cannot be woken must not keep the server from serving the rest.
+            let record = lock(&self.core).store.record(&conversation);
+            let woken = record.and_then(|record| match record.summary.archived {
+                true => Ok(()),
+                false => self.command(&conversation, Command::Wake),
+            });
+            if let Err(failure) = woken {
+                log_error!("Conversation {conversation}: {}", failure.message);
+            }
+        }
+        Ok(())
     }
 
     /// Stops every agent. Turns still running are closed off at the next start.
@@ -588,7 +617,7 @@ impl Host {
 
     /// Says that a conversation whose thread failed has stopped. Nothing else would, and it would
     /// show as working for good. Tried until the log takes it; no new thread starts meanwhile.
-    fn close_failed(&self, conversation: &str) {
+    fn close_failed(self: &Arc<Self>, conversation: &str) {
         log_error!("Conversation {conversation} failed and its agent was stopped.");
         self.release_agent(conversation);
         self.forget_catalogue(conversation);
@@ -607,11 +636,11 @@ impl Host {
                 };
                 shown.and_then(|state| {
                     last = Some(state.clone());
-                    core.close_failed(conversation, state)
+                    core.close_failed(conversation, state, &self.config.resume_delays)
                 })
             };
             match closed {
-                Ok(()) => return,
+                Ok(()) => return self.replace_failed(conversation),
                 Err(failure) => {
                     log_error!("Conversation {conversation}: {}", failure.message);
                     // It failed before it was ever saved, so there is nothing to close.
@@ -624,6 +653,28 @@ impl Host {
             while Instant::now() < next && !self.stopping.load(Ordering::SeqCst) {
                 thread::sleep(self.config.retry_after.min(Duration::from_millis(100)));
             }
+        }
+    }
+
+    /// Lets a new thread take the place of a failed one, and starts it if a resume is owed.
+    fn replace_failed(self: &Arc<Self>, conversation: &str) {
+        // This thread is the old actor, which is not finished and would otherwise be reused.
+        // Gone before anything else, so that whoever has just read the failure can carry on.
+        lock(&self.actors).remove(conversation);
+        // A host that is shutting down has already counted its threads; the row waits.
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let owed = lock(&self.core)
+            .store
+            .resume(conversation)
+            .map(|resume| resume.due_ms.is_some());
+        let woken = owed.and_then(|owed| match owed {
+            true => self.command(conversation, Command::Wake),
+            false => Ok(()),
+        });
+        if let Err(failure) = woken {
+            log_error!("Conversation {conversation}: {}", failure.message);
         }
     }
 

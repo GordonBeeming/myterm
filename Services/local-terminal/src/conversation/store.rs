@@ -56,6 +56,26 @@ impl Message {
     }
 }
 
+/// What is remembered of a session whose agent was cut off. A row is kept only while there is
+/// something to remember: the default is no row.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Resume {
+    /// Resumes tried since a turn last completed or a person last said something.
+    pub attempts: u32,
+    /// When the next try is due, in milliseconds since 1970. `None` when none is owed.
+    pub due_ms: Option<u64>,
+    /// The background work that ended with the agent, to tell it about.
+    pub lost: String,
+    /// A person asked the running turn to stop, so its end is not to be undone.
+    pub stopped: bool,
+}
+
+impl Resume {
+    fn forgettable(&self) -> bool {
+        self.attempts == 0 && self.due_ms.is_none() && !self.stopped
+    }
+}
+
 pub struct Store {
     connection: Connection,
 }
@@ -121,6 +141,9 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS open_work (
                      conversation TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
                      PRIMARY KEY (conversation, kind, id));
+                 CREATE TABLE IF NOT EXISTS resumes (
+                     conversation TEXT PRIMARY KEY, attempts INTEGER NOT NULL, due_ms INTEGER,
+                     lost TEXT NOT NULL, stopped INTEGER NOT NULL);
                  CREATE INDEX IF NOT EXISTS queued_messages
                      ON messages (conversation, delivery, position);",
             )
@@ -444,6 +467,80 @@ impl Store {
                 .map_err(failed)?;
         }
         Ok(())
+    }
+
+    /// Queues a message ahead of everything already waiting.
+    pub fn add_message_first(
+        &self,
+        conversation: &str,
+        message: &str,
+        text: &str,
+    ) -> Result<(), Failure> {
+        self.connection
+            .execute(
+                "INSERT INTO messages (conversation, message, text, delivery, position)
+                 VALUES (?1, ?2, ?3, ?4, COALESCE(
+                     (SELECT MIN(position) - 1 FROM messages
+                      WHERE conversation = ?1 AND delivery = ?4),
+                     (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE conversation = ?1)))",
+                params![conversation, message, text, encode(&Delivery::Queued)?],
+            )
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    pub fn resume(&self, conversation: &str) -> Result<Resume, Failure> {
+        self.connection
+            .query_row(
+                "SELECT attempts, due_ms, lost, stopped FROM resumes WHERE conversation = ?1",
+                [conversation],
+                |row| {
+                    Ok(Resume {
+                        attempts: row.get(0)?,
+                        due_ms: row.get::<_, Option<i64>>(1)?.map(i64::unsigned_abs),
+                        lost: row.get(2)?,
+                        stopped: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+            .map_err(failed)
+    }
+
+    /// Keeps what there is to remember, and drops the row once there is nothing.
+    pub fn save_resume(&self, conversation: &str, resume: &Resume) -> Result<(), Failure> {
+        let written = if resume.forgettable() {
+            self.connection.execute(
+                "DELETE FROM resumes WHERE conversation = ?1",
+                [conversation],
+            )
+        } else {
+            let due = resume
+                .due_ms
+                .map(|due| i64::try_from(due).unwrap_or(i64::MAX));
+            self.connection.execute(
+                "INSERT OR REPLACE INTO resumes (conversation, attempts, due_ms, lost, stopped)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![conversation, resume.attempts, due, resume.lost, resume.stopped],
+            )
+        };
+        written.map(|_| ()).map_err(failed)
+    }
+
+    /// The conversations that have something to be sent without anyone asking.
+    pub fn waiting_to_send(&self) -> Result<Vec<String>, Failure> {
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT conversation FROM resumes WHERE due_ms IS NOT NULL
+                 UNION SELECT conversation FROM messages WHERE delivery = ?1",
+            )
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([encode(&Delivery::Queued)?], |row| row.get(0))
+            .map_err(failed)?;
+        rows.map(|row| row.map_err(failed)).collect()
     }
 
     pub fn set_delivery(

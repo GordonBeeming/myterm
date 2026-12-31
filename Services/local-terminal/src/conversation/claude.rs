@@ -765,7 +765,7 @@ fn watch(
             let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
             log_error!("Claude stopped ({status}).");
             events(AgentEvent::Error {
-                message: format!("Claude stopped ({status}). Send a message to carry on."),
+                message: format!("Claude stopped ({status})."),
                 code: None,
             });
             events(AgentEvent::Exited);
