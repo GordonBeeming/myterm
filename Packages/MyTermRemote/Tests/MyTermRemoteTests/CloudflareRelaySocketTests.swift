@@ -10,43 +10,12 @@ func cloudflareSocketReceivesMaximumRelayFrameWithCompressionOverhead() async th
     let ciphertext = Data(repeating: 0xab, count: CloudflareCompanionTransport.maximumPayloadBytes)
     let frame = Data(repeating: 0x12, count: 32) + Data(repeating: 0x34, count: 16) + ciphertext
     let responseFrame = compressedWebSocketFrame(frame)
-    let parameters = NWParameters.tcp
-    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-    let listener = try NWListener(using: parameters)
-    listener.newConnectionHandler = { connection in
-        connection.start(queue: .global())
-        Task {
-            defer { connection.cancel() }
-            do {
-                try await sendUpgrade(on: connection, frame: responseFrame)
-                // Let the client read the frame before closing the TCP connection.
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { _, _, _, _ in
-                        continuation.resume()
-                    }
-                }
-            } catch {
-                Issue.record(error)
-            }
-        }
+    let (listener, url) = try await startServer { connection in
+        try await sendUpgrade(on: connection, frame: responseFrame)
+        // Let the client read the frame before closing the TCP connection.
+        await untilClientWrites(on: connection)
     }
     defer { listener.cancel() }
-    let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
-        listener.stateUpdateHandler = { [listener] state in
-            switch state {
-            case .ready:
-                listener.stateUpdateHandler = nil
-                if let port = listener.port { continuation.resume(returning: port.rawValue) }
-                else { continuation.resume(throwing: URLError(.cannotConnectToHost)) }
-            case .failed(let error):
-                listener.stateUpdateHandler = nil
-                continuation.resume(throwing: error)
-            default: break
-            }
-        }
-        listener.start(queue: .global())
-    }
-    let url = try #require(URL(string: "ws://127.0.0.1:\(port)/"))
     let session = URLSession(configuration: .ephemeral)
     defer { session.invalidateAndCancel() }
     let socket = CloudflareRelaySocket.makeWebSocketTask(
@@ -63,6 +32,113 @@ func cloudflareSocketReceivesMaximumRelayFrameWithCompressionOverhead() async th
     #expect(try CloudflareRelayFrame.received(received).ciphertext == ciphertext)
     #expect(throws: RemoteError.messageTooLarge) {
         try CloudflareRelayFrame.received(received + Data([0]))
+    }
+}
+
+/// The state a Mac was left in overnight: TCP said the socket was open and the relay had gone.
+@Test(.timeLimit(.minutes(1)))
+func cloudflareSocketEndsWhenTheRelayGoesSilent() async throws {
+    let (listener, url) = try await startServer { connection in
+        try await sendUpgrade(on: connection, frame: textFrame(#"{"ready":true}"#))
+        await untilClientWrites(on: connection)
+    }
+    defer { listener.cancel() }
+    let socket = try makeSocket(silenceLimit: .milliseconds(500))
+    var events = await socket.listen(on: webSocketTask(url), attempt: UUID()).makeAsyncIterator()
+
+    #expect(try await events.next() == .ready)
+    await #expect(throws: RemoteError.timedOut) { _ = try await events.next() }
+    // Whoever owns the connection finds out by being unable to use it, and starts a new one.
+    await #expect(throws: RemoteError.disconnected) {
+        try await socket.send(destination: String(repeating: "b", count: 64), ciphertext: Data([1]))
+    }
+}
+
+@Test(.timeLimit(.minutes(1)))
+func cloudflareSocketStaysOpenWhileTheRelayKeepsTalking() async throws {
+    let endpoint = String(repeating: "b", count: 64)
+    let (listener, url) = try await startServer { connection in
+        try await sendUpgrade(on: connection, frame: textFrame(#"{"ready":true}"#))
+        // Three times the limit in total, never quiet for as long as the limit itself.
+        for _ in 0..<15 {
+            try await Task.sleep(for: .milliseconds(200))
+            try await send(textFrame(#"{"unavailable":"\#(endpoint)"}"#), on: connection)
+        }
+        await untilClientWrites(on: connection)
+    }
+    defer { listener.cancel() }
+    let socket = try makeSocket(silenceLimit: .seconds(1))
+    var events = await socket.listen(on: webSocketTask(url), attempt: UUID()).makeAsyncIterator()
+
+    #expect(try await events.next() == .ready)
+    for _ in 0..<15 { #expect(try await events.next() == .unavailable(endpointID: endpoint)) }
+    await socket.disconnect()
+}
+
+private func makeSocket(silenceLimit: Duration) throws -> CloudflareRelaySocket {
+    let relay = try RelayEndpoint(#require(URL(string: "https://relay.example.com")))
+    return CloudflareRelaySocket(
+        client: CloudflareRelayClient(relay: relay),
+        account: try CloudflareRelayAccount(id: UUID(), anchor: String(repeating: "a", count: 64)),
+        key: CloudflareRelayEndpointKey(), nativeToken: nil, silenceLimit: silenceLimit)
+}
+
+private func webSocketTask(_ url: URL) -> URLSessionWebSocketTask {
+    CloudflareRelaySocket.makeWebSocketTask(
+        session: URLSession(configuration: .ephemeral), request: URLRequest(url: url, timeoutInterval: 5))
+}
+
+private func startServer(
+    _ serve: @escaping @Sendable (NWConnection) async throws -> Void
+) async throws -> (NWListener, URL) {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let listener = try NWListener(using: parameters)
+    listener.newConnectionHandler = { connection in
+        connection.start(queue: .global())
+        Task {
+            defer { connection.cancel() }
+            do { try await serve(connection) } catch { Issue.record(error) }
+        }
+    }
+    let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+        listener.stateUpdateHandler = { [listener] state in
+            switch state {
+            case .ready:
+                listener.stateUpdateHandler = nil
+                if let port = listener.port { continuation.resume(returning: port.rawValue) }
+                else { continuation.resume(throwing: URLError(.cannotConnectToHost)) }
+            case .failed(let error):
+                listener.stateUpdateHandler = nil
+                continuation.resume(throwing: error)
+            default: break
+            }
+        }
+        listener.start(queue: .global())
+    }
+    return (listener, try #require(URL(string: "ws://127.0.0.1:\(port)/")))
+}
+
+private func untilClientWrites(on connection: NWConnection) async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { _, _, _, _ in
+            continuation.resume()
+        }
+    }
+}
+
+private func textFrame(_ text: String) -> Data {
+    let payload = Data(text.utf8)
+    precondition(payload.count < 126)
+    return Data([0x81, UInt8(payload.count)]) + payload
+}
+
+private func send(_ data: Data, on connection: NWConnection) async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        connection.send(content: data, completion: .contentProcessed { error in
+            if let error { continuation.resume(throwing: error) }
+            else { continuation.resume() }
+        })
     }
 }
 
