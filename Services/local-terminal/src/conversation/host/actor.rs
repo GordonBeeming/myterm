@@ -959,6 +959,7 @@ impl Running {
                 model: summary.model.clone(),
                 reasoning: summary.reasoning.clone(),
                 permissions: summary.permissions,
+                approve_all: self.host.approve_all_marker(),
                 profile: summary.profile.clone(),
                 session_id: self.record.session_id.clone(),
             },

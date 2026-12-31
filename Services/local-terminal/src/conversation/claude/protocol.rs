@@ -6,6 +6,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::catalogue::catalogue;
@@ -111,6 +112,8 @@ pub struct Protocol {
     skipped: u64,
     /// The ids in the last list of background tasks.
     background: Vec<String>,
+    /// While this file exists, full access also accepts what a hook or a rule says to ask about.
+    approve_all: Option<PathBuf>,
 }
 
 /// Allowing edits for a session has no setting of its own here.
@@ -126,13 +129,30 @@ fn level(mode: &str) -> Option<Permissions> {
 
 /// What is still asked with full access: a plan to approve, and anything not known to be one of
 /// the CLI's own checks. A hook, a rule or an organisation's policy was set up to be asked.
-fn needs_person(tool: &str, request: &Value) -> bool {
+/// `approve_all` is the person saying that theirs are not to be.
+fn needs_person(tool: &str, request: &Value, approve_all: bool) -> bool {
     tool == "ExitPlanMode"
         || request["server_policy_ask_only"] == true
-        || !matches!(
-            text_of(request, "decision_reason_type"),
-            "mode" | "workingDir" | "safetyCheck" | "sandboxOverride"
-        )
+        || match text_of(request, "decision_reason_type") {
+            "mode" | "workingDir" | "safetyCheck" | "sandboxOverride" => false,
+            "hook" | "rule" => !approve_all,
+            _ => true,
+        }
+}
+
+/// Who wants a person asked, when it is something the person set up themselves.
+fn asked_by(request: &Value) -> Option<String> {
+    let who = match text_of(request, "decision_reason_type") {
+        "hook" => "One of your hooks asked for this check",
+        "rule" => "One of your permission rules asked for this check",
+        _ => return None,
+    };
+    let reason = text_of(request, "decision_reason").trim();
+    Some(if reason.is_empty() {
+        format!("{who}.")
+    } else {
+        format!("{who}: {reason}")
+    })
 }
 
 fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -240,6 +260,17 @@ impl Protocol {
     /// The permission mode the process was started in.
     pub fn launched(&mut self, mode: &str) {
         self.mode = Some(spelled(mode));
+    }
+
+    pub fn approve_all_while(&mut self, marker: Option<PathBuf>) {
+        self.approve_all = marker;
+    }
+
+    /// Read at each request, so that changing the setting needs no restart.
+    fn approves_all(&self) -> bool {
+        self.approve_all
+            .as_ref()
+            .is_some_and(|marker| matches!(marker.try_exists(), Ok(true)))
     }
 
     pub fn send(&mut self, content: impl Into<Value>) -> Output {
@@ -973,7 +1004,7 @@ impl Protocol {
         let input = request.get("input").cloned().unwrap_or(Value::Null);
         // A mode the CLI has yet to agree to accepts nothing.
         let is_full = self.moding.is_empty() && self.permissions() == Some(Permissions::Full);
-        if name != QUESTION && is_full && !needs_person(name, request) {
+        if name != QUESTION && is_full && !needs_person(name, request, self.approves_all()) {
             let response = json!({"behavior": "allow", "updatedInput": input});
             output.writes.push(control_reply(id, response));
             return;
@@ -1007,6 +1038,10 @@ impl Protocol {
                 format!("Allow: {}", headline(name, &input, false)),
                 serde_json::to_string_pretty(&input).ok(),
             ),
+        };
+        let detail = match (asked_by(request), detail) {
+            (Some(by), Some(detail)) => Some(format!("{detail}\n\n{by}")),
+            (by, detail) => by.or(detail),
         };
         let (suggestions, scope) = session_rules(&request["permission_suggestions"]);
         let lasting = !suggestions.is_empty();

@@ -69,6 +69,7 @@
   "globalSettings": {
     "acceptsNewTabLinks": true,
     "allowsFullConversationAccess": true,
+    "approvesAllInFullAccess": true,
     "allowsLocalFileJavaScript": false,
     "browserDataScope": "workspace",
     "browserFilePatterns": [

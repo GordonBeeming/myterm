@@ -16,13 +16,21 @@ public struct ConversationServerFiles: Equatable, Sendable {
     /// While this exists the server accepts conversations with full access. It reads it at each use.
     public var fullAccess: URL { directory.appendingPathComponent("conversations.full-access") }
 
-    public func setFullAccess(_ isAllowed: Bool) throws {
-        guard isAllowed else {
-            do { try FileManager.default.removeItem(at: fullAccess) } catch CocoaError.fileNoSuchFile {}
+    /// While this exists full access also accepts what the person's hooks and rules ask about.
+    public var approveAll: URL { directory.appendingPathComponent("conversations.approve-all") }
+
+    public func setFullAccess(_ isAllowed: Bool, approvesAll: Bool) throws {
+        try set(approveAll, isAllowed && approvesAll)
+        try set(fullAccess, isAllowed)
+    }
+
+    private func set(_ marker: URL, _ isPresent: Bool) throws {
+        guard isPresent else {
+            do { try FileManager.default.removeItem(at: marker) } catch CocoaError.fileNoSuchFile {}
             return
         }
         try prepare(directory)
-        try Data().write(to: fullAccess, options: .atomic)
+        try Data().write(to: marker, options: .atomic)
     }
 
     public var isEnabled: Bool { FileManager.default.fileExists(atPath: marker.path) }

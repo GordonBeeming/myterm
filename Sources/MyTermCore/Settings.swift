@@ -273,6 +273,8 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
     public var conversationDefaults: [String: [String: String]]
     /// Global only: it lets any device that reaches this Mac's server run an agent unsandboxed.
     public var allowsFullConversationAccess: Bool
+    /// Whether full access also answers for the person's own hooks and rules. Global, as above.
+    public var approvesAllInFullAccess: Bool
     public var conversationWorktree: ConversationWorktreeDefault
     /// Whether `/` finds skills in an agent that spells them otherwise. Global: one composer habit.
     public var unifiesSkillTrigger: Bool
@@ -322,6 +324,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         conversationDefaults: [String: [String: String]] = [:],
         conversationWorktree: ConversationWorktreeDefault = .script,
         allowsFullConversationAccess: Bool = false,
+        approvesAllInFullAccess: Bool = false,
         unifiesSkillTrigger: Bool = false,
         usesConversationReadingWidth: Bool = false
     ) {
@@ -367,6 +370,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         self.conversationDefaults = conversationDefaults.filter { !$0.value.isEmpty }
         self.conversationWorktree = conversationWorktree
         self.allowsFullConversationAccess = allowsFullConversationAccess
+        self.approvesAllInFullAccess = approvesAllInFullAccess
         self.unifiesSkillTrigger = unifiesSkillTrigger
         self.usesConversationReadingWidth = usesConversationReadingWidth
     }
@@ -421,6 +425,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
             conversationDefaults: conversationDefaults,
             conversationWorktree: conversationWorktree,
             allowsFullConversationAccess: allowsFullConversationAccess,
+            approvesAllInFullAccess: approvesAllInFullAccess,
             unifiesSkillTrigger: unifiesSkillTrigger,
             usesConversationReadingWidth: usesConversationReadingWidth
         )
@@ -471,6 +476,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         try container.encode(conversationDefaults, forKey: .conversationDefaults)
         try container.encode(conversationWorktree, forKey: .conversationWorktree)
         try container.encode(allowsFullConversationAccess, forKey: .allowsFullConversationAccess)
+        try container.encode(approvesAllInFullAccess, forKey: .approvesAllInFullAccess)
         try container.encode(unifiesSkillTrigger, forKey: .unifiesSkillTrigger)
         try container.encode(usesConversationReadingWidth, forKey: .usesConversationReadingWidth)
     }
@@ -517,6 +523,7 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
         case conversationSetupScript
         case conversationDefaults
         case allowsFullConversationAccess
+        case approvesAllInFullAccess
         case unifiesSkillTrigger
         case usesConversationReadingWidth
         case conversationWorktree
@@ -582,6 +589,8 @@ public struct TerminalPreferences: Codable, Equatable, Hashable, Sendable {
                 ConversationWorktreeDefault.self, forKey: .conversationWorktree)) ?? .script,
             allowsFullConversationAccess: (try? container.decode(
                 Bool.self, forKey: .allowsFullConversationAccess)) ?? false,
+            approvesAllInFullAccess: (try? container.decode(
+                Bool.self, forKey: .approvesAllInFullAccess)) ?? false,
             unifiesSkillTrigger: (try? container.decode(Bool.self, forKey: .unifiesSkillTrigger)) ?? false,
             usesConversationReadingWidth: (try? container.decode(
                 Bool.self, forKey: .usesConversationReadingWidth)) ?? false
@@ -814,6 +823,7 @@ public struct TerminalPreferencesOverrides: Codable, Equatable, Hashable, Sendab
             }.mapValues { $0.filter { !$0.value.isEmpty } },
             conversationWorktree: conversationWorktree ?? base.conversationWorktree,
             allowsFullConversationAccess: base.allowsFullConversationAccess,
+            approvesAllInFullAccess: base.approvesAllInFullAccess,
             unifiesSkillTrigger: base.unifiesSkillTrigger,
             usesConversationReadingWidth: base.usesConversationReadingWidth
         )

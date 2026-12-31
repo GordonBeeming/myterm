@@ -604,6 +604,21 @@ struct SettingsView: View {
                             }
                         }
                         .toggleStyle(SettingsSwitchToggleStyle())
+                        if model.store.globalSettings.allowsFullConversationAccess {
+                            Toggle(isOn: Binding(
+                                get: { model.store.globalSettings.approvesAllInFullAccess },
+                                set: { model.setApprovesAllInFullAccess($0) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Approve everything in full access").font(Theme.Font.ui(13, weight: .medium))
+                                    Text("Also says yes when your own hooks or ask rules want a check. Plans, questions and checks your organisation requires still come to you.")
+                                        .font(Theme.Font.ui(12))
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(SettingsSwitchToggleStyle())
+                        }
                         Toggle(isOn: Binding(
                             get: { model.store.globalSettings.unifiesSkillTrigger },
                             set: { model.setUnifiesSkillTrigger($0) }

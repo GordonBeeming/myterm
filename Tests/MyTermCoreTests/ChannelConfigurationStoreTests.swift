@@ -185,7 +185,8 @@ final class ChannelConfigurationStoreTests: XCTestCase {
             defaultConversationAgent: .codex, newWorkspaceContent: .browser, newPaneContent: .conversation,
             conversationSetupScript: "/tmp/setup",
             conversationDefaults: ["claude": ["model": "opus", "permissions": "full"], "codex": ["reasoning": "medium"]],
-            conversationWorktree: .on, allowsFullConversationAccess: true, unifiesSkillTrigger: true,
+            conversationWorktree: .on, allowsFullConversationAccess: true,
+            approvesAllInFullAccess: true, unifiesSkillTrigger: true,
             usesConversationReadingWidth: true)
         let defaults = Mirror(reflecting: TerminalPreferences.default).children.map { String(describing: $0.value) }
         for (child, usual) in zip(Mirror(reflecting: settings).children, defaults) {

@@ -43,6 +43,8 @@ const BUILD_FILE: &str = "conversations.build";
 const MARKER: &str = "conversations.enabled";
 /// Present beside the socket while the app's setting allows full access.
 const FULL_ACCESS_MARKER: &str = "conversations.full-access";
+/// Present while full access is also to answer for the person's own hooks and rules.
+const APPROVE_ALL_MARKER: &str = "conversations.approve-all";
 
 pub struct Config {
     pub state_directory: PathBuf,
@@ -500,6 +502,12 @@ impl Host {
             .is_some_and(|directory| {
                 matches!(directory.join(FULL_ACCESS_MARKER).try_exists(), Ok(true))
             })
+    }
+
+    /// Handed to agents rather than its answer, so that it counts for those already running.
+    pub(crate) fn approve_all_marker(&self) -> Option<PathBuf> {
+        let directory = self.config.socket_directory.as_ref()?;
+        Some(directory.join(APPROVE_ALL_MARKER))
     }
 
     /// Refuses full access where the server does not allow it, whoever asks.

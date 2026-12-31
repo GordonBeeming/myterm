@@ -103,6 +103,7 @@ impl AgentFactory for ClaudeFactory {
             return Catalogue::unavailable(MISSING);
         };
         let options = StartOptions {
+            approve_all: None,
             folder: folder.to_owned(),
             environment: environment.clone(),
             model: None,
@@ -531,7 +532,11 @@ impl Claude {
             Arc::clone(&self.session),
         )
         .map_err(|error| Failure::internal(format!("Claude could not be watched: {error}")))?;
-        lock(&process.shared.protocol).launched(mode(self.options.permissions));
+        {
+            let mut protocol = lock(&process.shared.protocol);
+            protocol.launched(mode(self.options.permissions));
+            protocol.approve_all_while(self.options.approve_all.clone());
+        }
         // Asks what this account offers. The answer is read whenever it comes.
         let hello = lock(&process.shared.protocol).initialize(process.ending.reply);
         // Kept before the write, so that a failure leaves it where it can still be stopped.
@@ -972,6 +977,7 @@ mod tests {
             (Permissions::Full, "bypassPermissions", true),
         ] {
             let options = StartOptions {
+                approve_all: None,
                 folder: "/".into(),
                 environment: BTreeMap::new(),
                 model: None,
@@ -1012,6 +1018,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         Claude {
             options: StartOptions {
+                approve_all: None,
                 folder: root.to_owned(),
                 environment: BTreeMap::from([(
                     "PATH".into(),
