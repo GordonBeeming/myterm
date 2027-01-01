@@ -994,7 +994,11 @@ func waitingCiphertextLeavesInFullFrames() async throws {
 /// full frame and one nearly empty one, which halved what every round trip carried.
 @Test(.timeLimit(.minutes(1)))
 func aPipelinedLaneSendsAPileInFullFrames() async throws {
-    let server = FakeServer(handle: { _, _ in [] })
+    let (arrivals, arrived) = AsyncStream<Int>.makeStream()
+    let server = FakeServer(handle: { kind, payload in
+        if kind == 58 { arrived.yield(payload.count) }
+        return []
+    })
     let relay = FakeRelay([server])
     let shared = connection(relay)
     let lane = try await shared.openLane(to: server.record)
@@ -1003,7 +1007,9 @@ func aPipelinedLaneSendsAPileInFullFrames() async throws {
     let bytes = try NativeTerminalWire.frame(58, payload: Data(count: 32_000))
     for _ in 0..<40 { try await lane.send(bytes) }
     // Closing waits only so long for what is queued, which a slow computer can outlast.
-    while await relay.numberedSizes.reduce(0, +) < 40 * bytes.count { try await Task.sleep(for: .milliseconds(20)) }
+    var whole = 0
+    for await size in arrivals.prefix(40) where size == 32_000 { whole += 1 }
+    #expect(whole == 40)
     await lane.close()
     let sizes = await relay.numberedSizes
     // On average, since a busy computer can let the sender catch up with TLS and take a part frame.
