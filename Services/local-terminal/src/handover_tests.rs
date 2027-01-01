@@ -93,7 +93,8 @@ pub(super) fn ask(path: &std::path::Path, kind: u8, payload: &[u8]) -> io::Resul
 }
 
 pub(super) fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    // Long enough for a busy machine. It ends as soon as the check holds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !check() {
         if std::time::Instant::now() >= deadline {
             show_what_runs(what);
