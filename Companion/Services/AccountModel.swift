@@ -766,6 +766,10 @@ final class AccountModel {
 
     func adopt(_ server: CompanionConversationServer) {
         conversations[server.serverID] = server
+        server.onConnected = { [weak self] in
+            guard let self, status == .synced else { return }
+            Task { await self.stopClosedSessions() }
+        }
         server.conversationCreated = { [weak self] route, summary, _ in
             self?.bind(conversationID: summary.id, baseFolder: summary.baseFolder, to: route)
         }

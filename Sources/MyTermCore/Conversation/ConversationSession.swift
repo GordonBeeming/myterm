@@ -257,6 +257,8 @@ public final class ConversationSession {
     public func end(_ conversation: String) async throws {
         _ = try await request(ConversationRequest.Interrupt(conversation: conversation, end: true),
                               as: ConversationEmptyResult.self)
+        // The list says who has it, and may not have arrived yet.
+        if !conversations.contains(where: { $0.id == conversation }) { try await list() }
         let isHeldByAnEarlierHost = conversations.first { $0.id == conversation }?.heldBy != nil
         guard !supports(ConversationFeature.end) || isHeldByAnEarlierHost,
               supports(ConversationFeature.stopBackground) else { return }

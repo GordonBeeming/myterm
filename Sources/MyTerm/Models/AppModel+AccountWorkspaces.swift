@@ -141,6 +141,13 @@ extension AppModel {
         }
         guard store.viewRevision != before else { return }
         for tab in result.removed { releaseRuntimeObjects(in: tab) }
+        // A conversation another device started on this Mac's server has to be followed here too,
+        // or closing its tab could neither warn about it nor end it.
+        if conversations.session == nil, store.workspaces.lazy.flatMap(\.allTabs).contains(where: {
+            $0.conversationSession?.conversationID != nil && self.otherServerID($0.serverID) == nil
+        }) {
+            startConversationsIfNeeded()
+        }
         restoreRuntimeObjects(in: store.selectedWorkspace)
     }
 

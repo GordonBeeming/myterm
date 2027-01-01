@@ -816,6 +816,13 @@ public final class ConversationViewModel {
                 restoreDraft(text, images: images + files)
                 return
             }
+            // Closed meanwhile: no tab shows the conversation, so nothing may start in it.
+            guard !isShutDown else {
+                isSending = false
+                restoreDraft(text, images: images + files)
+                await session.close(created)
+                return
+            }
             conversation = created
             createdUse = used
         }

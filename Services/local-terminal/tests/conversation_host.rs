@@ -4701,8 +4701,26 @@ fn closing_while_waiting_to_resume_cancels_it() {
     cut.client.ok(kind::INTERRUPT, end);
     cut.client.until(&mut cut.log, your_move);
     assert_eq!(went_through(&cut.read(), &queued), ["undelivered"]);
-    assert_eq!(cut.row(), Default::default());
+    assert_eq!(cut.row().attempts, 0);
     cut.frail.heard_only(1);
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_stops_resumes_until_the_next_message() {
+    let mut cut = Cut::new(SOON);
+    cut.client.ok(kind::INTERRUPT, json!({"conversation": cut.conversation, "end": true}));
+    cut.client.until(&mut cut.log, your_move);
+    // Kept until the next message, so that a crash right after closing starts nothing again.
+    assert!(cut.row().stopped);
+    cut.frail.heard_only(1);
+
+    // What is written from then on is resumed like any other work.
+    cut.send("again");
+    cut.frail.heard(2);
+    assert!(!cut.row().stopped);
+    cut.die();
+    assert!(cut.frail.heard(3)[2].contains("resumed this session"));
 }
 
 #[test]

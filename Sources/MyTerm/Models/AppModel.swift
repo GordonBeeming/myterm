@@ -3824,7 +3824,7 @@ final class AppModel {
             tabID: tabID
         )
         cleanUpRuntimeObjects(in: closingTab, reason: reason)
-        handle(lifecycle)
+        handle(lifecycle, cleanedUp: tabID)
     }
 
     /// Removes a tab from the store and remembers what went, so Undo can bring it back. The tab is
@@ -3865,7 +3865,9 @@ final class AppModel {
         store.workspaces.first(where: { $0.id == workspaceID })?.tab(id: tabID)
     }
 
-    private func handle(_ lifecycle: WorkspaceLifecycleChange) {
+    /// `cleanedUp` is a tab the caller has already taken down. Ending its conversation a second time
+    /// could stop what another device has asked of it since.
+    private func handle(_ lifecycle: WorkspaceLifecycleChange, cleanedUp: TabID? = nil) {
         if let removedWorkspace = lifecycle.removedWorkspace {
             // Closing a final tab can remove its workspace too. Preserve scoped entries only if
             // the store retained that identity, rather than treating every tab close as deletion.
@@ -3873,7 +3875,9 @@ final class AppModel {
                 terminalSnippetStore.removeWorkspace(removedWorkspace.id.rawValue)
             }
             maximizedTabGroupsByWorkspace[removedWorkspace.id] = nil
-            cleanUpRuntimeObjects(in: removedWorkspace, reason: .workspaceRemovedWithLastTab)
+            for tab in removedWorkspace.allTabs where tab.id != cleanedUp {
+                cleanUpRuntimeObjects(in: tab, reason: .workspaceRemovedWithLastTab)
+            }
         }
         if let replacementWorkspace = lifecycle.replacementWorkspace {
             restoreRuntimeObjects(in: replacementWorkspace)

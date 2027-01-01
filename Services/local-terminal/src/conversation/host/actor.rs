@@ -259,6 +259,8 @@ pub struct Running {
     would_not_start: Option<String>,
     /// The process recorded for the agent.
     process: Option<Started>,
+    /// The conversation is being ended, so a stop asked of its turn outlasts that turn.
+    ending: bool,
     /// Resuming was given up on, and nobody has said anything since.
     given_up: bool,
     /// The resume that is due is waiting for disk space.
@@ -288,6 +290,7 @@ impl Running {
             prompts: Vec::new(),
             background: Vec::new(),
             outliving: Vec::new(),
+            ending: false,
             review: false,
             spoken,
             waiting_for_room: false,
@@ -663,10 +666,10 @@ impl Running {
     /// The turn has ended, so a stop asked of it is spent.
     fn turn_ended(&mut self, status: TurnStatus) {
         let mut resume = self.resume.clone();
-        resume.stopped = false;
         if status == TurnStatus::Completed {
             resume = Resume::default();
         }
+        resume.stopped = self.ending;
         resume.failed = status == TurnStatus::Failed;
         self.set_resume(resume);
     }
@@ -1224,6 +1227,10 @@ impl Running {
         // A person speaking starts the count again, and does not wait out the delay.
         let mut resume = self.resume.clone();
         resume.attempts = 0;
+        // A stop was of what came before. One asked of a turn still running ends with that turn.
+        if self.turn.is_none() && !self.awaiting_turn {
+            resume.stopped = false;
+        }
         if resume.due_ms.is_some() {
             resume.due_ms = Some(recovery::now_ms());
             self.retry_at = None;
@@ -1787,9 +1794,15 @@ impl Running {
         self.retry_at = None;
     }
 
-    /// Ends the agent and the turn it was in.
+    /// Ends the agent, the commands it left running and the turn it was in.
     fn stop_work(&mut self) -> Result<(), Failure> {
+        // Looked for first: once the agent has gone, nothing tells whose they were.
+        let commands = self.process.map_or_else(|| Ok(Default::default()), processes::commands_of);
         let stopped = self.stop_agent();
+        let ended = commands.and_then(|commands| processes::end_commands(&commands));
+        let stopped = stopped.and(ended.map_err(|error| {
+            Failure::internal(format!("A command of the agent may still be running: {error}"))
+        }));
         if self.turn.is_some() || self.awaiting_turn {
             self.finish_turn(TurnStatus::Interrupted);
         }
@@ -1813,11 +1826,15 @@ impl Running {
         })?;
         self.resume = Resume { stopped: true, ..Resume::default() };
         self.resume_held = false;
+        self.review = false;
         self.forget_queue();
-        self.stop_work()?;
-        self.set_resume(Resume::default());
+        // The stop stays on record until the next message: the log may not have the state yet, and
+        // a crash would otherwise take the work for cut off and start it again.
+        self.ending = true;
+        let stopped = self.stop_work();
+        self.ending = false;
         self.update_state();
-        Ok(())
+        stopped
     }
 
     /// Goes out with the state, which the caller updates.

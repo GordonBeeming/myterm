@@ -75,10 +75,15 @@ final class ClosingConversationOfflineTests: XCTestCase {
         let waiting = await account.sendUnsentChanges()
         XCTAssertTrue(waiting)
 
+        // Nothing else asks: the server answering is enough.
         try await follow(transport, in: account)
+        var stopped = try await ended(transport)
+        for _ in 0..<250 where stopped.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+            stopped = try await ended(transport)
+        }
+        XCTAssertEqual(stopped, [conversation])
         let left = await account.sendUnsentChanges()
         XCTAssertFalse(left)
-        let stopped = try await ended(transport)
-        XCTAssertEqual(stopped, [conversation])
     }
 }

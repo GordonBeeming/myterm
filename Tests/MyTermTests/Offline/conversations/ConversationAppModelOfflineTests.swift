@@ -208,6 +208,36 @@ final class ConversationAppModelOfflineTests: ConversationAppModelTestCase {
         XCTAssertEqual(prompts, 0)
     }
 
+    func testClosingAWorkspacesLastTabEndsItsConversationOnce() async throws {
+        let transport = try fixtureTransport()
+        server.next = transport
+        let model = try makeModel { _ in true }
+        await model.setUsesConversations(true)
+        try await transport.append(.stateChanged(.idle))
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+        model.updateGlobalSettings { $0.newWorkspaceContent = .conversation }
+        model.createWorkspace()
+        let workspace = model.store.selectedWorkspace
+        let blank = try XCTUnwrap(workspace.allTabs.first)
+        let tab = try model.store.addTab(
+            to: workspace.id, tabGroupID: workspace.focusedTabGroupID,
+            content: .conversation(ConversationPaneSession(conversationID: summary.id, baseFolder: "/tmp")))
+        model.closeTab(blank.id)
+
+        model.closeTab(tab.id)
+
+        XCTAssertFalse(model.store.workspaces.contains { $0.id == workspace.id })
+        var stopped: [String] = []
+        for _ in 0..<250 where stopped.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+            stopped = try await ended(transport)
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        stopped = try await ended(transport)
+        XCTAssertEqual(stopped, [summary.id])
+    }
+
     func testTurningTheSettingOffKeepsTheServersConversationHost() async throws {
         server.next = try fixtureTransport()
         let model = try makeModel()

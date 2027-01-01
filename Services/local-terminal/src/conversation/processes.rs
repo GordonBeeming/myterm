@@ -226,6 +226,53 @@ fn left_agents(
     Ok(groups)
 }
 
+/// The process groups of what the agent started outside its own group: its commands, which have a
+/// session of their own and outlive it. Something that has detached itself is no longer below the
+/// agent and is left alone, as closing a terminal leaves it.
+pub fn commands_of(agent: Started) -> io::Result<BTreeMap<libc::pid_t, Started>> {
+    let mut groups = BTreeMap::new();
+    if Started::of(agent.pid) != Some(agent) {
+        return Ok(groups);
+    }
+    let table = table()?;
+    let Some(own) = table.get(&agent.pid).map(|process| process.group) else {
+        return Ok(groups);
+    };
+    // SAFETY: getuid and getpgrp have no preconditions.
+    let (user, host) = unsafe { (libc::getuid(), libc::getpgrp()) };
+    for (&pid, process) in &table {
+        let group = libc::pid_t::try_from(process.group).map_err(io::Error::other)?;
+        if process.group == own
+            || process.user != user
+            || group <= 1
+            || group == host
+            || groups.contains_key(&group)
+            || !is_below(&table, process, agent.pid)
+        {
+            continue;
+        }
+        // Nothing if it ended since the list was read.
+        if let Some(member) = Started::of(pid) {
+            groups.insert(group, member);
+        }
+    }
+    Ok(groups)
+}
+
+/// Ends what `commands_of` found. An error means that some of it may still run.
+pub fn end_commands(commands: &BTreeMap<libc::pid_t, Started>) -> io::Result<()> {
+    let mut outcome = Ok(());
+    for (&group, &member) in commands {
+        // The number may be another process's by now.
+        if Started::of(member.pid) == Some(member) {
+            if let Err(error) = end(group) {
+                outcome = Err(error);
+            }
+        }
+    }
+    outcome
+}
+
 /// How the server starts agents for a conversation.
 fn is_agent(arguments: &[Vec<u8>]) -> bool {
     arguments
@@ -616,6 +663,30 @@ mod tests {
         let mut ready = [0; 3];
         child.stdout.as_mut().unwrap().read_exact(&mut ready).unwrap();
         Agent(child)
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+    fn the_commands_of_an_agent_end_and_nothing_else_does() {
+        let home = tempfile::tempdir().unwrap();
+        let command = "subprocess.Popen(['/bin/sleep','60'], start_new_session=True)";
+        let closed = agent(home.path(), "closed", command);
+        let other = agent(home.path(), "other", command);
+        let started = |agent: &Agent| Started::of(libc::pid_t::try_from(agent.0.id()).unwrap()).unwrap();
+        let (closed, other) = (started(&closed), started(&other));
+
+        let commands = commands_of(closed).unwrap();
+        assert_eq!(commands.len(), 1);
+        end_commands(&commands).unwrap();
+
+        assert!(commands.keys().all(|&group| !group_runs(group)));
+        assert!(commands_of(closed).unwrap().is_empty());
+        assert_eq!(Started::of(closed.pid), Some(closed), "the agent itself is ended by its host");
+        let untouched = commands_of(other).unwrap();
+        assert_eq!(untouched.len(), 1);
+        end_commands(&untouched).unwrap();
+        // One whose number now belongs to another process has no commands.
+        assert!(commands_of(Started { at: closed.at + 1, ..closed }).unwrap().is_empty());
     }
 
     #[test]

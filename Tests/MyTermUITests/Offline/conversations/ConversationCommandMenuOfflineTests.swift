@@ -361,6 +361,28 @@ final class ConversationCommandMenuOfflineTests: ConversationCommandMenuTestCase
         XCTAssertNil(sent)
     }
 
+    func testClosingWhileTheConversationIsBeingCreatedSendsNothing() async throws {
+        let transport = ScriptedConversationTransport(events: try fixture())
+        let session = ConversationSession(transport: transport, client: .init(name: "Test Mac", kind: .mac))
+        let model = ConversationViewModel(
+            session: session, conversationID: nil, baseFolder: "/tmp/projects", openURL: { _, _ in },
+            pickFolderElsewhere: { nil })
+        await model.activate()
+        try await until { if case .ready = session.connection { true } else { false } }
+        var wasCreated = false
+        model.onConversationCreated = { [weak model] _, _ in
+            wasCreated = true
+            model?.shutDown()
+        }
+        model.draft = "Fix the build"
+        await model.send()
+        XCTAssertTrue(wasCreated)
+        XCTAssertEqual(model.draft, "Fix the build")
+        XCTAssertFalse(model.isSending)
+        let sent = try await sentText(transport)
+        XCTAssertNil(sent)
+    }
+
     func testARetryThatGetsTheListSendsTheHeldMessage() async throws {
         let (model, transport) = try await make()
         let sending = try await holding(model, transport, backoff: .milliseconds(1))
