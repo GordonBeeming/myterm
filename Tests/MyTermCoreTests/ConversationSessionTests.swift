@@ -406,6 +406,21 @@ final class ConversationSessionTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(ConversationRequest.Subscribe.self, from: last.payload).after, 27)
     }
 
+    func testAnotherDeviceWithTheSameNameIsNotThisOne() async throws {
+        let (session, transport) = try await start()
+        let mine = ConversationAuthor(clientId: "scripted-client", name: "Tester", kind: .test)
+        let other = ConversationAuthor(clientId: "other", name: "Tester", kind: .test)
+        // A server from before this says nothing, and the name is all there is.
+        XCTAssertTrue(session.isThisDevice(other))
+
+        await transport.setClientIDs(["scripted-client", "its-other-name"])
+        await transport.reconnect()
+        try await wait { !session.isThisDevice(other) }
+        XCTAssertTrue(session.isThisDevice(mine))
+        // A renamed device still knows its own words.
+        XCTAssertTrue(session.isThisDevice(.init(clientId: "its-other-name", name: "Old name", kind: .test)))
+    }
+
     func testASentMessageAppearsOnce() async throws {
         let (session, _) = try await start()
         session.open("conv-1")

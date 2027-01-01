@@ -260,18 +260,23 @@ final class RemotePaneTests: XCTestCase {
         let tab = try XCTUnwrap(model.store.selectedWorkspace.selectedTab)
         let target = try XCTUnwrap(model.browserContextTargets(in: workspaceID).first { $0.tabID == tab.id })
         // Not controlled yet: said at once, as for any terminal that cannot take text.
-        XCTAssertThrowsError(try model.insertBrowserContext("look", screenshot: nil, target: target))
+        do {
+            try await model.insertBrowserContext("look", screenshot: nil, target: target)
+            XCTFail("typed without control")
+        } catch {}
 
         channel.send(.control(.init(owner: mine, revision: 1, ownerConnected: true), rejected: false))
         try await wait("control") {
             (model.terminalSession(for: target.sessionID) as? RemoteTerminalSession)?.canInsertText == true
         }
-        try model.insertBrowserContext("look", screenshot: nil, target: target)
+        try await model.insertBrowserContext("look", screenshot: nil, target: target)
         try await wait("text") { channel.calls.contains("input look") }
-        // This stand-in server takes no uploads, so the failure is the person's to see, and
+        // This stand-in server takes no uploads. The caller hears of it, so the draft is kept, and
         // nothing is typed about a file that is not there.
-        try model.insertBrowserContext("picture", screenshot: Data([1, 2, 3]), target: target)
-        try await wait("reported") { model.errorDescription != nil }
+        do {
+            try await model.insertBrowserContext("picture", screenshot: Data([1, 2, 3]), target: target)
+            XCTFail("the upload did not fail")
+        } catch {}
         XCTAssertFalse(channel.calls.contains { $0.contains("picture") })
         model.closeTab(tab.id)
     }

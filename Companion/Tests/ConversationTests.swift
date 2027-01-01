@@ -34,6 +34,16 @@ final class ConversationTests: XCTestCase {
         let summary = try XCTUnwrap(server.conversations.first)
         XCTAssertEqual(summary.title, "Fast input drops")
         XCTAssertEqual(server.usedBaseFolders, ["/tmp/projects"])
+        var layout = try XCTUnwrap(account.layout)
+        layout.workspaces[0].groups[0].tabs.append(AccountLayout.Tab(
+            id: UUID().uuidString, title: "Conversation", kind: .conversation, serverID: server.serverID,
+            conversation: .init(id: summary.id, agent: summary.agent.value, baseFolder: summary.baseFolder,
+                                folder: summary.folder)))
+        account.apply(layout: layout)
+        try await eventually {
+            let tab = account.projection?.workspaces.first?.groups.first?.tabs.last
+            return tab?.title == summary.title && tab?.agentActivity == server.conversations.first?.state.agentActivity
+        }
 
         let route = ConversationRoute(serverID: server.serverID, conversationID: summary.id,
                                       baseFolder: summary.baseFolder)

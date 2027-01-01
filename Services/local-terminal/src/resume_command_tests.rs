@@ -271,6 +271,28 @@ fn a_printed_report_neither_makes_a_command_nor_changes_one() -> io::Result<()> 
     Ok(())
 }
 
+/// A phone tells a turn that just ended from an agent that was never asked anything, and keeps what
+/// was read as read by this moment, so it has to be the same every time.
+#[test]
+fn a_finished_turn_says_when_it_ended_whatever_is_printed_later() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let owner = owner(&directory, "first", false)?;
+    let mut pane = pane(&owner, &directory)?;
+    for (event, state) in [("ready", "idle"), ("working", "working"), ("finished", "finished")] {
+        pane.enter(format!("printf '\\033]7337;agent=claude;event={event}\\007'\r").as_bytes())?;
+        wait_for(state, || details(&owner.path).is_ok_and(|now| now["agentState"] == state));
+    }
+    let ended = details(&owner.path)?;
+    assert!(ended["agentSince"].is_u64(), "{ended}");
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(20));
+        at_prompt(&mut pane)?;
+        assert_eq!(details(&owner.path)?["agentSince"], ended["agentSince"]);
+    }
+    assert!(details(&owner.path)?["changedAt"].as_u64() > ended["changedAt"].as_u64());
+    Ok(())
+}
+
 #[test]
 fn the_command_follows_the_agent_to_another_conversation_and_goes_with_it() -> io::Result<()> {
     let directory = TestDirectory::new()?;

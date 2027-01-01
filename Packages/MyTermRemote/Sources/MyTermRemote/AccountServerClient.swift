@@ -2,7 +2,13 @@ import Foundation
 import os
 
 public struct AccountSession: Codable, Equatable, Sendable, Identifiable {
-    public enum AgentState: String, Codable, Sendable { case working, awaitingInput, idle }
+    public enum AgentState: String, Codable, Sendable {
+        case working, awaitingInput
+        /// Ended its turn, and nothing has been asked of it since.
+        case finished
+        /// Running with no turn behind it.
+        case idle
+    }
     public var id: String
     public var running: Bool
     public var title: String?
@@ -16,8 +22,10 @@ public struct AccountSession: Codable, Equatable, Sendable, Identifiable {
     public var agentResume: String?
     /// Codes for what the agent there lost when the server brought it back. Nil when nothing was.
     public var agentNotKept: [String]?
-    /// Milliseconds since 1970.
+    /// When the agent changed state or the terminal last printed, in milliseconds since 1970.
     public var changedAt: Int64?
+    /// When the agent came into its state. Output alone does not move it.
+    public var agentSince: Int64?
 
     /// Something an agent was started with and came back without.
     public enum AgentLoss: String, CaseIterable, Sendable { case permissionMode, pluginMissing, launchOptions }

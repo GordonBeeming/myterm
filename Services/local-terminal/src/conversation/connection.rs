@@ -416,6 +416,12 @@ impl Connection {
                 let digest = Sha256::digest(format!("{client_kind}\0{name}").as_bytes());
                 format!("local-{}", hex::encode(&digest[..8]))
             });
+        // Everything this client is called in a log, so that it can tell its own messages from those
+        // of another device with the same name. An older host may hold the second form.
+        let known_as = [
+            client_id.clone(),
+            super::store::forwarded_client(&client_id),
+        ];
         self.client = Some(Author {
             client_id,
             name,
@@ -427,6 +433,7 @@ impl Connection {
             "protocol": protocol::VERSION,
             "agents": self.host.agents(),
             "features": FEATURES,
+            "clientIds": known_as,
         });
         if self.is_router() {
             reply["host"] = lock(&self.host.core).store.host().into();

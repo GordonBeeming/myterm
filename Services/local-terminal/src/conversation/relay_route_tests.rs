@@ -737,7 +737,8 @@ fn a_host_that_never_answers_does_not_delay_the_terminal() -> io::Result<()> {
 fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
-    phone.hello()?;
+    phone.ask(kind::HELLO, hello("hello"))?;
+    let known_as = phone.reply("hello")?.1["clientIds"].take();
     let conversation = phone.create(&bridge.folder())?;
     phone.subscribe(&conversation)?;
     let forged = "f".repeat(32);
@@ -749,6 +750,9 @@ fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
     )?;
     let message = phone.event("message.user")?;
     assert_eq!(message["author"]["clientId"], "ab".repeat(16));
+    // Told to the client, which cannot tell its own messages by a name others may share.
+    let known_as = known_as.as_array().expect("names for this client");
+    assert!(known_as.contains(&message["author"]["clientId"]));
     assert_eq!(message["author"]["name"], "Phone");
     Ok(())
 }

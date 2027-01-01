@@ -51,4 +51,22 @@ final class InboxMarkTests: XCTestCase {
         XCTAssertFalse(scene.isInboxRowRead(finishedAgain), "An older host's second finish is unread")
         XCTAssertFalse(scene.isInboxRowDismissed(finishedAgain))
     }
+
+    func testMarksOutliveTheAppAndOnlyLaterTurnsAreNews() throws {
+        let suite = "InboxMarkTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let marks = InboxMarks(defaults: defaults, now: start)
+        XCTAssertTrue(marks.isRead(tab(.finished, at: start.addingTimeInterval(-60))), "ended before this device looked")
+        XCTAssertFalse(marks.isRead(tab(.awaitingInput, at: start.addingTimeInterval(-60))), "still needs an answer")
+        let finished = tab(.finished, at: start.addingTimeInterval(60))
+        XCTAssertFalse(marks.isRead(finished))
+        marks.markRead(finished)
+
+        let reopened = InboxMarks(defaults: defaults, now: start.addingTimeInterval(600))
+        // The workspaces arrive before any server has said what runs in them.
+        reopened.prune([tab(nil, at: nil)])
+        XCTAssertTrue(reopened.isRead(finished))
+        XCTAssertFalse(reopened.isRead(tab(.finished, at: start.addingTimeInterval(120))))
+    }
 }

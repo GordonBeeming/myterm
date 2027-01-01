@@ -2110,9 +2110,14 @@ impl Server {
         let agent_state = agent.and_then(|agent| match agent.state? {
             AgentState::Working => Some("working"),
             AgentState::AwaitingInput => Some("awaitingInput"),
-            AgentState::Ready | AgentState::Finished => Some("idle"),
+            AgentState::Ready => Some("idle"),
+            AgentState::Finished => Some("finished"),
             AgentState::Exited => None,
         });
+        let agent_since = agent_state
+            .and(agent)
+            .and_then(|agent| agent.since_date)
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
         let changed = session.map(|session| {
             session
                 .agent
@@ -2134,6 +2139,7 @@ impl Server {
             "changedAt": changed.map(|changed| {
                 u64::try_from(now.saturating_sub(changed.elapsed()).as_millis()).unwrap_or(u64::MAX)
             }),
+            "agentSince": agent_since.map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX)),
         });
         if let Some(codes) = not_kept {
             entry["agentNotKept"] = serde_json::json!(codes);
@@ -2839,6 +2845,8 @@ struct AgentActivityScanner {
     proven: Option<Report>,
     /// When `state` last changed.
     since: Option<Instant>,
+    /// The same moment by the clock. Kept rather than worked out again, so it reads the same each time.
+    since_date: Option<std::time::SystemTime>,
     /// A report from a live agent arrived in the bytes being observed.
     reported: bool,
     /// The newest observer sequence applied. A report numbered no higher describes the turn
@@ -2960,6 +2968,7 @@ impl AgentActivityScanner {
                 if !(state == AgentState::Ready && self.is_busy()) {
                     if self.state != Some(state) {
                         self.since = Some(Instant::now());
+                        self.since_date = Some(std::time::SystemTime::now());
                     }
                     self.state = Some(state);
                 }

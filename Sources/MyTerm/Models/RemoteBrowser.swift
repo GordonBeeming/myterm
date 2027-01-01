@@ -223,7 +223,7 @@ final class RemoteBrowserAddressing: BrowserAddressing {
         installed = names
     }
 
-    func loadable(_ url: URL, from page: URL?) async throws -> URL {
+    func loadable(_ url: URL, from page: URL?, inFrame: Bool) async throws -> URL {
         switch url.scheme?.lowercased() {
         case "file", RemoteFileSchemeHandler.scheme:
             guard page == nil || page?.isFileURL == true else { throw Failure.file }
@@ -235,7 +235,7 @@ final class RemoteBrowserAddressing: BrowserAddressing {
         default:
             let target: URL
             if let page {
-                target = try await reach.follow(url, from: page)
+                target = try await reach.follow(url, from: page, inFrame: inFrame)
             } else {
                 target = await reach.open(url)
             }

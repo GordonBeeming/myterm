@@ -112,7 +112,7 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     /// What a page's own request should load. nil when it may not, with the reason in `error`.
-    func followed(_ url: URL, from page: URL?) async -> URL? {
+    func followed(_ url: URL, from page: URL?, inFrame: Bool = false) async -> URL? {
         if url.isFileURL || url.scheme == RemoteFileSchemeHandler.scheme {
             // Only one of the server's own files may lead to another, and never outside its folder.
             guard page?.scheme == RemoteFileSchemeHandler.scheme else {
@@ -124,9 +124,10 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard Self.addressURL(url.absoluteString) != nil else { error = "Unsupported address type."; return nil }
         guard let reach else { return nil }
         do {
-            return try await reach.follow(url, from: page)
+            return try await reach.follow(url, from: page, inFrame: inFrame)
         } catch {
-            self.error = error.localizedDescription
+            // The page around a frame is fine, and is what the tab is about.
+            if !inFrame { self.error = error.localizedDescription }
             return nil
         }
     }
@@ -266,7 +267,8 @@ final class NativeRemoteBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         let isOwn = url == loadedFile || [.backForward, .reload].contains(action.navigationType)
         let source = isOwn && url.scheme == RemoteFileSchemeHandler.scheme ? url : action.sourceFrame.request.url
         loadedFile = nil
-        guard let target = await followed(url, from: source) else { return .cancel }
+        guard let target = await followed(url, from: source,
+                                         inFrame: action.targetFrame?.isMainFrame == false) else { return .cancel }
         if target == url {
             guard await applyReach() else { return .cancel }
             if action.targetFrame?.isMainFrame == true { error = nil }

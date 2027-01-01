@@ -76,7 +76,9 @@ private actor ProxyTraffic {
     let view: WKWebView
 
     /// - Parameter storeNames: what other tabs of the same data store have the proxy take.
-    static func make(_ tab: RemoteTabReach, storeNames: Set<String> = []) async throws -> Browser {
+    /// - Parameter embedded: someone else's page, served at `embedded://page/` for a frame to show.
+    static func make(_ tab: RemoteTabReach, storeNames: Set<String> = [],
+                     embedded: String? = nil) async throws -> Browser {
         let traffic = ProxyTraffic()
         let box = ProxyBox()
         let proxy = RemoteBrowserProxy(send: { parameters in
@@ -111,6 +113,9 @@ private actor ProxyTraffic {
             } catch { continuation.resume(throwing: error) }
         }
         configuration.userContentController.add(rules)
+        if let embedded {
+            configuration.setURLSchemeHandler(EmbeddedPage(html: embedded), forURLScheme: "embedded")
+        }
         return Browser(traffic: traffic, proxy: proxy, view: WKWebView(frame: .zero, configuration: configuration))
     }
 
@@ -132,6 +137,66 @@ private actor ProxyTraffic {
 
 private final class ProxyBox: @unchecked Sendable {
     var proxy: RemoteBrowserProxy?
+}
+
+private final class EmbeddedPage: NSObject, WKURLSchemeHandler {
+    private let html: String
+    init(html: String) { self.html = html }
+
+    func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
+        guard let url = task.request.url else { return }
+        task.didReceive(URLResponse(url: url, mimeType: "text/html", expectedContentLength: -1, textEncodingName: "utf-8"))
+        task.didReceive(Data(html.utf8))
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
+}
+
+@MainActor @Test func webKitKeepsAPageEmbeddedInAServersPageOut() async throws {
+    let tab = RemoteTabReach(scope: scope, resolve: network)
+    _ = await tab.open(url("http://nas/"))
+    let made = RemoteLoopback.virtualHost(for: "localhost", scope: scope)
+    let browser = try await Browser.make(tab, embedded: """
+        <title>embedded</title><img src="http://nas/a"><img src="http://\(made)/a"><iframe src="http://\(made)/n"></iframe>
+        <script>
+        new WebSocket('ws://\(made)/s'); fetch('http://nas/f', {mode: 'no-cors'})
+        const inner = document.body.appendChild(document.createElement('iframe'))
+        inner.contentDocument.body.appendChild(inner.contentDocument.createElement('img')).src = 'http://nas/inner'
+        setTimeout(() => window.parent.postMessage('ran', '*'), 500)
+        </script>
+        """)
+    let frames = FrameGuard(tab)
+    browser.view.navigationDelegate = frames
+    browser.view.loadHTMLString("""
+        <script>addEventListener('message', event => document.title = event.data)</script>
+        <iframe src="embedded://page/"></iframe>
+        """, baseURL: url("http://\(made)/"))
+    for _ in 0..<200 where browser.view.title != "ran" { try await Task.sleep(for: .milliseconds(50)) }
+    #expect(browser.view.title == "ran")
+    #expect(try await browser.asked(within: .seconds(2)).isEmpty)
+    // The page around it still reaches the server.
+    _ = try await browser.view.evaluateJavaScript("""
+        new Image().src = 'http://nas/own'
+        document.body.appendChild(document.createElement('iframe')).src = 'http://\(made)/own'; 1
+        """)
+    #expect(try await browser.asked(within: .seconds(8), until: ["nas", made]) == ["nas", made])
+    browser.view.navigationDelegate = nil
+    await browser.proxy.stop()
+}
+
+/// Asks about each page a frame wants, as a client's tab does.
+@MainActor private final class FrameGuard: NSObject, WKNavigationDelegate {
+    let tab: RemoteTabReach
+    init(_ tab: RemoteTabReach) { self.tab = tab }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard action.targetFrame?.isMainFrame == false, let url = action.request.url, url.scheme == "http" else {
+            return .allow
+        }
+        let target = try? await tab.follow(url, from: action.sourceFrame.request.url, inFrame: true)
+        return target == url ? .allow : .cancel
+    }
 }
 
 @MainActor @Test func webKitKeepsAPublicPageOutAndSendsTheRealName() async throws {

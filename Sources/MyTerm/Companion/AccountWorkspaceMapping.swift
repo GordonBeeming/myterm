@@ -488,6 +488,14 @@ struct AccountWorkspaceImport: Sendable {
         return theirs
     }
 
+    /// Whether another device put a different session under a tab of another server.
+    private static func followsAnotherSession(_ account: AccountLayout.Tab, on serverID: String, than held: Tab) -> Bool {
+        guard let theirs = account.sessionID.flatMap({ UUID(uuidString: $0) }) else { return false }
+        if held.serverID != serverID { return true }
+        guard let shown = held.serverSessionID.flatMap({ UUID(uuidString: $0) }) else { return false }
+        return shown != theirs
+    }
+
     private static func ordered<Element>(_ values: [Element], by order: (Element) -> Double) -> [Element] {
         values.enumerated()
             .sorted { (order($0.element), $0.offset) < (order($1.element), $1.offset) }
@@ -531,6 +539,7 @@ struct AccountWorkspaceImport: Sendable {
         guard let id = UUID(uuidString: account.id) else { return nil }
         let serverID = account.serverID == localServerID ? nil : account.serverID
         if var held = local[id] {
+            let before = held
             held.customTitle = account.customTitle
             held.serverID = serverID
             held.serverSessionID = serverID == nil ? nil : account.sessionID
@@ -542,6 +551,10 @@ struct AccountWorkspaceImport: Sendable {
                     adoptions[next.id] = theirs
                     replaced.append(held)
                     held.content = .terminal(next)
+                } else if let serverID, Self.followsAnotherSession(account, on: serverID, than: before) {
+                    // The pane is bound to the session it was opened for, so a new one takes its place.
+                    replaced.append(before)
+                    held.content = .terminal(TerminalSession(workingDirectory: session.workingDirectory))
                 }
             case .browser(var session):
                 if let url = account.url.flatMap(URL.init(string:)), url != session.url {

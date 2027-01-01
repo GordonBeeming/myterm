@@ -349,11 +349,14 @@ impl LocalRelay {
         if cfg!(feature = "production") {
             return Ok(None);
         }
-        let (Some(address), Some(authority)) = (
+        let (address, authority) = match (
             std::env::var_os("MYTERM_TEST_RELAY_ADDRESS"),
             std::env::var_os("MYTERM_TEST_RELAY_CA"),
-        ) else {
-            return Ok(None);
+        ) {
+            (Some(address), Some(authority)) => (address, authority),
+            (None, None) => return Ok(None),
+            // A half-configured test must not fall through to the real relay.
+            _ => return Err(Error::InvalidRelayLocation),
         };
         let address = address
             .to_str()

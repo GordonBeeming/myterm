@@ -737,6 +737,32 @@ final class AccountWorkspaceSyncTests: XCTestCase {
         XCTAssertEqual(after.workspaces[0].groups[0].tabs[0].sessionID, theirs.uuidString)
     }
 
+    func testASessionReplacedElsewhereOnAnotherServerGetsANewPane() async throws {
+        let first = UUID(), second = UUID()
+        let layouts = FakeLayouts(AccountLayout(workspaces: [
+            workspace("Shared", tabs: [tab(server: "linux", session: first)])]))
+        let store = try makeStore()
+        let sync = makeSync(store, layouts)
+        await sync.sync()
+        let terminal = try XCTUnwrap(shared(store).allTabs[0].terminalSession).id
+        released = []
+
+        await sync.sync()
+        XCTAssertEqual(try shared(store).allTabs[0].terminalSession?.id, terminal, "the same session keeps its pane")
+        XCTAssertTrue(released.isEmpty)
+
+        await replaceSession(layouts, with: second)
+        await sync.sync()
+
+        let after = try shared(store).allTabs[0]
+        XCTAssertNotEqual(after.terminalSession?.id, terminal)
+        XCTAssertEqual(after.serverSessionID, second.uuidString)
+        XCTAssertEqual(released.compactMap { $0.terminalSession?.id }, [terminal])
+        XCTAssertEqual(released.map(\.serverSessionID), [first.uuidString])
+        let sent = await layouts.layout
+        XCTAssertEqual(sent.workspaces[0].groups[0].tabs[0].sessionID, second.uuidString)
+    }
+
     func testWhenBothReplacedTheSessionARunningShellHereWins() async throws {
         var unused: FakeLayouts?
         let (store, sync, layouts, terminal) = try await syncedSession(&unused, mine: UUID())

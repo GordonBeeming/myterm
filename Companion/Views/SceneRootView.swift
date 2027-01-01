@@ -5,7 +5,7 @@ import SwiftUI
 
 struct SceneRootView: View {
     let services: CompanionServices
-    @State private var scene = SceneModel()
+    @State private var scene = SceneModel(inboxMarks: .saved)
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
     @SceneStorage("workspaceSidebarCollapsed") private var workspaceSidebarCollapsed = false
     @Environment(\.scenePhase) private var scenePhase

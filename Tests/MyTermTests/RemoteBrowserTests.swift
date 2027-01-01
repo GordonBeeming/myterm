@@ -44,9 +44,9 @@ final class RemoteBrowserAddressTests: XCTestCase {
         let wiki = try XCTUnwrap(URL(string: "https://nas.corp.example/wiki"))
         let public_ = try XCTUnwrap(URL(string: "https://example.com/"))
 
-        await assertRefused { try await addressing.loadable(wiki, from: public_) }
+        await assertRefused { try await addressing.loadable(wiki, from: public_, inFrame: false) }
         XCTAssertEqual(route.proxiedNames, [])
-        let typed = try await addressing.loadable(wiki, from: nil)
+        let typed = try await addressing.loadable(wiki, from: nil, inFrame: false)
         XCTAssertEqual(typed, wiki)
         XCTAssertEqual(route.proxiedNames, ["nas.corp.example"])
     }
@@ -67,7 +67,7 @@ final class RemoteBrowserAddressTests: XCTestCase {
         }
         XCTAssertEqual(second.installed, [])
 
-        _ = try await first.loadable(try XCTUnwrap(URL(string: "https://nas.corp.example/")), from: nil)
+        _ = try await first.loadable(try XCTUnwrap(URL(string: "https://nas.corp.example/")), from: nil, inFrame: false)
 
         XCTAssertEqual(second.installed, ["nas.corp.example"])
     }
@@ -79,8 +79,8 @@ final class RemoteBrowserAddressTests: XCTestCase {
             scopeID: scope, resolve: Self.network, client: { throw RemoteError.offline }, release: {})
         let local = try XCTUnwrap(URL(string: "http://localhost:3000/callback?code=1"))
         let public_ = try XCTUnwrap(URL(string: "https://example.com/"))
-        await assertRefused { try await addressing.loadable(local, from: public_) }
-        let typed = try await addressing.loadable(local, from: nil)
+        await assertRefused { try await addressing.loadable(local, from: public_, inFrame: false) }
+        let typed = try await addressing.loadable(local, from: nil, inFrame: false)
         XCTAssertEqual(typed.host(), RemoteLoopback.virtualHost(for: "localhost", scope: scope))
         XCTAssertEqual(typed.port, 3000)
         XCTAssertEqual(typed.query(), "code=1")
@@ -89,13 +89,17 @@ final class RemoteBrowserAddressTests: XCTestCase {
             XCTAssertEqual(RemoteLoopback.realHost(RemoteLoopback.virtualHost(for: host, scope: scope)), host)
         }
         // A sign-in elsewhere may send the tab back where it has been.
-        let reachedlocal = try await addressing.loadable(local, from: public_)
+        let reachedlocal = try await addressing.loadable(local, from: public_, inFrame: false)
         XCTAssertEqual(reachedlocal, typed)
-        let reachedpublic_ = try await addressing.loadable(public_, from: local)
+        // Nobody chose to go where a frame goes, so there only the server's own pages may ask.
+        await assertRefused { try await addressing.loadable(local, from: public_, inFrame: true) }
+        let framed = try await addressing.loadable(local, from: local, inFrame: true)
+        XCTAssertEqual(framed, typed)
+        let reachedpublic_ = try await addressing.loadable(public_, from: local, inFrame: false)
         XCTAssertEqual(reachedpublic_, public_)
         let file = URL(fileURLWithPath: "/srv/page.html")
-        await assertRefused { try await addressing.loadable(file, from: public_) }
-        let served = try await addressing.loadable(file, from: nil)
+        await assertRefused { try await addressing.loadable(file, from: public_, inFrame: false) }
+        let served = try await addressing.loadable(file, from: nil, inFrame: false)
         XCTAssertEqual(addressing.shown(served).path, file.path)
     }
 
@@ -138,7 +142,9 @@ final class RemoteBrowserServerTests: XCTestCase {
         try server.run()
         let deadline = Date().addingTimeInterval(20)
         while !FileManager.default.fileExists(atPath: socket) {
-            XCTAssertLessThan(Date(), deadline, "the server did not start")
+            guard server.isRunning, Date() < deadline else {
+                throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "the server did not start"])
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
         web = try await LocalHTTPServer()
@@ -207,6 +213,14 @@ final class RemoteBrowserServerTests: XCTestCase {
         try await wait("the same server", again) { again.state.title == "cookie" }
         XCTAssertEqual(web.requests.first?.header("cookie"), "seen=yes")
         XCTAssertEqual(sessions.routeCount, 2)
+    }
+
+    func testAServersPageShowsAFrameOfTheServer() async throws {
+        let controller = browser(RemoteBrowserSessions(), server: "a", client: try client(),
+                                 profile: BrowserDataProfile(scope: .workspace, persistentStoreID: UUID()))
+        try controller.load(url: try XCTUnwrap(URL(string: "http://localhost:\(web.port)/frame?\(web.port)")))
+        try await wait("the frame inside", controller) { controller.state.title == "holds cookie" }
+        XCTAssertNil(controller.state.errorDescription)
     }
 
     func testLargeAnswersSideBySideArriveWhole() async throws {
@@ -493,6 +507,42 @@ final class RemoteBrowserServerTests: XCTestCase {
         XCTAssertEqual(colour as? String, "rgb(1, 2, 3)")
     }
 
+    func testAFileOpensInATabThatShowsAWebPageAndBackReturnsToIt() async throws {
+        let site = try await LocalHTTPServer()
+        defer { site.stop() }
+        let page = folder.appendingPathComponent("page.html")
+        try Data("<title>a file</title><p>hello".utf8).write(to: page)
+        let controller = browser(RemoteBrowserSessions(), server: "a", client: try client(),
+                                 profile: BrowserDataProfile(scope: .workspace, persistentStoreID: UUID()))
+        let address = try XCTUnwrap(URL(string: "http://localhost:\(site.port)/cookie"))
+        try controller.load(url: address)
+        try await wait("the web page", controller) {
+            controller.state.title == "cookie" && !controller.state.isLoading
+        }
+
+        try controller.load(url: page)
+        try await wait("the file", controller) { controller.state.title == "a file" && !controller.state.isLoading }
+        XCTAssertNil(controller.state.errorDescription)
+
+        controller.goBack()
+        try await wait("back", controller) {
+            controller.state.title == "cookie" && !controller.state.isLoading
+        }
+        controller.goForward()
+        try await wait("forward", controller) { controller.state.title == "a file" && !controller.state.isLoading }
+        XCTAssertNil(controller.state.errorDescription)
+
+        // A web page still cannot send the tab to a file by itself.
+        controller.goBack()
+        try await wait("back again", controller) {
+            controller.state.title == "cookie" && !controller.state.isLoading
+        }
+        _ = try await controller.webView.evaluateJavaScript(
+            "location.href = 'myterm-server-file://server\(page.path)'; 1")
+        try await wait("refusal", controller) { controller.state.errorDescription != nil }
+        XCTAssertEqual(controller.currentAddress?.scheme, "http")
+    }
+
     func testAPageFromTheServerCannotReadOutsideItsFolder() async throws {
         let manager = FileManager.default
         let site = folder.appendingPathComponent("site", isDirectory: true)
@@ -717,6 +767,13 @@ private final class LocalHTTPServer: @unchecked Sendable {
               ([a, b, c]) => document.title = `fetch=${a} xhr=${b} socket=${c}`,
               error => document.title = 'failed ' + error)
             </script>
+            """
+        case "/frame":
+            // One by the address as written and one relative, which is the one a page may look into.
+            let port = path.split(separator: "?").last.map(String.init) ?? ""
+            body = """
+            <title>loading</title><iframe src="http://localhost:\(port)/api"></iframe>
+            <iframe src="/cookie" onload="document.title = 'holds ' + this.contentDocument.title"></iframe>
             """
         case "/api":
             // Only the page's real origin may read it, as a dev API is set up.

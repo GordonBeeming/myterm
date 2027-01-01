@@ -31,7 +31,8 @@ fn status(beside: &Beside) -> io::Result<serde_json::Value> {
     Ok(serde_json::from_slice(&ask(&beside.path, 23, &request)?.1)?)
 }
 
-/// An agent and a shell with the new owner, and the first one gone.
+/// An agent and a shell with the new owner, and the first one gone. With a `crash_at` the new owner
+/// may be gone too by the time this returns, so nothing more is asked of it.
 fn all_moved(crash_at: &str) -> io::Result<(Beside, u32)> {
     let mut beside = Beside::earlier()?;
     let mut agent = Client::launch(&beside.path, AGENT)?;
@@ -45,13 +46,15 @@ fn all_moved(crash_at: &str) -> io::Result<(Beside, u32)> {
     client.enter(b"hello\r")?;
     client.until("answered hello")?;
     drop(client);
-    wait_for_move(&beside, PROMPT, prompt.shell)?;
-    wait_for_move(&beside, AGENT, agent.shell)?;
-    eventually("the agent is back", || runs(&beside.path).is_ok_and(|runs| runs.len() == 2));
+    let new = beside.started.pid(1)?;
+    if crash_at.is_empty() {
+        wait_for_move(&beside, PROMPT, prompt.shell)?;
+        wait_for_move(&beside, AGENT, agent.shell)?;
+        eventually("the agent is back", || runs(&beside.path).is_ok_and(|runs| runs.len() == 2));
+    }
     eventually("the first owner has left", || {
         beside.old.child.try_wait().is_ok_and(|left| left.is_some())
     });
-    let new = beside.started.pid(1)?;
     Ok((beside, new))
 }
 
@@ -110,11 +113,13 @@ fn an_owner_that_dies_in_the_first_place_leaves_its_sessions_there() -> io::Resu
     let pid = libc::pid_t::try_from(new).map_err(io::Error::other)?;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     eventually("it has gone", || !process_is_running(new));
+    let before = runs(&beside.path)?.len();
     beside.update_as("supervised-frontend")?;
-    come_back_once(&beside, new)
+    come_back_once(&beside, new, before)
 }
 
-fn come_back_once(beside: &Beside, gone: u32) -> io::Result<()> {
+/// `before` is how often the agent had been started when its owner went.
+fn come_back_once(beside: &Beside, gone: u32, before: usize) -> io::Result<()> {
     for session in [PROMPT, AGENT] {
         let mut shell = None;
         eventually("the session is back", || {
@@ -125,9 +130,10 @@ fn come_back_once(beside: &Beside, gone: u32) -> io::Result<()> {
         let owner = parent(shell.ok_or(io::ErrorKind::NotFound)?)?;
         assert!(owner != gone && process_is_running(owner));
     }
-    eventually("its agent is back", || agents_alive(beside).is_ok_and(|runs| runs == (3, 1)));
+    let once = (before + 1, 1);
+    eventually("its agent is back", || agents_alive(beside).is_ok_and(|runs| runs == once));
     thread::sleep(Duration::from_secs(3));
-    assert_eq!(agents_alive(beside)?, (3, 1));
+    assert_eq!(agents_alive(beside)?, once);
     let written = fs::read_to_string(beside.restore.join("owners.json"))?;
     assert!(written.contains("\"moves\":[]"), "{written}");
     Ok(())
@@ -189,8 +195,9 @@ fn a_crash_while_the_place_is_taken_brings_every_session_back_once() -> io::Resu
     for step in ["first-place-taken", "first-place-saved"] {
         let (mut beside, new) = all_moved(step)?;
         eventually(&format!("the owner died ({step})"), || !process_is_running(new));
+        let before = runs(&beside.path)?.len();
         beside.update_as("supervised-frontend")?;
-        come_back_once(&beside, new).map_err(|error| io::Error::other(format!("{step}: {error}")))?;
+        come_back_once(&beside, new, before).map_err(|error| io::Error::other(format!("{step}: {error}")))?;
     }
     Ok(())
 }

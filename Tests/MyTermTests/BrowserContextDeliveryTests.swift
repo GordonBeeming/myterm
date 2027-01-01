@@ -8,7 +8,7 @@ import XCTest
 
 @MainActor
 final class BrowserContextDeliveryTests: XCTestCase {
-    func testScreenshotIsWrittenPrivatelyBeforeItsPathIsInsertedWithoutReturn() throws {
+    func testScreenshotIsWrittenPrivatelyBeforeItsPathIsInsertedWithoutReturn() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "context-delivery-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -28,7 +28,7 @@ final class BrowserContextDeliveryTests: XCTestCase {
         defer { model.terminateTerminalSessions() }
         let target = try XCTUnwrap(model.browserContextTargets(in: model.selectedWorkspace.id).first)
         let image = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-        try model.insertBrowserContext("QA feedback", screenshot: image, target: target, artifactRoot: directory)
+        try await model.insertBrowserContext("QA feedback", screenshot: image, target: target, artifactRoot: directory)
         let text = try XCTUnwrap(engine.session?.insertedText)
         XCTAssertTrue(text.hasPrefix("QA feedback\n\nScreenshot file on this Mac (read this image): "))
         XCTAssertFalse(text.hasSuffix("\n"))

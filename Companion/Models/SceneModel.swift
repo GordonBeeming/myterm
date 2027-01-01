@@ -62,7 +62,11 @@ final class SceneModel {
     /// Bumped on every write, so views read the store as observable state instead of keeping a copy.
     private(set) var paneSelectionRevision = 0
 
-    init(account: AccountModel? = nil, paneSelections: PaneSelectionStore = PaneSelectionStore()) {
+    @ObservationIgnored private let inboxMarks: InboxMarks
+
+    init(account: AccountModel? = nil, paneSelections: PaneSelectionStore = PaneSelectionStore(),
+         inboxMarks: InboxMarks = InboxMarks()) {
+        self.inboxMarks = inboxMarks
         self.account = account
         self.paneSelections = paneSelections
     }
@@ -188,40 +192,11 @@ final class SceneModel {
 
     // MARK: Inbox
 
-    /// Rows the user read or swiped away, with the tab's activity and activity date then. A mark
-    /// ends when the agent does something new.
-    private struct InboxMark {
-        let activity: AgentActivity?
-        let date: Date?
-
-        init(_ tab: RemoteTabProjection) {
-            activity = tab.agentActivity
-            date = tab.agentActivityDate
-        }
-
-        func applies(to tab: RemoteTabProjection) -> Bool {
-            if (tab.agentActivityDate ?? .distantPast) > (date ?? .distantPast) { return false }
-            switch tab.agentActivity {
-            case .ready, .exited, nil: return true
-            case .working, .finished, .awaitingInput: return tab.agentActivity == activity
-            }
-        }
-    }
-    private var readInboxRows: [TabID: InboxMark] = [:]
-    private var dismissedInboxRows: [TabID: InboxMark] = [:]
-
-    func markInboxRowRead(_ tab: RemoteTabProjection) { readInboxRows[tab.id] = InboxMark(tab) }
-    func dismissInboxRow(_ tab: RemoteTabProjection) { dismissedInboxRows[tab.id] = InboxMark(tab) }
-    func isInboxRowRead(_ tab: RemoteTabProjection) -> Bool { readInboxRows[tab.id]?.applies(to: tab) == true }
-    func isInboxRowDismissed(_ tab: RemoteTabProjection) -> Bool {
-        dismissedInboxRows[tab.id]?.applies(to: tab) == true
-    }
-
-    func pruneInboxMarks(_ tabs: [RemoteTabProjection]) {
-        let byID = Dictionary(tabs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        readInboxRows = readInboxRows.filter { id, mark in byID[id].map(mark.applies) ?? false }
-        dismissedInboxRows = dismissedInboxRows.filter { id, mark in byID[id].map(mark.applies) ?? false }
-    }
+    func markInboxRowRead(_ tab: RemoteTabProjection) { inboxMarks.markRead(tab) }
+    func dismissInboxRow(_ tab: RemoteTabProjection) { inboxMarks.dismiss(tab) }
+    func isInboxRowRead(_ tab: RemoteTabProjection) -> Bool { inboxMarks.isRead(tab) }
+    func isInboxRowDismissed(_ tab: RemoteTabProjection) -> Bool { inboxMarks.isDismissed(tab) }
+    func pruneInboxMarks(_ tabs: [RemoteTabProjection]) { inboxMarks.prune(tabs) }
 
     // MARK: Which terminals are on screen
 
@@ -641,8 +616,7 @@ final class SceneModel {
         recentTerminalStates = [:]
         recentTerminalOrder = []
         recentSessionTabIDs = []
-        readInboxRows = [:]
-        dismissedInboxRows = [:]
+        inboxMarks.clear()
         path = []
         sheet = nil
         selectedWorkspaceID = nil

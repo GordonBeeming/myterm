@@ -356,8 +356,12 @@ fn crash(step: &str, also: AlsoDies) -> io::Result<()> {
         AlsoDies::NewOwner => {
             let pid = libc::pid_t::try_from(beside.started.pid(1)?).map_err(io::Error::other)?;
             assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            eventually("the new owner has gone", || !process_is_running(pid.unsigned_abs()));
         }
     }
+    // The new owner may have brought the agent back before it died, and then the next one does.
+    let died_with_it = also == AlsoDies::NewOwner && runs(&beside.path)?.len() == 2;
+    let expected = if died_with_it { 3 } else { 2 };
 
     beside.update()?;
     let again = std::time::Instant::now();
@@ -367,7 +371,7 @@ fn crash(step: &str, also: AlsoDies) -> io::Result<()> {
         let runs = runs(&beside.path)?;
         match attached {
             // One that stayed is the one that was there. A new one has its agent back first.
-            Ok(client) if client.shell == agent.shell || runs.len() == 2 => break client,
+            Ok(client) if client.shell == agent.shell || runs.len() == expected => break client,
             attached if again.elapsed() > Duration::from_secs(15) => {
                 let seen = attached.map(|client| client.shell).map_err(|error| error.to_string());
                 return Err(io::Error::other(format!(
@@ -389,11 +393,11 @@ fn crash(step: &str, also: AlsoDies) -> io::Result<()> {
         assert!(is_with_a_new_owner(&beside, client.shell)?, "{what}");
         assert_eq!(client.ending_within(Duration::from_secs(4)), None, "{what}: moved again");
     }
-    eventually(&format!("the agent is back ({what})"), || runs(&beside.path).is_ok_and(|runs| runs.len() == 2));
+    eventually(&format!("the agent is back ({what})"), || runs(&beside.path).is_ok_and(|runs| runs.len() == expected));
     thread::sleep(Duration::from_secs(1));
     let runs = runs(&beside.path)?;
     let alive = runs.iter().filter(|run| process_is_running(run.1)).count();
-    assert_eq!((runs.len(), alive), (2, 1), "{what}: {runs:?}");
+    assert_eq!((runs.len(), alive), (expected, 1), "{what}: {runs:?}");
     let ledger = crate::ledger::Ledger::open(&beside.restore);
     assert!(ledger.is_err(), "the frontend let go of the ledger");
     let written = fs::read_to_string(beside.restore.join("owners.json"))?;

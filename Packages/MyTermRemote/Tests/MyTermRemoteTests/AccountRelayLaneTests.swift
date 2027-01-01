@@ -1002,6 +1002,8 @@ func aPipelinedLaneSendsAPileInFullFrames() async throws {
     // Records of the largest size, as an upload's parts make them, queued faster than they leave.
     let bytes = try NativeTerminalWire.frame(58, payload: Data(count: 32_000))
     for _ in 0..<40 { try await lane.send(bytes) }
+    // Closing waits only so long for what is queued, which a slow computer can outlast.
+    while await relay.numberedSizes.reduce(0, +) < 40 * bytes.count { try await Task.sleep(for: .milliseconds(20)) }
     await lane.close()
     let sizes = await relay.numberedSizes
     // On average, since a busy computer can let the sender catch up with TLS and take a part frame.

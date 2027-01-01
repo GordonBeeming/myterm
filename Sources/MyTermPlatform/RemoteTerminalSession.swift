@@ -485,6 +485,8 @@ public final class RemoteTerminalSession: TerminalProcessSession {
         guard isRunning else { throw TerminalRemoteSessionError.notRunning }
         guard let link, state.hasControl else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
         let path = try await link.uploadImage(image)
+        // Someone who backed out while it was on its way does not want it typed.
+        try Task.checkCancellation()
         try insertLocalText(body(path))
     }
 
@@ -525,7 +527,9 @@ public final class RemoteTerminalSession: TerminalProcessSession {
         switch listed?.state {
         case .working: activity = .working
         case .awaitingInput: activity = .awaitingInput
-        case .idle: activity = previous.map { $0.state == .idle ? .ready : .finished } ?? .ready
+        case .idle: activity = .ready
+        // A turn that ended before this pane was open is nothing new to tell about.
+        case .finished: activity = previous == nil ? .ready : .finished
         case nil:
             guard previous != nil else { return }
             activity = .exited

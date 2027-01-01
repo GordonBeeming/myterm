@@ -74,6 +74,39 @@ final class AccountTests: XCTestCase {
         XCTAssertEqual(tab.isRunning, true)
     }
 
+    func testAFinishedTurnKeepsItsOwnTimeWhenTheScreenRedraws() throws {
+        let session = try session(#"""
+            {"id":"\#(AccountUITestFixture.uuid(0x40).uuidString)","running":true,"agent":"claude",
+             "agentState":"finished","changedAt":9000,"agentSince":1000}
+            """#)
+        let projection = AccountProjection.build(AccountUITestFixture.layout(split: true), sessions: [studio: [session]])
+
+        let tab = try XCTUnwrap(projection.workspaces.first?.groups.first?.tabs.first)
+        XCTAssertEqual(tab.agentActivity, .finished)
+        XCTAssertEqual(tab.agentActivityDate, Date(timeIntervalSince1970: 1))
+        XCTAssertEqual(tab.agentLastChangeDate, Date(timeIntervalSince1970: 9))
+    }
+
+    func testAConversationTabSaysWhatItsConversationIsDoing() throws {
+        var layout = AccountUITestFixture.layout(split: false)
+        layout.workspaces[0].groups[0].tabs.append(AccountLayout.Tab(
+            id: UUID().uuidString, title: "Conversation", kind: .conversation, serverID: studio,
+            conversation: .init(id: "c1", agent: "claude", baseFolder: "/srv", folder: "/srv")))
+        func tab(_ state: ConversationState, on server: String) throws -> RemoteTabProjection {
+            let summary = ConversationSummary(id: "c1", title: "Fix the build", agent: .claude, baseFolder: "/srv",
+                                              folder: "/srv", state: state, updatedAt: "2027-01-01T00:00:00Z")
+            return try XCTUnwrap(AccountProjection.build(layout, sessions: [:], conversations: [server: ["c1": summary]])
+                .workspaces[0].groups[0].tabs.last)
+        }
+
+        XCTAssertEqual(try tab(.init(kind: .working), on: studio).agentActivity, .working)
+        let asking = try tab(.init(kind: .waiting, waitingFor: .question), on: studio)
+        XCTAssertEqual(asking.agentActivity, .awaitingInput)
+        XCTAssertEqual(asking.title, "Fix the build")
+        XCTAssertEqual(asking.agentActivityDate, try Date("2027-01-01T00:00:00Z", strategy: .iso8601))
+        XCTAssertNil(try tab(.init(kind: .working), on: build).agentActivity, "another server's conversation")
+    }
+
     func testANewTerminalStartsOnTheChosenServerAndThenGetsItsTab() async throws {
         let (scene, account, server) = makeScene()
 

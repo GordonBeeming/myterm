@@ -141,14 +141,15 @@ public final class RemoteTabReach {
     }
 
     /// A page asks for `url`: a link, a redirect, a popup, a form. `page` is the one asking.
-    public func follow(_ url: URL, from page: URL?) async throws -> URL {
+    /// - Parameter inFrame: the address is for a frame inside a page, where nobody chose to go.
+    public func follow(_ url: URL, from page: URL?, inFrame: Bool = false) async throws -> URL {
         guard let host = Self.webHost(url) else { return url }
         // Asked before anything is looked up, so that a slow answer cannot change who was asking.
         let isFromServer = isOnServer(page)
         let known = opened.contains(Self.real(host))
         if !known, await RemoteLoopback.placement(of: host, resolve: resolve) == .device { return url }
         // A sign-in elsewhere may send the tab back to where it has been.
-        guard isFromServer || known else { throw Refusal.publicPage }
+        guard isFromServer || (known && !inFrame) else { throw Refusal.publicPage }
         return reach(host, by: url)
     }
 
@@ -202,17 +203,31 @@ public final class RemoteTabReach {
         if let fileScheme { serverPages.append("^" + fileScheme + ":") }
         guard var rules = try JSONSerialization.jsonObject(with: Data(RemoteLoopback.blockingRules.utf8))
                 as? [[String: Any]] else { throw RemoteError.invalidMessage }
-        func rule(_ filter: String, _ action: String, unlessTop: [String]? = nil) -> [String: Any] {
+        // Only the page that made a blob can have given it its address.
+        let serverFrames = serverPages + (virtual + own).map { "^blob:https?://" + $0 + "\\.*[:/]" }
+        func rule(_ filter: String, _ action: String, unlessTop: [String]? = nil,
+                  ifFrame: [String]? = nil, types: [String]? = nil) -> [String: Any] {
             var trigger: [String: Any] = ["url-filter": filter, "url-filter-is-case-sensitive": false]
             trigger["unless-top-url"] = unlessTop
+            trigger["if-frame-url"] = ifFrame
+            trigger["resource-type"] = types
             return ["trigger": trigger, "action": ["type": action]]
         }
         rules += web.flatMap { scheme in
             names.map { rule("^" + scheme + "([^/@]*@)?" + $0 + "\\.*[:/]", "ignore-previous-rules") }
         }
         rules += web.flatMap { scheme in
-            (virtual + names).map { rule("^" + scheme + "([^/@]*@)?" + $0 + "\\.*[:/]", "block",
-                                         unlessTop: serverPages) }
+            (virtual + names).flatMap { name in
+                let filter = "^" + scheme + "([^/@]*@)?" + name + "\\.*[:/]"
+                // The frame that asks has to be the server's as well as the page around it: a server's
+                // page may embed someone else's. `unless-frame-url` would say this in one rule, but
+                // macOS 14 does not know it and would refuse the whole list.
+                // A frame has no address yet while its own page loads, so that is let through here and
+                // `follow` is asked about it, by the page that holds the frame.
+                return [rule(filter, "block"), rule(filter, "ignore-previous-rules", ifFrame: serverFrames),
+                        rule(filter, "ignore-previous-rules", types: ["document"]),
+                        rule(filter, "block", unlessTop: serverPages)]
+            }
         }
         return String(decoding: try JSONSerialization.data(withJSONObject: rules), as: UTF8.self)
     }

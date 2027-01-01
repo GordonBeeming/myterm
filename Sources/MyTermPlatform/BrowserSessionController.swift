@@ -226,7 +226,7 @@ public final class BrowserSessionController: NSObject, ObservableObject {
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let target = try await addressing.loadable(url, from: nil)
+                let target = try await addressing.loadable(url, from: nil, inFrame: false)
                 try await addressing.prepare(webView)
                 try Task.checkCancellation()
                 webView.load(URLRequest(url: target))
@@ -463,18 +463,22 @@ public final class BrowserSessionController: NSObject, ObservableObject {
     /// reach this Mac's own network rather than the server's.
     private func redirects(_ action: WKNavigationAction, through addressing: any BrowserAddressing) async -> Bool {
         guard let url = action.request.url, url.absoluteString != "about:blank" else { return false }
+        // A page may hold frames of other sites, and those do not ask in its name.
+        let inFrame = action.targetFrame?.isMainFrame == false
+        let page = inFrame ? action.sourceFrame.request.url.map(addressing.shown) : currentAddress
         do {
-            let target = try await addressing.loadable(url, from: currentAddress)
+            let target = try await addressing.loadable(url, from: page, inFrame: inFrame)
             guard target != url else { return false }
             // A frame or a form cannot be sent again under another name without changing what it does.
-            if action.targetFrame?.isMainFrame == false { return true }
+            if inFrame { return true }
             if action.request.httpMethod?.uppercased() != "GET" {
                 state.errorDescription = "A form cannot be sent to this address. Use an address relative to the page."
                 return true
             }
             webView.load(URLRequest(url: target))
         } catch {
-            state.errorDescription = error.localizedDescription
+            // The page around the frame is fine, and is what the tab is about.
+            if !inFrame { state.errorDescription = error.localizedDescription }
         }
         return true
     }

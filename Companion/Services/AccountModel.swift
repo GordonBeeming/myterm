@@ -128,6 +128,9 @@ final class AccountModel {
     @ObservationIgnored private var announcedRevision: Int64 = 0
     @ObservationIgnored private var conversations: [String: CompanionConversationServer] = [:]
     @ObservationIgnored private var conversationStarts: [String: Task<Void, Never>] = [:]
+    /// What each conversation is doing, by server and conversation.
+    @ObservationIgnored private var summaries: [String: [String: ConversationSummary]] = [:]
+    @ObservationIgnored private var summaryWatch = 0
     @ObservationIgnored let conversationDrafts = ConversationDrafts()
 
     init(accountID: UUID, relayOrigin: String, approvingServer: AccountLayout.Server? = nil, live: Live? = nil,
@@ -258,7 +261,27 @@ final class AccountModel {
             projection = nil
             return
         }
-        projection = AccountProjection.build(layout, sessions: sessions)
+        let next = AccountProjection.build(layout, sessions: sessions, conversations: summaries)
+        if next != projection { projection = next }
+    }
+
+    /// Keeps the conversation tabs saying what their conversations are doing. Each call replaces the
+    /// watch before it, so there is only ever one.
+    private func followSummaries() {
+        summaryWatch += 1
+        let watch = summaryWatch
+        let held = conversations
+        summaries = withObservationTracking {
+            held.mapValues { server in
+                Dictionary(server.conversations.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            }
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.summaryWatch == watch else { return }
+                self.followSummaries()
+            }
+        }
+        rebuildProjection()
     }
 
     // MARK: Lifecycle
@@ -355,6 +378,7 @@ final class AccountModel {
         conversationStarts = [:]
         let openConversations = conversations.values
         conversations = [:]
+        summaryWatch += 1
         for server in openConversations { await server.close() }
         clients = [:]
         await live?.store.close()
@@ -716,6 +740,7 @@ final class AccountModel {
             self?.bind(conversationID: summary.id, baseFolder: summary.baseFolder, to: route)
         }
         followConversationTabs()
+        followSummaries()
     }
 
     private func bind(conversationID: String, baseFolder: String, to route: ConversationRoute) {
@@ -755,6 +780,8 @@ final class AccountModel {
         guard let layout else { return }
         let routes = layout.workspaces.flatMap(\.groups).flatMap(\.tabs)
             .compactMap { conversationRoute(tabID: $0.id.accountUUID) }
+        // The inbox shows what a conversation is doing before anyone opens it.
+        for serverID in Set(routes.map(\.serverID)) { _ = conversationServer(serverID) }
         for (serverID, server) in conversations {
             server.follow(tabs: routes.filter { $0.serverID == serverID }, awaiting: [])
         }

@@ -14,6 +14,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
                             ConversationFeature.steer, ConversationFeature.stopBackground]
     private var catalogue = ScriptedConversationTransport.sampleCatalogue
     private var routeFeatures: [String]?
+    private var clientIDs: [String] = []
     private var isConnected = true
     private var isLive = false
     private var unanswered: Set<ConversationRequestKind> = []
@@ -124,6 +125,11 @@ public actor ScriptedConversationTransport: ConversationTransport {
         routeFeatures = features
     }
 
+    /// What later hellos call the client; empty behaves as an older server.
+    public func setClientIDs(_ ids: [String]) {
+        clientIDs = ids
+    }
+
     public static let sampleCatalogue = ConversationCatalogue(
         agent: .scripted, state: .ready, triggers: ["/": .list, "$": .list],
         entries: [
@@ -173,7 +179,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
                 try reply(.helloOk, ConversationHelloReply(
                     id: id, protocol: ConversationProtocol.version,
                     agents: [ConversationAgentInfo(agent: .scripted, available: true)], features: features,
-                    routeFeatures: routeFeatures))
+                    routeFeatures: routeFeatures, clientIds: clientIDs))
             }
         case .list:
             try ok(id, ConversationListResult(conversations: [summary()].compactMap { $0 },

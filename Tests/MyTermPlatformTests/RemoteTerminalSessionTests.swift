@@ -321,11 +321,19 @@ final class RemoteTerminalSessionTests: XCTestCase {
         session.apply(listing: try listing(.working))
         events = []
         session.apply(listing: try listing(.awaitingInput))
-        session.apply(listing: try listing(.idle))
+        session.apply(listing: try listing(.finished))
         XCTAssertEqual(events, [
             .serverAgentStatus(.init(agent: "claude", activity: .awaitingInput), isRestoration: false),
             .serverAgentStatus(.init(agent: "claude", activity: .finished), isRestoration: false),
         ])
+    }
+
+    func testATurnThatEndedBeforeThePaneOpenedIsNotNews() throws {
+        let (session, _) = makeSession()
+        events = []
+        session.apply(listing: try JSONDecoder().decode(AccountSession.self, from: Data(
+            #"{"id":"a","running":true,"agent":"claude","agentState":"finished"}"#.utf8)))
+        XCTAssertEqual(events, [.serverAgentStatus(.init(agent: "claude", activity: .ready), isRestoration: true)])
     }
 
     func testTheServersListSaysWhatClosingWouldInterrupt() throws {

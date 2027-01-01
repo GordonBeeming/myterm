@@ -107,17 +107,17 @@ fn local_relay(builder: ClientBuilder) -> ClientBuilder {
             )))
         }
     }
-    let (Ok(address), Ok(authority)) = (
-        std::env::var("MYTERM_TEST_RELAY_ADDRESS"),
-        std::env::var("MYTERM_TEST_RELAY_CA"),
-    ) else {
+    let address = std::env::var_os("MYTERM_TEST_RELAY_ADDRESS");
+    let authority = std::env::var_os("MYTERM_TEST_RELAY_CA");
+    if address.is_none() && authority.is_none() {
         return builder;
-    };
-    let certificate = std::fs::read(authority)
-        .ok()
+    }
+    let certificate = authority
+        .and_then(|path| std::fs::read(path).ok())
         .and_then(|pem| reqwest::Certificate::from_pem(&pem).ok());
-    match (certificate, address.parse()) {
-        (Some(certificate), Ok(address)) => builder
+    let address = address.and_then(|address| address.to_str()?.parse().ok());
+    match (certificate, address) {
+        (Some(certificate), Some(address)) => builder
             .add_root_certificate(certificate)
             .dns_resolver(std::sync::Arc::new(Fixed(address))),
         // A half-configured test must not fall through to the real relay.
