@@ -1691,6 +1691,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
     fn an_owner_that_does_not_answer_does_not_hide_the_others() -> io::Result<()> {
         let mut processes = Vec::new();
         let mut owners = Vec::new();
@@ -1739,6 +1740,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
     fn an_owner_that_does_not_answer_does_not_stop_the_moves_of_the_others() -> io::Result<()> {
         in_a_process_of_its_own("mover::tests::moves_beside_an_owner_that_does_not_answer")
     }

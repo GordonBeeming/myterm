@@ -14,6 +14,8 @@ bash Services/terminal-state/check.sh
 
 The command prepares and verifies the pinned source archives, runs the Rust engine and local daemon tests, then passes the PTY test's snapshot and live bytes into an unwindowed native SwiftTerm view. It checks the default 5,000 history lines at 160 columns, a larger history cut, and a Kitty image over 256 KiB. The PTY fixtures supply a test authenticator to the production socket code. Production peer-signing checks still run in the packaged daemon.
 
+CI runs `check.sh server` (the Rust tests) and `check.sh app` (the Swift tests that read what Rust wrote) as separate jobs. Neither includes the server tests that mostly wait. Run those with `bash script/test_server_slow.sh`.
+
 ## Dependencies and upkeep
 
 WezTerm is pinned to `458a100c1bf4134d36cb5c42dd90e4c8266d9e1a`. Its finl_unicode dependency is pinned to `a1892f26245529f2ef3877a9ebd610c96cec07a6`. The preparation script checks the SHA-256 of both archives and applies the checked-in patch with zero fuzz. Cargo resolves registry dependencies from the lockfiles.

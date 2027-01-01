@@ -230,6 +230,7 @@ fn usual_options(root: &Path) -> io::Result<(String, String)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_printed_report_neither_makes_a_command_nor_changes_one() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let owner = owner(&directory, "first", false)?;
@@ -310,6 +311,7 @@ fn the_command_follows_the_agent_to_another_conversation_and_goes_with_it() -> i
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn the_apps_command_wins_whichever_comes_first() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let owner = owner(&directory, "first", false)?;
@@ -349,6 +351,7 @@ fn the_apps_command_wins_whichever_comes_first() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_app_that_attaches_after_a_restart_leaves_the_agent_as_it_is() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     {
@@ -373,6 +376,7 @@ fn an_app_that_attaches_after_a_restart_leaves_the_agent_as_it_is() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_agent_that_cannot_come_back_as_it_was_says_why() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let owner = owner(&directory, "first", false)?;
@@ -395,6 +399,7 @@ fn an_agent_that_cannot_come_back_as_it_was_says_why() -> io::Result<()> {
 
 /// The frontend dies at each step of the move, and the next one finishes it.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_move_that_is_cut_off_starts_the_agent_once() -> io::Result<()> {
     for step in ["screened", "begun", "sent", "stopped", "adopted"] {
         let mut beside = Beside::telling_lines()?;
@@ -423,6 +428,7 @@ fn a_move_that_is_cut_off_starts_the_agent_once() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn the_options_it_was_started_with_are_there_after_a_restart() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let (typed, again) = usual_options(&directory.0)?;
@@ -455,6 +461,7 @@ fn the_options_it_was_started_with_are_there_after_a_restart() -> io::Result<()>
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_permission_mode_is_not_kept_over_a_restart_and_that_is_said() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     {
@@ -505,6 +512,7 @@ fn a_plugin_that_has_gone_is_left_out_after_a_restart_and_that_is_said() -> io::
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_agent_that_would_come_back_different_is_not_moved_even_when_asked() -> io::Result<()> {
     for (options, reason) in [
         ("--dangerously-skip-permissions --model opus", "permissionMode"),
@@ -538,6 +546,7 @@ fn an_agent_that_would_come_back_different_is_not_moved_even_when_asked() -> io:
 
 /// The record in the ledger is all that the next frontend has to go by.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_move_keeps_the_options_also_when_it_is_cut_off() -> io::Result<()> {
     for step in ["", "sent", "stopped", "adopted"] {
         let plugins = TestDirectory::new()?;
@@ -570,6 +579,7 @@ fn a_move_keeps_the_options_also_when_it_is_cut_off() -> io::Result<()> {
 
 /// The whole server dies at different moments of bringing the agent back.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_server_that_is_killed_while_it_restarts_leaves_one_agent() -> io::Result<()> {
     let (mut beside, pane) = beside_an_agent("--model opus")?;
     drop(pane);

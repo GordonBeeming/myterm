@@ -650,6 +650,7 @@ fn an_agent_leaving_plan_mode_is_recorded() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn catch_up_while_events_arrive_has_no_gap_or_duplicate() {
     let server = Server::start();
     let mut mac = server.client("Studio Mac", "mac");
@@ -1635,6 +1636,7 @@ fn an_acceptance_is_stored_whole_or_not_at_all() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn nothing_is_sent_until_the_log_says_it_is_being_sent() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
