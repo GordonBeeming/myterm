@@ -23,8 +23,10 @@ verify_runtime_signature() {
   requirement="=anchor apple generic and identifier \"$identifier\" and certificate leaf[subject.OU] = \"89DBN36T4T\""
   requirement="$requirement and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
   signature="$(codesign -dv "$artifact" 2>&1)"
-  # Pull requests have no signing certificate. Only a caller that says so may check an ad hoc build.
-  if [[ "${MYTERM_AD_HOC_RELEASE_CHECK:-0}" == "1" && "$signature" == *"Signature=adhoc"* ]]; then
+  # Pull requests have no signing certificate. Only a caller that says so may check an ad hoc build,
+  # and only of the version that is never released.
+  if [[ "${MYTERM_AD_HOC_RELEASE_CHECK:-0}" == "1" && "$signature" == *"Signature=adhoc"* \
+    && "$(plutil -extract CFBundleShortVersionString raw "$INFO_PLIST")" == "0.0.0" ]]; then
     codesign --verify --test-requirement "=identifier \"$identifier\"" "$artifact"
     flags="(adhoc,runtime)"
   else

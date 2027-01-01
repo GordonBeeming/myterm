@@ -8,8 +8,11 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 crate="$root/Services/local-terminal"
 workers="${SLOW_TEST_WORKERS:-6}"
-# A test must not find the server this shell is running in.
-for name in $(env | sed -n 's/^\(MYTERM[A-Z_]*\)=.*/\1/p'); do unset "$name"; done
+# A test must not find the server this shell is running in. MYTERM_TEST_* are settings for the tests,
+# such as MYTERM_TEST_OLD_OWNER, which names a real earlier release to move from.
+for name in $(env | sed -n 's/^\(MYTERM[A-Z_]*\)=.*/\1/p'); do
+    case "$name" in MYTERM_TEST_*) ;; *) unset "$name" ;; esac
+done
 logs="$(mktemp -d "${TMPDIR:-/tmp}/myterm-slow.XXXXXX")"
 export CARGO_TARGET_DIR="$root/Services/terminal-state/target"
 python3 "$root/Services/terminal-state/dependencies/prepare.py"
@@ -24,7 +27,7 @@ for line in open(sys.argv[1]):
 PY
 
 grep -rhA4 'not(feature = "slow-tests")' "$crate/src" "$crate/tests" \
-    | sed -n 's/^ *fn \([a-z0-9_]*\)(.*/\1/p' | sort -u >"$logs/marked"
+    | sed -n 's/^ *\(async \)\{0,1\}fn \([a-z0-9_]*\)(.*/\2/p' | sort -u >"$logs/marked"
 : >"$logs/queue"
 found=0
 while IFS= read -r program; do

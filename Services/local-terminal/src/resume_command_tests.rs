@@ -24,6 +24,10 @@ hook() {
   printf '{"session_id":"%s","cwd":"%s","hook_event_name":"%s"}' "$id" "$PWD" "$2" |
     /bin/sh "$MYTERM_RESOURCE_DIR/myterm-agent-hook" claude "$1"
 }
+above=$$
+parents=
+while [ "${above:-0}" -gt 1 ]; do above=$(($(ps -o ppid= -p "$above"))); parents="$parents $above"; done
+echo "$parents" >> "$here/../started-by"
 echo "$id $$ $*" >> "$here/../runs"
 hook ready SessionStart
 echo "agent is here"
@@ -204,6 +208,15 @@ fn ask(path: &Path, kind: u8, payload: &[u8]) -> io::Result<(u8, Vec<u8>)> {
 /// How each agent was started, oldest first.
 fn starts(path: &Path) -> io::Result<Vec<String>> {
     Ok(runs(path)?.into_iter().map(|(_, _, how)| how).collect())
+}
+
+/// How many agents this server started. One that a killed server had begun can still turn up
+/// after the next server is there, and then has no server above it.
+fn started_by(path: &Path, server: u32) -> io::Result<usize> {
+    let root = path.parent().ok_or(io::ErrorKind::NotFound)?;
+    let parents = fs::read_to_string(root.join("started-by"))?;
+    let server = server.to_string();
+    Ok(parents.lines().filter(|line| line.split(' ').any(|parent| parent == server)).count())
 }
 
 /// An agent that a phone started, with an owner that an update is about to leave behind.
@@ -592,16 +605,16 @@ fn a_server_that_is_killed_while_it_restarts_leaves_one_agent() -> io::Result<()
         beside.frontend = None;
         beside.old.child.kill()?;
         beside.old.child.wait()?;
-        let before = starts(&beside.path)?.len();
         beside.old = spawn_owner(&beside.path, &beside.restore, true)?;
+        let server = beside.old.id();
         servers += 1;
         match moment {
             Some(wait) => thread::sleep(Duration::from_millis(wait)),
             // Right after the agent was started.
-            None => eventually("the agent is started", || starts(&beside.path).is_ok_and(|runs| runs.len() > before)),
+            None => eventually("the agent is started", || started_by(&beside.path, server).is_ok_and(|count| count > 0)),
         }
-        let started = starts(&beside.path)?.len();
-        assert!(started <= before + 1, "one server started it {} times", started - before);
+        let started = started_by(&beside.path, server)?;
+        assert!(started <= 1, "one server started it {started} times");
     }
     beside.frontend = Some(HandoffProcess::start("frontend", &beside.path, beside.old.id())?);
     let before = starts(&beside.path)?.len();
