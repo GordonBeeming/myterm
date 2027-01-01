@@ -266,6 +266,32 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(link("/w/a%20b.md#L12"), file)
     }
 
+    func testBareFileReferencesKeepTheirSpellingAndSurroundingPunctuation() {
+        let file = URL(filePath: "/tmp/a (1).html", directoryHint: .notDirectory)
+        XCTAssertEqual(ConversationMarkdown.inlines("See (file:///tmp/a%20(1).html), /tmp/a%20(1).html:12:3."), [
+            .init("See ("), .init("file:///tmp/a%20(1).html", link: file), .init("), "),
+            .init("/tmp/a%20(1).html:12:3", link: file), .init("."),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines("`/tmp/a (1).html`"), [
+            .init("/tmp/a (1).html", isCode: true, link: file),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines("{/tmp/a%20(1).html}"), [
+            .init("{"), .init("/tmp/a%20(1).html", link: file), .init("}"),
+        ])
+    }
+
+    func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {
+        let web = try XCTUnwrap(URL(string: "https://example.com"))
+        XCTAssertEqual(ConversationMarkdown.inlines("[`/tmp/a.md`](https://example.com) `https://example.com`"), [
+            .init("/tmp/a.md", isCode: true, link: web), .init(" "), .init("https://example.com", isCode: true, link: web),
+        ])
+        for text in ["file://host/tmp/a.md", "//host/tmp/a.md", "ssh://host/tmp/a.md", "src/tmp/a.md",
+                     "/help", "`/review src/a.swift`", "`/model gpt-5.5`", "a/b", "`cat /tmp/a.md`",
+                     "`https://example.com and more`"] {
+            XCTAssertTrue(ConversationMarkdown.inlines(text).allSatisfy { $0.link == nil }, text)
+        }
+    }
+
     func testLinks() throws {
         let url = try XCTUnwrap(URL(string: "https://example.com/a_(b)"))
         XCTAssertEqual(ConversationMarkdown.inlines("see (https://example.com/a_(b))."), [

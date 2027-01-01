@@ -409,6 +409,7 @@ public enum ConversationMarkdown {
                 var run = style
                 run.text = span.text
                 run.isCode = true
+                if labels == 0 { run.link = automaticLink(span.text) }
                 emit(run)
                 index = span.end
             } else if character == "[", style.link == nil, labels < deepestLabel,
@@ -442,7 +443,7 @@ public enum ConversationMarkdown {
                 if span.width != 2 { inner.isItalic = true }
                 parse(span.body, style: inner, labels: labels, into: &runs)
                 index = span.end
-            } else if character == "h", style.link == nil, let link = bareURL(characters, at: index) {
+            } else if labels == 0, let link = bareURL(characters, at: index) {
                 flush()
                 var run = style
                 run.text = String(characters[index..<link.end])
@@ -557,24 +558,58 @@ public enum ConversationMarkdown {
         return (label, webURL(destination) ?? fileURL(destination), end + 1)
     }
 
+    private static func automaticLink(_ text: String) -> URL? {
+        if text.hasPrefix("/") {
+            // Arguments to a slash command can themselves contain paths or version numbers.
+            let firstWord = text.dropFirst().prefix { !$0.isWhitespace }
+            guard firstWord.contains("/") || firstWord.contains(".") else { return nil }
+            return fileURL(text)
+        }
+        guard !text.contains(where: \.isWhitespace) else { return nil }
+        if text.hasPrefix("file://") { return fileURL(text) }
+        if text.hasPrefix("https://") || text.hasPrefix("http://") { return webURL(text) }
+        return nil
+    }
+
     private static func bareURL(_ characters: [Character], at index: Int) -> (url: URL, end: Int)? {
-        if index > 0, characters[index - 1].isLetter || characters[index - 1].isNumber { return nil }
-        let head = String(characters[index..<min(index + 8, characters.count)])
-        guard head.hasPrefix("http://") || head.hasPrefix("https://") else { return nil }
+        let first = characters[index]
+        guard first == "/" || first == "f" || first == "h" else { return nil }
+        if index > 0 {
+            let previous = characters[index - 1]
+            if first == "/" {
+                guard previous.isWhitespace || "([{<\"'“‘".contains(previous) else { return nil }
+            } else if previous.isLetter || previous.isNumber {
+                return nil
+            }
+        }
+        if first != "/" {
+            let head = String(characters[index..<min(index + 8, characters.count)])
+            guard head.contains("://") else { return nil }
+        }
         var end = index
+        var parentheses = 0, brackets = 0, braces = 0
         while end < characters.count, !characters[end].isWhitespace, !"<>\"`".contains(characters[end]) {
+            switch characters[end] {
+            case "(": parentheses += 1
+            case ")": parentheses -= 1
+            case "[": brackets += 1
+            case "]": brackets -= 1
+            case "{": braces += 1
+            case "}": braces -= 1
+            default: break
+            }
             end += 1
         }
         // Sentence punctuation and a wrapping bracket are not part of the address.
         while end > index {
             let last = characters[end - 1]
-            let body = characters[index..<end]
-            let unbalanced = (last == ")" && body.count { $0 == ")" } > body.count { $0 == "(" })
-                || (last == "]" && body.count { $0 == "]" } > body.count { $0 == "[" })
-            guard ".,;:!?'*_".contains(last) || unbalanced else { break }
+            if last == ")", parentheses < 0 { parentheses += 1 }
+            else if last == "]", brackets < 0 { brackets += 1 }
+            else if last == "}", braces < 0 { braces += 1 }
+            else if !".,;:!?'*_”’".contains(last) { break }
             end -= 1
         }
-        guard let url = webURL(String(characters[index..<end])) else { return nil }
+        guard let url = automaticLink(String(characters[index..<end])) else { return nil }
         return (url, end)
     }
 

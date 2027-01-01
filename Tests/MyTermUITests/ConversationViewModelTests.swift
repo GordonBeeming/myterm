@@ -283,7 +283,12 @@ final class ConversationViewModelTests: XCTestCase {
         let (model, transport) = try await make()
         var files: [String] = []
         model.openFile = { files.append($0) }
-        model.open(URL(filePath: "/tmp/out/a b.html"), fromAgent: false)
+        let address = "file:///tmp/out/a%20b.html"
+        let blocks = ConversationMarkdown.blocks("Screenshots and examples\n\n" + address)
+        let text = ConversationAttributedText().answer(blocks)
+        XCTAssertTrue(text.string.hasSuffix(address))
+        XCTAssertNil(link(in: ConversationAttributedText(linksFiles: false).answer(blocks), over: address))
+        model.open(try XCTUnwrap(link(in: text, over: address)), fromAgent: false)
         XCTAssertEqual(files, ["/tmp/out/a b.html"])
         XCTAssertTrue(opened.isEmpty)
         model.open(URL(filePath: "/tmp/plan.html"), fromAgent: true)
