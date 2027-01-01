@@ -357,6 +357,18 @@ private func get(_ path: String, port: UInt16, through proxy: (port: UInt16, aut
     }
 }
 
+/// What is wrong with a download whose every four bytes name it and their place in it.
+private func faultInNumbered(_ received: Data, _ download: Int) -> String? {
+    let expected = (0..<262_144).map { (UInt32(download) << 18 | UInt32($0)).bigEndian }.withUnsafeBytes { Data($0) }
+    guard received != expected else { return nil }
+    let same = zip(received, expected).prefix { $0 == $1 }.count
+    let found = [UInt8](received.dropFirst(same / 4 * 4).prefix(4))
+    guard found.count == 4 else { return "download \(download) ended after \(received.count) bytes" }
+    let word = found.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+    return "download \(download) got \(received.count) bytes, wrong from \(same), which holds \(found): "
+        + "read as a number, byte \((word & 0x3FFFF) * 4) of download \(word >> 18)"
+}
+
 /// A page on one port and its API on another, and a websocket left quiet while downloads run.
 private func browseBusily(_ server: AccountServerClient, page: UInt16, api: UInt16) async throws {
     let browser = AccountBrowserTunnel(server: server)
@@ -375,10 +387,14 @@ private func browseBusily(_ server: AccountServerClient, page: UInt16, api: UInt
         var downloads = 0
         async let large = get("/big", port: page, through: proxy)
         while ContinuousClock.now < quiet {
-            try await withThrowingTaskGroup(of: Int.self) { group in
-                for _ in 0..<40 { group.addTask { try await get("/blob", port: page, through: proxy).count } }
-                for try await size in group {
-                    #expect(size == 1_048_576, "download \(downloads) got \(size) bytes")
+            try await withThrowingTaskGroup(of: String?.self) { group in
+                for download in downloads..<downloads + 40 {
+                    group.addTask {
+                        faultInNumbered(try await get("/numbered/\(download)", port: page, through: proxy), download)
+                    }
+                }
+                for try await fault in group {
+                    #expect(fault == nil)
                     downloads += 1
                 }
             }
@@ -987,6 +1003,16 @@ struct AccountEndToEndOfflineTests {
         // "images,bytes each,file bytes": only measure how long uploads take.
         if let bench = ProcessInfo.processInfo.environment["E2E_BENCH"] {
             try await measureUploads(first.server, bench.split(separator: ",").compactMap { Int($0) }, folder: folder)
+            await first.connection.close()
+            print("E2E complete")
+            return
+        }
+
+        // Only the busy browsing, this many times over.
+        if let rounds = ProcessInfo.processInfo.environment["E2E_BROWSE"].flatMap(Int.init) {
+            for _ in 0..<rounds {
+                try await browseBusily(first.server, page: world.localHTTPPort, api: world.localAPIPort)
+            }
             await first.connection.close()
             print("E2E complete")
             return

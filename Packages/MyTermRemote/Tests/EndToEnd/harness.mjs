@@ -565,14 +565,22 @@ async function main() {
     console.log(`relay running until interrupted; settings in ${join(root, "relay.json")}`);
     await new Promise(() => {}); // A signal cleans up and exits.
   }
-  const megabyte = Buffer.alloc(1_048_576, 7);
+  // Every four bytes name the download and their place in it, so that the test can say which bytes
+  // arrived where they should not.
+  const numbered = download => {
+    const bytes = Buffer.alloc(1_048_576);
+    for (let word = 0; word < bytes.length / 4; word += 1) bytes.writeUInt32BE(download * 2 ** 18 + word, word * 4);
+    return bytes;
+  };
   // Random, so that a piece lost, repeated or out of place changes its checksum.
   const big = randomBytes(50 * 1_048_576);
   const answers = {
-    "/blob": megabyte, "/big": big, "/big.sha256": createHash("sha256").update(big).digest("hex"),
+    "/big": big, "/big.sha256": createHash("sha256").update(big).digest("hex"),
   };
-  const local = createPlain((request, response) =>
-    response.end(answers[request.url] ?? "hello from " + request.url));
+  const local = createPlain((request, response) => {
+    const download = /^\/numbered\/(\d+)$/.exec(request.url);
+    response.end(download ? numbered(Number(download[1])) : answers[request.url] ?? "hello from " + request.url);
+  });
   const echo = new WebSocketServer({ server: local });
   echo.on("connection", client => client.on("message", data => client.send("echo:" + data)));
   await new Promise((done, failed) => local.once("error", failed).listen(0, "127.0.0.1", done));
