@@ -18,6 +18,7 @@ struct ConversationPromptCard: View {
     @Bindable var model: ConversationViewModel
     let entry: ConversationPromptEntry
     @State private var isReviewing = false
+    @State private var focusReview = false
     @AccessibilityFocusState private var questionFocused: Bool
     private var prompt: ConversationPrompt { entry.request }
 
@@ -143,9 +144,11 @@ extension ConversationPromptCard {
     }
 
     private var question: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+        let isSending = model.answeringPrompts.contains(prompt.prompt)
+        return VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             if isReviewing {
                 ConversationQuestionReview(model: model, entries: [entry], canSubmit: model.canAnswer(prompt),
+                                           isSending: isSending, focusOnEntry: $focusReview,
                                            edit: { _ in isReviewing = false }) {
                     Task { await model.answer(prompt) }
                 }
@@ -160,13 +163,14 @@ extension ConversationPromptCard {
                             .disabled(!model.canContinue(from: entry))
                     }
                 }
+                .disabled(isSending)
             }
         }
-        .disabled(model.answeringPrompts.contains(prompt.prompt))
     }
 
     private func reviewAnswer() {
         guard model.canContinue(from: entry) else { return }
+        focusReview = true
         isReviewing = true
     }
 }
@@ -365,6 +369,8 @@ private struct ConversationQuestionReview: View {
     let model: ConversationViewModel
     let entries: [ConversationPromptEntry]
     let canSubmit: Bool
+    let isSending: Bool
+    @Binding var focusOnEntry: Bool
     let edit: (Int) -> Void
     let submit: () -> Void
     @AccessibilityFocusState private var headingFocused: Bool
@@ -405,26 +411,35 @@ private struct ConversationQuestionReview: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("Edit answer")
+                    .disabled(isSending)
                 }
             }
             HStack {
                 Spacer(minLength: 0)
-                Button(entries.count == 1 ? "Submit answer" : "Submit answers") {
-                    guard !isRepeatedQuestionClick else { return }
-                    submit()
-                }
+                VStack {
+                    Button(entries.count == 1 ? "Submit answer" : "Submit answers") {
+                        guard !isRepeatedQuestionClick else { return }
+                        submit()
+                    }
                     .buttonStyle(ConversationButtonStyle(prominent: true))
                     .disabled(!canSubmit)
+                }
+                #if os(macOS)
+                .focusable(interactions: .edit)
+                .focused($submitFocused)
+                .onKeyPress(.return, phases: .down) { _ in
+                    guard canSubmit else { return .ignored }
+                    submit()
+                    return .handled
+                }
+                #endif
+                .task {
+                    guard focusOnEntry else { return }
+                    focusOnEntry = false
                     #if os(macOS)
-                    .focusable(canSubmit, interactions: .edit)
-                    .focused($submitFocused)
-                    .onKeyPress(.return, phases: .down) { _ in
-                        guard canSubmit else { return .ignored }
-                        submit()
-                        return .handled
-                    }
-                    .task { submitFocused = true }
+                    submitFocused = true
                     #endif
+                }
             }
         }
         .onAppear { headingFocused = true }
@@ -435,6 +450,7 @@ private struct ConversationQuestionReview: View {
 private struct ConversationQuestionGroupCard: View {
     let model: ConversationViewModel
     let group: ConversationPromptGroup
+    @State private var focusReview = false
     @AccessibilityFocusState private var questionFocused: Bool
 
     var body: some View {
@@ -442,11 +458,13 @@ private struct ConversationQuestionGroupCard: View {
         return VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             if step == group.count {
                 ConversationQuestionReview(model: model, entries: group.prompts, canSubmit: model.canSubmit(group),
+                                           isSending: model.isSubmitting(group), focusOnEntry: $focusReview,
                                            edit: { model.showQuestion($0, in: group) }) {
                     Task { await model.submit(group) }
                 }
             } else {
                 question(at: step)
+                    .disabled(model.isSubmitting(group))
             }
             if let error = group.prompts.compactMap({ model.promptErrors[$0.id] }).first {
                 Text(error).conversationFont(ConversationMetrics.small).foregroundStyle(Theme.danger)
@@ -455,7 +473,6 @@ private struct ConversationQuestionGroupCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Theme.Spacing.xl)
         .conversationCard(fill: Theme.surface, border: Theme.accent)
-        .disabled(model.isSubmitting(group))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Questions from \(model.agentName)")
         .onChange(of: step) { _, step in
@@ -467,7 +484,10 @@ private struct ConversationQuestionGroupCard: View {
     private func question(at step: Int) -> some View {
         let current = group.prompts[step]
         let next = model.nextQuestionStep(after: step, in: group)
-        let advance = { model.advanceQuestion(from: step, in: group) }
+        let advance = {
+            model.advanceQuestion(from: step, in: group)
+            if model.questionStep(in: group) == group.count { focusReview = true }
+        }
         VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
             Text("\(model.agentName) is asking \(group.count) things")
                 .conversationFont(weight: .semibold)
