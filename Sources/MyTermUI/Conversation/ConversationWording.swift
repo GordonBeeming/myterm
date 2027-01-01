@@ -167,7 +167,7 @@ public enum ConversationWording {
             let verb = switch group.status {
             case .failed: "Failed"
             case .interrupted: "Stopped"
-            default: "Worked"
+            default: !group.items.isEmpty && group.items.allSatisfy { $0.kind == .thinking } ? "Thought" : "Worked"
             }
             if let duration = group.durationMs {
                 let preposition = group.status == .completed || group.status == nil ? "for" : "after"
@@ -177,6 +177,9 @@ public enum ConversationWording {
             }
         }
         if group.toolCalls > 0 { parts.append(toolCalls(group.toolCalls)) }
+        if let total = group.turnDurationMs {
+            parts.append("\(duration(milliseconds: total)) total")
+        }
         return parts.joined(separator: " · ")
     }
 

@@ -31,7 +31,7 @@ struct ConversationWorkGroupView: View {
                 ForEach(group.items) { item in
                     ConversationItemView(model: model, item: item, isRunning: group.isRunning)
                 }
-                if let prompt = model.openPrompt(inTurn: group.id) {
+                if group.isCurrent, let prompt = model.openPrompt(inTurn: group.turn) {
                     HStack(spacing: Theme.Spacing.md) {
                         ConversationStateDot(kind: .waiting)
                         Text(prompt.command ?? prompt.title).lineLimit(1).truncationMode(.middle)
