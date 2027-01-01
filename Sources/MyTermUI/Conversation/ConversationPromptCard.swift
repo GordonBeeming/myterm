@@ -409,7 +409,10 @@ private struct ConversationQuestionReview: View {
             }
             HStack {
                 Spacer(minLength: 0)
-                Button(entries.count == 1 ? "Submit answer" : "Submit answers", action: submit)
+                Button(entries.count == 1 ? "Submit answer" : "Submit answers") {
+                    guard !isRepeatedQuestionClick else { return }
+                    submit()
+                }
                     .buttonStyle(ConversationButtonStyle(prominent: true))
                     .disabled(!canSubmit)
                     #if os(macOS)
