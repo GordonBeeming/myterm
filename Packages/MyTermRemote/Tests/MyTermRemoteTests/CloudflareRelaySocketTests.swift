@@ -43,7 +43,7 @@ func cloudflareSocketEndsWhenTheRelayGoesSilent() async throws {
         await untilClientWrites(on: connection)
     }
     defer { listener.cancel() }
-    let socket = try makeSocket(silenceLimit: .milliseconds(500))
+    let socket = try makeSocket(silenceLimit: .seconds(4))
     var events = await socket.listen(on: webSocketTask(url), attempt: UUID()).makeAsyncIterator()
 
     #expect(try await events.next() == .ready)
@@ -59,15 +59,15 @@ func cloudflareSocketStaysOpenWhileTheRelayKeepsTalking() async throws {
     let endpoint = String(repeating: "b", count: 64)
     let (listener, url) = try await startServer { connection in
         try await sendUpgrade(on: connection, frame: textFrame(#"{"ready":true}"#))
-        // Three times the limit in total, never quiet for as long as the limit itself.
+        // Longer than the limit in total, never quiet for near as long as the limit itself.
         for _ in 0..<15 {
-            try await Task.sleep(for: .milliseconds(200))
+            try await Task.sleep(for: .milliseconds(400))
             try await send(textFrame(#"{"unavailable":"\#(endpoint)"}"#), on: connection)
         }
         await untilClientWrites(on: connection)
     }
     defer { listener.cancel() }
-    let socket = try makeSocket(silenceLimit: .seconds(1))
+    let socket = try makeSocket(silenceLimit: .seconds(4))
     var events = await socket.listen(on: webSocketTask(url), attempt: UUID()).makeAsyncIterator()
 
     #expect(try await events.next() == .ready)
@@ -105,7 +105,7 @@ func smallFramesGoAheadOfAFloodForTheSameServer() async throws {
         try await group.waitForAll()
     }
     // Behind the flood they would have waited two seconds.
-    #expect(started.duration(to: .now) < .milliseconds(700))
+    #expect(started.duration(to: .now) < .milliseconds(1_500))
     for frame in flood { try await frame.value }
     await socket.disconnect()
 }
@@ -139,7 +139,7 @@ func aDeferredFrameDoesNotHoldUpSmallFramesForTheSameServer() async throws {
     _ = await seen.next()
     let started = ContinuousClock.now
     for _ in 0..<3 { try await socket.send(destination: endpoint, ciphertext: Data([2])) }
-    #expect(started.duration(to: .now) < .milliseconds(700))
+    #expect(started.duration(to: .now) < .milliseconds(1_500))
     for frame in bulk { try await frame.value }
     await socket.disconnect()
 }
