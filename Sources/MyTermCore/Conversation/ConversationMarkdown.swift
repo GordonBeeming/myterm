@@ -375,6 +375,12 @@ public enum ConversationMarkdown {
     /// level is another call and an answer can hold enough of them to run out of stack.
     private static let deepestLabel = 2
 
+    private static func isEscape(_ characters: [Character], at index: Int) -> Bool {
+        guard characters[index] == "\\", index + 1 < characters.count else { return false }
+        let next = characters[index + 1]
+        return next.isPunctuation || next.isSymbol
+    }
+
     /// `labels` counts the link and picture labels these characters are inside.
     private static func parse(_ characters: [Character], style: ConversationInline, labels: Int = 0,
                               inTableCell: Bool, into runs: inout [ConversationInline]) {
@@ -401,8 +407,7 @@ public enum ConversationMarkdown {
 
         while index < characters.count {
             let character = characters[index]
-            if character == "\\", index + 1 < characters.count, characters[index + 1].isPunctuation
-                || characters[index + 1].isSymbol {
+            if isEscape(characters, at: index) {
                 plain.append(characters[index + 1])
                 index += 2
             } else if character == "`", let span = codeSpan(characters, at: index) {
@@ -445,7 +450,7 @@ public enum ConversationMarkdown {
                 if span.width != 2 { inner.isItalic = true }
                 parse(span.body, style: inner, labels: labels, inTableCell: inTableCell, into: &runs)
                 index = span.end
-            } else if labels == 0, let link = bareURL(characters, at: index, inTableCell: inTableCell) {
+            } else if labels == 0, let link = bareURL(characters, at: index) {
                 flush()
                 var run = style
                 run.text = link.text
@@ -573,7 +578,7 @@ public enum ConversationMarkdown {
         return nil
     }
 
-    private static func bareURL(_ characters: [Character], at index: Int, inTableCell: Bool)
+    private static func bareURL(_ characters: [Character], at index: Int)
         -> (text: String, url: URL, end: Int)? {
         let first = characters[index]
         guard first == "/" || first == "f" || first == "h" else { return nil }
@@ -590,8 +595,16 @@ public enum ConversationMarkdown {
             guard head.hasPrefix("http://") || head.hasPrefix("https://") || head.hasPrefix("file://") else { return nil }
         }
         var end = index
+        var text: [Character] = []
+        var lastEscapedEnd = index
         var parentheses = 0, brackets = 0, braces = 0
         while end < characters.count, !characters[end].isWhitespace, !"<>\"`".contains(characters[end]) {
+            if isEscape(characters, at: end) {
+                text.append(characters[end + 1])
+                end += 2
+                lastEscapedEnd = end
+                continue
+            }
             switch characters[end] {
             case "(": parentheses += 1
             case ")": parentheses -= 1
@@ -601,22 +614,23 @@ public enum ConversationMarkdown {
             case "}": braces -= 1
             default: break
             }
+            text.append(characters[end])
             end += 1
         }
         let punctuation = first == "h" ? ".,;:!?'*_”’" : ".,;:!?'*”’"
         // Sentence punctuation and a wrapping bracket are not part of the address.
-        while end > index {
+        while end > lastEscapedEnd {
             let last = characters[end - 1]
             if last == ")", parentheses < 0 { parentheses += 1 }
             else if last == "]", brackets < 0 { brackets += 1 }
             else if last == "}", braces < 0 { braces += 1 }
             else if !punctuation.contains(last) { break }
             end -= 1
+            text.removeLast()
         }
-        var text = String(characters[index..<end])
-        if inTableCell { text = text.replacingOccurrences(of: "\\|", with: "|") }
-        guard let url = automaticLink(text) else { return nil }
-        return (text, url, end)
+        let reference = String(text)
+        guard let url = automaticLink(reference) else { return nil }
+        return (reference, url, end)
     }
 
     /// An absolute path or `file:` URL, naming a file on the server. A line number after it is

@@ -302,6 +302,20 @@ final class ConversationMarkdownTests: XCTestCase {
                    [[.init("/tmp/a|b.md", link: file)], []]]))])
     }
 
+    func testBareFileReferencesUseMarkdownEscapes() {
+        let file = URL(filePath: "/tmp/my_report.md", directoryHint: .notDirectory)
+        for reference in [#"/tmp/my\_report.md"#, #"file:///tmp/my\_report.md"#] {
+            let display = reference.replacingOccurrences(of: "\\", with: "")
+            XCTAssertEqual(ConversationMarkdown.inlines("See \(reference)."), [
+                .init("See "), .init(display, link: file), .init("."),
+            ])
+        }
+        let literalPeriod = URL(filePath: "/tmp/file.", directoryHint: .notDirectory)
+        XCTAssertEqual(ConversationMarkdown.inlines(#"/tmp/file\.."#), [
+            .init("/tmp/file.", link: literalPeriod), .init("."),
+        ])
+    }
+
     func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {
         let web = try XCTUnwrap(URL(string: "https://example.com"))
         XCTAssertEqual(ConversationMarkdown.inlines("[`/tmp/a.md`](https://example.com) `https://example.com`"), [
