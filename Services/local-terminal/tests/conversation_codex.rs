@@ -785,28 +785,25 @@ fn a_model_list_that_fails_is_not_asked_for_again_at_once() {
 }
 
 #[test]
-fn progress_notes_are_not_answers() {
+fn commentary_streams_before_the_command_and_stays_separate_from_the_answer() {
     let mut session = Session::replay("plain");
     session.agent.send("go".into()).unwrap();
     assert_eq!(session.finish(), TurnStatus::Completed);
-    assert_eq!(session.answers().len(), 1);
-    let note = session
-        .started()
-        .into_iter()
-        .find(|item| item.kind == ItemKind::Thinking)
-        .expect("no progress note")
-        .key
-        .clone();
-    let end = session
-        .completed()
-        .into_iter()
-        .find(|end| end.key == note)
-        .unwrap();
-    assert!(end.text.as_ref().unwrap().starts_with(&end.headline));
-    assert!(!session.seen.iter().any(|event| matches!(
-        event,
-        AgentEvent::ItemDelta { key, .. } if *key == note
-    )));
+    let update = "I'm running the echo command.";
+    assert_eq!(
+        session.answers(),
+        [update, "The command printed `hello from codex`."]
+    );
+    let before_command = session.seen.iter().take_while(
+        |event| !matches!(event, AgentEvent::ItemStarted(item) if item.kind == ItemKind::Tool),
+    );
+    let streamed: String = before_command
+        .filter_map(|event| match event {
+            AgentEvent::ItemDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, update);
 }
 
 #[test]

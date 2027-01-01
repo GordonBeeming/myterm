@@ -27,9 +27,22 @@ final class ConversationTimesTests: XCTestCase {
         let times = Dictionary(uniqueKeysWithValues: timeline.entries.map { ($0.id, timeline.time(of: $0)) })
         XCTAssertEqual(times, [
             "message:m": Date(timeIntervalSince1970: 1),
-            "work:t": Date(timeIntervalSince1970: 12.5),
+            "work:t": Date(timeIntervalSince1970: 9),
             "answer:a": Date(timeIntervalSince1970: 12.5),
         ])
+    }
+
+    func testReasoningHasItsOwnLabelAndTurnTimeAppearsOnce() {
+        var timeline = ConversationTimeline()
+        timeline.apply(.itemStarted(.init(item: "r", turn: "t", kind: .thinking, headline: "Thinking")), seq: 1)
+        timeline.apply(.itemCompleted(.init(item: "r", status: .ok, headline: "Thought")), seq: 2)
+        timeline.apply(.itemStarted(.init(item: "a", turn: "t", kind: .text, headline: "Update")), seq: 3)
+        timeline.apply(.itemStarted(.init(item: "b", turn: "t", kind: .tool, headline: "Test")), seq: 4)
+        timeline.apply(.turnCompleted(.init(turn: "t", status: .completed, durationMs: 5000)), seq: 5)
+        guard case .work(let first) = timeline.entries.first,
+              case .work(let last) = timeline.entries.last else { return XCTFail() }
+        XCTAssertEqual(ConversationWording.workSummary(first), "Thought")
+        XCTAssertEqual(ConversationWording.workSummary(last), "Worked · 1 tool call · 5s total")
     }
 
     func testAnEventWithoutATimeOrWithAnUnreadableOneIsStillShown() throws {
