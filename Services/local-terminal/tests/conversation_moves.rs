@@ -345,6 +345,8 @@ impl Machine {
             .args(["--ignored", "--exact", "--nocapture", "host_process_fixture"])
             .env("CONVERSATION_TEST_HOST", body.to_string())
             .env("MYTERM_RESTORE_DIRECTORY", self.path("restore-state"))
+            // The login shell it asks finds the stand-in agent, not one installed here.
+            .env("HOME", self.root.path())
             .stdout(Stdio::null())
             .stderr(
                 fs::OpenOptions::new()
