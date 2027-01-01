@@ -335,6 +335,13 @@ final class ConversationMarkdownTests: XCTestCase {
         ])
     }
 
+    func testFileReferencesPreserveHashesInFilenames() {
+        let file = URL(filePath: "/tmp/report#draft.md")
+        for reference in ["`/tmp/report#draft.md`", "/tmp/report#draft.md#L12-L14", "file:///tmp/report%23draft.md"] {
+            XCTAssertEqual(ConversationMarkdown.inlines(reference).first?.link, file, reference)
+        }
+    }
+
     func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {
         let web = try XCTUnwrap(URL(string: "https://example.com"))
         XCTAssertEqual(ConversationMarkdown.inlines("[`/tmp/a.md`](https://example.com) `https://example.com`"), [

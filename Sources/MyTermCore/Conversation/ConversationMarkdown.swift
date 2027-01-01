@@ -650,7 +650,7 @@ public enum ConversationMarkdown {
         } else {
             return nil
         }
-        if let suffix = path.range(of: #"(#[^/]*|(:\d+){1,2})$"#, options: .regularExpression) {
+        if let suffix = path.range(of: #"(#L\d+(-L?\d+)?|(:\d+){1,2})$"#, options: .regularExpression) {
             path.removeSubrange(suffix)
         }
         guard path.count > 1, path.hasPrefix("/") else { return nil }
