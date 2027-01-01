@@ -261,6 +261,8 @@ pub struct Running {
     process: Option<Started>,
     /// The conversation is being ended, so a stop asked of its turn outlasts that turn.
     ending: bool,
+    /// Commands of an agent that has ended which may still run, for the next try to end.
+    left: processes::Commands,
     /// Resuming was given up on, and nobody has said anything since.
     given_up: bool,
     /// The resume that is due is waiting for disk space.
@@ -291,6 +293,7 @@ impl Running {
             background: Vec::new(),
             outliving: Vec::new(),
             ending: false,
+            left: processes::Commands::new(),
             review: false,
             spoken,
             waiting_for_room: false,
@@ -1797,9 +1800,12 @@ impl Running {
     /// Ends the agent, the commands it left running and the turn it was in.
     fn stop_work(&mut self) -> Result<(), Failure> {
         // Looked for first: once the agent has gone, nothing tells whose they were.
-        let commands = self.process.map_or_else(|| Ok(Default::default()), processes::commands_of);
+        let found = self
+            .process
+            .map_or_else(|| Ok(processes::Commands::new()), processes::commands_of)
+            .map(|commands| self.left.extend(commands));
         let stopped = self.stop_agent();
-        let ended = commands.and_then(|commands| processes::end_commands(&commands));
+        let ended = found.and(processes::end_commands(&mut self.left));
         let stopped = stopped.and(ended.map_err(|error| {
             Failure::internal(format!("A command of the agent may still be running: {error}"))
         }));

@@ -249,13 +249,14 @@ final class ConversationSessionOfflineTests: XCTestCase {
     }
 
     func testEndingAsksAnEarlierServerToStopTheBackgroundWorkToo() async throws {
-        func asked(_ features: [String]) async throws -> [[Bool?]] {
+        func asked(_ features: [String], listing: Bool = true) async throws -> [[Bool?]] {
             let transport = try ScriptedConversationTransport(jsonl: ConversationFixture.data())
             await transport.setFeatures(features)
             let session = ConversationSession(transport: transport, client: .init(name: "Tester", kind: .test))
             session.start()
             addTeardownBlock { @MainActor in session.stop() }
             try await wait { if case .ready = session.connection { true } else { false } }
+            if listing { _ = try await session.list() }
             try await session.end("conv-1")
             return try await transport.requests(of: .interrupt)
                 .map { try JSONDecoder().decode(ConversationRequest.Interrupt.self, from: $0.payload) }
@@ -263,6 +264,9 @@ final class ConversationSessionOfflineTests: XCTestCase {
         }
         let current = try await asked([ConversationFeature.end, ConversationFeature.stopBackground])
         XCTAssertEqual(current, [[true, nil]])
+        // Without the list, an earlier server may be the one that has it.
+        let unlisted = try await asked([ConversationFeature.end, ConversationFeature.stopBackground], listing: false)
+        XCTAssertEqual(unlisted, [[true, nil], [nil, true]])
         let earlier = try await asked([ConversationFeature.stopBackground])
         XCTAssertEqual(earlier, [[true, nil], [nil, true]])
         let first = try await asked([])

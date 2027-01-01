@@ -498,6 +498,14 @@ final class CompanionConversationServer {
         releaseIfDone(model)
     }
 
+    /// A first message still on its way must not start a conversation that no tab shows.
+    func tabClosed(_ tabID: UUID) {
+        for model in models.values
+        where model.isSending && modelRoutes[ObjectIdentifier(model)]?.tabID == tabID {
+            model.tabClosed()
+        }
+    }
+
     private func releaseIfDone(_ model: ConversationViewModel) {
         guard !closed, shown[ObjectIdentifier(model)] == nil else { return }
         if model.isSending {

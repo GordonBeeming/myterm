@@ -381,6 +381,10 @@ final class ConversationCommandMenuOfflineTests: ConversationCommandMenuTestCase
         XCTAssertFalse(model.isSending)
         let sent = try await sentText(transport)
         XCTAssertNil(sent)
+        // Creating it can have started its agent.
+        let ends = try await transport.requests(of: .interrupt)
+            .map { try JSONDecoder().decode(ConversationRequest.Interrupt.self, from: $0.payload) }
+        XCTAssertEqual(ends.first?.end, true)
     }
 
     func testARetryThatGetsTheListSendsTheHeldMessage() async throws {

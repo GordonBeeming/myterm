@@ -257,10 +257,11 @@ public final class ConversationSession {
     public func end(_ conversation: String) async throws {
         _ = try await request(ConversationRequest.Interrupt(conversation: conversation, end: true),
                               as: ConversationEmptyResult.self)
-        // The list says who has it, and may not have arrived yet.
-        if !conversations.contains(where: { $0.id == conversation }) { try await list() }
-        let isHeldByAnEarlierHost = conversations.first { $0.id == conversation }?.heldBy != nil
-        guard !supports(ConversationFeature.end) || isHeldByAnEarlierHost,
+        // The list says who has it. One that is not in the list may be an earlier host's too, and
+        // asking again does nothing where the agent has already ended.
+        let summary = conversations.first { $0.id == conversation }
+        let mayBeAnEarlierHosts = summary == nil || summary?.heldBy != nil
+        guard !supports(ConversationFeature.end) || mayBeAnEarlierHosts,
               supports(ConversationFeature.stopBackground) else { return }
         // A host from before `end` took that for a stop of the turn alone, and it refuses to stop
         // the background work until that turn is over.

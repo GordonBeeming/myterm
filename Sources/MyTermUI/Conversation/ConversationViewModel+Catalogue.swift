@@ -182,6 +182,12 @@ extension ConversationViewModel {
         takeBackHeld()
     }
 
+    /// For a host whose closed tab may not have learnt of the conversation its first message starts.
+    public func tabClosed() {
+        isTabClosed = true
+        shutDown()
+    }
+
     /// Why a held message is still waiting, once the list has stopped being asked for.
     public var heldProblem: String? {
         heldMessage != nil && catalogueOwner == catalogueKey ? catalogueFailure : nil

@@ -136,6 +136,7 @@ final class AccountModel {
     @ObservationIgnored private var editHolds = 0
     @ObservationIgnored private let pendingStopsFile: URL?
     @ObservationIgnored private var isStoppingSessions = false
+    @ObservationIgnored private var stopsAgain = false
     @ObservationIgnored private var clients: [String: (signingKey: String, client: AccountServerClient)] = [:]
     @ObservationIgnored private var watchers: [String: [Task<Void, Never>]] = [:]
     @ObservationIgnored private var storeTasks: [Task<Void, Never>] = []
@@ -463,13 +464,26 @@ final class AccountModel {
     /// device that moved or renamed a tab meanwhile keeps it, and its session keeps running.
     func finishClosing(_ tabs: [AccountLayout.Tab]) async {
         willClose(tabs)
+        for tab in tabs where tab.kind == .conversation { conversations[tab.serverID]?.tabClosed(tab.id.accountUUID) }
         if await saveLayout() { await stopClosedSessions() }
     }
 
     private func stopClosedSessions() async {
-        guard !pendingStops.isEmpty, !isStoppingSessions else { return }
+        guard !pendingStops.isEmpty else { return }
+        // A server that answers while another's stop is awaited is looked at once that is done.
+        guard !isStoppingSessions else {
+            stopsAgain = true
+            return
+        }
         isStoppingSessions = true
         defer { isStoppingSessions = false }
+        repeat {
+            stopsAgain = false
+            await stopClosedSessionsOnce()
+        } while stopsAgain && !pendingStops.isEmpty
+    }
+
+    private func stopClosedSessionsOnce() async {
         if let store = live?.store {
             guard await !store.hasUnsentEdits else { return }
             if let current = await store.current { apply(layout: current) }
