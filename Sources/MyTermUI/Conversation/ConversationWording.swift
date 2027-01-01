@@ -162,10 +162,19 @@ public enum ConversationWording {
         count == 1 ? "1 tool call" : "\(count) tool calls"
     }
 
+    /// The first line of `text`, short enough to lay out. A command can run to many kilobytes, and
+    /// a row shows one line of it with the middle left out.
+    static func oneLine(_ text: String, limit: Int = 600) -> String {
+        let end = text.utf8.firstIndex { $0 == UInt8(ascii: "\n") || $0 == UInt8(ascii: "\r") } ?? text.endIndex
+        let line = text[..<end]
+        guard line.utf8.count > limit else { return String(line) }
+        return "\(line.prefix(limit / 2))…\(line.suffix(limit / 2))"
+    }
+
     public static func workSummary(_ group: ConversationWorkGroup) -> String {
         var parts: [String] = []
         if group.isRunning {
-            parts.append(group.headline ?? "Working")
+            parts.append(group.headline.map { oneLine($0) } ?? "Working")
         } else {
             let verb = switch group.status {
             case .failed: "Failed"

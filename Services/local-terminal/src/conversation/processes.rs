@@ -226,6 +226,63 @@ fn left_agents(
     Ok(groups)
 }
 
+/// What an agent started outside its own group: for each process group, everything in it.
+pub type Commands = BTreeMap<libc::pid_t, Vec<Started>>;
+
+/// The commands of an agent, which have a session of their own and outlive it. Something that has
+/// detached itself is no longer below the agent and is left alone, as closing a terminal leaves it.
+pub fn commands_of(agent: Started) -> io::Result<Commands> {
+    let mut groups = Commands::new();
+    if Started::of(agent.pid) != Some(agent) {
+        return Ok(groups);
+    }
+    let table = table()?;
+    let Some(own) = table.get(&agent.pid).map(|process| process.session) else {
+        return Ok(groups);
+    };
+    // SAFETY: getuid has no preconditions.
+    let user = unsafe { libc::getuid() };
+    for (&pid, process) in &table {
+        let group = libc::pid_t::try_from(process.group).map_err(io::Error::other)?;
+        // The host and every agent share one session, and there a process can join another agent's
+        // group. Nothing can join a group of a session it was not started in.
+        if process.session == own || process.user != user || group <= 1 {
+            continue;
+        }
+        let began_below = table
+            .get(&process.session)
+            .is_some_and(|leader| is_below(&table, leader, agent.pid));
+        if began_below || is_below(&table, process, agent.pid) {
+            // Nothing if it ended since the list was read.
+            groups.entry(group).or_default().extend(Started::of(pid));
+        }
+    }
+    Ok(groups)
+}
+
+/// Ends what `commands_of` found, and leaves in it whatever may still run.
+pub fn end_commands(commands: &mut Commands) -> io::Result<()> {
+    let mut outcome = Ok(());
+    commands.retain(|&group, members| {
+        // The number may be another group's by now, unless something of it is still in it.
+        let is_there = members.iter().any(|member| {
+            // SAFETY: getpgid has no preconditions.
+            Started::of(member.pid) == Some(*member) && unsafe { libc::getpgid(member.pid) } == group
+        });
+        if !is_there {
+            return false;
+        }
+        match end(group) {
+            Ok(()) => false,
+            Err(error) => {
+                outcome = Err(error);
+                true
+            }
+        }
+    });
+    outcome
+}
+
 /// How the server starts agents for a conversation.
 fn is_agent(arguments: &[Vec<u8>]) -> bool {
     arguments
@@ -619,7 +676,47 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+    fn the_commands_of_an_agent_end_and_nothing_else_does() {
+        let home = tempfile::tempdir().unwrap();
+        let command = "subprocess.Popen(['/bin/sleep','60'], start_new_session=True)";
+        let closed = agent(home.path(), "closed", command);
+        let other = agent(home.path(), "other", command);
+        let started = |agent: &Agent| Started::of(libc::pid_t::try_from(agent.0.id()).unwrap()).unwrap();
+        let (closed, other) = (started(&closed), started(&other));
+
+        let mut commands = commands_of(closed).unwrap();
+        let groups: Vec<_> = commands.keys().copied().collect();
+        assert_eq!(groups.len(), 1);
+        end_commands(&mut commands).unwrap();
+
+        assert!(commands.is_empty());
+        assert!(groups.iter().all(|&group| !group_runs(group)));
+        assert!(commands_of(closed).unwrap().is_empty());
+        assert_eq!(Started::of(closed.pid), Some(closed), "the agent itself is ended by its host");
+        let mut untouched = commands_of(other).unwrap();
+        assert_eq!(untouched.len(), 1);
+        end_commands(&mut untouched).unwrap();
+        // One whose number now belongs to another process has no commands.
+        assert!(commands_of(Started { at: closed.at + 1, ..closed }).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+    fn a_command_that_joined_another_agents_group_does_not_end_that_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let other = agent(home.path(), "other", "");
+        let group = other.0.id();
+        let joins =
+            format!("subprocess.Popen(['/bin/sleep','60'], preexec_fn=lambda: os.setpgid(0, {group}))");
+        let closed = agent(home.path(), "closed", &joins);
+        let started = |agent: &Agent| Started::of(libc::pid_t::try_from(agent.0.id()).unwrap()).unwrap();
+
+        assert!(commands_of(started(&closed)).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn work_an_agent_has_besides_itself_is_found() {
         let home = tempfile::tempdir().unwrap();
         // Other tests start short programs of the system from this process too, and those hide
@@ -672,6 +769,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_process_that_cannot_be_read_for_a_moment_is_read_again() {
         let broken = || io::Error::from_raw_os_error(libc::EIO);
         let mut tries = 0;
@@ -688,6 +786,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn only_the_agent_left_for_a_conversation_is_ended() {
         let home = tempfile::tempdir().unwrap();
         let stubborn = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)";
@@ -730,6 +829,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_client_of_another_process_is_told_from_our_own() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("s");
@@ -753,6 +853,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn whoever_has_a_file_open_is_found() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("log");

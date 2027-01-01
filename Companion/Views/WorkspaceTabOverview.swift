@@ -99,7 +99,7 @@ struct WorkspaceTabOverview: View {
             Button("Cancel", role: .cancel) {}
         } message: { request in
             if let running = request.running {
-                Text("These may still be running: \(running.joined(separator: ", ")).")
+                Text("These may still be running: \(running.joined(separator: ", ")). Closing stops them.")
             } else {
                 Text(request.tab.title)
             }

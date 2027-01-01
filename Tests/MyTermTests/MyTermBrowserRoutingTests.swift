@@ -4,8 +4,29 @@ import os
 import MyTermCore
 @testable import MyTerm
 
+/// What `MyTermBrowserRoutingTests` and `MyTermBrowserRoutingOfflineTests` share.
 @MainActor
-final class MyTermBrowserRoutingTests: XCTestCase {
+class MyTermBrowserRoutingTestCase: XCTestCase {
+    func makeModResources(in root: URL, omitting omitted: String? = nil) throws -> URL {
+        let resources = root.appendingPathComponent("Signed.app/Contents/Resources")
+        for name in MyTermBrowserLauncher.claudeActivityModFiles where name != omitted {
+            let file = resources.appendingPathComponent("myterm-claude-activity/\(name)")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("contents of \(name)".utf8).write(to: file)
+        }
+        return resources
+    }
+
+    func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "MyTermBrowserRoutingTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+}
+
+@MainActor
+final class MyTermBrowserRoutingTests: MyTermBrowserRoutingTestCase {
     /// Real compinit must write its cache outside the app, including when invoked after startup.
     func testPreparedZshEnvironmentKeepsCompletionCachesOutsideBundle() throws {
         let root = try makeTemporaryDirectory()
@@ -87,16 +108,6 @@ final class MyTermBrowserRoutingTests: XCTestCase {
         XCTAssertNil(bare["CLAUDE_CODE_PLUGIN_DIR_WATCH"], "with no mod staged, Claude's watch is left alone")
     }
 
-    private func makeModResources(in root: URL, omitting omitted: String? = nil) throws -> URL {
-        let resources = root.appendingPathComponent("Signed.app/Contents/Resources")
-        for name in MyTermBrowserLauncher.claudeActivityModFiles where name != omitted {
-            let file = resources.appendingPathComponent("myterm-claude-activity/\(name)")
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("contents of \(name)".utf8).write(to: file)
-        }
-        return resources
-    }
-
     func testStagingReturnsNothingWithoutAModButRefusesAPartialOne() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -144,33 +155,6 @@ final class MyTermBrowserRoutingTests: XCTestCase {
         try FileManager.default.removeItem(at: staged)
         try FileManager.default.createSymbolicLink(at: staged, withDestinationURL: elsewhere)
         XCTAssertThrowsError(try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime))
-    }
-
-    func testRestagingAnUnchangedModLeavesEveryEntryUntouched() throws {
-        let root = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let resources = try makeModResources(in: root)
-        let runtime = root.appendingPathComponent("runtime")
-        let staged = try XCTUnwrap(MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime))
-        let entries = [runtime, staged, staged.appendingPathComponent(".claude-plugin"), staged.appendingPathComponent("hooks")]
-            + MyTermBrowserLauncher.claudeActivityModFiles.map { staged.appendingPathComponent($0) }
-        func changeTimes() -> [timespec] {
-            entries.map { url in
-                var info = stat()
-                XCTAssertEqual(lstat(url.path, &info), 0, url.path)
-                return info.st_ctimespec
-            }
-        }
-        let before = changeTimes()
-        // A change time has whole-second resolution on some volumes, so a chmod in the same
-        // second as the first staging could go unseen without this wait.
-        Thread.sleep(forTimeInterval: 1.1)
-        _ = try MyTermBrowserLauncher.stageClaudeActivityMod(resourceDirectory: resources, runtimeDirectory: runtime)
-        let after = changeTimes()
-        for (url, (old, new)) in zip(entries, zip(before, after)) {
-            XCTAssertTrue(old.tv_sec == new.tv_sec && old.tv_nsec == new.tv_nsec,
-                          "\(url.lastPathComponent) changed, so every Claude watching the mod reloads it")
-        }
     }
 
     func testStagingRefusesALinkedRuntimeDirectoryAndMakesItPrivate() throws {
@@ -851,13 +835,6 @@ final class MyTermBrowserRoutingTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
-    }
-
-    private func makeTemporaryDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appending(path: "MyTermBrowserRoutingTests-\(UUID().uuidString)", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
     }
 
     private func runLauncher(

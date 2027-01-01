@@ -109,17 +109,34 @@ final class AccountModel {
     /// Sessions this phone started since it opened. The server leaves them under this phone's
     /// control, so their first view must be able to type without asking for it.
     @ObservationIgnored private var launchedSessions: Set<UUID> = []
-    /// Sessions of tabs closed here that still have to be stopped. Saved, so that quitting before
-    /// the removal reaches the account does not leave a shell running that no tab shows.
+    /// What tabs closed here ran that still has to be stopped. Saved, so that quitting before the
+    /// removal reaches the account does not leave a shell or an agent running that no tab shows.
     struct PendingStop: Codable, Hashable {
         let serverID: String
-        let sessionID: UUID
+        /// A terminal's session, or nil for a conversation.
+        var sessionID: UUID?
+        var conversationID: String?
+
+        init?(_ tab: AccountLayout.Tab) {
+            serverID = tab.serverID
+            switch tab.kind {
+            case .terminal: sessionID = tab.sessionID?.accountUUID
+            case .conversation: conversationID = tab.conversation.flatMap { $0.id.isEmpty ? nil : $0.id }
+            default: break
+            }
+            if sessionID == nil, conversationID == nil { return nil }
+        }
+
+        func isShown(in tab: AccountLayout.Tab) -> Bool {
+            PendingStop(tab) == self
+        }
     }
 
     @ObservationIgnored private var pendingStops: [PendingStop] = []
     @ObservationIgnored private var editHolds = 0
     @ObservationIgnored private let pendingStopsFile: URL?
     @ObservationIgnored private var isStoppingSessions = false
+    @ObservationIgnored private var stopsAgain = false
     @ObservationIgnored private var clients: [String: (signingKey: String, client: AccountServerClient)] = [:]
     @ObservationIgnored private var watchers: [String: [Task<Void, Never>]] = [:]
     @ObservationIgnored private var storeTasks: [Task<Void, Never>] = []
@@ -437,10 +454,7 @@ final class AccountModel {
 
     /// Notes the sessions of tabs about to be closed, before the removal can be saved anywhere.
     func willClose(_ tabs: [AccountLayout.Tab]) {
-        let added = tabs.compactMap { tab -> PendingStop? in
-            guard tab.kind == .terminal, let sessionID = tab.sessionID?.accountUUID else { return nil }
-            return PendingStop(serverID: tab.serverID, sessionID: sessionID)
-        }.filter { !pendingStops.contains($0) }
+        let added = tabs.compactMap(PendingStop.init).filter { !pendingStops.contains($0) }
         guard !added.isEmpty else { return }
         pendingStops += added
         savePendingStops()
@@ -450,13 +464,29 @@ final class AccountModel {
     /// device that moved or renamed a tab meanwhile keeps it, and its session keeps running.
     func finishClosing(_ tabs: [AccountLayout.Tab]) async {
         willClose(tabs)
+        // One that names its conversation already is ended with the other stops, unless it is shown elsewhere.
+        for tab in tabs where tab.kind == .conversation && PendingStop(tab) == nil {
+            conversations[tab.serverID]?.tabClosed(tab.id.accountUUID)
+        }
         if await saveLayout() { await stopClosedSessions() }
     }
 
     private func stopClosedSessions() async {
-        guard !pendingStops.isEmpty, !isStoppingSessions else { return }
+        guard !pendingStops.isEmpty else { return }
+        // A server that answers while another's stop is awaited is looked at once that is done.
+        guard !isStoppingSessions else {
+            stopsAgain = true
+            return
+        }
         isStoppingSessions = true
         defer { isStoppingSessions = false }
+        repeat {
+            stopsAgain = false
+            await stopClosedSessionsOnce()
+        } while stopsAgain && !pendingStops.isEmpty
+    }
+
+    private func stopClosedSessionsOnce() async {
         if let store = live?.store {
             guard await !store.hasUnsentEdits else { return }
             if let current = await store.current { apply(layout: current) }
@@ -465,7 +495,7 @@ final class AccountModel {
             // Looked at again for each one: the layout can change while the one before was stopping.
             guard let layout else { return }
             let isUsed = layout.workspaces.flatMap(\.groups).flatMap(\.tabs)
-                .contains { $0.sessionID?.accountUUID == stop.sessionID }
+                .contains(where: stop.isShown(in:))
             if !isUsed {
                 guard await hasStoppedNow(stop) else { continue }
             }
@@ -476,14 +506,15 @@ final class AccountModel {
 
     /// Stops the session. True when the server did, or says it has already gone.
     private func hasStoppedNow(_ stop: PendingStop) async -> Bool {
-        guard let server = serving(stop.serverID) else { return false }
+        if let conversation = stop.conversationID { return await hasEnded(conversation, on: stop.serverID) }
+        guard let server = serving(stop.serverID), let sessionID = stop.sessionID else { return false }
         do {
-            try await server.stop(session: stop.sessionID)
+            try await server.stop(session: sessionID)
             return true
         } catch {
             do {
                 let running = try await server.sessions()
-                    .contains { $0.id.accountUUID == stop.sessionID && $0.running }
+                    .contains { $0.id.accountUUID == sessionID && $0.running }
                 if !running { return true }
                 errorMessage = "A closed tab's session on \(serverName(stop.serverID)) could not be stopped: "
                     + "\(error.localizedDescription) MyTerm will try again."
@@ -494,6 +525,25 @@ final class AccountModel {
             }
             return false
         }
+    }
+
+    /// Ends the conversation's agent. True when the server did, or has no such conversation.
+    private func hasEnded(_ conversation: String, on serverID: String) async -> Bool {
+        guard let session = conversationServer(serverID)?.session else { return false }
+        do {
+            try await session.end(conversation)
+            return true
+        } catch ConversationSessionError.server(.notFound, _) {
+            return true
+        } catch ConversationSessionError.server(_, let message) {
+            errorMessage = "A closed conversation's agent on \(serverName(serverID)) could not be stopped: "
+                + "\(message) MyTerm will try again."
+        } catch {
+            // The server cannot be asked. It is tried again when it is back.
+            await DiagnosticsLog.shared.record(category: "layout", "end waiting for server",
+                                               detail: error.localizedDescription)
+        }
+        return false
     }
 
     private func loadPendingStops() {
@@ -733,6 +783,10 @@ final class AccountModel {
 
     func adopt(_ server: CompanionConversationServer) {
         conversations[server.serverID] = server
+        server.onConnected = { [weak self] in
+            guard let self, status == .synced else { return }
+            Task { await self.stopClosedSessions() }
+        }
         server.conversationCreated = { [weak self] route, summary, _ in
             self?.bind(conversationID: summary.id, baseFolder: summary.baseFolder, to: route)
         }

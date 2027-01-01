@@ -138,7 +138,7 @@ beta_jobs = workflow('beta.yml').fetch('jobs')
 raise 'macOS beta still calls Companion' if beta_jobs.values.any? { |job| job['uses'] == './.github/workflows/companion.yml' }
 raise 'macOS publication depends on an unrelated job' unless beta_jobs.fetch('publish').fetch('needs').sort == %w[macos source]
 deploy = workflow('companion.yml').fetch('jobs').fetch('deploy-beta')
-raise 'TestFlight upload bypasses validation' unless deploy.fetch('needs').sort == %w[ios relay-browser relay-cloudflare remote-core services source]
+raise 'TestFlight upload bypasses validation' unless deploy.fetch('needs').sort == %w[ios relay-cloudflare remote-core services source]
 deploy_steps = deploy.fetch('steps')
 guard = deploy_steps.index { |step| step['id'] == 'current' }
 archive = deploy_steps.index { |step| step['name'] == 'Archive, validate, and upload' }

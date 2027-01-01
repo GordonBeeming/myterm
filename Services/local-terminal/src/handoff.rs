@@ -1880,6 +1880,7 @@ mod restart_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_frontend_started_owner_leaves_a_marker_and_both_halves_exit_for_a_restart() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");
@@ -1910,6 +1911,7 @@ mod restart_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_frontend_with_no_service_manager_exits_with_the_restart_code() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");
@@ -1924,6 +1926,7 @@ mod restart_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_frontend_that_connected_just_before_the_owner_withdrew_waits_for_it_to_leave() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");
@@ -1969,6 +1972,7 @@ mod restart_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_managed_owner_restarts_without_a_marker_and_its_frontend_does_not_restart_itself() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");
@@ -1994,7 +1998,7 @@ mod restart_tests {
     }
 
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn an_externally_supervised_frontend_starts_an_owner_only_for_a_requested_restart() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");
@@ -2088,6 +2092,7 @@ mod restart_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_replacement_owner_waits_for_the_previous_one_to_let_go_of_its_lock() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");
@@ -2123,6 +2128,7 @@ mod restart_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_frontend_that_may_start_owners_does_not_need_a_marker() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");

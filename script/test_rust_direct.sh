@@ -4,6 +4,8 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+# One build folder for every server test, as a second copy takes gigabytes.
+export CARGO_TARGET_DIR="$root/Services/terminal-state/target"
 fixture="$(mktemp -d /tmp/myterm-direct-tests.XXXXXXXX)"
 fixture_pid=''
 owner_pid=''
@@ -47,21 +49,21 @@ python3 -B Vendor/MyTermApproval/prepare.py --swift-host
 swift build --jobs 8 --build-tests
 test_bundle="$(swift build --show-bin-path)/MyTermPlatformTests.xctest"
 test_class=MyTermPlatformTests.DirectRustTerminalConnectionTests
+waiting_class=MyTermPlatformTests.DirectRustTerminalConnectionOfflineTests
 initial_tests=(
-    "$test_class/testAuthenticatedSwiftClientReattachesToSameRustPTYAfterStall"
+    "$waiting_class/testAuthenticatedSwiftClientReattachesToSameRustPTYAfterStall"
     "$test_class/testDirectEndpointRejectsConfigurationWritableByOtherUsers"
     "$test_class/testExplicitDirectConfigurationNeverFallsBackToLocal"
-    "$test_class/testFreshNativeViewImportsDirectCheckpointThenAppliesResizeAndLiveOutputInOrder"
+    "$waiting_class/testFreshNativeViewImportsDirectCheckpointThenAppliesResizeAndLiveOutputInOrder"
 )
 initial_selection="$(IFS=,; printf '%s' "${initial_tests[*]}")"
 python3 Services/terminal-state/dependencies/prepare.py
-cargo +1.99.1 test --locked --manifest-path Services/local-terminal/Cargo.toml \
-    --target-dir .build/direct-rust --no-run
+cargo +1.99.1 test --locked --manifest-path Services/local-terminal/Cargo.toml --no-run
 MYTERM_DIRECT_FIXTURE_DIR="$fixture" cargo +1.99.1 test --locked \
-    --manifest-path Services/local-terminal/Cargo.toml --target-dir .build/direct-rust \
+    --manifest-path Services/local-terminal/Cargo.toml \
     frontend::tests::direct_bridge_drains_accepted_input_when_tls_output_fails -- --exact --ignored
 MYTERM_DIRECT_FIXTURE_DIR="$fixture" cargo +1.99.1 test --locked \
-    --manifest-path Services/local-terminal/Cargo.toml --target-dir .build/direct-rust \
+    --manifest-path Services/local-terminal/Cargo.toml \
     tests::serves_swift_direct_integration_fixture -- --exact --ignored > "$fixture/rust.log" 2>&1 &
 cargo_pid="$!"
 await_fixture() {

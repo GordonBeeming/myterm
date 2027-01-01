@@ -120,10 +120,13 @@ extension SceneModel {
         }
     }
 
-    /// The titles of `tabs` whose sessions may still be running.
+    /// The titles of `tabs` whose shell may still be running, or whose agent may still be working.
     private func unstoppedTitles(_ tabs: [AccountLayout.Tab]) -> [String] {
         guard let account else { return [] }
         return tabs.filter { tab in
+            if let conversation = tab.conversation?.id, !conversation.isEmpty {
+                return account.conversationServer(tab.serverID)?.session?.isRunning(conversation) ?? true
+            }
             guard tab.kind == .terminal, let sessionID = tab.sessionID else { return false }
             return !account.hasStopped(sessionID: sessionID, on: tab.serverID)
         }.map { "\($0.customTitle ?? $0.title) on \(account.serverName($0.serverID))" }

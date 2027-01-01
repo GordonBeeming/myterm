@@ -141,13 +141,23 @@ extension AppModel {
         }
         guard store.viewRevision != before else { return }
         for tab in result.removed { releaseRuntimeObjects(in: tab) }
+        // A conversation another device started on this Mac's server has to be followed here too,
+        // or closing its tab could neither warn about it nor end it.
+        if conversations.session == nil, store.workspaces.lazy.flatMap(\.allTabs).contains(where: {
+            $0.conversationSession?.conversationID != nil && self.otherServerID($0.serverID) == nil
+        }) {
+            startConversationsIfNeeded()
+        }
         restoreRuntimeObjects(in: store.selectedWorkspace)
     }
 
     /// Closing a tab of another server ends its shell there, as closing one of this Mac's does.
     func closeRemoteTab(_ tab: Tab) {
         remotePanes.release(tab.id)
-        if let conversation = tab.conversationSession { releaseConversationPane(conversation.paneID) }
+        if let conversation = tab.conversationSession {
+            endConversation(ofClosed: tab)
+            releaseConversationPane(conversation.paneID)
+        }
         guard tab.terminalSession != nil, let serverID = tab.serverID,
               let session = tab.serverSessionID.flatMap({ UUID(uuidString: $0) }) else { return }
         Task { [weak self] in

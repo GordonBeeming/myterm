@@ -248,7 +248,7 @@ pub(super) fn runs(beside: &Path) -> io::Result<Vec<(String, u32, String)>> {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn idle_sessions_move_and_the_others_stay_until_they_are() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut prompt = Client::launch(&beside.path, PROMPT)?;
@@ -439,7 +439,7 @@ pub(super) fn rows_of(checkpoint: &[u8]) -> io::Result<Vec<Vec<(Vec<u8>, serde_j
 /// Five thousand lines come back as they were, also when the frontend dies once they are only in
 /// its file.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_long_screen_comes_back_row_by_row() -> io::Result<()> {
     const LINES: usize = 5000;
     for step in ["", "sent", "stopped", "adopted"] {
@@ -509,25 +509,26 @@ fn what_is_left(beside: &Beside, shell: u32, runs: &[(String, u32, String)]) -> 
 const STEPS: [&str; 6] = ["held", "begun", "sent", "stopped", "adopted", "screened"];
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_frontend_that_dies_in_a_move_leaves_one_session_and_one_agent() -> io::Result<()> {
     STEPS.iter().try_for_each(|step| crash(step, AlsoDies::Nobody))
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_earlier_owner_that_dies_with_it_does_not_lose_or_double_the_session() -> io::Result<()> {
     STEPS.iter().try_for_each(|step| crash(step, AlsoDies::OldOwner))
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_new_owner_that_dies_with_it_does_not_lose_or_double_the_session() -> io::Result<()> {
     STEPS.iter().try_for_each(|step| crash(step, AlsoDies::NewOwner))
 }
 
 /// Control that a mover was left with, when the owner only did the first half of its stop.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn control_that_a_dead_mover_held_is_given_back() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut agent = Client::launch(&beside.path, AGENT)?;
@@ -553,7 +554,7 @@ fn control_that_a_dead_mover_held_is_given_back() -> io::Result<()> {
 
 /// Nobody has control when the move begins, and then a phone asks for it with what it last knew.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_client_that_takes_control_during_a_move_gets_it() -> io::Result<()> {
     for step in ["wait:held", "wait:begun"] {
         let mut beside = Beside::earlier()?;
@@ -586,6 +587,7 @@ fn a_client_that_takes_control_during_a_move_gets_it() -> io::Result<()> {
 /// The same once the session has been told to stop. Nothing is answered, and the connection ends
 /// without a reason, which a client takes for keys that may not have arrived.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_client_that_takes_control_too_late_is_not_told_it_has_it() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut prompt = Client::launch(&beside.path, PROMPT)?;
@@ -619,7 +621,7 @@ fn a_client_that_takes_control_too_late_is_not_told_it_has_it() -> io::Result<()
 
 /// Nobody touches anything after the update, and the sessions go all the same.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn sessions_that_were_idle_before_the_update_move_untouched() -> io::Result<()> {
     let mut beside = Beside::telling_lines()?;
     let mut prompt = Client::launch(&beside.path, PROMPT)?;
@@ -649,6 +651,7 @@ fn sessions_that_were_idle_before_the_update_move_untouched() -> io::Result<()> 
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn sessions_a_phone_started_move_and_their_agents_come_back() -> io::Result<()> {
     let mut beside = Beside::telling_lines()?;
     let mut prompt = Client::launch_as(&beside.path, PROMPT, false)?;
@@ -766,7 +769,7 @@ fn held(status: &serde_json::Value) -> Vec<(serde_json::Value, serde_json::Value
 
 /// A server with sessions in two owners is one server to whoever restarts it.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restart_waits_for_the_agents_of_every_owner() -> io::Result<()> {
     let name = crate::server::session_text;
     let mut two = TwoOwners::start()?;
@@ -791,7 +794,7 @@ fn a_restart_waits_for_the_agents_of_every_owner() -> io::Result<()> {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restart_that_is_called_off_is_for_no_owner() -> io::Result<()> {
     let mut two = TwoOwners::start()?;
     assert_eq!(restart(&two.beside, "whenIdle")?["state"], "waiting");
@@ -809,6 +812,7 @@ fn a_restart_that_is_called_off_is_for_no_owner() -> io::Result<()> {
 
 /// A restart that does not wait ends the sessions of every owner, and brings them back in one.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restart_now_brings_every_session_back_in_one_owner() -> io::Result<()> {
     let two = TwoOwners::start()?;
     restart(&two.beside, "now")?;
@@ -817,7 +821,7 @@ fn a_restart_now_brings_every_session_back_in_one_owner() -> io::Result<()> {
 
 /// What the shell runs in its own process has no process of its own to be seen by.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_loop_of_the_shell_itself_is_never_ended() -> io::Result<()> {
     for earlier in [true, false] {
         let mut beside = if earlier { Beside::earlier()? } else { Beside::telling_lines()? };
@@ -845,7 +849,7 @@ fn a_loop_of_the_shell_itself_is_never_ended() -> io::Result<()> {
 /// A loop that reads single keys without showing them has its terminal as a prompt has it. The
 /// server still does not take it for one by itself.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_loop_that_looks_like_a_prompt_does_not_move_by_itself() -> io::Result<()> {
     for earlier in [true, false] {
         let mut beside = if earlier { Beside::earlier()? } else { Beside::telling_lines()? };
@@ -875,6 +879,7 @@ fn a_loop_that_looks_like_a_prompt_does_not_move_by_itself() -> io::Result<()> {
 
 /// What fish reads with its own `read` looks the same, and fish never says when it is at a prompt.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_loop_that_fish_reads_itself_does_not_move_by_itself() -> io::Result<()> {
     let installed = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"];
     let Some(fish) = installed.into_iter().find(|fish| Path::new(fish).exists()) else {
@@ -902,6 +907,7 @@ fn a_loop_that_fish_reads_itself_does_not_move_by_itself() -> io::Result<()> {
 
 /// The owner's file is replaced where it is, and the first frontend after that starts no owner.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_owner_whose_file_was_replaced_is_not_taken_for_this_build() -> io::Result<()> {
     let mut beside = Beside::telling_lines()?;
     let mut client = Client::launch(&beside.path, PROMPT)?;
@@ -933,7 +939,7 @@ fn an_owner_whose_file_was_replaced_is_not_taken_for_this_build() -> io::Result<
 
 /// Text typed while something runs that does not read it is in the line of the next prompt.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_line_typed_ahead_of_its_prompt_is_kept() -> io::Result<()> {
     for earlier in [true, false] {
         let mut beside = if earlier { Beside::earlier()? } else { Beside::telling_lines()? };
@@ -954,7 +960,7 @@ fn a_line_typed_ahead_of_its_prompt_is_kept() -> io::Result<()> {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_prompt_that_an_interrupt_led_to_moves() -> io::Result<()> {
     for earlier in [true, false] {
         let mut beside = if earlier { Beside::earlier()? } else { Beside::telling_lines()? };
@@ -973,7 +979,7 @@ fn a_prompt_that_an_interrupt_led_to_moves() -> io::Result<()> {
 
 /// What was started to outlive its terminal goes on when the owner of that terminal dies.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_program_that_outlives_its_owner_is_left_alone() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut agent = Client::launch(&beside.path, AGENT)?;
@@ -1011,6 +1017,7 @@ fn a_program_that_outlives_its_owner_is_left_alone() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_person_can_have_sessions_moved_without_waiting() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut draft = Client::launch(&beside.path, PROMPT)?;
@@ -1063,7 +1070,7 @@ fn a_person_can_have_sessions_moved_without_waiting() -> io::Result<()> {
 /// Keys sent at every moment of a move. The session stays, or the key was sent to a client whose
 /// connection ended without a word, which is how it learns that the key may not have arrived.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_key_sent_during_a_move_keeps_the_session_where_it_is() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut prompt = Client::launch(&beside.path, PROMPT)?;
@@ -1092,7 +1099,7 @@ fn a_key_sent_during_a_move_keeps_the_session_where_it_is() -> io::Result<()> {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_supervised_owner_is_asked_to_leave_once_its_sessions_have_moved() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut prompt = Client::launch(&beside.path, PROMPT)?;
@@ -1127,7 +1134,7 @@ fn a_supervised_owner_is_asked_to_leave_once_its_sessions_have_moved() -> io::Re
 /// The supervisor starts its owner again, as after a restart of the Mac, where nothing else of
 /// the server is left.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn after_a_restart_of_the_mac_one_owner_has_every_saved_session() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut server = Client::launch(&beside.path, SERVER)?;
@@ -1192,7 +1199,7 @@ fn stays_when(act: impl FnOnce(&mut Client, &Path) -> io::Result<()>) -> io::Res
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_session_that_prints_or_is_resized_during_a_move_stays() -> io::Result<()> {
     stays_when(|client, _| {
         let terminal = std::process::Command::new("/bin/ps")
@@ -1246,7 +1253,7 @@ fn came_back_once(beside: &Beside) -> io::Result<()> {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_that_outlives_its_owner_is_ended_before_it_is_started_again() -> io::Result<()> {
     // Without an earlier owner it comes back with the one in its place, and beside one it is
     // handed on.
@@ -1277,7 +1284,7 @@ fn an_agent_that_outlives_its_owner_is_ended_before_it_is_started_again() -> io:
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_that_outlives_an_earlier_owner_is_ended_before_it_is_started_again() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     with_a_stubborn_agent(&beside.path)?;

@@ -334,7 +334,7 @@ mod tests {
     }
 
     fn pressed(ago: Duration, key: Key) -> Typed {
-        let at = Instant::now().checked_sub(ago);
+        let at = Instant::now().checked_sub(ago); // not-a-wait: a time in the past, made up by hand
         Typed { any: at, key: at.map(|at| (at, key)), last: None }
     }
 

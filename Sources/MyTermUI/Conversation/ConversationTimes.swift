@@ -16,21 +16,48 @@ enum ConversationTimes {
     }
 }
 
+/// Where a row's time goes. An entry made of several rows says its time once, on the first.
+enum ConversationTimePlace: Equatable {
+    /// The time is as tall as it needs to be.
+    case own
+    /// The time hangs down beside the rows that follow, without making this one taller.
+    case over
+    /// Only the room for it.
+    case none
+
+    static func of(_ row: ConversationTranscriptRow) -> ConversationTimePlace {
+        if !row.startsEntry { return .none }
+        return row.endsEntry ? .own : .over
+    }
+}
+
 struct ConversationTimedRow<Content: View>: View {
     let time: Date?
     let showsTime: Bool
+    var place = ConversationTimePlace.own
     @ViewBuilder let content: Content
     @ScaledMetric(relativeTo: .body) private var width: CGFloat = 58
 
     var body: some View {
         HStack(alignment: .top, spacing: showsTime ? Theme.Spacing.md : 0) {
             if showsTime {
-                label
-                    .frame(width: width, alignment: .leading)
-                    .padding(.top, Theme.Spacing.sm)
+                column
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
             content.frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder private var column: some View {
+        if place == .none {
+            Color.clear.frame(width: width, height: 0)
+        } else {
+            label
+                .frame(width: width, alignment: .leading)
+                .padding(.top, Theme.Spacing.sm)
+                // Its own height, whatever the row's, or it would shrink to fit.
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(height: place == .over ? 0 : nil, alignment: .top)
         }
     }
 

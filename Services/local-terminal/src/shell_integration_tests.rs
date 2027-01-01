@@ -43,6 +43,7 @@ fn phone(owner: &Owner, settings: serde_json::Value) -> io::Result<UnixStream> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_terminal_from_a_phone_reports_its_empty_prompt_and_reads_every_startup_file_once() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let home = home(&directory, "")?;
@@ -61,6 +62,7 @@ fn a_terminal_from_a_phone_reports_its_empty_prompt_and_reads_every_startup_file
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_persons_own_zdotdir_still_takes_effect() -> io::Result<()> {
     // Named by the client's environment, and by the person's own .zshenv.
     for by_environment in [true, false] {
@@ -109,16 +111,19 @@ fn resumes_after_a_restart(shell: &str) -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_in_zsh_resumes_after_a_server_restart() -> io::Result<()> {
     resumes_after_a_restart("/bin/zsh")
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_in_bash_resumes_after_a_server_restart() -> io::Result<()> {
     resumes_after_a_restart("/bin/bash")
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_in_fish_resumes_after_a_server_restart() -> io::Result<()> {
     let installed = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"]
         .into_iter()
@@ -133,6 +138,7 @@ fn an_agent_in_fish_resumes_after_a_server_restart() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_shell_starts_without_the_integration_when_its_files_cannot_be_written() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let home = home(&directory, "")?;
@@ -148,6 +154,7 @@ fn a_shell_starts_without_the_integration_when_its_files_cannot_be_written() -> 
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn files_that_went_missing_are_put_back_for_the_next_shell() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let home = home(&directory, "")?;
@@ -161,6 +168,7 @@ fn files_that_went_missing_are_put_back_for_the_next_shell() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_terminal_of_the_app_keeps_what_the_app_gave_it() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let home = home(&directory, "own")?;

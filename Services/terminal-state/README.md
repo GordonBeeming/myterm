@@ -14,7 +14,7 @@ bash Services/terminal-state/check.sh
 
 The command prepares and verifies the pinned source archives, runs the Rust engine and local daemon tests, then passes the PTY test's snapshot and live bytes into an unwindowed native SwiftTerm view. It checks the default 5,000 history lines at 160 columns, a larger history cut, and a Kitty image over 256 KiB. The PTY fixtures supply a test authenticator to the production socket code. Production peer-signing checks still run in the packaged daemon.
 
-CI runs `check.sh server` (the Rust tests) and `check.sh app` (the Swift tests that read what Rust wrote) as separate jobs. Neither includes the server tests that mostly wait. Run those with `bash script/test_server_slow.sh`.
+CI runs `check.sh server` (the Rust tests) and `check.sh app` (the Swift tests that read what Rust wrote) as separate jobs. Neither includes a test that waits. Those run with `bash script/test_offline.sh sessions`. "Test packs" in [AGENTS.md](../../AGENTS.md) says when.
 
 ## Dependencies and upkeep
 

@@ -7,6 +7,8 @@ repository=$(cd "$(dirname "$0")/.." && pwd)
 while IFS= read -r name; do unset "$name"; done < <(env | sed -n 's/^\(MYTERM[A-Z0-9_]*\)=.*/\1/p')
 if ! command -v node >/dev/null 2>&1 && command -v fnm >/dev/null 2>&1; then eval "$(fnm env)"; fi
 command -v node >/dev/null 2>&1 || { echo "node is required" >&2; exit 1; }
+# One build folder for every server test, as a second copy takes gigabytes.
+export CARGO_TARGET_DIR="$repository/Services/terminal-state/target"
 # Full debug information and incremental state are what fill the disk.
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 
@@ -83,8 +85,7 @@ build_old() {
     printf '\n#[cfg(test)]\n#[test]\n#[ignore = "run by the account end-to-end test"]\n%s\n' "$2" \
         >>"$source/Services/local-terminal/src/main.rs"
     (cd "$source/Services/local-terminal" &&
-        CARGO_TARGET_DIR="$repository/Services/local-terminal/target" \
-            cargo +1.99.1 test --no-run --bin myterm-server --message-format=json-render-diagnostics) \
+        cargo +1.99.1 test --no-run --bin myterm-server --message-format=json-render-diagnostics) \
         >"$source/build.jsonl"
     program=$(sed -n 's/.*"executable":"\([^"]*myterm_server-[^"]*\)".*/\1/p' "$source/build.jsonl" | tail -1)
     [[ -x "$program" ]] || { echo "The $1 program did not build" >&2; exit 1; }
@@ -230,7 +231,7 @@ MYTERM_E2E_ROOT="$run" \
 MYTERM_E2E_OLD_OWNER="$old_owner" \
 MYTERM_E2E_OLD_HOST="$old_host" \
 MYTERM_E2E_IDENTITY="$identity" \
-MYTERM_E2E_SERVER="${E2E_SERVER:-$repository/Services/local-terminal/target/debug/myterm-server}" \
+MYTERM_E2E_SERVER="${E2E_SERVER:-$CARGO_TARGET_DIR/debug/myterm-server}" \
     perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 660 \
     node "$repository/Packages/MyTermRemote/Tests/EndToEnd/harness.mjs" || status=$?
 check_run || status=1

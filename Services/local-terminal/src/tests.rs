@@ -133,6 +133,7 @@ fn receive_output(socket: &mut UnixStream, expected: &str) -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn starts_a_real_shell_and_receives_output_over_the_socket() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut client = server.connect()?;
@@ -157,6 +158,7 @@ fn starts_a_real_shell_and_receives_output_over_the_socket() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn reattaches_to_the_same_shell_after_a_client_disconnects() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut first = server.connect()?;
@@ -220,6 +222,7 @@ fn reattaches_to_the_same_shell_after_a_client_disconnects() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_unexpected_same_uid_client_cannot_start_a_shell() -> io::Result<()> {
     let server = TestServer::with_authentication(|socket| {
         crate::authentication::ClientAuthentication::for_team("TESTTEAM01")?.authenticate(socket)
@@ -239,6 +242,7 @@ fn an_unexpected_same_uid_client_cannot_start_a_shell() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn reclaims_a_stale_socket_but_preserves_a_live_socket_and_other_files() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -265,6 +269,7 @@ fn reclaims_a_stale_socket_but_preserves_a_live_socket_and_other_files() -> io::
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn preserves_an_external_live_listener_even_with_a_full_accept_queue() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -296,6 +301,7 @@ fn preserves_an_external_live_listener_even_with_a_full_accept_queue() -> io::Re
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn opted_in_viewer_can_distinguish_backlog_from_the_end_of_the_shell() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut controller = server.connect()?;
@@ -403,6 +409,7 @@ fn opted_in_viewer_can_distinguish_backlog_from_the_end_of_the_shell() -> io::Re
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn slow_client_receives_large_output_in_order_before_shell_exit() -> io::Result<()> {
     const EXPECTED: usize = 2 * 1024 * 1024;
     let server = TestServer::new()?;
@@ -445,6 +452,7 @@ fn slow_client_receives_large_output_in_order_before_shell_exit() -> io::Result<
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn socket_input_waits_for_the_pty_without_dropping_bytes() -> io::Result<()> {
     const EXPECTED: usize = 512 * 1024;
     let server = TestServer::new()?;
@@ -469,6 +477,7 @@ fn socket_input_waits_for_the_pty_without_dropping_bytes() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_abrupt_detach_drains_blocked_output_and_preserves_both_processes() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut client = server.connect()?;
@@ -519,6 +528,7 @@ fn an_abrupt_detach_drains_blocked_output_and_preserves_both_processes() -> io::
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn shutting_down_the_server_reaps_its_owned_shell() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut client = server.connect()?;
@@ -539,6 +549,7 @@ fn shutting_down_the_server_reaps_its_owned_shell() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_abrupt_detach_is_seen_while_terminal_input_is_backpressured() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut client = server.connect()?;
@@ -573,6 +584,7 @@ fn an_abrupt_detach_is_seen_while_terminal_input_is_backpressured() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn independent_configured_ptys_reattach_and_stop_without_affecting_each_other() -> io::Result<()> {
     let server = TestServer::new()?;
     let directory = TestDirectory::new()?;
@@ -692,6 +704,7 @@ fn control(owner: [u8; 16], revision: u64, connected: bool) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn viewer_requires_explicit_current_revision_to_control_and_resize() -> io::Result<()> {
     let server = TestServer::new()?;
     let session = [35; 16];
@@ -785,6 +798,7 @@ fn receive_checkpoint_with_control(
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn real_pty_checkpoint_preserves_the_shell_and_the_server_alone_replies() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut first = server.connect()?;
@@ -876,6 +890,7 @@ fn real_pty_checkpoint_preserves_the_shell_and_the_server_alone_replies() -> io:
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn checkpoint_attachment_fences_input_until_import_acknowledgement() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut client = server.connect()?;
@@ -900,6 +915,7 @@ fn checkpoint_attachment_fences_input_until_import_acknowledgement() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn viewer_receives_controller_resize_after_snapshot_while_import_pending() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut owner = server.connect()?;
@@ -945,6 +961,7 @@ fn viewer_receives_controller_resize_after_snapshot_while_import_pending() -> io
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn separate_authenticated_stop_reaches_a_shell_with_backpressured_input() -> io::Result<()> {
     let server = TestServer::new()?;
     let session = [39; 16];
@@ -1025,6 +1042,7 @@ fn separate_authenticated_stop_reaches_a_shell_with_backpressured_input() -> io:
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn explicit_environment_clears_daemon_variables_and_preserves_terminal_defaults() -> io::Result<()>
 {
     let server = TestServer::new()?;
@@ -1066,6 +1084,7 @@ fn explicit_environment_clears_daemon_variables_and_preserves_terminal_defaults(
 
 #[cfg(target_os = "macos")]
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn fast_shell_preserves_pty_output_until_the_owner_reads() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let wrote = directory.0.join("wrote");
@@ -1112,6 +1131,7 @@ fn fast_shell_preserves_pty_output_until_the_owner_reads() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_shell_gets_the_file_limit_the_server_started_with() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let reported = directory.0.join("limit");
@@ -1138,6 +1158,7 @@ fn a_shell_gets_the_file_limit_the_server_started_with() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn resize_burst_preserves_the_controller_when_output_queue_is_full() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut client = server.connect()?;
@@ -1193,6 +1214,7 @@ fn resize_burst_preserves_the_controller_when_output_queue_is_full() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn unread_query_flood_preserves_the_pty_process_and_server() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut owner = server.connect()?;
@@ -1244,6 +1266,7 @@ fn collect_live_body(socket: &mut UnixStream, marker: &[u8], limit: usize) -> io
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn checkpoint_controller_throttles_output_during_import_without_stalling_other_sessions(
 ) -> io::Result<()> {
     let server = TestServer::new()?;
@@ -1302,6 +1325,7 @@ fn reply_budget_keeps_complete_replies_and_recovers_after_multipart_overflow() -
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn out_of_band_stop_remains_available_during_checkpoint_output_backpressure() -> io::Result<()> {
     let server = TestServer::new()?;
     let mut owner = server.connect()?;
@@ -1339,6 +1363,7 @@ fn out_of_band_stop_remains_available_during_checkpoint_output_backpressure() ->
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn replacement_preserves_two_live_sessions_and_bounded_checkpoints() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -1473,6 +1498,7 @@ fn replacement_preserves_two_live_sessions_and_bounded_checkpoints() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn graceful_replacement_keeps_partial_terminal_input_on_the_same_shell() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -1625,6 +1651,7 @@ fn assert_checkpoint_history(checkpoint: &[u8], label: &str) -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn candidate_authenticates_live_owner_without_replacing_the_active_lease() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("terminal.sock");
@@ -1670,6 +1697,7 @@ fn decode_checkpoint_line(mut packed: &[u8]) -> io::Result<String> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn public_and_owner_sockets_reject_untrusted_processes_and_other_instances() -> io::Result<()> {
     let home = TestDirectory::new()?;
     let other = TestDirectory::new()?;
@@ -1714,6 +1742,7 @@ fn public_and_owner_sockets_reject_untrusted_processes_and_other_instances() -> 
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_stalled_reader_is_disconnected_when_its_attachment_is_replaced() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -1763,6 +1792,7 @@ fn a_stalled_reader_is_disconnected_when_its_attachment_is_replaced() -> io::Res
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn closing_a_client_drains_its_last_terminal_input() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -1799,6 +1829,7 @@ fn closing_a_client_drains_its_last_terminal_input() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn only_an_idle_detached_owner_retires() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -2068,6 +2099,7 @@ fn handoff_process_fixture() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn replacement_waits_for_checkpoint_ack_before_displacing_the_controller() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -2152,6 +2184,7 @@ fn replacement_waits_for_checkpoint_ack_before_displacing_the_controller() -> io
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_stalled_replacement_cannot_throttle_the_live_controller() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -2202,6 +2235,7 @@ fn a_stalled_replacement_cannot_throttle_the_live_controller() -> io::Result<()>
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn replacement_replays_ordered_output_to_the_same_controller() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -2376,6 +2410,7 @@ fn replacement_replays_ordered_output_to_the_same_controller() -> io::Result<()>
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn replay_window_exhaustion_is_explicit_and_does_not_restart_the_shell() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("socket");
@@ -2609,6 +2644,7 @@ fn refused(result: io::Result<()>, reason: &str) {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn only_this_instances_owner_can_be_retired() -> io::Result<()> {
     use crate::retire::retire;
     let namespace = TestDirectory::new()?;
@@ -2679,6 +2715,7 @@ fn wait_for_owner_lock(path: &std::path::Path) -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn every_name_an_owner_has_had_is_accepted() -> io::Result<()> {
     use crate::retire::retire;
     let namespace = TestDirectory::new()?;
@@ -2696,6 +2733,7 @@ fn every_name_an_owner_has_had_is_accepted() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_retirement_of_an_owner_that_left_after_the_marker_succeeds_and_keeps_it() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -2803,7 +2841,7 @@ fn process_is_running(pid: u32) -> bool {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_owner_whose_folder_was_emptied_is_not_joined_by_a_second_one() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -2869,6 +2907,7 @@ fn wait_for_replacement(directory: &std::path::Path) -> io::Result<u32> {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_boot_with_no_owner_process_starts_one() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");
@@ -2881,6 +2920,7 @@ fn a_boot_with_no_owner_process_starts_one() -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_owner_retired_from_outside_is_replaced_by_the_frontend_that_outlives_it() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");

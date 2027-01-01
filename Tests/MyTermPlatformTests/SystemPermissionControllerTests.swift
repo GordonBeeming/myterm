@@ -93,23 +93,6 @@ final class SystemPermissionControllerTests: XCTestCase {
         XCTAssertEqual(controller.status(of: .downloadsFolder), .denied)
     }
 
-    func testRefreshThatReadBeforeARequestDoesNotOverwriteItsAnswer() async {
-        let provider = FakePermissionProvider()
-        provider.requestResults[.microphone] = .granted
-        let controller = SystemPermissionController(provider: provider)
-        await controller.refresh()
-
-        provider.holdStatusRead(of: .microphone)
-        let staleRefresh = Task { await controller.refresh() }
-        while !provider.isHoldingStatusRead { await Task.yield() }
-
-        await controller.request(.microphone)
-        provider.releaseStatusRead(returning: .notDetermined)
-        await staleRefresh.value
-
-        XCTAssertEqual(controller.status(of: .microphone), .granted)
-    }
-
     func testRequestIsIgnoredOnceMacOSHasAnswered() async {
         let provider = FakePermissionProvider()
         provider.currentStatuses[.camera] = .denied
@@ -143,7 +126,7 @@ final class LocalNetworkProbeEventTests: XCTestCase {
 }
 
 @MainActor
-private final class FakePermissionProvider: SystemPermissionProviding {
+final class FakePermissionProvider: SystemPermissionProviding {
     var currentStatuses: [SystemPermission: SystemPermissionStatus] = [:]
     var requestResults: [SystemPermission: SystemPermissionStatus] = [:]
     private(set) var checked: [SystemPermission] = []

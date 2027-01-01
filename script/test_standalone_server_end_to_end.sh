@@ -12,6 +12,8 @@ repository=$(cd "$(dirname "$0")/.." && pwd)
 while IFS= read -r name; do unset "$name"; done < <(env | sed -n 's/^\(MYTERM[A-Z0-9_]*\)=.*/\1/p')
 if ! command -v node >/dev/null 2>&1 && command -v fnm >/dev/null 2>&1; then eval "$(fnm env)"; fi
 command -v node >/dev/null 2>&1 || { echo "node is required" >&2; exit 1; }
+# One build folder for every server test, as a second copy takes gigabytes.
+export CARGO_TARGET_DIR="$repository/Services/terminal-state/target"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 source "$repository/script/select_signing_identity.sh"
 identity=$(myterm_select_signing_identity 0)
@@ -81,7 +83,7 @@ trap cleanup EXIT
 app="$run/myterm.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$run/home" "$run/jobs"
 chmod 700 "$run" "$run/home" "$run/jobs"
-cp "$repository/Services/local-terminal/target/debug/myterm-server" "$app/Contents/MacOS/myterm-server"
+cp "$CARGO_TARGET_DIR/debug/myterm-server" "$app/Contents/MacOS/myterm-server"
 cp "$build/debug/MyTermServerManager" "$app/Contents/MacOS/MyTermServerManager"
 sign() {
     codesign --force --sign "$identity" --options runtime --identifier "$2" "$1"

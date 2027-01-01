@@ -10,7 +10,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
     private let pageSize: Int
     private var log: [ConversationSequencedEvent]
     private var details: [String: ConversationItemDetailResult]
-    private var features = [ConversationFeature.catalogue, ConversationFeature.images, ConversationFeature.promptGroups,
+    private var features = [ConversationFeature.catalogue, ConversationFeature.end, ConversationFeature.images,
+                            ConversationFeature.promptGroups,
                             ConversationFeature.steer, ConversationFeature.stopBackground]
     private var catalogue = ScriptedConversationTransport.sampleCatalogue
     private var routeFeatures: [String]?

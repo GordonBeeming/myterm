@@ -2,19 +2,13 @@ import Darwin
 import Foundation
 import MyTermCore
 import XCTest
-
 @testable import MyTerm
 
-/// The shell the hook actually runs, fed the JSON the agent actually sends it.
-///
-/// The hook finds the pane's TTY by asking `ps` for its parent's terminal, so a `ps` of this
-/// test's own is put first on the PATH and answers with a path into a scratch directory. The
-/// hook's own `/dev/` prefixing then resolves it back out of `/dev`, and whatever the hook
-/// writes to "the TTY" lands in a file the test can read.
+/// What `AgentHookCommandTests` and `AgentHookCommandOfflineTests` share.
 @MainActor
-final class AgentHookCommandTests: XCTestCase {
-    private var directory: URL!
-    private var output: URL!
+class AgentHookCommandTestCase: XCTestCase {
+    var directory: URL!
+    var output: URL!
 
     override func setUp() async throws {
         directory = FileManager.default.temporaryDirectory
@@ -30,7 +24,7 @@ final class AgentHookCommandTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    private func configureProcessAncestors(_ ancestors: [(tty: String, command: String)], ownerCommand: String = "/usr/local/bin/claude", ownerTTY: String = "ttys999", reportedTTY: String? = nil) throws {
+    func configureProcessAncestors(_ ancestors: [(tty: String, command: String)], ownerCommand: String = "/usr/local/bin/claude", ownerTTY: String = "ttys999", reportedTTY: String? = nil) throws {
         let relative = "../" + output.path.drop(while: { $0 == "/" })
         var cases = ancestors.enumerated().map { index, ancestor in
             let parent = index + 1 < ancestors.count ? 4201 + index : 1
@@ -49,7 +43,7 @@ final class AgentHookCommandTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ps.path)
     }
 
-    private func run(
+    func run(
         _ activity: AgentActivity = .finished,
         agent: String = "claude",
         stdin: String,
@@ -88,7 +82,16 @@ final class AgentHookCommandTests: XCTestCase {
         }
         return (try? String(contentsOf: output, encoding: .utf8)) ?? ""
     }
+}
 
+/// The shell the hook actually runs, fed the JSON the agent actually sends it.
+///
+/// The hook finds the pane's TTY by asking `ps` for its parent's terminal, so a `ps` of this
+/// test's own is put first on the PATH and answers with a path into a scratch directory. The
+/// hook's own `/dev/` prefixing then resolves it back out of `/dev`, and whatever the hook
+/// writes to "the TTY" lands in a file the test can read.
+@MainActor
+final class AgentHookCommandTests: AgentHookCommandTestCase {
     private func report(in written: String) -> AgentActivityReport? {
         guard let start = written.range(of: "\u{1B}]7337;"),
               let end = written.range(of: "\u{1B}\\", range: start.upperBound..<written.endIndex) else {
@@ -218,26 +221,6 @@ final class AgentHookCommandTests: XCTestCase {
         XCTAssertEqual(report(in: try run(agent: "codex", stdin: #"{"session_id":"abc"}"#))?.codexLauncher, .statusline)
         try configureProcessAncestors([], ownerCommand: "/Users/a/src/codex-statusline/node_modules/.bin/codex")
         XCTAssertEqual(report(in: try run(agent: "codex", stdin: #"{"session_id":"abc"}"#))?.codexLauncher, .standard)
-    }
-
-    /// macOS lets nobody finish opening a terminal that a process still has and no server serves.
-    func testATerminalWhoseServerHasGoneDoesNotHoldTheAgentUp() throws {
-        var server: Int32 = -1
-        var terminal: Int32 = -1
-        XCTAssertEqual(openpty(&server, &terminal, nil, nil, nil), 0)
-        let name = String(cString: ttyname(terminal))
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        shell.arguments = ["60"]
-        shell.standardInput = FileHandle(fileDescriptor: terminal)
-        try shell.run()
-        defer { shell.terminate() }
-        close(terminal)
-        close(server)
-        try configureProcessAncestors([], reportedTTY: String(name.dropFirst("/dev/".count)))
-        let began = Date()
-        XCTAssertEqual(try run(stdin: #"{"session_id":"abc"}"#), "")
-        XCTAssertLessThan(Date().timeIntervalSince(began), 20)
     }
 
     func testTheHookIsSilentOutsideMyTerm() throws {

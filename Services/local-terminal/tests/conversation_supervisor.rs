@@ -133,6 +133,7 @@ impl Drop for Fixture {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn starts_nothing_until_the_marker_appears_and_then_starts_one_host() {
     let fixture = Fixture::new();
     let mut supervisor = fixture.supervise(r#"printf '%s\n' "$@" > "$0.args"; exec /bin/sleep 60"#);
@@ -205,6 +206,7 @@ fn conversations_are_kept_beside_the_socket_without_a_durable_directory() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_marker_present_at_start_up_starts_the_host_on_the_first_look() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -262,6 +264,7 @@ fn earlier_host(fixture: &Fixture) -> Child {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_live_host_is_reused_and_replaced_only_after_it_ends() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -283,6 +286,7 @@ fn a_live_host_is_reused_and_replaced_only_after_it_ends() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_reused_host_can_leave_once_nothing_needs_it() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -310,6 +314,7 @@ fn a_reused_host_can_leave_once_nothing_needs_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_build_is_recorded_for_a_started_host_and_again_by_the_next_frontend() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let fixture = Fixture::new();
@@ -371,6 +376,7 @@ fn the_build_is_recorded_for_a_started_host_and_again_by_the_next_frontend() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_host_of_another_build_makes_room_and_keeps_running() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -403,6 +409,7 @@ fn a_host_of_another_build_makes_room_and_keeps_running() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn what_a_host_announces_is_what_the_supervisor_looks_for() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -416,6 +423,7 @@ fn what_a_host_announces_is_what_the_supervisor_looks_for() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_build_that_cannot_be_recorded_does_not_stop_the_host() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -426,6 +434,7 @@ fn a_build_that_cannot_be_recorded_does_not_stop_the_host() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_crashing_host_is_restarted_with_doubling_waits_up_to_thirty_seconds() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -453,6 +462,7 @@ fn a_crashing_host_is_restarted_with_doubling_waits_up_to_thirty_seconds() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_host_that_ran_for_a_minute_is_restarted_without_the_earlier_waits() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -493,7 +503,7 @@ fn a_host_that_cannot_be_started_is_tried_again_later() {
         starts.fetch_add(1, Ordering::SeqCst);
         Err(io::ErrorKind::NotFound.into())
     });
-    let start = Instant::now();
+    let start = Instant::now(); // not-a-wait: the test moves this clock by hand
     for second in 0..=7 {
         supervisor.tick(start + SECOND * second);
     }
@@ -502,6 +512,7 @@ fn a_host_that_cannot_be_started_is_tried_again_later() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn removing_the_marker_leaves_a_running_host_alone_and_starts_no_other() {
     let fixture = Fixture::new();
     fixture.enable();
@@ -523,6 +534,7 @@ fn removing_the_marker_leaves_a_running_host_alone_and_starts_no_other() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_host_outlives_the_frontend_and_the_next_one_finds_it() {
     let fixture = Fixture::new();
     fixture.enable();

@@ -99,6 +99,10 @@ pub enum Command {
     Archive {
         reply: Reply,
     },
+    /// Stops everything of the conversation, which stays as it is for the next message.
+    End {
+        reply: Reply,
+    },
     /// Asks the running agent what can be typed at it.
     Catalogue {
         refresh: bool,
@@ -134,6 +138,7 @@ impl Command {
             | Self::Interrupt { reply, .. }
             | Self::Set { reply, .. }
             | Self::Archive { reply }
+            | Self::End { reply }
             | Self::Release { reply, .. } => reply,
             // Dropping the sender of a catalogue says that there is none.
             Self::Catalogue { .. }
@@ -254,6 +259,10 @@ pub struct Running {
     would_not_start: Option<String>,
     /// The process recorded for the agent.
     process: Option<Started>,
+    /// The conversation is being ended, so a stop asked of its turn outlasts that turn.
+    ending: bool,
+    /// Commands of an agent that has ended which may still run, for the next try to end.
+    left: processes::Commands,
     /// Resuming was given up on, and nobody has said anything since.
     given_up: bool,
     /// The resume that is due is waiting for disk space.
@@ -283,6 +292,8 @@ impl Running {
             prompts: Vec::new(),
             background: Vec::new(),
             outliving: Vec::new(),
+            ending: false,
+            left: processes::Commands::new(),
             review: false,
             spoken,
             waiting_for_room: false,
@@ -658,10 +669,10 @@ impl Running {
     /// The turn has ended, so a stop asked of it is spent.
     fn turn_ended(&mut self, status: TurnStatus) {
         let mut resume = self.resume.clone();
-        resume.stopped = false;
         if status == TurnStatus::Completed {
             resume = Resume::default();
         }
+        resume.stopped = self.ending;
         resume.failed = status == TurnStatus::Failed;
         self.set_resume(resume);
     }
@@ -905,6 +916,10 @@ impl Running {
             Command::Archive { reply } => {
                 let result = self.archive();
                 reply(result);
+            }
+            Command::End { reply } => {
+                let result = self.end();
+                reply(result.map(|()| json!({})));
             }
             Command::Agent { generation, event } => {
                 if generation == self.generation {
@@ -1215,6 +1230,10 @@ impl Running {
         // A person speaking starts the count again, and does not wait out the delay.
         let mut resume = self.resume.clone();
         resume.attempts = 0;
+        // A stop was of what came before. One asked of a turn still running ends with that turn.
+        if self.turn.is_none() && !self.awaiting_turn {
+            resume.stopped = false;
+        }
         if resume.due_ms.is_some() {
             resume.due_ms = Some(recovery::now_ms());
             self.retry_at = None;
@@ -1751,14 +1770,7 @@ impl Running {
             }
         }
         // Nothing is archived while its agent may still be working.
-        let stopped = self.stop_agent();
-        if self.turn.is_some() || self.awaiting_turn {
-            self.finish_turn(TurnStatus::Interrupted);
-        }
-        if stopped.is_err() {
-            self.update_state();
-            stopped?;
-        }
+        self.stop_work()?;
         let mut record = self.record.clone();
         record.summary.archived = true;
         record.summary.updated_at = util::now_iso();
@@ -1767,18 +1779,68 @@ impl Running {
         self.resume = Resume::default();
         self.given_up = false;
         self.review = false;
+        self.forget_queue();
+        self.update_state();
+        Ok(json!({}))
+    }
+
+    /// Nothing is sent from the queue any more, nor put back on it.
+    fn forget_queue(&mut self) {
         self.waiting_for_room = false;
         self.may_queue = false;
         self.steer_through = None;
         for owed in &mut self.owed {
-            // It is not going back to a queue that nothing will be sent from.
             if let Owed::Delivery(_, delivery @ Delivery::Queued) = owed {
                 *delivery = Delivery::Undelivered;
             }
         }
         self.retry_at = None;
+    }
+
+    /// Ends the agent, the commands it left running and the turn it was in.
+    fn stop_work(&mut self) -> Result<(), Failure> {
+        // Looked for first: once the agent has gone, nothing tells whose they were.
+        let found = self
+            .process
+            .map_or_else(|| Ok(processes::Commands::new()), processes::commands_of)
+            .map(|commands| self.left.extend(commands));
+        let stopped = self.stop_agent();
+        let ended = found.and(processes::end_commands(&mut self.left));
+        let stopped = stopped.and(ended.map_err(|error| {
+            Failure::internal(format!("A command of the agent may still be running: {error}"))
+        }));
+        if self.turn.is_some() || self.awaiting_turn {
+            self.finish_turn(TurnStatus::Interrupted);
+        }
+        if stopped.is_err() {
+            self.update_state();
+        }
+        stopped
+    }
+
+    /// The person closed the conversation. Its turn, queue, background work and any resume that was
+    /// due all end, so that nothing of it runs until they write to it again.
+    fn end(&mut self) -> Result<(), Failure> {
+        if self.record.summary.archived {
+            return Ok(());
+        }
+        // Before the agent is told, so that a crash from here on does not start it again.
+        let id = self.id().to_owned();
+        lock(&self.host.core).atomically(|core| {
+            core.undeliver_queued(&id)?;
+            core.store.save_resume(&id, &Resume { stopped: true, ..Resume::default() })
+        })?;
+        self.resume = Resume { stopped: true, ..Resume::default() };
+        self.resume_held = false;
+        self.review = false;
+        self.forget_queue();
+        // The stop stays on record until the next message: the log may not have the state yet, and
+        // a crash would otherwise take the work for cut off and start it again.
+        self.ending = true;
+        let stopped = self.stop_work();
+        self.ending = false;
         self.update_state();
-        Ok(json!({}))
+        stopped
     }
 
     /// Goes out with the state, which the caller updates.

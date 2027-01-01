@@ -3,6 +3,7 @@ use crate::enrollment::relay_admission::ProvisionedAdmission;
 use crate::enrollment::{AccountGenesis, RelayRoutingAuthorization, RelayRoutingRequest};
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn native_relay_admission_retries_the_exact_authority_packet_after_a_lost_response() {
     let fixture = AdmissionFixture::new();
     let endpoint_id = fixture.enrollment.server.id().unwrap();
@@ -96,6 +97,7 @@ fn native_relay_admission_retries_the_exact_authority_packet_after_a_lost_respon
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn explicit_relay_admission_delivers_pending_offline_opt_out() {
     let fixture = AdmissionFixture::new();
     let directory = fixture.directory.path();
@@ -184,6 +186,7 @@ fn explicit_relay_admission_delivers_pending_offline_opt_out() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn native_relay_admission_refuses_redirects_without_creating_a_claim() {
     let fixture = AdmissionFixture::new();
     let relay = HttpsRelay::new();

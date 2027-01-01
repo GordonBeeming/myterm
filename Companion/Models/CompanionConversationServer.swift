@@ -104,6 +104,8 @@ final class CompanionConversationServer {
     private(set) var presentingModel: ObjectIdentifier?
     /// Goes up when a tab's pane state is replaced, so the view asks for the new one.
     private var modelRevision = 0
+    /// Called each time the server answers on a new connection.
+    @ObservationIgnored var onConnected: (@MainActor () -> Void)?
     /// Binds the tab that started a conversation, and shows existing ones in tabs.
     @ObservationIgnored var conversationCreated: (@MainActor (ConversationRoute, ConversationSummary, String?) -> Void)?
     @ObservationIgnored var openExisting: (@MainActor (ConversationRoute, ConversationSummary) -> Void)?
@@ -232,7 +234,10 @@ final class CompanionConversationServer {
             Task { @MainActor in self?.followConnection() }
         }
         if case .ready = connection {
-            Task { await refreshList() }
+            Task {
+                await refreshList()
+                onConnected?()
+            }
         } else {
             listRequest += 1
             listState = .connecting
@@ -491,6 +496,14 @@ final class CompanionConversationServer {
         guard shown[key, default: 0] <= 0 else { return }
         shown[key] = nil
         releaseIfDone(model)
+    }
+
+    /// A first message still on its way must not start a conversation that no tab shows.
+    func tabClosed(_ tabID: UUID) {
+        for model in models.values
+        where model.isSending && modelRoutes[ObjectIdentifier(model)]?.tabID == tabID {
+            model.tabClosed()
+        }
     }
 
     private func releaseIfDone(_ model: ConversationViewModel) {

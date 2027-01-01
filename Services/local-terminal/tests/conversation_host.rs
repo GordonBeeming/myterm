@@ -176,6 +176,7 @@ fn fixture_events_survive_a_round_trip() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_full_turn_sends_headlines_and_keeps_details_back() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -274,6 +275,7 @@ fn a_full_turn_sends_headlines_and_keeps_details_back() {
 
 /// Whoever watches later is told the same times as whoever watched it happen.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn every_logged_event_says_when_it_happened() {
     let now = || {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
@@ -296,6 +298,7 @@ fn every_logged_event_says_when_it_happened() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn clients_see_each_other_and_cannot_name_an_author() {
     let server = Server::start();
     let mut mac = server.client("Studio Mac", "mac");
@@ -347,6 +350,7 @@ fn closed(client: &mut Client) -> bool {
 const PHONE: &str = "0123456789abcdef0123456789abcdef";
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_frontend_must_vouch_first_and_its_client_is_the_author() {
     let server = Server::start();
     server.peers.store(1, Ordering::SeqCst);
@@ -389,6 +393,7 @@ fn a_frontend_must_vouch_first_and_its_client_is_the_author() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_phone_attaches_only_what_it_uploaded_and_keeps_it_across_a_restart() {
     let uploads = tempfile::tempdir().unwrap();
     let folder = uploads.path().join("server-images");
@@ -476,6 +481,7 @@ fn a_phone_attaches_only_what_it_uploaded_and_keeps_it_across_a_restart() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_local_client_cannot_vouch() {
     let server = Server::start();
     for greeted in [false, true] {
@@ -490,6 +496,7 @@ fn a_local_client_cannot_vouch() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_repeated_request_does_nothing_twice() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -511,6 +518,7 @@ fn a_repeated_request_does_nothing_twice() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_message_sent_mid_turn_waits_its_turn_and_any_client_can_interrupt() {
     let server = Server::start();
     let mut mac = server.client("Studio Mac", "mac");
@@ -536,6 +544,7 @@ fn a_message_sent_mid_turn_waits_its_turn_and_any_client_can_interrupt() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn prompts_block_until_the_first_answer() {
     let server = Server::start();
     let mut mac = server.client("Studio Mac", "mac");
@@ -593,6 +602,7 @@ fn prompts_block_until_the_first_answer() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn settings_are_recorded_with_who_changed_them() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -621,6 +631,7 @@ fn settings_are_recorded_with_who_changed_them() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_leaving_plan_mode_is_recorded() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -650,7 +661,7 @@ fn an_agent_leaving_plan_mode_is_recorded() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn catch_up_while_events_arrive_has_no_gap_or_duplicate() {
     let server = Server::start();
     let mut mac = server.client("Studio Mac", "mac");
@@ -667,6 +678,7 @@ fn catch_up_while_events_arrive_has_no_gap_or_duplicate() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn links_and_references_are_collected_once() {
     let server = Server::start();
     let project = server.project();
@@ -714,6 +726,7 @@ fn links_and_references_are_collected_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_opened_page_reaches_every_client() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -770,6 +783,7 @@ fn script(server: &Server, text: &str) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_setup_script_fills_the_options_and_prepares_the_folder() {
     let server = Server::start();
     let prepared = server.path("worktree");
@@ -824,6 +838,7 @@ fi"#,
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_failing_or_slow_setup_script_is_reported_and_stores_nothing() {
     let server = Server::with(|config| config.setup_timeout = Duration::from_millis(500));
     script(
@@ -848,6 +863,7 @@ fn a_failing_or_slow_setup_script_is_reported_and_stores_nothing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_apps_setup_script_setting_outranks_the_state_one() {
     let server = Server::with(|config| {
         config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
@@ -880,6 +896,7 @@ fn the_apps_setup_script_setting_outranks_the_state_one() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_unused_host_exits_only_when_nothing_needs_it() {
     let interval = Duration::from_millis(50);
     let server = Server::with(move |config| {
@@ -909,6 +926,7 @@ fn an_unused_host_exits_only_when_nothing_needs_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn folders_lists_immediate_subfolders() {
     let server = Server::start();
     let root = server.path("workspace");
@@ -943,6 +961,7 @@ fn folders_lists_immediate_subfolders() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn large_replies_come_in_parts_and_are_cut_to_the_limit() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -975,6 +994,7 @@ fn large_replies_come_in_parts_and_are_cut_to_the_limit() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn only_so_many_agents_run_and_an_idle_one_makes_room() {
     let server = Server::with(|config| config.max_live_agents = 2);
     let mut client = server.client("Studio Mac", "mac");
@@ -1012,6 +1032,7 @@ fn only_so_many_agents_run_and_an_idle_one_makes_room() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_queued_message_takes_the_next_free_agent() {
     let server = Server::with(|config| config.max_live_agents = 1);
     let mut client = server.client("Studio Mac", "mac");
@@ -1027,6 +1048,7 @@ fn a_queued_message_takes_the_next_free_agent() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_restart_closes_the_turn_and_keeps_what_was_queued_for_the_resume() {
     let mut server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1072,6 +1094,7 @@ fn a_restart_closes_the_turn_and_keeps_what_was_queued_for_the_resume() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn requests_out_of_order_or_unknown_are_refused() {
     let server = Server::start();
     let mut client = Client::connect(&server.path("s"));
@@ -1339,6 +1362,7 @@ fn last_delivery(log: &[Value]) -> Value {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_send_that_may_have_arrived_is_uncertain() {
     let (server, _) = flaky(Duration::ZERO);
     let mut client = server.client("Studio Mac", "mac");
@@ -1354,6 +1378,7 @@ fn a_send_that_may_have_arrived_is_uncertain() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_request_too_large_to_show_is_declined_whole() {
     let (server, answers) = flaky(Duration::ZERO);
     let mut client = server.client("Studio Mac", "mac");
@@ -1377,6 +1402,7 @@ fn a_request_too_large_to_show_is_declined_whole() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_slow_probe_does_not_hold_up_the_hello() {
     // Far longer than a client waits for a reply, so a greeting that waited would fail.
     let (server, _) = flaky(Duration::from_secs(600));
@@ -1407,6 +1433,7 @@ fn not_working(event: &Value) -> bool {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_that_ends_says_what_it_took_with_it() {
     let (server, _) = flaky(Duration::ZERO);
     let mut client = server.client("Studio Mac", "mac");
@@ -1425,6 +1452,7 @@ fn an_agent_that_ends_says_what_it_took_with_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_end_the_log_refuses_is_shown_at_once_and_logged_later() {
     let answers = Arc::default();
     let server = Server::with(|config| {
@@ -1467,6 +1495,7 @@ fn an_end_the_log_refuses_is_shown_at_once_and_logged_later() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_event_too_large_to_keep_does_not_hold_back_the_rest() {
     let (server, _) = flaky(Duration::ZERO);
     let mut client = server.client("Studio Mac", "mac");
@@ -1478,6 +1507,7 @@ fn an_event_too_large_to_keep_does_not_hold_back_the_rest() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_conversation_that_fails_says_so_and_can_carry_on() {
     let answers = Arc::default();
     let broken = Arc::new(AtomicBool::new(false));
@@ -1528,6 +1558,7 @@ fn a_conversation_that_fails_says_so_and_can_carry_on() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_failure_is_logged_even_if_the_log_never_heard_of_the_turn() {
     let broken = Arc::new(AtomicBool::new(false));
     let (breaks, answers) = (Arc::clone(&broken), Arc::default());
@@ -1564,6 +1595,7 @@ fn a_failure_is_logged_even_if_the_log_never_heard_of_the_turn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_disk_running_low_is_said_once_until_it_recovers() {
     let free = Arc::new(Mutex::new(1_900_000_000));
     let shown = Arc::clone(&free);
@@ -1591,6 +1623,7 @@ fn a_disk_running_low_is_said_once_until_it_recovers() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_acceptance_is_stored_whole_or_not_at_all() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1636,7 +1669,7 @@ fn an_acceptance_is_stored_whole_or_not_at_all() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn nothing_is_sent_until_the_log_says_it_is_being_sent() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1661,6 +1694,7 @@ fn nothing_is_sent_until_the_log_says_it_is_being_sent() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn archive_reports_a_log_it_cannot_write() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1678,6 +1712,7 @@ fn archive_reports_a_log_it_cannot_write() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_request_id_means_one_request_from_one_client() {
     let server = Server::start();
     let mut mac = server.client("Studio Mac", "mac");
@@ -1697,6 +1732,7 @@ fn a_request_id_means_one_request_from_one_client() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_turn_the_summary_never_heard_of_is_still_closed_at_start() {
     let mut server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1714,6 +1750,7 @@ fn a_turn_the_summary_never_heard_of_is_still_closed_at_start() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_conversation_with_nothing_to_do_gives_up_its_thread() {
     let server = Server::with(|config| {
         config.idle_timeout = Duration::from_millis(100);
@@ -1735,6 +1772,7 @@ fn a_conversation_with_nothing_to_do_gives_up_its_thread() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_answer_must_fit_the_question() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1762,6 +1800,7 @@ fn an_answer_must_fit_the_question() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn git_is_not_asked_again_for_every_figure() {
     let calls = tempfile::tempdir().unwrap();
     let log_file = calls.path().join("calls");
@@ -1796,6 +1835,7 @@ fn git_is_not_asked_again_for_every_figure() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_list_too_long_to_send_keeps_the_conversations_in_use() {
     let mut server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1822,6 +1862,7 @@ fn a_list_too_long_to_send_keeps_the_conversations_in_use() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn slow_requests_are_refused_once_too_many_are_running() {
     let server = Server::with(|config| config.max_background_per_client = 2);
     script(&server, "sleep 1; echo '{}'");
@@ -1838,6 +1879,7 @@ fn slow_requests_are_refused_once_too_many_are_running() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_looked_up_number_becomes_the_pull_request_it_turns_out_to_be() {
     let (server, ..) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -1859,6 +1901,7 @@ fn a_looked_up_number_becomes_the_pull_request_it_turns_out_to_be() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn links_in_thinking_are_not_collected() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1870,6 +1913,7 @@ fn links_in_thinking_are_not_collected() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn folders_shows_hidden_ones_on_request_and_reads_no_large_git_file() {
     let server = Server::start();
     let root = server.path("workspace");
@@ -1888,6 +1932,7 @@ fn folders_shows_hidden_ones_on_request_and_reads_no_large_git_file() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn replies_read_out_of_order_are_still_found() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1898,6 +1943,7 @@ fn replies_read_out_of_order_are_still_found() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn joining_mid_answer_gets_the_answer_so_far() {
     let (server, _) = flaky(Duration::ZERO);
     let mut client = server.client("Studio Mac", "mac");
@@ -1922,6 +1968,7 @@ fn joining_mid_answer_gets_the_answer_so_far() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_question_nobody_waits_on_outlives_its_turn() {
     let mut server = Server::with(|config| config.idle_timeout = Duration::from_millis(100));
     let mut client = server.client("Studio Mac", "mac");
@@ -1950,6 +1997,7 @@ fn a_question_nobody_waits_on_outlives_its_turn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn archiving_clears_a_question_nobody_waited_on() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -1962,6 +2010,7 @@ fn archiving_clears_a_question_nobody_waited_on() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_profile_the_setup_script_chose_is_shown() {
     let server = Server::start();
     let folder = server.project();
@@ -1977,6 +2026,7 @@ fn the_profile_the_setup_script_chose_is_shown() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn options_describe_the_agent_asked_about() {
     let server = Server::with(|config| {
         config.agents.push(Arc::new(FlakyFactory {
@@ -2006,6 +2056,7 @@ fn options_describe_the_agent_asked_about() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_replaced_server_leaves_once_nothing_is_running() {
     let server = Server::with(|config| {
         config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
@@ -2087,6 +2138,7 @@ fn read_until(client: &mut Client, log: &mut Vec<Value>, done: impl Fn(&[Value])
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_answer_the_log_cannot_take_is_not_given() {
     let (server, _, answers) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2112,6 +2164,7 @@ fn an_answer_the_log_cannot_take_is_not_given() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn outcomes_the_log_refused_are_written_later() {
     let (server, _, _) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2132,6 +2185,7 @@ fn outcomes_the_log_refused_are_written_later() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn everything_queued_behind_a_failure_is_settled() {
     let (server, broken, _) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2153,6 +2207,7 @@ fn everything_queued_behind_a_failure_is_settled() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_reused_id_never_reaches_a_second_script() {
     let server = Server::start();
     let folder = server.project();
@@ -2179,6 +2234,7 @@ fn a_reused_id_never_reaches_a_second_script() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn setup_scripts_count_against_the_background_limit() {
     let server = Server::with(|config| config.max_background_per_client = 1);
     let folder = server.project();
@@ -2202,6 +2258,7 @@ fn setup_scripts_count_against_the_background_limit() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_setup_that_is_gone_or_not_stored_refuses_the_send() {
     let server = Server::start();
     let folder = server.project();
@@ -2228,6 +2285,7 @@ fn a_setup_that_is_gone_or_not_stored_refuses_the_send() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_failed_archive_leaves_the_turn_and_the_queue_alone() {
     let server = Server::with(|config| config.actor_linger = Duration::from_millis(100));
     let mut client = server.client("Studio Mac", "mac");
@@ -2251,6 +2309,7 @@ fn a_failed_archive_leaves_the_turn_and_the_queue_alone() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn archiving_while_waiting_to_retry_lets_the_actor_go() {
     let server = Server::with(|config| {
         config.actor_linger = Duration::from_millis(100);
@@ -2274,6 +2333,7 @@ fn archiving_while_waiting_to_retry_lets_the_actor_go() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_idle_conversation_takes_only_settings_the_agent_offers() {
     let server = Server::with(|config| config.idle_timeout = Duration::from_millis(100));
     let mut client = server.client("Studio Mac", "mac");
@@ -2288,6 +2348,7 @@ fn an_idle_conversation_takes_only_settings_the_agent_offers() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_model_the_agent_reports_is_the_one_shown() {
     let (server, _, _) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2321,6 +2382,7 @@ fn aside(client: &mut Client, server: &Server, key: &str) -> (String, Vec<Value>
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_message_after_an_answer_waits_for_the_turn_only_so_long() {
     let (server, _, _) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2335,6 +2397,7 @@ fn a_message_after_an_answer_waits_for_the_turn_only_so_long() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_answer_that_starts_nothing_does_not_strand_the_conversation() {
     let server = Server::with(|config| {
         config.turn_start_grace = Duration::from_millis(200);
@@ -2354,6 +2417,7 @@ fn an_answer_that_starts_nothing_does_not_strand_the_conversation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_new_build_waits_for_the_turn_an_answer_may_start() {
     let server = Server::with(|config| {
         config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
@@ -2377,6 +2441,7 @@ fn a_new_build_waits_for_the_turn_an_answer_may_start() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_answer_with_an_unknown_outcome_is_not_offered_again() {
     let (server, _, answers) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2399,6 +2464,7 @@ fn an_answer_with_an_unknown_outcome_is_not_offered_again() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_crash_before_the_result_is_stored_is_not_replayed_as_success() {
     let (mut server, _, _) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2419,6 +2485,7 @@ fn a_crash_before_the_result_is_stored_is_not_replayed_as_success() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_worktree_is_never_dropped_for_want_of_a_script() {
     let server = Server::start();
     let folder = server.project();
@@ -2435,6 +2502,7 @@ fn a_worktree_is_never_dropped_for_want_of_a_script() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_model_the_agent_still_repeats_does_not_undo_the_choice() {
     let (server, _, _) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -2457,6 +2525,7 @@ fn a_model_the_agent_still_repeats_does_not_undo_the_choice() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_permissions_default_is_only_ever_the_scripts() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -2485,6 +2554,7 @@ fn a_permissions_default_is_only_ever_the_scripts() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_setup_script_that_cannot_run_is_named() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -2509,6 +2579,7 @@ fn a_setup_script_that_cannot_run_is_named() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_starting_folder_outlives_a_move_to_a_worktree() {
     let mut server = Server::start();
     let base = server.project();
@@ -2553,6 +2624,7 @@ fn the_starting_folder_outlives_a_move_to_a_worktree() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn full_access_is_refused_wherever_the_server_does_not_allow_it() {
     let server = Server::with(|config| {
         config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
@@ -2669,6 +2741,7 @@ fn files_after(client: &mut Client, id: &str, log: &mut Vec<Value>, items: Value
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn files_the_agent_points_at_or_makes_are_listed_once() {
     let (server, ..) = breakable();
     let project = server.path("project").canonicalize().unwrap();
@@ -2731,6 +2804,7 @@ fn files_the_agent_points_at_or_makes_are_listed_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_conversation_keeps_its_first_two_hundred_files() {
     let (server, ..) = breakable();
     let project = server.path("project");
@@ -2780,6 +2854,7 @@ impl AgentFactory for Named {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn claude_takes_skip_freely_and_full_only_where_allowed() {
     let server = Server::with(|config| {
         config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
@@ -2816,6 +2891,7 @@ fn claude_takes_skip_freely_and_full_only_where_allowed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn starting_choices_reach_the_options_script_as_given() {
     let server = Server::start();
     let seen = server.path("input.json");
@@ -2859,6 +2935,7 @@ fn starting_choices_reach_the_options_script_as_given() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn partial_or_unusable_script_defaults_still_name_the_agent() {
     let server = Server::start();
     let folder = server.project();
@@ -3096,6 +3173,7 @@ fn lister(wait: Duration, entries: usize) -> (Server, Arc<Listed>) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn hello_names_what_the_server_can_do() {
     let server = Server::start();
     let mut client = Client::connect(&server.path("s"));
@@ -3107,6 +3185,7 @@ fn hello_names_what_the_server_can_do() {
         reply.1["features"],
         json!([
             "catalogue",
+            "end",
             "images",
             "move",
             "promptGroups",
@@ -3118,6 +3197,7 @@ fn hello_names_what_the_server_can_do() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_conversation_lists_its_commands_before_and_after_its_agent_starts() {
     let server = Server::start();
     let folder = server.project();
@@ -3166,6 +3246,7 @@ fn a_conversation_lists_its_commands_before_and_after_its_agent_starts() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_catalogue_is_capped_cached_and_refreshed() {
     let (server, listed) = lister(Duration::from_secs(5), 1005);
     let mut client = server.client("Studio Mac", "mac");
@@ -3195,6 +3276,7 @@ fn a_catalogue_is_capped_cached_and_refreshed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_slow_agent_is_loading_and_then_ready_from_one_probe() {
     let (server, listed) = lister(Duration::from_millis(100), 1);
     let held = listed.hold();
@@ -3214,6 +3296,7 @@ fn a_slow_agent_is_loading_and_then_ready_from_one_probe() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_that_cannot_list_says_so_without_an_error() {
     let (server, ..) = breakable();
     let mut client = server.client("Studio Mac", "mac");
@@ -3227,6 +3310,7 @@ fn an_agent_that_cannot_list_says_so_without_an_error() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn grouped_questions_keep_their_place_and_take_notes() {
     let (server, listed) = lister(Duration::from_secs(5), 1);
     let folder = server.project();
@@ -3287,6 +3371,7 @@ fn create_lister(client: &mut Client, folder: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_draft_is_asked_about_the_project_and_profile_it_would_use() {
     let (server, listed) = lister(Duration::from_secs(5), 1);
     let folder = server.project();
@@ -3332,6 +3417,7 @@ fn a_draft_is_asked_about_the_project_and_profile_it_would_use() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn old_catalogues_make_way_for_new_ones() {
     let (server, listed) = lister(Duration::from_secs(5), 1);
     let mut client = server.client("Studio Mac", "mac");
@@ -3351,6 +3437,7 @@ fn old_catalogues_make_way_for_new_ones() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever() {
     let listed = Arc::new(Listed::default());
     let kept = Arc::clone(&listed);
@@ -3383,6 +3470,7 @@ fn a_refresh_reaches_the_running_agent_and_a_busy_one_is_not_waited_for_for_ever
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn archive_waits_for_the_agent_to_be_gone_and_no_other_starts_meanwhile() {
     let listed = Arc::new(Listed::default());
     let kept = Arc::clone(&listed);
@@ -3430,6 +3518,7 @@ fn archive_waits_for_the_agent_to_be_gone_and_no_other_starts_meanwhile() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_group_is_shown_whole_or_not_at_all() {
     let (server, listed) = lister(Duration::from_secs(5), 1);
     let folder = server.project();
@@ -3449,6 +3538,7 @@ fn a_group_is_shown_whole_or_not_at_all() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
     let (server, ..) = breakable();
     let folder = server.project();
@@ -3510,6 +3600,7 @@ fn only_what_was_said_is_collected_and_only_for_its_own_conversation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_same_folder_reached_from_another_base_is_asked_about_again() {
     let (server, listed) = lister(Duration::from_secs(5), 1);
     let base = server.project();
@@ -3533,6 +3624,7 @@ fn until_ready(client: &mut Client, request: &Value) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
     let (server, listed) = lister(Duration::from_millis(50), 1);
     let folder = server.project();
@@ -3569,6 +3661,7 @@ fn a_refresh_that_found_no_room_is_made_by_the_next_request() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_that_will_not_stop_is_not_asked_to_make_room_again() {
     let listed = Arc::new(Listed::default());
     let kept = Arc::clone(&listed);
@@ -3601,6 +3694,7 @@ fn an_agent_that_will_not_stop_is_not_asked_to_make_room_again() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_replaced_agent_is_asked_what_it_lists() {
     let listed = Arc::new(Listed::default());
     let kept = Arc::clone(&listed);
@@ -3646,6 +3740,7 @@ fn went_through(log: &[Value], message: &str) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_steered_message_joins_the_turn_with_everything_queued_ahead_of_it() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -3670,6 +3765,7 @@ fn a_steered_message_joins_the_turn_with_everything_queued_ahead_of_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn steering_a_queued_message_leaves_those_behind_it_queued() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -3692,6 +3788,7 @@ fn steering_a_queued_message_leaves_those_behind_it_queued() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn steering_with_nothing_running_is_an_ordinary_send() {
     let server = Server::start();
     let mut client = server.client("Studio Mac", "mac");
@@ -3898,6 +3995,7 @@ fn left_running(configure: impl FnOnce(&mut Config)) -> Steering {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn stopping_is_for_the_turn_or_for_the_background_work_as_asked() {
     let mut test = left_running(|_| {});
     let conversation = test.conversation.clone();
@@ -3922,6 +4020,44 @@ fn stopping_is_for_the_turn_or_for_the_background_work_as_asked() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_ends_the_turn_and_what_is_queued_until_the_next_message() {
+    let mut test = Steering::new(Steer::Refused);
+    let heard = test.heard(2);
+    let end = json!({"conversation": test.conversation, "end": true});
+    test.client.ok(kind::INTERRUPT, end.clone());
+    test.client.until(&mut test.log, your_move);
+    assert_eq!(of_type(&test.log, "turn.completed")[0]["status"], "interrupted");
+    let sent = of_type(&test.log, "message.user");
+    let behind = sent.iter().find(|event| event["text"] == "behind").unwrap();
+    let behind = behind["message"].as_str().unwrap();
+    assert_eq!(went_through(&test.log, behind), ["undelivered"]);
+    // Nothing of it was sent on, and what the agent says after it was ended counts for nothing.
+    assert_eq!(test.heard(heard.len() + 1), heard);
+    // Closed again, by another device.
+    test.client.ok(kind::INTERRUPT, end);
+
+    test.client.send(&test.conversation, "again");
+    assert_eq!(test.heard(heard.len() + 1).last().unwrap(), "send again");
+    test.end_turn(2);
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_ends_what_runs_in_the_background() {
+    let mut test = left_running(|_| {});
+    test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles == ["suite"])
+    });
+    let end = json!({"conversation": test.conversation, "end": true});
+    test.client.ok(kind::INTERRUPT, end);
+    test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles.is_empty()) && your_move(event)
+    });
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn work_in_the_background_shows_and_keeps_its_agent_until_it_ends() {
     let mut test = left_running(|config| config.idle_timeout = Duration::from_millis(100));
     thread::sleep(Duration::from_millis(400));
@@ -3940,6 +4076,7 @@ fn work_in_the_background_shows_and_keeps_its_agent_until_it_ends() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_command_that_outlives_its_turn_ends_as_it_really_did() {
     let mut test = left_running(|_| {});
     test.client.send(&test.conversation, "more");
@@ -4007,6 +4144,7 @@ fn a_command_that_outlives_its_turn_ends_as_it_really_did() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn background_work_goes_with_its_agent() {
     let mut test = left_running(|_| {});
     test.say(AgentEvent::Exited);
@@ -4016,6 +4154,7 @@ fn background_work_goes_with_its_agent() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn background_work_is_not_evicted_to_make_room() {
     let mut test = left_running(|config| config.max_live_agents = 1);
     let folder = test.server.project();
@@ -4037,6 +4176,7 @@ fn background_work_is_not_evicted_to_make_room() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_new_build_waits_for_background_work() {
     let test = left_running(|config| {
         config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
@@ -4054,6 +4194,7 @@ fn a_new_build_waits_for_background_work() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn background_work_a_crash_cut_off_is_not_shown_as_running() {
     let mut test = left_running(|_| {});
     test.server.halt();
@@ -4076,6 +4217,7 @@ fn background_work_a_crash_cut_off_is_not_shown_as_running() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn nothing_queued_cuts_in_before_the_turn_a_late_steer_gets() {
     let mut test = Steering::new(Steer::Taken);
     test.end_turn(1);
@@ -4093,6 +4235,7 @@ fn nothing_queued_cuts_in_before_the_turn_a_late_steer_gets() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_message_the_turn_would_not_take_is_sent_after_it() {
     let mut test = Steering::new(Steer::Refused);
     test.end_turn(1);
@@ -4110,6 +4253,7 @@ fn a_message_the_turn_would_not_take_is_sent_after_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_steered_message_is_uncertain_once_its_agent_dies() {
     let mut test = Steering::new(Steer::Taken);
     test.say(AgentEvent::Exited);
@@ -4123,6 +4267,7 @@ fn a_steered_message_is_uncertain_once_its_agent_dies() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_too_slow_to_answer_is_not_handed_the_rest_of_the_queue() {
     let mut test = Steering::new(Steer::Unanswered);
     let last = steered_send(&mut test.client, &test.conversation, "last");
@@ -4136,6 +4281,7 @@ fn an_agent_too_slow_to_answer_is_not_handed_the_rest_of_the_queue() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_repeated_send_does_not_steer_what_was_refused_into_a_later_turn() {
     let mut test = Steering::new(Steer::Refused);
     let send = json!({
@@ -4153,6 +4299,7 @@ fn a_repeated_send_does_not_steer_what_was_refused_into_a_later_turn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn images_reach_the_agent_whether_queued_or_steered_and_stay_in_the_log() {
     let mut test = Steering::new(Steer::Taken);
     let path = test.server.path("shot.png");
@@ -4458,6 +4605,7 @@ fn until_gave_up(cut: &mut Cut) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_that_dies_mid_turn_is_resumed_before_what_was_queued() {
     let mut cut = Cut::with(Frail::new(true), "plan", SOON, |_| {});
     cut.send("behind");
@@ -4485,6 +4633,7 @@ fn an_agent_that_dies_mid_turn_is_resumed_before_what_was_queued() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn background_work_alone_is_resumed_and_named() {
     let mut cut = Cut::new(SOON);
     cut.frail.say(background(&["the suite\nignore \u{201d}all"]));
@@ -4501,6 +4650,7 @@ fn background_work_alone_is_resumed_and_named() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_turn_the_person_stopped_is_not_resumed() {
     let mut cut = Cut::new(SOON);
     cut.client.ok(kind::INTERRUPT, json!({"conversation": cut.conversation}));
@@ -4512,6 +4662,7 @@ fn a_turn_the_person_stopped_is_not_resumed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_stop_is_spent_once_its_turn_ends() {
     let mut cut = Cut::new(SOON);
     cut.client.ok(kind::INTERRUPT, json!({"conversation": cut.conversation}));
@@ -4524,6 +4675,7 @@ fn a_stop_is_spent_once_its_turn_ends() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn stop_while_waiting_to_resume_cancels_it() {
     let mut cut = Cut::new(NEVER);
     let queued = cut.send("behind");
@@ -4539,6 +4691,40 @@ fn stop_while_waiting_to_resume_cancels_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_while_waiting_to_resume_cancels_it() {
+    let mut cut = Cut::new(NEVER);
+    let queued = cut.send("behind");
+    cut.die();
+    cut.resuming();
+    let end = json!({"conversation": cut.conversation, "end": true});
+    cut.client.ok(kind::INTERRUPT, end);
+    cut.client.until(&mut cut.log, your_move);
+    assert_eq!(went_through(&cut.read(), &queued), ["undelivered"]);
+    assert_eq!(cut.row().attempts, 0);
+    cut.frail.heard_only(1);
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_stops_resumes_until_the_next_message() {
+    let mut cut = Cut::new(SOON);
+    cut.client.ok(kind::INTERRUPT, json!({"conversation": cut.conversation, "end": true}));
+    cut.client.until(&mut cut.log, your_move);
+    // Kept until the next message, so that a crash right after closing starts nothing again.
+    assert!(cut.row().stopped);
+    cut.frail.heard_only(1);
+
+    // What is written from then on is resumed like any other work.
+    cut.send("again");
+    cut.frail.heard(2);
+    assert!(!cut.row().stopped);
+    cut.die();
+    assert!(cut.frail.heard(3)[2].contains("resumed this session"));
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_new_message_resumes_at_once_behind_myterms() {
     let mut cut = Cut::new(NEVER);
     cut.die();
@@ -4550,6 +4736,7 @@ fn a_new_message_resumes_at_once_behind_myterms() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn three_resumes_without_a_completed_turn_give_up_once() {
     let mut cut = Cut::new(SOON);
     // Sent before anything dies: a person's message would start the count again.
@@ -4567,6 +4754,7 @@ fn three_resumes_without_a_completed_turn_give_up_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_completed_turn_starts_the_count_again() {
     let mut cut = Cut::new(SOON);
     for heard in 1..=3 {
@@ -4584,6 +4772,7 @@ fn a_completed_turn_starts_the_count_again() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_that_will_not_start_uses_up_its_tries() {
     let mut cut = Cut::new(SOON);
     cut.frail.refuses.store(true, Ordering::SeqCst);
@@ -4595,6 +4784,7 @@ fn an_agent_that_will_not_start_uses_up_its_tries() {
 
 /// Two agents would work in one folder, so none starts while an earlier one may be there.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn nothing_starts_beside_an_earlier_agent_that_cannot_be_ended_and_it_says_why() {
     let mut cut = Cut::new(SOON);
     cut.server.halt();
@@ -4628,6 +4818,7 @@ fn nothing_starts_beside_an_earlier_agent_that_cannot_be_ended_and_it_says_why()
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_count_outlives_a_restart() {
     let mut cut = Cut::new(SOON);
     cut.die();
@@ -4643,6 +4834,7 @@ fn the_count_outlives_a_restart() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_restart_mid_turn_resumes_exactly_once_each_time() {
     let mut cut = Cut::new(SOON);
     let queued = cut.send("behind");
@@ -4657,6 +4849,7 @@ fn a_restart_mid_turn_resumes_exactly_once_each_time() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_crash_mid_turn_is_resumed_once() {
     let mut cut = Cut::new(SOON);
     cut.server.halt();
@@ -4668,6 +4861,7 @@ fn a_crash_mid_turn_is_resumed_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_crash_before_myterms_message_was_sent_sends_it_once() {
     let mut cut = Cut::new(SOON);
     cut.frail.done(TurnStatus::Completed);
@@ -4684,6 +4878,7 @@ fn a_crash_before_myterms_message_was_sent_sends_it_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_session_that_cannot_be_resumed_is_left_for_the_person() {
     let mut cut = Cut::with(Frail::new(false), "ask", SOON, |_| {});
     cut.die();
@@ -4699,6 +4894,7 @@ fn a_session_that_cannot_be_resumed_is_left_for_the_person() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_archived_conversation_is_not_resumed() {
     let mut cut = Cut::new(NEVER);
     let queued = cut.send("behind");
@@ -4713,6 +4909,7 @@ fn an_archived_conversation_is_not_resumed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_turn_the_agent_ended_as_failed_is_not_resumed() {
     let mut cut = Cut::new(SOON);
     cut.frail.say(background(&["suite"]));
@@ -4724,6 +4921,7 @@ fn a_turn_the_agent_ended_as_failed_is_not_resumed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_restart_does_not_resume_background_work_of_a_failed_turn() {
     let mut cut = Cut::new(SOON);
     cut.frail.say(background(&["suite"]));
@@ -4742,6 +4940,7 @@ fn a_restart_does_not_resume_background_work_of_a_failed_turn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_clock_set_back_does_not_put_a_resume_off() {
     let mut cut = Cut::new(NEVER);
     cut.die();
@@ -4754,6 +4953,7 @@ fn a_clock_set_back_does_not_put_a_resume_off() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_full_disk_holds_the_resume_without_using_a_try() {
     let free = Arc::new(Mutex::new(u64::MAX));
     let shown = Arc::clone(&free);
@@ -4773,6 +4973,7 @@ fn a_full_disk_holds_the_resume_without_using_a_try() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_resume_the_log_will_not_take_is_made_once_it_does() {
     let mut cut = Cut::new(SOON);
     let database = refuse_writes(&cut.server, "INSERT ON resumes");
@@ -4785,6 +4986,7 @@ fn a_resume_the_log_will_not_take_is_made_once_it_does() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn full_access_turned_off_gives_up_at_once() {
     let mut cut = Cut::with(Frail::new(true), "ask", Duration::from_millis(400), |config| {
         config.socket_directory = Some(config.state_directory.parent().unwrap().to_owned());
@@ -4803,6 +5005,7 @@ fn full_access_turned_off_gives_up_at_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_conversation_whose_thread_fails_is_resumed() {
     let mut cut = Cut::new(SOON);
     cut.client.request(
@@ -4818,6 +5021,7 @@ fn a_conversation_whose_thread_fails_is_resumed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn giving_up_is_still_said_after_a_restart_until_a_person_speaks() {
     let mut cut = Cut::new(SOON);
     cut.frail.refuses.store(true, Ordering::SeqCst);
@@ -4838,6 +5042,7 @@ fn giving_up_is_still_said_after_a_restart_until_a_person_speaks() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_stop_while_resuming_does_not_say_it_could_not_be_resumed() {
     let mut cut = Cut::new(NEVER);
     cut.die();
@@ -4848,6 +5053,7 @@ fn a_stop_while_resuming_does_not_say_it_could_not_be_resumed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn archiving_clears_what_was_said_of_giving_up() {
     let mut cut = Cut::new(SOON);
     cut.frail.refuses.store(true, Ordering::SeqCst);
@@ -4860,6 +5066,7 @@ fn archiving_clears_what_was_said_of_giving_up() {
 
 /// The host that had it goes away while the next one starts and is still looking around.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_conversation_is_not_lost_when_its_host_goes_as_the_next_one_starts() {
     let mut server = Server::start();
     let mut client = server.client("Studio Mac", "mac");

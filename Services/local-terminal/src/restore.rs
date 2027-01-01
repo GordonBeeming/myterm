@@ -1308,6 +1308,7 @@ mod launcher_poll_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_running_launcher_is_not_read_again_until_its_poll_interval_passes() -> io::Result<()> {
         let directory = std::env::temp_dir().join(format!("myterm-launcher-poll-{}", std::process::id()));
         fs::create_dir_all(&directory)?;
@@ -1334,6 +1335,7 @@ mod launcher_poll_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_running_launcher_that_has_not_finished_waits_a_full_interval_before_the_next_read() -> io::Result<()> {
         let directory = std::env::temp_dir().join(format!("myterm-launcher-wait-{}", std::process::id()));
         fs::create_dir_all(&directory)?;
@@ -1353,6 +1355,7 @@ mod launcher_poll_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_failure_is_classified_by_when_the_launcher_wrote_it_not_when_it_was_read() -> io::Result<()> {
         let directory = std::env::temp_dir().join(format!("myterm-launcher-written-{}", std::process::id()));
         fs::create_dir_all(&directory)?;
@@ -1366,7 +1369,7 @@ mod launcher_poll_tests {
             let read_after = timing.early_failure_window + Duration::from_secs(5);
             let started_at = SystemTime::now() - read_after;
             if let Phase::Running { started, started_at: at, .. } = &mut run.phase {
-                *started = Instant::now() - read_after;
+                *started = Instant::now() - read_after; // not-a-wait: sets the start time by hand
                 *at = started_at;
             }
             let status = directory.join("run.status");

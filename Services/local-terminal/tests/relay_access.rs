@@ -56,6 +56,7 @@ fn server_relay_opt_out_survives_restart_and_requires_explicit_reenable() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn restart_leaves_an_offline_opt_out_pending_without_starting_the_relay() {
     use myterm_server::enrollment::relay_socket;
     use std::time::Duration;

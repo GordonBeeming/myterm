@@ -1,92 +1,108 @@
 import MyTermCore
 import SwiftUI
 
-struct ConversationWorkGroupView: View {
-    let model: ConversationViewModel
-    let group: ConversationWorkGroup
-
-    var body: some View {
-        let isOpen = model.openGroups.contains(group.id)
-        VStack(spacing: 0) {
-            Button { model.toggleGroup(group.id) } label: {
-                HStack(spacing: Theme.Spacing.md) {
-                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                        .imageScale(.small)
-                        .accessibilityHidden(true)
-                    Text(ConversationWording.workSummary(group))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 0)
-                }
-                .conversationFont()
-                .foregroundStyle(Theme.textSecondary)
-                .padding(.horizontal, Theme.Spacing.lg)
-                .frame(minHeight: max(32, ConversationMetrics.target))
-                .background(Theme.paneHeader)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
-            if isOpen {
-                ForEach(group.items) { item in
-                    ConversationItemView(model: model, item: item, isRunning: group.isRunning)
-                }
-                if group.isCurrent, let prompt = model.openPrompt(inTurn: group.turn) {
-                    HStack(spacing: Theme.Spacing.md) {
-                        ConversationStateDot(kind: .waiting)
-                        Text(prompt.command ?? prompt.title).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 0)
-                        Text("needs you")
-                    }
-                    .conversationFont(ConversationMetrics.small)
-                    .foregroundStyle(Theme.accent)
-                    .padding(.horizontal, Theme.Spacing.lg)
-                    .frame(minHeight: max(28, ConversationMetrics.target))
-                    .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
-                }
-            }
+extension View {
+    /// One row's share of the card around a work group. Rows stacked without a gap read as one
+    /// card, with its corners on the first and last.
+    func conversationCardSlice(top: Bool, bottom: Bool) -> some View {
+        let radius = Theme.Radius.field
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: top ? radius : 0, bottomLeadingRadius: bottom ? radius : 0,
+            bottomTrailingRadius: bottom ? radius : 0, topTrailingRadius: top ? radius : 0)
+        return clipShape(shape).overlay {
+            shape.strokeBorder(Theme.hairlineStrong, lineWidth: 1)
+                // Pushed out of the row on a side that joins another, so no line is drawn there.
+                .padding(.top, top ? 0 : -radius)
+                .padding(.bottom, bottom ? 0 : -radius)
+                .clipped()
+                .allowsHitTesting(false)
         }
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.field))
-        .conversationCard(radius: Theme.Radius.field)
     }
 }
 
-private struct ConversationItemView: View {
+struct ConversationWorkGroupHeader: View {
+    let model: ConversationViewModel
+    let group: String
+    let summary: String
+    let isOpen: Bool
+
+    var body: some View {
+        Button { model.toggleGroup(group) } label: {
+            HStack(spacing: Theme.Spacing.md) {
+                Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+                Text(summary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .conversationFont()
+            .foregroundStyle(Theme.textSecondary)
+            .padding(.horizontal, Theme.Spacing.lg)
+            .frame(minHeight: max(32, ConversationMetrics.target))
+            .background(Theme.paneHeader, in: RoundedRectangle(cornerRadius: Theme.Radius.field))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+    }
+}
+
+struct ConversationNeedsYouRow: View {
+    let prompt: ConversationPrompt
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            ConversationStateDot(kind: .waiting)
+            Text(ConversationWording.oneLine(prompt.command ?? prompt.title))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+            Text("needs you")
+        }
+        .conversationFont(ConversationMetrics.small)
+        .foregroundStyle(Theme.accent)
+        .padding(.horizontal, Theme.Spacing.lg)
+        .frame(minHeight: max(28, ConversationMetrics.target))
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+}
+
+struct ConversationItemView: View {
     let model: ConversationViewModel
     let item: ConversationItemRow
     let isRunning: Bool
 
     var body: some View {
         let isOpen = model.openItems.contains(item.id)
-        VStack(spacing: 0) {
-            HStack(spacing: Theme.Spacing.md) {
-                Button { Task { await model.toggleItem(item.id) } } label: {
-                    HStack(spacing: Theme.Spacing.md) {
-                        Image(systemName: symbol)
-                            .foregroundStyle(item.status == .error ? Theme.danger : Theme.textSecondary)
-                            .frame(width: 16)
-                            .accessibilityHidden(true)
-                        Text(item.headline).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 0)
-                        Text(trailing)
-                            .conversationFont(ConversationMetrics.small, mono: true)
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                    .frame(minHeight: max(28, ConversationMetrics.target))
-                    .contentShape(Rectangle())
+        HStack(spacing: Theme.Spacing.md) {
+            Button { Task { await model.toggleItem(item.id) } } label: {
+                HStack(spacing: Theme.Spacing.md) {
+                    Image(systemName: symbol)
+                        .foregroundStyle(item.status == .error ? Theme.danger : Theme.textSecondary)
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                    Text(ConversationWording.oneLine(item.headline)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Text(trailing)
+                        .conversationFont(ConversationMetrics.small, mono: true)
+                        .foregroundStyle(Theme.textTertiary)
                 }
-                .buttonStyle(.plain)
-                .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
-                if isOpen { rawSwitch }
+                .frame(minHeight: max(28, ConversationMetrics.target))
+                .contentShape(Rectangle())
             }
-            .conversationFont()
-            .foregroundStyle(Theme.textSecondary)
-            .padding(.horizontal, Theme.Spacing.lg)
-            .padding(.leading, item.parent == nil ? 0 : Theme.Spacing.xl)
-            .background(isOpen ? Theme.hoverFill : .clear)
-            .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
-            if isOpen { ConversationDetailView(model: model, item: item.id) }
+            .buttonStyle(.plain)
+            .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+            if isOpen { rawSwitch }
         }
+        .conversationFont()
+        .foregroundStyle(Theme.textSecondary)
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.leading, item.parent == nil ? 0 : Theme.Spacing.xl)
+        .background(isOpen ? Theme.hoverFill : .clear,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.field))
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
     }
 
     private var rawSwitch: some View {
@@ -129,22 +145,34 @@ private struct ConversationItemView: View {
     }
 }
 
-private struct ConversationDetailView: View {
+struct ConversationDetailView: View {
     let model: ConversationViewModel
     let item: String
-    private static let previewLines = 12
+    let detail: ConversationDetailContent
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            switch model.detail(for: item) {
-            case nil, .loading:
+            switch detail.body {
+            case .loading:
                 ProgressView().controlSize(.small).accessibilityLabel("Loading detail")
             case .failed(let message):
                 Text(message).conversationFont(ConversationMetrics.small).foregroundStyle(Theme.danger)
                 Button("Try again") { Task { await model.loadDetail(item) } }
                     .buttonStyle(ConversationButtonStyle())
-            case .loaded(let result, _):
-                loaded(result)
+            case .text(let text):
+                Text(text)
+                    .conversationFont(ConversationMetrics.small, mono: true)
+                    .foregroundStyle(Theme.textSecondary)
+                    .textSelection(.enabled)
+            }
+            if let more = detail.more {
+                Button(more) { model.showAllDetail(item) }
+                    .buttonStyle(ConversationButtonStyle())
+            }
+            if detail.isCutByServer {
+                Text("The server cut this short to fit.")
+                    .conversationFont(ConversationMetrics.caption)
+                    .foregroundStyle(Theme.textTertiary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -152,40 +180,5 @@ private struct ConversationDetailView: View {
         .padding(.vertical, Theme.Spacing.md)
         .background(Theme.windowGround)
         .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
-    }
-
-    @ViewBuilder private func loaded(_ result: ConversationItemDetailResult) -> some View {
-        let text = Self.text(result)
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        let showsAll = model.expandedDetails.contains(item) || lines.count <= Self.previewLines
-        Text(text.isEmpty ? "Nothing to show."
-             : showsAll ? text : lines.prefix(Self.previewLines).joined(separator: "\n"))
-            .conversationFont(ConversationMetrics.small, mono: true)
-            .foregroundStyle(Theme.textSecondary)
-            .textSelection(.enabled)
-        if !showsAll {
-            Button("Load all · \(lines.count - Self.previewLines) more lines") { model.showAllDetail(item) }
-                .buttonStyle(ConversationButtonStyle())
-        }
-        if result.truncated {
-            Text("The server cut this short to fit.")
-                .conversationFont(ConversationMetrics.caption)
-                .foregroundStyle(Theme.textTertiary)
-        }
-    }
-
-    static func text(_ result: ConversationItemDetailResult) -> String {
-        [result.input.map(render), result.output.map(render), result.text]
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
-    }
-
-    private static func render(_ value: ConversationJSON) -> String {
-        if let string = value.stringValue { return string }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(value) else { return "This detail cannot be shown." }
-        return String(decoding: data, as: UTF8.self)
     }
 }

@@ -1,0 +1,585 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import MyTermContinuity
+@testable import MyTermPlatform
+
+final class PersistentTerminalRuntimeOfflineTests: PersistentTerminalRuntimeTestCase {
+#if DEBUG
+    @MainActor
+    func testRustStartupAttachesToTheLiveLegacyHelperWithoutStartingRust() async throws {
+        let helper = try Self.helperExecutable()
+        let identifier = UUID()
+        let otherIdentifier = UUID()
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let otherPath = try PersistentTerminalConnection.socketPath(identifier: otherIdentifier, namespace: namespace)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+        let environment = try PersistentTerminalTestEnvironment.make()
+        let hosts = [path, otherPath].map { socket -> Process in
+            let host = Process()
+            host.executableURL = helper
+            host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, value in value }
+            host.arguments = [socket, "/bin/sh", NSTemporaryDirectory(), "80", "25", "-c", "sleep 20"]
+            host.standardOutput = FileHandle.nullDevice
+            host.standardError = FileHandle.nullDevice
+            return host
+        }
+        defer {
+            for host in hosts where host.isRunning { host.terminate(); host.waitUntilExit() }
+            try? FileManager.default.removeItem(at: namespace)
+        }
+        for host in hosts { try host.run() }
+        let deadline = Date().addingTimeInterval(4)
+        while ![path, otherPath].allSatisfy({ FileManager.default.fileExists(atPath: $0) }), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherPath))
+
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { _ in
+            throw LocalRustTerminalError.server("Rust launch would replace the live legacy shell")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: FileManager.default.temporaryDirectory, environment: environment,
+            continuityIdentifier: identifier, continuityDirectory: namespace, continuityHelperURL: helper
+        )) as? SwiftTermTerminalSession)
+        let attached = expectation(description: "the terminal attaches to the legacy helper")
+        session.onEvent = { event in
+            if case .transportAttached = event { attached.fulfill() }
+            if case .runtimeNotice(let message) = event { XCTFail("Unexpected attachment notice: \(message)") }
+            if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
+        }
+        try session.start()
+        await fulfillment(of: [attached], timeout: 8)
+        XCTAssertTrue(session.isRunning)
+        XCTAssertTrue(session.usesPreviousLocalServer)
+        XCTAssertTrue(session.survivesApplicationTermination)
+        XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: "codex"),
+                       "A legacy terminal with an unrelated foreground job must stay on its owner")
+        XCTAssertFalse(session.canAutomaticallyMovePreviousServer(agent: nil),
+                       "A foreground job is not a shell waiting at its prompt")
+        let revision = session.terminalInputRevision
+        try session.sendRemoteInput(Data(" ".utf8), generation: session.remoteGeneration)
+        XCTAssertEqual(session.terminalInputRevision, revision + 1)
+        XCTAssertNil(session.lastTerminalSubmission)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        XCTAssertEqual(session.lastTerminalSubmission?.revision, revision + 2)
+        try session.sendRemoteInput(Data("draft".utf8), generation: session.remoteGeneration)
+        XCTAssertEqual(session.terminalInputRevision, revision + 3)
+        XCTAssertEqual(session.lastTerminalSubmission?.revision, revision + 2)
+        session.setLegacyMigrationInputFenced(true)
+        XCTAssertThrowsError(try session.sendRemoteInput(Data(" ".utf8), generation: session.remoteGeneration))
+        XCTAssertEqual(session.terminalInputRevision, revision + 3)
+        session.setLegacyMigrationInputFenced(false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(hosts.allSatisfy(\.isRunning))
+        XCTAssertFalse(try engine.hasSavedSelection(paneID: identifier))
+        session.detach()
+    }
+
+    @MainActor
+    func testLegacyShellPromptIsReportedOnlyAfterObservedInput() async throws {
+        let helper = try Self.helperExecutable()
+        let identifier = UUID()
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try SessionHostSocket.prepareDirectory(namespace)
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+        let environment = try PersistentTerminalTestEnvironment.make().merging([
+            "HOME": namespace.path, "ZDOTDIR": resources.appendingPathComponent("zsh").path,
+            "MYTERM_ORIGINAL_ZDOTDIR": namespace.path, "MYTERM_RESOURCE_DIR": resources.path,
+            "MYTERM_PANE_ID": identifier.uuidString, "TERM": "xterm-256color"
+        ]) { _, new in new }
+        let host = Process()
+        host.executableURL = helper
+        host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        host.arguments = [path, "/bin/zsh", namespace.path, "80", "25", "-di"]
+        host.standardOutput = FileHandle.nullDevice
+        host.standardError = FileHandle.nullDevice
+        try host.run()
+        defer {
+            if host.isRunning { host.terminate(); host.waitUntilExit() }
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: namespace)
+        }
+        let deadline = Date().addingTimeInterval(4)
+        while !FileManager.default.fileExists(atPath: path), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { _ in
+            throw LocalRustTerminalError.server("The existing shell should stay attached")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, environment: environment, continuityIdentifier: identifier,
+            continuityDirectory: namespace, continuityHelperURL: helper
+        )) as? SwiftTermTerminalSession)
+        defer { session.detach() }
+        let attached = expectation(description: "legacy shell attached")
+        var promptRevisions: [UInt64] = []
+        var commandsStarted = 0
+        session.onEvent = { event in
+            if case .transportAttached = event { attached.fulfill() }
+            if case .shellPromptReady(let revision) = event { promptRevisions.append(revision) }
+            if case .shellCommandStarted = event { commandsStarted += 1 }
+            if case .failed(let failure) = event { XCTFail(failure.localizedDescription) }
+        }
+        try session.start()
+        await fulfillment(of: [attached], timeout: 6)
+        XCTAssertTrue(promptRevisions.isEmpty)
+
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let promptDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while promptRevisions.isEmpty, ContinuousClock.now < promptDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(promptRevisions, [session.terminalInputRevision])
+        XCTAssertTrue(session.canAutomaticallyMovePreviousServer(agent: nil))
+        let firstPrompt = session.terminalInputRevision
+
+        try session.sendRemoteInput(
+            Data(#"print -z draft-to-keep; printf '%s%s\n' myterm- prompt-completed"#.utf8),
+            generation: session.remoteGeneration
+        )
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let draftDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !session.contentSnapshot(maximumCharacters: 5000).contains("myterm-prompt-completed"),
+              ContinuousClock.now < draftDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(session.contentSnapshot(maximumCharacters: 5000).contains("myterm-prompt-completed"))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(promptRevisions, [firstPrompt], "An editor started with a restored draft is not idle")
+
+        try session.sendRemoteInput(Data([0x15]), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data("sleep 0.4".utf8), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data("read answer".utf8), generation: session.remoteGeneration)
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let queuedDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while commandsStarted < 3, ContinuousClock.now < queuedDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(commandsStarted, 3, "The queued shell builtin must report that it started")
+        XCTAssertEqual(promptRevisions, [firstPrompt], "The prompt with queued type-ahead is not idle")
+
+        try session.sendRemoteInput(Data([13]), generation: session.remoteGeneration)
+        let cleanDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while promptRevisions.count < 2, ContinuousClock.now < cleanDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(promptRevisions, [firstPrompt, session.terminalInputRevision])
+    }
+
+    @MainActor
+    func testRustStartupWaitsForLegacyOwnershipAfterSocketIsGone() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let identifier = UUID()
+        let socket = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        defer {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: socket).deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: namespace)
+        }
+        var ownership = try SessionHostSocket.acquireOwnership(path: socket + ".lock")
+        defer { if ownership >= 0 { close(ownership) } }
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { _ in
+            let probe = try SessionHostSocket.acquireOwnership(path: socket + ".lock")
+            close(probe)
+            throw LocalRustTerminalError.server("Test reached Rust after legacy exit")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: FileManager.default.temporaryDirectory,
+            continuityIdentifier: identifier, continuityDirectory: namespace
+        )) as? SwiftTermTerminalSession)
+        let reachedRust = expectation(description: "Rust starts after ownership is released")
+        session.onEvent = { event in
+            if case .failed(let failure) = event, failure.localizedDescription == "Test reached Rust after legacy exit" {
+                reachedRust.fulfill()
+            }
+        }
+        try session.start()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(session.isStarting)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: namespace.appendingPathComponent(identifier.uuidString + ".json").path))
+        close(ownership)
+        ownership = -1
+        await fulfillment(of: [reachedRust], timeout: 6)
+    }
+
+    @MainActor
+    func testExplicitMoveStartsOnCurrentServerWhileThePreviousHostIsStillExiting() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let identifier = UUID()
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let ownership = try SessionHostSocket.acquireOwnership(path: path + ".lock")
+        defer {
+            close(ownership)
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: namespace)
+        }
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            XCTAssertTrue(starting)
+            throw LocalRustTerminalError.server("Reached the current server launch")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: FileManager.default.temporaryDirectory,
+            continuityIdentifier: identifier, continuityDirectory: namespace
+        )) as? SwiftTermTerminalSession)
+        let reachedCurrentServer = expectation(description: "launch on the current server")
+        session.onEvent = { event in
+            if case .failed(let failure) = event, failure.localizedDescription == "Reached the current server launch" {
+                reachedCurrentServer.fulfill()
+            }
+        }
+        try session.startOnCurrentLocalServer()
+        await fulfillment(of: [reachedCurrentServer], timeout: 4)
+        XCTAssertTrue(try engine.hasSavedSelection(paneID: identifier))
+    }
+
+    @MainActor
+    func testRustStartupRecreatesConfirmedLostShellWithItsSavedController() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let identifier = UUID()
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID(), route: .bundled)
+        let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
+        try JSONEncoder().encode(selection).write(to: selectionFile)
+        let backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: .bundled) { route, starting in
+            XCTAssertEqual(route, .bundled)
+            if starting { throw LocalRustTerminalError.server("Test reached the new-shell launch") }
+            throw LocalRustTerminalError.missingServer
+        }
+        let engine = LocalRustWorkspaceTerminalEngine(backend: backend)
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            shell: URL(fileURLWithPath: "/bin/zsh"), workingDirectory: namespace,
+            continuityIdentifier: identifier
+        )) as? SwiftTermTerminalSession)
+        let relaunched = expectation(description: "confirmed missing server triggers a new shell")
+        session.onEvent = { event in
+            if case .failed(let failure) = event, failure.localizedDescription == "Test reached the new-shell launch" {
+                relaunched.fulfill()
+            }
+        }
+
+        try session.start()
+        await fulfillment(of: [relaunched], timeout: 6)
+
+        let replacement = try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                   from: Data(contentsOf: selectionFile))
+        XCTAssertNotEqual(replacement.sessionID, selection.sessionID)
+        XCTAssertEqual(replacement.clientID, selection.clientID)
+        XCTAssertEqual(replacement.route, .bundled)
+    }
+
+    @MainActor
+    func testRustFrontendOutagePreservesTheSavedSessionDuringRestoreAndStop() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let identifier = UUID()
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+        let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
+        try JSONEncoder().encode(selection).write(to: selectionFile)
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            XCTAssertFalse(starting)
+            throw LocalRustTerminalError.frontendUnavailable
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, continuityIdentifier: identifier
+        )) as? SwiftTermTerminalSession)
+        let failed = expectation(description: "frontend outage is presented as retryable")
+        session.onEvent = { event in
+            if case .transportInterrupted(let message) = event, message == LocalRustTerminalError.serverWaitingMessage {
+                failed.fulfill()
+            }
+            if case .failed(let failure) = event, failure.localizedDescription == LocalRustTerminalError.serverWaitingMessage {
+                XCTFail("A pane that waits for its server is not a failed session")
+            }
+        }
+
+        try session.start()
+        await fulfillment(of: [failed], timeout: 6)
+        XCTAssertEqual(session.rustRecovery?.action, .reattach)
+        do {
+            try await engine.stopExisting(paneID: identifier)
+            XCTFail("Stop must report that it did not reach the live owner")
+        } catch LocalRustTerminalError.frontendUnavailable {
+            XCTAssertTrue(try engine.hasSavedSelection(paneID: identifier))
+        }
+        XCTAssertEqual(try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                from: Data(contentsOf: selectionFile)), selection)
+    }
+
+    private final class Outage: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ongoing = true
+        var isOngoing: Bool { lock.withLock { ongoing } }
+        func end() { lock.withLock { ongoing = false } }
+    }
+
+    @MainActor
+    func testAShellLostWhileReconnectingIsReplacedWithoutAClick() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let identifier = UUID()
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+        let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
+        try JSONEncoder().encode(selection).write(to: selectionFile)
+        let outage = Outage()
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            if outage.isOngoing { throw LocalRustTerminalError.frontendUnavailable }
+            if starting { throw LocalRustTerminalError.server("Test reached the new-shell launch") }
+            throw LocalRustTerminalError.missingServer
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, continuityIdentifier: identifier
+        )) as? SwiftTermTerminalSession)
+        let unavailable = expectation(description: "the outage leaves the pane to reattach")
+        let relaunched = expectation(description: "the lost shell is replaced without a click")
+        session.onEvent = { event in
+            switch event {
+            case .transportInterrupted(let message) where message == LocalRustTerminalError.serverWaitingMessage:
+                unavailable.fulfill()
+            case .failed(let failure) where failure.localizedDescription == "Test reached the new-shell launch":
+                relaunched.fulfill()
+            default:
+                break
+            }
+        }
+        try session.start()
+        await fulfillment(of: [unavailable], timeout: 6)
+        XCTAssertEqual(session.rustRecovery?.action, .reattach)
+
+        // The server is back, and the shell it held is gone: the app starts the replacement itself.
+        outage.end()
+        session.performRustRecoveryAction()
+        await fulfillment(of: [relaunched], timeout: 6)
+
+        let replacement = try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                   from: Data(contentsOf: selectionFile))
+        XCTAssertNotEqual(replacement.sessionID, selection.sessionID)
+        XCTAssertEqual(replacement.clientID, selection.clientID)
+    }
+
+    @MainActor
+    func testRustStartupTriesTheSavedShellAndRetryDoesNotReplaceAMissingSelection() async throws {
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let identifier = UUID()
+        let selection = LocalRustWorkspaceBackend.Selection(sessionID: UUID(), clientID: UUID())
+        let selectionFile = namespace.appendingPathComponent(identifier.uuidString + ".json")
+        try JSONEncoder().encode(selection).write(to: selectionFile)
+        let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace) { starting in
+            XCTAssertFalse(starting, "Restoring a saved shell must not launch a replacement or start its daemon")
+            throw LocalRustTerminalError.server("unsupported hyperlink parameters")
+        }
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: namespace, continuityIdentifier: identifier
+        )) as? SwiftTermTerminalSession)
+        var failure: TerminalSessionFailure?
+        let attemptedRestore = expectation(description: "startup tried to reconnect to the saved shell")
+        session.onEvent = { event in
+            if case .failed(let report) = event {
+                failure = report
+                if report.localizedDescription == "unsupported hyperlink parameters" {
+                    attemptedRestore.fulfill()
+                }
+            }
+        }
+
+        try session.start()
+        await fulfillment(of: [attemptedRestore], timeout: 6)
+        XCTAssertEqual(session.rustRecovery?.action, .reattach)
+        XCTAssertEqual(try JSONDecoder().decode(LocalRustWorkspaceBackend.Selection.self,
+                                                from: Data(contentsOf: selectionFile)), selection)
+        try FileManager.default.removeItem(at: selectionFile)
+        session.performRustRecoveryAction()
+
+        XCTAssertEqual(failure?.localizedDescription, LocalRustTerminalError.missingSession.localizedDescription)
+        XCTAssertFalse(session.isStarting)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: selectionFile.path))
+    }
+#endif
+
+    func testExplicitStopReachesHostWithoutCreatingATerminalView() async throws {
+        try await MainActor.run {
+            let helper = try Self.helperExecutable()
+            let identifier = UUID()
+            let namespace = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+            let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+            defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+            let host = Process()
+            host.environment = ProcessInfo.processInfo.environment.merging(try PersistentTerminalTestEnvironment.make()) { _, value in value }
+            host.executableURL = helper
+            host.arguments = [path, "/bin/sh", NSTemporaryDirectory(), "80", "25", "-c", "sleep 20"]
+            host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
+            try host.run()
+            defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
+            let startDeadline = Date().addingTimeInterval(3)
+            while !FileManager.default.fileExists(atPath: path), Date() < startDeadline { usleep(20_000) }
+            XCTAssertTrue(host.isRunning)
+            try PersistentTerminalRuntime.stopExisting(identifier: identifier, directory: namespace,
+                environment: try PersistentTerminalTestEnvironment.make(), helperURL: helper)
+            let stopDeadline = Date().addingTimeInterval(4)
+            while host.isRunning, Date() < stopDeadline { usleep(20_000) }
+            XCTAssertFalse(host.isRunning)
+            // Missing and stale endpoints are harmless; explicit cleanup never starts a shell.
+            try PersistentTerminalRuntime.stopExisting(identifier: identifier, directory: namespace,
+                environment: try PersistentTerminalTestEnvironment.make(), helperURL: helper)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        }
+    }
+
+    @MainActor
+    func testExplicitStopWaitsForAnOwnedLegacySocketToBePublished() async throws {
+        let helper = try Self.helperExecutable()
+        let identifier = UUID()
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        let unpublished = try PersistentTerminalConnection.socketPath(identifier: UUID(), namespace: namespace)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+        var ownership = try SessionHostSocket.acquireOwnership(path: path + ".lock")
+        defer { if ownership >= 0 { close(ownership) } }
+        let environment = try PersistentTerminalTestEnvironment.make()
+        let host = Process()
+        host.executableURL = helper
+        host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, value in value }
+        host.arguments = [unpublished, "/bin/sh", NSTemporaryDirectory(), "80", "25", "-c", "sleep 20"]
+        host.standardOutput = FileHandle.nullDevice
+        host.standardError = FileHandle.nullDevice
+        try host.run()
+        defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
+        let publishDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !FileManager.default.fileExists(atPath: unpublished), ContinuousClock.now < publishDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let stop = Task {
+            try await PersistentTerminalRuntime.stopExistingAsync(identifier: identifier, directory: namespace,
+                environment: environment, helperURL: helper, waitsForExit: true)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try FileManager.default.moveItem(atPath: unpublished, toPath: path)
+        let stopDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while host.isRunning, ContinuousClock.now < stopDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(host.isRunning)
+        close(ownership)
+        ownership = -1
+        try await stop.value
+    }
+
+    func testSameUIDImpostorHostCannotSupplyCheckpointOrReceiveStop() async throws {
+        try await MainActor.run {
+            let helper = try Self.helperExecutable()
+            let identifier = UUID()
+            let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+            defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+            let environment = try PersistentTerminalTestEnvironment.make()
+            try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: namespace) }
+            // Prove this context admits the genuine helper before testing rejection; broken
+            // fixture authentication must not make the negative case falsely green.
+            let trustedID = UUID()
+            let trusted = try PersistentTerminalConnection(identifier: trustedID, namespace: namespace,
+                shell: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", "sleep 20"],
+                environment: environment.map { "\($0.key)=\($0.value)" }, directory: namespace,
+                columns: 80, rows: 25, helperURL: helper)
+            XCTAssertEqual(trusted.attachment.kind, "attached")
+            trusted.closeConnection()
+            try PersistentTerminalRuntime.stopExisting(identifier: trustedID, directory: namespace,
+                environment: environment, helperURL: helper)
+            let impostor = Process()
+            impostor.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            impostor.arguments = ["python3", "-I", "-c", #"""
+import os, pathlib, socket, sys
+path = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+os.chmod(path, 0o600)
+s.listen(2)
+s.settimeout(5)
+pathlib.Path(path + '.ready').touch()
+for index in range(2):
+    c, _ = s.accept()
+    c.settimeout(5)
+    data = c.recv(1)
+    pathlib.Path(path + '.received' + str(index)).write_text(data.hex())
+    c.close()
+"""#, path]
+            impostor.standardOutput = FileHandle.nullDevice
+            impostor.standardError = FileHandle.nullDevice
+            try impostor.run()
+            defer { if impostor.isRunning { impostor.terminate(); impostor.waitUntilExit() } }
+            let deadline = Date().addingTimeInterval(5)
+            while !FileManager.default.fileExists(atPath: path + ".ready"), Date() < deadline { usleep(20_000) }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path + ".ready"))
+            XCTAssertThrowsError(try PersistentTerminalConnection(identifier: identifier, namespace: namespace,
+                shell: URL(fileURLWithPath: "/bin/sh"), arguments: [],
+                environment: environment.map { "\($0.key)=\($0.value)" },
+                directory: namespace, columns: 80, rows: 25, helperURL: helper)) { error in
+                guard case SessionHostError.untrustedHost = error else { return XCTFail("Expected host identity rejection: \(error)") }
+            }
+            XCTAssertTrue(impostor.isRunning, "Rejecting an impostor must not signal that unrelated process")
+            XCTAssertThrowsError(try PersistentTerminalRuntime.stopExisting(identifier: identifier, directory: namespace,
+                environment: environment, helperURL: helper)) { error in
+                guard case SessionHostError.untrustedHost = error else { return XCTFail("Expected stop identity rejection: \(error)") }
+            }
+            impostor.waitUntilExit()
+            XCTAssertEqual(impostor.terminationStatus, 0)
+            for index in 0..<2 {
+                XCTAssertEqual(try String(contentsOfFile: path + ".received\(index)", encoding: .utf8), "",
+                               "No control command may be sent to an unauthenticated server")
+            }
+        }
+    }
+
+    @MainActor
+    func testStopDrainsUnreadHelperOutputUntilTheOwnedHelperExits() async throws {
+        let helper = try Self.helperExecutable()
+        let identifier = UUID()
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let path = try PersistentTerminalConnection.socketPath(identifier: identifier, namespace: namespace)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+        var environment = try PersistentTerminalTestEnvironment.make()
+        environment["MYTERM_TEST_DELAY_FIRST_CLIENT_READ"] = "1"
+        let host = Process()
+        host.executableURL = helper
+        host.environment = ProcessInfo.processInfo.environment.merging(environment) { _, value in value }
+        // Gate output until after the initial checkpoint was read. The marker is written only
+        // after output traversed the PTY, while the controller deliberately leaves its socket unread.
+        host.arguments = [path, "/bin/sh", namespace.path, "80", "25", "-c",
+            #"while [ ! -e go ]; do sleep 0.01; done; /usr/bin/head -c 4096 /dev/zero | /usr/bin/tr '\000' x; touch output-ready; while :; do printf 'more-output\n'; done"#]
+        host.standardOutput = FileHandle.nullDevice
+        host.standardError = FileHandle.nullDevice
+        try host.run()
+        defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
+        func waitUntil(_ phase: String, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+            while !condition() {
+                guard ContinuousClock.now < deadline else { throw TerminalSessionFailure(message: "Stop regression timed out waiting for \(phase)") }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try await waitUntil("helper socket") { FileManager.default.fileExists(atPath: path) }
+        let connection = try PersistentTerminalConnection(identifier: identifier, namespace: namespace,
+            shell: URL(fileURLWithPath: "/bin/sh"), arguments: [],
+            environment: environment.map { "\($0.key)=\($0.value)" }, directory: namespace,
+            columns: 80, rows: 25, helperURL: helper)
+        try Data().write(to: namespace.appendingPathComponent("go"))
+        try await waitUntil("output produced after attachment") { FileManager.default.fileExists(atPath: namespace.appendingPathComponent("output-ready").path) }
+        try await connection.stop()
+        try await waitUntil("owned helper exit after stop") { !host.isRunning }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path), "A stop must be consumed, not discarded by output-side disconnect")
+    }
+}

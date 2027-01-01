@@ -11,6 +11,7 @@ public enum ConversationProtocol {
 /// Optional abilities a server lists in its hello. An older server lists none.
 public enum ConversationFeature {
     public static let catalogue = "catalogue"
+    public static let end = "end"
     public static let images = "images"
     public static let promptGroups = "promptGroups"
     public static let steer = "steer"
@@ -264,6 +265,9 @@ public struct ConversationState: Codable, Hashable, Sendable {
         case .idle, .other: false
         }
     }
+
+    /// The agent is doing something that ending the conversation would stop.
+    public var isRunning: Bool { isInTurn || !background.isEmpty }
 
     /// Between turns, with work the agent started still running.
     public var worksInBackground: Bool {
@@ -588,9 +592,12 @@ public enum ConversationRequest {
         public var conversation: String
         /// Stops what runs in the background instead of the turn.
         public var background: Bool?
-        public init(conversation: String, background: Bool? = nil) {
+        /// Ends the agent and all it runs. An older server only interrupts the turn.
+        public var end: Bool?
+        public init(conversation: String, background: Bool? = nil, end: Bool? = nil) {
             self.conversation = conversation
             self.background = background
+            self.end = end
         }
     }
 

@@ -500,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: app")]
     fn a_stalled_check_never_blocks_the_caller_and_reports_unknown_at_the_deadline() {
         let (release, wait) = mpsc::channel::<()>();
         let started = Instant::now();
@@ -518,6 +519,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: app")]
     fn a_check_that_answers_in_time_reports_its_state() {
         let mut pending = PendingCheck::start_with(&CHECKS, AUTOMATION, Duration::from_secs(2), |_| State::Denied);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -532,6 +534,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: app")]
     fn a_refresh_cannot_suppress_an_accessibility_request() {
         let _refresh = CHECKS.claim(ACCESSIBILITY).unwrap();
         let pending = PendingCheck::accessibility_request(|| State::NotGranted);
@@ -540,6 +543,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: app")]
     fn a_child_that_cannot_start_leaves_no_waiter_and_releases_the_slot() {
         let error = begin_request_with(SCREEN_RECORDING, || Err(io::Error::other("no child")))
             .expect_err("the failure is reported");
@@ -557,6 +561,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: app")]
     fn a_started_child_is_reaped_and_its_slot_released() {
         begin_request_with(AUTOMATION, || Command::new("/usr/bin/true").spawn()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);

@@ -298,39 +298,6 @@ final class SceneStateTests: XCTestCase {
         XCTAssertTrue(state.needsOutputCompaction)
     }
 
-    // MARK: Live terminals
-
-    private func sceneWithTerminals() -> (SceneModel, () -> [RecordingTerminalChannel]) {
-        let scene = SceneModel()
-        let box = ChannelBox()
-        scene.terminalOpener = { _ in
-            let channel = RecordingTerminalChannel()
-            box.channels.append(channel)
-            return SceneModel.OpenedTerminal(channel: channel, clientID: UUID())
-        }
-        return (scene, { box.channels })
-    }
-
-    private final class ChannelBox { var channels: [RecordingTerminalChannel] = [] }
-
-    private func settle(_ condition: () -> Bool) async throws {
-        for _ in 0..<500 where !condition() { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertTrue(condition())
-    }
-
-    func testVisiblePanesFromSeveralServersEachHoldATerminalUntilTheyLeave() async throws {
-        let (scene, channels) = sceneWithTerminals()
-        let routes = (0..<4).map { testTerminalRoute(connectionID: testConnection(serverID: "server-\($0 % 2)")) }
-        let owner = UUID()
-        scene.configureVisibleWorkspaceTerminals(routes, ownerID: owner)
-        XCTAssertEqual(scene.liveTerminalIDs, Set(routes.map(\.id)))
-        try await settle { channels().count == 4 }
-
-        scene.configureVisibleWorkspaceTerminals(Array(routes.prefix(2)), ownerID: owner)
-        XCTAssertEqual(scene.liveTerminalIDs, Set(routes.prefix(2).map(\.id)))
-        try await settle { channels().filter(\.isClosed).count == 2 }
-    }
-
     func testAStaleWorkspaceOwnerCannotClearItsReplacement() {
         let (scene, _) = sceneWithTerminals()
         let first = testTerminalRoute(), replacement = testTerminalRoute()
@@ -379,29 +346,6 @@ final class SceneStateTests: XCTestCase {
         XCTAssertEqual(scene.liveTerminalIDs, [replacement.id])
     }
 
-    // MARK: Background grace
-
-    private final class BackgroundTimeRecorder {
-        var begun = 0
-        var ended = 0
-        var expire: (@MainActor () -> Void)?
-    }
-
-    private func backgroundScene(graceEnds: Bool) -> (SceneModel, BackgroundTimeRecorder, TerminalRoute) {
-        let (scene, _) = sceneWithTerminals()
-        let recorder = BackgroundTimeRecorder()
-        scene.beginBackgroundTime = { expired in
-            recorder.begun += 1
-            recorder.expire = expired
-            return { recorder.ended += 1 }
-        }
-        if graceEnds { scene.backgroundGraceSleep = { _ in } }
-        else { scene.backgroundGraceSleep = { _ in try await Task.sleep(for: .seconds(3_600)) } }
-        let route = testTerminalRoute()
-        scene.attach(route)
-        return (scene, recorder, route)
-    }
-
     func testComingBackInsideTheGracePeriodKeepsTheTerminal() async {
         let (scene, recorder, route) = backgroundScene(graceEnds: false)
         await scene.sceneDidEnterBackground()
@@ -411,23 +355,6 @@ final class SceneStateTests: XCTestCase {
         XCTAssertFalse(scene.isInBackgroundGrace)
         XCTAssertEqual(scene.liveTerminalIDs, [route.id])
         XCTAssertEqual(recorder.ended, 1)
-    }
-
-    func testTheTerminalClosesWhenTheGracePeriodEndsAndReopensOnReturn() async throws {
-        let (scene, recorder, route) = backgroundScene(graceEnds: true)
-        await scene.sceneDidEnterBackground()
-        try await settle { !scene.isInBackgroundGrace && recorder.ended == 1 }
-        XCTAssertTrue(scene.liveTerminalIDs.isEmpty)
-        await scene.sceneDidBecomeActive()
-        XCTAssertEqual(scene.liveTerminalIDs, [route.id])
-    }
-
-    func testTheTerminalClosesWhenIOSTakesTheBackgroundTimeBack() async throws {
-        let (scene, recorder, _) = backgroundScene(graceEnds: false)
-        await scene.sceneDidEnterBackground()
-        try XCTUnwrap(recorder.expire)()
-        try await settle { recorder.ended == 1 }
-        XCTAssertTrue(scene.liveTerminalIDs.isEmpty)
     }
 
     func testASecondBackgroundNoticeDoesNotStartASecondGracePeriod() async {

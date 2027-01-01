@@ -340,6 +340,7 @@ mod tests {
     /// A local server may answer and leave while the client is still sending, as with an upload
     /// that is refused. What it sent first still has to reach the client.
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
     fn an_answer_still_unread_survives_a_far_end_that_stops_taking_data() {
         const ANSWER: usize = 4 * WINDOW;
         const LEFT_UNREAD: usize = 96 * 1024;

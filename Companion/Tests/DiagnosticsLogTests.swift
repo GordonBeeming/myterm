@@ -92,13 +92,43 @@ final class DiagnosticsLogTests: XCTestCase {
         let long = String(repeating: "x", count: 4_000)
 
         for _ in 0..<400 {
-            await log.record(category: "terminal", "output gap, resyncing", detail: long)
+            await log.record(category: "terminal", long)
         }
 
         let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attributes?[.size] as? Int) ?? 0
         XCTAssertLessThanOrEqual(size, DiagnosticsLog.maximumFileBytes,
-                                 "Trimming is by bytes, so long details cannot carry the file over")
+                                 "Trimming is by bytes, so long entries cannot carry the file over")
+        XCTAssertGreaterThan(size, 0)
+    }
+
+    func testALongDetailIsCutWithoutLeavingHalfAToken() async {
+        let log = DiagnosticsLog(fileURL: nil, enabled: true)
+        let token = String(repeating: "q", count: 300) + "7"
+
+        await log.record(category: "a", "long value", detail: String(repeating: "x", count: 4_000))
+        await log.record(category: "b", "token at the cut",
+                         detail: "https://one.example/" + String(repeating: "p", count: 400) + " then " + token + token)
+
+        let details = await log.recent().map(\.detail)
+        XCTAssertEqual(details, ["<long value>", "<address> then"])
+    }
+
+    /// The address shrinks when it is cleaned, so what stood at the cut is inside what is kept.
+    func testASpacedCodeAcrossTheCutLeavesNoDigits() async {
+        let log = DiagnosticsLog(fileURL: nil, enabled: true)
+        let code = "1234 5678"
+        for shown in 0...code.count {
+            let before = "https://one.example/" + String(repeating: "p", count: 600 - 20 - 6 - shown) + " code "
+            await log.record(category: "a", "code at the cut", detail: before + code + " and more")
+        }
+
+        let details = await log.recent().compactMap(\.detail)
+        XCTAssertEqual(details.count, code.count + 1)
+        for detail in details {
+            XCTAssertNil(detail.rangeOfCharacter(from: .decimalDigits), detail)
+            XCTAssertTrue(detail.hasPrefix("<address> code"), detail)
+        }
     }
 
     func testShortIdentifiersAreTruncatedAndNeverNil() {

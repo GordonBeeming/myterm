@@ -2,9 +2,9 @@ import Foundation
 import XCTest
 @testable import MyTermCore
 
-/// The store at the sizes and values a busy user, an agent, or a hostile terminal can push it to.
-final class WorkspaceStoreStressTests: XCTestCase {
-    private func temporaryURL() -> URL {
+/// What `WorkspaceStoreStressTests` and `WorkspaceStoreStressOfflineTests` share.
+class WorkspaceStoreStressTestCase: XCTestCase {
+    func temporaryURL() -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("MyTermCoreStressTests", isDirectory: true)
         XCTAssertNoThrow(try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true))
@@ -14,7 +14,7 @@ final class WorkspaceStoreStressTests: XCTestCase {
     }
 
     /// 500 workspaces spread over 50 folders, every workspace holding one terminal tab.
-    private func makeLargeStore(allPinned: Bool = false) throws -> WorkspaceStore {
+    func makeLargeStore(allPinned: Bool = false) throws -> WorkspaceStore {
         let folders = (0..<50).map { WorkspaceFolder(title: "Folder \($0)") }
         let workspaces = (0..<500).map { index in
             Workspace(
@@ -32,14 +32,10 @@ final class WorkspaceStoreStressTests: XCTestCase {
         try JSONEncoder().encode(snapshot).write(to: url)
         return try WorkspaceStore(persistenceURL: url)
     }
+}
 
-    private func firstTerminal(in store: WorkspaceStore) throws -> (WorkspaceID, TabGroupID, TabID) {
-        let workspace = store.selectedWorkspace
-        let group = try XCTUnwrap(workspace.focusedTabGroup)
-        let tab = try XCTUnwrap(group.tabs.first)
-        return (workspace.id, group.id, tab.id)
-    }
-
+/// The store at the sizes and values a busy user, an agent, or a hostile terminal can push it to.
+final class WorkspaceStoreStressTests: WorkspaceStoreStressTestCase {
     // MARK: - Counts
 
     func testFiveHundredWorkspacesLoadAndRoundTrip() throws {
@@ -51,53 +47,6 @@ final class WorkspaceStoreStressTests: XCTestCase {
         let reloaded = try WorkspaceStore(persistenceURL: store.persistenceURL)
         XCTAssertEqual(reloaded.workspaces.map(\.id), store.workspaces.map(\.id))
         XCTAssertEqual(reloaded.folders.map(\.id), store.folders.map(\.id))
-    }
-
-    /// A burst of mutations costs one encode of the whole snapshot, not one per change. An agent
-    /// that retitles its conversation is the fastest writer the store has, so it is the burst
-    /// that matters. The proof is what the file holds, not a stopwatch: nothing during the burst,
-    /// the last title after the flush.
-    func testABurstOfTitleWritesReachesTheFileOnceAtTheFlush() throws {
-        let store = try makeLargeStore()
-        let (workspaceID, groupID, tabID) = try firstTerminal(in: store)
-        try store.updateTerminalAgentTitle(
-            workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID, agentTitle: "Before the burst"
-        )
-        try store.flush()
-        XCTAssertFalse(store.hasUnsavedChanges)
-
-        let iterations = 20
-        let clock = ContinuousClock()
-        let elapsed = try clock.measure {
-            for index in 0..<iterations {
-                try store.updateTerminalAgentTitle(
-                    workspaceID: workspaceID,
-                    tabGroupID: groupID,
-                    tabID: tabID,
-                    agentTitle: "Title \(index)"
-                )
-            }
-        }
-        // No write happened during the burst: the file still holds the title from before it.
-        XCTAssertTrue(store.hasUnsavedChanges)
-        XCTAssertEqual(titleOnDisk(store), "Before the burst")
-        // A blocking detector only. Per write the burst costs a copy and a repair of the
-        // snapshot, well under a millisecond, but a shared debug CI runner is noisy, so the bound
-        // is loose enough that only a write per mutation (about 7 ms each) could trip it.
-        XCTAssertLessThan(
-            elapsed / iterations,
-            .milliseconds(100),
-            "One agent-title mutation on a 500-workspace store took \(elapsed / iterations); is it writing the file again?"
-        )
-
-        // The one write the run loop would make after the burst.
-        try store.flush()
-        XCTAssertFalse(store.hasUnsavedChanges)
-        XCTAssertEqual(titleOnDisk(store), "Title \(iterations - 1)")
-    }
-
-    private func titleOnDisk(_ store: WorkspaceStore) -> String? {
-        (try? WorkspaceStore(persistenceURL: store.persistenceURL))?.selectedWorkspace.selectedTab?.terminalSession?.agentTitle
     }
 
     func testOneHundredTabsInOnePaneGroupMoveAndPersist() throws {

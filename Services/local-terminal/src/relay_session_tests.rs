@@ -23,6 +23,7 @@ use std::path::Path;
 use std::thread::JoinHandle;
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn canonical_relay_tls_attaches_a_real_owner_and_revocation_preserves_the_shell() -> io::Result<()>
 {
     let root = TestDirectory::new()?;
@@ -498,6 +499,7 @@ impl Drop for Frontend {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn one_device_launches_watches_and_stops_over_two_relay_lanes_at_once() -> io::Result<()> {
     let root = TestDirectory::new()?;
     let path = root.0.join("s");
@@ -584,6 +586,7 @@ fn one_device_launches_watches_and_stops_over_two_relay_lanes_at_once() -> io::R
 
 /// A phone that is attached when its session moves, with control of it and without.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_relay_client_finds_its_session_again_after_a_move() -> io::Result<()> {
     handover_tests::in_a_process_of_its_own(
         "tests::relay_session_tests::a_relay_client_is_attached_during_a_move",
@@ -808,6 +811,7 @@ fn tunnel_frame(stream: u32, bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_lane_past_the_limit_is_told_why() -> io::Result<()> {
     let root = TestDirectory::new()?;
     let path = root.0.join("s");
@@ -867,6 +871,7 @@ fn unfinished_images(folder: &Path) -> io::Result<usize> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn local_and_relay_clients_share_the_account_requests() -> io::Result<()> {
     let root = TestDirectory::new()?;
     let path = root.0.join("s");
@@ -1093,6 +1098,7 @@ fn this_frontend_serves_an_owner_of_an_earlier_release() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_phone_reaches_the_sessions_of_both_owners() -> io::Result<()> {
     handover_tests::in_a_process_of_its_own(
         "tests::relay_session_tests::a_phone_reaches_both_owners_fixture",

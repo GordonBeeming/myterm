@@ -51,6 +51,7 @@ async fn run_through(endings: Vec<Outcome>) -> (usize, Duration) {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn the_link_is_tried_again_after_every_way_it_can_end() {
     let busy = EnrollmentError::Store(rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
@@ -70,6 +71,7 @@ async fn the_link_is_tried_again_after_every_way_it_can_end() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn a_server_the_relay_refuses_waits_long_before_asking_again() {
     assert!(matches!(
         Problem::from(EnrollmentError::RelayDeliveryRejected),
@@ -80,6 +82,7 @@ async fn a_server_the_relay_refuses_waits_long_before_asking_again() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn a_change_to_the_enrollment_ends_a_long_wait() {
     let directory = tempfile::tempdir().unwrap();
     let watched = directory.path().to_path_buf();
@@ -114,6 +117,7 @@ async fn a_change_to_the_enrollment_ends_a_long_wait() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn shutdown_ends_the_wait_at_once() {
     let (stop, permission) = watch::channel(true);
     let link = supervise(

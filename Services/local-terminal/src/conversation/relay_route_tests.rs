@@ -498,6 +498,7 @@ fn host_process_fixture() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn interleaved_frames_reach_their_own_side_unchanged() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -529,6 +530,7 @@ fn interleaved_frames_reach_their_own_side_unchanged() -> io::Result<()> {
 /// The host can be newer than the frontend that carries it, so what a relay client may use is
 /// only what the route says of itself. A frontend without this passes the hello on untouched.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -541,6 +543,7 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
         answer["features"],
         json!([
             "catalogue",
+            "end",
             "images",
             "move",
             "promptGroups",
@@ -553,6 +556,7 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
         answer["routeFeatures"],
         json!([
             "catalogue",
+            "end",
             "images",
             "move",
             "promptGroups",
@@ -579,6 +583,7 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn replies_from_both_sides_never_split_a_frame() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -638,6 +643,7 @@ fn replies_from_both_sides_never_split_a_frame() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_relay_client_that_names_itself_is_closed() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     // 127 is no request either, so it must not pass as one.
@@ -657,6 +663,7 @@ fn a_relay_client_that_names_itself_is_closed() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn without_a_host_requests_are_unsupported_and_the_terminal_works() -> io::Result<()> {
     let mut bridge = Bridge::new()?;
     let mut phone = bridge.client()?;
@@ -677,6 +684,7 @@ fn without_a_host_requests_are_unsupported_and_the_terminal_works() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_host_that_dies_fails_its_requests_and_leaves_the_terminal() -> io::Result<()> {
     let mut bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -711,7 +719,7 @@ fn a_host_that_dies_fails_its_requests_and_leaves_the_terminal() -> io::Result<(
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_host_that_never_answers_does_not_delay_the_terminal() -> io::Result<()> {
     let bridge = Bridge::new()?;
     let _silent = UnixListener::bind(bridge.host_socket())?;
@@ -735,6 +743,7 @@ fn a_host_that_never_answers_does_not_delay_the_terminal() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -759,6 +768,7 @@ fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_relay_client_can_only_name_images_that_it_uploaded() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -778,6 +788,7 @@ fn a_relay_client_can_only_name_images_that_it_uploaded() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_relay_client_can_ask_for_a_move() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -794,6 +805,7 @@ fn a_relay_client_can_ask_for_a_move() -> io::Result<()> {
 
 /// Lanes of one device are separate clients of the host, and neither takes the other's place.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn two_lanes_of_one_device_follow_a_conversation_at_once() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut first = bridge.client()?;
@@ -816,6 +828,7 @@ fn two_lanes_of_one_device_follow_a_conversation_at_once() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn conversations_go_on_when_the_terminal_ends_and_another_opens() -> io::Result<()> {
     for goodbye in [
         (END, b"Detached from local terminal session".as_slice()),
@@ -869,6 +882,7 @@ fn conversations_go_on_when_the_terminal_ends_and_another_opens() -> io::Result<
 /// The order the Companion works in: detach, read to the end of the terminal, then ask for the next
 /// one on the same connection, which can be before the owner has closed the last.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_client_that_reads_to_the_end_of_a_terminal_opens_the_next_on_the_same_connection(
 ) -> io::Result<()> {
     for (ending, text) in [
@@ -915,6 +929,7 @@ fn a_client_that_reads_to_the_end_of_a_terminal_opens_the_next_on_the_same_conne
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_terminal_that_ends_without_a_word_still_closes_the_client() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -935,6 +950,7 @@ fn a_terminal_that_ends_without_a_word_still_closes_the_client() -> io::Result<(
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn an_owner_connection_that_times_out_without_a_terminal_is_replaced() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -953,6 +969,7 @@ fn an_owner_connection_that_times_out_without_a_terminal_is_replaced() -> io::Re
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn without_a_host_connection_a_detached_terminal_closes_the_client() -> io::Result<()> {
     let bridge = Bridge::new()?;
     let mut phone = bridge.client()?;
@@ -970,6 +987,7 @@ fn without_a_host_connection_a_detached_terminal_closes_the_client() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_retiring_frontend_closes_a_client_that_only_has_conversations() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -1015,6 +1033,7 @@ fn accept_vouched(host: &UnixListener) -> io::Result<UnixStream> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_host_that_accepts_nobody_does_not_delay_the_terminal() -> io::Result<()> {
     let bridge = Bridge::new()?;
     let _full = UnixListener::bind(bridge.host_socket())?;
@@ -1035,6 +1054,7 @@ fn a_host_that_accepts_nobody_does_not_delay_the_terminal() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_client_whose_host_died_keeps_its_connection_through_a_detach() -> io::Result<()> {
     for ending in [END, OUTPUT_BEHIND] {
         let mut bridge = Bridge::with_host()?;
@@ -1061,6 +1081,7 @@ fn a_client_whose_host_died_keeps_its_connection_through_a_detach() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_client_that_lets_replies_pile_up_loses_the_host_and_keeps_the_terminal() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -1087,6 +1108,7 @@ fn a_client_that_lets_replies_pile_up_loses_the_host_and_keeps_the_terminal() ->
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_terminal_that_cannot_be_opened_leaves_the_conversations() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -1121,6 +1143,7 @@ fn a_terminal_that_cannot_be_opened_leaves_the_conversations() -> io::Result<()>
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn an_attach_that_meets_a_closing_owner_connection_leaves_the_conversations() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -1148,6 +1171,7 @@ fn an_attach_that_meets_a_closing_owner_connection_leaves_the_conversations() ->
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_revoked_client_gets_no_waiting_request_through() -> io::Result<()> {
     let bridge = Bridge::new()?;
     let host = UnixListener::bind(bridge.host_socket())?;
@@ -1170,6 +1194,7 @@ fn a_revoked_client_gets_no_waiting_request_through() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn every_request_passed_on_is_answered_or_fails() -> io::Result<()> {
     let bridge = Bridge::new()?;
     let host = UnixListener::bind(bridge.host_socket())?;
@@ -1228,7 +1253,7 @@ fn every_request_passed_on_is_answered_or_fails() -> io::Result<()> {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> io::Result<()> {
     let mut bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
@@ -1333,7 +1358,7 @@ fn conversations_take_descriptors_only_from_what_the_terminals_leave() {
     assert!(conversations_fit(budget, pending, 256, MAX_RELAY_LANES));
 
     let mut route = HostRoute::new(None, &CLIENT);
-    route.submit(kind::HELLO, br#"{"id":"h"}"#, Instant::now());
+    route.submit(kind::HELLO, br#"{"id":"h"}"#, Instant::now()); // not-a-wait: the time is only passed in
     let reply = route.next_reply().unwrap();
     assert!(String::from_utf8_lossy(&reply).contains("unsupported"));
     assert!(!route.is_in_use());

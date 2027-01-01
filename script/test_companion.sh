@@ -1,17 +1,36 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# -gt 0 ]]; then
-  if [[ $# -ne 1 || "$1" != "--unit-only" ]]; then
-    echo "Usage: bash script/test_companion.sh [--unit-only]" >&2
-    exit 2
-  fi
-  set -- -only-testing:MyTermCompanionTests
-fi
-
 script_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_directory=$(cd -- "$script_directory/.." && pwd)
 cd "$repo_directory"
+
+usage() {
+  echo "Usage: bash script/test_companion.sh [--unit-only | --offline [TypeName...]]" >&2
+  exit 2
+}
+case "${1:-}" in
+  "") ;;
+  --unit-only)
+    # The unit tests that CI runs, so without the ones that wait.
+    [[ $# -eq 1 ]] || usage
+    set -- -only-testing:MyTermCompanionTests
+    while IFS= read -r file; do
+      set -- "$@" "-skip-testing:MyTermCompanionTests/$(basename "$file" .swift)"
+    done < <(find Companion/Tests/Offline -name '*OfflineTests.swift')
+    ;;
+  --offline)
+    # Only the unit tests that wait: the named types, or all of them.
+    shift
+    [[ $# -gt 0 ]] || set -- $(find Companion/Tests/Offline -name '*OfflineTests.swift' -exec basename {} .swift ';')
+    for type in "$@"; do
+      [[ "$type" == *OfflineTests ]] || usage
+      set -- "$@" "-only-testing:MyTermCompanionTests/$type"
+      shift
+    done
+    ;;
+  *) usage ;;
+esac
 bash script/verify_companion_toolchain.sh 27.1
 
 device_family="${COMPANION_DEVICE_FAMILY:-iPhone}"
@@ -38,8 +57,16 @@ if [[ -z "$device_id" ]]; then
   device_id="$owned_device"
 fi
 
+# Xcode passes a selection of tests that aren't in its project, having run none of them.
+while IFS= read -r file; do
+  if ! grep -qF "$(basename "$file")" Companion/MyTermCompanion.xcodeproj/project.pbxproj; then
+    echo "$file is not in the Xcode project. Run xcodegen in Companion." >&2
+    exit 1
+  fi
+done < <(find Companion/Tests -name '*.swift')
+
 mkdir -p dist
-result_path="dist/companion-${device_family}.xcresult"
+result_path="${COMPANION_RESULT_PATH:-dist/companion-${device_family}.xcresult}"
 if [[ -e "$result_path" ]]; then
   echo "Test results already exist at $result_path; preserve or move them before rerunning." >&2
   exit 1

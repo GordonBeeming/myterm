@@ -162,6 +162,8 @@ public final class ConversationViewModel {
 
     /// The host has let go of this model, so nothing more can be delivered through it.
     @ObservationIgnored var isShutDown = false
+    /// The person closed the tab, so a conversation that was still being started for it must not run.
+    @ObservationIgnored var isTabClosed = false
 
     /// Which list the held message was waiting for, fixed when it was sent.
     @ObservationIgnored var heldKey: ConversationCatalogueKey?
@@ -816,6 +818,13 @@ public final class ConversationViewModel {
                 restoreDraft(text, images: images + files)
                 return
             }
+            // Closed meanwhile: no tab shows the conversation, so nothing may start in it.
+            guard !isShutDown else {
+                isSending = false
+                restoreDraft(text, images: images + files)
+                await end(created)
+                return
+            }
             conversation = created
             createdUse = used
         }
@@ -838,6 +847,8 @@ public final class ConversationViewModel {
                 restoreDraft(text, images: images + files)
             }
         }
+        // The tab went before it could name the conversation, so closing it had nothing to end.
+        if isFirst, isTabClosed { await end(conversation) }
         // An uncertain send counts: the conversation exists, and these are the choices last used.
         if isFirst, !wasRefused { onChoicesUsed?(used.project ?? baseFolder, used) }
         // Settled; what is left is housekeeping that must not hold up the next message.
@@ -925,6 +936,11 @@ public final class ConversationViewModel {
     public func steerQueue() async {
         guard let conversationID, canSteer, let last = queuedMessages.last else { return }
         await perform { try await self.session.steer(through: last, in: conversationID) }
+    }
+
+    private func end(_ conversation: String) async {
+        await perform { try await self.session.end(conversation) }
+        await session.close(conversation)
     }
 
     private func perform(_ action: () async throws -> Void) async {

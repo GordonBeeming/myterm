@@ -22,6 +22,39 @@ struct ActiveProcessClosePrompt: Equatable {
     let processNames: [String]
     var informativeText: String? = nil
     var hasUnverifiedTerminals = false
+    /// Conversations whose agent is working, or has work in the background.
+    var conversationTitles: [String] = []
+    /// Conversations whose server has not said what they are doing.
+    var unverifiedConversationTitles: [String] = []
+
+    /// What closing does, a paragraph for each kind of thing it stops.
+    var detail: String {
+        var detail = [String]()
+        if let informativeText {
+            detail.append(informativeText)
+        } else if !processNames.isEmpty {
+            let names = Dictionary(grouping: processNames, by: { $0 })
+                .map { name, occurrences in occurrences.count == 1 ? name : "\(name) (\(occurrences.count))" }
+                .sorted().joined(separator: ", ")
+            let multiple = processNames.count > 1
+            detail.append("The following process\(multiple ? "es are" : " is") still running: \(names). Closing will terminate \(multiple ? "them" : "it").")
+        }
+        if hasUnverifiedTerminals {
+            detail.append("Foreground activity could not be verified for every saved terminal. Closing will stop any of their shells that are still running.")
+        }
+        func list(_ titles: [String]) -> String { titles.map { "“\($0)”" }.joined(separator: ", ") }
+        let multiple = conversationTitles.count > 1
+        if !conversationTitles.isEmpty {
+            detail.append("\(multiple ? "These conversations are" : "This conversation is") still working: \(list(conversationTitles)). Closing stops the agent\(multiple ? "s" : ""), anything queued and anything running in the background.")
+        }
+        if !unverifiedConversationTitles.isEmpty {
+            detail.append("MyTerm can't tell whether \(list(unverifiedConversationTitles)) is still working. Closing stops anything it is doing.")
+        }
+        if !conversationTitles.isEmpty || !unverifiedConversationTitles.isEmpty {
+            detail.append("You can open a closed conversation again and carry on.")
+        }
+        return detail.joined(separator: "\n\n")
+    }
 }
 
 /// The configured opener as a shell script, and the file it reads as `$1`. A file's name can come
@@ -3750,6 +3783,7 @@ final class AppModel {
             return
         }
         if let conversation = tab.conversationSession {
+            if reason != .allSessionsTerminated && reason != .restoreFailed { endConversation(ofClosed: tab) }
             releaseConversationPane(conversation.paneID)
         }
         if let browser = tab.browserSession {
@@ -3790,7 +3824,7 @@ final class AppModel {
             tabID: tabID
         )
         cleanUpRuntimeObjects(in: closingTab, reason: reason)
-        handle(lifecycle)
+        handle(lifecycle, cleanedUp: tabID)
     }
 
     /// Removes a tab from the store and remembers what went, so Undo can bring it back. The tab is
@@ -3831,7 +3865,9 @@ final class AppModel {
         store.workspaces.first(where: { $0.id == workspaceID })?.tab(id: tabID)
     }
 
-    private func handle(_ lifecycle: WorkspaceLifecycleChange) {
+    /// `cleanedUp` is a tab the caller has already taken down. Ending its conversation a second time
+    /// could stop what another device has asked of it since.
+    private func handle(_ lifecycle: WorkspaceLifecycleChange, cleanedUp: TabID? = nil) {
         if let removedWorkspace = lifecycle.removedWorkspace {
             // Closing a final tab can remove its workspace too. Preserve scoped entries only if
             // the store retained that identity, rather than treating every tab close as deletion.
@@ -3839,7 +3875,9 @@ final class AppModel {
                 terminalSnippetStore.removeWorkspace(removedWorkspace.id.rawValue)
             }
             maximizedTabGroupsByWorkspace[removedWorkspace.id] = nil
-            cleanUpRuntimeObjects(in: removedWorkspace, reason: .workspaceRemovedWithLastTab)
+            for tab in removedWorkspace.allTabs where tab.id != cleanedUp {
+                cleanUpRuntimeObjects(in: tab, reason: .workspaceRemovedWithLastTab)
+            }
         }
         if let replacementWorkspace = lifecycle.replacementWorkspace {
             restoreRuntimeObjects(in: replacementWorkspace)
@@ -4222,7 +4260,8 @@ final class AppModel {
             processNames: tabs.flatMap(activeProcessNames(in:)),
             title: title,
             confirmButtonTitle: confirmButtonTitle,
-            hasUnverifiedTerminals: tabs.contains(where: hasUnverifiedSavedShell(in:))
+            hasUnverifiedTerminals: tabs.contains(where: hasUnverifiedSavedShell(in:)),
+            conversations: conversationsStopped(byClosing: tabs)
         )
     }
 
@@ -4250,40 +4289,29 @@ final class AppModel {
         title: String,
         confirmButtonTitle: String,
         informativeText: String? = nil,
-        hasUnverifiedTerminals: Bool = false
+        hasUnverifiedTerminals: Bool = false,
+        conversations: (running: [String], unverified: [String]) = ([], [])
     ) -> Bool {
-        guard !processNames.isEmpty || hasUnverifiedTerminals else { return true }
+        guard !processNames.isEmpty || hasUnverifiedTerminals || !conversations.running.isEmpty
+            || !conversations.unverified.isEmpty else { return true }
         return confirmClosingActiveProcesses(
             ActiveProcessClosePrompt(
                 title: title,
                 confirmButtonTitle: confirmButtonTitle,
                 processNames: processNames,
                 informativeText: informativeText,
-                hasUnverifiedTerminals: hasUnverifiedTerminals
+                hasUnverifiedTerminals: hasUnverifiedTerminals,
+                conversationTitles: conversations.running,
+                unverifiedConversationTitles: conversations.unverified
             )
         )
     }
 
     private static func presentActiveProcessClosePrompt(_ prompt: ActiveProcessClosePrompt) -> Bool {
-        let groupedNames = Dictionary(grouping: prompt.processNames, by: { $0 })
-            .map { name, occurrences in
-                occurrences.count == 1 ? name : "\(name) (\(occurrences.count))"
-            }
-            .sorted()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = prompt.title
-        var detail = [String]()
-        if let informativeText = prompt.informativeText {
-            detail.append(informativeText)
-        } else if !groupedNames.isEmpty {
-            let multiple = prompt.processNames.count > 1
-            detail.append("The following process\(multiple ? "es are" : " is") still running: \(groupedNames.joined(separator: ", ")). Closing will terminate \(multiple ? "them" : "it").")
-        }
-        if prompt.hasUnverifiedTerminals {
-            detail.append("Foreground activity could not be verified for every saved terminal. Closing will stop any of their shells that are still running.")
-        }
-        alert.informativeText = detail.joined(separator: "\n\n")
+        alert.informativeText = prompt.detail
         alert.addButton(withTitle: prompt.confirmButtonTitle)
         alert.buttons.first?.hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")

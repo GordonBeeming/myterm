@@ -895,6 +895,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_group_of_only_an_uncollected_process_refuses_until_it_is_collected() {
         let mut child = group_of("exit 0");
         let group = child.id() as libc::pid_t;
@@ -919,6 +920,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn what_a_process_left_running_is_ended() {
         let mut child = group_of("sleep 30 >/dev/null & echo $!");
         let mut pid = String::new();
@@ -941,6 +943,7 @@ mod tests {
     /// The host's own order: the running group is killed, its leader collected, and the
     /// group signalled again while its helpers may not have been collected yet.
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn killing_helpers_along_with_their_leader_is_not_a_failure() {
         for _ in 0..50 {
             let mut child = group_of("sleep 30 & sleep 30 & echo; exec >&-; wait");
@@ -959,6 +962,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_process_that_stays_alive_is_reported() {
         let mut child = group_of("exec sleep 30");
         let group = child.id() as libc::pid_t;
@@ -1011,6 +1015,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_signed_out_standard_login_leaves_claude_on_offer() {
         let root = tempfile::tempdir().expect("a temporary folder");
         let path = root.path().join("claude");
@@ -1076,6 +1081,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_process_that_does_not_stop_is_kept_and_nothing_replaces_it() {
         static IGNORED: AtomicUsize = AtomicUsize::new(2);
         fn stubborn(group: libc::pid_t) -> io::Result<()> {
@@ -1102,6 +1108,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_process_the_kernel_keeps_after_it_ended_is_stopped() {
         fn nothing(_: libc::pid_t) -> io::Result<()> {
             Ok(())
@@ -1118,6 +1125,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn what_outlived_its_leader_is_checked_again_on_the_next_stop() {
         static DEAF: AtomicBool = AtomicBool::new(true);
         fn deaf(group: libc::pid_t) -> io::Result<()> {
@@ -1163,6 +1171,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_refresh_that_is_never_answered_gives_way_to_the_next() {
         let root = tempfile::tempdir().unwrap();
         let claude = answering_once(
@@ -1182,6 +1191,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_first_list_that_was_refused_can_be_asked_for_again() {
         let root = tempfile::tempdir().unwrap();
         let claude = answering_once(
@@ -1198,6 +1208,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_probe_leaves_nothing_of_its_group_behind() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"]);

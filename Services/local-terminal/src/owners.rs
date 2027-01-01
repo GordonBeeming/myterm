@@ -686,7 +686,7 @@ pub(crate) mod tests {
             let mut unrouted = Unrouted::new(alone);
             let (decision, passed) = sent(&mut unrouted, &launch(1)?);
             assert!(matches!(decision, Decision::Undecided) && passed.is_empty());
-            unrouted.waits = Instant::now().checked_sub(SETTLE_LIMIT);
+            unrouted.waits = Instant::now().checked_sub(SETTLE_LIMIT); // not-a-wait: sets the clock back by hand
             let (decision, passed) = sent(&mut unrouted, &[]);
             if update == Update::Pending {
                 let refusal = frame(END, UNFINISHED.as_bytes())?;

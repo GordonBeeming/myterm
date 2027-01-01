@@ -3,15 +3,12 @@ import Foundation
 import MyTermCore
 import MyTermPlatform
 import XCTest
-
 @testable import MyTerm
 
-/// The life of an agent session in a pane, driven through the same path the hooks use: the
-/// terminal session's event callback. Every test here is an order of events the hooks can
-/// actually produce, or a process event that arrives around them.
+/// What `AgentLifecycleTests` and `AgentLifecycleOfflineTests` share.
 @MainActor
-final class AgentLifecycleTests: XCTestCase {
-    private var directories: [URL] = []
+class AgentLifecycleTestCase: XCTestCase {
+    var directories: [URL] = []
 
     override func tearDown() async throws {
         for directory in directories {
@@ -19,6 +16,83 @@ final class AgentLifecycleTests: XCTestCase {
         }
     }
 
+    // MARK: - Fixture
+
+    @MainActor
+    struct Fixture {
+        let model: AppModel
+        let engine: CapturingEngine
+        let session: CapturingSession
+        let directory: URL
+        let workspaceID: WorkspaceID
+        let tabGroupID: TabGroupID
+        let tabID: TabID
+
+        var savedSession: AgentSessionHandle? {
+            savedSession(of: tabID)
+        }
+
+        func terminalSessionID() throws -> TerminalSessionID {
+            try XCTUnwrap(model.tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession?.id)
+        }
+
+        func savedSession(of tabID: TabID) -> AgentSessionHandle? {
+            model.tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession?.agentSession
+        }
+
+        var displayTitle: String? {
+            model.tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+                .map { $0.customTitle ?? $0.automaticDisplayTitle }
+        }
+
+        func emit(_ activity: AgentActivity, agent: String = "claude", session sessionID: String) {
+            session.emit(.agentActivity(AgentActivityReport(agent: agent, activity: activity, sessionID: sessionID)))
+        }
+
+        func title(_ title: String) {
+            session.emit(.titleChanged(title))
+        }
+    }
+
+    func makeFixture(in existing: URL? = nil, isActive: Bool) throws -> Fixture {
+        let directory: URL
+        if let existing {
+            directory = existing
+        } else {
+            directory = FileManager.default.temporaryDirectory
+                .appending(path: "myterm-agent-lifecycle-\(UUID().uuidString)", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            directories.append(directory)
+        }
+        let engine = CapturingEngine()
+        let model = try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: engine,
+            startsTerminalProcesses: true,
+            makeAgentNotificationPoster: { RecordingNotificationPoster() },
+            isApplicationActive: { isActive }
+        )
+        let workspace = model.selectedWorkspace
+        let group = try XCTUnwrap(workspace.orderedGroups.first)
+        let session = try XCTUnwrap(engine.sessions.first)
+        return Fixture(
+            model: model,
+            engine: engine,
+            session: session,
+            directory: directory,
+            workspaceID: workspace.id,
+            tabGroupID: group.id,
+            tabID: group.selectedTabID
+        )
+    }
+}
+
+/// The life of an agent session in a pane, driven through the same path the hooks use: the
+/// terminal session's event callback. Every test here is an order of events the hooks can
+/// actually produce, or a process event that arrives around them.
+@MainActor
+final class AgentLifecycleTests: AgentLifecycleTestCase {
     // MARK: - Hook order
 
     func testStartupCommandWarningShowsItsMessageWithoutEndingTheTerminal() throws {
@@ -47,60 +121,6 @@ final class AgentLifecycleTests: XCTestCase {
     func testTheReconnectNoticeWaitsFiveSecondsFromTheDropByDefault() throws {
         let fixture = try makeFixture(isActive: false)
         XCTAssertEqual(fixture.model.reconnectNoticeDelay, .seconds(5))
-    }
-
-    func testAPaneThatReconnectsWithinTheGraceNeverShowsTheReconnectingNotice() async throws {
-        let fixture = try makeFixture(isActive: false)
-        fixture.model.reconnectNoticeDelay = .milliseconds(120)
-        let sessionID = try fixture.terminalSessionID()
-
-        fixture.session.emit(.transportInterrupted("MyTerm server is unavailable."))
-        XCTAssertNil(fixture.model.terminalNotices[sessionID], "nothing is shown the moment the connection drops")
-        fixture.session.emit(.transportAttached)
-        try await Task.sleep(for: .milliseconds(250))
-
-        XCTAssertNil(fixture.model.terminalNotices[sessionID])
-    }
-
-    func testAPaneStillReconnectingAfterTheGraceShowsTheNoticeAndClearsItWhenBack() async throws {
-        let fixture = try makeFixture(isActive: false)
-        fixture.model.reconnectNoticeDelay = .milliseconds(40)
-        let sessionID = try fixture.terminalSessionID()
-        fixture.session.isTransportAttached = false
-
-        fixture.session.emit(.transportInterrupted("MyTerm server is unavailable."))
-        // A busy machine can hold up the timer for seconds, so this waits for the notice itself.
-        let deadline = ContinuousClock.now + .seconds(30)
-        while fixture.model.terminalNotices[sessionID] == nil, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertEqual(fixture.model.terminalNotices[sessionID],
-                       TerminalPaneNotice(message: "MyTerm server is unavailable.", kind: .reconnecting))
-
-        fixture.session.emit(.transportAttached)
-        XCTAssertNil(fixture.model.terminalNotices[sessionID])
-    }
-
-    func testAPaneThatIsBackWhenTheTimerFiresShowsNothingEvenIfTheAttachEventWasMissed() async throws {
-        let fixture = try makeFixture(isActive: false)
-        fixture.model.reconnectNoticeDelay = .milliseconds(40)
-        let sessionID = try fixture.terminalSessionID()
-        fixture.session.isTransportAttached = false
-        fixture.session.emit(.transportInterrupted("MyTerm server is unavailable."))
-        fixture.session.isTransportAttached = true
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertNil(fixture.model.terminalNotices[sessionID], "the pane's own state is checked, not just the events")
-    }
-
-    func testAShellThatEndsWhileTheNoticeIsPendingNeverGetsIt() async throws {
-        let fixture = try makeFixture(isActive: false)
-        fixture.model.reconnectNoticeDelay = .milliseconds(60)
-        let sessionID = try fixture.terminalSessionID()
-        fixture.session.isTransportAttached = false
-        fixture.session.emit(.transportInterrupted("MyTerm server is unavailable."))
-        fixture.session.emit(.processTerminated(exitCode: 0))
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertNotEqual(fixture.model.terminalNotices[sessionID]?.kind, .reconnecting)
     }
 
     func testAnAgentBecomingBusyIsRecordedEvenIfItFinishesBeforeTheNextSample() throws {
@@ -133,22 +153,6 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.model.legacyRestartBlockingCount, 1, "a pane getting back to its shell is not idle")
         fixture.session.isRunning = false
         XCTAssertEqual(fixture.model.legacyRestartBlockingCount, 0, "a pane whose shell ended holds nothing up")
-    }
-
-    func testAFailureAfterTheWindowStillShowsTheRecoveryBarAndNothingOverwritesIt() async throws {
-        let fixture = try makeFixture(isActive: false)
-        fixture.model.reconnectNoticeDelay = .milliseconds(120)
-        let sessionID = try fixture.terminalSessionID()
-        fixture.session.isTransportAttached = false
-
-        fixture.session.emit(.transportInterrupted("MyTerm server is unavailable."))
-        fixture.session.emit(.failed(TerminalSessionFailure(message: "The local Rust server is unavailable.")))
-        XCTAssertEqual(fixture.model.terminalNotices[sessionID]?.kind, .error)
-        try await Task.sleep(for: .milliseconds(250))
-
-        XCTAssertEqual(fixture.model.terminalNotices[sessionID],
-                       TerminalPaneNotice(message: "The local Rust server is unavailable.", kind: .error),
-                       "a late reconnecting notice must not replace the failure")
     }
 
     // MARK: - Terminal problems stay on their own pane
@@ -1414,81 +1418,10 @@ final class AgentLifecycleTests: XCTestCase {
         XCTAssertNil(fixture.model.agentAttention(forTab: fixture.tabID))
         XCTAssertTrue(fixture.model.agentInbox.history.isEmpty)
     }
-
-    // MARK: - Fixture
-
-    @MainActor
-    private struct Fixture {
-        let model: AppModel
-        let engine: CapturingEngine
-        let session: CapturingSession
-        let directory: URL
-        let workspaceID: WorkspaceID
-        let tabGroupID: TabGroupID
-        let tabID: TabID
-
-        var savedSession: AgentSessionHandle? {
-            savedSession(of: tabID)
-        }
-
-        func terminalSessionID() throws -> TerminalSessionID {
-            try XCTUnwrap(model.tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession?.id)
-        }
-
-        func savedSession(of tabID: TabID) -> AgentSessionHandle? {
-            model.tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.terminalSession?.agentSession
-        }
-
-        var displayTitle: String? {
-            model.tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
-                .map { $0.customTitle ?? $0.automaticDisplayTitle }
-        }
-
-        func emit(_ activity: AgentActivity, agent: String = "claude", session sessionID: String) {
-            session.emit(.agentActivity(AgentActivityReport(agent: agent, activity: activity, sessionID: sessionID)))
-        }
-
-        func title(_ title: String) {
-            session.emit(.titleChanged(title))
-        }
-    }
-
-    private func makeFixture(in existing: URL? = nil, isActive: Bool) throws -> Fixture {
-        let directory: URL
-        if let existing {
-            directory = existing
-        } else {
-            directory = FileManager.default.temporaryDirectory
-                .appending(path: "myterm-agent-lifecycle-\(UUID().uuidString)", directoryHint: .isDirectory)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            directories.append(directory)
-        }
-        let engine = CapturingEngine()
-        let model = try AppModel(
-            channel: .development,
-            applicationSupportDirectory: directory,
-            terminalEngine: engine,
-            startsTerminalProcesses: true,
-            makeAgentNotificationPoster: { RecordingNotificationPoster() },
-            isApplicationActive: { isActive }
-        )
-        let workspace = model.selectedWorkspace
-        let group = try XCTUnwrap(workspace.orderedGroups.first)
-        let session = try XCTUnwrap(engine.sessions.first)
-        return Fixture(
-            model: model,
-            engine: engine,
-            session: session,
-            directory: directory,
-            workspaceID: workspace.id,
-            tabGroupID: group.id,
-            tabID: group.selectedTabID
-        )
-    }
 }
 
 @MainActor
-private final class CapturingEngine: TerminalEngine {
+final class CapturingEngine: TerminalEngine {
     private(set) var configurations: [TerminalSessionConfiguration] = []
     private(set) var sessions: [CapturingSession] = []
 
@@ -1501,7 +1434,7 @@ private final class CapturingEngine: TerminalEngine {
 }
 
 @MainActor
-private final class CapturingSession: TerminalProcessSession {
+final class CapturingSession: TerminalProcessSession {
     var isRunning = false
     var isStarting = false
     var isTransportAttached = true

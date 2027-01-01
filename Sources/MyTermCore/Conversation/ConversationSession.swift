@@ -252,6 +252,42 @@ public final class ConversationSession {
                               as: ConversationEmptyResult.self)
     }
 
+    /// Stops the turn, the queue and whatever runs in the background, because the person closed the
+    /// conversation. It stays as it is, and their next message starts its agent again.
+    public func end(_ conversation: String) async throws {
+        _ = try await request(ConversationRequest.Interrupt(conversation: conversation, end: true),
+                              as: ConversationEmptyResult.self)
+        // The list says who has it. One that is not in the list may be an earlier host's too, and
+        // asking again does nothing where the agent has already ended.
+        let summary = conversations.first { $0.id == conversation }
+        let mayBeAnEarlierHosts = summary == nil || summary?.heldBy != nil
+        guard !supports(ConversationFeature.end) || mayBeAnEarlierHosts,
+              supports(ConversationFeature.stopBackground) else { return }
+        // A host from before `end` took that for a stop of the turn alone, and it refuses to stop
+        // the background work until that turn is over.
+        for attempt in 1...Self.backgroundStopAttempts {
+            do {
+                try await stopBackground(conversation)
+                return
+            } catch ConversationSessionError.server where attempt < Self.backgroundStopAttempts {
+                try await Task.sleep(for: .milliseconds(500))
+            }
+        }
+    }
+
+    private static let backgroundStopAttempts = 10
+
+    /// Whether ending the conversation would stop anything. Nil when that is not known, as before
+    /// the server has answered or when it left the conversation out of its list.
+    public func isRunning(_ conversation: String) -> Bool? {
+        guard isReady else { return nil }
+        if liveConversations.contains(conversation), let state = timelines[conversation]?.state {
+            return state.isRunning
+        }
+        if let summary = conversations.first(where: { $0.id == conversation }) { return summary.state.isRunning }
+        return conversations.isEmpty || conversationsTruncated ? nil : false
+    }
+
     public func setModel(_ model: String, in conversation: String) async throws {
         _ = try await request(ConversationRequest.SetModel(conversation: conversation, model: model),
                               as: ConversationEmptyResult.self)

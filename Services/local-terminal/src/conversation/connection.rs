@@ -23,8 +23,9 @@ use super::util::lock;
 
 /// What this server does beyond the first protocol. A client sends a new kind of request only
 /// when it is named here: an older server may close the stream on one it does not know.
-const FEATURES: [&str; 7] = [
+const FEATURES: [&str; 8] = [
     "catalogue",
+    "end",
     "images",
     "move",
     "promptGroups",
@@ -550,13 +551,16 @@ impl Connection {
             }
             kind::INTERRUPT => {
                 let interrupt: protocol::Interrupt = body(value)?;
-                self.host.command(
-                    &interrupt.conversation,
+                let reply = self.responder(request);
+                let command = if interrupt.end {
+                    Command::End { reply }
+                } else {
                     Command::Interrupt {
                         background: interrupt.background,
-                        reply: self.responder(request),
-                    },
-                )?;
+                        reply,
+                    }
+                };
+                self.host.command(&interrupt.conversation, command)?;
             }
             kind::SET_MODEL => {
                 let set: protocol::SetModel = body(value)?;

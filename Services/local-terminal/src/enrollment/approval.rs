@@ -338,7 +338,7 @@ mod tests {
             binding.request.clone(),
         )
         .unwrap();
-        expired.started = Instant::now()
+        expired.started = Instant::now() // not-a-wait: sets the start time back by hand
             .checked_sub(Duration::from_secs(300))
             .unwrap();
         assert!(expired.begin_exchange(binding).is_err());

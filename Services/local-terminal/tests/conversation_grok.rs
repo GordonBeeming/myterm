@@ -152,6 +152,7 @@ fn live_question_round_trips_through_the_host() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_partial_permission_change_retires_the_process() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
