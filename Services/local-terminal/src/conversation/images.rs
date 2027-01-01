@@ -86,7 +86,10 @@ pub(super) fn keep(image: &Image, folder: &Path) -> Result<Image, Failure> {
         Failure::internal(format!("{} could not be kept.", image.name))
     };
     let Some((kind, bytes)) = read(image) else {
-        return Err(Failure::invalid(format!("{} could not be read.", image.name)));
+        return Err(Failure::invalid(format!(
+            "{} could not be read.",
+            image.name
+        )));
     };
     let extension = match kind {
         "image/jpeg" => "jpg",
@@ -155,16 +158,27 @@ pub fn for_claude(input: Input) -> Value {
     if input.images.is_empty() {
         return json!(input.text);
     }
+    embedded(
+        input,
+        |kind, data| json!({"type":"image","source":{"type":"base64","media_type":kind,"data":data}}),
+    )
+}
+
+pub fn for_grok(input: Input) -> Value {
+    embedded(
+        input,
+        |kind, data| json!({"type":"image","mimeType":kind,"data":data}),
+    )
+}
+
+fn embedded(input: Input, image_block: impl Fn(&str, String) -> Value) -> Value {
     let mut content = vec![json!({"type": "text", "text": input.text})];
     for image in input.images {
         let found = read(image);
         content.push(json!({"type": "text", "text": label(image, found.is_some())}));
         if let Some((kind, bytes)) = found {
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            content.push(json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": kind, "data": data},
-            }));
+            content.push(image_block(kind, data));
         }
     }
     Value::Array(content)
@@ -218,6 +232,11 @@ mod tests {
         assert_eq!(claude[2]["source"]["data"], data);
         assert!(claude[3]["text"].as_str().unwrap().contains("no longer"));
         assert_eq!(claude.as_array().unwrap().len(), 4);
+
+        let grok = for_grok(input);
+        assert_eq!(grok[2], json!({"type":"image", "mimeType":"image/png", "data":data}));
+        assert_eq!(grok[3],claude[3]);
+        assert_eq!(grok.as_array().unwrap().len(),4);
 
         let codex = for_codex(input);
         assert_eq!(codex[2], json!({"type": "localImage", "path": path}));

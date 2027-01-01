@@ -201,6 +201,89 @@ final class ConversationTimelineTests: XCTestCase {
         XCTAssertEqual(timeline.entries, whole.entries)
     }
 
+    func testUpdatesSeparateRunsOfWorkWhileStreamingAndOnReplay() throws {
+        var timeline = ConversationTimeline()
+        var log: [ConversationSequencedEvent] = []
+        func apply(_ event: ConversationEvent) {
+            let next = ConversationSequencedEvent(seq: log.count + 1, event: event)
+            log.append(next)
+            timeline.apply(event, seq: next.seq)
+        }
+        func groups() -> [ConversationWorkGroup] {
+            timeline.entries.compactMap { if case .work(let group) = $0 { group } else { nil } }
+        }
+        apply(.turnStarted(turn: "t"))
+        for (index, count) in [1, 6, 1].enumerated() {
+            let message = "m\(index)"
+            apply(.itemStarted(.init(item: message, turn: "t", kind: .text, headline: "Progress update")))
+            timeline.apply(.itemDelta(item: message, offset: 0, text: "Checking"), seq: nil)
+            guard case .answer(let update) = timeline.entries.last else { return XCTFail() }
+            XCTAssertEqual(update.text, "Checking")
+            XCTAssertTrue(update.isStreaming)
+            apply(.itemCompleted(.init(item: message, status: .ok, headline: "Progress update",
+                                       text: "Checking step \(index)")))
+            for number in 0..<count {
+                let tool = "tool\(index)-\(number)"
+                apply(.itemStarted(.init(item: tool, turn: "t", kind: .tool, headline: "Running")))
+                if index != 2 {
+                    apply(.itemCompleted(.init(item: tool, status: .ok, headline: "Ran")))
+                }
+            }
+            if index == 1 {
+                apply(.itemStarted(.init(item: "r", turn: "t", kind: .thinking, headline: "Thinking")))
+                apply(.itemCompleted(.init(item: "r", status: .ok, headline: "Thought")))
+            }
+        }
+        XCTAssertEqual(timeline.entries.map(\.id), [
+            "answer:m0", "work:t", "answer:m1", "work:t:tool1-0", "answer:m2", "work:t:tool2-0",
+        ])
+        XCTAssertEqual(groups().map(\.isRunning), [false, false, true])
+        XCTAssertEqual(groups().map(\.toolCalls), [1, 6, 1])
+        XCTAssertEqual(groups()[1].items.last?.kind, .thinking)
+        apply(.turnCompleted(.init(turn: "t", status: .interrupted, durationMs: 5000, toolCalls: 8)))
+        XCTAssertEqual(groups().map(\.isRunning), [false, false, false])
+        XCTAssertEqual(groups().map(\.toolCalls), [1, 6, 1])
+        XCTAssertEqual(groups().map(\.status), [nil, nil, .interrupted])
+        XCTAssertEqual(groups().map(\.turnDurationMs), [nil, nil, 5000])
+        var replay = ConversationTimeline()
+        replay.apply(log)
+        XCTAssertEqual(replay.entries, timeline.entries)
+    }
+
+    func testAnOverlappingToolFinishesInItsOriginalGroup() {
+        var timeline = ConversationTimeline()
+        timeline.apply(.itemStarted(.init(item: "one", turn: "t", kind: .tool, headline: "First")), seq: 1)
+        timeline.apply(.itemStarted(.init(item: "a", turn: "t", kind: .text, headline: "Update")), seq: 2)
+        timeline.apply(.itemStarted(.init(item: "two", turn: "t", kind: .tool, headline: "Second")), seq: 3)
+        let time = Date(timeIntervalSince1970: 123)
+        timeline.apply(.itemCompleted(.init(item: "one", status: .ok, headline: "Done")), seq: 4, at: time)
+        guard case .work(let first) = timeline.entries.first,
+              case .work(let second) = timeline.entries.last else { return XCTFail() }
+        XCTAssertEqual(timeline.time(of: .work(first)), time)
+        XCTAssertFalse(first.isRunning)
+        XCTAssertEqual(first.items.first?.headline, "Done")
+        XCTAssertTrue(second.isRunning)
+        XCTAssertEqual(second.headline, "Second")
+    }
+
+    func testChildWorkStaysWithItsParentAcrossAnUpdate() {
+        var timeline = ConversationTimeline()
+        timeline.apply(.itemStarted(.init(item: "task", turn: "t", kind: .tool, headline: "Explore")), seq: 1)
+        timeline.apply(.itemStarted(.init(item: "a", turn: "t", kind: .text, headline: "Update")), seq: 2)
+        timeline.apply(.itemStarted(.init(item: "b", turn: "t", kind: .tool, headline: "Test")), seq: 3)
+        timeline.apply(.itemStarted(.init(item: "child", turn: "t", kind: .text, headline: "Read",
+                                          parent: "task")), seq: 4)
+        timeline.apply(.itemCompleted(.init(item: "b", status: .ok, headline: "Tested")), seq: 5)
+        timeline.apply(.stateChanged(.init(kind: .working, headline: "Explore")), seq: 6)
+        guard case .work(let first) = timeline.entries.first,
+              case .work(let second) = timeline.entries.last else { return XCTFail() }
+        XCTAssertEqual(first.items.map(\.id), ["task", "child"])
+        XCTAssertTrue(first.isRunning)
+        XCTAssertEqual(second.items.map(\.id), ["b"])
+        XCTAssertFalse(second.isRunning)
+        XCTAssertNil(second.headline)
+    }
+
     func testDeltasStreamByByteOffset() {
         var timeline = ConversationTimeline()
         timeline.apply(.turnStarted(turn: "t"), seq: 1)
@@ -241,9 +324,9 @@ final class ConversationTimelineTests: XCTestCase {
         apply(user("m1"))
         apply(user("m2"))
         apply(answer("a1"))
-        XCTAssertEqual(timeline.settledEntries.map(\.id), ["work:t", "answer:a1"])
+        XCTAssertEqual(timeline.settledEntries.map(\.id), ["answer:a1"])
         XCTAssertEqual(timeline.waitingMessages.map(\.id), ["m1", "m2"])
-        XCTAssertEqual(timeline.entries.map(\.id), ["work:t", "answer:a1", "message:m1", "message:m2"])
+        XCTAssertEqual(timeline.entries.map(\.id), ["answer:a1", "message:m1", "message:m2"])
 
         // Steered and handed back, it is still waiting.
         apply(.messageDelivery(message: "m1", delivery: .steering))
@@ -254,7 +337,7 @@ final class ConversationTimelineTests: XCTestCase {
         apply(.messageDelivery(message: "m1", delivery: .delivered))
         apply(answer("a2"))
         XCTAssertEqual(timeline.entries.map(\.id),
-                       ["work:t", "answer:a1", "message:m1", "answer:a2", "message:m2"])
+                       ["answer:a1", "message:m1", "answer:a2", "message:m2"])
 
         // Between turns it goes on waiting, and so does one that joins it there.
         apply(.stateChanged(.init(kind: .waiting, waitingFor: .message)))
@@ -270,7 +353,7 @@ final class ConversationTimelineTests: XCTestCase {
         apply(.turnStarted(turn: "t2"))
         apply(.messageDelivery(message: "m2", delivery: .delivered))
         XCTAssertEqual(timeline.settledEntries.map(\.id),
-                       ["work:t", "answer:a1", "message:m1", "answer:a2", "message:m3", "message:m2", "work:t2",
+                       ["answer:a1", "message:m1", "answer:a2", "message:m3", "message:m2", "work:t2",
                         "message:m4"])
         XCTAssertEqual(timeline.waitingMessages, [])
     }

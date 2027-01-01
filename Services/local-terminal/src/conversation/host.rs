@@ -28,6 +28,7 @@ use super::claude::ClaudeFactory;
 use super::codex::CodexFactory;
 use super::events::{Event, EventBody, Permissions, State, Summary, WaitingFor};
 use super::fanout::Hub;
+use super::grok::GrokFactory;
 use super::open::Shims;
 use super::processes::{self, Started};
 use super::protocol::{self, kind, ErrorCode, Failure};
@@ -122,7 +123,7 @@ impl Config {
             uploads_directory: None,
             setup_script: None,
             retire_interval: Duration::from_secs(60),
-            agents: vec![Arc::new(ClaudeFactory), Arc::new(CodexFactory)],
+            agents: vec![Arc::new(ClaudeFactory), Arc::new(CodexFactory), Arc::new(GrokFactory)],
             max_live_agents: 16,
             idle_timeout: Duration::from_secs(30 * 60),
             setup_timeout: Duration::from_secs(20),

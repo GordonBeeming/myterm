@@ -20,6 +20,14 @@ final class ConversationPaneTests: XCTestCase {
                                 folder: "/tmp/projects/demo", title: "Fast input drops")
     }
 
+    func testGrokConversationSurvivesReloadWithItsIdentity() throws {
+        let agent = try JSONDecoder().decode(ConversationAgent.self, from: Data(#""grok""#.utf8))
+        XCTAssertEqual(agent, .grok)
+        XCTAssertEqual(agent.agentIdentity, .grok)
+        let tab = Tab.conversation(ConversationPaneSession(conversationID: "session", agent: agent, baseFolder: "/tmp"))
+        XCTAssertEqual(try JSONDecoder().decode(Tab.self, from: JSONEncoder().encode(tab)), tab)
+    }
+
     func testConversationTabSurvivesEncodingAndReloading() throws {
         let tab = Tab.conversation(pane())
         XCTAssertEqual(try JSONDecoder().decode(Tab.self, from: JSONEncoder().encode(tab)), tab)

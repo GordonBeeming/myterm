@@ -80,6 +80,7 @@ public extension ConversationAgent {
         switch self {
         case .claude: .claude
         case .codex: .codex
+        case .grok: .grok
         case .scripted, .other: nil
         }
     }

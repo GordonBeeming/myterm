@@ -266,6 +266,94 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(link("/w/a%20b.md#L12"), file)
     }
 
+    func testBareFileReferencesKeepTheirSpellingAndSurroundingPunctuation() {
+        let file = URL(filePath: "/tmp/a (1).html", directoryHint: .notDirectory)
+        XCTAssertEqual(ConversationMarkdown.inlines("See (file:///tmp/a%20(1).html), /tmp/a%20(1).html:12:3."), [
+            .init("See ("), .init("file:///tmp/a%20(1).html", link: file), .init("), "),
+            .init("/tmp/a%20(1).html:12:3", link: file), .init("."),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines("`/tmp/a (1).html`"), [
+            .init("/tmp/a (1).html", isCode: true, link: file),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines("`/tmp/a%20b.html` `file:///tmp/a%20b.html`"), [
+            .init("/tmp/a%20b.html", isCode: true, link: URL(filePath: "/tmp/a%20b.html")),
+            .init(" "),
+            .init("file:///tmp/a%20b.html", isCode: true, link: URL(filePath: "/tmp/a b.html")),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines("{/tmp/a%20(1).html}"), [
+            .init("{"), .init("/tmp/a%20(1).html", link: file), .init("}"),
+        ])
+        let underscored = URL(filePath: "/tmp/report_", directoryHint: .notDirectory)
+        for reference in ["/tmp/report_", "file:///tmp/report_"] {
+            XCTAssertEqual(ConversationMarkdown.inlines(reference), [.init(reference, link: underscored)])
+        }
+        let formatted = ConversationMarkdown.inlines("*a **b /tmp/a%20(1).html***")
+        XCTAssertEqual(formatted.filter { $0.link != nil }, [.init("/tmp/a%20(1).html", link: file)])
+    }
+
+    func testAnEscapedTablePipeIsPartOfTheFileName() throws {
+        let web = try XCTUnwrap(URL(string: "https://example.com"))
+        let file = URL(filePath: "/tmp/a|b.md", directoryHint: .notDirectory)
+        let blocks = ConversationMarkdown.blocks(#"""
+        | Automatic | Explicit |
+        | --- | --- |
+        | `/tmp/a\|b.md` | [`/tmp/a\|b.md`](https://example.com) |
+        | /tmp/a\|b.md | |
+        """#)
+        XCTAssertEqual(blocks, [.table(ConversationTable(
+            alignments: [.natural, .natural], header: cells("Automatic", "Explicit"),
+            rows: [[[.init("/tmp/a|b.md", isCode: true, link: file)],
+                    [.init("/tmp/a|b.md", isCode: true, link: web)]],
+                   [[.init("/tmp/a|b.md", link: file)], []]]))])
+    }
+
+    func testBareFileReferencesUseMarkdownEscapes() {
+        let file = URL(filePath: "/tmp/my_report.md", directoryHint: .notDirectory)
+        for reference in [#"/tmp/my\_report.md"#, #"file:///tmp/my\_report.md"#] {
+            let display = reference.replacingOccurrences(of: "\\", with: "")
+            XCTAssertEqual(ConversationMarkdown.inlines("See \(reference)."), [
+                .init("See "), .init(display, link: file), .init("."),
+            ])
+        }
+        let literalPeriod = URL(filePath: "/tmp/file.", directoryHint: .notDirectory)
+        XCTAssertEqual(ConversationMarkdown.inlines(#"/tmp/file\.."#), [
+            .init("/tmp/file.", link: literalPeriod), .init("."),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"\"/tmp/my\_report.md\""#), [
+            .init("\""), .init("/tmp/my_report.md", link: file), .init("\""),
+        ])
+        let mixed = URL(filePath: "/tmp/a(1)", directoryHint: .notDirectory)
+        XCTAssertEqual(ConversationMarkdown.inlines(#"/tmp/a\(1)"#), [.init("/tmp/a(1)", link: mixed)])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"(/tmp/a\).md)"#), [
+            .init("("), .init("/tmp/a).md", link: URL(filePath: "/tmp/a).md")), .init(")"),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"(/tmp/a\))"#), [
+            .init("("), .init("/tmp/a)", link: URL(filePath: "/tmp/a)")), .init(")"),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"\"/tmp/my\_report.md.\""#), [
+            .init("\""), .init("/tmp/my_report.md", link: file), .init(".\""),
+        ])
+    }
+
+    func testFileReferencesPreserveHashesInFilenames() {
+        let file = URL(filePath: "/tmp/report#draft.md")
+        for reference in ["`/tmp/report#draft.md`", "/tmp/report#draft.md#L12-L14", "file:///tmp/report%23draft.md"] {
+            XCTAssertEqual(ConversationMarkdown.inlines(reference).first?.link, file, reference)
+        }
+    }
+
+    func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {
+        let web = try XCTUnwrap(URL(string: "https://example.com"))
+        XCTAssertEqual(ConversationMarkdown.inlines("[`/tmp/a.md`](https://example.com) `https://example.com`"), [
+            .init("/tmp/a.md", isCode: true, link: web), .init(" "), .init("https://example.com", isCode: true, link: web),
+        ])
+        for text in ["file://host/tmp/a.md", "//host/tmp/a.md", "ssh://host/tmp/a.md", "src/tmp/a.md",
+                     "/help", "`/review src/a.swift`", "`/model gpt-5.5`", "a/b", "`cat /tmp/a.md`",
+                     "`https://example.com and more`"] {
+            XCTAssertTrue(ConversationMarkdown.inlines(text).allSatisfy { $0.link == nil }, text)
+        }
+    }
+
     func testLinks() throws {
         let url = try XCTUnwrap(URL(string: "https://example.com/a_(b)"))
         XCTAssertEqual(ConversationMarkdown.inlines("see (https://example.com/a_(b))."), [

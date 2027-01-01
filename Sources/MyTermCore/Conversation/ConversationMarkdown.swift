@@ -348,12 +348,9 @@ public enum ConversationMarkdown {
     }
 
     private static func cell(_ text: String) -> [ConversationInline] {
-        inlines(text).map { run in
+        inlines(text, inTableCell: true).map { run in
             var run = run
-            if run.isCode {
-                // Code keeps its backslashes, except the one that kept the pipe out of the table.
-                run.text = run.text.replacingOccurrences(of: "\\|", with: "|")
-            } else {
+            if !run.isCode {
                 // The only way to break a line in a cell.
                 run.text = run.text.replacingOccurrences(of: #"\s*<br\s*/?>\s*"#, with: "\n",
                                                          options: [.regularExpression, .caseInsensitive])
@@ -365,8 +362,12 @@ public enum ConversationMarkdown {
     // MARK: Inline runs
 
     public static func inlines(_ text: String) -> [ConversationInline] {
+        inlines(text, inTableCell: false)
+    }
+
+    private static func inlines(_ text: String, inTableCell: Bool) -> [ConversationInline] {
         var runs: [ConversationInline] = []
-        parse(Array(text), style: ConversationInline(""), into: &runs)
+        parse(Array(text), style: ConversationInline(""), inTableCell: inTableCell, into: &runs)
         return runs
     }
 
@@ -374,9 +375,15 @@ public enum ConversationMarkdown {
     /// level is another call and an answer can hold enough of them to run out of stack.
     private static let deepestLabel = 2
 
+    private static func isEscape(_ characters: [Character], at index: Int) -> Bool {
+        guard characters[index] == "\\", index + 1 < characters.count else { return false }
+        let next = characters[index + 1]
+        return next.isPunctuation || next.isSymbol
+    }
+
     /// `labels` counts the link and picture labels these characters are inside.
     private static func parse(_ characters: [Character], style: ConversationInline, labels: Int = 0,
-                              into runs: inout [ConversationInline]) {
+                              inTableCell: Bool, into runs: inout [ConversationInline]) {
         var plain = ""
         var index = 0
 
@@ -400,15 +407,16 @@ public enum ConversationMarkdown {
 
         while index < characters.count {
             let character = characters[index]
-            if character == "\\", index + 1 < characters.count, characters[index + 1].isPunctuation
-                || characters[index + 1].isSymbol {
+            if isEscape(characters, at: index) {
                 plain.append(characters[index + 1])
                 index += 2
             } else if character == "`", let span = codeSpan(characters, at: index) {
                 flush()
                 var run = style
-                run.text = span.text
+                // Code keeps its backslashes except the escape used for a table pipe.
+                run.text = inTableCell ? span.text.replacingOccurrences(of: "\\|", with: "|") : span.text
                 run.isCode = true
+                if labels == 0 { run.link = automaticLink(run.text, literalPath: true) }
                 emit(run)
                 index = span.end
             } else if character == "[", style.link == nil, labels < deepestLabel,
@@ -416,7 +424,7 @@ public enum ConversationMarkdown {
                 flush()
                 var inner = style
                 inner.link = link.url
-                parse(link.label, style: inner, labels: labels + 1, into: &runs)
+                parse(link.label, style: inner, labels: labels + 1, inTableCell: inTableCell, into: &runs)
                 index = link.end
             } else if character == "!", labels < deepestLabel, index + 1 < characters.count,
                       characters[index + 1] == "[", let image = link(characters, at: index + 1) {
@@ -426,26 +434,26 @@ public enum ConversationMarkdown {
                 var inner = style
                 inner.link = style.link ?? image.url
                 parse(image.label.isEmpty ? Array("Image") : image.label, style: inner, labels: labels + 1,
-                      into: &runs)
+                      inTableCell: inTableCell, into: &runs)
                 index = image.end
             } else if character == "~", !style.isStruck, runLength(characters, at: index) == 2,
                       let span = emphasis(characters, at: index) {
                 flush()
                 var inner = style
                 inner.isStruck = true
-                parse(span.body, style: inner, labels: labels, into: &runs)
+                parse(span.body, style: inner, labels: labels, inTableCell: inTableCell, into: &runs)
                 index = span.end
             } else if character == "*" || character == "_", let span = emphasis(characters, at: index) {
                 flush()
                 var inner = style
                 if span.width >= 2 { inner.isBold = true }
                 if span.width != 2 { inner.isItalic = true }
-                parse(span.body, style: inner, labels: labels, into: &runs)
+                parse(span.body, style: inner, labels: labels, inTableCell: inTableCell, into: &runs)
                 index = span.end
-            } else if character == "h", style.link == nil, let link = bareURL(characters, at: index) {
+            } else if labels == 0, let link = bareURL(characters, at: index) {
                 flush()
                 var run = style
-                run.text = String(characters[index..<link.end])
+                run.text = link.text
                 run.link = link.url
                 emit(run)
                 index = link.end
@@ -557,40 +565,92 @@ public enum ConversationMarkdown {
         return (label, webURL(destination) ?? fileURL(destination), end + 1)
     }
 
-    private static func bareURL(_ characters: [Character], at index: Int) -> (url: URL, end: Int)? {
-        if index > 0, characters[index - 1].isLetter || characters[index - 1].isNumber { return nil }
-        let head = String(characters[index..<min(index + 8, characters.count)])
-        guard head.hasPrefix("http://") || head.hasPrefix("https://") else { return nil }
-        var end = index
-        while end < characters.count, !characters[end].isWhitespace, !"<>\"`".contains(characters[end]) {
-            end += 1
+    private static func automaticLink(_ text: String, literalPath: Bool = false) -> URL? {
+        if text.hasPrefix("/") {
+            // Arguments to a slash command can themselves contain paths or version numbers.
+            let firstWord = text.dropFirst().prefix { !$0.isWhitespace }
+            guard firstWord.contains("/") || firstWord.contains(".") else { return nil }
+            return fileURL(text, literalPath: literalPath)
         }
+        guard !text.contains(where: \.isWhitespace) else { return nil }
+        if text.hasPrefix("file://") { return fileURL(text) }
+        if text.hasPrefix("https://") || text.hasPrefix("http://") { return webURL(text) }
+        return nil
+    }
+
+    private static func bareURL(_ characters: [Character], at index: Int)
+        -> (text: String, url: URL, end: Int)? {
+        let first = characters[index]
+        guard first == "/" || first == "f" || first == "h" else { return nil }
+        if first == "/", index + 1 < characters.count, characters[index + 1] == "/" { return nil }
+        if index > 0 {
+            let previous = characters[index - 1]
+            if first == "/" {
+                guard previous.isWhitespace || "([{<\"'“‘".contains(previous) else { return nil }
+            } else if previous.isLetter || previous.isNumber {
+                return nil
+            }
+        }
+        if first != "/" {
+            let head = String(characters[index..<min(index + 8, characters.count)])
+            guard head.hasPrefix("http://") || head.hasPrefix("https://") || head.hasPrefix("file://") else { return nil }
+        }
+        var end = index
+        var text: [Character] = []
+        var escapedEnds: Set<Int> = []
+        var parentheses = 0, brackets = 0, braces = 0
+        let escapedQuote = index >= 2 && isEscape(characters, at: index - 2) && characters[index - 1] == "\""
+        while end < characters.count, !characters[end].isWhitespace, !"<>\"`".contains(characters[end]) {
+            let escaped = isEscape(characters, at: end)
+            let character = characters[escaped ? end + 1 : end]
+            switch character {
+            case "(": parentheses += 1
+            case ")": parentheses -= 1
+            case "[": brackets += 1
+            case "]": brackets -= 1
+            case "{": braces += 1
+            case "}": braces -= 1
+            default: break
+            }
+            text.append(character)
+            end += escaped ? 2 : 1
+            if escaped { escapedEnds.insert(end) }
+        }
+        let closedWithQuote = end < characters.count && characters[end] == "\""
+        let punctuation = first == "h" ? ".,;:!?'*_”’" : ".,;:!?'*”’"
         // Sentence punctuation and a wrapping bracket are not part of the address.
         while end > index {
             let last = characters[end - 1]
-            let body = characters[index..<end]
-            let unbalanced = (last == ")" && body.count { $0 == ")" } > body.count { $0 == "(" })
-                || (last == "]" && body.count { $0 == "]" } > body.count { $0 == "[" })
-            guard ".,;:!?'*_".contains(last) || unbalanced else { break }
+            if escapedEnds.contains(end) {
+                guard escapedQuote, !closedWithQuote, last == "\"" else { break }
+                end -= 2
+                text.removeLast()
+                continue
+            } else if last == ")", parentheses < 0 { parentheses += 1 }
+            else if last == "]", brackets < 0 { brackets += 1 }
+            else if last == "}", braces < 0 { braces += 1 }
+            else if !punctuation.contains(last) { break }
             end -= 1
+            text.removeLast()
         }
-        guard let url = webURL(String(characters[index..<end])) else { return nil }
-        return (url, end)
+        let reference = String(text)
+        guard let url = automaticLink(reference) else { return nil }
+        return (reference, url, end)
     }
 
     /// An absolute path or `file:` URL, naming a file on the server. A line number after it is
     /// dropped, since the address is of the file. Relative paths have no folder to resolve against.
-    private static func fileURL(_ destination: String) -> URL? {
+    private static func fileURL(_ destination: String, literalPath: Bool = false) -> URL? {
         var path: String
         if destination.hasPrefix("/"), !destination.hasPrefix("//") {
-            path = destination.removingPercentEncoding ?? destination
+            path = literalPath ? destination : destination.removingPercentEncoding ?? destination
         } else if let url = URL(string: destination), url.scheme?.lowercased() == "file",
                   ["", "localhost"].contains(url.host() ?? "") {
             path = url.path(percentEncoded: false)
         } else {
             return nil
         }
-        if let suffix = path.range(of: #"(#[^/]*|(:\d+){1,2})$"#, options: .regularExpression) {
+        if let suffix = path.range(of: #"(#L\d+(-L?\d+)?|(:\d+){1,2})$"#, options: .regularExpression) {
             path.removeSubrange(suffix)
         }
         guard path.count > 1, path.hasPrefix("/") else { return nil }

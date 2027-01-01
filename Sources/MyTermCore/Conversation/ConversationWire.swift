@@ -46,13 +46,14 @@ extension ConversationStringValue {
 }
 
 public enum ConversationAgent: ConversationStringValue {
-    case claude, codex, scripted
+    case claude, codex, grok, scripted
     case other(String)
 
     public init(_ value: String) {
         switch value {
         case "claude": self = .claude
         case "codex": self = .codex
+        case "grok": self = .grok
         case "scripted": self = .scripted
         default: self = .other(value)
         }
@@ -62,6 +63,7 @@ public enum ConversationAgent: ConversationStringValue {
         switch self {
         case .claude: "claude"
         case .codex: "codex"
+        case .grok: "grok"
         case .scripted: "scripted"
         case .other(let value): value
         }

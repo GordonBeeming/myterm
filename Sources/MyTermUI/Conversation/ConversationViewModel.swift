@@ -940,6 +940,7 @@ public final class ConversationViewModel {
 
     public func select(_ option: String, in prompt: ConversationPrompt) {
         guard !submittingPrompts.contains(prompt.prompt) else { return }
+        promptText[prompt.prompt] = nil
         var selection = selectedOptions[prompt.prompt] ?? []
         if prompt.multi == true {
             if selection.remove(option) == nil { selection.insert(option) }
@@ -952,10 +953,19 @@ public final class ConversationViewModel {
 
     public func canAnswer(_ prompt: ConversationPrompt) -> Bool {
         isLive && !answeringPrompts.contains(prompt.prompt) && !submittingPrompts.contains(prompt.prompt)
-            && (!(selectedOptions[prompt.prompt] ?? []).isEmpty || !trimmedText(prompt).isEmpty)
+            && hasAnswer(prompt)
     }
 
-    private func trimmedText(_ prompt: ConversationPrompt) -> String {
+    func setQuestionText(_ text: String, in prompt: ConversationPrompt) {
+        guard !answeringPrompts.contains(prompt.prompt), !submittingPrompts.contains(prompt.prompt) else { return }
+        promptText[prompt.prompt] = text
+        if !trimmedText(prompt).isEmpty {
+            selectedOptions[prompt.prompt] = nil
+            lastChosenOptions[prompt.prompt] = nil
+        }
+    }
+
+    func trimmedText(_ prompt: ConversationPrompt) -> String {
         (promptText[prompt.prompt] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -966,13 +976,14 @@ public final class ConversationViewModel {
 
     /// The answer as it stands on the card.
     func questionDecision(_ prompt: ConversationPrompt) -> ConversationDecision {
+        let text = trimmedText(prompt)
+        if !text.isEmpty { return .question(choices: [], text: text) }
         let selection = selectedOptions[prompt.prompt] ?? []
         let choices = prompt.options.map(\.id).filter(selection.contains)
-        let text = trimmedText(prompt)
         let written = (canSendNotes ? promptNotes[prompt.prompt] ?? [:] : [:])
             .mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { choices.contains($0.key) && !$0.value.isEmpty }
-        return .question(choices: choices, text: text.isEmpty ? nil : text, notes: written.isEmpty ? nil : written)
+        return .question(choices: choices, text: nil, notes: written.isEmpty ? nil : written)
     }
 
     public func answer(_ prompt: ConversationPrompt, decision: ConversationDecision) async {

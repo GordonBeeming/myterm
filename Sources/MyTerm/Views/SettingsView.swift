@@ -615,7 +615,7 @@ struct SettingsView: View {
                         )) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Allow full access").font(Theme.Font.ui(13, weight: .medium))
-                                Text("Lets a conversation run Codex with no sandbox and no approval prompts. Any device that can reach this server can then start one.")
+                                Text("Lets agents run without approval prompts. Codex also runs without a sandbox. Any device that can reach this server can then start one.")
                                     .font(Theme.Font.ui(12))
                                     .foregroundStyle(Theme.textSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -673,13 +673,15 @@ struct SettingsView: View {
                         Picker("Default agent", selection: value) {
                             Text("Claude Code").tag(ConversationAgent.claude)
                             Text("Codex").tag(ConversationAgent.codex)
+                            Text("Grok").tag(ConversationAgent.grok)
                         }
                         .labelsHidden()
                         .fixedSize()
                     }
 
-                    conversationDefaultsGroup(conversationAgents[0])
-                    conversationDefaultsGroup(conversationAgents[1])
+                    ForEach(conversationAgents, id: \.self) { agent in
+                        conversationDefaultsGroup(agent)
+                    }
 
                     if !model.store.globalSettings.conversationSetupScript.isEmpty {
                         ScopedSettingRow(
@@ -714,7 +716,10 @@ struct SettingsView: View {
 
     /// Every agent's defaults can be edited, the default agent's first.
     private var conversationAgents: [ConversationAgent] {
-        model.resolvedSettings(for: scope)?.defaultConversationAgent == .codex ? [.codex, .claude] : [.claude, .codex]
+        let agents: [ConversationAgent] = [.claude, .codex, .grok]
+        guard let first = model.resolvedSettings(for: scope)?.defaultConversationAgent,
+              agents.contains(first) else { return agents }
+        return [first] + agents.filter { $0 != first }
     }
 
     private func conversationDefaultsGroup(_ agent: ConversationAgent) -> some View {
@@ -1456,7 +1461,7 @@ private struct ConversationDefaultsRows: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("\(agent == .codex ? "Codex" : "Claude") defaults")
+            Text("\(ConversationWording.agentName(agent)) defaults")
                 .font(Theme.Font.ui(13, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             // Only a setup script names profiles, and only for folders it knows.

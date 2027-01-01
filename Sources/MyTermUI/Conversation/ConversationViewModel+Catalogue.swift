@@ -85,9 +85,9 @@ extension ConversationViewModel {
 
     /// The command-like token at the caret, found before there is any list to check it against.
     private var typedToken: ConversationCommandQuery? {
-        // "$" is only a trigger on agents that have one; on Claude it is just a character.
+        // "$" is only a trigger on agents that have one; on Claude and Grok it is just a character.
         var triggers: [String: ConversationTriggerMode] = ["/": .list]
-        if agent != .claude { triggers["$"] = .list }
+        if agent != .claude && agent != .grok { triggers["$"] = .list }
         return ConversationCommandQuery(
             text: draft, caret: caretOffset,
             catalogue: ConversationCatalogue(agent: agent, state: .loading, triggers: triggers))
@@ -124,8 +124,8 @@ extension ConversationViewModel {
     /// not arrived holds the message until it does, or the person says what to do; what was typed
     /// is never sent untranslated on its own.
     func translated(_ text: String) async -> String? {
-        // Claude's skills are already behind "/", so there is nothing to wait for.
-        guard unifiedSkillTrigger, agent != .claude, text.contains("/") else { return text }
+        // Claude and Grok skills are already behind "/", so there is nothing to wait for.
+        guard unifiedSkillTrigger, agent != .claude && agent != .grok, text.contains("/") else { return text }
         let key = catalogueKey
         // An earlier failure may have passed, so the list is asked for once more.
         if catalogueOwner == key, catalogueFailure != nil { catalogueOwner = nil }

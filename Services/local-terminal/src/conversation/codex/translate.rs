@@ -95,8 +95,6 @@ pub struct Translator {
     error_reported: bool,
     /// The reasoning levels each model offers, by id. A model that is not listed is not checked.
     efforts: HashMap<String, Vec<String>>,
-    /// Progress notes still open, whose words are not part of the answer.
-    notes: HashSet<String>,
     /// Messages steered into the turn that it has not taken up yet.
     steers: Vec<String>,
     /// Commands that have not finished, oldest first.
@@ -142,7 +140,6 @@ impl Translator {
             plans: 0,
             error_reported: false,
             efforts,
-            notes: HashSet::new(),
             steers: Vec::new(),
             commands: Vec::new(),
             outlived: HashSet::new(),
@@ -341,9 +338,7 @@ impl Translator {
             "item/agentMessage/delta" => {
                 if let (Some(key), Some(piece)) = (text(&params["itemId"]), text(&params["delta"]))
                 {
-                    if !self.notes.contains(&key) {
-                        events.push(AgentEvent::ItemDelta { key, text: piece });
-                    }
+                    events.push(AgentEvent::ItemDelta { key, text: piece });
                 }
             }
             "turn/plan/updated" => self.plan(params, events),
@@ -586,7 +581,6 @@ impl Translator {
             .map(|(key, _)| key.clone())
             .collect();
         self.clear(keys, events);
-        self.notes.clear();
         let open: HashSet<_> = self
             .waiting
             .values()
@@ -731,9 +725,6 @@ impl Translator {
         let Some(described) = describe(item, false) else {
             return;
         };
-        if is_note(item) {
-            self.notes.insert(key.clone());
-        }
         if item["type"] == "fileChange" {
             self.changes.insert(key.clone(), paths(item));
         }
@@ -759,7 +750,6 @@ impl Translator {
             return;
         };
         self.changes.remove(&key);
-        self.notes.remove(&key);
         events.push(AgentEvent::ItemCompleted(ItemEnd {
             key: key.clone(),
             status: described.status,
@@ -1308,11 +1298,6 @@ fn line(title: &str, decision: &Decision) -> String {
     line
 }
 
-/// What the model says along the way, as opposed to its answer.
-fn is_note(item: &Value) -> bool {
-    item["type"] == "agentMessage" && item["phase"] == "commentary"
-}
-
 struct Described {
     kind: ItemKind,
     headline: String,
@@ -1345,21 +1330,14 @@ fn describe(item: &Value, done: bool) -> Option<Described> {
         described.headline = headline;
     };
     match item["type"].as_str()? {
-        "agentMessage" if is_note(item) => {
-            described.kind = ItemKind::Thinking;
-            described.text = done.then(|| text(&item["text"])).flatten();
-            described.headline = described
-                .text
-                .as_deref()
-                .and_then(|note| note.trim().lines().next())
-                .map_or_else(
-                    || "Progress note".into(),
-                    |line| prefix(line, COMMAND_HEADLINE).to_owned(),
-                );
-        }
         "agentMessage" => {
             described.kind = ItemKind::Text;
-            described.headline = "Answer".into();
+            described.headline = if item["phase"] == "commentary" {
+                "Progress update"
+            } else {
+                "Answer"
+            }
+            .into();
             described.text = done.then(|| text(&item["text"])).flatten();
         }
         "reasoning" => {

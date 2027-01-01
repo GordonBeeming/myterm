@@ -1,7 +1,10 @@
 import MyTermCore
 import SwiftUI
 import UniformTypeIdentifiers
-#if os(iOS)
+#if os(macOS)
+import AppKit
+import Carbon.HIToolbox
+#elseif os(iOS)
 import PhotosUI
 import UIKit
 #endif
@@ -176,15 +179,8 @@ struct ConversationComposer: View {
                 .scrollContentBackground(.hidden)
                 .focused($isFocused)
                 .accessibilityLabel(placeholder)
-                .onKeyPress(keys: [.return]) { press in
-                    guard press.modifiers.isDisjoint(with: [.shift, .option]) else { return .ignored }
-                    let steer = press.modifiers.contains(.command)
-                    if !steer, model.insertSelected() { return .handled }
-                    Task { await model.send(steer: steer) }
-                    return .handled
-                }
+                .background(ConversationComposerKeys(model: model))
                 .modifier(ConversationMenuKeys(model: model))
-                .modifier(ConversationImagePaste(model: model, isFocused: isFocused))
                 .onKeyPress(.escape) {
                     if model.suggestions != nil {
                         model.dismissMenu()
@@ -386,6 +382,60 @@ private struct ConversationChipView: View {
     }
 }
 
+#if os(macOS)
+/// The native editor and the app menu can handle these keys before SwiftUI sees them.
+private struct ConversationComposerKeys: NSViewRepresentable {
+    let model: ConversationViewModel
+
+    func makeNSView(context: Context) -> Watcher { Watcher() }
+
+    func updateNSView(_ view: Watcher, context: Context) { view.model = model }
+
+    static func dismantleNSView(_ view: Watcher, coordinator: ()) { view.stop() }
+
+    final class Watcher: NSView {
+        weak var model: ConversationViewModel?
+        private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                self?.takes(event) == true ? nil : event
+            }
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        private func takes(_ event: NSEvent) -> Bool {
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let isReturn = event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter
+            let isPaste = modifiers == .command && event.charactersIgnoringModifiers?.lowercased() == "v"
+            guard isReturn || isPaste,
+                  let window, event.window === window, !isHiddenOrHasHiddenAncestor, let model,
+                  let field = window.firstResponder as? NSTextView, field.isEditable, !field.isFieldEditor else { return false }
+            // Each pane has a watcher. Check which visible editor owns the first responder.
+            let editor = field.enclosingScrollView ?? field as NSView
+            guard convert(bounds, to: nil).intersects(editor.convert(editor.bounds, to: nil)) else { return false }
+            if isPaste { return ConversationImagePaste.paste(from: .general, into: field, model: model) }
+
+            guard !field.hasMarkedText(), modifiers.isEmpty || modifiers == .command else { return false }
+            guard !event.isARepeat else { return true }
+            let steer = modifiers == .command
+            if !steer, model.insertSelected() { return true }
+            Task { await model.send(steer: steer) }
+            return true
+        }
+    }
+}
+#endif
+
 /// Keeps the view model's cursor and the field's in step.
 @available(macOS 15.0, *)
 private struct ConversationCaretField<Field: View>: View {
@@ -567,10 +617,10 @@ private struct ConversationAgentGlyph: View {
     let agent: ConversationAgent
 
     var body: some View {
-        switch agent {
-        case .claude: AgentIdentityIcon(identity: .claude).frame(width: 14, height: 14)
-        case .codex: AgentIdentityIcon(identity: .codex).frame(width: 14, height: 14)
-        case .scripted, .other: Image(systemName: "bubble.left")
+        if let identity = agent.agentIdentity {
+            AgentIdentityIcon(identity: identity).frame(width: 14, height: 14)
+        } else {
+            Image(systemName: "bubble.left")
         }
     }
 }

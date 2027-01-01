@@ -10,6 +10,7 @@ public enum ConversationWording {
         switch agent {
         case .claude: "Claude"
         case .codex: "Codex"
+        case .grok: "Grok"
         case .scripted: "Scripted agent"
         case .other(let value): value.capitalized
         }
@@ -128,6 +129,8 @@ public enum ConversationWording {
         switch (permissions, agent) {
         case (.skip, .claude?): "Claude decides what needs your approval"
         case (.skip, .codex?): "No prompts, writes limited to the project"
+        case (.skip, .grok?): "Grok decides what needs your approval"
+        case (.full, .grok?): "Grok approves tools automatically"
         case (.full, .claude?): "No prompts at all"
         case (.full, _): "No sandbox, no prompts"
         default: nil
@@ -167,7 +170,7 @@ public enum ConversationWording {
             let verb = switch group.status {
             case .failed: "Failed"
             case .interrupted: "Stopped"
-            default: "Worked"
+            default: !group.items.isEmpty && group.items.allSatisfy { $0.kind == .thinking } ? "Thought" : "Worked"
             }
             if let duration = group.durationMs {
                 let preposition = group.status == .completed || group.status == nil ? "for" : "after"
@@ -177,6 +180,9 @@ public enum ConversationWording {
             }
         }
         if group.toolCalls > 0 { parts.append(toolCalls(group.toolCalls)) }
+        if let total = group.turnDurationMs {
+            parts.append("\(duration(milliseconds: total)) total")
+        }
         return parts.joined(separator: " · ")
     }
 

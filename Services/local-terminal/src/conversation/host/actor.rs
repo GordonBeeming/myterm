@@ -1716,6 +1716,7 @@ impl Running {
         let name = match self.record.summary.agent.as_str() {
             "claude" => "Claude",
             "codex" => "Codex",
+            "grok" => "Grok",
             "scripted" => "Scripted",
             other => other,
         };

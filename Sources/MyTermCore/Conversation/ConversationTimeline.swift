@@ -43,13 +43,21 @@ public struct ConversationItemRow: Hashable, Sendable, Identifiable {
 
 public struct ConversationWorkGroup: Hashable, Sendable, Identifiable {
     public var id: String
+    public var turn: String
     public var isRunning: Bool
+    public var isCurrent = true
+    public var turnDurationMs: Int?
     public var status: ConversationTurnStatus?
     public var durationMs: Int?
     public var toolCalls: Int
     /// What the agent is doing now.
     public var headline: String?
     public var items: [ConversationItemRow]
+
+    fileprivate mutating func refreshActivity() {
+        headline = items.last { $0.status == nil }?.headline
+        isRunning = headline != nil
+    }
 }
 
 public struct ConversationAnswerEntry: Hashable, Sendable, Identifiable {
@@ -222,10 +230,14 @@ public struct ConversationTimeline: Sendable {
         switch event {
         case .userMessage(let message): ["message:\(message.message)"]
         case .turnStarted(let turn): ["work:\(turn)"]
-        case .turnCompleted(let result): ["work:\(result.turn)"]
-        case .itemStarted(let start): ["answer:\(start.item)", "work:\(start.turn)"]
-        case .itemCompleted(let completion):
-            ["answer:\(completion.item)"] + [turn(of: completion.item)].compactMap { $0.map { "work:\($0)" } }
+        case .turnCompleted(let result):
+            if let index = latestWorkIndex(result.turn), case .work(let group) = logged[index], group.items.isEmpty {
+                [logged[index].id]
+            } else {
+                []
+            }
+        case .itemStarted(let start): entriesForItem(start.item)
+        case .itemCompleted(let completion): entriesForItem(completion.item)
         case .promptRequested(let prompt): ["prompt:\(prompt.prompt)"]
         case .promptResolved(let resolution): ["prompt:\(resolution.prompt)"]
         case .openRequested(let request): ["open:\(request.open)"]
@@ -235,15 +247,23 @@ public struct ConversationTimeline: Sendable {
         }
     }
 
-    private func turn(of item: String) -> String? {
-        for entry in logged.reversed() {
-            switch entry {
-            case .work(let group) where group.items.contains(where: { $0.id == item }): return group.id
-            case .answer(let answer) where answer.id == item: return answer.turn
-            default: continue
-            }
+    private func latestWorkIndex(_ turn: String) -> Int? {
+        logged.lastIndex {
+            if case .work(let group) = $0 { return group.turn == turn }
+            return false
         }
-        return nil
+    }
+
+    private func workIndex(containing item: String) -> Int? {
+        logged.lastIndex {
+            if case .work(let group) = $0 { return group.items.contains { $0.id == item } }
+            return false
+        }
+    }
+
+    private func entriesForItem(_ item: String) -> [String] {
+        if let index = workIndex(containing: item) { return [logged[index].id] }
+        return ["answer:\(item)"]
     }
 
     /// In the order the agent will get them.
@@ -404,7 +424,8 @@ public struct ConversationTimeline: Sendable {
             state = new
             summary?.state = new
             if new.kind == .working, let headline = new.headline {
-                updateRunningGroup { $0.headline = headline }
+                // The turn headline may describe an earlier group or a streaming reply.
+                updateRunningGroup { if $0.items.isEmpty { $0.headline = headline } }
             }
         case .settingsChanged(let change):
             apply(model: change.model, reasoning: change.reasoning, permissions: change.permissions)
@@ -482,14 +503,14 @@ public struct ConversationTimeline: Sendable {
 
     @discardableResult
     private mutating func ensureGroup(_ turn: String) -> Int {
-        if let index = index(of: "work:\(turn)") { return index }
-        logged.append(.work(ConversationWorkGroup(id: turn, isRunning: true, toolCalls: 0, items: [])))
+        if let index = latestWorkIndex(turn) { return index }
+        logged.append(.work(ConversationWorkGroup(id: turn, turn: turn, isRunning: true, toolCalls: 0, items: [])))
         return logged.count - 1
     }
 
     private mutating func updateRunningGroup(_ change: (inout ConversationWorkGroup) -> Void) {
         for index in logged.indices.reversed() {
-            if case .work(var group) = logged[index], group.isRunning {
+            if case .work(var group) = logged[index], group.isCurrent, group.isRunning {
                 change(&group)
                 logged[index] = .work(group)
                 return
@@ -499,31 +520,46 @@ public struct ConversationTimeline: Sendable {
 
     private mutating func updateGroup(containing item: String,
                                       _ change: (inout ConversationWorkGroup, Int) -> Void) {
-        for index in logged.indices.reversed() {
-            if case .work(var group) = logged[index],
-               let row = group.items.firstIndex(where: { $0.id == item }) {
-                change(&group, row)
-                logged[index] = .work(group)
-                return
-            }
-        }
+        guard let index = workIndex(containing: item), case .work(var group) = logged[index],
+              let row = group.items.firstIndex(where: { $0.id == item }) else { return }
+        change(&group, row)
+        logged[index] = .work(group)
     }
 
     private mutating func startItem(_ start: ConversationItemStart) {
-        let groupIndex = ensureGroup(start.turn)
         // A subagent's text belongs to its parent's work, not to the answer.
         if start.kind == .text, start.parent == nil {
             if index(of: "answer:\(start.item)") == nil {
+                if let index = latestWorkIndex(start.turn), case .work(var group) = logged[index] {
+                    if group.items.isEmpty {
+                        // The placeholder at turn start would otherwise sit above the greeting.
+                        times.removeValue(forKey: logged[index].id)
+                        logged.remove(at: index)
+                    } else {
+                        group.isCurrent = false
+                        group.refreshActivity()
+                        logged[index] = .work(group)
+                    }
+                }
                 logged.append(.answer(ConversationAnswerEntry(
                     id: start.item, turn: start.turn, text: "", isStreaming: true, isTruncated: false)))
             }
             return
+        }
+        let parentIndex = start.parent.flatMap { workIndex(containing: $0) }
+        var groupIndex = parentIndex ?? ensureGroup(start.turn)
+        if parentIndex == nil, case .work(let previous) = logged[groupIndex], !previous.isCurrent {
+            // Item IDs survive replay, so each disclosure keeps its own identity.
+            groupIndex = logged.count
+            logged.append(.work(ConversationWorkGroup(
+                id: "\(start.turn):\(start.item)", turn: start.turn, isRunning: true, toolCalls: 0, items: [])))
         }
         guard case .work(var group) = logged[groupIndex],
               !group.items.contains(where: { $0.id == start.item }) else { return }
         group.items.append(ConversationItemRow(
             id: start.item, kind: start.kind, tool: start.tool, parent: start.parent, headline: start.headline))
         if start.kind == .tool { group.toolCalls += 1 }
+        group.isRunning = true
         group.headline = start.headline
         logged[groupIndex] = .work(group)
     }
@@ -541,6 +577,7 @@ public struct ConversationTimeline: Sendable {
             group.items[row].status = completion.status
             group.items[row].headline = completion.headline
             group.items[row].durationMs = completion.durationMs
+            if group.isRunning { group.refreshActivity() }
         }
     }
 
@@ -551,17 +588,37 @@ public struct ConversationTimeline: Sendable {
                 logged[index] = .answer(answer)
             }
         }
-        guard let index = index(of: "work:\(result.turn)"), case .work(var group) = logged[index] else { return }
-        group.isRunning = false
-        group.status = result.status
-        group.durationMs = result.durationMs
-        group.toolCalls = result.toolCalls ?? group.toolCalls
-        group.headline = nil
-        // A turn that only answered has no work to fold away.
-        if group.items.isEmpty, group.toolCalls == 0, result.status == .completed {
-            logged.remove(at: index)
-        } else {
-            logged[index] = .work(group)
+        var groups = logged.indices.filter { index in
+            if case .work(let group) = logged[index] { return group.turn == result.turn }
+            return false
+        }
+        if groups.isEmpty, result.status != .completed {
+            let index = logged.firstIndex {
+                if case .answer(let answer) = $0 { return answer.turn == result.turn }
+                return false
+            } ?? logged.count
+            logged.insert(.work(ConversationWorkGroup(
+                id: result.turn, turn: result.turn, isRunning: false, toolCalls: 0, items: [])), at: index)
+            groups.append(index)
+        }
+        for index in groups {
+            guard case .work(var group) = logged[index] else { continue }
+            group.isRunning = false
+            group.headline = nil
+            group.isCurrent = index == groups.last
+            if group.isCurrent { group.status = result.status }
+            // Turn totals would overstate the work between messages.
+            if groups.count <= 1 {
+                group.durationMs = result.durationMs
+                group.toolCalls = result.toolCalls ?? group.toolCalls
+            } else if group.isCurrent {
+                group.turnDurationMs = result.durationMs
+            }
+            if group.items.isEmpty, group.toolCalls == 0, result.status == .completed {
+                logged.remove(at: index)
+            } else {
+                logged[index] = .work(group)
+            }
         }
     }
 }

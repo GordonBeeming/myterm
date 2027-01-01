@@ -2656,7 +2656,7 @@ fn full_access_is_refused_wherever_the_server_does_not_allow_it() {
         offered(&mut client, "scripted"),
         json!(["ask", "plan", "skip", "full"])
     );
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "grok"] {
         let all = json!(["ask", "plan", "skip", "full"]);
         assert_eq!(offered(&mut client, agent), all);
     }
