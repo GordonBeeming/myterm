@@ -598,14 +598,19 @@ public enum ConversationMarkdown {
         var text: [Character] = []
         var lastEscapedEnd = index
         var parentheses = 0, brackets = 0, braces = 0
+        let wrappers: [Character: Character] = ["(": ")", "[": "]", "{": "}", "<": ">", "\"": "\"",
+                                                 "'": "'", "*": "*", "`": "`", "“": "”", "‘": "’"]
+        let wrapper = index > 0 ? wrappers[characters[index - 1]] : nil
         while end < characters.count, !characters[end].isWhitespace, !"<>\"`".contains(characters[end]) {
-            if isEscape(characters, at: end) {
-                text.append(characters[end + 1])
-                end += 2
-                lastEscapedEnd = end
-                continue
+            let escaped = isEscape(characters, at: end)
+            let character = characters[escaped ? end + 1 : end]
+            if escaped, character == wrapper,
+               (character != ")" || parentheses == 0),
+               (character != "]" || brackets == 0),
+               (character != "}" || braces == 0) {
+                break
             }
-            switch characters[end] {
+            switch character {
             case "(": parentheses += 1
             case ")": parentheses -= 1
             case "[": brackets += 1
@@ -614,8 +619,9 @@ public enum ConversationMarkdown {
             case "}": braces -= 1
             default: break
             }
-            text.append(characters[end])
-            end += 1
+            text.append(character)
+            end += escaped ? 2 : 1
+            if escaped { lastEscapedEnd = end }
         }
         let punctuation = first == "h" ? ".,;:!?'*_”’" : ".,;:!?'*”’"
         // Sentence punctuation and a wrapping bracket are not part of the address.

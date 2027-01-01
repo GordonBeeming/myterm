@@ -314,6 +314,11 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(ConversationMarkdown.inlines(#"/tmp/file\.."#), [
             .init("/tmp/file.", link: literalPeriod), .init("."),
         ])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"\"/tmp/my\_report.md\""#), [
+            .init("\""), .init("/tmp/my_report.md", link: file), .init("\""),
+        ])
+        let mixed = URL(filePath: "/tmp/a(1)", directoryHint: .notDirectory)
+        XCTAssertEqual(ConversationMarkdown.inlines(#"/tmp/a\(1)"#), [.init("/tmp/a(1)", link: mixed)])
     }
 
     func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {
