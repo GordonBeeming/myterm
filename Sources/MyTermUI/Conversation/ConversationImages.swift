@@ -169,15 +169,7 @@ struct ConversationThumbnail: View {
 }
 
 #if os(macOS)
-/// Takes a paste of images before the text field, which would put in a file's path or nothing.
-struct ConversationImagePaste: ViewModifier {
-    let model: ConversationViewModel
-    let isFocused: Bool
-
-    func body(content: Content) -> some View {
-        content.background(ConversationPasteWatcher(model: model, isFocused: isFocused))
-    }
-
+enum ConversationImagePaste {
     /// What a paste would attach; empty when it is an ordinary paste.
     static func images(on pasteboard: NSPasteboard) -> [ConversationImageFiles.Source] {
         let files = pasteboard.readObjects(
@@ -214,45 +206,4 @@ struct ConversationImagePaste: ViewModifier {
     }
 }
 
-/// The menu's Paste takes the key before the field is offered it, so it is watched for.
-private struct ConversationPasteWatcher: NSViewRepresentable {
-    let model: ConversationViewModel
-    let isFocused: Bool
-
-    func makeNSView(context: Context) -> WatchingView { WatchingView() }
-
-    func updateNSView(_ view: WatchingView, context: Context) {
-        view.model = model
-        view.isWatching = isFocused
-    }
-
-    static func dismantleNSView(_ view: WatchingView, coordinator: ()) {
-        view.isWatching = false
-    }
-
-    final class WatchingView: NSView {
-        var model: ConversationViewModel?
-        private var monitor: Any?
-
-        var isWatching = false {
-            didSet {
-                guard isWatching != oldValue else { return }
-                if let monitor { NSEvent.removeMonitor(monitor) }
-                monitor = !isWatching ? nil : NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                    self?.takes(event) == true ? nil : event
-                }
-            }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        private func takes(_ event: NSEvent) -> Bool {
-            guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
-                  event.charactersIgnoringModifiers?.lowercased() == "v",
-                  let window, event.window === window, let model,
-                  let field = window.firstResponder as? NSTextView else { return false }
-            return ConversationImagePaste.paste(from: .general, into: field, model: model)
-        }
-    }
-}
 #endif

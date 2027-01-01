@@ -220,6 +220,8 @@ An iPhone or iPad signed in to your account shows the same conversation tabs bes
 
 ### Commands and skills
 
+On the Mac, press <kbd>Return</kbd> to send, <kbd>Shift</kbd>+<kbd>Return</kbd> for a new line, or <kbd>⌘</kbd>+<kbd>Return</kbd> to steer a running turn.
+
 Type `/` in a Claude Code conversation, or `$` in a Codex one, to see what the agent has loaded for that folder. Keep typing to filter. <kbd>↑</kbd> and <kbd>↓</kbd> move, <kbd>Return</kbd> or <kbd>Tab</kbd> inserts the name, and <kbd>Esc</kbd> closes the list and leaves your text alone. The selected entry shows its full description, its arguments and where it comes from. Anything you type is still sent as written, whether or not it matches.
 
 **Browse** in the composer, or <kbd>⌘/</kbd> on the Mac, opens the whole list with a search field and filters by kind and source. On iPhone, the info button on a row opens its detail.
@@ -229,5 +231,7 @@ Codex keeps its own `/` commands to its terminal interface, so a Codex conversat
 ### Questions from the agent
 
 When an agent asks several questions at once, they arrive as one card with a step for each. Picking a single choice advances automatically. When you choose several options or pick one with a preview, continue when you're ready. Use the note button beside an option to select it and write a note, then choose **Answer**.
+
+Type in **Something else…** to replace any selected options with your own answer. Long answers wrap in the field.
 
 After the last question, you can edit any answer in the review. Choose **Submit answers** to send them. The card appears on every device attached to the conversation, and the first submission wins.

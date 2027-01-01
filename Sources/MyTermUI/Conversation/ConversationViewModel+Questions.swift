@@ -10,7 +10,7 @@ extension ConversationViewModel {
     public var canSendNotes: Bool { session.supports(ConversationFeature.promptGroups) }
 
     public func noteProblem(_ option: String, of prompt: ConversationPrompt) -> String? {
-        guard canSendNotes, selectedOptions[prompt.prompt]?.contains(option) == true,
+        guard canSendNotes, trimmedText(prompt).isEmpty, selectedOptions[prompt.prompt]?.contains(option) == true,
               let note = promptNotes[prompt.prompt]?[option],
               note.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > Self.noteLimit else { return nil }
         return "This note is too long. Shorten it to \(Self.noteLimit) bytes or less."
@@ -69,8 +69,7 @@ extension ConversationViewModel {
     }
 
     public func hasAnswer(_ prompt: ConversationPrompt) -> Bool {
-        !(selectedOptions[prompt.prompt] ?? []).isEmpty
-            || !(promptText[prompt.prompt] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !(selectedOptions[prompt.prompt] ?? []).isEmpty || !trimmedText(prompt).isEmpty
     }
 
     func draftAnswerLines(for prompt: ConversationPrompt) -> [String] {
