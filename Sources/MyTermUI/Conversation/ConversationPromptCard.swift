@@ -218,12 +218,19 @@ private struct ConversationQuestionBody<Footer: View>: View {
                 }
                 TextField("Something else…", text: Binding(
                     get: { model.promptText[prompt.prompt] ?? "" },
-                    set: { model.promptText[prompt.prompt] = $0 }))
+                    set: { model.setQuestionText($0, in: prompt) }), axis: .vertical)
                     .textFieldStyle(.plain)
                     .conversationFont()
+                    .lineLimit(1...6)
                     .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.vertical, Theme.Spacing.xs)
                     .frame(minHeight: max(32, ConversationMetrics.target))
                     .conversationCard(radius: Theme.Radius.field)
+                    .onKeyPress(.return, phases: .down) { press in
+                        guard press.modifiers.isDisjoint(with: [.shift, .option]) else { return .ignored }
+                        onContinue()
+                        return .handled
+                    }
                     .onSubmit(onContinue)
                 footer()
             }

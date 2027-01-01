@@ -515,7 +515,10 @@ final class ConversationCommandMenuTests: XCTestCase {
 
         model.selectAndAdvance(quickChoice, in: first) { model.advanceQuestion(from: 0, in: group) }
         XCTAssertEqual(model.questionStep(in: group), 1)
-        model.promptText[second.prompt] = "  A different answer  "
+        model.select("b", in: second)
+        model.promptNotes[second.prompt] = ["b": "A note for the previous choice"]
+        model.setQuestionText("  A different answer  ", in: second)
+        XCTAssertNil(model.selectedOptions[second.prompt])
         model.advanceQuestion(from: 1, in: group)
         XCTAssertEqual(model.questionStep(in: group), group.count)
         XCTAssertEqual(model.draftAnswerLines(for: first), ["B"])
@@ -541,6 +544,18 @@ final class ConversationCommandMenuTests: XCTestCase {
             .question(choices: ["b"], text: nil, notes: ["b": "Please keep this"]),
             .question(choices: [], text: "A different answer", notes: nil),
         ])
+    }
+
+    func testSelectingAnOptionReplacesATypedAnswer() async throws {
+        let (model, _, group) = try await askTwo()
+        let prompt = group.prompts[0].request
+        model.setQuestionText("A typed answer", in: prompt)
+
+        model.select("b", in: prompt)
+
+        XCTAssertNil(model.promptText[prompt.prompt])
+        XCTAssertEqual(model.draftAnswerLines(for: prompt), ["B"])
+        XCTAssertEqual(model.questionDecision(prompt), .question(choices: ["b"], text: nil, notes: nil))
     }
 
     func testATooLongNoteStopsTheWholeGroup() async throws {
