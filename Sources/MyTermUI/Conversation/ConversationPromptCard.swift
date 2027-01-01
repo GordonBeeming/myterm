@@ -1,5 +1,18 @@
 import MyTermCore
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
+
+@MainActor private var isRepeatedQuestionClick: Bool {
+    #if os(macOS)
+    guard let event = NSApp.currentEvent,
+          event.type == .leftMouseDown || event.type == .leftMouseUp else { return false }
+    return event.clickCount > 1
+    #else
+    return false
+    #endif
+}
 
 struct ConversationPromptCard: View {
     @Bindable var model: ConversationViewModel
@@ -132,12 +145,9 @@ extension ConversationPromptCard {
     private var question: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             if isReviewing {
-                ConversationQuestionReview(model: model, entries: [entry]) { _ in isReviewing = false }
-                HStack {
-                    Spacer(minLength: 0)
-                    Button("Submit answer") { Task { await model.answer(prompt) } }
-                        .buttonStyle(ConversationButtonStyle(prominent: true))
-                        .disabled(!model.canAnswer(prompt))
+                ConversationQuestionReview(model: model, entries: [entry], canSubmit: model.canAnswer(prompt),
+                                           edit: { _ in isReviewing = false }) {
+                    Task { await model.answer(prompt) }
                 }
             } else {
                 ConversationQuestionBody(model: model, prompt: prompt, canContinue: model.canContinue(from: entry),
@@ -222,7 +232,10 @@ private struct ConversationQuestionBody<Footer: View>: View {
             ForEach(prompt.options) { option in
                 let isSelected = selection.contains(option.id)
                 HStack(spacing: 0) {
-                    Button { model.selectAndAdvance(option, in: prompt, advance: onContinue) } label: {
+                    Button {
+                        guard !isRepeatedQuestionClick else { return }
+                        model.selectAndAdvance(option, in: prompt, advance: onContinue)
+                    } label: {
                         HStack(spacing: Theme.Spacing.md) {
                             VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                                 Text(option.label).conversationFont(weight: .medium)
@@ -247,6 +260,7 @@ private struct ConversationQuestionBody<Footer: View>: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                     if model.canSendNotes {
                         ConversationNoteButton(option: option, isSelected: isSelected) {
+                            guard !isRepeatedQuestionClick else { return }
                             model.selectForNote(option, in: prompt)
                             notingOption = option
                         }
@@ -278,6 +292,7 @@ private struct ConversationQuestionBody<Footer: View>: View {
                 .accessibilityLabel("Note for the agent about \(option.label)")
                 .focused($noteFocused)
                 .task { noteFocused = true }
+                .onSubmit(continueWithNote)
             if let problem = model.noteProblem(option.id, of: prompt) {
                 Text(problem).conversationFont(ConversationMetrics.small).foregroundStyle(Theme.danger)
             }
@@ -285,14 +300,17 @@ private struct ConversationQuestionBody<Footer: View>: View {
                 Button("Back to options") { notingOption = nil }
                     .buttonStyle(ConversationButtonStyle())
                 Spacer(minLength: 0)
-                Button("Answer") {
-                    notingOption = nil
-                    onContinue()
-                }
-                .buttonStyle(ConversationButtonStyle(prominent: true))
-                .disabled(!canContinue)
+                Button("Answer", action: continueWithNote)
+                    .buttonStyle(ConversationButtonStyle(prominent: true))
+                    .disabled(!canContinue)
             }
         }
+    }
+
+    private func continueWithNote() {
+        guard canContinue else { return }
+        notingOption = nil
+        onContinue()
     }
 
     @ViewBuilder private var preview: some View {
@@ -346,8 +364,11 @@ private struct ConversationNoteButton: View {
 private struct ConversationQuestionReview: View {
     let model: ConversationViewModel
     let entries: [ConversationPromptEntry]
+    let canSubmit: Bool
     let edit: (Int) -> Void
+    let submit: () -> Void
     @AccessibilityFocusState private var headingFocused: Bool
+    @FocusState private var submitFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
@@ -360,7 +381,10 @@ private struct ConversationQuestionReview: View {
                 if let resolution = entry.resolution {
                     ConversationResolvedPrompt(model: model, prompt: entry.request, resolution: resolution)
                 } else {
-                    Button { edit(index) } label: {
+                    Button {
+                        guard !isRepeatedQuestionClick else { return }
+                        edit(index)
+                    } label: {
                         HStack(alignment: .top, spacing: Theme.Spacing.md) {
                             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                                 Text(entry.request.title).conversationFont(weight: .medium)
@@ -383,6 +407,22 @@ private struct ConversationQuestionReview: View {
                     .accessibilityHint("Edit answer")
                 }
             }
+            HStack {
+                Spacer(minLength: 0)
+                Button(entries.count == 1 ? "Submit answer" : "Submit answers", action: submit)
+                    .buttonStyle(ConversationButtonStyle(prominent: true))
+                    .disabled(!canSubmit)
+                    #if os(macOS)
+                    .focusable(canSubmit, interactions: .edit)
+                    .focused($submitFocused)
+                    .onKeyPress(.return, phases: .down) { _ in
+                        guard canSubmit else { return .ignored }
+                        submit()
+                        return .handled
+                    }
+                    .task { submitFocused = true }
+                    #endif
+            }
         }
         .onAppear { headingFocused = true }
     }
@@ -398,12 +438,9 @@ private struct ConversationQuestionGroupCard: View {
         let step = model.questionStep(in: group)
         return VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             if step == group.count {
-                ConversationQuestionReview(model: model, entries: group.prompts) { model.showQuestion($0, in: group) }
-                HStack {
-                    Spacer(minLength: 0)
-                    Button("Submit answers") { Task { await model.submit(group) } }
-                        .buttonStyle(ConversationButtonStyle(prominent: true))
-                        .disabled(!model.canSubmit(group))
+                ConversationQuestionReview(model: model, entries: group.prompts, canSubmit: model.canSubmit(group),
+                                           edit: { model.showQuestion($0, in: group) }) {
+                    Task { await model.submit(group) }
                 }
             } else {
                 question(at: step)
