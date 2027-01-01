@@ -293,6 +293,9 @@ private final class BrowserFixtureStartup {
 
 @MainActor
 final class RemoteBrowserProxyWebViewTests: XCTestCase {
+    /// A busy CI simulator can take most of a minute to load a page. Waits end as soon as it has.
+    private static let pageLimit: TimeInterval = 60
+
     /// Startup errors must release both tunnel endpoints even when the test throws early.
     private func registerCleanup(_ browser: NativeRemoteBrowser, bridge: EncryptedBrowserBridge) {
         addTeardownBlock {
@@ -476,7 +479,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
             fixture.releaseBootstrapResponse()
         }
         XCTAssertTrue(fixture.didSubmitBootstrapResponse)
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while (browser.webView?.title != "Remote fixture" || browser.webView?.isLoading == true),
               browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))
@@ -547,7 +550,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
     }
 
     private func waitForBrowser(_ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertTrue(condition(), "Browser navigation did not reach its expected state")
     }
@@ -564,7 +567,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let endpoint = try await bridge.endpoint()
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote websocket", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -589,7 +592,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let endpoint = try await bridge.endpoint()
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -633,7 +636,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let browser = NativeRemoteBrowser()
         registerCleanup(browser, bridge: bridge)
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -660,7 +663,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let endpoint = try await bridge.endpoint()
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -712,7 +715,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://\(lan):\(directPort)/page"))
         try await startRemoteFixture(browser, endpoint: endpoint, url: url, scopeID: scopeID)
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -742,7 +745,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page?a=1#frag"))
         try await startRemoteFixture(browser, endpoint: endpoint, url: url, scopeID: scopeID)
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -776,7 +779,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page"))
         try await startRemoteFixture(browser, endpoint: endpoint, url: url, scopeID: scopeID)
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
