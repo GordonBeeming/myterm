@@ -458,7 +458,7 @@ mod tests {
 
     /// The pane's own session had emptied, and its number went to the shell of another.
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn an_agent_of_a_later_shell_with_the_same_number_is_left_alone() -> io::Result<()> {
         let agent = Survivor::named("claude", "another")?;
         let end = outcome(agent.before(now() - 60_000_000), "pane")?;
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn every_agent_that_can_come_back_is_ended_first() -> io::Result<()> {
         // By when it was there.
         for name in ["claude", "codex", "grok", "agy"] {
@@ -484,6 +484,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_program_that_was_given_an_agents_name_is_left_alone() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let file = directory.0.join("claude");
@@ -498,6 +499,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_list_that_cannot_be_read_says_that_more_may_have_run() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let saved = directory.0.join(".r.one.json");
@@ -523,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn what_another_owner_has_is_never_ended_and_nothing_is_started_beside_it() -> io::Result<()> {
         // Its parent is there, as the owner of a live shell is.
         let mut shell = std::process::Command::new("/bin/sleep").arg("60").spawn()?;

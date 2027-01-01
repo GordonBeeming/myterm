@@ -558,6 +558,7 @@ fn kept(log: &[Value]) -> Vec<Value> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn idle_conversations_move_one_by_one_and_a_busy_one_holds_back_none() {
     let machine = Machine::new();
     let mut old = machine.old();
@@ -661,7 +662,7 @@ fn one_idle(machine: &Machine) -> (Process, String, BTreeMap<String, Vec<Vec<Cel
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_new_host_that_dies_after_any_step_loses_and_repeats_nothing() {
     for step in ["recorded", "checked", "archived", "copied", "served"] {
         let machine = Machine::new();
@@ -688,6 +689,7 @@ fn a_new_host_that_dies_after_any_step_loses_and_repeats_nothing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_old_host_that_dies_after_any_step_loses_and_repeats_nothing() {
     for step in ["recorded", "checked", "archived", "copied", "served"] {
         let machine = Machine::new();
@@ -709,7 +711,7 @@ fn an_old_host_that_dies_after_any_step_loses_and_repeats_nothing() {
 /// The old host starts a turn after it was found idle and before it is asked to stop, which only
 /// a client connected straight to it can cause.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_turn_cut_off_by_a_move_is_resumed_once_even_if_the_new_host_dies() {
     for killed in [None, Some("archived"), Some("copied"), Some("served")] {
         let machine = Machine::new();
@@ -768,6 +770,7 @@ fn a_turn_cut_off_by_a_move_is_resumed_once_even_if_the_new_host_dies() {
 
 /// The agent starts something by itself after the move was recorded.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_turn_that_starts_before_the_last_look_is_not_cut_off() {
     let machine = Machine::new();
     let (old, conversation, _) = one_idle(&machine);
@@ -811,7 +814,7 @@ impl Drop for Paused {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_archiving_that_comes_long_after_it_was_asked_for_is_finished_as_a_move() {
     let machine = Machine::new();
     let (old, conversation, rows) = one_idle(&machine);
@@ -850,6 +853,7 @@ fn an_archiving_that_comes_long_after_it_was_asked_for_is_finished_as_a_move() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn what_a_person_archives_after_a_move_was_given_up_on_stays_archived() {
     let machine = Machine::new();
     let (_old, conversation, _) = one_idle(&machine);
@@ -874,6 +878,7 @@ fn what_a_person_archives_after_a_move_was_given_up_on_stays_archived() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_busy_conversation_whose_old_host_dies_is_resumed_once_by_the_new_one() {
     let machine = Machine::new();
     let mut old = machine.old();
@@ -904,7 +909,7 @@ fn a_busy_conversation_whose_old_host_dies_is_resumed_once_by_the_new_one() {
 
 /// A host that is killed cannot end its agent, and one that is busy does not notice by itself.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_agent_that_outlives_its_host_is_ended_before_another_starts() {
     for from in ["an earlier release", "a host that shares the log", "itself"] {
         let machine = Machine::new();
@@ -967,7 +972,7 @@ fn an_agent_that_outlives_its_host_is_ended_before_another_starts() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_message_sent_while_its_conversation_moves_is_delivered_once() {
     for step in ["recorded", "checked", "archived", "copied"] {
         let machine = Machine::new();
@@ -1004,6 +1009,7 @@ fn a_message_sent_while_its_conversation_moves_is_delivered_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_request_an_old_host_answered_is_not_carried_out_again_after_the_move() {
     let machine = Machine::new();
     let old = machine.old();
@@ -1041,6 +1047,7 @@ fn a_request_an_old_host_answered_is_not_carried_out_again_after_the_move() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn nothing_moves_until_the_update_is_accepted() {
     let machine = Machine::new();
     let (_old, conversation, rows) = one_idle(&machine);
@@ -1064,6 +1071,7 @@ fn nothing_moves_until_the_update_is_accepted() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn what_is_created_before_an_update_is_accepted_is_there_after_going_back() {
     let machine = Machine::new();
     let (mut old, before, rows) = one_idle(&machine);
@@ -1107,7 +1115,7 @@ fn what_is_created_before_an_update_is_accepted_is_there_after_going_back() {
 /// The older host has been asked for a new conversation and has not got to it when the host that
 /// asked dies. The update is accepted before the client asks again.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_new_conversation_asked_for_again_is_made_by_one_host() {
     for older_dies in [false, true] {
         let machine = Machine::new();
@@ -1147,6 +1155,7 @@ fn a_new_conversation_asked_for_again_is_made_by_one_host() {
 /// A conversation made by a client that is still connected to the older host itself, just before
 /// that host dies.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn what_an_older_host_took_on_just_before_it_died_is_resumed() {
     let machine = Machine::new();
     let (mut old, before, _) = one_idle(&machine);
@@ -1189,6 +1198,7 @@ fn what_an_older_host_took_on_just_before_it_died_is_resumed() {
 
 /// A host of the same log that looks for agents left by its predecessor, and is overtaken.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_older_host_leaves_the_agent_of_the_next_host_alone() {
     let machine = Machine::new();
     let mut old = machine.start("old", Setup::default());
@@ -1235,7 +1245,7 @@ fn an_older_host_leaves_the_agent_of_the_next_host_alone() {
 
 /// The new host has read its records of moves, and the person archives before it acts on them.
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn what_a_person_archives_while_moves_are_settled_stays_archived() {
     let machine = Machine::new();
     let (_old, conversation, _) = one_idle(&machine);
@@ -1269,7 +1279,7 @@ fn what_a_person_archives_while_moves_are_settled_stays_archived() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn without_its_older_host_everything_waits_until_the_update_is_settled() {
     const UNFINISHED: &str = "The server update is not finished yet. Try again in a moment.";
     let machine = Machine::new();
@@ -1315,6 +1325,7 @@ fn without_its_older_host_everything_waits_until_the_update_is_settled() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn move_now_takes_what_is_idle_and_refuses_what_is_busy() {
     let machine = Machine::new();
     let old = machine.old();
@@ -1370,6 +1381,7 @@ fn move_now_takes_what_is_idle_and_refuses_what_is_busy() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn what_cannot_be_moved_safely_stays_and_says_why() {
     let machine = Machine::new();
     let (old, conversation, _) = one_idle(&machine);
@@ -1407,6 +1419,7 @@ fn same_pictures(machine: &Machine, event: &Value) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn images_and_a_file_queued_on_a_busy_conversation_arrive_once_and_survive_the_move() {
     let machine = Machine::new();
     let old = machine.old();
@@ -1467,6 +1480,7 @@ fn images_and_a_file_queued_on_a_busy_conversation_arrive_once_and_survive_the_m
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn images_for_an_idle_conversation_move_it_first_and_arrive_as_images() {
     let machine = Machine::new();
     let (_old, conversation, _) = one_idle(&machine);
@@ -1493,6 +1507,7 @@ fn images_for_an_idle_conversation_move_it_first_and_arrive_as_images() {
 /// An update as a person gets it: the release's own host, this server's own program, and the
 /// supervisor between them. Only `script/test_old_conversation_host.sh` has all three.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_supervisor_replaces_a_real_release_while_a_conversation_works() {
     let (Some(_), Some(program)) = (
         real_old_host(),
@@ -1568,6 +1583,7 @@ fn the_supervisor_replaces_a_real_release_while_a_conversation_works() {
 /// What a person's "Move now" does after a real update, asked of the updated server itself. Only
 /// `script/test_old_conversation_host.sh` has both servers.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn move_now_goes_through_the_updated_server_to_what_a_real_release_still_has() {
     let named = |name| std::env::var_os(name).map(PathBuf::from);
     let (Some(release), Some(update), Some(app)) = (
@@ -1676,6 +1692,7 @@ impl Drop for Started {
 
 /// From now on both hosts keep the same log, and a move is only a change of hands.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn hosts_that_share_a_log_hand_over_without_copying() {
     for killed in [None, Some("asked"), Some("served")] {
         let machine = Machine::new();
@@ -1743,6 +1760,7 @@ fn hosts_that_share_a_log_hand_over_without_copying() {
 
 /// A second update while the first release still has something running.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_third_host_takes_over_from_both_earlier_ones() {
     for old_dies in [false, true] {
         let machine = Machine::new();

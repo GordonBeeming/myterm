@@ -33,16 +33,8 @@ export async function action(relay, origin, accountId, anchor, endpoint, purpose
   });
 }
 
-export function nextWebSocketEvent(socket, event, timeout = 5000) {
-  return new Promise((resolve, reject) => {
-    const signal = AbortSignal.timeout(timeout);
-    const abort = () => reject(new Error("Timed out waiting for WebSocket " + event));
-    signal.addEventListener("abort", abort, { once: true });
-    socket.addEventListener(event, (value) => {
-      signal.removeEventListener("abort", abort);
-      resolve(value);
-    }, { once: true, signal });
-  });
+export function nextWebSocketEvent(socket, event) {
+  return new Promise(resolve => socket.addEventListener(event, resolve, { once: true }));
 }
 
 export async function connect(relay, origin, accountId, anchor, endpoint, flowControl = false) {

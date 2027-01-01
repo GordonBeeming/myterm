@@ -2,6 +2,7 @@ use super::*;
 use crate::tests::{receive, send, TestDirectory};
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_expired_handshake_cannot_start_a_shell() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -29,6 +30,7 @@ fn an_expired_handshake_cannot_start_a_shell() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn batched_resize_waits_for_earlier_input_to_reach_the_pty() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -91,6 +93,7 @@ fn pty_size(session: &Session) -> io::Result<(u16, u16)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn listener_exhaustion_backs_off_without_stopping_a_live_terminal() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -280,6 +283,7 @@ fn restart_server_request(
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_waiting_restart_is_committed_only_after_the_agents_have_stayed_idle() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -307,6 +311,7 @@ fn a_waiting_restart_is_committed_only_after_the_agents_have_stayed_idle() -> io
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_due_restart_cannot_be_cancelled_and_repeats_change_nothing() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -327,6 +332,7 @@ fn a_due_restart_cannot_be_cancelled_and_repeats_change_nothing() -> io::Result<
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restart_that_cannot_save_is_withdrawn_before_any_shell_stops() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -357,6 +363,7 @@ fn a_restart_that_cannot_save_is_withdrawn_before_any_shell_stops() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_request_for_another_owner_is_answered_without_acting() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let path = directory.0.join("s");
@@ -561,6 +568,7 @@ fn a_full_status_of_agents_that_all_lost_something_stays_within_a_frame() -> io:
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_activity_clock_restarts_only_when_the_activity_changes() {
     let mut scanner = AgentActivityScanner::default();
     assert!(scanner.observe(&report("working")));
@@ -607,6 +615,7 @@ fn with_a_stuck_shell(
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_server_leaves_without_a_killed_shell_that_stays() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     // Longer than it waits after a kill, so that leaving before the kill would show.
@@ -629,6 +638,7 @@ fn a_server_leaves_without_a_killed_shell_that_stays() -> io::Result<()> {
 /// A session that was closed holds a place, and keeps its owner from being empty, until its shell
 /// is gone.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_killed_shell_that_stays_does_not_hold_its_place() -> io::Result<()> {
     for whole_session in [false, true] {
         let directory = TestDirectory::new()?;
@@ -657,6 +667,7 @@ fn a_killed_shell_that_stays_does_not_hold_its_place() -> io::Result<()> {
 
 /// The same when the shell had left already, which a signal cannot reach.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_server_leaves_without_a_shell_that_is_on_its_way_out() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let (server, pid) = with_a_stuck_shell(&directory, Duration::from_secs(1))?;

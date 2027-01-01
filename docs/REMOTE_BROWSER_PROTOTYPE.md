@@ -41,7 +41,7 @@ xcodebuild test \
   -scheme MyTermCompanion \
   -destination 'platform=iOS Simulator,id=SIMULATOR_UDID' \
   -only-testing:MyTermCompanionTests/RemoteBrowserTests \
-  -only-testing:MyTermCompanionTests/RemoteBrowserProxyWebViewTests \
+  -only-testing:MyTermCompanionTests/RemoteBrowserProxyWebViewOfflineTests \
   -collect-test-diagnostics never \
   CODE_SIGNING_ALLOWED=NO
 ```

@@ -15,7 +15,7 @@ node --test --test-reporter tap test/*.test.mjs
 MYTERM_RELAY_MEASURE_LONG=1 npm run measure
 ```
 
-`npm test` bundles the Worker and runs the same isolated tests with Node's default reporter. They use workerd through Miniflare with a fresh D1 database, R2 bucket and Durable Object namespace. The virtual authenticator exercises WebAuthn registration and signed login. Test endpoints generate Ed25519 keys and use the same HTTP and WebSocket entry points as clients. The measurement runs a quiet socket pair for four signed liveness renewals, then forwards 240 acknowledged 512-byte ciphertext round trips. Its TAP diagnostic contains timings as JSON. Omit `MYTERM_RELAY_MEASURE_LONG` to measure a single renewal.
+`npm test` bundles the Worker and runs the tests that don't wait, which is what CI runs. `npm run test:offline` runs the ones that do, from `test/*.offline.test.mjs`; run them after changing that part of the Worker. The `node --test` line above runs both. They use workerd through Miniflare with a fresh D1 database, R2 bucket and Durable Object namespace. The virtual authenticator exercises WebAuthn registration and signed login. Test endpoints generate Ed25519 keys and use the same HTTP and WebSocket entry points as clients. The measurement runs a quiet socket pair for four signed liveness renewals, then forwards 240 acknowledged 512-byte ciphertext round trips. Its TAP diagnostic contains timings as JSON. Omit `MYTERM_RELAY_MEASURE_LONG` to measure a single renewal.
 
 On macOS ARM64 with Node 24.14.0, Wrangler 4.168.0 and Miniflare 5.20261123.1-beta, the local socket pair was quiet for 120.01 seconds. It forwarded the 240 round trips in 100.13 ms with no mismatches. The median was 0.37 ms and the 95th percentile was 0.69 ms. These timings are local workerd results. Cloudflare billing, hibernation and network latency need deployed measurements.
 
@@ -110,7 +110,7 @@ Use the environment stream label in Grafana after checking the stack’s OTLP la
 {service_name="myterm-relay", deployment_environment_name="test"} |= "relay.cleanup"
 ```
 
-Run `npm run build && node --test test/telemetry.test.mjs test/deployment.test.mjs` for local Workerd verification against a synthetic collector. Hosted ingestion, access isolation, alert queries and email delivery still need provider acceptance.
+Run `npm run build && node --test test/telemetry.test.mjs test/telemetry.offline.test.mjs test/deployment.test.mjs` for local Workerd verification against a synthetic collector. Hosted ingestion, access isolation, alert queries and email delivery still need provider acceptance.
 
 ## Native passkey sign-in
 
@@ -191,7 +191,7 @@ Run the local recovery acceptance cases from this directory.
 npm run check
 npm run build
 node --test test/backup-*.test.mjs test/account-lifecycle.test.mjs
-node --test --test-name-pattern='hourly trigger|production backup alarms|owner-scoped D1 backup lease|scheduled lifecycle|personal account deletion' test/relay.test.mjs
+node --test --test-name-pattern='hourly trigger|production backup alarms|owner-scoped D1 backup lease|scheduled lifecycle|personal account deletion' test/relay.test.mjs test/relay.offline.test.mjs
 ```
 
 The hourly Worker trigger starts a persisted job. The job reads D1 from its primary and captures the account and private move Durable Objects through internal bindings. It checks the data sources again after capture. If an account registration is still waiting for its lifecycle record, the job retries the backup and leaves the last published archive available. The current lifecycle journal stays in the separate security-control bucket. Its verified contact and opt-out clocks are applied during restore. Transient socket state and challenge secrets are excluded.

@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(agent(&["/usr/bin/tail", "/tmp/claude"]), None);
         assert_eq!(agent(&["/bin/sh", "/opt/bin/claude", "--resume"]), Some("claude"));
         assert_eq!(agent(&["python3.13", "-u", "/opt/bin/codex"]), Some("codex"));
-        assert_eq!(agent(&["sh", "-c", "sleep 1; true", "claude"]), None);
+        assert_eq!(agent(&["sh", "-c", "sleep 1; true", "claude"]), None); // not-a-wait: arguments being parsed
         assert_eq!(agent(&["claude-notes"]), None);
     }
 }

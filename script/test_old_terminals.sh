@@ -36,7 +36,7 @@ if [[ -z "${NEW_SERVER:-}" ]]; then
     NEW_SERVER="$crate/target/debug/myterm-server"
 fi
 (cd "$crate" &&
-    cargo +1.99.1 test --no-run --test terminal_updates --message-format=json-render-diagnostics) \
+    cargo +1.99.1 test --no-run --features offline-tests --test terminal_updates --message-format=json-render-diagnostics) \
     >"$scratch/build.jsonl"
 program=$(sed -n 's/.*"executable":"\([^"]*terminal_updates-[^"]*\)".*/\1/p' "$scratch/build.jsonl" | tail -1)
 [[ -x "$program" ]] || { echo "The test did not build" >&2; exit 1; }

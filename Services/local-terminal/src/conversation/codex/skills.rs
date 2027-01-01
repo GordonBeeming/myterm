@@ -275,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_reader_that_is_stuck_is_not_joined_by_another() {
         let (started, starts) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();

@@ -82,7 +82,7 @@ jobs:
         # Keep a fresh XCTest process per case, with one running at a time. WebKit and
         # hidden AppKit windows share the runner's WindowServer and are sensitive to
         # contention; hosted runs reported navigation timeouts and Network teardown errors.
-        run: swift test --parallel --num-workers 1
+        run: swift test --parallel --num-workers 1 --skip OfflineTests
 
       - name: Run zsh shim test
         run: |
@@ -177,7 +177,10 @@ jobs:
         with:
           toolchain: '1.99.1'
 
-      # Tests that mostly wait are left out here. script/test_server_slow.sh runs them.
+      # First, as it takes a second: "Test packs" in AGENTS.md has the rule it enforces.
+      - name: Check that no test that waits runs in CI
+        run: python3 script/check_ci_tests.py
+
       - name: Test the server and the terminal state
         run: bash Services/terminal-state/check.sh server
 

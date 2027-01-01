@@ -770,7 +770,7 @@ fn fresh_approval_consumes_a_single_use_credential_and_records_the_retry() {
 #[test]
 fn saturated_deployment_can_be_revoked_and_another_deployment_can_enroll() {
     use myterm_server::enrollment::MembershipEvent;
-    let started = std::time::Instant::now();
+    let started = std::time::Instant::now(); // not-a-wait: only printed
     let path = tempfile::tempdir().unwrap();
     let directory = path.path().join("authority");
     let first_client = SigningKey::generate(&mut OsRng);
@@ -883,6 +883,6 @@ fn saturated_deployment_can_be_revoked_and_another_deployment_can_enroll() {
         .len();
     println!(
         "360 admissions, subsequent denial, revocation/removal and replacement admission: {:?}, SQLite bytes {bytes}",
-        started.elapsed()
+        started.elapsed() // not-a-wait: only printed
     );
 }

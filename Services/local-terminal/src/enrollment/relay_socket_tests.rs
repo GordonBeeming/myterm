@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 const ORIGIN: &str = "https://relay.example";
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn transports_bounded_ciphertext_with_liveness_and_ordered_worker_receipts() {
     let (_state, identity) = provision();
     let location = &identity.settings.selection.location;
@@ -98,6 +99,7 @@ async fn transports_bounded_ciphertext_with_liveness_and_ordered_worker_receipts
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn durable_opt_out_stops_application_frames_and_closes_without_a_receipt() {
     let (state, identity, runtime, mut worker, mut events) =
         live_opt_out_fixture(MAX_INCOMING * 2).await;
@@ -136,6 +138,7 @@ async fn durable_opt_out_stops_application_frames_and_closes_without_a_receipt()
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn live_opt_out_receipt_cannot_clear_newer_intent() {
     let (state, identity, runtime, mut worker, mut events) =
         live_opt_out_fixture(MAX_INCOMING * 2).await;
@@ -183,6 +186,7 @@ async fn live_opt_out_receipt_cannot_clear_newer_intent() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn live_opt_out_acknowledges_exact_revision() {
     let (state, identity, runtime, mut worker, mut events) =
         live_opt_out_fixture(MAX_INCOMING * 2).await;
@@ -216,6 +220,7 @@ async fn live_opt_out_acknowledges_exact_revision() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn opt_out_does_not_flush_an_interrupted_application_frame_to_send_a_notice() {
     let (state, identity, runtime, mut worker, mut events) = live_opt_out_fixture(4096).await;
     let Event::Connected(connection) = next_event(&mut events).await else {
@@ -342,6 +347,7 @@ async fn verify_opt_out(worker: &mut WebSocketStream<DuplexStream>, identity: &I
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn explicit_opt_out_closes_a_pending_websocket_retry() {
     let (state, identity) = provision();
     let identity = Arc::new(identity);
@@ -419,6 +425,7 @@ async fn explicit_opt_out_closes_a_pending_websocket_retry() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 async fn a_closed_socket_is_dialled_again_whatever_code_closed_it() {
     use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 

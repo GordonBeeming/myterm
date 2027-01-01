@@ -293,6 +293,7 @@ pub(super) fn parent(pid: u32) -> io::Result<u32> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_earlier_owner_keeps_its_sessions_and_a_new_one_takes_the_next() -> io::Result<()> {
     let mut beside = Beside::new()?;
     beside.update()?;
@@ -331,6 +332,7 @@ fn an_earlier_owner_keeps_its_sessions_and_a_new_one_takes_the_next() -> io::Res
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_supervised_server_gets_a_new_owner_beside_the_one_its_supervisor_runs() -> io::Result<()> {
     let mut beside = Beside::new()?;
     beside.update_as("supervised-frontend")?;
@@ -358,6 +360,7 @@ fn a_supervised_server_gets_a_new_owner_beside_the_one_its_supervisor_runs() -> 
 
 /// Both are jobs of their own, and nothing orders them.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_supervised_earlier_owner_that_starts_after_the_frontend_gets_a_new_one_beside_it() -> io::Result<()> {
     let root = TestDirectory::new()?;
     let (path, restore) = (root.0.join("s"), root.0.join("restore-state"));
@@ -377,7 +380,7 @@ fn a_supervised_earlier_owner_that_starts_after_the_frontend_gets_a_new_one_besi
 const NO_SESSION: &str = crate::server::NO_SESSION;
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn no_second_owner_is_started_until_the_ledger_is_free() -> io::Result<()> {
     let mut beside = Beside::new()?;
     let held = crate::ledger::Ledger::open(&beside.restore)?;
@@ -414,7 +417,7 @@ fn said(result: io::Result<u32>) -> String {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn both_owners_are_served_while_the_ledger_is_held() -> io::Result<()> {
     let (mut beside, new_shell) = with_a_session_each()?;
     let held = crate::ledger::Ledger::open(&beside.restore)?;
@@ -438,6 +441,7 @@ fn both_owners_are_served_while_the_ledger_is_held() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn both_owners_are_served_when_the_ledger_is_damaged() -> io::Result<()> {
     let (mut beside, new_shell) = with_a_session_each()?;
     let file = beside.restore.join("owners.json");
@@ -454,7 +458,7 @@ fn both_owners_are_served_when_the_ledger_is_damaged() -> io::Result<()> {
 }
 
 #[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_owner_that_does_not_answer_is_waited_for_and_the_other_is_served() -> io::Result<()> {
     let (mut beside, new_shell) = with_a_session_each()?;
     let old = beside.old.id() as libc::pid_t;
@@ -477,6 +481,7 @@ fn an_owner_that_does_not_answer_is_waited_for_and_the_other_is_served() -> io::
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_server_keeps_its_socket_and_lock_under_another_name() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let (first, second) = (directory.0.join("first"), directory.0.join("second"));

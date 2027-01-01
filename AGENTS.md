@@ -15,15 +15,34 @@ MyTerm is built inside MyTerm, so anything odd during a session is a bug report 
 5. **Keep private data out.** This repository is public: no client names, personal paths, account details, secrets or conversation text, in the issue or its screenshots.
 6. **Carry on with the task**, and give the issue's link in the next update. A bug the current change caused is fixed in that change and needs no issue.
 
-## Slow server tests
+## Test packs
 
-Server tests that mostly wait, such as proving a busy session is never moved, are left out of CI by the `slow-tests` feature. Run `bash script/test_server_slow.sh` before a pull request that changes how sessions or conversations move, restart, resume or are handed over, and say so in the pull request. Add a name to run only the matching tests.
+CI runs only tests that don't wait. **A test that relies on any amount of waiting to verify something, even one second, belongs in an offline pack, never in CI.** That covers sleeping, polling until something is true, waiting with a time limit, a stand-in program that sleeps, checking how long something took, and calling a helper that does any of these. First try to write the test without the wait: await the result itself, or move a fake clock by hand.
 
-Write a new test without long pauses when you can: wait for the thing itself instead of sleeping. When it has to wait for more than about five seconds in total, mark it:
+`python3 script/check_ci_tests.py` fails when a waiting test is in a CI pack, and CI runs it. A line that only looks like a wait says so with `not-a-wait: <reason>`. A short wait is still a wait. The one time limit allowed in CI is the kind the test runner puts on a whole test so that a hang ends, such as `.timeLimit` or `--test-timeout`.
 
-```rust
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
-```
+### When to run which pack
+
+Before a pull request, run the offline pack of every category the change touches, and name the packs and their results in the pull request. `bash script/test_offline.sh <category>...` runs them, and `all` runs every one.
+
+| Category | Run it when the change touches |
+|---|---|
+| `sessions` | Terminal sessions: starting, attaching, restarting, restoring, going idle, moving to another server, or the session host |
+| `conversations` | Conversation hosts, Claude Code or Codex support, agent hooks, queueing, steering or background work |
+| `relay` | Relay connections, accounts, pairing, or panes, files and images from another server |
+| `app` | The Mac app's windows, views, browser tabs, command palette, focus or settings |
+| `phone` | The iPhone and iPad app |
+| `updates` | Update checks, installing the app or the server, or starting the server at login |
+| `all` | A Stable release, a change to the test helpers, or a change that fits no single category |
+
+### Adding a test that waits
+
+Put it in one of the categories above. When none fits, add a row to the table that says when to run it, and add the name to `CATEGORIES` in `script/check_ci_tests.py`. No category without a row.
+
+- **Rust:** `#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: <category>")]`
+- **Swift:** a type ending in `OfflineTests`, in a file of the same name under `Offline/<category>/` in its tests folder
+- **Go:** a `*_offline_test.go` file with `//go:build offline` and an `// offline: <category>` comment
+- **TypeScript and JavaScript:** a `*.offline.test.*` file with an `// offline: <category>` comment
 
 ## Companion testing
 

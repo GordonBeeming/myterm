@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MyTermRemote
 
-@Test func reconnectManagersShareOneTokenRefresh() async throws {
+@Test(.timeLimit(.minutes(1))) func reconnectManagersShareOneTokenRefresh() async throws {
     let fixture = try await RefreshRaceFixture.make()
     defer { fixture.finish() }
     let managers = try (0..<8).map { _ in try RelayTokenManager(client: fixture.client, store: fixture.store, record: fixture.old) }
@@ -14,7 +14,7 @@ import Testing
     #expect(try await fixture.store.load(partition: fixture.partition)?.refreshToken == "rotated-refresh")
 }
 
-@Test func lateRefreshRejectionCannotDeleteNewLogin() async throws {
+@Test(.timeLimit(.minutes(1))) func lateRefreshRejectionCannotDeleteNewLogin() async throws {
     let fixture = try await RefreshRaceFixture.make()
     defer { fixture.finish() }
     let manager = try RelayTokenManager(client: fixture.client, store: fixture.store, record: fixture.old)
@@ -29,7 +29,7 @@ import Testing
     #expect(fixture.responses.count == 1)
 }
 
-@Test func lateRefreshSuccessCannotOverwriteNewLogin() async throws {
+@Test(.timeLimit(.minutes(1))) func lateRefreshSuccessCannotOverwriteNewLogin() async throws {
     let fixture = try await RefreshRaceFixture.make()
     defer { fixture.finish() }
     let manager = try RelayTokenManager(client: fixture.client, store: fixture.store, record: fixture.old)
@@ -42,7 +42,7 @@ import Testing
     #expect(try await fixture.store.load(partition: fixture.partition) == login)
 }
 
-@Test func lateRefreshCannotResurrectLoggedOutCredentials() async throws {
+@Test(.timeLimit(.minutes(1))) func lateRefreshCannotResurrectLoggedOutCredentials() async throws {
     let fixture = try await RefreshRaceFixture.make()
     defer { fixture.finish() }
     let manager = try RelayTokenManager(client: fixture.client, store: fixture.store, record: fixture.old)
@@ -54,7 +54,7 @@ import Testing
     #expect(try await fixture.store.load(partition: fixture.partition) == nil)
 }
 
-@Test func identicalCredentialWriteStillInvalidatesOldRefresh() async throws {
+@Test(.timeLimit(.minutes(1))) func identicalCredentialWriteStillInvalidatesOldRefresh() async throws {
     let fixture = try await RefreshRaceFixture.make()
     defer { fixture.finish() }
     let manager = try RelayTokenManager(client: fixture.client, store: fixture.store, record: fixture.old)
@@ -66,7 +66,7 @@ import Testing
     #expect(try await fixture.store.load(partition: fixture.partition) == fixture.old)
 }
 
-@Test func currentRefreshRejectionRemovesOnlyCurrentCredentials() async throws {
+@Test(.timeLimit(.minutes(1))) func currentRefreshRejectionRemovesOnlyCurrentCredentials() async throws {
     let fixture = try await RefreshRaceFixture.make()
     defer { fixture.finish() }
     let manager = try RelayTokenManager(client: fixture.client, store: fixture.store, record: fixture.old)
@@ -132,13 +132,15 @@ private final class ControlledRefreshResponses: @unchecked Sendable {
     private var pending: [ControlledRefreshProtocol] = []
     private var requests = 0
     var count: Int { lock.withLock { requests } }
-    func receive(_ request: ControlledRefreshProtocol) { lock.withLock { requests += 1; pending.append(request) } }
+    private let arrivals = AsyncStream<Void>.makeStream()
+    func receive(_ request: ControlledRefreshProtocol) {
+        lock.withLock { requests += 1; pending.append(request) }
+        arrivals.continuation.yield()
+    }
+    /// Arrivals are buffered, so a request made before this is asked for is still seen.
     func waitForRequest() async throws {
-        for _ in 0..<200 {
-            if count > 0 { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw URLError(.timedOut)
+        var iterator = arrivals.stream.makeAsyncIterator()
+        try #require(await iterator.next() != nil)
     }
     func complete(status: Int, body: Data) {
         let requests = lock.withLock { let result = pending; pending.removeAll(); return result }

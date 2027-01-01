@@ -375,8 +375,10 @@ a running copy, or the current callback handler. `make install` updates the exis
 ```bash
 ./run.sh --prod
 ./run.sh --verify
-swift test --parallel
+swift test --parallel --skip OfflineTests
 ```
+
+Tests that wait are left out of that run and of CI. `bash script/test_offline.sh <category>` runs them, and "Test packs" in [AGENTS.md](AGENTS.md) says which category goes with which change.
 
 `./run.sh` also supports `--bundle`, `--debug`, `--logs`, and `--telemetry`. The app uses SwiftTerm for native terminal rendering and WebKit for the built-in browser. Chromium is intentionally not bundled; [docs/BROWSER_ENGINES.md](docs/BROWSER_ENGINES.md) describes the boundary for a separately downloaded engine later.
 

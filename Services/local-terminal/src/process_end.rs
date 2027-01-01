@@ -105,6 +105,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_process_the_kernel_keeps_after_it_ended_has_ended() {
         let (mut child, pid) = kept_by_the_kernel();
         // SAFETY: signal 0 only asks whether the process exists.

@@ -1536,7 +1536,7 @@ mod tests {
         assert!(background(&command(&mut translator, "completed", "1")).is_empty());
         let end = json!({"threadId": "ours", "turn": {"status": "completed"}});
         let ended = tell(&mut translator, "turn/completed", end);
-        assert_eq!(background(&ended), [["sleep 2", "sleep 3"]]);
+        assert_eq!(background(&ended), [["sleep 2", "sleep 3"]]); // not-a-wait: command text being compared
         // Said first, so that the host never sees the agent with nothing to do.
         assert!(matches!(ended.events[0], AgentEvent::Background(_)));
         let ask = &ended.replies[0];
@@ -1547,7 +1547,7 @@ mod tests {
         command(&mut translator, "started", "4");
         let answer = json!({"id": ask["id"], "result": {"data": [{"itemId": "2"}]}});
         let listed = translator.message(&answer);
-        assert_eq!(background(&listed), [["sleep 2"]]);
+        assert_eq!(background(&listed), [["sleep 2"]]); // not-a-wait: command text being compared
         let none: [&str; 0] = [];
         let done = command(&mut translator, "completed", "2");
         assert_eq!(background(&done), [none]);

@@ -267,6 +267,7 @@ fn choose(choice: &str) -> Decision {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_plain_turn_reports_the_command_the_answer_and_the_context() {
     let mut session = Session::replay("plain");
     session.agent.send("go".into()).unwrap();
@@ -313,6 +314,7 @@ fn a_plain_turn_reports_the_command_the_answer_and_the_context() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_approved_command_runs() {
     let mut session = Session::replay("approve");
     session.agent.send("go".into()).unwrap();
@@ -327,6 +329,7 @@ fn an_approved_command_runs() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_declined_command_is_shown_as_denied() {
     let mut session = Session::replay("decline");
     session.agent.send("go".into()).unwrap();
@@ -339,6 +342,7 @@ fn a_declined_command_is_shown_as_denied() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_question_blocks_until_answered_and_the_turn_resumes() {
     let mut session = Session::replay("question");
     session.agent.send("go".into()).unwrap();
@@ -359,6 +363,7 @@ fn a_question_blocks_until_answered_and_the_turn_resumes() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_question_that_does_not_stop_the_model_is_answered_with_a_message() {
     // Without the end of the turn, which the replay could otherwise reach before the answer.
     let folder = tempfile::tempdir().unwrap();
@@ -391,6 +396,7 @@ fn a_question_that_does_not_stop_the_model_is_answered_with_a_message() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_question_left_open_is_answered_after_its_turn_has_ended() {
     let mut session = Session::replay("question-async");
     session.agent.send("go".into()).unwrap();
@@ -435,6 +441,7 @@ fn chosen(option: &str) -> Decision {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn several_questions_in_one_message_are_one_group_answered_in_one_message() {
     let folder = tempfile::tempdir().unwrap();
     let mut session = Session::of(&two_asides(folder.path()), None, Permissions::Ask, &[]);
@@ -552,6 +559,7 @@ fn answer_a_group_over_the_host(recording: &Path) -> Vec<Value> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_grouped_message_is_answered_through_the_host() {
     let folder = tempfile::tempdir().unwrap();
     let sent = answer_a_group_over_the_host(&two_asides(folder.path()));
@@ -563,6 +571,7 @@ fn a_grouped_message_is_answered_through_the_host() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_grouped_request_is_answered_through_the_host() {
     let folder = tempfile::tempdir().unwrap();
     let recording = folder.path().join("two.jsonl");
@@ -590,6 +599,7 @@ fn a_grouped_request_is_answered_through_the_host() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn declining_one_of_a_grouped_message_clears_the_group() {
     let folder = tempfile::tempdir().unwrap();
     let mut session = Session::of(&two_asides(folder.path()), None, Permissions::Ask, &[]);
@@ -602,6 +612,7 @@ fn declining_one_of_a_grouped_message_clears_the_group() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_late_answer_that_fails_can_be_given_again() {
     let mut session = Session::with(
         "question-async",
@@ -662,6 +673,7 @@ fn unblocking_questions(folder: &Path, twice: bool) -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn stopping_closes_a_question_the_model_did_not_wait_on() {
     let folder = tempfile::tempdir().unwrap();
     let recording = unblocking_question(folder.path());
@@ -676,6 +688,7 @@ fn stopping_closes_a_question_the_model_did_not_wait_on() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn only_a_command_execution_is_marked_as_a_shell() {
     let folder = tempfile::tempdir().unwrap();
     let recording = folder.path().join("tools.jsonl");
@@ -723,6 +736,7 @@ fn only_a_command_execution_is_marked_as_a_shell() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn declining_one_question_leaves_another_request_waiting() {
     let folder = tempfile::tempdir().unwrap();
     let recording = unblocking_questions(folder.path(), true);
@@ -748,6 +762,7 @@ fn declining_one_question_leaves_another_request_waiting() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_requested_question_the_model_did_not_wait_on_survives_its_turn() {
     let folder = tempfile::tempdir().unwrap();
     let recording = unblocking_question(folder.path());
@@ -769,6 +784,7 @@ fn a_requested_question_the_model_did_not_wait_on_survives_its_turn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_model_list_that_fails_is_not_asked_for_again_at_once() {
     let folder = tempfile::tempdir().unwrap();
     let log = folder.path().join("asked.jsonl");
@@ -785,6 +801,7 @@ fn a_model_list_that_fails_is_not_asked_for_again_at_once() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn progress_notes_are_not_answers() {
     let mut session = Session::replay("plain");
     session.agent.send("go".into()).unwrap();
@@ -810,6 +827,7 @@ fn progress_notes_are_not_answers() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_question_that_cannot_be_shown_is_refused_rather_than_left_waiting() {
     for questions in [
         json!([{"id": "a", "prompt": "Unfamiliar shape"}]),
@@ -853,6 +871,7 @@ fn a_question_that_cannot_be_shown_is_refused_rather_than_left_waiting() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_reasoning_level_the_model_does_not_offer_is_refused() {
     let mut session = Session::replay("plain");
     session.agent.set_model("model-a").unwrap();
@@ -865,6 +884,7 @@ fn a_reasoning_level_the_model_does_not_offer_is_refused() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn the_model_list_is_asked_once_at_a_time_and_again_when_it_is_old() {
     let folder = tempfile::tempdir().unwrap();
     let log = folder.path().join("asked.jsonl");
@@ -891,6 +911,7 @@ fn the_model_list_is_asked_once_at_a_time_and_again_when_it_is_old() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn an_interrupted_turn_says_so() {
     let mut session = Session::replay("interrupt");
     session.agent.send("go".into()).unwrap();
@@ -904,6 +925,7 @@ fn an_interrupted_turn_says_so() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_new_model_and_effort_go_with_the_next_turn() {
     let mut session = Session::replay("model");
     session.agent.send("one".into()).unwrap();
@@ -926,6 +948,7 @@ fn a_new_model_and_effort_go_with_the_next_turn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_resumed_thread_keeps_its_id_and_skips_nothing_dangerous() {
     let mut session = Session::with("resume", Some("earlier"), Permissions::Skip, &[]);
     session.agent.send("go".into()).unwrap();
@@ -938,6 +961,7 @@ fn a_resumed_thread_keeps_its_id_and_skips_nothing_dangerous() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn only_full_access_leaves_the_sandbox() {
     for (permissions, thread, turn) in [
         (Permissions::Skip, "workspace-write", "workspaceWrite"),
@@ -956,6 +980,7 @@ fn only_full_access_leaves_the_sandbox() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_conversation_can_move_into_and_out_of_full_access() {
     let mut session = Session::replay("model");
     session.agent.set_permissions(Permissions::Full).unwrap();
@@ -1022,6 +1047,7 @@ fn skills_answer(folder: &Path) -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn skills_become_a_catalogue_for_an_unsent_conversation() {
     let folder = tempfile::tempdir().unwrap();
     let answer = skills_answer(&folder.path().canonicalize().unwrap());
@@ -1063,6 +1089,7 @@ fn skills_become_a_catalogue_for_an_unsent_conversation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_running_conversation_keeps_its_skills_and_asks_again_when_they_change() {
     let folder = tempfile::tempdir().unwrap();
     let answer = skills_answer(folder.path());
@@ -1098,6 +1125,7 @@ fn a_running_conversation_keeps_its_skills_and_asks_again_when_they_change() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_refresh_lists_the_skills_again_rather_than_repeating_them() {
     let folder = tempfile::tempdir().unwrap();
     let answer = skills_answer(folder.path());
@@ -1134,6 +1162,7 @@ fn a_refresh_lists_the_skills_again_rather_than_repeating_them() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn questions_asked_together_share_a_group_and_a_note_goes_with_its_answer() {
     let folder = tempfile::tempdir().unwrap();
     let recording = folder.path().join("two.jsonl");
@@ -1192,6 +1221,7 @@ fn questions_asked_together_share_a_group_and_a_note_goes_with_its_answer() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_lone_question_has_no_group() {
     let mut session = Session::replay("question");
     session.agent.send("go".into()).unwrap();
@@ -1203,6 +1233,7 @@ fn a_lone_question_has_no_group() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_child_that_dies_is_reported() {
     let mut session = Session::with("plain", None, Permissions::Ask, &[("REPLAY_DIE", "1")]);
     session.agent.send("go".into()).unwrap();
@@ -1210,6 +1241,7 @@ fn a_child_that_dies_is_reported() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn models_and_reasonings_come_from_every_page_of_the_list() {
     let codex = CodexProgram::new(fixtures().join("replay.py"), environment(&[]));
     assert_eq!(codex.info().version.as_deref(), Some("9.9.9"));
@@ -1219,6 +1251,7 @@ fn models_and_reasonings_come_from_every_page_of_the_list() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_signed_out_or_missing_codex_says_what_to_do() {
     let signed_out = CodexProgram::new(
         fixtures().join("replay.py"),
@@ -1985,6 +2018,7 @@ fn steer(answer: &Value, echo: bool) -> (Steer, Vec<String>) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_steered_message_counts_as_read_when_codex_takes_it_up() {
     let accepted = json!({"result": {"turnId": "t"}});
     assert_eq!(
@@ -1998,6 +2032,7 @@ fn a_steered_message_counts_as_read_when_codex_takes_it_up() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_refused_steer_says_nothing_was_taken() {
     let refused = json!({"error": {"code": -32600, "message": "no active turn to steer"}});
     // The turn can end before the refusal is dealt with and call it lost as well, which the host

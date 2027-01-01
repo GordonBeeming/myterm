@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node relay-webauthn.mjs"
+    "test": "echo 'Every test here waits: run npm run test:offline'",
+    "test:offline": "node relay-webauthn.offline.test.mjs"
   },
   "dependencies": {
     "playwright": "1.58.2"

@@ -44,6 +44,7 @@ fn id(session: u8) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: updates")]
 fn a_release_that_says_nothing_of_its_agents_is_updated_without_losing_any() {
     let named = |name| std::env::var_os(name).map(PathBuf::from);
     let (Some(release), Some(update), Some(app)) = (

@@ -37,6 +37,9 @@ actor DiagnosticsLog {
     static let maximumEntries = 2_000
     static let maximumFileBytes = 512 * 1_024
     static let maximumDetailCharacters = 200
+    /// How much of a detail is cleaned. Cleaning takes time with the square of the length, and a
+    /// few thousand characters without a space would hold the log up for half a second.
+    private static let maximumScrubbedCharacters = 600
 
     /// Built per call rather than shared: `ISO8601DateFormatter` is not `Sendable`, and a log
     /// line is written far too rarely for the allocation to matter.
@@ -104,12 +107,23 @@ actor DiagnosticsLog {
         }
     }
 
+    /// A detail cleaned and cut to length. The word at the cut is dropped, because half of a token
+    /// can look harmless enough to be kept.
+    private static func safeDetail(_ detail: String) -> String {
+        var head = detail.prefix(maximumScrubbedCharacters)
+        if head.endIndex < detail.endIndex, !detail[head.endIndex].isWhitespace {
+            guard let space = head.lastIndex(where: \.isWhitespace) else { return "<long value>" }
+            head = head[..<space]
+        }
+        return String(scrubbed(String(head)).prefix(maximumDetailCharacters))
+    }
+
     /// Records one event.
     func record(category: String, _ message: String, detail: String? = nil) {
         guard isEnabled else { return }
         let entry = DiagnosticsEntry(sequence: nextSequence, at: .now, category: category,
                                      message: message,
-                                     detail: detail.map { String(Self.scrubbed($0).prefix(Self.maximumDetailCharacters)) })
+                                     detail: detail.map(Self.safeDetail))
         nextSequence &+= 1
         entries.append(entry)
         if entries.count > Self.maximumEntries {

@@ -4,7 +4,7 @@ import MyTermRemote
 import XCTest
 @testable import MyTerm
 
-private actor FakeLayouts: AccountWorkspaceLayouts {
+actor FakeLayouts: AccountWorkspaceLayouts {
     var layout: AccountLayout
     var refreshFails = false
     private(set) var edits = 0
@@ -39,13 +39,13 @@ private actor FakeLayouts: AccountWorkspaceLayouts {
     func failRefresh() { refreshFails = true }
 }
 
+/// What `AccountWorkspaceSyncTests` and `AccountWorkspaceSyncOfflineTests` share.
 @MainActor
-final class AccountWorkspaceSyncTests: XCTestCase {
-    private let server = AccountServerIdentity(id: "mac", name: "Mac", signingKey: "key")
-
-    private var folder: URL!
-    private var released: [Tab] = []
-    private var adopted: [TerminalSessionID: UUID] = [:]
+class AccountWorkspaceSyncTestCase: XCTestCase {
+    let server = AccountServerIdentity(id: "mac", name: "Mac", signingKey: "key")
+    var folder: URL!
+    var released: [Tab] = []
+    var adopted: [TerminalSessionID: UUID] = [:]
 
     override func setUpWithError() throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -64,19 +64,20 @@ final class AccountWorkspaceSyncTests: XCTestCase {
         try FileManager.default.removeItem(at: folder)
     }
 
-    private var storeURL: URL { folder.appendingPathComponent("workspace-state.json") }
-    private func makeStore() throws -> WorkspaceStore { try WorkspaceStore(persistenceURL: storeURL) }
+    var storeURL: URL { folder.appendingPathComponent("workspace-state.json") }
 
-    private var sessions: [TerminalSessionID: UUID] = [:]
-    private var stopped: Set<TerminalSessionID> = []
-    private var applyFails = false
-    private var afterApply: (() throws -> Void)?
-    private var removals: AccountDeletionLog!
-    private var snippets: DesktopTerminalSnippetStore!
-    private var suite = ""
+    func makeStore() throws -> WorkspaceStore { try WorkspaceStore(persistenceURL: storeURL) }
+
+    var sessions: [TerminalSessionID: UUID] = [:]
+    var stopped: Set<TerminalSessionID> = []
+    var applyFails = false
+    var afterApply: (() throws -> Void)?
+    var removals: AccountDeletionLog!
+    var snippets: DesktopTerminalSnippetStore!
+    var suite = ""
 
     /// A sync as the app makes one at launch, with the removals and snippets saved beside the store.
-    private func makeSync(_ store: WorkspaceStore, _ layouts: FakeLayouts) -> AccountWorkspaceSync {
+    func makeSync(_ store: WorkspaceStore, _ layouts: FakeLayouts) -> AccountWorkspaceSync {
         let snippets = DesktopTerminalSnippetStore(defaults: UserDefaults(suiteName: suite)!)
         let removals = AccountDeletionLog(file: folder.appendingPathComponent("account-deletions.json")) {
             AccountDeletionLog.items(of: store.snapshot, snippets: snippets.snippets)
@@ -100,16 +101,28 @@ final class AccountWorkspaceSyncTests: XCTestCase {
             isRunningShell: { [unowned self] in !stopped.contains($0) })
     }
 
-    private func tab(_ id: UUID = UUID(), kind: AccountLayout.TabKind = .terminal, server: String = "mac",
+    func tab(_ id: UUID = UUID(), kind: AccountLayout.TabKind = .terminal, server: String = "mac",
                      session: UUID? = nil) -> AccountLayout.Tab {
         .init(id: id.uuidString, title: "Terminal", kind: kind, serverID: server, sessionID: session?.uuidString)
     }
 
-    private func workspace(_ title: String, tabs: [AccountLayout.Tab], id: UUID = UUID()) -> AccountLayout.Workspace {
+    func workspace(_ title: String, tabs: [AccountLayout.Tab], id: UUID = UUID()) -> AccountLayout.Workspace {
         let group = UUID().uuidString
         return .init(id: id.uuidString, title: title, layout: .group(group), groups: [.init(id: group, tabs: tabs)])
     }
 
+    func sharedAccount() -> (AccountLayout, AccountLayout.Tab, AccountLayout.Tab) {
+        let first = tab(), second = tab()
+        return (AccountLayout(workspaces: [workspace("Shared", tabs: [first, second])]), first, second)
+    }
+
+    func shared(_ store: WorkspaceStore) throws -> Workspace {
+        try XCTUnwrap(store.workspaces.first { $0.title == "Shared" })
+    }
+}
+
+@MainActor
+final class AccountWorkspaceSyncTests: AccountWorkspaceSyncTestCase {
     private func tabIDs(_ layout: AccountLayout) -> [String] {
         layout.workspaces.flatMap(\.groups).flatMap(\.tabs).map(\.id)
     }
@@ -434,67 +447,6 @@ final class AccountWorkspaceSyncTests: XCTestCase {
 
         let after = await layouts.layout
         XCTAssertFalse(after.workspaces.contains { $0.id == mine.rawValue.uuidString })
-    }
-
-    private func sharedAccount() -> (AccountLayout, AccountLayout.Tab, AccountLayout.Tab) {
-        let first = tab(), second = tab()
-        return (AccountLayout(workspaces: [workspace("Shared", tabs: [first, second])]), first, second)
-    }
-
-    private func shared(_ store: WorkspaceStore) throws -> Workspace {
-        try XCTUnwrap(store.workspaces.first { $0.title == "Shared" })
-    }
-
-    func testAChangeDuringASlowSendDoesNotCancelItAndIsSentAfterwards() async throws {
-        let (account, _, _) = sharedAccount()
-        let layouts = FakeLayouts(account)
-        let store = try makeStore()
-        let sync = makeSync(store, layouts)
-        await sync.sync()
-        let local = try shared(store)
-        await layouts.holdNextEdit()
-
-        try store.renameWorkspace(local.id, title: "First")
-        sync.storeChanged(delay: .zero)
-        try await until { await layouts.isHolding }
-        try store.renameWorkspace(local.id, title: "Second")
-        sync.storeChanged(delay: .zero)
-        try await Task.sleep(for: .milliseconds(50))
-        await layouts.release()
-
-        try await until { await layouts.layout.workspaces.first?.title == "Second" }
-        let cancelled = await layouts.editWasCancelled
-        XCTAssertFalse(cancelled)
-    }
-
-    func testASyncStoppedMidwayLeavesTheWorkspacesAlone() async throws {
-        let (account, _, _) = sharedAccount()
-        let layouts = FakeLayouts(account)
-        let store = try makeStore()
-        let sync = makeSync(store, layouts)
-        await sync.sync()
-        let local = try shared(store)
-        await layouts.holdNextEdit()
-
-        try store.renameWorkspace(local.id, title: "Mine")
-        let pass = Task { await sync.sync() }
-        try await until { await layouts.isHolding }
-        sync.stop()
-        await layouts.change { layout in layout.workspaces.append(
-            .init(id: UUID().uuidString, title: "Late", layout: .group("g"), groups: [.init(id: "g", tabs: [])])) }
-        let before = store.snapshot
-        await layouts.release()
-        await pass.value
-
-        XCTAssertEqual(store.snapshot, before)
-    }
-
-    private func until(_ condition: () async -> Bool) async throws {
-        for _ in 0..<200 {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTFail("Timed out")
     }
 
     func testACloseMadeJustBeforeQuitIsSentOnTheNextLaunch() async throws {

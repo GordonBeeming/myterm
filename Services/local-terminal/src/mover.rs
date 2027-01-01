@@ -1691,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn an_owner_that_does_not_answer_does_not_hide_the_others() -> io::Result<()> {
         let mut processes = Vec::new();
         let mut owners = Vec::new();
@@ -1740,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn an_owner_that_does_not_answer_does_not_stop_the_moves_of_the_others() -> io::Result<()> {
         in_a_process_of_its_own("mover::tests::moves_beside_an_owner_that_does_not_answer")
     }
@@ -1841,6 +1841,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn an_owner_that_gains_a_session_is_not_asked_to_leave() -> io::Result<()> {
         let root = TestDirectory::new()?;
         let (path, restore) = (root.0.join("s"), root.0.join("restore"));

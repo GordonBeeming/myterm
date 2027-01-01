@@ -7,11 +7,12 @@
   "scripts": {
     "check": "wrangler types && tsc --noEmit",
     "build": "WRANGLER_SEND_METRICS=false wrangler deploy --dry-run --outdir dist",
-    "test": "npm run build && node --test test/*.test.mjs",
+    "test": "npm run build && node --test --test-timeout=300000 $(ls test/*.test.mjs | grep -v '[.]offline[.]test[.]mjs$')",
+    "test:offline": "npm run build && node --test test/*.offline.test.mjs",
     "prepare-deployment": "node script/prepare-deployment.mjs",
     "verify-backup": "node script/verify-backup.mjs",
     "restore-backup": "node script/restore-backup.mjs",
-    "measure": "npm run build && MYTERM_RELAY_MEASURE=1 node --test --test-name-pattern=measurement test/relay.test.mjs",
+    "measure": "npm run build && MYTERM_RELAY_MEASURE=1 node --test --test-name-pattern=measurement test/relay.offline.test.mjs",
     "dev": "WRANGLER_SEND_METRICS=false wrangler dev --local",
     "migrate:local": "WRANGLER_SEND_METRICS=false wrangler d1 migrations apply ACCOUNT_DB --local"
   },

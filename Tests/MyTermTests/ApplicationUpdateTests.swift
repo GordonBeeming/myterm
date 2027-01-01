@@ -4,24 +4,43 @@ import XCTest
 import MyTermCore
 @testable import MyTermUpdating
 
+/// What `ApplicationUpdateTests` and `ApplicationUpdateOfflineTests` share.
 @MainActor
-final class ApplicationUpdateTests: XCTestCase {
-    /// LaunchServices success alone cannot commit a build that never acknowledges startup.
-    func testMissingStartupAcknowledgementRollsBackAppAndConfiguration() throws {
-        let plan = try fixture()
-        let workspace = plan.configurationDirectory.appendingPathComponent("workspace-state.json")
-        let original = try Data(contentsOf: workspace)
-        XCTAssertThrowsError(try ApplicationUpdate.apply(plan, validateBundle: { _, _, _ in }, preflight: { _ in }, launch: { _ in
-            try Data("failed beta startup changed state".utf8).write(to: workspace)
-            throw ApplicationUpdateError.startupFailed("Injected missing startup acknowledgement")
-        }))
-        XCTAssertEqual(try String(contentsOf: plan.target.appendingPathComponent("version.txt"), encoding: .utf8), plan.sourceVersion)
-        XCTAssertEqual(try Data(contentsOf: workspace), original)
-        XCTAssertEqual(UserDefaults.standard.persistentDomain(forName: plan.preferencesDomain)?["updates.selectedChannel"] as? String, "stable")
-        XCTAssertNil(UpdateStartupTrial.activeManifest(in: plan.configurationDirectory))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: plan.directory.appendingPathComponent("failed-configuration.json").path))
+class ApplicationUpdateTestCase: XCTestCase {
+    func fixture(source: UpdateCheck.Channel = .stable, target: UpdateCheck.Channel = .beta) throws -> ApplicationUpdatePlan {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let directory = root.appendingPathComponent(".myterm-update-\(UUID().uuidString).noindex")
+        let installed = root.appendingPathComponent("installed.app")
+        let staged = directory.appendingPathComponent("myterm.app")
+        let config = root.appendingPathComponent("myterm")
+        for url in [directory, installed, staged, config] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let domain = "UpdateTransactionTests.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: domain) }
+        let workspace = Workspace(title: "Original")
+        try JSONEncoder().encode(WorkspaceStoreSnapshot(workspaces: [workspace], selectedWorkspaceID: workspace.id))
+            .write(to: config.appendingPathComponent("workspace-state.json"))
+        let sourceVersion = source == .stable ? "0.68" : "0.0.120"
+        let version = target == .stable ? "0.68" : "0.0.121"
+        for (url, value, channel) in [(installed, sourceVersion, source), (staged, version, target)] {
+            try FileManager.default.createDirectory(at: url.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": value,
+                "MyTermReleaseChannel": channel.rawValue], format: .xml, options: 0)
+                .write(to: url.appendingPathComponent("Contents/Info.plist"))
+            try Data(value.utf8).write(to: url.appendingPathComponent("version.txt"))
+        }
+        let plan = ApplicationUpdatePlan(target: installed, staged: staged, directory: directory,
+            version: version, sourceVersion: sourceVersion, sourceChannel: source, channel: target,
+            configurationDirectory: config, preferencesDomain: domain)
+        try plan.save()
+        return plan
     }
+}
 
+@MainActor
+final class ApplicationUpdateTests: ApplicationUpdateTestCase {
     /// Preserving failed state is best effort; the original checkpoint must still be restored.
     func testFailedStateArchiveErrorDoesNotPreventStartupRollback() throws {
         let plan = try fixture()
@@ -84,6 +103,7 @@ final class ApplicationUpdateTests: XCTestCase {
         try Data("invalid".utf8).write(to: file)
         XCTAssertFalse(try ApplicationUpdate.containsArm64(file))
     }
+
     /// Interrupted downloads are safe to prune only after their creator has exited.
     func testOrphanStagingCleanupKeepsLiveOwnersAndRemovesDeadOwners() throws {
         let plan = try fixture()
@@ -171,13 +191,6 @@ final class ApplicationUpdateTests: XCTestCase {
         XCTAssertEqual(String(decoding: result, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), "replaced")
     }
 
-    /// A hung verification tool must leave the app usable instead of blocking an update forever.
-    func testVerificationCommandHasABoundedDeadline() {
-        let started = ContinuousClock.now
-        XCTAssertThrowsError(try ApplicationUpdate.run("/bin/sh", ["-c", "exec /bin/sleep 20"], timeout: 0.1))
-        XCTAssertLessThan(started.duration(to: .now), .seconds(12))
-    }
-
     func testIncomingRustBundleCannotPassConfigurationPreflightWithoutItsSignedServer() throws {
         let plan = try fixture()
         let binaries = plan.staged.appendingPathComponent("Contents/MacOS")
@@ -204,52 +217,6 @@ final class ApplicationUpdateTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("local Rust server signature could not be verified"))
         }
         XCTAssertEqual(try Data(contentsOf: workspace), original)
-    }
-
-    /// The exit watcher observes the actual process event rather than treating permissions as exit.
-    func testExitWatcherObservesChildAndDoesNotAcceptATimeout() throws {
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        child.arguments = ["20"]
-        try child.run()
-        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
-        XCTAssertThrowsError(try ApplicationUpdate.waitForExit(child.processIdentifier, seconds: 0))
-        XCTAssertTrue(child.isRunning)
-        child.terminate()
-        try ApplicationUpdate.waitForExit(child.processIdentifier, seconds: 2)
-        child.waitUntilExit()
-        XCTAssertFalse(child.isRunning)
-    }
-
-    private func fixture(source: UpdateCheck.Channel = .stable, target: UpdateCheck.Channel = .beta) throws -> ApplicationUpdatePlan {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
-        let directory = root.appendingPathComponent(".myterm-update-\(UUID().uuidString).noindex")
-        let installed = root.appendingPathComponent("installed.app")
-        let staged = directory.appendingPathComponent("myterm.app")
-        let config = root.appendingPathComponent("myterm")
-        for url in [directory, installed, staged, config] {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        addTeardownBlock { try FileManager.default.removeItem(at: root) }
-        let domain = "UpdateTransactionTests.\(UUID().uuidString)"
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: domain) }
-        let workspace = Workspace(title: "Original")
-        try JSONEncoder().encode(WorkspaceStoreSnapshot(workspaces: [workspace], selectedWorkspaceID: workspace.id))
-            .write(to: config.appendingPathComponent("workspace-state.json"))
-        let sourceVersion = source == .stable ? "0.68" : "0.0.120"
-        let version = target == .stable ? "0.68" : "0.0.121"
-        for (url, value, channel) in [(installed, sourceVersion, source), (staged, version, target)] {
-            try FileManager.default.createDirectory(at: url.appendingPathComponent("Contents"), withIntermediateDirectories: true)
-            try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": value,
-                "MyTermReleaseChannel": channel.rawValue], format: .xml, options: 0)
-                .write(to: url.appendingPathComponent("Contents/Info.plist"))
-            try Data(value.utf8).write(to: url.appendingPathComponent("version.txt"))
-        }
-        let plan = ApplicationUpdatePlan(target: installed, staged: staged, directory: directory,
-            version: version, sourceVersion: sourceVersion, sourceChannel: source, channel: target,
-            configurationDirectory: config, preferencesDomain: domain)
-        try plan.save()
-        return plan
     }
 
     /// The real filesystem swap must restore the prior bundle when relaunch fails.

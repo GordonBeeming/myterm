@@ -45,7 +45,8 @@ If an older Debug build replaced the TestFlight app, reinstall production from T
 PR and Beta CI run Companion unit tests on iPhone, iPad, and iPhone Duo. Use `bash script/test_companion.sh --unit-only` to match CI locally. Run the native protocol tests and the full Companion suites, including UI tests, with:
 
 ```sh
-swift test --package-path Packages/MyTermRemote
+swift test --package-path Packages/MyTermRemote --skip OfflineTests
+bash script/test_offline.sh relay --stack remote
 COMPANION_DEVICE_FAMILY=iPhone bash script/test_companion.sh
 COMPANION_DEVICE_FAMILY=iPad bash script/test_companion.sh
 COMPANION_DEVICE_FAMILY=iPhoneDuo bash script/test_companion.sh

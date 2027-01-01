@@ -1034,6 +1034,7 @@ mod hook_environment_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_shell_started_for_another_device_says_which_pane_it_is() -> io::Result<()> {
         let parent = std::env::temp_dir().join(format!("myterm-pane-{}", std::process::id()));
         let integration = ShellIntegration::install(&parent, None)?;
@@ -1058,7 +1059,7 @@ mod hook_environment_tests {
 
     /// A script that starts the server in the background has it ignore Ctrl-C.
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn ctrl_c_reaches_a_program_when_the_server_ignores_it() -> io::Result<()> {
         // SAFETY: the disposition is put back at once, and nothing interrupts the tests.
         let before = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
@@ -1074,6 +1075,7 @@ mod hook_environment_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn the_program_in_front_of_the_shell_is_named_and_a_prompt_is_not() -> io::Result<()> {
         let mut session = Shell::for_test().start(LaunchOptions::default())?;
         session.master.write_all(b"echo ready\n")?;

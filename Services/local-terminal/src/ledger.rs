@@ -359,7 +359,8 @@ mod tests {
     }
 
     fn running() -> io::Result<(Child, Seen)> {
-        let child = Command::new("/bin/sleep").arg("60").spawn()?;
+        // Only has to be there until it is ended: it waits on input that never comes.
+        let child = Command::new("/bin/cat").stdin(std::process::Stdio::piped()).spawn()?;
         let pid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
         let seen = Seen::now(pid).ok_or(io::ErrorKind::NotFound)?;
         Ok((child, seen))

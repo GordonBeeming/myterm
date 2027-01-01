@@ -617,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn work_an_agent_has_besides_itself_is_found() {
         let home = tempfile::tempdir().unwrap();
         // Other tests start short programs of the system from this process too, and those hide
@@ -670,6 +670,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_process_that_cannot_be_read_for_a_moment_is_read_again() {
         let broken = || io::Error::from_raw_os_error(libc::EIO);
         let mut tries = 0;
@@ -686,6 +687,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn only_the_agent_left_for_a_conversation_is_ended() {
         let home = tempfile::tempdir().unwrap();
         let stubborn = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)";
@@ -728,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn a_client_of_another_process_is_told_from_our_own() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("s");
@@ -751,6 +754,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
     fn whoever_has_a_file_open_is_found() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("log");

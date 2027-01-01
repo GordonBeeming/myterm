@@ -13,22 +13,11 @@ REGISTER_TOOL="/System/Library/Frameworks/CoreServices.framework/Frameworks/Laun
 FIXTURE_PID=""
 ARCHIVE_DEVICE=""
 detach_archive_fixture() {
-  local attempt status
-  for attempt in {1..10}; do
-    # Detach by device node: a busy eject can still unmount the volume, after which
-    # the mount path no longer names the attached image.
-    if hdiutil detach "$ARCHIVE_DEVICE"; then
-      ARCHIVE_DEVICE=""
-      return 0
-    else
-      status=$?
-    fi
-    # Disk Arbitration, Launch Services or Spotlight can hold the disposable disk briefly after the move.
-    if [[ "$status" != 16 || "$attempt" == 10 ]]; then
-      return "$status"
-    fi
-    sleep 1
-  done
+  # Detach by device node: a busy eject can still unmount the volume, after which
+  # the mount path no longer names the attached image. Disk Arbitration, Launch Services or
+  # Spotlight can hold the disposable disk briefly after the move, so a busy one is forced.
+  hdiutil detach "$ARCHIVE_DEVICE" || hdiutil detach -force "$ARCHIVE_DEVICE" || return
+  ARCHIVE_DEVICE=""
 }
 
 cleanup() {
@@ -49,7 +38,7 @@ SCHEME="mytermtest$(uuidgen | cut -c 1-8 | tr '[:upper:]' '[:lower:]')"
 cat > "$TASK_TEMP/fixture.swift" <<'SWIFT'
 import AppKit
 import Foundation
-if CommandLine.arguments.contains("--hold-for-archive-test") { Thread.sleep(forTimeInterval: 60) }
+if CommandLine.arguments.contains("--hold-for-archive-test") { while true { pause() } }
 print("Inert callback test fixture")
 SWIFT
 swiftc -target "$(uname -m)-apple-macos14.0" "$TASK_TEMP/fixture.swift" -o "$TASK_TEMP/fixture"

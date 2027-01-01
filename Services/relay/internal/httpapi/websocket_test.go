@@ -86,7 +86,11 @@ func TestWebSocketAuthenticationRoutingScopingAndOfflineTransition(t *testing.T)
 	if invalidDestination.Code != "invalid_destination" {
 		t.Fatalf("unexpected routing error: %+v", invalidDestination)
 	}
-	assertNoMessage(t, hostTwo, 100*time.Millisecond)
+	// A frame that did cross would already be queued on the second host, ahead of the notice that a
+	// client of its own has joined, and readControlType fails on a binary message.
+	clientOfHostTwo := dialWebSocket(t, testServer, wsURL, hostTwoID, "client", clientToken)
+	defer clientOfHostTwo.CloseNow()
+	readControlType(t, hostTwo, "peer")
 
 	if err := hostOne.Close(websocket.StatusNormalClosure, "test disconnect"); err != nil {
 		t.Fatal(err)
@@ -115,11 +119,9 @@ func TestWebSocketAuthenticationRoutingScopingAndOfflineTransition(t *testing.T)
 		t.Fatalf("target disconnect status %d", disconnect.StatusCode)
 	}
 	disconnect.Body.Close()
-	closedContext, cancel := context.WithTimeout(context.Background(), time.Second)
-	if _, _, err := clientOne.Read(closedContext); err == nil {
+	if _, _, err := clientOne.Read(t.Context()); err == nil {
 		t.Fatal("targeted client connection remained open")
 	}
-	cancel()
 	disconnect = requestJSON(t, testServer, http.MethodDelete, endpoint, hostOneToken, nil)
 	if disconnect.StatusCode != http.StatusNoContent {
 		t.Fatalf("idempotent disconnect status %d", disconnect.StatusCode)
@@ -138,9 +140,7 @@ func TestWebSocketAuthenticationRoutingScopingAndOfflineTransition(t *testing.T)
 		t.Fatalf("device revoke status %d: %s", revoke.StatusCode, readBody(t, revoke))
 	}
 	revoke.Body.Close()
-	closedContext, cancel = context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if _, _, err := clientAfter.Read(closedContext); err == nil {
+	if _, _, err := clientAfter.Read(t.Context()); err == nil {
 		t.Fatal("revoked device retained its WebSocket")
 	}
 }
@@ -384,8 +384,7 @@ type testControlMessage struct {
 
 func readControlType(t *testing.T, conn *websocket.Conn, wanted string) testControlMessage {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	for {
 		messageType, data, err := conn.Read(ctx)
 		if err != nil {
@@ -406,8 +405,7 @@ func readControlType(t *testing.T, conn *websocket.Conn, wanted string) testCont
 
 func writeBinary(t *testing.T, conn *websocket.Conn, data []byte) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	ctx := t.Context()
 	if err := conn.Write(ctx, websocket.MessageBinary, data); err != nil {
 		t.Fatal(err)
 	}
@@ -415,8 +413,7 @@ func writeBinary(t *testing.T, conn *websocket.Conn, data []byte) {
 
 func readBinary(t *testing.T, conn *websocket.Conn) []byte {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	ctx := t.Context()
 	kind, data, err := conn.Read(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -425,14 +422,4 @@ func readBinary(t *testing.T, conn *websocket.Conn) []byte {
 		t.Fatalf("expected binary, got %s", data)
 	}
 	return data
-}
-
-func assertNoMessage(t *testing.T, conn *websocket.Conn, duration time.Duration) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), duration)
-	defer cancel()
-	_, _, err := conn.Read(ctx)
-	if err == nil {
-		t.Fatal("unexpected websocket message")
-	}
 }

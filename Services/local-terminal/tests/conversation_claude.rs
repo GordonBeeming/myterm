@@ -429,6 +429,7 @@ fn next(events: &mpsc::Receiver<AgentEvent>) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_crash_ends_with_what_it_said() {
     let (root, mut agent, events) = stand_in(
         "echo \"$@\" > arguments\n\
@@ -449,6 +450,7 @@ fn a_crash_ends_with_what_it_said() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn dropping_the_agent_stops_everything_it_started() {
     let (root, mut agent, events) = stand_in("sleep 30 &\necho $! > child\nwait\n");
     agent.send("hi".into()).unwrap();
@@ -1087,6 +1089,7 @@ fn conversation_claude_live_queue_is_steered_into_the_running_turn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_signed_out_profile_is_refused_by_name() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("claude");
@@ -1445,6 +1448,7 @@ fn a_tool_left_open_by_a_turn_is_forgotten() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn full_access_waits_for_what_a_restart_would_end() {
     let tasks = |tasks: &str| {
         format!(
@@ -1487,6 +1491,7 @@ fn full_access_waits_for_what_a_restart_would_end() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_message_the_process_cannot_take_is_not_delivered() {
     let (root, mut agent, _events) = stand_in("exec 0<&-\n: > closed\nsleep 30\n");
     let closed = root.path().join("closed");
@@ -1499,6 +1504,7 @@ fn a_message_the_process_cannot_take_is_not_delivered() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_dropped_agent_has_exited_by_the_time_it_is_gone() {
     let (root, agent, _events) = stand_in("echo $$ > own\nexec sleep 30\n");
     let own = root.path().join("own");
@@ -1519,6 +1525,7 @@ fn a_dropped_agent_has_exited_by_the_time_it_is_gone() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_profile_that_names_no_login_is_refused() {
     let refused = ClaudeFactory.start(
         StartOptions {
@@ -1605,6 +1612,7 @@ impl AgentFactory for Installed {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_named_profile_never_runs_under_the_hosts_own_login() {
     let root = tempfile::Builder::new().prefix("prof").tempdir().unwrap();
     let project = root.path().join("project");
@@ -1856,6 +1864,7 @@ fn the_commands_the_cli_lists_become_the_catalogue() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn a_probe_asks_in_the_given_folder_and_login_and_says_nothing() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("claude");

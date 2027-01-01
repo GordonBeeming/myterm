@@ -112,10 +112,10 @@ final class ServerAccountTests: XCTestCase {
     }
 }
 
-/// Adding a second Mac's server to the account.
+/// What `ServerAccountJoinTests` and `ServerAccountJoinOfflineTests` share.
 @MainActor
-final class ServerAccountJoinTests: XCTestCase {
-    private final class Server: ServerAccountCommanding, @unchecked Sendable {
+class ServerAccountJoinTestCase: XCTestCase {
+    final class Server: ServerAccountCommanding, @unchecked Sendable {
         private let lock = NSLock()
         private var calls: [(command: String, arguments: [String], input: Data?)] = []
         private let refusesSharedSignIn: Bool
@@ -143,34 +143,15 @@ final class ServerAccountJoinTests: XCTestCase {
         }
     }
 
-    private func join(session: Data?) -> ServerAccountJoin {
+    func join(session: Data?) -> ServerAccountJoin {
         ServerAccountJoin(relayURL: "https://relay.example.test", accountID: "account", name: "Laptop (server)",
                           session: session, interactive: true)
     }
+}
 
-    func testTheRequestIsShownWhileItWaitsAndTheSignInGoesOnlyOnStandardInput() async throws {
-        let server = Server()
-        let controller = ServerAccountController(commands: server)
-        let session = Data("{\"accountId\":\"account\",\"session\":\"secret\"}\n".utf8)
-        controller.join(join(session: session))
-        for _ in 0..<500 {
-            if case .awaitingApproval = controller.enrollment { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        guard case .awaitingApproval(let request) = controller.enrollment else {
-            return XCTFail("\(controller.enrollment)")
-        }
-        XCTAssertEqual(request.code, "12345678")
-        XCTAssertEqual(request.name, "Laptop (server)")
-        server.approval.continuation.yield()
-        await controller.waitForEnrollment()
-
-        XCTAssertEqual(controller.enrollment, .ready(serverEndpointID: "b", signingKey: "k"))
-        XCTAssertEqual(server.recorded.map(\.command), ["join-account"])
-        XCTAssertEqual(server.recorded[0].input, session)
-        XCTAssertFalse(server.recorded[0].arguments.joined().contains("secret"))
-    }
-
+/// Adding a second Mac's server to the account.
+@MainActor
+final class ServerAccountJoinTests: ServerAccountJoinTestCase {
     func testARefusedSharedSignInFallsBackToTheServersOwn() async {
         let server = Server(refusesSharedSignIn: true)
         let controller = ServerAccountController(commands: server)
@@ -180,25 +161,5 @@ final class ServerAccountJoinTests: XCTestCase {
 
         XCTAssertEqual(server.recorded.map { $0.arguments.contains("--session-stdin") }, [true, false])
         XCTAssertTrue(controller.isReady)
-    }
-
-    func testTheProcessRunnerReportsTheFirstLineWhileTheCommandRuns() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let go = directory.appendingPathComponent("go")
-        let script = directory.appendingPathComponent("server")
-        // Finishes only once the first line has been acted on.
-        try "#!/bin/sh\necho first\nwhile [ ! -e '\(go.path)' ]; do sleep 0.05; done\necho last\n"
-            .write(to: script, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-        let commands = ServerAccountProcess(accountDirectory: directory, executable: { script })
-
-        let output = try await commands.run("join-account", arguments: [], input: nil, timeout: .seconds(20)) { line in
-            guard line == Data("first".utf8) else { return }
-            FileManager.default.createFile(atPath: go.path, contents: nil)
-        }
-
-        XCTAssertEqual(String(decoding: output, as: UTF8.self), "first\nlast\n")
     }
 }

@@ -21,6 +21,7 @@ const ORIGIN: &str = "https://relay.example";
 const ACCOUNT_ID: &str = "31d3c66f-3d7e-45ad-b09a-1e4b7bf018d1";
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn returning_server_follows_authenticated_recovery_and_replays_locally() {
     use crate::enrollment::relay_recovery_consent::{recovery_inbox_generation, RecoveryMoveActivation, RecoveryMoveCommit, RecoveryWriteFence};
     use crate::enrollment::relay_recovery_follow::{follow_with, FollowRequest};
@@ -210,6 +211,7 @@ fn verify_recovery_inbox_transport(fixture: &Provisioning, followed: &relay_acce
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn native_delivery_sends_the_signed_setting_and_clears_only_its_confirmed_revision() {
     let fixture = Provisioning::new();
     let server = HttpsRelay::new();
@@ -266,6 +268,7 @@ fn native_delivery_sends_the_signed_setting_and_clears_only_its_confirmed_revisi
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_move_while_challenging_cancels_signing_and_keeps_the_setting_pending() {
     let fixture = Provisioning::new();
     let server = HttpsRelay::new();
@@ -287,6 +290,7 @@ fn a_move_while_challenging_cancels_signing_and_keeps_the_setting_pending() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn a_move_after_the_action_ignores_the_old_relays_acknowledgment() {
     let fixture = Provisioning::new();
     let server = HttpsRelay::new();

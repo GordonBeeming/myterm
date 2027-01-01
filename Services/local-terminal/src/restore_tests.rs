@@ -291,6 +291,7 @@ fn read_until(socket: &mut UnixStream, expected: &str) -> io::Result<String> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_lost_shell_comes_back_in_its_folder_and_runs_its_command_once() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -334,6 +335,7 @@ fn a_lost_shell_comes_back_in_its_folder_and_runs_its_command_once() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn owner_restart_passes_the_antigravity_route_and_exact_id_to_the_launcher() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -381,6 +383,7 @@ fn owner_restart_passes_the_antigravity_route_and_exact_id_to_the_launcher() -> 
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_session_that_ended_on_purpose_is_not_brought_back() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -403,6 +406,7 @@ fn a_session_that_ended_on_purpose_is_not_brought_back() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn sessions_dying_during_shutdown_are_kept_for_the_next_start() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -430,6 +434,7 @@ fn receive_end(socket: &mut UnixStream) -> io::Result<Vec<u8>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_missing_folder_leaves_the_pane_to_its_client() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -456,6 +461,7 @@ fn a_missing_folder_leaves_the_pane_to_its_client() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn restore_settings_reject_input_that_could_run_a_second_command() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -491,6 +497,7 @@ fn restore_settings_reject_input_that_could_run_a_second_command() -> io::Result
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn unreadable_state_is_set_aside_and_does_not_block_start() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -548,6 +555,7 @@ fn work_directory(directory: &TestDirectory) -> io::Result<PathBuf> {
 
 /// The list of earlier shells is damaged, so an agent may go on that nobody knows of.
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_command_is_not_run_when_it_is_not_known_what_ran_before() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -574,6 +582,7 @@ fn a_command_is_not_run_when_it_is_not_known_what_ran_before() -> io::Result<()>
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_early_failure_is_retried_until_the_command_succeeds() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -595,6 +604,7 @@ fn an_early_failure_is_retried_until_the_command_succeeds() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_command_that_always_fails_stops_after_three_retries_and_says_so() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -613,6 +623,7 @@ fn a_command_that_always_fails_stops_after_three_retries_and_says_so() -> io::Re
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_command_that_exits_cleanly_is_never_run_again() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -625,6 +636,7 @@ fn a_command_that_exits_cleanly_is_never_run_again() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_command_that_ran_past_the_window_is_not_retried() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -644,6 +656,7 @@ fn a_command_that_ran_past_the_window_is_not_retried() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_resume_waits_for_the_network_and_runs_once_when_it_arrives() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -670,6 +683,7 @@ fn the_resume_waits_for_the_network_and_runs_once_when_it_arrives() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_available_network_does_not_delay_the_resume() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -683,6 +697,7 @@ fn an_available_network_does_not_delay_the_resume() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_requested_run_goes_through_the_same_rules_and_happens_once() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -710,6 +725,7 @@ fn the_system_reachability_check_answers_without_failing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_resume_is_not_typed_when_the_shell_never_reports_a_prompt() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -732,6 +748,7 @@ fn the_resume_is_not_typed_when_the_shell_never_reports_a_prompt() -> io::Result
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_resume_is_not_typed_when_a_startup_file_moved_the_shell() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -762,6 +779,7 @@ fn the_resume_is_not_typed_when_a_startup_file_moved_the_shell() -> io::Result<(
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn typing_at_the_pane_cancels_a_held_resume() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -779,6 +797,7 @@ fn typing_at_the_pane_cancels_a_held_resume() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn clearing_the_command_cancels_a_held_resume() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -797,6 +816,7 @@ fn clearing_the_command_cancels_a_held_resume() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_older_restore_request_cannot_undo_a_newer_one() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -809,6 +829,7 @@ fn an_older_restore_request_cannot_undo_a_newer_one() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_stop_is_on_disk_before_it_is_acknowledged() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -824,6 +845,7 @@ fn a_stop_is_on_disk_before_it_is_acknowledged() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_clean_finish_leaves_nothing_to_resume_after_the_next_restart() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -837,6 +859,7 @@ fn a_clean_finish_leaves_nothing_to_resume_after_the_next_restart() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_network_wait_expires() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -862,6 +885,7 @@ fn the_network_wait_expires() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn saved_state_keeps_only_harmless_environment_and_is_written_privately() -> io::Result<()> {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -952,6 +976,7 @@ fn the_launcher_directory_needs_no_quoting_however_the_socket_is_spelled() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_resume_runs_when_the_socket_directory_has_a_space() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let spaced = directory.0.join("Application Support");
@@ -974,6 +999,7 @@ fn a_resume_runs_when_the_socket_directory_has_a_space() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_startup_file_that_moves_the_launcher_shell_stops_the_command() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1017,6 +1043,7 @@ fn a_startup_file_that_moves_the_launcher_shell_stops_the_command() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_completed_command_is_not_accepted_again_and_the_client_is_told() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1052,6 +1079,7 @@ fn a_completed_command_is_not_accepted_again_and_the_client_is_told() -> io::Res
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn one_rearm_decision_is_applied_once_however_often_it_is_reported() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1084,6 +1112,7 @@ fn one_rearm_decision_is_applied_once_however_often_it_is_reported() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_repeat_of_a_run_that_is_still_going_changes_nothing() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1138,6 +1167,7 @@ fn typing_after_the_launcher_started_does_not_stop_it_being_tracked() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_busy_pane_is_never_typed_into() {
     let directory = TestDirectory::new().expect("directory");
     let mut timing = fast_timing();
@@ -1153,6 +1183,7 @@ fn a_busy_pane_is_never_typed_into() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_launcher_that_dies_without_a_status_is_counted_as_failed() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1169,6 +1200,7 @@ fn a_launcher_that_dies_without_a_status_is_counted_as_failed() -> io::Result<()
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_launcher_that_never_starts_does_not_wait_forever() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1198,6 +1230,7 @@ fn a_launcher_that_never_starts_does_not_wait_forever() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_run_requested_after_someone_typed_is_refused() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1213,6 +1246,7 @@ fn a_run_requested_after_someone_typed_is_refused() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_failed_resume_runs_again_when_a_person_asks_and_once_for_each_ask() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1250,6 +1284,7 @@ fn a_failed_resume_runs_again_when_a_person_asks_and_once_for_each_ask() -> io::
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn specs_saved_beside_the_socket_move_to_the_durable_store_once() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1280,6 +1315,7 @@ fn specs_saved_beside_the_socket_move_to_the_durable_store_once() -> io::Result<
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_pane_closed_while_no_owner_ran_stays_closed() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -1302,6 +1338,7 @@ fn a_pane_closed_while_no_owner_ran_stays_closed() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_older_spec_is_cleaned_before_it_is_written_back() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1327,6 +1364,7 @@ fn an_older_spec_is_cleaned_before_it_is_written_back() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn each_restart_hands_out_new_replay_generations() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -1388,6 +1426,7 @@ fn interrupting_a_restored_agent_does_not_start_it_again() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_retry_waits_for_the_shell_to_be_idle_again() {
     let directory = TestDirectory::new().expect("directory");
     let mut timing = fast_timing();
@@ -1408,6 +1447,7 @@ fn a_retry_waits_for_the_shell_to_be_idle_again() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_launcher_checks_the_physical_folder_and_follows_a_symlink() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let real = directory.0.join("real");
@@ -1420,6 +1460,7 @@ fn the_launcher_checks_the_physical_folder_and_follows_a_symlink() -> io::Result
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restore_that_cannot_be_saved_is_unavailable_not_missing_and_recovers() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let directory = TestDirectory::new()?;
@@ -1494,6 +1535,7 @@ fn a_restore_that_cannot_be_saved_is_unavailable_not_missing_and_recovers() -> i
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_pane_that_keeps_running_is_never_aged_out() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -1623,6 +1665,7 @@ fn a_cancelled_partial_launcher_line_is_cleared_before_anything_else_is_sent() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_generation_counter_of_an_earlier_build_is_carried_over() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1656,6 +1699,7 @@ fn the_generation_counter_of_an_earlier_build_is_carried_over() -> io::Result<()
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_pane_closed_while_its_restore_was_failing_is_not_written_back() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -1687,6 +1731,7 @@ fn a_pane_closed_while_its_restore_was_failing_is_not_written_back() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_saved_run_that_arrives_while_another_runs_stays_pending_when_the_first_finishes() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1714,6 +1759,7 @@ fn a_saved_run_that_arrives_while_another_runs_stays_pending_when_the_first_fini
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_new_controller_is_not_held_to_the_old_controllers_revisions() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -1743,6 +1789,7 @@ fn a_new_controller_is_not_held_to_the_old_controllers_revisions() -> io::Result
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_run_request_whose_save_failed_arms_nothing() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -1763,6 +1810,7 @@ fn a_run_request_whose_save_failed_arms_nothing() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_stop_whose_save_failed_leaves_the_pane_running_and_can_be_repeated() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -1820,6 +1868,7 @@ fn launch_ids(owner: &Owner, directory: &Path, session: u8, client: u8) -> io::R
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_pane_that_waits_for_room_keeps_its_place_and_its_retry() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -1877,6 +1926,7 @@ fn a_pane_that_waits_for_room_keeps_its_place_and_its_retry() -> io::Result<()> 
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_command_already_saved_under_one_identity_runs_under_that_identity() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -1903,6 +1953,7 @@ fn a_command_already_saved_under_one_identity_runs_under_that_identity() -> io::
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_failed_clear_leaves_the_pending_command_and_is_not_saved_later() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -1925,6 +1976,7 @@ fn a_failed_clear_leaves_the_pending_command_and_is_not_saved_later() -> io::Res
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_completed_reply_is_only_given_once_the_completion_is_on_disk() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -1961,6 +2013,7 @@ fn a_completed_reply_is_only_given_once_the_completion_is_on_disk() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restore_retry_that_cannot_read_the_state_keeps_waiting_panes_and_tries_again() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2007,6 +2060,7 @@ fn a_restore_retry_that_cannot_read_the_state_keeps_waiting_panes_and_tries_agai
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_waiting_pane_that_expires_is_not_written_back() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2065,6 +2119,7 @@ fn hex_of(byte: u8) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_revision_that_could_not_be_saved_does_not_make_later_ones_stale() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -2140,6 +2195,7 @@ fn busy_agents(owner: &Owner) -> u64 {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_status_request_counts_working_and_waiting_agents_and_changes_nothing() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2165,6 +2221,7 @@ fn a_status_request_counts_working_and_waiting_agents_and_changes_nothing() -> i
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_started_with_exec_is_busy_although_it_holds_the_shells_group() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2180,6 +2237,7 @@ fn an_agent_started_with_exec_is_busy_although_it_holds_the_shells_group() -> io
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_shell_that_never_announces_a_prompt_is_judged_by_the_foreground_rule_alone() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2193,6 +2251,7 @@ fn a_shell_that_never_announces_a_prompt_is_judged_by_the_foreground_rule_alone(
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_pane_whose_output_is_not_being_read_keeps_the_restart_waiting() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2214,6 +2273,7 @@ fn a_pane_whose_output_is_not_being_read_keeps_the_restart_waiting() -> io::Resu
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_status_carries_the_owner_pid() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2227,6 +2287,7 @@ fn a_status_carries_the_owner_pid() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_that_was_killed_does_not_keep_the_restart_waiting() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2244,6 +2305,7 @@ fn an_agent_that_was_killed_does_not_keep_the_restart_waiting() -> io::Result<()
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restart_waits_for_a_working_agent_and_runs_when_it_finishes() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2267,6 +2329,7 @@ fn a_restart_waits_for_a_working_agent_and_runs_when_it_finishes() -> io::Result
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_idle_restart_is_only_committed_after_the_agents_stay_idle() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2281,6 +2344,7 @@ fn an_idle_restart_is_only_committed_after_the_agents_stay_idle() -> io::Result<
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn restart_now_does_not_wait_for_a_busy_agent() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2296,6 +2360,7 @@ fn restart_now_does_not_wait_for_a_busy_agent() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn cancel_clears_a_waiting_restart() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2315,6 +2380,7 @@ fn cancel_clears_a_waiting_restart() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restart_ends_background_jobs_that_have_groups_of_their_own() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2342,6 +2408,7 @@ fn a_restart_ends_background_jobs_that_have_groups_of_their_own() -> io::Result<
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_restart_keeps_the_saved_panes_and_the_next_owner_restores_the_same_ids() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2378,6 +2445,7 @@ fn a_restart_keeps_the_saved_panes_and_the_next_owner_restores_the_same_ids() ->
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_shell_that_ignores_the_hangup_is_killed_after_the_grace_period() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2397,6 +2465,7 @@ fn a_shell_that_ignores_the_hangup_is_killed_after_the_grace_period() -> io::Res
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn bad_restart_requests_get_one_plain_sentence() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2631,6 +2700,7 @@ const RESTORED_SESSION: &str = "47474747-4747-4747-4747-474747474747";
 const REPORT_SCRIPT: &str = "printf '\\033]7337;agent=claude;event=working\\007'\n";
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_resume_is_back_when_its_hook_reports_and_lists_the_working_agent() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -2658,6 +2728,7 @@ fn a_resume_is_back_when_its_hook_reports_and_lists_the_working_agent() -> io::R
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_resume_is_back_when_it_stays_alive_past_the_window() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -2671,6 +2742,7 @@ fn a_resume_is_back_when_it_stays_alive_past_the_window() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_failure_outlives_its_run_until_an_agent_reports_in_the_pane() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -2688,6 +2760,7 @@ fn a_failure_outlives_its_run_until_an_agent_reports_in_the_pane() -> io::Result
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_failure_is_still_listed_after_its_shell_exits() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -2700,6 +2773,7 @@ fn a_failure_is_still_listed_after_its_shell_exits() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_held_resume_waits_for_the_network_and_is_cancelled_by_typing() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let work = work_directory(&directory)?;
@@ -2713,6 +2787,7 @@ fn a_held_resume_waits_for_the_network_and_is_cancelled_by_typing() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_pane_that_could_not_be_restored_is_listed_as_failed() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2736,6 +2811,7 @@ fn a_pane_that_could_not_be_restored_is_listed_as_failed() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn the_agent_list_follows_what_each_agent_is_doing() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("restore.json");
@@ -2774,6 +2850,7 @@ fn left_behind(store: &Path) -> io::Result<Vec<u8>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_session_let_go_by_one_owner_is_brought_back_once_by_another() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let old_store = directory.0.join("old.json");
@@ -2815,6 +2892,7 @@ fn a_session_let_go_by_one_owner_is_brought_back_once_by_another() -> io::Result
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_session_that_cannot_be_saved_or_started_is_not_taken_over() -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = TestDirectory::new()?;
@@ -2873,6 +2951,7 @@ fn shown(checkpoint: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_session_starts_with_the_screen_it_had() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("new.json");
@@ -2905,6 +2984,7 @@ fn a_session_starts_with_the_screen_it_had() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn a_launch_shows_the_text_it_is_given_and_does_not_save_it() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let store = directory.0.join("new.json");

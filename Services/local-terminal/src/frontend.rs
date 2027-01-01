@@ -1764,6 +1764,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn a_client_that_does_not_read_cannot_use_up_the_time_to_pass_on_the_last_replies() -> io::Result<()> {
         let (mut stalled, stalled_client, mut stalled_owner) = proxy_with_ends()?;
         let (healthy, mut healthy_client, mut healthy_owner) = proxy_with_ends()?;
@@ -1962,6 +1963,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn closing_input_keeps_draining_while_forwarding_progresses() -> io::Result<()> {
         let (client, mut client_peer) = UnixStream::pair()?;
         let (owner, mut owner_peer) = UnixStream::pair()?;
@@ -1992,6 +1994,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
     fn retiring_frontend_flushes_existing_input_and_waits_for_the_owner() -> io::Result<()> {
         let (client, mut client_peer) = UnixStream::pair()?;
         let (owner, mut owner_peer) = UnixStream::pair()?;
@@ -2047,7 +2050,7 @@ mod tests {
         let mut proxy = Forwarder::new(ClientStream::Local(client), owner);
         proxy.to_owner.extend(b"queued");
         client_peer.shutdown(Shutdown::Write)?;
-        let now = Instant::now();
+        let now = Instant::now(); // not-a-wait: the test moves this clock by hand
         assert!(proxy.step_at(libc::POLLIN, 0, now, true)?);
         assert!(proxy.step_at(libc::POLLIN, 0, now + CLOSE_DRAIN * 2, true)?);
         assert_eq!(proxy.to_owner.len(), 6);

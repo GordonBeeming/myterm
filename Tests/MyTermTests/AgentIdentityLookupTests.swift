@@ -4,8 +4,27 @@ import Observation
 import XCTest
 @testable import MyTerm
 
+/// What `AgentIdentityLookupTests` and `AgentIdentityLookupOfflineTests` share.
 @MainActor
-final class AgentIdentityLookupTests: XCTestCase {
+class AgentIdentityLookupTestCase: XCTestCase {
+    func makeModel(directory: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("myterm-agent-identity-\(UUID().uuidString)", isDirectory: true),
+                           cleansUp: Bool = true) throws -> AppModel {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if cleansUp {
+            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        }
+        return try AppModel(
+            channel: .development,
+            applicationSupportDirectory: directory,
+            terminalEngine: nil,
+            startsTerminalProcesses: false
+        )
+    }
+}
+
+@MainActor
+final class AgentIdentityLookupTests: AgentIdentityLookupTestCase {
     func testBrowserSelectionKeepsLastTerminalInWorkspaceStatus() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("myterm-agent-focus-\(UUID().uuidString)", isDirectory: true)
@@ -115,47 +134,5 @@ final class AgentIdentityLookupTests: XCTestCase {
         model.forgetAgentPresence(forTab: group.selectedTabID)
         XCTAssertNil(model.agentIdentity(forTab: group.selectedTabID))
         XCTAssertNil(model.agentIdentity(forWorkspace: workspace.id))
-    }
-
-    func testBothLookupsObserveLivePresenceMutationsWithoutStateVersionChange() throws {
-        let model = try makeModel()
-        let workspace = model.selectedWorkspace
-        let group = try XCTUnwrap(workspace.focusedTabGroup)
-        let version = model.stateVersion
-        for activity in [AgentActivity.ready, .exited] {
-            let tabChanged = expectation(description: "Tab identity observes \(activity)")
-            let workspaceChanged = expectation(description: "Workspace identity observes \(activity)")
-            withObservationTracking {
-                _ = model.agentIdentity(forTab: group.selectedTabID)
-            } onChange: {
-                tabChanged.fulfill()
-            }
-            withObservationTracking {
-                _ = model.agentIdentity(forWorkspace: workspace.id)
-            } onChange: {
-                workspaceChanged.fulfill()
-            }
-            model.recordAgentPresence(
-                AgentActivityReport(agent: "claude", activity: activity),
-                workspaceID: workspace.id, tabGroupID: group.id, tabID: group.selectedTabID
-            )
-            wait(for: [tabChanged, workspaceChanged], timeout: 1)
-            XCTAssertEqual(model.stateVersion, version)
-        }
-    }
-
-    private func makeModel(directory: URL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("myterm-agent-identity-\(UUID().uuidString)", isDirectory: true),
-                           cleansUp: Bool = true) throws -> AppModel {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        if cleansUp {
-            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
-        }
-        return try AppModel(
-            channel: .development,
-            applicationSupportDirectory: directory,
-            terminalEngine: nil,
-            startsTerminalProcesses: false
-        )
     }
 }

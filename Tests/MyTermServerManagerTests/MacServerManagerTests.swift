@@ -5,7 +5,118 @@ import SQLite3
 import XCTest
 @testable import MyTermUpdating
 
-final class MacServerManagerTests: XCTestCase {
+/// What `MacServerManagerTests` and `MacServerManagerOfflineTests` share.
+class MacServerManagerTestCase: XCTestCase {
+    final class Commands {
+        var ran: [(server: URL, arguments: [String])] = []
+        var told: [String] = []
+        var prints: [String] = []
+        var status: Int32 = 0
+    }
+
+    func temporaryProfile() throws -> (home: URL, server: BundledMacServer, job: LocalRustServerJob) {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("myterm-adopt-\(UUID().uuidString)")
+        let namespace = home.appendingPathComponent("Library/Application Support/myterm/workspaces")
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
+        let server = BundledMacServer(namespace: namespace)
+        let job = LocalRustServerJob(location: server.location, home: home)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(at: server.location.runtime)
+        }
+        return (home, server, job)
+    }
+
+    func release(_ name: String, in home: URL) throws -> URL {
+        let server = home.appendingPathComponent(name + "/myterm-server")
+        try FileManager.default.createDirectory(at: server.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("server".utf8).write(to: server)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: server.path)
+        return server
+    }
+
+    final class Fixture {
+        static let serverBytes = Data("server fixture".utf8)
+        static let managerBytes = Data("manager fixture".utf8)
+        final class Release {
+            var version = "1.2.3"
+            var serverHash: String?
+        }
+        let release = Release()
+        var releaseVersion: String {
+            get { release.version }
+            set { release.version = newValue }
+        }
+        let root: URL
+        let app: URL
+        let server: URL
+        let cli: MacServerManager
+
+        static let bundleServerBytes = Data("bundle server fixture".utf8)
+        var bundledServer: URL { app.appendingPathComponent("Contents/Helpers/MyTerm Server.app/Contents/MacOS/myterm-server") }
+
+        init(serverBytes: Data = serverBytes, bundleServerBytes: Data? = nil,
+             activationRuntime: MacServerActivation.Runtime? = nil,
+             commands: Commands? = nil,
+             launchctl: @escaping ([String]) throws -> Data = { _ in
+            throw MacServerError("Could not find service")
+        }) throws {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let app = root.appendingPathComponent("myterm.app")
+            let binaries = app.appendingPathComponent("Contents/MacOS")
+            try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
+            let server = binaries.appendingPathComponent("myterm-server")
+            let manager = binaries.appendingPathComponent("MyTermServerManager")
+            try serverBytes.write(to: server)
+            try Self.managerBytes.write(to: manager)
+            let hash = try ApplicationUpdate.digest(server)
+            let managerHash = try ApplicationUpdate.digest(manager)
+            var bundleHash: String?
+            if let bundleServerBytes {
+                let bundle = app.appendingPathComponent("Contents/Helpers/MyTerm Server.app/Contents")
+                try FileManager.default.createDirectory(at: bundle.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Resources"), withIntermediateDirectories: true)
+                let inner = bundle.appendingPathComponent("MacOS/myterm-server")
+                try bundleServerBytes.write(to: inner)
+                XCTAssertEqual(chmod(inner.path, 0o755), 0)
+                try Data("info".utf8).write(to: bundle.appendingPathComponent("Info.plist"))
+                try Data("icon".utf8).write(to: bundle.appendingPathComponent("Resources/MyTerm.icns"))
+                bundleHash = try ApplicationUpdate.digest(inner)
+            }
+            self.root = root
+            self.app = app
+            self.server = server
+            self.cli = MacServerManager(context: .init(personalRoot: root.appendingPathComponent("instances"),
+                                                       personalLaunchAgents: root.appendingPathComponent("LaunchAgents"),
+                                                       runtimeRoot: root, bundledApp: app,
+                                                       activationRuntime: activationRuntime, checkActivationCredentials: false,
+                                                       launchctl: launchctl,
+                                                       runServer: { server, arguments, _, line in
+                                                           guard let commands else { throw MacServerError("No command was expected.") }
+                                                           commands.ran.append((server, arguments))
+                                                           commands.prints.forEach { line?($0) }
+                                                           return commands.status
+                                                       },
+                                                       tell: { commands?.told.append($0) },
+                                                       invokedAs: "/Applications/myterm.app/Contents/MacOS/MyTermServerManager"),
+                                        verifySource: { [release] _ in
+                                            .init(schema: 1, version: release.version, build: "1", channel: .stable,
+                                                  serverSHA256: release.serverHash ?? hash, managerSHA256: managerHash,
+                                                  serverBundleSHA256: bundleHash)
+                                        }, verifyInstalled: { _, _ in })
+        }
+
+        deinit { try? FileManager.default.removeItem(at: root) }
+
+        func run(_ args: String...) throws -> MacServerManager.Status {
+            let response = try cli.execute(args)
+            let output = try XCTUnwrap(response)
+            return try JSONDecoder().decode(MacServerManager.Status.self, from: output)
+        }
+    }
+}
+
+final class MacServerManagerTests: MacServerManagerTestCase {
     func testBundledStartupPreparesPermissionIdentityWithoutARecoveryJournal() throws {
         let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let server = BundledMacServer(namespace: namespace)
@@ -55,13 +166,6 @@ final class MacServerManagerTests: XCTestCase {
             of: "/workspaces/", with: "/other-workspaces/"))))
         XCTAssertFalse(supervisor.isLegacyBundledTool(URL(fileURLWithPath: localPath.replacingOccurrences(
             of: "MyTerm Terminal Server", with: "Another Executable"))))
-    }
-
-    private final class Commands {
-        var ran: [(server: URL, arguments: [String])] = []
-        var told: [String] = []
-        var prints: [String] = []
-        var status: Int32 = 0
     }
 
     func testAccountCommandsRunTheInstalledServerOnTheFolderTheServerReads() throws {
@@ -122,42 +226,8 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertThrowsError(try fixture.cli.execute(["account", "status", "--instance", "personal"]))
     }
 
-    private func temporaryProfile() throws -> (home: URL, server: BundledMacServer, job: LocalRustServerJob) {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("myterm-adopt-\(UUID().uuidString)")
-        let namespace = home.appendingPathComponent("Library/Application Support/myterm/workspaces")
-        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
-        let server = BundledMacServer(namespace: namespace)
-        let job = LocalRustServerJob(location: server.location, home: home)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: home)
-            try? FileManager.default.removeItem(at: server.location.runtime)
-        }
-        return (home, server, job)
-    }
-
     private func printed(file: URL, program: String) -> Data {
         Data("service = {\n\tpath = \(file.path)\n\tprogram = \(program)\n}\n".utf8)
-    }
-
-    /// The updater and the app write one definition, so neither reloads what the other wrote.
-    func testTheUpdaterWritesTheSameBundledDefinitionAsTheApp() throws {
-        let (_, server, _) = try temporaryProfile()
-        let paths = MacServerManager.Paths(instance: "Local", owner: try MacServerManager.Owner(name: nil),
-            managed: false, root: server.location.activationDirectory, runtime: server.location.runtime,
-            label: server.location.label, bundledNamespace: server.location.namespace)
-        try FileManager.default.createDirectory(at: paths.runtime, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let plist = paths.plist(.manual, label: paths.label)
-        let executable = URL(fileURLWithPath: "/Applications/MyTerm.app/Contents/MacOS/myterm-server")
-
-        try MacServerSupervisor(paths, launchctl: { _ in Data() }).applyRegistration(
-            plist, arguments: [executable.path, paths.publicSocket.path], role: .foreground, persist: false,
-            isRegistered: true, isRunning: true)
-
-        let job = try XCTUnwrap(paths.bundledJob)
-        XCTAssertEqual(try Data(contentsOf: plist), try job.definition(
-            executable: executable, socketPath: paths.publicSocket.path,
-            association: MacServerPermissionIdentity.launchdAssociation(managed: false)))
     }
 
     func testAnOlderLoadedJobIsReplacedAndACurrentOneIsLeftAlone() throws {
@@ -218,44 +288,6 @@ final class MacServerManagerTests: XCTestCase {
         try server.keepStartupDefinitionRunnable(job: job, selected: home.appendingPathComponent("other"),
                                                  socketPath: "/tmp/terminal.sock", isLoaded: true)
         XCTAssertEqual(try Data(contentsOf: job.file), saved)
-    }
-
-    /// Cleanup after an update keeps the release the startup definition still names.
-    func testPruningKeepsTheReleaseTheStartupDefinitionNames() throws {
-        let (_, server, _) = try temporaryProfile()
-        let paths = MacServerManager.Paths(instance: "Local", owner: try MacServerManager.Owner(name: nil),
-            managed: false, root: server.location.activationDirectory, runtime: server.location.runtime,
-            label: server.location.label, bundledNamespace: server.location.namespace)
-        let files = FileManager.default
-        try files.createDirectory(at: paths.runtime, withIntermediateDirectories: true,
-                                  attributes: [.posixPermissions: 0o700])
-        try files.createDirectory(at: paths.payloads, withIntermediateDirectories: true,
-                                  attributes: [.posixPermissions: 0o700])
-        let named = paths.payloads.appendingPathComponent(String(repeating: "a", count: 64))
-        let unused = paths.payloads.appendingPathComponent(String(repeating: "b", count: 64))
-        for folder in [named, unused] {
-            try files.createDirectory(at: folder, withIntermediateDirectories: true,
-                                      attributes: [.posixPermissions: 0o700])
-        }
-        let program = named.appendingPathComponent("myterm-server")
-        try MacServerSupervisor(paths, launchctl: { _ in Data() }).applyRegistration(
-            paths.plist(.manual, label: paths.label),
-            arguments: [program.path, paths.publicSocket.path], role: .foreground, persist: false,
-            isRegistered: true, isRunning: true)
-
-        let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
-        try supervisor.prunePayloads(retaining: [], startup: .manual)
-
-        XCTAssertTrue(files.fileExists(atPath: named.path))
-        XCTAssertFalse(files.fileExists(atPath: unused.path))
-    }
-
-    private func release(_ name: String, in home: URL) throws -> URL {
-        let server = home.appendingPathComponent(name + "/myterm-server")
-        try FileManager.default.createDirectory(at: server.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("server".utf8).write(to: server)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: server.path)
-        return server
     }
 
     private let notLoaded: ([String]) throws -> Data = { _ in throw MacServerError("Could not find service") }
@@ -1089,71 +1121,6 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(definition["ProcessType"] as? String, "Interactive")
     }
 
-    /// Once the supervised owner has left, a numbered one answers on its names too.
-    func testAnOwnerAnsweringOnBothNamesIsOneOwnerAndTheSupervisedJobIsLeftStopped() throws {
-        let fixture = try Fixture()
-        let installed = try fixture.run("install", "--instance", "carried")
-        let root = installed.stateDirectory.deletingLastPathComponent()
-        let runtime = root.appendingPathComponent("runtime")
-        let paths = MacServerManager.Paths(instance: installed.instance, owner: try MacServerManager.Owner(name: nil),
-            managed: false, root: root, runtime: runtime, label: "com.gordonbeeming.myterm.fixture",
-            personalLaunchAgents: fixture.root.appendingPathComponent("LaunchAgents"))
-        try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-
-        // Orphaned, so that it is reaped as soon as it is stopped, as a server is.
-        let shell = Process()
-        let output = Pipe()
-        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
-        shell.arguments = ["-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"]
-        shell.standardOutput = output
-        try shell.run()
-        shell.waitUntilExit()
-        let line = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let pid = try XCTUnwrap(pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines)))
-        addTeardownBlock { _ = kill(pid, SIGKILL) }
-
-        var commands: [[String]] = []
-        var supervisor = MacServerSupervisor(paths, launchctl: { arguments in
-            commands.append(arguments)
-            if arguments[0] == "print" { throw MacServerError("Could not find service") }
-            return Data()
-        }, launchdSleep: { _ in })
-        supervisor.probe = { url in
-            url.lastPathComponent == paths.publicSocket.lastPathComponent || kill(pid, 0) != 0 ? nil
-                : url.lastPathComponent.range(of: #"-[2-8]$"#, options: .regularExpression) != nil ? nil : pid
-        }
-
-        let peers = try supervisor.peers()
-        XCTAssertEqual(peers.first, pid)
-        XCTAssertEqual(peers.beside, [])
-        XCTAssertEqual(peers.owner, pid)
-        XCTAssertTrue(peers.supervisedOwnerCannotStart)
-        // What a trial and a rollback compare against.
-        let runtimeView = supervisor.activationRuntime(startup: .login, enabled: true)
-        XCTAssertEqual(try runtimeView.observe().owner?.pid, pid)
-
-        try supervisor.reconcileInactiveOwner(executable: installed.executable, startup: .login, enabled: true)
-        XCTAssertEqual(commands, [])
-
-        let manifest = MacServerProvenance.Manifest(schema: 1, version: installed.version, build: installed.build,
-            channel: installed.channel, serverSHA256: installed.payloadSHA256,
-            managerSHA256: try ApplicationUpdate.digest(installed.manager))
-        // No frontend answers here, so the start ends waiting for one. The owner job is the point.
-        XCTAssertThrowsError(try supervisor.start(executable: installed.executable, manifest: manifest,
-                                                  startup: .login, persist: true, enable: true))
-        let ownerLabel = MacServerSupervisor.Role.owner.label(in: paths)
-        XCTAssertFalse(commands.contains { command in
-            ["bootstrap", "kickstart"].contains(command[0]) && command.contains { $0.contains(ownerLabel) }
-        }, "\(commands)")
-        XCTAssertTrue(FileManager.default.fileExists(atPath:
-            paths.plist(.login, label: ownerLabel).path), "the definition is still written for the next login")
-
-        commands.removeAll()
-        try supervisor.stop(startup: .login, confirmed: true)
-        XCTAssertNotEqual(kill(pid, 0), 0)
-    }
-
     func testOwnerBootstrapRetriesAfterTheStaleJobWasRemoved() throws {
         let fixture = try Fixture()
         let installed = try fixture.run("install", "--instance", "owner-retry")
@@ -1642,86 +1609,6 @@ final class MacServerManagerTests: XCTestCase {
                   }, retireColdJobs: { _, _ in
                       if !self.generationsExited { throw MacServerError("fixture startup has not exited") }
                   })
-        }
-    }
-
-    private final class Fixture {
-        static let serverBytes = Data("server fixture".utf8)
-        static let managerBytes = Data("manager fixture".utf8)
-        final class Release {
-            var version = "1.2.3"
-            var serverHash: String?
-        }
-        let release = Release()
-        var releaseVersion: String {
-            get { release.version }
-            set { release.version = newValue }
-        }
-        let root: URL
-        let app: URL
-        let server: URL
-        let cli: MacServerManager
-
-        static let bundleServerBytes = Data("bundle server fixture".utf8)
-        var bundledServer: URL { app.appendingPathComponent("Contents/Helpers/MyTerm Server.app/Contents/MacOS/myterm-server") }
-
-        init(serverBytes: Data = serverBytes, bundleServerBytes: Data? = nil,
-             activationRuntime: MacServerActivation.Runtime? = nil,
-             commands: Commands? = nil,
-             launchctl: @escaping ([String]) throws -> Data = { _ in
-            throw MacServerError("Could not find service")
-        }) throws {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            let app = root.appendingPathComponent("myterm.app")
-            let binaries = app.appendingPathComponent("Contents/MacOS")
-            try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
-            let server = binaries.appendingPathComponent("myterm-server")
-            let manager = binaries.appendingPathComponent("MyTermServerManager")
-            try serverBytes.write(to: server)
-            try Self.managerBytes.write(to: manager)
-            let hash = try ApplicationUpdate.digest(server)
-            let managerHash = try ApplicationUpdate.digest(manager)
-            var bundleHash: String?
-            if let bundleServerBytes {
-                let bundle = app.appendingPathComponent("Contents/Helpers/MyTerm Server.app/Contents")
-                try FileManager.default.createDirectory(at: bundle.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
-                try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Resources"), withIntermediateDirectories: true)
-                let inner = bundle.appendingPathComponent("MacOS/myterm-server")
-                try bundleServerBytes.write(to: inner)
-                XCTAssertEqual(chmod(inner.path, 0o755), 0)
-                try Data("info".utf8).write(to: bundle.appendingPathComponent("Info.plist"))
-                try Data("icon".utf8).write(to: bundle.appendingPathComponent("Resources/MyTerm.icns"))
-                bundleHash = try ApplicationUpdate.digest(inner)
-            }
-            self.root = root
-            self.app = app
-            self.server = server
-            self.cli = MacServerManager(context: .init(personalRoot: root.appendingPathComponent("instances"),
-                                                       personalLaunchAgents: root.appendingPathComponent("LaunchAgents"),
-                                                       runtimeRoot: root, bundledApp: app,
-                                                       activationRuntime: activationRuntime, checkActivationCredentials: false,
-                                                       launchctl: launchctl,
-                                                       runServer: { server, arguments, _, line in
-                                                           guard let commands else { throw MacServerError("No command was expected.") }
-                                                           commands.ran.append((server, arguments))
-                                                           commands.prints.forEach { line?($0) }
-                                                           return commands.status
-                                                       },
-                                                       tell: { commands?.told.append($0) },
-                                                       invokedAs: "/Applications/myterm.app/Contents/MacOS/MyTermServerManager"),
-                                        verifySource: { [release] _ in
-                                            .init(schema: 1, version: release.version, build: "1", channel: .stable,
-                                                  serverSHA256: release.serverHash ?? hash, managerSHA256: managerHash,
-                                                  serverBundleSHA256: bundleHash)
-                                        }, verifyInstalled: { _, _ in })
-        }
-
-        deinit { try? FileManager.default.removeItem(at: root) }
-
-        func run(_ args: String...) throws -> MacServerManager.Status {
-            let response = try cli.execute(args)
-            let output = try XCTUnwrap(response)
-            return try JSONDecoder().decode(MacServerManager.Status.self, from: output)
         }
     }
 }
