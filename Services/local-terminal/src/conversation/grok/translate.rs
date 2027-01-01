@@ -12,7 +12,7 @@ pub(super) fn catalogue(rows: &Value) -> Catalogue {
         .iter()
         .filter_map(|r| {
             let name = r["name"].as_str()?.trim_start_matches('/');
-            if name.is_empty() || name == "always-approve" {
+            if name.is_empty() || permission_command(name) {
                 return None;
             }
             Some(CatalogueEntry {
@@ -60,7 +60,8 @@ pub(super) struct State {
     prompts: BTreeMap<String, Pending>,
     answers: BTreeMap<String, Value>,
     tasks: BTreeMap<String, BackgroundTask>,
-    pub permissions: Permissions,
+    permissions: Permissions,
+    after_plan: Permissions,
     pub approve_all: Option<PathBuf>,
     pub loading: Option<Instant>,
     pub status: Status,
@@ -80,6 +81,7 @@ impl State {
             answers: BTreeMap::new(),
             tasks: BTreeMap::new(),
             permissions: Permissions::Ask,
+            after_plan: Permissions::Ask,
             approve_all: None,
             loading: None,
             status: Status::default(),
@@ -112,6 +114,16 @@ impl State {
             self.status.context_window = self.windows.get(&id).copied()
         }
         self.status.model = Some(id)
+    }
+
+    // An explicit host choice replaces both approval flags. Grok's own plan
+    // transitions only change the mode, leaving those flags in effect.
+    pub fn applied_policy(&mut self, permissions: Permissions) {
+        self.permissions = permissions;
+        self.after_plan = match permissions {
+            Permissions::Plan => Permissions::Ask,
+            other => other,
+        };
     }
 
     pub fn busy(&self) -> bool {
@@ -353,8 +365,8 @@ impl State {
             Some("current_mode_update")
                 if u["currentModeId"] == "default" && self.permissions == Permissions::Plan =>
             {
-                self.permissions = Permissions::Ask;
-                (self.emit)(AgentEvent::Permissions(Permissions::Ask))
+                self.permissions = self.after_plan;
+                (self.emit)(AgentEvent::Permissions(self.permissions))
             }
             Some("current_mode_update") if u["currentModeId"] == "plan" => {
                 self.permissions = Permissions::Plan;
@@ -784,9 +796,28 @@ mod tests {
     }
 
     #[test]
+    fn leaving_agent_plan_mode_restores_the_underlying_approval_policy() {
+        for policy in [Permissions::Full, Permissions::Skip, Permissions::Ask] {
+            let (mut s, events) = state();
+            s.applied_policy(policy);
+            s.start().unwrap();
+            for mode in ["plan", "plan", "default"] {
+                update(
+                    &mut s,
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":mode}),
+                );
+            }
+            assert_eq!(s.permissions, policy);
+            assert!(
+                matches!(events.try_iter().last(), Some(AgentEvent::Permissions(p)) if p == policy)
+            );
+        }
+    }
+
+    #[test]
     fn plan_decision_and_mode_change_are_separate() {
         let (mut s, events) = state();
-        s.permissions = Permissions::Plan;
+        s.applied_policy(Permissions::Plan);
         s.receive(Incoming::Message(
             json!({"id":8,"method":"_x.ai/exit_plan_mode","params":{"planContent":"Plan"}}),
         ));
@@ -901,7 +932,7 @@ mod tests {
     #[test]
     fn commands_keep_the_native_slash_and_hide_permission_bypasses() {
         let c = catalogue(
-            &json!([{"name":"compact"},{"name":"always-approve"},{"name":"review","_meta":{"scope":"user","path":"/skills/review/SKILL.md"}}]),
+            &json!([{"name":"compact"},{"name":"always-approve"},{"name":"yolo"},{"name":"review","_meta":{"scope":"user","path":"/skills/review/SKILL.md"}}]),
         );
         assert_eq!(c.total, 2);
         assert_eq!(c.entries[1].kind, EntryKind::Skill);

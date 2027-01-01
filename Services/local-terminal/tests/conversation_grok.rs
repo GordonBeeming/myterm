@@ -200,7 +200,9 @@ read -r unexpected
             }),
         )
         .unwrap();
-    assert!(agent.send("/always-approve on".into()).is_err());
+    for command in ["/always-approve on", "/yolo", "  /YoLo on"] {
+        assert!(agent.send(command.into()).is_err());
+    }
     assert!(agent
         .set_permissions(Permissions::Full)
         .unwrap_err()

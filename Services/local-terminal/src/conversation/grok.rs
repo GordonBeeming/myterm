@@ -247,6 +247,10 @@ impl AgentFactory for GrokFactory {
         Ok(Box::new(agent))
     }
 }
+fn permission_command(name: &str) -> bool {
+    name.eq_ignore_ascii_case("always-approve") || name.eq_ignore_ascii_case("yolo")
+}
+
 fn policy(p: Permissions) -> Value {
     json!({"autoMode":p==Permissions::Skip,"yoloMode":p==Permissions::Full})
 }
@@ -264,7 +268,7 @@ impl Grok {
         };
         let params = json!({"sessionId":self.params["sessionId"],"modeId":mode});
         self.client.request("session/set_mode", params, LIMIT)?;
-        lock(&self.state).permissions = p;
+        lock(&self.state).applied_policy(p);
         Ok(())
     }
     fn configure(&self, key: &str, value: &str) -> Result<(), Failure> {
@@ -302,7 +306,8 @@ impl Agent for Grok {
             .text
             .split_whitespace()
             .next()
-            .is_some_and(|cmd| cmd.eq_ignore_ascii_case("/always-approve"))
+            .and_then(|cmd| cmd.strip_prefix('/'))
+            .is_some_and(permission_command)
         {
             return Err(Failure::invalid(
                 "Change permissions in the conversation settings.",
