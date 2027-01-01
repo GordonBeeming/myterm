@@ -619,6 +619,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
     fn work_an_agent_has_besides_itself_is_found() {
         let home = tempfile::tempdir().unwrap();
         // Other tests start short programs of the system from this process too, and those hide

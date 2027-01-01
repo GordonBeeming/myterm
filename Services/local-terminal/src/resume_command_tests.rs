@@ -24,6 +24,10 @@ hook() {
   printf '{"session_id":"%s","cwd":"%s","hook_event_name":"%s"}' "$id" "$PWD" "$2" |
     /bin/sh "$MYTERM_RESOURCE_DIR/myterm-agent-hook" claude "$1"
 }
+above=$$
+parents=
+while [ "${above:-0}" -gt 1 ]; do above=$(($(ps -o ppid= -p "$above"))); parents="$parents $above"; done
+echo "$parents" >> "$here/../started-by"
 echo "$id $$ $*" >> "$here/../runs"
 hook ready SessionStart
 echo "agent is here"
@@ -206,6 +210,15 @@ fn starts(path: &Path) -> io::Result<Vec<String>> {
     Ok(runs(path)?.into_iter().map(|(_, _, how)| how).collect())
 }
 
+/// How many agents this server started. One that a killed server had begun can still turn up
+/// after the next server is there, and then has no server above it.
+fn started_by(path: &Path, server: u32) -> io::Result<usize> {
+    let root = path.parent().ok_or(io::ErrorKind::NotFound)?;
+    let parents = fs::read_to_string(root.join("started-by"))?;
+    let server = server.to_string();
+    Ok(parents.lines().filter(|line| line.split(' ').any(|parent| parent == server)).count())
+}
+
 /// An agent that a phone started, with an owner that an update is about to leave behind.
 fn beside_an_agent(options: &str) -> io::Result<(Beside, Moving)> {
     let beside = Beside::telling_lines()?;
@@ -230,6 +243,7 @@ fn usual_options(root: &Path) -> io::Result<(String, String)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_printed_report_neither_makes_a_command_nor_changes_one() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let owner = owner(&directory, "first", false)?;
@@ -310,6 +324,7 @@ fn the_command_follows_the_agent_to_another_conversation_and_goes_with_it() -> i
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn the_apps_command_wins_whichever_comes_first() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let owner = owner(&directory, "first", false)?;
@@ -349,6 +364,7 @@ fn the_apps_command_wins_whichever_comes_first() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_app_that_attaches_after_a_restart_leaves_the_agent_as_it_is() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     {
@@ -373,6 +389,7 @@ fn an_app_that_attaches_after_a_restart_leaves_the_agent_as_it_is() -> io::Resul
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_agent_that_cannot_come_back_as_it_was_says_why() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let owner = owner(&directory, "first", false)?;
@@ -395,6 +412,7 @@ fn an_agent_that_cannot_come_back_as_it_was_says_why() -> io::Result<()> {
 
 /// The frontend dies at each step of the move, and the next one finishes it.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_move_that_is_cut_off_starts_the_agent_once() -> io::Result<()> {
     for step in ["screened", "begun", "sent", "stopped", "adopted"] {
         let mut beside = Beside::telling_lines()?;
@@ -423,6 +441,7 @@ fn a_move_that_is_cut_off_starts_the_agent_once() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn the_options_it_was_started_with_are_there_after_a_restart() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let (typed, again) = usual_options(&directory.0)?;
@@ -455,6 +474,7 @@ fn the_options_it_was_started_with_are_there_after_a_restart() -> io::Result<()>
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_permission_mode_is_not_kept_over_a_restart_and_that_is_said() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     {
@@ -505,6 +525,7 @@ fn a_plugin_that_has_gone_is_left_out_after_a_restart_and_that_is_said() -> io::
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_agent_that_would_come_back_different_is_not_moved_even_when_asked() -> io::Result<()> {
     for (options, reason) in [
         ("--dangerously-skip-permissions --model opus", "permissionMode"),
@@ -538,6 +559,7 @@ fn an_agent_that_would_come_back_different_is_not_moved_even_when_asked() -> io:
 
 /// The record in the ledger is all that the next frontend has to go by.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_move_keeps_the_options_also_when_it_is_cut_off() -> io::Result<()> {
     for step in ["", "sent", "stopped", "adopted"] {
         let plugins = TestDirectory::new()?;
@@ -570,6 +592,7 @@ fn a_move_keeps_the_options_also_when_it_is_cut_off() -> io::Result<()> {
 
 /// The whole server dies at different moments of bringing the agent back.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_server_that_is_killed_while_it_restarts_leaves_one_agent() -> io::Result<()> {
     let (mut beside, pane) = beside_an_agent("--model opus")?;
     drop(pane);
@@ -582,16 +605,16 @@ fn a_server_that_is_killed_while_it_restarts_leaves_one_agent() -> io::Result<()
         beside.frontend = None;
         beside.old.child.kill()?;
         beside.old.child.wait()?;
-        let before = starts(&beside.path)?.len();
         beside.old = spawn_owner(&beside.path, &beside.restore, true)?;
+        let server = beside.old.id();
         servers += 1;
         match moment {
             Some(wait) => thread::sleep(Duration::from_millis(wait)),
             // Right after the agent was started.
-            None => eventually("the agent is started", || starts(&beside.path).is_ok_and(|runs| runs.len() > before)),
+            None => eventually("the agent is started", || started_by(&beside.path, server).is_ok_and(|count| count > 0)),
         }
-        let started = starts(&beside.path)?.len();
-        assert!(started <= before + 1, "one server started it {} times", started - before);
+        let started = started_by(&beside.path, server)?;
+        assert!(started <= 1, "one server started it {started} times");
     }
     beside.frontend = Some(HandoffProcess::start("frontend", &beside.path, beside.old.id())?);
     let before = starts(&beside.path)?.len();

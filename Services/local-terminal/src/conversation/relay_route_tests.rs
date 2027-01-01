@@ -711,6 +711,7 @@ fn a_host_that_dies_fails_its_requests_and_leaves_the_terminal() -> io::Result<(
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_host_that_never_answers_does_not_delay_the_terminal() -> io::Result<()> {
     let bridge = Bridge::new()?;
     let _silent = UnixListener::bind(bridge.host_socket())?;
@@ -1227,6 +1228,7 @@ fn every_request_passed_on_is_answered_or_fails() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_turn_goes_on_while_the_frontend_is_replaced_and_the_client_catches_up() -> io::Result<()> {
     let mut bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;

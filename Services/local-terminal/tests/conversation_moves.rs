@@ -661,6 +661,7 @@ fn one_idle(machine: &Machine) -> (Process, String, BTreeMap<String, Vec<Vec<Cel
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_new_host_that_dies_after_any_step_loses_and_repeats_nothing() {
     for step in ["recorded", "checked", "archived", "copied", "served"] {
         let machine = Machine::new();
@@ -708,6 +709,7 @@ fn an_old_host_that_dies_after_any_step_loses_and_repeats_nothing() {
 /// The old host starts a turn after it was found idle and before it is asked to stop, which only
 /// a client connected straight to it can cause.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_turn_cut_off_by_a_move_is_resumed_once_even_if_the_new_host_dies() {
     for killed in [None, Some("archived"), Some("copied"), Some("served")] {
         let machine = Machine::new();
@@ -809,6 +811,7 @@ impl Drop for Paused {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_archiving_that_comes_long_after_it_was_asked_for_is_finished_as_a_move() {
     let machine = Machine::new();
     let (old, conversation, rows) = one_idle(&machine);
@@ -901,6 +904,7 @@ fn a_busy_conversation_whose_old_host_dies_is_resumed_once_by_the_new_one() {
 
 /// A host that is killed cannot end its agent, and one that is busy does not notice by itself.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_agent_that_outlives_its_host_is_ended_before_another_starts() {
     for from in ["an earlier release", "a host that shares the log", "itself"] {
         let machine = Machine::new();
@@ -963,6 +967,7 @@ fn an_agent_that_outlives_its_host_is_ended_before_another_starts() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_message_sent_while_its_conversation_moves_is_delivered_once() {
     for step in ["recorded", "checked", "archived", "copied"] {
         let machine = Machine::new();
@@ -1102,6 +1107,7 @@ fn what_is_created_before_an_update_is_accepted_is_there_after_going_back() {
 /// The older host has been asked for a new conversation and has not got to it when the host that
 /// asked dies. The update is accepted before the client asks again.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_new_conversation_asked_for_again_is_made_by_one_host() {
     for older_dies in [false, true] {
         let machine = Machine::new();
@@ -1229,6 +1235,7 @@ fn an_older_host_leaves_the_agent_of_the_next_host_alone() {
 
 /// The new host has read its records of moves, and the person archives before it acts on them.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn what_a_person_archives_while_moves_are_settled_stays_archived() {
     let machine = Machine::new();
     let (_old, conversation, _) = one_idle(&machine);
@@ -1262,6 +1269,7 @@ fn what_a_person_archives_while_moves_are_settled_stays_archived() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn without_its_older_host_everything_waits_until_the_update_is_settled() {
     const UNFINISHED: &str = "The server update is not finished yet. Try again in a moment.";
     let machine = Machine::new();

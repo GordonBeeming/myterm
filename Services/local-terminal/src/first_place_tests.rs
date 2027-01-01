@@ -64,6 +64,7 @@ fn agents_alive(beside: &Beside) -> io::Result<(usize, usize)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn no_other_owner_can_start_once_the_first_has_left() -> io::Result<()> {
     let (mut beside, new) = all_moved("")?;
     let first = first_of(&beside)?;
@@ -102,6 +103,7 @@ fn no_other_owner_can_start_once_the_first_has_left() -> io::Result<()> {
 
 /// What is saved is where any release looks for it, so it comes back once whoever looks.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_owner_that_dies_in_the_first_place_leaves_its_sessions_there() -> io::Result<()> {
     let (mut beside, new) = all_moved("")?;
     let first = saved(&beside, "")?;
@@ -191,6 +193,7 @@ fn an_earlier_release_brings_back_what_this_one_saved() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_crash_while_the_place_is_taken_brings_every_session_back_once() -> io::Result<()> {
     for step in ["first-place-taken", "first-place-saved"] {
         let (mut beside, new) = all_moved(step)?;
@@ -225,6 +228,7 @@ fn the_place_is_left_to_sessions_that_are_still_to_come_back() -> io::Result<()>
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn nothing_moves_until_the_update_is_accepted() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut prompt = Client::launch(&beside.path, PROMPT)?;
@@ -263,6 +267,7 @@ fn journal(beside: &Beside, phase: &str) -> io::Result<()> {
 
 /// The updater tries the release, a terminal is opened, and it goes back.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_terminal_opened_before_the_update_is_accepted_is_there_after_going_back() -> io::Result<()> {
     let mut beside = Beside::earlier()?;
     let mut prompt = Client::launch(&beside.path, PROMPT)?;
@@ -294,6 +299,7 @@ fn a_terminal_opened_before_the_update_is_accepted_is_there_after_going_back() -
 
 /// Both lists are there with one owner too: without them the app takes the server for an older one.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn a_server_with_one_owner_says_that_nothing_is_held() -> io::Result<()> {
     let (beside, _) = all_moved("")?;
     // Long enough for the frontend to have nothing more to look after.

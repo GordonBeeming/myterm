@@ -1058,6 +1058,7 @@ mod hook_environment_tests {
 
     /// A script that starts the server in the background has it ignore Ctrl-C.
     #[test]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
     fn ctrl_c_reaches_a_program_when_the_server_ignores_it() -> io::Result<()> {
         // SAFETY: the disposition is put back at once, and nothing interrupts the tests.
         let before = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
