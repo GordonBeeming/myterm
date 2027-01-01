@@ -295,11 +295,14 @@ impl Machine {
         )
         .unwrap();
         fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(
-            root.path().join(".zprofile"),
-            format!("export PATH='{}/bin:/usr/bin:/bin'\n", root.path().display()),
-        )
-        .unwrap();
+        // The login shell is whichever one the account running the tests has.
+        for profile in [".zprofile", ".bash_profile"] {
+            fs::write(
+                root.path().join(profile),
+                format!("export PATH='{}/bin:/usr/bin:/bin'\n", root.path().display()),
+            )
+            .unwrap();
+        }
         fs::write(root.path().join("conversations.build"), "").unwrap();
         fs::write(root.path().join("conversations.enabled"), "").unwrap();
         Self { root }
