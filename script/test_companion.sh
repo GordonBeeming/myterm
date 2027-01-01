@@ -57,6 +57,14 @@ if [[ -z "$device_id" ]]; then
   device_id="$owned_device"
 fi
 
+# Xcode passes a selection of tests that aren't in its project, having run none of them.
+while IFS= read -r file; do
+  if ! grep -qF "$(basename "$file")" Companion/MyTermCompanion.xcodeproj/project.pbxproj; then
+    echo "$file is not in the Xcode project. Run xcodegen in Companion." >&2
+    exit 1
+  fi
+done < <(find Companion/Tests -name '*.swift')
+
 mkdir -p dist
 result_path="${COMPANION_RESULT_PATH:-dist/companion-${device_family}.xcresult}"
 if [[ -e "$result_path" ]]; then

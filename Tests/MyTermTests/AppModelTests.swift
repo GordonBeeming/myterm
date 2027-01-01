@@ -226,18 +226,20 @@ final class AppModelTests: AppModelTestCase {
         XCTAssertEqual(model.workspaces.first(where: { $0.id == initialWorkspaceID })?.orderedGroups.count, 1)
     }
 
-    private func turnOnReopeningClosedItems() {
-        let key = AppModel.reopenClosedItemsSettingKey
-        let saved = UserDefaults.standard.object(forKey: key)
-        UserDefaults.standard.set(true, forKey: key)
-        addTeardownBlock { UserDefaults.standard.set(saved, forKey: key) }
+    private func turnOnReopeningClosedItems() { setReopensClosedItems(true) }
+
+    /// Set for this process only. Saved defaults are shared with the tests running beside this one.
+    private func setReopensClosedItems(_ isOn: Bool) {
+        let domain = UserDefaults.argumentDomain
+        let saved = UserDefaults.standard.volatileDomain(forName: domain)
+        var changed = saved
+        changed[AppModel.reopenClosedItemsSettingKey] = isOn
+        UserDefaults.standard.setVolatileDomain(changed, forName: domain)
+        addTeardownBlock { UserDefaults.standard.setVolatileDomain(saved, forName: domain) }
     }
 
     func testClosingATabRemembersNothingWhileReopeningIsOff() throws {
-        let key = AppModel.reopenClosedItemsSettingKey
-        let saved = UserDefaults.standard.object(forKey: key)
-        UserDefaults.standard.set(false, forKey: key)
-        defer { UserDefaults.standard.set(saved, forKey: key) }
+        setReopensClosedItems(false)
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
         let model = try AppModel(
