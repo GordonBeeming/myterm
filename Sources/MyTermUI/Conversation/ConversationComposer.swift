@@ -567,10 +567,10 @@ private struct ConversationAgentGlyph: View {
     let agent: ConversationAgent
 
     var body: some View {
-        switch agent {
-        case .claude: AgentIdentityIcon(identity: .claude).frame(width: 14, height: 14)
-        case .codex: AgentIdentityIcon(identity: .codex).frame(width: 14, height: 14)
-        case .scripted, .other: Image(systemName: "bubble.left")
+        if let identity = agent.agentIdentity {
+            AgentIdentityIcon(identity: identity).frame(width: 14, height: 14)
+        } else {
+            Image(systemName: "bubble.left")
         }
     }
 }

@@ -226,11 +226,13 @@ fn left_agents(
     Ok(groups)
 }
 
-/// How every release starts Claude Code and Codex for a conversation.
+/// How the server starts agents for a conversation.
 fn is_agent(arguments: &[Vec<u8>]) -> bool {
     arguments
         .iter()
         .any(|argument| argument == b"stream-json" || argument == b"app-server")
+        || matches!(arguments, [.., agent, leader, stdio]
+            if agent == b"agent" && leader == b"--no-leader" && stdio == b"stdio")
 }
 
 fn end(group: libc::pid_t) -> io::Result<()> {
