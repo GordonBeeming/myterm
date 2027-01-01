@@ -278,6 +278,28 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(ConversationMarkdown.inlines("{/tmp/a%20(1).html}"), [
             .init("{"), .init("/tmp/a%20(1).html", link: file), .init("}"),
         ])
+        let underscored = URL(filePath: "/tmp/report_", directoryHint: .notDirectory)
+        for reference in ["/tmp/report_", "file:///tmp/report_"] {
+            XCTAssertEqual(ConversationMarkdown.inlines(reference), [.init(reference, link: underscored)])
+        }
+        let formatted = ConversationMarkdown.inlines("*a **b /tmp/a%20(1).html***")
+        XCTAssertEqual(formatted.filter { $0.link != nil }, [.init("/tmp/a%20(1).html", link: file)])
+    }
+
+    func testAnEscapedTablePipeIsPartOfTheFileName() throws {
+        let web = try XCTUnwrap(URL(string: "https://example.com"))
+        let file = URL(filePath: "/tmp/a|b.md", directoryHint: .notDirectory)
+        let blocks = ConversationMarkdown.blocks(#"""
+        | Automatic | Explicit |
+        | --- | --- |
+        | `/tmp/a\|b.md` | [`/tmp/a\|b.md`](https://example.com) |
+        | /tmp/a\|b.md | |
+        """#)
+        XCTAssertEqual(blocks, [.table(ConversationTable(
+            alignments: [.natural, .natural], header: cells("Automatic", "Explicit"),
+            rows: [[[.init("/tmp/a|b.md", isCode: true, link: file)],
+                    [.init("/tmp/a|b.md", isCode: true, link: web)]],
+                   [[.init("/tmp/a|b.md", link: file)], []]]))])
     }
 
     func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {

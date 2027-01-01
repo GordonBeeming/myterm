@@ -348,12 +348,9 @@ public enum ConversationMarkdown {
     }
 
     private static func cell(_ text: String) -> [ConversationInline] {
-        inlines(text).map { run in
+        inlines(text, inTableCell: true).map { run in
             var run = run
-            if run.isCode {
-                // Code keeps its backslashes, except the one that kept the pipe out of the table.
-                run.text = run.text.replacingOccurrences(of: "\\|", with: "|")
-            } else {
+            if !run.isCode {
                 // The only way to break a line in a cell.
                 run.text = run.text.replacingOccurrences(of: #"\s*<br\s*/?>\s*"#, with: "\n",
                                                          options: [.regularExpression, .caseInsensitive])
@@ -365,8 +362,12 @@ public enum ConversationMarkdown {
     // MARK: Inline runs
 
     public static func inlines(_ text: String) -> [ConversationInline] {
+        inlines(text, inTableCell: false)
+    }
+
+    private static func inlines(_ text: String, inTableCell: Bool) -> [ConversationInline] {
         var runs: [ConversationInline] = []
-        parse(Array(text), style: ConversationInline(""), into: &runs)
+        parse(Array(text), style: ConversationInline(""), inTableCell: inTableCell, into: &runs)
         return runs
     }
 
@@ -376,7 +377,7 @@ public enum ConversationMarkdown {
 
     /// `labels` counts the link and picture labels these characters are inside.
     private static func parse(_ characters: [Character], style: ConversationInline, labels: Int = 0,
-                              into runs: inout [ConversationInline]) {
+                              inTableCell: Bool, into runs: inout [ConversationInline]) {
         var plain = ""
         var index = 0
 
@@ -407,9 +408,10 @@ public enum ConversationMarkdown {
             } else if character == "`", let span = codeSpan(characters, at: index) {
                 flush()
                 var run = style
-                run.text = span.text
+                // Code keeps its backslashes except the escape used for a table pipe.
+                run.text = inTableCell ? span.text.replacingOccurrences(of: "\\|", with: "|") : span.text
                 run.isCode = true
-                if labels == 0 { run.link = automaticLink(span.text) }
+                if labels == 0 { run.link = automaticLink(run.text) }
                 emit(run)
                 index = span.end
             } else if character == "[", style.link == nil, labels < deepestLabel,
@@ -417,7 +419,7 @@ public enum ConversationMarkdown {
                 flush()
                 var inner = style
                 inner.link = link.url
-                parse(link.label, style: inner, labels: labels + 1, into: &runs)
+                parse(link.label, style: inner, labels: labels + 1, inTableCell: inTableCell, into: &runs)
                 index = link.end
             } else if character == "!", labels < deepestLabel, index + 1 < characters.count,
                       characters[index + 1] == "[", let image = link(characters, at: index + 1) {
@@ -427,26 +429,26 @@ public enum ConversationMarkdown {
                 var inner = style
                 inner.link = style.link ?? image.url
                 parse(image.label.isEmpty ? Array("Image") : image.label, style: inner, labels: labels + 1,
-                      into: &runs)
+                      inTableCell: inTableCell, into: &runs)
                 index = image.end
             } else if character == "~", !style.isStruck, runLength(characters, at: index) == 2,
                       let span = emphasis(characters, at: index) {
                 flush()
                 var inner = style
                 inner.isStruck = true
-                parse(span.body, style: inner, labels: labels, into: &runs)
+                parse(span.body, style: inner, labels: labels, inTableCell: inTableCell, into: &runs)
                 index = span.end
             } else if character == "*" || character == "_", let span = emphasis(characters, at: index) {
                 flush()
                 var inner = style
                 if span.width >= 2 { inner.isBold = true }
                 if span.width != 2 { inner.isItalic = true }
-                parse(span.body, style: inner, labels: labels, into: &runs)
+                parse(span.body, style: inner, labels: labels, inTableCell: inTableCell, into: &runs)
                 index = span.end
-            } else if labels == 0, let link = bareURL(characters, at: index) {
+            } else if labels == 0, let link = bareURL(characters, at: index, inTableCell: inTableCell) {
                 flush()
                 var run = style
-                run.text = String(characters[index..<link.end])
+                run.text = link.text
                 run.link = link.url
                 emit(run)
                 index = link.end
@@ -571,7 +573,8 @@ public enum ConversationMarkdown {
         return nil
     }
 
-    private static func bareURL(_ characters: [Character], at index: Int) -> (url: URL, end: Int)? {
+    private static func bareURL(_ characters: [Character], at index: Int, inTableCell: Bool)
+        -> (text: String, url: URL, end: Int)? {
         let first = characters[index]
         guard first == "/" || first == "f" || first == "h" else { return nil }
         if index > 0 {
@@ -584,7 +587,7 @@ public enum ConversationMarkdown {
         }
         if first != "/" {
             let head = String(characters[index..<min(index + 8, characters.count)])
-            guard head.contains("://") else { return nil }
+            guard head.hasPrefix("http://") || head.hasPrefix("https://") || head.hasPrefix("file://") else { return nil }
         }
         var end = index
         var parentheses = 0, brackets = 0, braces = 0
@@ -600,17 +603,20 @@ public enum ConversationMarkdown {
             }
             end += 1
         }
+        let punctuation = first == "h" ? ".,;:!?'*_”’" : ".,;:!?'*”’"
         // Sentence punctuation and a wrapping bracket are not part of the address.
         while end > index {
             let last = characters[end - 1]
             if last == ")", parentheses < 0 { parentheses += 1 }
             else if last == "]", brackets < 0 { brackets += 1 }
             else if last == "}", braces < 0 { braces += 1 }
-            else if !".,;:!?'*_”’".contains(last) { break }
+            else if !punctuation.contains(last) { break }
             end -= 1
         }
-        guard let url = automaticLink(String(characters[index..<end])) else { return nil }
-        return (url, end)
+        var text = String(characters[index..<end])
+        if inTableCell { text = text.replacingOccurrences(of: "\\|", with: "|") }
+        guard let url = automaticLink(text) else { return nil }
+        return (text, url, end)
     }
 
     /// An absolute path or `file:` URL, naming a file on the server. A line number after it is
