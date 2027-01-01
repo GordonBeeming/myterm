@@ -4,18 +4,28 @@ import SwiftUI
 struct ConversationTranscript: View {
     let model: ConversationViewModel
     @AppStorage(ConversationTimes.settingKey) private var showsTimes = false
+    @State private var details = ConversationDetailTexts()
+    @State private var scroll = ConversationScrollReporter()
     private static let bottom = "conversation-bottom"
     private static let space = "conversation-scroll"
 
     var body: some View {
-        GeometryReader { viewport in
+        let rows = rows
+        return GeometryReader { viewport in
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
                         LazyVStack(spacing: Theme.Spacing.lg) {
-                            ForEach(model.transcript) { entry in
-                                ConversationTimedRow(time: model.time(of: entry), showsTime: showsTimes) {
-                                    ConversationEntryView(model: model, entry: entry)
+                            ForEach(ConversationTranscriptRow.byEntry(rows), id: \.first?.id) { entry in
+                                if case .group = entry.first?.part {
+                                    // Its own stack, so the height of a row not built yet is judged
+                                    // by the rows of this group and not by whole messages. A bad
+                                    // judgement throws someone scrolling up back to the end.
+                                    LazyVStack(spacing: 0) {
+                                        ForEach(entry) { timed($0) }
+                                    }
+                                } else {
+                                    ForEach(entry) { timed($0) }
                                 }
                             }
                         }
@@ -26,7 +36,10 @@ struct ConversationTranscript: View {
                     }
                     .background(GeometryReader { content in
                         Color.clear.onChange(of: content.frame(in: .named(Self.space)), initial: true) { _, frame in
-                            model.scrollChanged(offset: -frame.minY, contentHeight: frame.height,
+                            let position = scroll.report.report(
+                                .init(offset: -frame.minY, contentHeight: frame.height),
+                                viewportHeight: viewport.size.height, rows: rows.count)
+                            model.scrollChanged(offset: position.offset, contentHeight: position.contentHeight,
                                                 viewportHeight: viewport.size.height)
                             if model.isPinnedToBottom, frame.maxY - viewport.size.height > 2 {
                                 proxy.scrollTo(Self.bottom, anchor: .bottom)
@@ -59,6 +72,50 @@ struct ConversationTranscript: View {
             }
         }
     }
+
+    private func timed(_ row: ConversationTranscriptRow) -> some View {
+        ConversationTimedRow(time: row.time, showsTime: showsTimes, place: .of(row)) {
+            ConversationRowView(model: model, row: row)
+        }
+    }
+
+    private var rows: [ConversationTranscriptRow] {
+        details.keep(only: model.openItems)
+        return ConversationTranscriptRow.rows(
+            model.transcript, time: model.time(of:), openGroups: model.openGroups, openItems: model.openItems,
+            prompt: model.openPrompt(inTurn:)
+        ) { item in
+            ConversationDetailContent.of(model.detail(for: item), showsAll: model.expandedDetails.contains(item)) {
+                details.text(for: item, $0)
+            }
+        }
+    }
+}
+
+private struct ConversationRowView: View {
+    let model: ConversationViewModel
+    let row: ConversationTranscriptRow
+
+    var body: some View {
+        switch row.part {
+        case .entry(let entry): ConversationEntryView(model: model, entry: entry)
+        case .group(let group, let summary, let isOpen):
+            card { ConversationWorkGroupHeader(model: model, group: group, summary: summary, isOpen: isOpen) }
+        case .item(let item, let isRunning, let detail):
+            card {
+                VStack(spacing: 0) {
+                    ConversationItemView(model: model, item: item, isRunning: isRunning)
+                    if let detail { ConversationDetailView(model: model, item: item.id, detail: detail) }
+                }
+            }
+        case .needsYou(let prompt):
+            card { ConversationNeedsYouRow(prompt: prompt) }
+        }
+    }
+
+    private func card(@ViewBuilder _ content: () -> some View) -> some View {
+        content().conversationCardSlice(top: row.startsEntry, bottom: row.endsEntry)
+    }
 }
 
 private struct ConversationEntryView: View {
@@ -70,7 +127,8 @@ private struct ConversationEntryView: View {
         case .userMessage(let message) where message.isFromMyTerm:
             ConversationMyTermNote(model: model, message: message)
         case .userMessage(let message): ConversationMessageView(model: model, message: message)
-        case .work(let group): ConversationWorkGroupView(model: model, group: group)
+        // A group is drawn row by row, from `ConversationTranscriptRow`.
+        case .work: EmptyView()
         case .answer(let answer): ConversationAnswerView(answer: answer, linksFiles: model.openFile != nil)
         case .prompt(let prompt): ConversationPromptCard(model: model, entry: prompt)
         case .openedPage(let request): ConversationOpenedPageCard(model: model, request: request)
