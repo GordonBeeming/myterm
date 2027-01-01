@@ -2803,6 +2803,7 @@ fn process_is_running(pid: u32) -> bool {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_owner_whose_folder_was_emptied_is_not_joined_by_a_second_one() -> io::Result<()> {
     let namespace = TestDirectory::new()?;
     let path = namespace.0.join("s");

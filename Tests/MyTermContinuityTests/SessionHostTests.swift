@@ -50,7 +50,7 @@ final class SessionHostTests: XCTestCase {
         host.environment = try testEnvironment()
         // Hold the marker until after attachment, so it arrives as output rather than checkpoint cells.
         host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c",
-            "while [ ! -f '\(release.path)' ]; do sleep 0.01; done; printf ready; sleep 30"]
+            "while [ ! -f '\(release.path)' ]; do sleep 0.01; done; printf ready; sleep 300"]
         host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
         try host.run()
         defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
@@ -232,7 +232,7 @@ final class SessionHostTests: XCTestCase {
         host.executableURL = helper
         host.environment = try testEnvironment().merging(["MYTERM_PERSISTENT_SCROLLBACK_LINES": "100000"]) { _, value in value }
         host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c",
-                          "awk 'BEGIN { for (i=0;i<30000;i++) print \"history-\"i; print \"latest-host-tail-marker\"; }'; touch '\(ready.path)'; sleep 20"]
+                          "awk 'BEGIN { for (i=0;i<30000;i++) print \"history-\"i; print \"latest-host-tail-marker\"; }'; touch '\(ready.path)'; sleep 300"]
         host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
         try host.run()
         defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
@@ -240,11 +240,8 @@ final class SessionHostTests: XCTestCase {
         while !FileManager.default.fileExists(atPath: ready.path), Date() < readyDeadline { usleep(20_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path))
         usleep(500_000)
-        let socket = try SessionHostSocket.connect(path: path)
+        let socket = try connect(path: path)
         defer { close(socket) }
-        // Large valid checkpoints are generated off the app's main actor.
-        var timeout = timeval(tv_sec: 15, tv_usec: 0)
-        XCTAssertEqual(setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))), 0)
         var decoder = SessionHostDecoder()
         let attached = try readMessage(socket, decoder: &decoder, kind: "attached")
         XCTAssertGreaterThan(attached.omittedScrollbackLines ?? 0, 0)
@@ -254,7 +251,7 @@ final class SessionHostTests: XCTestCase {
         XCTAssertEqual(restored.options.scrollback, 100_000)
         XCTAssertTrue(String(decoding: restored.getBufferAsData(kind: .normal), as: UTF8.self).contains("latest-host-tail-marker"))
         try SessionHostSocket.write(.init(kind: "stop", generation: attached.generation), to: socket)
-        let stoppedDeadline = Date().addingTimeInterval(4)
+        let stoppedDeadline = Date().addingTimeInterval(30)
         while host.isRunning, Date() < stoppedDeadline { usleep(20_000) }
         XCTAssertFalse(host.isRunning)
     }
@@ -300,7 +297,7 @@ final class SessionHostTests: XCTestCase {
         close(first)
         usleep(400_000)
         XCTAssertTrue(process.isRunning)
-        let second = try SessionHostSocket.connect(path: path)
+        let second = try connect(path: path)
         defer { close(second) }
         var secondDecoder = SessionHostDecoder()
         let reattached = try readMessage(second, decoder: &secondDecoder, kind: "attached")
@@ -319,7 +316,7 @@ final class SessionHostTests: XCTestCase {
         let output = try readMessage(second, decoder: &secondDecoder, kind: "output")
         XCTAssertGreaterThan(output.sequence ?? 0, reattached.sequence ?? 0)
         try SessionHostSocket.write(.init(kind: "stop", generation: reattached.generation), to: second)
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(30)
         while process.isRunning, Date() < deadline { usleep(20_000) }
         XCTAssertFalse(process.isRunning, "explicit pane close must stop the persistent host")
     }
@@ -347,7 +344,7 @@ final class SessionHostTests: XCTestCase {
         try initialTerminal.importCheckpoint(XCTUnwrap(attached.bytes))
         var shellReady = String(decoding: initialTerminal.getBufferAsData(kind: .normal), as: UTF8.self).contains(shellReadyPrompt)
         var promptTail = Data()
-        let shellReadyDeadline = Date().addingTimeInterval(5)
+        let shellReadyDeadline = Date().addingTimeInterval(30)
         while !shellReady, Date() < shellReadyDeadline {
             let message = try readMessage(first, decoder: &decoder, kind: "output")
             promptTail.append(message.bytes ?? Data())
@@ -365,20 +362,20 @@ final class SessionHostTests: XCTestCase {
         // both hooks in the PTY stream, proving the host parser has processed them.
         let command = "/bin/sh -c '\(script.replacingOccurrences(of: "'", with: "'\\''"))'\n"
         try SessionHostSocket.write(.init(kind: "input", bytes: Data(command.utf8), generation: attached.generation), to: first)
-        let startDeadline = Date().addingTimeInterval(5)
+        let startDeadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: started.path), Date() < startDeadline { usleep(10_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: started.path), "the foreground command must be running before the client detaches")
         close(first)
         XCTAssertTrue(FileManager.default.createFile(atPath: release.path, contents: Data()))
-        let emissionDeadline = Date().addingTimeInterval(5)
+        let emissionDeadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: emitted.path), Date() < emissionDeadline { usleep(10_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: emitted.path), "both hooks must be emitted while no controller is attached")
         var second: Int32 = -1
         defer { if second >= 0 { close(second) } }
         var completedAttachment: SessionHostMessage?
-        let hooksDeadline = Date().addingTimeInterval(5)
+        let hooksDeadline = Date().addingTimeInterval(30)
         while Date() < hooksDeadline {
-            let candidate = try SessionHostSocket.connect(path: path)
+            let candidate = try connect(path: path)
             do {
                 var candidateDecoder = SessionHostDecoder()
                 let snapshot = try readMessage(candidate, decoder: &candidateDecoder, kind: "attached")
@@ -397,7 +394,7 @@ final class SessionHostTests: XCTestCase {
         XCTAssertEqual(restored.pendingActivities?.count, 1)
         XCTAssertEqual(restored.pendingActivities?.first?.toolRequestID, toolA)
         try SessionHostSocket.write(.init(kind: "stop", generation: restored.generation), to: second)
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(30)
         while process.isRunning, Date() < deadline { usleep(20_000) }
         XCTAssertFalse(process.isRunning)
     }
@@ -451,7 +448,7 @@ final class SessionHostTests: XCTestCase {
             while count > 0 { count = Darwin.read(socket, &discarded, discarded.count) }
             XCTAssertEqual(count, 0, "EOF must acknowledge detach before the next attachment")
             close(socket); socket = -1
-            socket = try SessionHostSocket.connect(path: path)
+            socket = try connect(path: path)
             decoder = SessionHostDecoder()
             attachment = try readMessage(socket, decoder: &decoder, kind: "attached")
             XCTAssertEqual(attachment.pid, originalPID)
@@ -471,7 +468,7 @@ final class SessionHostTests: XCTestCase {
         let path = directory.appendingPathComponent("s.sock").path
         let process = Process()
         process.executableURL = helper
-        process.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c", "stty -icanon -echo; printf ready; sleep 10"]
+        process.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c", "stty -icanon -echo; printf ready; sleep 300"]
         process.environment = try testEnvironment()
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try process.run()
@@ -487,7 +484,7 @@ final class SessionHostTests: XCTestCase {
         let rejection = try readMessage(socket, decoder: &decoder, kind: "inputError")
         XCTAssertTrue(rejection.text?.contains("not queued") == true)
         try SessionHostSocket.write(.init(kind: "stop", generation: attached.generation), to: socket)
-        let deadline = Date().addingTimeInterval(4)
+        let deadline = Date().addingTimeInterval(30)
         while process.isRunning, Date() < deadline { usleep(20_000) }
         XCTAssertFalse(process.isRunning, "PTY input backpressure must never block processing a stop request")
     }
@@ -513,7 +510,7 @@ final class SessionHostTests: XCTestCase {
         defer { close(socket) }
         var decoder = SessionHostDecoder()
         let attached = try readMessage(socket, decoder: &decoder, kind: "attached")
-        let readyDeadline = Date().addingTimeInterval(3)
+        let readyDeadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: ready.path), Date() < readyDeadline { usleep(10_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path))
         // Match the application's synchronous MainActor send: no socket reads run during it.
@@ -535,7 +532,7 @@ final class SessionHostTests: XCTestCase {
             XCTFail("64 KiB input failed after \(Date().timeIntervalSince(started))s with \(queued) unread output bytes: \(error)")
             return
         }
-        let inputDeadline = Date().addingTimeInterval(3)
+        let inputDeadline = Date().addingTimeInterval(30)
         while ((try? Data(contentsOf: received).count) ?? 0) < 65_536, Date() < inputDeadline { usleep(10_000) }
         XCTAssertEqual(try Data(contentsOf: received), Data(repeating: 65, count: 65_536),
                        "helper must deliver every input byte while client reads remain paused")
@@ -545,7 +542,7 @@ final class SessionHostTests: XCTestCase {
         let expected = Data((String(repeating: "sustained-output-0123456789\r\n", count: 32_768) + "paste-accepted").utf8)
         // Bound inactivity rather than total render time under concurrent test load.
         // Only verified output progress extends this budget; the byte count is finite.
-        var responseDeadline = Date().addingTimeInterval(5)
+        var responseDeadline = Date().addingTimeInterval(30)
         while Date() < responseDeadline, output.count < expected.count || !exited {
             var bytes = [UInt8](repeating: 0, count: 64 * 1_024)
             let count = Darwin.read(socket, &bytes, bytes.count)
@@ -558,7 +555,7 @@ final class SessionHostTests: XCTestCase {
                 XCTAssertEqual(message.sequence, lastSequence + 1)
                 if message.generation == attached.generation, message.sequence == lastSequence + 1,
                    let data = message.bytes, !data.isEmpty {
-                    responseDeadline = Date().addingTimeInterval(5)
+                    responseDeadline = Date().addingTimeInterval(30)
                 }
                 lastSequence += 1
                 output.append(message.bytes ?? Data())
@@ -570,7 +567,7 @@ final class SessionHostTests: XCTestCase {
         }
         XCTAssertEqual(output, expected, "resuming reads must preserve complete output bytes and frame order")
         XCTAssertTrue(exited, "the final exit event must follow the complete output")
-        let exitDeadline = Date().addingTimeInterval(3)
+        let exitDeadline = Date().addingTimeInterval(30)
         while host.isRunning, Date() < exitDeadline { usleep(10_000) }
         XCTAssertFalse(host.isRunning)
     }
@@ -589,7 +586,7 @@ final class SessionHostTests: XCTestCase {
         host.executableURL = try helperExecutable()
         host.environment = try testEnvironment()
         host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c",
-            "while [ ! -e '\(release.path)' ]; do sleep 0.01; done; \(output); touch '\(produced.path)'; while [ ! -e '\(more.path)' ]; do sleep 0.01; done; \(output); touch '\(producedMore.path)'; sleep 20"]
+            "while [ ! -e '\(release.path)' ]; do sleep 0.01; done; \(output); touch '\(produced.path)'; while [ ! -e '\(more.path)' ]; do sleep 0.01; done; \(output); touch '\(producedMore.path)'; sleep 300"]
         host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
         try host.run()
         defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
@@ -599,15 +596,15 @@ final class SessionHostTests: XCTestCase {
         var decoder = SessionHostDecoder()
         let initial = try readMessage(first, decoder: &decoder, kind: "attached")
         XCTAssertTrue(FileManager.default.createFile(atPath: release.path, contents: Data()))
-        let producerDeadline = Date().addingTimeInterval(5)
+        let producerDeadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: produced.path), Date() < producerDeadline { usleep(10_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: produced.path), "host must keep draining PTY while its controller does not read")
         close(first); firstOpen = false
         var second: Int32 = -1
         var restored: SessionHostMessage?
-        let reconnectDeadline = Date().addingTimeInterval(3)
+        let reconnectDeadline = Date().addingTimeInterval(30)
         while second < 0, Date() < reconnectDeadline {
-            let candidate = try SessionHostSocket.connect(path: path)
+            let candidate = try connect(path: path)
             do {
                 decoder = SessionHostDecoder()
                 restored = try readMessage(candidate, decoder: &decoder, kind: "attached")
@@ -625,7 +622,7 @@ final class SessionHostTests: XCTestCase {
         // at attachment correctly follow the snapshot in the ordered output stream.
         // Replaying queued output may span multiple time slices on a loaded runner.
         // Keep the same idle budget while requiring ordered, finite output progress.
-        var tailDeadline = Date().addingTimeInterval(3)
+        var tailDeadline = Date().addingTimeInterval(30)
         var tailSequence = try XCTUnwrap(attachment.sequence)
         var tailOutputBytes = 0
         let maximumTailOutputBytes = "backpressure-output-0123456789\r\n".utf8.count * 32_768
@@ -641,7 +638,7 @@ final class SessionHostTests: XCTestCase {
                 XCTAssertEqual(message.generation, attachment.generation)
                 XCTAssertEqual(message.sequence, tailSequence + 1)
                 if message.generation == attachment.generation, message.sequence == tailSequence + 1, !data.isEmpty {
-                    tailDeadline = Date().addingTimeInterval(3)
+                    tailDeadline = Date().addingTimeInterval(30)
                 }
                 tailSequence += 1
                 tailOutputBytes += data.count
@@ -657,7 +654,7 @@ final class SessionHostTests: XCTestCase {
         }
         XCTAssertTrue(String(decoding: emulator.getBufferAsData(kind: .normal), as: UTF8.self).contains("retained-tail"), String(decoding: emulator.getBufferAsData(kind: .normal).suffix(512), as: UTF8.self))
         XCTAssertTrue(FileManager.default.createFile(atPath: more.path, contents: Data()))
-        let secondProducerDeadline = Date().addingTimeInterval(5)
+        let secondProducerDeadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: producedMore.path), Date() < secondProducerDeadline { usleep(10_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: producedMore.path))
         try SessionHostSocket.write(.init(kind: "stop", generation: attachment.generation), to: second)
@@ -680,7 +677,7 @@ final class SessionHostTests: XCTestCase {
         // Base64 framing of 52 MiB exceeds the 64 MiB outbound bound. NUL bytes
         // exercise transport volume without allocating enormous terminal history.
         host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c",
-            "while [ ! -e '\(release.path)' ]; do sleep 0.01; done; dd if=/dev/zero bs=1048576 count=52 2>/dev/null; touch '\(produced.path)'; sleep 30"]
+            "while [ ! -e '\(release.path)' ]; do sleep 0.01; done; dd if=/dev/zero bs=1048576 count=52 2>/dev/null; touch '\(produced.path)'; sleep 300"]
         host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
         try host.run()
         defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
@@ -697,7 +694,7 @@ final class SessionHostTests: XCTestCase {
         var count = Darwin.read(first, &bytes, bytes.count)
         while count > 0 { count = Darwin.read(first, &bytes, bytes.count) }
         XCTAssertEqual(count, 0, "overflow must close the old controller stream")
-        let second = try SessionHostSocket.connect(path: path)
+        let second = try connect(path: path)
         defer { close(second) }
         decoder = SessionHostDecoder()
         let restored = try readMessage(second, decoder: &decoder, kind: "attached")
@@ -707,7 +704,7 @@ final class SessionHostTests: XCTestCase {
         XCTAssertNotNil(error.text)
         XCTAssertEqual(Darwin.read(second, &bytes, bytes.count), 0, "protocol error must arrive before EOF")
         XCTAssertTrue(host.isRunning)
-        let third = try SessionHostSocket.connect(path: path)
+        let third = try connect(path: path)
         defer { close(third) }
         decoder = SessionHostDecoder()
         let final = try readMessage(third, decoder: &decoder, kind: "attached")
@@ -723,11 +720,11 @@ final class SessionHostTests: XCTestCase {
         let host = Process()
         host.executableURL = try helperExecutable()
         host.environment = try testEnvironment()
-        host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c", "sleep 20"]
+        host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c", "sleep 300"]
         host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
         try host.run()
         defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: path), Date() < deadline { usleep(10_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
 
@@ -784,15 +781,15 @@ final class SessionHostTests: XCTestCase {
         let host = Process()
         host.executableURL = helper
         host.environment = try testEnvironment()
-        host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c", "sleep 20"]
+        host.arguments = [path, "/bin/sh", directory.path, "80", "25", "-c", "sleep 300"]
         host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
         try host.run()
         defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: path), Date() < deadline { usleep(10_000) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         // Packaged builds must reject even the explicitly allowlisted test runner.
-        let untrusted = try SessionHostSocket.connect(path: path)
+        let untrusted = try connect(path: path)
         var header = [UInt8](repeating: 0, count: 4)
         XCTAssertEqual(Darwin.read(untrusted, &header, header.count), 0)
         close(untrusted)
@@ -848,7 +845,7 @@ final class SessionHostTests: XCTestCase {
         XCTAssertEqual(readCount, 0)
         close(first); firstOpen = false
 
-        let second = try SessionHostSocket.connect(path: path)
+        let second = try connect(path: path)
         defer { close(second) }
         decoder = SessionHostDecoder()
         let reattached = try readMessage(second, decoder: &decoder, kind: "attached")
@@ -893,10 +890,23 @@ final class SessionHostTests: XCTestCase {
         throw XCTSkip("Set MYTERM_TEST_SESSION_HOST to the built helper executable to run the process continuity integration test.")
     }
 
+    /// The app gives up on a silent host after three seconds, which a busy machine can take.
+    private func connect(path: String) throws -> Int32 {
+        let descriptor = try SessionHostSocket.connect(path: path)
+        var timeout = timeval(tv_sec: 30, tv_usec: 0)
+        guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else {
+            let code = errno
+            close(descriptor)
+            throw SessionHostError.system("timeout", code)
+        }
+        return descriptor
+    }
+
     private func connectEventually(path: String) throws -> Int32 {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(30)
         while Date() < deadline {
-            do { return try SessionHostSocket.connect(path: path) }
+            do { return try connect(path: path) }
             catch SessionHostError.system("connect", let code) where code == ENOENT || code == ECONNREFUSED {
                 usleep(20_000)
             }

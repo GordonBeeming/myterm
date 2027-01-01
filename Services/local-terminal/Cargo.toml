@@ -7,6 +7,8 @@ publish = false
 [features]
 production = []
 release-rehearsal = ["production"]
+# Runs the tests that mostly wait, which CI leaves out. script/test_server_slow.sh turns it on.
+slow-tests = []
 
 [dependencies]
 libc = "0.2"

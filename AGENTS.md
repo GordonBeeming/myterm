@@ -15,6 +15,16 @@ MyTerm is built inside MyTerm, so anything odd during a session is a bug report 
 5. **Keep private data out.** This repository is public: no client names, personal paths, account details, secrets or conversation text, in the issue or its screenshots.
 6. **Carry on with the task**, and give the issue's link in the next update. A bug the current change caused is fixed in that change and needs no issue.
 
+## Slow server tests
+
+Server tests that mostly wait, such as proving a busy session is never moved, are left out of CI by the `slow-tests` feature. Run `bash script/test_server_slow.sh` before a pull request that changes how sessions or conversations move, restart, resume or are handed over, and say so in the pull request. Add a name to run only the matching tests.
+
+Write a new test without long pauses when you can: wait for the thing itself instead of sleeping. When it has to wait for more than about five seconds in total, mark it:
+
+```rust
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
+```
+
 ## Companion testing
 
 Put as much Companion behavior and regression coverage as possible in unit tests. Reserve UI tests for behavior that needs the rendered interface or real interactions. PR and Beta CI run Companion unit tests only. Run the full simulator suite locally when changing those flows or validating a Stable release. See [Companion testing](docs/COMPANION.md#local-dev-installs-and-testflight).

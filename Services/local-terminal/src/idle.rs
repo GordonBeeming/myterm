@@ -575,6 +575,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
     fn what_runs_in_a_real_pane_is_told_apart() -> io::Result<()> {
         let long = START_WINDOW;
         let short = Duration::from_millis(1500);
