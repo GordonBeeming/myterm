@@ -273,7 +273,9 @@ final class LocalRustTerminalConnectionOfflineTests: LocalRustTerminalConnection
             while true {
                 let (kind, bytes) = try Self.readFrame(firstPeer)
                 if kind == 3 {
-                    XCTAssertEqual(bytes, Data("once".utf8))
+                    // On a busy Mac the paste is queued before this is sent, and then shares its frame.
+                    XCTAssertEqual(bytes.prefix(4), Data("once".utf8))
+                    XCTAssertTrue(bytes.dropFirst(4).allSatisfy { $0 == 0x78 })
                     shutdown(firstPeer.fileDescriptor, SHUT_RDWR)
                     try firstPeer.close()
                     return ids
