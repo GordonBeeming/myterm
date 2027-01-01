@@ -24,21 +24,62 @@ extension ConversationViewModel {
         entry.request.group.flatMap { timeline?.promptGroup($0) }
     }
 
-    /// The step on screen: the person's choice, else the first question still open. Answering it
-    /// does not move on, or the card would change under someone still typing.
+    /// The index after the last question is the review screen.
     public func questionStep(in group: ConversationPromptGroup) -> Int {
         let step = questionSteps[group.id] ?? group.prompts.firstIndex(where: \.isOpen)
             ?? group.prompts.count - 1
-        return max(0, min(step, group.prompts.count - 1))
+        return min(step, lastQuestionStep(in: group))
     }
 
     public func showQuestion(_ step: Int, in group: ConversationPromptGroup) {
-        questionSteps[group.id] = max(0, min(step, group.prompts.count - 1))
+        questionSteps[group.id] = max(0, min(step, lastQuestionStep(in: group)))
+    }
+
+    private func lastQuestionStep(in group: ConversationPromptGroup) -> Int {
+        group.prompts.count == group.count ? group.count : group.prompts.count - 1
+    }
+
+    func nextQuestionStep(after step: Int, in group: ConversationPromptGroup) -> Int? {
+        let indices = group.prompts.indices
+        let unanswered = indices.filter { $0 != step && !isDone(group.prompts[$0]) }
+        if let next = unanswered.first(where: { $0 > step }) ?? unanswered.first { return next }
+        return group.prompts.count == group.count ? group.count : nil
+    }
+
+    func advanceQuestion(from step: Int, in group: ConversationPromptGroup) {
+        guard group.prompts.indices.contains(step), questionStep(in: group) == step,
+              canContinue(from: group.prompts[step]),
+              let next = nextQuestionStep(after: step, in: group) else { return }
+        showQuestion(next, in: group)
+    }
+
+    func canContinue(from entry: ConversationPromptEntry) -> Bool {
+        !entry.isOpen || (hasAnswer(entry.request) && !hasNoteProblem(entry.request))
+    }
+
+    func selectAndAdvance(_ option: ConversationPromptOption, in prompt: ConversationPrompt,
+                          advance: () -> Void) {
+        guard !answeringPrompts.contains(prompt.prompt), !submittingPrompts.contains(prompt.prompt) else { return }
+        select(option.id, in: prompt)
+        if prompt.multi != true, option.preview == nil, !hasNoteProblem(prompt) { advance() }
+    }
+
+    func selectForNote(_ option: ConversationPromptOption, in prompt: ConversationPrompt) {
+        if selectedOptions[prompt.prompt]?.contains(option.id) != true { select(option.id, in: prompt) }
     }
 
     public func hasAnswer(_ prompt: ConversationPrompt) -> Bool {
         !(selectedOptions[prompt.prompt] ?? []).isEmpty
             || !(promptText[prompt.prompt] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func draftAnswerLines(for prompt: ConversationPrompt) -> [String] {
+        guard case let .question(choices, text, notes) = questionDecision(prompt) else { return [] }
+        var lines = prompt.options.filter { choices.contains($0.id) }.flatMap { option in
+            [option.label] + (notes?[option.id].map { ["Note — \($0)"] } ?? [])
+        }
+        if let text { lines.append(text) }
+        return lines.isEmpty ? ["Unanswered"] : lines
     }
 
     public func isDone(_ entry: ConversationPromptEntry) -> Bool {
