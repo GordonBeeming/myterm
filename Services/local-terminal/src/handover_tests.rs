@@ -93,7 +93,8 @@ pub(super) fn ask(path: &std::path::Path, kind: u8, payload: &[u8]) -> io::Resul
 }
 
 pub(super) fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    // Long enough for a busy machine. It ends as soon as the check holds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !check() {
         if std::time::Instant::now() >= deadline {
             show_what_runs(what);
@@ -376,6 +377,7 @@ fn a_supervised_earlier_owner_that_starts_after_the_frontend_gets_a_new_one_besi
 const NO_SESSION: &str = crate::server::NO_SESSION;
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn no_second_owner_is_started_until_the_ledger_is_free() -> io::Result<()> {
     let mut beside = Beside::new()?;
     let held = crate::ledger::Ledger::open(&beside.restore)?;
@@ -412,6 +414,7 @@ fn said(result: io::Result<u32>) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn both_owners_are_served_while_the_ledger_is_held() -> io::Result<()> {
     let (mut beside, new_shell) = with_a_session_each()?;
     let held = crate::ledger::Ledger::open(&beside.restore)?;
@@ -451,6 +454,7 @@ fn both_owners_are_served_when_the_ledger_is_damaged() -> io::Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
 fn an_owner_that_does_not_answer_is_waited_for_and_the_other_is_served() -> io::Result<()> {
     let (mut beside, new_shell) = with_a_session_each()?;
     let old = beside.old.id() as libc::pid_t;

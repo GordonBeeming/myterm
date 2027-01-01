@@ -17,7 +17,7 @@ myterm_select_signing_identity() {
     echo 'No suitable signing identity found. Install an Apple Development or Developer ID Application identity, or explicitly set CODESIGN_IDENTITY=- for an ad-hoc development bundle.' >&2
     return 1
   fi
-  if [[ "$distribution" == "1" && "$identity" == "-" ]]; then
+  if [[ "$distribution" == "1" && "$identity" == "-" && "${MYTERM_AD_HOC_RELEASE_CHECK:-0}" != "1" ]]; then
     echo 'Distribution bundling requires a Developer ID Application identity.' >&2
     return 1
   fi

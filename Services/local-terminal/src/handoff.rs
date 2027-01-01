@@ -1994,6 +1994,7 @@ mod restart_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: run script/test_server_slow.sh")]
     fn an_externally_supervised_frontend_starts_an_owner_only_for_a_requested_restart() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join("s");
