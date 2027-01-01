@@ -107,13 +107,19 @@ actor DiagnosticsLog {
         }
     }
 
-    /// A detail cleaned and cut to length. The word at the cut is dropped, because half of a token
-    /// can look harmless enough to be kept.
+    /// A detail cleaned and cut to length. What a cut leaves of a token or a code is dropped, because
+    /// half of one can look harmless enough to be kept. A code is the one thing cleaned that can hold
+    /// a space, so four digits before the cut go too.
     private static func safeDetail(_ detail: String) -> String {
         var head = detail.prefix(maximumScrubbedCharacters)
-        if head.endIndex < detail.endIndex, !detail[head.endIndex].isWhitespace {
-            guard let space = head.lastIndex(where: \.isWhitespace) else { return "<long value>" }
-            head = head[..<space]
+        if head.endIndex < detail.endIndex {
+            if !detail[head.endIndex].isWhitespace {
+                guard let space = head.lastIndex(where: \.isWhitespace) else { return "<long value>" }
+                head = head[..<space]
+            }
+            if let half = head.range(of: #"\b(\d{4}[ -]?)+$"#, options: .regularExpression) {
+                head = head[..<half.lowerBound]
+            }
         }
         return String(scrubbed(String(head)).prefix(maximumDetailCharacters))
     }

@@ -39,6 +39,8 @@ Before a pull request, run the offline pack of every category the change touches
 
 Put it in one of the categories above. When none fits, add a row to the table that says when to run it, and add the name to `CATEGORIES` in `script/check_ci_tests.py`. No category without a row.
 
+A test that can skip itself, because it needs a program or a setting, gets that from `script/test_offline.sh`. The pack fails when a test skips itself, apart from the few named in `may_skip` there.
+
 - **Rust:** `#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: <category>")]`
 - **Swift:** a type ending in `OfflineTests`, in a file of the same name under `Offline/<category>/` in its tests folder
 - **Go:** a `*_offline_test.go` file with `//go:build offline` and an `// offline: <category>` comment

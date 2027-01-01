@@ -114,6 +114,23 @@ final class DiagnosticsLogTests: XCTestCase {
         XCTAssertEqual(details, ["<long value>", "<address> then"])
     }
 
+    /// The address shrinks when it is cleaned, so what stood at the cut is inside what is kept.
+    func testASpacedCodeAcrossTheCutLeavesNoDigits() async {
+        let log = DiagnosticsLog(fileURL: nil, enabled: true)
+        let code = "1234 5678"
+        for shown in 0...code.count {
+            let before = "https://one.example/" + String(repeating: "p", count: 600 - 20 - 6 - shown) + " code "
+            await log.record(category: "a", "code at the cut", detail: before + code + " and more")
+        }
+
+        let details = await log.recent().compactMap(\.detail)
+        XCTAssertEqual(details.count, code.count + 1)
+        for detail in details {
+            XCTAssertNil(detail.rangeOfCharacter(from: .decimalDigits), detail)
+            XCTAssertTrue(detail.hasPrefix("<address> code"), detail)
+        }
+    }
+
     func testShortIdentifiersAreTruncatedAndNeverNil() {
         let id = UUID(uuidString: "3B1F0E4C-0000-4000-8000-000000000001")
         XCTAssertEqual(DiagnosticsLog.short(id), "3b1f0e4c",
