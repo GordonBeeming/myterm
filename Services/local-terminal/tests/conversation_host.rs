@@ -3185,6 +3185,7 @@ fn hello_names_what_the_server_can_do() {
         reply.1["features"],
         json!([
             "catalogue",
+            "end",
             "images",
             "move",
             "promptGroups",
@@ -4020,6 +4021,43 @@ fn stopping_is_for_the_turn_or_for_the_background_work_as_asked() {
 
 #[test]
 #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_ends_the_turn_and_what_is_queued_until_the_next_message() {
+    let mut test = Steering::new(Steer::Refused);
+    let heard = test.heard(2);
+    let end = json!({"conversation": test.conversation, "end": true});
+    test.client.ok(kind::INTERRUPT, end.clone());
+    test.client.until(&mut test.log, your_move);
+    assert_eq!(of_type(&test.log, "turn.completed")[0]["status"], "interrupted");
+    let sent = of_type(&test.log, "message.user");
+    let behind = sent.iter().find(|event| event["text"] == "behind").unwrap();
+    let behind = behind["message"].as_str().unwrap();
+    assert_eq!(went_through(&test.log, behind), ["undelivered"]);
+    // Nothing of it was sent on, and what the agent says after it was ended counts for nothing.
+    assert_eq!(test.heard(heard.len() + 1), heard);
+    // Closed again, by another device.
+    test.client.ok(kind::INTERRUPT, end);
+
+    test.client.send(&test.conversation, "again");
+    assert_eq!(test.heard(heard.len() + 1).last().unwrap(), "send again");
+    test.end_turn(2);
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_ends_what_runs_in_the_background() {
+    let mut test = left_running(|_| {});
+    test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles == ["suite"])
+    });
+    let end = json!({"conversation": test.conversation, "end": true});
+    test.client.ok(kind::INTERRUPT, end);
+    test.client.until(&mut test.log, |event| {
+        in_background(event).is_some_and(|titles| titles.is_empty()) && your_move(event)
+    });
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
 fn work_in_the_background_shows_and_keeps_its_agent_until_it_ends() {
     let mut test = left_running(|config| config.idle_timeout = Duration::from_millis(100));
     thread::sleep(Duration::from_millis(400));
@@ -4648,6 +4686,21 @@ fn stop_while_waiting_to_resume_cancels_it() {
     let log = cut.read();
     assert_eq!(went_through(&log, &queued), ["undelivered"]);
     assert!(gave_up(&log).is_empty());
+    assert_eq!(cut.row(), Default::default());
+    cut.frail.heard_only(1);
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: conversations")]
+fn closing_while_waiting_to_resume_cancels_it() {
+    let mut cut = Cut::new(NEVER);
+    let queued = cut.send("behind");
+    cut.die();
+    cut.resuming();
+    let end = json!({"conversation": cut.conversation, "end": true});
+    cut.client.ok(kind::INTERRUPT, end);
+    cut.client.until(&mut cut.log, your_move);
+    assert_eq!(went_through(&cut.read(), &queued), ["undelivered"]);
     assert_eq!(cut.row(), Default::default());
     cut.frail.heard_only(1);
 }

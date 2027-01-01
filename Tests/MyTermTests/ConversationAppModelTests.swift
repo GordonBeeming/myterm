@@ -26,12 +26,14 @@ class ConversationAppModelTestCase: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    func makeModel(isActive: Bool = false) throws -> AppModel {
+    func makeModel(isActive: Bool = false,
+                   confirmsClose: @escaping @MainActor (ActiveProcessClosePrompt) -> Bool = { _ in true }) throws -> AppModel {
         try AppModel(
             channel: .development,
             applicationSupportDirectory: directory,
             terminalEngine: nil,
             startsTerminalProcesses: false,
+            confirmClosingActiveProcesses: confirmsClose,
             externalWebOpener: { _, _, _ in true },
             conversationServer: server,
             isApplicationActive: { isActive }
@@ -59,6 +61,22 @@ final class ConversationAppModelTests: ConversationAppModelTestCase {
         model.createWorkspace()
         XCTAssertEqual(model.store.selectedWorkspace.allTabs.map { $0.browserSession != nil }, [true])
         XCTAssertNil(model.errorDescription)
+    }
+
+    func testTheClosingWarningSaysWhatStopsAndWhatIsKept() {
+        func detail(_ running: [String], _ unverified: [String] = [], processes: [String] = []) -> String {
+            ActiveProcessClosePrompt(title: "Close?", confirmButtonTitle: "Close", processNames: processes,
+                                     conversationTitles: running, unverifiedConversationTitles: unverified).detail
+        }
+        XCTAssertEqual(detail(["Fix it"]), """
+        This conversation is still working: “Fix it”. Closing stops the agent, anything queued and anything running in the background.
+
+        You can open a closed conversation again and carry on.
+        """)
+        XCTAssertTrue(detail(["A", "B"]).hasPrefix("These conversations are still working: “A”, “B”. Closing stops the agents,"))
+        XCTAssertTrue(detail([], ["C"]).hasPrefix("MyTerm can't tell whether “C” is still working."))
+        XCTAssertEqual(detail([], processes: ["vim", "vim", "make"]),
+                       "The following processes are still running: make, vim (2). Closing will terminate them.")
     }
 
     func testAStoredConversationChoiceOpensATerminalWhileTurnedOff() throws {

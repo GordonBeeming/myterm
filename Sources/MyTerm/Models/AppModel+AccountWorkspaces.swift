@@ -147,7 +147,10 @@ extension AppModel {
     /// Closing a tab of another server ends its shell there, as closing one of this Mac's does.
     func closeRemoteTab(_ tab: Tab) {
         remotePanes.release(tab.id)
-        if let conversation = tab.conversationSession { releaseConversationPane(conversation.paneID) }
+        if let conversation = tab.conversationSession {
+            endConversation(ofClosed: tab)
+            releaseConversationPane(conversation.paneID)
+        }
         guard tab.terminalSession != nil, let serverID = tab.serverID,
               let session = tab.serverSessionID.flatMap({ UUID(uuidString: $0) }) else { return }
         Task { [weak self] in

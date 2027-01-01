@@ -221,6 +221,15 @@ final class ConversationCoordinator {
         Task { await session.close(id) }
     }
 
+    /// Stops everything the conversation runs on its server.
+    func end(_ conversationID: String) async throws {
+        let session = start()
+        if case .ready = session.connection {} else if await !waitForHost() {
+            throw ConversationSessionError.notConnected
+        }
+        try await session.end(conversationID)
+    }
+
     func summary(for conversationID: String) -> ConversationSummary? {
         session?.conversations.first { $0.id == conversationID }
     }

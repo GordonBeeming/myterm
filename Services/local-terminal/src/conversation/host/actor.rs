@@ -99,6 +99,10 @@ pub enum Command {
     Archive {
         reply: Reply,
     },
+    /// Stops everything of the conversation, which stays as it is for the next message.
+    End {
+        reply: Reply,
+    },
     /// Asks the running agent what can be typed at it.
     Catalogue {
         refresh: bool,
@@ -134,6 +138,7 @@ impl Command {
             | Self::Interrupt { reply, .. }
             | Self::Set { reply, .. }
             | Self::Archive { reply }
+            | Self::End { reply }
             | Self::Release { reply, .. } => reply,
             // Dropping the sender of a catalogue says that there is none.
             Self::Catalogue { .. }
@@ -905,6 +910,10 @@ impl Running {
             Command::Archive { reply } => {
                 let result = self.archive();
                 reply(result);
+            }
+            Command::End { reply } => {
+                let result = self.end();
+                reply(result.map(|()| json!({})));
             }
             Command::Agent { generation, event } => {
                 if generation == self.generation {
@@ -1751,14 +1760,7 @@ impl Running {
             }
         }
         // Nothing is archived while its agent may still be working.
-        let stopped = self.stop_agent();
-        if self.turn.is_some() || self.awaiting_turn {
-            self.finish_turn(TurnStatus::Interrupted);
-        }
-        if stopped.is_err() {
-            self.update_state();
-            stopped?;
-        }
+        self.stop_work()?;
         let mut record = self.record.clone();
         record.summary.archived = true;
         record.summary.updated_at = util::now_iso();
@@ -1767,18 +1769,55 @@ impl Running {
         self.resume = Resume::default();
         self.given_up = false;
         self.review = false;
+        self.forget_queue();
+        self.update_state();
+        Ok(json!({}))
+    }
+
+    /// Nothing is sent from the queue any more, nor put back on it.
+    fn forget_queue(&mut self) {
         self.waiting_for_room = false;
         self.may_queue = false;
         self.steer_through = None;
         for owed in &mut self.owed {
-            // It is not going back to a queue that nothing will be sent from.
             if let Owed::Delivery(_, delivery @ Delivery::Queued) = owed {
                 *delivery = Delivery::Undelivered;
             }
         }
         self.retry_at = None;
+    }
+
+    /// Ends the agent and the turn it was in.
+    fn stop_work(&mut self) -> Result<(), Failure> {
+        let stopped = self.stop_agent();
+        if self.turn.is_some() || self.awaiting_turn {
+            self.finish_turn(TurnStatus::Interrupted);
+        }
+        if stopped.is_err() {
+            self.update_state();
+        }
+        stopped
+    }
+
+    /// The person closed the conversation. Its turn, queue, background work and any resume that was
+    /// due all end, so that nothing of it runs until they write to it again.
+    fn end(&mut self) -> Result<(), Failure> {
+        if self.record.summary.archived {
+            return Ok(());
+        }
+        // Before the agent is told, so that a crash from here on does not start it again.
+        let id = self.id().to_owned();
+        lock(&self.host.core).atomically(|core| {
+            core.undeliver_queued(&id)?;
+            core.store.save_resume(&id, &Resume { stopped: true, ..Resume::default() })
+        })?;
+        self.resume = Resume { stopped: true, ..Resume::default() };
+        self.resume_held = false;
+        self.forget_queue();
+        self.stop_work()?;
+        self.set_resume(Resume::default());
         self.update_state();
-        Ok(json!({}))
+        Ok(())
     }
 
     /// Goes out with the state, which the caller updates.

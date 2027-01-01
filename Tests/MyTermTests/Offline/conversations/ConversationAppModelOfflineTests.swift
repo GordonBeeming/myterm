@@ -132,6 +132,82 @@ final class ConversationAppModelOfflineTests: ConversationAppModelTestCase {
         XCTAssertEqual(kinds.filter { $0 == ConversationRequestKind.send.rawValue }.count, 1)
     }
 
+    private func ended(_ transport: ScriptedConversationTransport) async throws -> [String] {
+        try await transport.received.filter { $0.kind == ConversationRequestKind.interrupt.rawValue }
+            .map { try JSONDecoder().decode(ConversationRequest.Interrupt.self, from: $0.payload) }
+            .filter { $0.end == true }.map(\.conversation)
+    }
+
+    func testClosingAWorkingConversationAsksFirstAndThenEndsIt() async throws {
+        let transport = try fixtureTransport()
+        server.next = transport
+        var prompts: [ActiveProcessClosePrompt] = []
+        var agrees = false
+        let model = try makeModel { prompts.append($0); return agrees }
+        await model.setUsesConversations(true)
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+        model.openExistingConversation(summary)
+        let tab = try XCTUnwrap(conversationTabs(model).first)
+        let workspace = model.store.selectedWorkspace
+        let viewModel = model.conversationViewModel(for: try XCTUnwrap(tab.conversationSession), workspaceID: workspace.id)
+        await viewModel.activate()
+        try await waitUntil { viewModel.isLive }
+        func close() { model.closeTab(tab.id) }
+
+        try await transport.append(.stateChanged(ConversationState(kind: .working)))
+        try await waitUntil { session.isRunning(summary.id) == true }
+        close()
+        XCTAssertEqual(prompts.map(\.conversationTitles.count), [1])
+        XCTAssertEqual(conversationTabs(model).count, 1, "kept, as the person said no")
+        var stopped = try await ended(transport)
+        XCTAssertEqual(stopped, [])
+
+        // Work left behind by a finished turn is stopped by closing too, so it asks as well.
+        try await transport.append(.stateChanged(ConversationState(
+            kind: .waiting, waitingFor: .message,
+            background: [ConversationBackgroundTask(id: "1", kind: .command, title: "suite")])))
+        try await waitUntil { session.timelines[summary.id]?.state.background.isEmpty == false }
+        agrees = true
+        close()
+        XCTAssertEqual(prompts.count, 2)
+        XCTAssertTrue(conversationTabs(model).isEmpty)
+        for _ in 0..<250 where stopped.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+            stopped = try await ended(transport)
+        }
+        XCTAssertEqual(stopped, [summary.id])
+        XCTAssertNil(model.errorDescription)
+    }
+
+    func testClosingAnIdleConversationEndsItWithoutAskingOnceNoTabShowsIt() async throws {
+        let transport = try fixtureTransport()
+        server.next = transport
+        var prompts = 0
+        let model = try makeModel { _ in prompts += 1; return true }
+        await model.setUsesConversations(true)
+        try await transport.append(.stateChanged(.idle))
+        let session = try XCTUnwrap(model.conversations.session)
+        let summary = try await XCTUnwrapAsync(try await session.list().first)
+        let workspace = model.store.selectedWorkspace
+        let group = workspace.focusedTabGroupID
+        let pane = { ConversationPaneSession(conversationID: summary.id, baseFolder: "/tmp") }
+        let first = try model.store.addTab(to: workspace.id, tabGroupID: group, content: .conversation(pane()))
+        let second = try model.store.addTab(to: workspace.id, tabGroupID: group, content: .conversation(pane()))
+
+        model.closeTab(first.id)
+        try await Task.sleep(for: .milliseconds(200))
+        var stopped = try await ended(transport)
+        XCTAssertEqual(stopped, [], "another tab still shows it")
+        model.closeTab(second.id)
+        for _ in 0..<250 where stopped.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+            stopped = try await ended(transport)
+        }
+        XCTAssertEqual(stopped, [summary.id])
+        XCTAssertEqual(prompts, 0)
+    }
+
     func testTurningTheSettingOffKeepsTheServersConversationHost() async throws {
         server.next = try fixtureTransport()
         let model = try makeModel()

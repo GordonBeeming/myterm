@@ -248,6 +248,27 @@ final class ConversationSessionOfflineTests: XCTestCase {
         XCTAssertEqual(sends.count, 1)
     }
 
+    func testEndingAsksAnEarlierServerToStopTheBackgroundWorkToo() async throws {
+        func asked(_ features: [String]) async throws -> [[Bool?]] {
+            let transport = try ScriptedConversationTransport(jsonl: ConversationFixture.data())
+            await transport.setFeatures(features)
+            let session = ConversationSession(transport: transport, client: .init(name: "Tester", kind: .test))
+            session.start()
+            addTeardownBlock { @MainActor in session.stop() }
+            try await wait { if case .ready = session.connection { true } else { false } }
+            try await session.end("conv-1")
+            return try await transport.requests(of: .interrupt)
+                .map { try JSONDecoder().decode(ConversationRequest.Interrupt.self, from: $0.payload) }
+                .map { [$0.end, $0.background] }
+        }
+        let current = try await asked([ConversationFeature.end, ConversationFeature.stopBackground])
+        XCTAssertEqual(current, [[true, nil]])
+        let earlier = try await asked([ConversationFeature.stopBackground])
+        XCTAssertEqual(earlier, [[true, nil], [nil, true]])
+        let first = try await asked([])
+        XCTAssertEqual(first, [[true, nil]])
+    }
+
     func testAnInternalErrorFromAHealthyHostResetsNothing() async throws {
         let (session, transport) = try await start(pageSize: 256)
         session.open("conv-1")

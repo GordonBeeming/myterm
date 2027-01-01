@@ -87,7 +87,7 @@ extension View {
             Button("Close anyway", role: .destructive) { confirm() }
             Button("Cancel", role: .cancel) {}
         } message: { names in
-            Text("These may still be running: \(names.joined(separator: ", ")).")
+            Text("These may still be running: \(names.joined(separator: ", ")). Closing stops them.")
         }
     }
 }

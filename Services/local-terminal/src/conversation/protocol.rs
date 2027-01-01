@@ -164,6 +164,10 @@ pub struct Interrupt {
     /// for a turn that has just ended does not end that work.
     #[serde(default)]
     pub background: bool,
+    /// Ends the agent and all it runs, because the person closed the conversation. Their next
+    /// message starts it again. A server that does not know this only interrupts the turn.
+    #[serde(default)]
+    pub end: bool,
 }
 
 #[derive(Debug, Deserialize)]

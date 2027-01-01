@@ -543,6 +543,7 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
         answer["features"],
         json!([
             "catalogue",
+            "end",
             "images",
             "move",
             "promptGroups",
@@ -555,6 +556,7 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
         answer["routeFeatures"],
         json!([
             "catalogue",
+            "end",
             "images",
             "move",
             "promptGroups",
