@@ -88,14 +88,26 @@ public final class BrowserSessionController: NSObject, ObservableObject {
     /// Answers `true` when the host opened a tab for the URL. A `false` leaves the click to its
     /// ordinary navigation, so links a tab cannot own (mail links, untrusted files) still work.
     public var onNewTabRequest: ((URL) -> Bool)?
+    private var refusedCertificateHost: String?
     public var allowsLocalFileJavaScript: Bool {
         didSet {
             guard allowsLocalFileJavaScript != oldValue,
-                  webView.url?.isFileURL == true else { return }
+                  currentAddress?.isFileURL == true else { return }
             reload()
         }
     }
+    /// Set before the first load, for a tab of another server.
+    public var addressing: (any BrowserAddressing)?
+    /// What was last asked for, which is where a reload goes while nothing has loaded.
+    private var requested: URL?
+    private var loadTask: Task<Void, Never>?
     private var observations = [NSKeyValueObservation]()
+
+    /// The address of the page as a person knows it.
+    public var currentAddress: URL? {
+        guard let url = webView.url else { return nil }
+        return addressing?.shown(url) ?? url
+    }
 
     public convenience override init() {
         self.init(configuration: WKWebViewConfiguration())
@@ -178,6 +190,13 @@ public final class BrowserSessionController: NSObject, ObservableObject {
     }
 
     public func load(url: URL) throws {
+        if let addressing {
+            guard ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "") else {
+                throw BrowserURLNormalizationError.invalidAddress(url.absoluteString)
+            }
+            load(url, through: addressing)
+            return
+        }
         switch url.scheme?.lowercased() {
         case "http", "https":
             state.errorDescription = nil
@@ -198,6 +217,28 @@ public final class BrowserSessionController: NSObject, ObservableObject {
         }
     }
 
+    private func load(_ url: URL, through addressing: any BrowserAddressing) {
+        loadTask?.cancel()
+        requested = url
+        state.url = url
+        state.errorDescription = nil
+        state.isLoading = true
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let target = try await addressing.loadable(url, from: nil, inFrame: false)
+                try await addressing.prepare(webView)
+                try Task.checkCancellation()
+                webView.load(URLRequest(url: target))
+            } catch is CancellationError {
+                return
+            } catch {
+                state.errorDescription = error.localizedDescription
+                state.isLoading = false
+            }
+        }
+    }
+
     public func goBack() {
         guard webView.canGoBack else { return }
         lastAction = .back
@@ -212,6 +253,11 @@ public final class BrowserSessionController: NSObject, ObservableObject {
 
     public func reload() {
         lastAction = .reload
+        if let addressing, let address = currentAddress ?? requested,
+           webView.url == nil || state.errorDescription != nil {
+            load(address, through: addressing)
+            return
+        }
         webView.reload()
     }
 
@@ -222,6 +268,7 @@ public final class BrowserSessionController: NSObject, ObservableObject {
 
     public func stopLoading() {
         lastAction = .stop
+        loadTask?.cancel()
         webView.stopLoading()
     }
 
@@ -371,7 +418,7 @@ public final class BrowserSessionController: NSObject, ObservableObject {
     ) {
         Self.configureNavigationPreferences(
             preferences,
-            for: url,
+            for: url.map { addressing?.shown($0) ?? $0 },
             allowsLocalFileJavaScript: allowsLocalFileJavaScript
         )
         // A middle or command click on a link already targeting a frame would replace this pane, so the
@@ -386,7 +433,7 @@ public final class BrowserSessionController: NSObject, ObservableObject {
            ),
            let url,
            let onNewTabRequest,
-           onNewTabRequest(url) {
+           onNewTabRequest(addressing?.shown(url) ?? url) {
             decisionHandler(.cancel, preferences)
             return
         }
@@ -406,14 +453,39 @@ public final class BrowserSessionController: NSObject, ObservableObject {
            ),
            let url = request.url,
            let onNewTabRequest,
-           onNewTabRequest(url) {
+           onNewTabRequest(addressing?.shown(url) ?? url) {
             return
         }
         webView.load(request)
     }
 
+    /// Whether a navigation was taken over because WebKit must not make it as it stands: it would
+    /// reach this Mac's own network rather than the server's.
+    private func redirects(_ action: WKNavigationAction, through addressing: any BrowserAddressing) async -> Bool {
+        guard let url = action.request.url, url.absoluteString != "about:blank" else { return false }
+        // A page may hold frames of other sites, and those do not ask in its name.
+        let inFrame = action.targetFrame?.isMainFrame == false
+        let page = inFrame ? action.sourceFrame.request.url.map(addressing.shown) : currentAddress
+        do {
+            let target = try await addressing.loadable(url, from: page, inFrame: inFrame)
+            guard target != url else { return false }
+            // A frame or a form cannot be sent again under another name without changing what it does.
+            if inFrame { return true }
+            if action.request.httpMethod?.uppercased() != "GET" {
+                state.errorDescription = "A form cannot be sent to this address. Use an address relative to the page."
+                return true
+            }
+            webView.load(URLRequest(url: target))
+        } catch {
+            // The page around the frame is fine, and is what the tab is about.
+            if !inFrame { state.errorDescription = error.localizedDescription }
+        }
+        return true
+    }
+
     private func refreshState() {
-        state.url = webView.url
+        // While the way to another server is coming up, the address asked for stands.
+        state.url = currentAddress ?? (addressing == nil ? nil : requested)
         state.title = webView.title
         state.canGoBack = webView.canGoBack
         state.canGoForward = webView.canGoForward
@@ -427,7 +499,17 @@ public final class BrowserSessionController: NSObject, ObservableObject {
             refreshState()
             return
         }
-        state.errorDescription = error.localizedDescription
+        // A certificate refused above only reaches here as a cancelled load. It is said as WebKit
+        // says it for a tab that loads this host directly.
+        if let host = refusedCertificateHost, (error as NSError).domain == NSURLErrorDomain,
+           (error as NSError).code == NSURLErrorCancelled {
+            state.errorDescription = "The certificate for this server is invalid. You might be connecting "
+                + "to a server that is pretending to be “\(host)” which could put your confidential "
+                + "information at risk."
+        } else {
+            state.errorDescription = error.localizedDescription
+        }
+        refusedCertificateHost = nil
         state.isLoading = false
     }
 }
@@ -464,18 +546,55 @@ extension BrowserSessionController: WKNavigationDelegate {
             WKWebpagePreferences
         ) -> Void
     ) {
-        decideNavigationPolicy(
-            for: navigationAction.request.url,
-            navigationType: navigationAction.navigationType,
-            buttonNumber: navigationAction.buttonNumber,
-            modifierFlags: navigationAction.modifierFlags,
-            isTargetingAFrame: navigationAction.targetFrame != nil,
-            preferences: preferences,
-            decisionHandler: decisionHandler
-        )
+        let decide = { [self] in
+            decideNavigationPolicy(
+                for: navigationAction.request.url,
+                navigationType: navigationAction.navigationType,
+                buttonNumber: navigationAction.buttonNumber,
+                modifierFlags: navigationAction.modifierFlags,
+                isTargetingAFrame: navigationAction.targetFrame != nil,
+                preferences: preferences,
+                decisionHandler: decisionHandler
+            )
+        }
+        guard let addressing else {
+            decide()
+            return
+        }
+        Task {
+            if await redirects(navigationAction, through: addressing) {
+                decisionHandler(.cancel, preferences)
+            } else {
+                decide()
+            }
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = space.serverTrust,
+              let host = addressing?.certificateHost(for: space.host) else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        // The certificate is checked in full, for the host the server really connected to.
+        let status = SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, host as CFString))
+        var failure: CFError?
+        guard status == errSecSuccess, SecTrustEvaluateWithError(trust, &failure) else {
+            refusedCertificateHost = host
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        refusedCertificateHost = nil
         state.errorDescription = nil
         refreshState()
     }

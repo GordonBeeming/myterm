@@ -312,6 +312,18 @@ final class MyTermBrowserRoutingTests: XCTestCase {
         )
     }
 
+    func testAPaneSaysOnlyThatAgentsAreNotToBeBroughtBack() {
+        let launcher = URL(fileURLWithPath: "/Applications/MyTerm.app/Contents/Resources/myterm-browser")
+        func value(_ resumes: Bool, inherited: [String: String] = [:]) -> String? {
+            MyTermBrowserLauncher.environment(
+                executableURL: launcher, baseEnvironment: inherited, resumesAgents: resumes
+            )["MYTERM_RESUME_AGENTS"]
+        }
+        XCTAssertEqual(value(false), "off")
+        XCTAssertNil(value(true))
+        XCTAssertEqual(value(true, inherited: ["MYTERM_RESUME_AGENTS": "off"]), "")
+    }
+
     func testEnvironmentReturnsEmptyWhenTheExecutableIsMissing() {
         XCTAssertEqual(
             MyTermBrowserLauncher.environment(executableURL: nil, baseEnvironment: [:]),

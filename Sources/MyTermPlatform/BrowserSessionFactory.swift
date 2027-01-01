@@ -1,8 +1,17 @@
 import MyTermCore
+import WebKit
 
 @MainActor
 public protocol BrowserSessionFactory {
     func makeSession(profile: BrowserDataProfile) -> BrowserSessionController
+    /// A session with its own data store and handlers, for a tab of another server.
+    func makeSession(configuration: WKWebViewConfiguration) -> BrowserSessionController
+}
+
+extension BrowserSessionFactory {
+    public func makeSession(configuration: WKWebViewConfiguration) -> BrowserSessionController {
+        BrowserSessionController(configuration: configuration)
+    }
 }
 
 public struct WebKitBrowserSessionFactory: BrowserSessionFactory, Sendable {
@@ -17,5 +26,9 @@ public struct WebKitBrowserSessionFactory: BrowserSessionFactory, Sendable {
 
     public func makeSession(profile: BrowserDataProfile) -> BrowserSessionController {
         BrowserSessionController(profile: profile, reservedChords: reservedChords)
+    }
+
+    public func makeSession(configuration: WKWebViewConfiguration) -> BrowserSessionController {
+        BrowserSessionController(configuration: configuration, reservedChords: reservedChords)
     }
 }

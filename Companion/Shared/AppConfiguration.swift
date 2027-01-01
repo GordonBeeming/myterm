@@ -84,27 +84,21 @@ enum UITestConfiguration {
         #endif
     }
 
-    /// Seeds two paired Macs so the machine list can be driven without a relay.
-    static var showsMachineFixture: Bool {
+    /// Signs in to a made-up account with two servers, so the workspaces can be driven offline.
+    static var showsAccountFixture: Bool {
         #if DEBUG
-        ProcessInfo.processInfo.arguments.contains("-MyTermUITestMachineFixture")
+        isIsolated && ProcessInfo.processInfo.arguments.contains("-MyTermUITestAccountFixture")
         #else
         false
         #endif
     }
 
-    static var showsWorkspaceSidebarFixture: Bool {
+    /// Opens the sign-in screen as a device upgraded from the version that paired with a Mac.
+    static var showsUpgradeFixture: Bool {
         #if DEBUG
-        isIsolated && showsMachineFixture
-            && ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceSidebarFixture")
+        isIsolated && ProcessInfo.processInfo.arguments.contains("-MyTermUITestUpgradeFixture")
         #else
         false
         #endif
     }
-}
-
-extension Notification.Name {
-    static let myTermAPNSToken = Notification.Name("MyTermAPNSToken")
-    static let myTermAPNSOwnershipChallenge = Notification.Name("MyTermAPNSOwnershipChallenge")
-    static let myTermNotificationRoute = Notification.Name("MyTermNotificationRoute")
 }

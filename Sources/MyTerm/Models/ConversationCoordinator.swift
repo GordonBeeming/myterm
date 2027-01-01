@@ -24,6 +24,9 @@ final class ConversationCoordinator {
 
     @ObservationIgnored let server: (any ConversationServer)?
     @ObservationIgnored let memory: ConversationMemoryStore
+    /// Set for a server reached through the account, which has no files or process here.
+    @ObservationIgnored private let remote: (@MainActor () -> RemoteConversationLink?)?
+    @ObservationIgnored private var closeRemote: (@Sendable () -> Void)?
     @ObservationIgnored var connectTimeout: Duration = .seconds(10)
     /// How long a Companion's attach waits for the host to describe a conversation.
     @ObservationIgnored var lookupTimeout: Duration = .seconds(10)
@@ -31,8 +34,10 @@ final class ConversationCoordinator {
     @ObservationIgnored private var fixtureTransport: (any ConversationTransport)?
     @ObservationIgnored private var models: [PaneID: ConversationViewModel] = [:]
 
-    init(server: (any ConversationServer)?, memory: ConversationMemoryStore) {
+    init(server: (any ConversationServer)?, memory: ConversationMemoryStore,
+         remote: (@MainActor () -> RemoteConversationLink?)? = nil) {
         self.server = server
+        self.remote = remote
         self.memory = memory
         let read = memory.readConversations()
         readConversations = read
@@ -91,7 +96,7 @@ final class ConversationCoordinator {
     }
 
     var usesFixture: Bool { fixtureTransport != nil }
-    var isAvailable: Bool { server != nil || fixtureTransport != nil }
+    var isAvailable: Bool { server != nil || remote != nil || fixtureTransport != nil }
 
     /// Stands a transport in for the server, for screenshots and tests.
     func use(_ transport: any ConversationTransport) {
@@ -102,11 +107,13 @@ final class ConversationCoordinator {
     @discardableResult
     func start() -> ConversationSession {
         if let session { return session }
-        let transport: any ConversationTransport = fixtureTransport ?? server?.makeTransport()
+        let link = fixtureTransport == nil ? remote?() : nil
+        closeRemote = link?.close
+        let transport: any ConversationTransport = fixtureTransport ?? link?.transport ?? server?.makeTransport()
             ?? UnavailableConversationTransport()
         let session = ConversationSession(
             transport: transport,
-            client: ConversationClientInfo(name: Host.current().localizedName ?? "Mac", kind: .mac))
+            client: ConversationClientInfo(name: DeviceName.current ?? "Mac", kind: .mac))
         self.transport = transport
         self.session = session
         session.start()
@@ -139,6 +146,8 @@ final class ConversationCoordinator {
         for model in models.values { model.shutDown() }
         session?.stop()
         (transport as? ConversationSocketTransport)?.close()
+        closeRemote?()
+        closeRemote = nil
         session = nil
         transport = nil
         models = [:]

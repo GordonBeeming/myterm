@@ -454,6 +454,24 @@ struct SettingsView: View {
 
             workspacesCard
 
+            if scope == .global, let loginStart = model.serverLoginStart {
+                SettingsCard("Server") {
+                    Toggle("Start the MyTerm server at login", isOn: Binding(
+                        get: { loginStart.isEnabled },
+                        set: { loginStart.set($0) }
+                    ))
+                    .toggleStyle(SettingsSwitchToggleStyle())
+
+                    Text("Your phone and other Macs can reach this Mac after a restart without MyTerm being open. Running terminals are not affected by changing this.")
+                        .font(Theme.Font.ui(12))
+                        .foregroundStyle(Theme.textSecondary)
+
+                    if let error = loginStart.errorDescription {
+                        Text(error).font(Theme.Font.ui(12)).foregroundStyle(Theme.danger)
+                    }
+                }
+            }
+
             if scope == .global {
                 SettingsCard("Updates") {
                     LabeledContent("Release channel") {
@@ -1198,18 +1216,6 @@ struct SettingsView: View {
                     }
                     .labelsHidden()
                     .frame(width: 220)
-                }
-
-                ScopedSettingRow(
-                    model: model,
-                    scope: scope,
-                    title: "Share sign-ins with companion",
-                    caption: "Paired devices can use signed-in accounts in this browser data scope. Turn off to keep sign-ins separate.",
-                    global: \TerminalPreferences.sharesBrowserSignInsWithCompanion,
-                    override: \TerminalPreferencesOverrides.sharesBrowserSignInsWithCompanion
-                ) { value in
-                    Toggle("Share sign-ins with companion", isOn: value)
-                        .labelsHidden()
                 }
             }
 

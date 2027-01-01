@@ -22,9 +22,7 @@ struct CompanionBrowserCapture: Identifiable {
         self.notes = notes
     }
 
-    func appending(instructions: String, to existing: String,
-                   capturedConnection: SavedConnectionID, currentConnection: SavedConnectionID?) throws -> String {
-        guard capturedConnection == currentConnection else { throw BrowserContextHandoffError.hostChanged }
+    func appending(instructions: String, to existing: String) throws -> String {
         let addition = context(instructions: instructions)
         let combined = existing.isEmpty ? addition : existing + "\n\n" + addition
         guard combined.utf8.count <= TerminalComposerDraft.maximumUTF8Bytes else {
@@ -42,10 +40,9 @@ struct CompanionBrowserCapture: Identifiable {
 }
 
 enum BrowserContextHandoffError: LocalizedError {
-    case hostChanged, tooLong
+    case tooLong
     var errorDescription: String? {
         switch self {
-        case .hostChanged: "The selected Mac changed. Open the original Mac before adding this capture."
         case .tooLong: "The combined draft is too long. Shorten the instruction or existing draft."
         }
     }
@@ -66,16 +63,15 @@ struct BrowserContextHandoffView: View {
         guard let workspace = scene.projection?.workspaces.first(where: { $0.id.rawValue == browser.workspaceID }) else { return [] }
         return workspace.groups.flatMap { group in
             group.tabs.compactMap { tab in
-                guard let session = tab.terminalSessionID else { return nil }
-                return TerminalRoute(connectionID: browser.connectionID, workspaceID: browser.workspaceID,
-                    groupID: group.id.rawValue, tabID: tab.id.rawValue, sessionID: session.rawValue, title: tab.title)
+                scene.terminalRoute(for: tab, groupID: group.id, workspaceID: workspace.id)
             }
         }
     }
     private var destination: TerminalRoute? { destinations.first { $0.tabID == destinationID } }
     private var canPaste: Bool {
         guard let destination, let surface = scene.terminalStates[destination.id] else { return false }
-        return surface.ownsControl && !surface.isAwaitingCheckpoint && scene.connectionPhase == .online
+        return surface.ownsControl && !surface.isAwaitingCheckpoint
+            && scene.serverProblem(destination.serverID) == nil
     }
 
     var body: some View {
@@ -100,7 +96,7 @@ struct BrowserContextHandoffView: View {
                     }
                     if destinations.isEmpty { Text("Open a terminal in this workspace first.").foregroundStyle(.secondary) }
                     Button("Append context to Compose") { appendContext() }
-                        .disabled(destination == nil || isPasting)
+                        .disabled(destination == nil)
                     Text("Adds URL, selected text and your instruction to the existing draft for review. Nothing is sent.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -111,10 +107,10 @@ struct BrowserContextHandoffView: View {
                             Task { await pasteScreenshot(screenshot) }
                         }
                         .disabled(!canPaste || isPasting)
-                        Text("A separate action using the Mac clipboard and paste shortcut. Requires control of an open destination terminal. The agent must support pasted images; no Return is sent.")
+                        Text("Copies the screenshot to the terminal's server and types its path. Requires control of an open destination terminal; no Return is sent.")
                             .font(.caption).foregroundStyle(.secondary)
                         if !canPaste {
-                            Text("Open this terminal and acquire control before using screenshot paste.")
+                            Text("Open this terminal and take control before using screenshot paste.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -122,7 +118,7 @@ struct BrowserContextHandoffView: View {
                 if let status { Section { Text(status).font(.footnote).textSelection(.enabled) } }
             }
             .navigationTitle("Browser context")
-            .toolbar { Button("Done") { dismiss() }.disabled(isPasting) }
+            .toolbar { Button("Done") { dismiss() } }
             .onAppear { if destinationID == nil { destinationID = destinations.first?.tabID } }
         }
     }
@@ -132,8 +128,7 @@ struct BrowserContextHandoffView: View {
         let draft = scene.composerDraft(for: destination)
         guard !draft.isSending else { status = "Wait for the current insertion to finish."; return }
         do {
-            draft.text = try capture.appending(instructions: instructions, to: draft.text,
-                capturedConnection: browser.connectionID, currentConnection: scene.selectedConnectionID)
+            draft.text = try capture.appending(instructions: instructions, to: draft.text)
         } catch {
             status = error.localizedDescription
             return
@@ -148,7 +143,7 @@ struct BrowserContextHandoffView: View {
         defer { isPasting = false }
         do {
             try await scene.pasteImage(data, route: destination)
-            status = "Screenshot pasted into \(destination.title). Check the terminal to confirm the agent accepted it."
+            status = "Screenshot path typed into \(destination.title). Check the terminal to confirm the agent accepted it."
         } catch {
             status = "Screenshot paste was not confirmed. Check the terminal before trying again: \(error.localizedDescription)"
         }

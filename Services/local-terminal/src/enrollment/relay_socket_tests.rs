@@ -418,6 +418,48 @@ async fn explicit_opt_out_closes_a_pending_websocket_retry() {
         .is_err());
 }
 
+#[tokio::test]
+async fn a_closed_socket_is_dialled_again_whatever_code_closed_it() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+    for code in [4400_u16, 4403, 4409] {
+        let (state, identity) = provision();
+        let identity = Arc::new(identity);
+        let directory = state.path().to_owned();
+        let (events, _received) = mpsc::channel(8);
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = dials.clone();
+        let running = tokio::spawn(async move {
+            retry_with_dial(identity, &directory, &events, move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let (client, mut worker) = sockets().await;
+                    worker
+                        .close(Some(CloseFrame {
+                            code: CloseCode::from(code),
+                            reason: "closed".into(),
+                        }))
+                        .await
+                        .unwrap();
+                    // Held so that the client reads the close rather than a broken pipe.
+                    tokio::spawn(async move { while worker.next().await.is_some() {} });
+                    Ok(client)
+                }
+            })
+            .await
+        });
+        timeout(Duration::from_secs(5), async {
+            while dials.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no second dial after close {code}"));
+        assert!(!running.is_finished());
+        running.abort();
+    }
+}
+
 fn provision() -> (tempfile::TempDir, Identity) {
     let state = tempfile::tempdir().unwrap();
     std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

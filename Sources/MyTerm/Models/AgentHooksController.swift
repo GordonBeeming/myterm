@@ -155,7 +155,9 @@ final class AgentHooksController {
     var isInstalled: Bool { state == .installed }
 
     private var canManageHooks: Bool {
-        #if MYTERM_RUST_RELEASE_REHEARSAL
+        // Both build an app that runs beside the installed one under its own profile, and the
+        // agents' settings are one set of files in the home folder, outside any profile.
+        #if MYTERM_RUST_RELEASE_REHEARSAL || MYTERM_ISOLATED_RUST_WORKSPACES
         state = .failed("Agent hook configuration is shared with the installed app.")
         return false
         #else

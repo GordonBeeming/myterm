@@ -116,7 +116,7 @@ enum TerminalComposerError: LocalizedError {
         case .tooLong: "This draft is too long. Split it into smaller messages."
         case .controlCharacters: "The draft contains terminal control characters. Remove them before inserting it."
         case .requiresControl: "Take control of this terminal before inserting your draft."
-        case .connectionUnavailable: "Reconnect to this Mac before inserting your draft. Nothing was sent."
+        case .connectionUnavailable: "Reconnect to the server before inserting your draft. Nothing was sent."
         case .multilineRequiresBracketedPaste:
             "This terminal does not support safe multiline paste. Insert one line at a time, or enable bracketed paste in the terminal application."
         }
@@ -205,7 +205,7 @@ final class TerminalDraftStore {
 
     /// Call only after a complete snapshot from this pairing's current authenticated connection.
     /// Cached/offline projections must never be used to decide that a terminal has disappeared.
-    func pruneClosedTerminals(for connectionID: SavedConnectionID, projection: RemoteWorkspaceProjection) {
+    func pruneClosedTerminals(for connectionID: ServerConnectionID, projection: RemoteWorkspaceProjection) {
         let prefix = connectionID.storageKey + "|"
         var active: Set<String> = []
         for workspace in projection.workspaces {
@@ -231,7 +231,7 @@ final class TerminalDraftStore {
         }
     }
 
-    func forget(_ connectionID: SavedConnectionID) {
+    func forget(_ connectionID: ServerConnectionID) {
         let prefix = connectionID.storageKey + "|"
         for key in drafts.keys.filter({ $0.hasPrefix(prefix) }) {
             let draft = drafts.removeValue(forKey: key)
@@ -269,34 +269,7 @@ final class TerminalDraftStore {
     }
 }
 
-@MainActor
-extension SceneModel {
-    func updateSharedSnippet(_ snippet: TerminalSnippet?, deleting id: UUID? = nil,
-                             route: TerminalRoute) async throws {
-        guard selectedConnectionID == route.connectionID, connectionPhase == .online,
-              hasFreshProjection, projection?.terminalSnippets != nil else {
-            throw RemoteError.disconnected
-        }
-        let payload: Data
-        let operation: CommandOperation
-        if let snippet {
-            payload = try JSONEncoder().encode(snippet)
-            operation = .snippetUpsert
-        } else if let id {
-            payload = try JSONEncoder().encode(RemoteIdentifierResult(id: id))
-            operation = .snippetDelete
-        } else { return }
-        let response = try await command(operation, metadata: MessageMetadata(
-            hostID: route.hostID, workspaceID: route.workspaceID), payload: payload)
-        guard let response, let current = projection,
-              selectedConnectionID == route.connectionID else { throw RemoteError.disconnected }
-        let snippets = try JSONDecoder().decode([TerminalSnippet].self, from: response)
-        projection = RemoteWorkspaceProjection(folders: current.folders, workspaces: current.workspaces,
-                                               terminalSnippets: snippets)
-    }
-}
-
-/// A new entry keeps its identity until the Mac acknowledges it. Acknowledgement starts a new
+/// A new entry keeps its identity until the account saves it. Acknowledgement starts a new
 /// entry; an interrupted request keeps the same identity so an explicit retry is an upsert.
 struct TerminalSnippetCreationState {
     private(set) var id = UUID()

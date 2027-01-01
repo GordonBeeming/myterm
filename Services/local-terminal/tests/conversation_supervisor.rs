@@ -1,6 +1,8 @@
 //! The frontend's supervision of the conversation host, against a stand-in host.
 
-use myterm_server::conversation::supervisor::{build_line, host_command, Paths, Supervisor};
+use myterm_server::conversation::supervisor::{
+    announce, build_line, host_command, Paths, Supervisor,
+};
 use myterm_server::conversation::{serve, Config, Host};
 use std::collections::BTreeMap;
 use std::fs;
@@ -73,6 +75,20 @@ impl Fixture {
                 Ok(child)
             },
         )
+    }
+
+    /// What a host of the build that `supervise` was last given says when it starts.
+    fn announce(&self, process: u32) {
+        let build = build_line(&self.root.path().join("fake-host")).unwrap();
+        let mut line = format!("{process} ").into_bytes();
+        line.extend(build);
+        fs::write(self.paths.socket.with_extension("running"), line).unwrap();
+    }
+
+    fn aside(&self, process: u32) -> PathBuf {
+        self.root
+            .path()
+            .join(format!("conversation-host-{process}.sock"))
     }
 
     fn executable(&self, script: &str) -> PathBuf {
@@ -251,6 +267,7 @@ fn a_live_host_is_reused_and_replaced_only_after_it_ends() {
     fixture.enable();
     let mut host = earlier_host(&fixture);
     let mut supervisor = fixture.supervise("exec /bin/sleep 60");
+    fixture.announce(host.id());
     let start = Instant::now();
     for second in 0..5 {
         supervisor.tick(start + SECOND * second);
@@ -271,6 +288,7 @@ fn a_reused_host_can_leave_once_nothing_needs_it() {
     fixture.enable();
     let mut host = earlier_host(&fixture);
     let mut supervisor = fixture.supervise("exec /bin/sleep 60");
+    fixture.announce(host.id());
     let start = Instant::now();
     supervisor.tick(start);
     supervisor.tick(start + SECOND);
@@ -333,12 +351,68 @@ fn the_build_is_recorded_for_a_started_host_and_again_by_the_next_frontend() {
 
     // The next frontend is another build, and finds the host already there.
     let _listener = UnixListener::bind(&fixture.paths.socket).unwrap();
+    fixture.announce(std::process::id());
     let mut next = fixture.supervise("exec /bin/sleep 61 # another build");
     next.tick(start + SECOND * 2);
+    // That host made room, and is not told of the new build before its successor has looked at
+    // what it has.
+    assert_eq!(fixture.starts(), 2);
+    assert!(UnixStream::connect(fixture.aside(std::process::id())).is_ok());
+    assert!(!fixture.paths.socket.exists());
+    assert_eq!(recorded().unwrap(), b"");
+    drop(next);
+
+    fs::remove_file(fixture.aside(std::process::id())).unwrap();
+    let mut alone = fixture.supervise("exec /bin/sleep 62 # a third build");
+    alone.tick(start + SECOND * 3);
+    let last = recorded().unwrap();
+    assert_ne!(last, first);
+    assert_eq!(last, build_line(&program).unwrap());
+}
+
+#[test]
+fn a_host_of_another_build_makes_room_and_keeps_running() {
+    let fixture = Fixture::new();
+    fixture.enable();
+    // A release that announces nothing counts as another build.
+    let mut host = earlier_host(&fixture);
+    let usual_lock = fixture.root.path().join("conversation-host.sock.lock");
+    let aside = fixture.aside(host.id());
+    let aside_lock = fixture
+        .root
+        .path()
+        .join(format!("conversation-host-{}.sock.lock", host.id()));
+    fs::write(&usual_lock, "its lock").unwrap();
+    let mut supervisor = fixture.supervise("exec /bin/sleep 60");
+    let start = Instant::now();
+    supervisor.tick(start);
     assert_eq!(fixture.starts(), 1);
-    let second = recorded().unwrap();
-    assert_ne!(second, first);
-    assert_eq!(second, build_line(&program).unwrap());
+    assert!(host.try_wait().unwrap().is_none());
+    assert!(UnixStream::connect(&aside).is_ok());
+    assert!(!fixture.paths.socket.exists() && !usual_lock.exists());
+    assert_eq!(fs::read_to_string(&aside_lock).unwrap(), "its lock");
+    drop(supervisor);
+
+    // A frontend that died between the two renames leaves the lock under its usual name.
+    fs::rename(&aside_lock, &usual_lock).unwrap();
+    fixture.supervise("exec /bin/sleep 60").tick(start);
+    assert!(!usual_lock.exists());
+    assert_eq!(fs::read_to_string(&aside_lock).unwrap(), "its lock");
+    host.kill().unwrap();
+    host.wait().unwrap();
+}
+
+#[test]
+fn what_a_host_announces_is_what_the_supervisor_looks_for() {
+    let fixture = Fixture::new();
+    fixture.enable();
+    let mut supervisor = fixture.supervise("exec /bin/sleep 60");
+    let _listener = UnixListener::bind(&fixture.paths.socket).unwrap();
+    let build = build_line(&fixture.root.path().join("fake-host")).unwrap();
+    announce(&fixture.paths.socket, &build).unwrap();
+    supervisor.tick(Instant::now());
+    assert_eq!(fixture.starts(), 0);
+    assert!(fixture.paths.socket.exists());
 }
 
 #[test]
@@ -472,6 +546,7 @@ fn the_host_outlives_the_frontend_and_the_next_one_finds_it() {
     // The stand-in is a shell and cannot listen, so the test does that for it.
     let _listener = UnixListener::bind(&fixture.paths.socket).unwrap();
     let mut replacement = fixture.supervise("exec /bin/sleep 60");
+    fixture.announce(std::process::id());
     let start = Instant::now();
     for second in 0..5 {
         replacement.tick(start + SECOND * second);

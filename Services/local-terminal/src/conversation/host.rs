@@ -4,6 +4,7 @@
 
 mod actor;
 mod catalogue;
+pub(crate) mod older;
 mod peer;
 mod recovery;
 
@@ -21,15 +22,17 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::images;
 use super::agent::{AgentFactory, AgentInfo};
 use super::claude::ClaudeFactory;
 use super::codex::CodexFactory;
 use super::events::{Event, EventBody, Permissions, State, Summary, WaitingFor};
 use super::fanout::Hub;
 use super::open::Shims;
+use super::processes::{self, Started};
 use super::protocol::{self, kind, ErrorCode, Failure};
 use super::setup;
-use super::store::{Detail, Record, Request, Store, MAX_DETAIL, MAX_EVENT};
+use super::store::{Detail, Log, Record, Request, Store, MAX_DETAIL, MAX_EVENT};
 use super::supervisor;
 use super::util::{self, lock};
 
@@ -53,6 +56,9 @@ pub struct Config {
     /// Where the socket is. Holds the marker that keeps the host running and the app's setup
     /// script setting.
     pub socket_directory: Option<PathBuf>,
+    /// Where the server keeps the images clients send it. Only these can come with a message
+    /// from another computer.
+    pub uploads_directory: Option<PathBuf>,
     /// Wins over every file that names a setup script.
     pub setup_script: Option<PathBuf>,
     /// How often an unused host checks whether to exit.
@@ -89,7 +95,23 @@ pub struct Config {
     /// What told this program from another when it started, to notice that it has been replaced.
     pub build_line: Option<Vec<u8>>,
     pub is_frontend: Box<dyn Fn(&UnixStream) -> bool + Send + Sync>,
+    /// Checks that whoever answers for an older host is this server's own program.
+    pub authenticate_host: Box<super::link::Authenticate>,
+    /// The release this is, for newer ones to name.
+    pub version: Option<String>,
+    /// Which log it keeps. Only tests stand in for a release that has the first.
+    pub log: Log,
+    /// How often older hosts are looked at.
+    pub move_interval: Duration,
+    /// How long a conversation must have been quiet before it is taken from an older host.
+    pub move_quiet: Duration,
+    /// Ends an agent left running by a host that has gone.
+    pub end_agents: Box<EndAgents>,
+    /// Told after each step of a move, for tests that end the process there.
+    pub after_step: Option<Box<dyn Fn(&str) + Send + Sync>>,
 }
+
+type EndAgents = dyn Fn(&str, Option<Started>) -> std::io::Result<()> + Send + Sync;
 
 impl Config {
     pub fn new(state_directory: PathBuf, environment: BTreeMap<String, String>) -> Self {
@@ -97,6 +119,7 @@ impl Config {
             state_directory,
             environment,
             socket_directory: None,
+            uploads_directory: None,
             setup_script: None,
             retire_interval: Duration::from_secs(60),
             agents: vec![Arc::new(ClaudeFactory), Arc::new(CodexFactory)],
@@ -120,7 +143,30 @@ impl Config {
                 .map_err(|error| log_error!("Could not identify this server's build: {error}."))
                 .ok(),
             is_frontend: Box::new(peer::runs_this_executable),
+            authenticate_host: Box::new(|stream| {
+                peer::runs_this_executable(stream)
+                    .then_some(())
+                    .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
+            }),
+            version: None,
+            log: Log::default(),
+            move_interval: Duration::from_secs(1),
+            move_quiet: Duration::from_secs(30),
+            end_agents: Box::new(processes::end_agents),
+            after_step: None,
         }
+    }
+}
+
+impl Config {
+    /// Whether another build than this one is wanted.
+    fn is_replaced(&self) -> bool {
+        let (Some(directory), Some(own)) = (&self.socket_directory, &self.build_line) else {
+            return false;
+        };
+        // A missing, unreadable or half-written file says nothing about a new build.
+        std::fs::read(directory.join(BUILD_FILE))
+            .is_ok_and(|current| is_build_line(&current) && current != *own)
     }
 }
 
@@ -139,6 +185,10 @@ pub(crate) struct Core {
     pub background: HashSet<String>,
     /// States that were shown but that the log has yet to take, by conversation.
     unsaved: HashMap<String, State>,
+    /// The conversations that hosts of earlier releases still have.
+    pub older: HashMap<String, older::Held>,
+    /// The last event each client has had of a conversation it follows on an older host.
+    pub followed: HashMap<(u64, String), u64>,
 }
 
 enum Held {
@@ -185,7 +235,7 @@ impl Core {
             }
         }
         let logs_state = matches!(body, EventBody::StateChanged { .. });
-        let event = event(body)?;
+        let event = Event::now(body).map_err(|_| unencodable())?;
         let seq = self.store.append(conversation, &event)?;
         if logs_state {
             self.unsaved.remove(conversation);
@@ -327,7 +377,11 @@ impl Core {
 }
 
 fn event(body: EventBody) -> Result<Event, Failure> {
-    Event::new(body).map_err(|_| Failure::internal("A conversation event could not be encoded."))
+    Event::new(body).map_err(|_| unencodable())
+}
+
+fn unencodable() -> Failure {
+    Failure::internal("A conversation event could not be encoded.")
 }
 
 struct Actor {
@@ -365,6 +419,10 @@ pub struct Host {
     probes: (Mutex<Probes>, Condvar),
     pub(crate) shims: Shims,
     stopping: AtomicBool,
+    older: older::Registry,
+    /// The conversations this host has started an agent for itself. Held while an agent that an
+    /// earlier host may have left is dealt with.
+    started: Mutex<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -382,8 +440,14 @@ impl Host {
             .map_err(|error| {
                 Failure::internal(format!("Could not create the state folder: {error}."))
             })?;
-        let mut store = Store::open(&config.state_directory)?;
-        recovery::run(&mut store, &config.resume_delays)?;
+        let mut store = Store::open_log(&config.state_directory, config.log)?;
+        let found = match config.log {
+            Log::First => {
+                recovery::run(&mut store, &config.resume_delays)?;
+                older::Found::default()
+            }
+            Log::Second => older::start(&config, &mut store)?,
+        };
         let slot: Arc<Mutex<Weak<Host>>> = Arc::default();
         let report = Arc::clone(&slot);
         let shims = Shims::new(move |conversation, url| {
@@ -402,6 +466,8 @@ impl Host {
                 streaming: HashMap::new(),
                 background: HashSet::new(),
                 unsaved: HashMap::new(),
+                older: found.held,
+                followed: HashMap::new(),
             }),
             actors: Mutex::default(),
             live: Mutex::default(),
@@ -411,12 +477,105 @@ impl Host {
             probes: Default::default(),
             shims,
             stopping: AtomicBool::new(false),
+            older: older::Registry::default(),
+            started: Mutex::default(),
         });
+        host.keep_older(found.hosts);
         *lock(&slot) = Arc::downgrade(&host);
         // Asked early, so the first hello usually has the answer.
         host.probe();
         host.wake_waiting()?;
+        if host.config.log == Log::Second {
+            host.end_left_agents();
+        }
+        host.watch_older()?;
         Ok(host)
+    }
+
+    /// Makes sure that no agent from before this host still runs for a conversation: two would
+    /// work in one folder, and on one session. Then records that one is about to start.
+    pub(crate) fn expect_agent(&self, conversation: &str) -> Result<(), Failure> {
+        let mut started = lock(&self.started);
+        self.end_left_agent(conversation)?;
+        lock(&self.core).store.expect_agent(conversation, None)?;
+        started.insert(conversation.to_owned());
+        Ok(())
+    }
+
+    fn end_left_agent(&self, conversation: &str) -> Result<(), Failure> {
+        let Some(known) = lock(&self.core).store.expected_agent(conversation)? else {
+            return Ok(());
+        };
+        (self.config.end_agents)(conversation, known).map_err(|error| {
+            log_error!("Conversation {conversation}: an earlier agent may still run: {error}");
+            Failure::new(
+                ErrorCode::AgentUnavailable,
+                "An agent from before the server restarted may still be working on this \
+                 conversation, and it could not be stopped. Restart the computer if this goes on.",
+            )
+        })?;
+        lock(&self.core).store.forget_agent(conversation)
+    }
+
+    /// Ends what earlier hosts left running, also for conversations nobody opens: nobody sees
+    /// what such an agent does.
+    fn end_left_agents(self: &Arc<Self>) {
+        let host = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("conversation-left".into())
+            .spawn(move || {
+                while !host.stopping.load(Ordering::SeqCst) {
+                    match host.end_known_agents() {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(failure) => {
+                            log_error!("Could not look for earlier agents: {}", failure.message)
+                        }
+                    }
+                    let next = Instant::now() + host.config.retry_after;
+                    while Instant::now() < next && !host.stopping.load(Ordering::SeqCst) {
+                        thread::sleep(host.config.retry_after.min(Duration::from_millis(100)));
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            log_error!("Could not look for earlier agents: {error}");
+        }
+    }
+
+    /// Says whether none is left.
+    fn end_known_agents(&self) -> Result<bool, Failure> {
+        let expected = {
+            let core = lock(&self.core);
+            // Another host records an agent before the conversation it is for.
+            let alone = core.store.others(&self.config.state_directory)?.is_empty();
+            core.store.agents_expected(alone)?
+        };
+        let mut ended = true;
+        for conversation in expected {
+            self.step("leftover");
+            // Handing a conversation over waits for this too. Whoever has it next starts its own
+            // agent, which looks just like one that was left.
+            let started = lock(&self.started);
+            if !started.contains(&conversation) && self.sees_to_agent(&conversation)? {
+                ended &= self.end_left_agent(&conversation).is_ok();
+            }
+        }
+        Ok(ended)
+    }
+
+    /// Whether an agent of this conversation is still this host's to end.
+    fn sees_to_agent(&self, conversation: &str) -> Result<bool, Failure> {
+        let core = lock(&self.core);
+        let alone = core.store.others(&self.config.state_directory)?.is_empty();
+        let expected = core.store.agents_expected(alone)?;
+        Ok(expected.iter().any(|expected| expected == conversation))
+    }
+
+    /// Hands a conversation over, once nothing here is ending an agent for it.
+    pub(crate) fn give(&self, conversation: &str, to: i64) -> Result<(), Failure> {
+        let _started = lock(&self.started);
+        lock(&self.core).store.give(conversation, to)
     }
 
     /// Starts a thread for each conversation that owes its agent something. Nobody else will.
@@ -449,6 +608,8 @@ impl Host {
                 log_error!("A conversation stopped unexpectedly.");
             }
         }
+        // Last, because from here on another host may take what this one had.
+        lock(&self.core).store.leave();
     }
 
     /// Whether nothing needs this host once nobody is connected: it has not been asked to stay,
@@ -462,25 +623,26 @@ impl Host {
         {
             return false;
         }
+        let core = lock(&self.core);
         // A log that cannot be read is no reason to leave.
-        lock(&self.core)
-            .store
-            .records()
-            .is_ok_and(|records| records.iter().all(|record| record.summary.archived))
+        core.older.is_empty()
+            && core
+                .store
+                .records()
+                .is_ok_and(|records| records.iter().all(|record| record.summary.archived))
+    }
+
+    pub(crate) fn was_uploaded(&self, path: &str) -> bool {
+        self.config
+            .uploads_directory
+            .as_ref()
+            .is_some_and(|folder| images::is_upload(folder, Path::new(path)))
     }
 
     /// Whether the server's program has been replaced and nothing would be cut off by leaving
     /// for the new one. Deciding to go stops new work being accepted.
     pub(crate) fn leave_for_new_build(&self) -> bool {
-        let (Some(directory), Some(own)) = (&self.config.socket_directory, &self.config.build_line)
-        else {
-            return false;
-        };
-        // A missing, unreadable or half-written file says nothing about a new build.
-        let Ok(current) = std::fs::read(directory.join(BUILD_FILE)) else {
-            return false;
-        };
-        if !is_build_line(&current) || current == *own || !lock(&self.claims.0).is_empty() {
+        if !self.config.is_replaced() || !lock(&self.claims.0).is_empty() {
             return false;
         }
         let mut core = lock(&self.core);
@@ -723,6 +885,16 @@ impl Host {
         waiting
     }
 
+    /// Forgets a conversation that a newer host has now. Whoever still asked for it here is told.
+    pub(crate) fn let_go(&self, conversation: &str, inbox: &Receiver<Command>) {
+        // Under the lock that commands are sent under, so none is left behind.
+        let mut actors = lock(&self.actors);
+        while let Ok(command) = inbox.try_recv() {
+            command.refuse();
+        }
+        actors.remove(conversation);
+    }
+
     /// How many conversations have a thread.
     pub fn actor_count(&self) -> usize {
         lock(&self.actors).len()
@@ -794,20 +966,16 @@ impl Host {
         })
     }
 
-    /// Creates a conversation once for each request.
-    pub(crate) fn create(
-        self: &Arc<Self>,
-        request: Request,
-        create: protocol::Create,
-    ) -> Result<Value, Failure> {
-        let _claim = self.claim(&request)?;
-        if let Some(result) = lock(&self.core).store.replay(&request)? {
-            return Ok(result);
+    /// What this very request for a new conversation was already answered, here or by an older host.
+    pub(crate) fn created_before(&self, request: &Request) -> Result<Option<Value>, Failure> {
+        if let Some(result) = lock(&self.core).store.replay(request)? {
+            return Ok(Some(result));
         }
-        self.create_new(request, create)
+        self.answered_before(request)
     }
 
-    fn create_new(
+    /// Creates a conversation. The caller holds the request's claim and knows that it is new.
+    pub(crate) fn create_new(
         self: &Arc<Self>,
         request: Request,
         create: protocol::Create,
@@ -907,27 +1075,32 @@ impl Host {
 
     /// Summaries that fit one reply: conversations in use first, then the newest archived ones.
     pub(crate) fn list(&self) -> Result<Value, Failure> {
-        let mut summaries = {
+        let (mut summaries, held) = {
             let core = lock(&self.core);
             let mut summaries = core.store.summaries()?;
+            // Copied already, and still shown as the older host's until this one serves it.
+            summaries.retain(|summary| !core.older.contains_key(&summary.id));
             for summary in &mut summaries {
                 if let Some(state) = core.unsaved.get(&summary.id) {
                     summary.state = state.clone();
                 }
             }
-            summaries
+            let held: Vec<_> = core.held_summaries().collect();
+            (summaries, held)
         };
-        summaries.sort_by(|a, b| {
-            a.archived
-                .cmp(&b.archived)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
+        let mut summaries: Vec<_> = summaries
+            .drain(..)
+            .map(|summary| (summary.archived, summary.updated_at.clone(), json!(summary)))
+            .chain(held)
+            .collect();
+        summaries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         let total = summaries.len();
         let mut bytes = 0;
         let conversations: Vec<_> = summaries
             .into_iter()
+            .map(|(_, _, summary)| summary)
             .take_while(|summary| {
-                bytes += serde_json::to_vec(summary).map_or(0, |body| body.len() + 1);
+                bytes += summary.to_string().len() + 1;
                 bytes < protocol::MAX_JOINED - 4096
             })
             .collect();

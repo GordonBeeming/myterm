@@ -1,6 +1,5 @@
 //! Drives the real conversation host over its socket with the scripted agent.
 
-use base64::Engine;
 use myterm_server::conversation::agent::{
     Agent, AgentEvent, AgentFactory, AgentInfo, AgentSink, Catalogue, CatalogueEntry, EntryKind,
     Input, ItemEnd, ItemStart, Model, PromptAsk, PromptGroup, StartOptions, Steer,
@@ -14,16 +13,19 @@ use myterm_server::conversation::scripted::{ScriptedFactory, Timing};
 use myterm_server::conversation::store::Store;
 use myterm_server::conversation::{serve, Config, Host};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+mod conversation_client;
+use conversation_client::{contiguous, of_type, state, turns_completed, your_move, Client};
 
 type Started = (Option<String>, BTreeMap<String, String>);
 
@@ -152,201 +154,6 @@ impl Drop for Server {
     }
 }
 
-struct Client {
-    stream: UnixStream,
-    next: u64,
-    parts: HashMap<String, Vec<Vec<u8>>>,
-    /// Frames read while looking for something else.
-    pending: VecDeque<(u8, Value)>,
-    /// How many replies came in parts.
-    joined: usize,
-}
-
-impl Client {
-    fn connect(path: &Path) -> Self {
-        let stream = UnixStream::connect(path).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
-        Self {
-            stream,
-            next: 0,
-            parts: HashMap::new(),
-            pending: VecDeque::new(),
-            joined: 0,
-        }
-    }
-
-    fn write(&mut self, frame: u8, body: &Value) {
-        let payload = serde_json::to_vec(body).unwrap();
-        let mut bytes = vec![frame];
-        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        bytes.extend(payload);
-        self.stream.write_all(&bytes).unwrap();
-    }
-
-    fn read(&mut self) -> (u8, Value) {
-        loop {
-            let (frame, payload) = read_frame(&mut self.stream).unwrap().expect("closed");
-            let body: Value = serde_json::from_slice(&payload).unwrap();
-            if frame != kind::PART {
-                return (frame, body);
-            }
-            let key = body["key"].as_str().unwrap().to_owned();
-            let chunk = base64::engine::general_purpose::STANDARD
-                .decode(body["chunk"].as_str().unwrap())
-                .unwrap();
-            let slices = self.parts.entry(key.clone()).or_default();
-            assert_eq!(body["index"].as_u64().unwrap() as usize, slices.len());
-            slices.push(chunk);
-            if slices.len() as u64 == body["count"].as_u64().unwrap() {
-                let whole = self.parts.remove(&key).unwrap().concat();
-                assert!(whole.len() <= 1024 * 1024);
-                self.joined += 1;
-                let frame = body["kind"].as_u64().unwrap() as u8;
-                return (frame, serde_json::from_slice(&whole).unwrap());
-            }
-        }
-    }
-
-    fn post(&mut self, frame: u8, mut body: Value) -> String {
-        if body.get("id").is_none() {
-            self.next += 1;
-            body["id"] = format!("{:p}-{}", self, self.next).into();
-        }
-        let id = body["id"].as_str().unwrap().to_owned();
-        self.write(frame, &body);
-        id
-    }
-
-    fn reply(&mut self, id: &str) -> (u8, Value) {
-        let parked = self.pending.iter().position(|(_, body)| body["id"] == id);
-        if let Some(found) = parked.and_then(|at| self.pending.remove(at)) {
-            return found;
-        }
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            assert!(Instant::now() < deadline, "no reply to {id}");
-            let (frame, body) = self.read();
-            if body["id"] == id {
-                return (frame, body);
-            }
-            self.pending.push_back((frame, body));
-        }
-    }
-
-    fn request(&mut self, frame: u8, body: Value) -> (u8, Value) {
-        let id = self.post(frame, body);
-        self.reply(&id)
-    }
-
-    fn ok(&mut self, frame: u8, body: Value) -> Value {
-        let (reply, mut body) = self.request(frame, body);
-        assert_eq!(reply, kind::OK, "{body}");
-        body["result"].take()
-    }
-
-    fn error(&mut self, frame: u8, body: Value) -> (String, String) {
-        let (reply, body) = self.request(frame, body);
-        assert_eq!(reply, kind::ERROR, "{body}");
-        (
-            body["code"].as_str().unwrap().into(),
-            body["message"].as_str().unwrap().into(),
-        )
-    }
-
-    fn create(&mut self, folder: &str) -> String {
-        let result = self.ok(
-            kind::CREATE,
-            json!({"agent": "scripted", "baseFolder": folder, "folder": folder}),
-        );
-        result["summary"]["id"].as_str().unwrap().into()
-    }
-
-    fn send(&mut self, conversation: &str, text: &str) -> String {
-        self.ok(
-            kind::SEND,
-            json!({"conversation": conversation, "text": text}),
-        )["messageId"]
-            .as_str()
-            .unwrap()
-            .into()
-    }
-
-    /// Catches up and leaves the client live. Returns the whole log so far.
-    fn subscribe(&mut self, conversation: &str) -> Vec<Value> {
-        let mut log: Vec<Value> = Vec::new();
-        loop {
-            let after = log.last().map_or(0, |line| line["seq"].as_u64().unwrap());
-            let page = self.ok(
-                kind::SUBSCRIBE,
-                json!({"conversation": conversation, "after": after}),
-            );
-            let events = page["events"].as_array().unwrap();
-            assert!(events.len() <= 256);
-            log.extend(events.iter().cloned());
-            if page["live"] == true {
-                return log;
-            }
-        }
-    }
-
-    fn next_event(&mut self) -> Value {
-        loop {
-            let (frame, body) = match self.pending.pop_front() {
-                Some(frame) => frame,
-                None => self.read(),
-            };
-            if frame == kind::EVENT {
-                return body;
-            }
-        }
-    }
-
-    /// Reads pushed events, adding them to `log`, until one matches.
-    fn until(&mut self, log: &mut Vec<Value>, matches: impl Fn(&Value) -> bool) -> Value {
-        if let Some(found) = log.iter().find(|line| matches(&line["event"])) {
-            return found["event"].clone();
-        }
-        loop {
-            let line = self.next_event();
-            let event = line["event"].clone();
-            log.push(line);
-            if matches(&event) {
-                return event;
-            }
-        }
-    }
-}
-
-fn of_type<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
-    log.iter()
-        .map(|line| &line["event"])
-        .filter(|event| event["type"] == name)
-        .collect()
-}
-
-fn state(event: &Value, kind: &str, waiting_for: &str) -> bool {
-    event["type"] == "state.changed"
-        && event["state"]["kind"] == kind
-        && (waiting_for.is_empty() || event["state"]["waitingFor"] == waiting_for)
-}
-
-fn your_move(event: &Value) -> bool {
-    state(event, "waiting", "message")
-}
-
-fn turns_completed(client: &mut Client, log: &mut Vec<Value>, count: usize) {
-    while of_type(log, "turn.completed").len() < count {
-        log.push(client.next_event());
-    }
-}
-
-fn contiguous(log: &[Value]) {
-    let sequences: Vec<u64> = log.iter().filter_map(|line| line["seq"].as_u64()).collect();
-    assert_eq!(sequences, (1..=sequences.len() as u64).collect::<Vec<_>>());
-}
-
 #[test]
 fn fixture_events_survive_a_round_trip() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -465,6 +272,29 @@ fn a_full_turn_sends_headlines_and_keeps_details_back() {
     assert_eq!(sequences, [head - 3, head - 2, head - 1]);
 }
 
+/// Whoever watches later is told the same times as whoever watched it happen.
+#[test]
+fn every_logged_event_says_when_it_happened() {
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        since.as_millis() as u64
+    };
+    let server = Server::start();
+    let began = now();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    let mut log = client.subscribe(&conversation);
+    client.send(&conversation, "hello there");
+    client.until(&mut log, your_move);
+    log.retain(|line| line.get("seq").is_some());
+    let times: Vec<u64> = log.iter().map(|line| line["event"]["at"].as_u64().unwrap()).collect();
+    assert!(times.is_sorted() && times[0] >= began && times[times.len() - 1] <= now(), "{times:?}");
+
+    let later = server.client("Phone", "iphone").subscribe(&conversation);
+    let events = |log: &[Value]| log.iter().map(|line| line["event"].clone()).collect::<Vec<_>>();
+    assert_eq!(events(&later), events(&log));
+}
+
 #[test]
 fn clients_see_each_other_and_cannot_name_an_author() {
     let server = Server::start();
@@ -556,6 +386,93 @@ fn a_frontend_must_vouch_first_and_its_client_is_the_author() {
     // A second vouch cannot rename the connection.
     phone.write(kind::VOUCH, &json!({"clientId": PHONE}));
     while read_frame(&mut phone.stream).is_ok_and(|frame| frame.is_some()) {}
+}
+
+#[test]
+fn a_phone_attaches_only_what_it_uploaded_and_keeps_it_across_a_restart() {
+    let uploads = tempfile::tempdir().unwrap();
+    let folder = uploads.path().join("server-images");
+    std::fs::create_dir(&folder).unwrap();
+    let png = b"\x89PNG\r\n\x1a\n";
+    let uploaded: Vec<_> = (0..4)
+        .map(|index| {
+            let path = folder.join(format!("{index}.png"));
+            std::fs::write(&path, png).unwrap();
+            path
+        })
+        .collect();
+    let outside = uploads.path().join("outside.png");
+    std::fs::write(&outside, png).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("link.png")).unwrap();
+    std::fs::hard_link(&outside, folder.join("hard.png")).unwrap();
+    let dotted = folder.join("../outside.png");
+
+    let allowed = folder.clone();
+    let mut server = Server::with(move |config| config.uploads_directory = Some(allowed));
+    server.peers.store(1, Ordering::SeqCst);
+    let phone = |server: &Server| {
+        let mut phone = Client::connect(&server.path("s"));
+        phone.ok(
+            kind::VOUCH,
+            json!({"clientId": PHONE, "name": "iPhone", "kind": "iphone"}),
+        );
+        let hello = json!({"id": "h", "protocol": 1, "client": {"name": "x", "kind": "test"}});
+        assert_eq!(phone.request(kind::HELLO, hello).0, kind::HELLO_OK);
+        phone
+    };
+    let mut client = phone(&server);
+    let conversation = client.create(&server.project());
+    let attach = |paths: &[PathBuf], text: &str| {
+        let images: Vec<Value> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| json!({"name": format!("Image {index}"), "path": path}))
+            .collect();
+        json!({"conversation": conversation, "text": text, "images": images})
+    };
+    for refused in [&outside, &folder.join("link.png"), &folder.join("hard.png"), &dotted] {
+        // Refused even beside one that is fine.
+        let send = attach(&[uploaded[0].clone(), refused.clone()], "look");
+        let (code, message) = client.error(kind::SEND, send);
+        assert_eq!(code, "invalid", "{refused:?}");
+        assert!(message.contains("on the server itself"), "{message}");
+    }
+    let file = folder.join("abc/report.csv");
+    std::fs::create_dir(folder.join("abc")).unwrap();
+    std::fs::write(&file, b"a,b\n").unwrap();
+    let text = format!("Compare these\n[File 1] is {}", file.display());
+    // What the scripted agent says once it has opened all five.
+    let read_all = "read Image 0 8\nread Image 1 8\nread Image 2 8\nread Image 3 8\nread File 1 4";
+    let answered = |event: &Value| {
+        event["type"] == "item.completed"
+            && event["item"].is_string()
+            && event["text"].as_str().is_some_and(|text| text.contains("read "))
+    };
+    client.ok(kind::SEND, attach(&uploaded, &text));
+    let mut log = client.subscribe(&conversation);
+    let message = client.until(&mut log, |event| event["type"] == "message.user");
+    assert_eq!(message["images"].as_array().unwrap().len(), 4);
+    let answer = client.until(&mut log, answered);
+    assert!(answer["text"].as_str().unwrap().contains(read_all), "{answer}");
+
+    server.halt();
+    let allowed = folder.clone();
+    server.run(move |config| config.uploads_directory = Some(allowed));
+    server.peers.store(1, Ordering::SeqCst);
+    let mut client = phone(&server);
+    let log = client.subscribe(&conversation);
+    let said = of_type(&log, "message.user");
+    assert_eq!(said[0]["text"], text);
+    assert_eq!(said[0]["images"][3]["path"], json!(uploaded[3]));
+    assert!(uploaded.iter().all(|path| path.is_file()));
+    let mut log = client.subscribe(&conversation);
+    client.ok(
+        kind::SEND,
+        json!({"conversation": conversation, "text": "and the second one again?"}),
+    );
+    client.until(&mut log, |event| event["request"].is_string() && event["text"] == "and the second one again?");
+    let answer = client.until(&mut log, answered);
+    assert!(answer["text"].as_str().unwrap().contains(read_all), "{answer}");
 }
 
 #[test]
@@ -1467,7 +1384,7 @@ fn a_slow_probe_does_not_hold_up_the_hello() {
 
 /// Makes the log refuse writes, as a full disk would.
 fn refuse_writes(server: &Server, table_and_event: &str) -> rusqlite::Connection {
-    let database = rusqlite::Connection::open(server.path("state/conversations.sqlite")).unwrap();
+    let database = rusqlite::Connection::open(server.path("state/conversations-2.sqlite")).unwrap();
     database
         .execute_batch(&format!(
             "CREATE TRIGGER refuse BEFORE {table_and_event}
@@ -2622,7 +2539,7 @@ fn the_starting_folder_outlives_a_move_to_a_worktree() {
     assert_eq!(listed["startFolder"], project.to_str().unwrap());
 
     server.halt();
-    let database = rusqlite::Connection::open(server.path("state/conversations.sqlite")).unwrap();
+    let database = rusqlite::Connection::open(server.path("state/conversations-2.sqlite")).unwrap();
     database
         .execute_batch("UPDATE conversations SET summary = json_remove(summary, '$.startFolder')")
         .unwrap();
@@ -3189,9 +3106,11 @@ fn hello_names_what_the_server_can_do() {
         json!([
             "catalogue",
             "images",
+            "move",
             "promptGroups",
             "steer",
-            "stopBackground"
+            "stopBackground",
+            "uploadedImages"
         ])
     );
 }
@@ -4495,7 +4414,7 @@ impl Cut {
     }
 
     fn sql(&self, statement: &str) {
-        rusqlite::Connection::open(self.server.path("state/conversations.sqlite"))
+        rusqlite::Connection::open(self.server.path("state/conversations-2.sqlite"))
             .unwrap()
             .execute_batch(statement)
             .unwrap();
@@ -4670,6 +4589,40 @@ fn an_agent_that_will_not_start_uses_up_its_tries() {
     until_gave_up(&mut cut);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(cut.frail.started(), 4);
+}
+
+/// Two agents would work in one folder, so none starts while an earlier one may be there.
+#[test]
+fn nothing_starts_beside_an_earlier_agent_that_cannot_be_ended_and_it_says_why() {
+    let mut cut = Cut::new(SOON);
+    cut.server.halt();
+    cut.sql(&format!("INSERT INTO agents (conversation) VALUES ('{}')", cut.conversation));
+    let remains = Arc::new(AtomicBool::new(true));
+    let (frail, still) = (cut.frail.clone(), Arc::clone(&remains));
+    cut.server.run(|config| {
+        frail_config(config, &frail, SOON);
+        config.end_agents = Box::new(move |_, _| match still.load(Ordering::SeqCst) {
+            true => Err(std::io::Error::other("it is still running")),
+            false => Ok(()),
+        });
+    });
+    cut.client = cut.server.client("Studio Mac", "mac");
+    cut.log = cut.client.subscribe(&cut.conversation);
+    let said = until_gave_up(&mut cut);
+    assert!(said.contains("could not be stopped"), "{said}");
+    assert_eq!(cut.frail.started(), 1);
+    cut.send("again");
+    cut.client.until(&mut cut.log, |event| {
+        event["type"] == "error"
+            // What was said before this message.
+            && event["code"] != "resumeFailed"
+            && event["message"].as_str().is_some_and(|text| text.contains("could not be stopped"))
+    });
+    assert_eq!(cut.frail.started(), 1);
+
+    remains.store(false, Ordering::SeqCst);
+    cut.send("and again");
+    assert_eq!(cut.frail.heard(2)[1], "and again");
 }
 
 #[test]
@@ -4901,4 +4854,35 @@ fn archiving_clears_what_was_said_of_giving_up() {
     cut.client
         .ok(kind::ARCHIVE, json!({"conversation": cut.conversation}));
     assert_eq!(cut.listed(), json!({"kind": "idle"}));
+}
+
+/// The host that had it goes away while the next one starts and is still looking around.
+#[test]
+fn a_conversation_is_not_lost_when_its_host_goes_as_the_next_one_starts() {
+    let mut server = Server::start();
+    let mut client = server.client("Studio Mac", "mac");
+    let conversation = client.create(&server.project());
+    drop(client);
+    server.halt();
+
+    let held = std::fs::read_dir(server.path("state/hosts"))
+        .unwrap()
+        .map(|entry| std::fs::File::open(entry.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(held.len(), 1);
+    // SAFETY: the descriptor is open.
+    assert_eq!(unsafe { libc::flock(held[0].as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let _aside = UnixListener::bind(server.path("conversation-host-99999.sock")).unwrap();
+    let held = Mutex::new(held);
+    let root = server.path("");
+    server.run(move |config| {
+        config.socket_directory = Some(root);
+        // Asked of every older host that answers.
+        config.authenticate_host = Box::new(move |_| {
+            held.lock().unwrap().clear();
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+    });
+    let mut client = server.client("Studio Mac", "mac");
+    client.subscribe(&conversation);
 }

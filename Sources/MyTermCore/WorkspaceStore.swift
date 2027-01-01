@@ -293,6 +293,9 @@ public final class WorkspaceStore {
     /// The snapshot keeps the change and stays dirty, so the next flush tries again.
     public var onPersistenceFailure: ((Error) -> Void)?
 
+    /// Told after each change to what the store holds, so the account copy can follow.
+    public var onChange: (() -> Void)?
+
     private var isFlushScheduled = false
     private var isPersistenceAbandoned = false
 
@@ -502,6 +505,16 @@ public final class WorkspaceStore {
             }
         }
         return workspace.id
+    }
+
+    /// Takes the folders and workspaces another device left in the account. What is selected,
+    /// focused or expanded here is the caller's to have carried over.
+    public func replaceFromAccount(folders: [WorkspaceFolder], workspaces: [Workspace]) throws {
+        guard folders != snapshot.folders || workspaces != snapshot.workspaces else { return }
+        try mutate {
+            $0.folders = folders
+            $0.workspaces = workspaces
+        }
     }
 
     @discardableResult
@@ -830,9 +843,11 @@ public final class WorkspaceStore {
         tabGroupID: TabGroupID,
         content: TabContent,
         at index: Int? = nil,
-        selectsCreatedTab: Bool = true
+        selectsCreatedTab: Bool = true,
+        serverID: String? = nil,
+        serverSessionID: String? = nil
     ) throws -> TabID {
-        let tab = Tab(content: content)
+        let tab = Tab(content: content, serverID: serverID, serverSessionID: serverSessionID)
         try mutate { snapshot in
             let workspaceIndex = try workspaceIndex(workspaceID, in: snapshot)
             var workspace = snapshot.workspaces[workspaceIndex]
@@ -974,9 +989,13 @@ public final class WorkspaceStore {
         edge: PaneEdge,
         workingDirectory: URL? = nil,
         selectsCreatedGroup: Bool = true,
-        content: TabContent? = nil
+        content: TabContent? = nil,
+        serverID: String? = nil,
+        serverSessionID: String? = nil
     ) throws -> TabGroupSplitResult {
-        let tab = content.map { Tab(content: $0) } ?? Tab.terminal(workingDirectory: workingDirectory)
+        var tab = content.map { Tab(content: $0) } ?? Tab.terminal(workingDirectory: workingDirectory)
+        tab.serverID = serverID
+        tab.serverSessionID = serverSessionID
         let group = TabGroup(tab: tab)
         try mutate { snapshot in
             let index = try workspaceIndex(workspaceID, in: snapshot)
@@ -1183,6 +1202,18 @@ public final class WorkspaceStore {
         let tab = try tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
         guard tab.paneID == paneID else { throw WorkspaceStoreError.paneNotFound(paneID) }
         try selectTab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
+    }
+
+    /// A tab of another server takes a new session there when its shell has to be started again.
+    public func updateServerSession(
+        workspaceID: WorkspaceID,
+        tabGroupID: TabGroupID,
+        tabID: TabID,
+        serverSessionID: String
+    ) throws {
+        try updateTab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID, timing: .deferred) { tab in
+            tab.serverSessionID = serverSessionID
+        }
     }
 
     public func updateTerminalWorkingDirectory(
@@ -1416,6 +1447,7 @@ public final class WorkspaceStore {
         if affectsViews { viewRevision += 1 }
         hasUnsavedChanges = true
         scheduleFlush(timing)
+        onChange?()
     }
 
     /// One write per turn of the main run loop, however many mutations land in that turn, or one

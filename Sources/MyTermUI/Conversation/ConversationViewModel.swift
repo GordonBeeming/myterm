@@ -115,6 +115,10 @@ public final class ConversationViewModel {
     public var autoOpensAgentPages = false
     /// Whether this device can reach a URL; a page on the server's own loopback may not be.
     @ObservationIgnored public var canOpen: @MainActor (URL) -> Bool
+    /// What the app can show only by asking the server for it. Such a page opens when the person
+    /// asks and never by itself, because it becomes a tab that every device sees.
+    @ObservationIgnored public var opensOnServer: @MainActor (URL) -> Bool = { _ in false }
+    func offersToOpen(_ url: URL) -> Bool { canOpen(url) || opensOnServer(url) }
     /// `replacing` is the conversation the new one takes over from, when the server turned down the
     /// first message of an earlier one, so whatever shows that one can move over.
     @ObservationIgnored public var onConversationCreated: (@MainActor (ConversationSummary, _ replacing: String?) -> Void)?
@@ -377,6 +381,8 @@ public final class ConversationViewModel {
     /// The conversation, without what `messageQueue` shows.
     public var transcript: [ConversationEntry] { timeline?.settledEntries ?? [] }
 
+    func time(of entry: ConversationEntry) -> Date? { timeline?.time(of: entry) }
+
     private var queuedMessages: [String] {
         messageQueue.filter { $0.delivery == .queued }.map(\.id)
     }
@@ -386,6 +392,9 @@ public final class ConversationViewModel {
     public func offersSteer(from message: ConversationMessageEntry) -> Bool {
         canSteer && message.delivery == .queued && queuedMessages.last == message.id
     }
+
+    /// Names are shown only for what other devices did.
+    func isOwn(_ author: ConversationAuthor) -> Bool { session.isThisDevice(author) }
 
     private var hasLoggedMessage: Bool {
         entries.contains {
@@ -763,13 +772,15 @@ public final class ConversationViewModel {
         guard canSend, !isShutDown else { return }
         let text = draft
         let images = sendableImages
+        let files = sendableFiles
         // Bringing a message back can add its images to a draft that has its own.
-        guard images.count <= Self.imageLimit else {
+        guard images.count + files.count <= Self.imageLimit else {
             actionError = Self.tooManyImages
             return
         }
         let isFirst = choicesAreOpen
-        if isFirst, let problem = Self.sizeProblem(text, images: images) {
+        if isFirst, let problem = Self.sizeProblem(ConversationFileLines.compose(text, files: (sendsImagesAsText ? images : []) + files),
+                                                    images: sendsImagesAsText ? [] : images) {
             actionError = problem
             return
         }
@@ -786,11 +797,14 @@ public final class ConversationViewModel {
         let chosen = picks
         let used = creation == nil ? createdUse ?? usedChoices : usedChoices
         // A refusal gives back what was typed, not this.
-        guard let outgoing = await translated(text), conversationID == target, !isShutDown else {
+        guard let translation = await translated(text), conversationID == target, !isShutDown else {
             isSending = false
-            restoreDraft(text, images: images)
+            restoreDraft(text, images: images + files)
             return
         }
+        let imagesAsText = sendsImagesAsText
+        let outgoing = ConversationFileLines.compose(translation, files: (imagesAsText ? images : []) + files)
+        let outgoingImages = imagesAsText ? [] : images
         var replaced: String?
         let conversation: String
         if let target, creation == nil {
@@ -799,7 +813,7 @@ public final class ConversationViewModel {
             replaced = target
             guard let creation, let created = await create(creation, from: chosen) else {
                 isSending = false
-                restoreDraft(text, images: images)
+                restoreDraft(text, images: images + files)
                 return
             }
             conversation = created
@@ -808,7 +822,7 @@ public final class ConversationViewModel {
         let request = UUID().uuidString
         var wasRefused = false
         do {
-            try await session.send(outgoing, images: images, to: conversation, steer: steer, id: request)
+            try await session.send(outgoing, images: outgoingImages, to: conversation, steer: steer, id: request)
             firstSendWasRefused = false
             createdPicks = nil
         } catch {
@@ -821,7 +835,7 @@ public final class ConversationViewModel {
             // Otherwise the message stays in the transcript with its delivery state.
             // A model on its way out keeps a certainly undelivered message: its transcript goes with it.
             if (isFirst || isShutDown) && wasRefused || error as? ConversationSessionError == .messageTooLarge {
-                restoreDraft(text, images: images)
+                restoreDraft(text, images: images + files)
             }
         }
         // An uncertain send counts: the conversation exists, and these are the choices last used.
@@ -860,7 +874,8 @@ public final class ConversationViewModel {
 
     /// Puts an unsent message back in the composer; sending it again is the person's call.
     public func reuse(_ message: ConversationMessageEntry) {
-        restoreDraft(message.text, images: message.images)
+        let parts = ConversationFileLines.split(message.text)
+        restoreDraft(parts.text, images: message.images + parts.files)
     }
 
     private func creationRequest() -> ConversationRequest.Create {

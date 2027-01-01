@@ -29,7 +29,7 @@ pub(super) struct ProvisionedAdmission<'a> {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Claim {
-    request: Signed,
+    pub(super) request: Signed,
     expires_at: u64,
 }
 
@@ -269,6 +269,16 @@ impl<'a> ProvisionedAdmission<'a> {
             &client,
         );
         Ok(receipt)
+    }
+
+    /// Forgets a claim the relay refused. A saved packet is replayed byte for byte, so a grant
+    /// for a newer membership head could not be submitted until it expired.
+    pub(super) fn discard_pending(&self) -> Result<()> {
+        let selected = self.selection()?;
+        self.with_pending(&selected, |tx, _| {
+            tx.execute("DELETE FROM pending_relay_admission", [])?;
+            Ok(())
+        })
     }
 
     fn selection(&self) -> Result<Selection> {

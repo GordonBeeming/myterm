@@ -166,6 +166,9 @@ struct MyTermCommands: Commands {
             Divider()
             Button("New Workspace") { startup.model?.createWorkspace() }
                 .shortcut(MyTermCommandShortcuts.newWorkspace)
+            ServerChoiceMenu(title: "New Workspace on", model: startup.model) { server in
+                Button("Create") { startup.model?.createWorkspace(on: server) }
+            }
             Button("New Folder…") { startup.model?.beginCreatingFolder() }
                 .shortcut(MyTermCommandShortcuts.newFolder)
             Button("Rename Workspace…") { startup.model?.beginRenamingSelectedWorkspace() }
@@ -279,6 +282,17 @@ struct MyTermCommands: Commands {
                 .shortcut(MyTermCommandShortcuts.splitRight)
             Button("Split Below") { startup.model?.splitFocusedTerminal(orientation: .vertical) }
                 .shortcut(MyTermCommandShortcuts.splitBelow)
+            ServerChoiceMenu(title: "New Tab on", model: startup.model) { server in
+                Button("Terminal") { startup.model?.createTerminalTab(on: server) }
+                Button("Browser") { startup.model?.createBrowserTab(on: server) }
+                if startup.model?.offersConversations == true {
+                    Button("Conversation") { startup.model?.createConversationTab(on: server) }
+                }
+            }
+            ServerChoiceMenu(title: "Split on", model: startup.model) { server in
+                Button("Right") { startup.model?.splitFocusedTerminal(orientation: .horizontal, on: server) }
+                Button("Below") { startup.model?.splitFocusedTerminal(orientation: .vertical, on: server) }
+            }
             Button("Close Focused Pane or Tab") { startup.model?.closeFocusedPaneOrTab() }
                 .shortcut(MyTermCommandShortcuts.closeFocusedPaneOrTab)
             Divider()

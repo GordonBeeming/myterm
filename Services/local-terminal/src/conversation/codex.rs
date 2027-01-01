@@ -480,6 +480,10 @@ impl Codex {
 }
 
 impl Agent for Codex {
+    fn process(&self) -> Option<libc::pid_t> {
+        self.client.process()
+    }
+
     fn send(&mut self, input: Input) -> Result<(), Failure> {
         let (model, effort) = lock(&self.translator).settings();
         let (approval, sandbox) = turn_policy(self.permissions);

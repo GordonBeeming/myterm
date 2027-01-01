@@ -245,9 +245,13 @@ public struct Tab: Codable, Equatable, Hashable, Sendable, Identifiable {
     public let id: TabID
     public var content: TabContent
     public var customTitle: String?
+    /// The account server this tab runs on, nil for this Mac's own.
+    public var serverID: String?
+    /// The session on another server that the tab shows. This Mac's own sessions are found by pane.
+    public var serverSessionID: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, content, customTitle
+        case id, content, customTitle, serverID, serverSessionID
     }
 
     /// Keep the synthesized tab schema while recording recognized keys for channel compatibility checks.
@@ -257,12 +261,17 @@ public struct Tab: Codable, Equatable, Hashable, Sendable, Identifiable {
         id = try container.decode(TabID.self, forKey: .id)
         content = try container.decode(TabContent.self, forKey: .content)
         customTitle = try container.decodeIfPresent(String.self, forKey: .customTitle)
+        serverID = try container.decodeIfPresent(String.self, forKey: .serverID)
+        serverSessionID = try container.decodeIfPresent(String.self, forKey: .serverSessionID)
     }
 
-    public init(id: TabID = TabID(), content: TabContent, customTitle: String? = nil) {
+    public init(id: TabID = TabID(), content: TabContent, customTitle: String? = nil,
+                serverID: String? = nil, serverSessionID: String? = nil) {
         self.id = id
         self.content = content
         self.customTitle = customTitle
+        self.serverID = serverID
+        self.serverSessionID = serverSessionID
     }
 
     public static func terminal(
@@ -714,7 +723,9 @@ private extension TabGroup {
                         agentSession: session.agentSession,
                         agentTitle: session.agentTitle
                     )),
-                    customTitle: tab.customTitle
+                    customTitle: tab.customTitle,
+                    serverID: tab.serverID,
+                    serverSessionID: tab.serverSessionID
                 )
             case .browser(let session):
                 let browserID = uniqueIdentifier(
@@ -739,7 +750,9 @@ private extension TabGroup {
                         url: session.url,
                         profile: session.profile
                     )),
-                    customTitle: tab.customTitle
+                    customTitle: tab.customTitle,
+                    serverID: tab.serverID,
+                    serverSessionID: tab.serverSessionID
                 )
             case .conversation(let session):
                 let paneID = uniqueIdentifier(
@@ -759,7 +772,9 @@ private extension TabGroup {
                         folder: session.folder,
                         title: session.title
                     )),
-                    customTitle: tab.customTitle
+                    customTitle: tab.customTitle,
+                    serverID: tab.serverID,
+                    serverSessionID: tab.serverSessionID
                 )
             }
         }

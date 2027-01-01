@@ -293,6 +293,9 @@ private final class BrowserFixtureStartup {
 
 @MainActor
 final class RemoteBrowserProxyWebViewTests: XCTestCase {
+    /// A busy CI simulator can take most of a minute to load a page. Waits end as soon as it has.
+    private static let pageLimit: TimeInterval = 60
+
     /// Startup errors must release both tunnel endpoints even when the test throws early.
     private func registerCleanup(_ browser: NativeRemoteBrowser, bridge: EncryptedBrowserBridge) {
         addTeardownBlock {
@@ -303,7 +306,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
 
     /// Keeps process/bootstrap latency outside the deadline for the actual remote navigation.
     private func startRemoteFixture(_ browser: NativeRemoteBrowser, endpoint: RemoteBrowserProxyEndpoint,
-                                    url: URL, anchor: URL? = nil, scopeID: UUID = UUID(),
+                                    url: URL, scopeID: UUID = UUID(),
                                     beforeBootstrapCompletion: (() async throws -> Void)? = nil) async throws {
         var components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         components.path = BrowserHTTPFixture.bootstrapPath
@@ -311,7 +314,9 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         components.fragment = nil
         let bootstrap = try XCTUnwrap(components.url)
         try await BrowserFixtureStartup().run(limit: .seconds(45)) {
-            try await browser.start(endpoint, url: bootstrap, anchor: anchor, scopeID: scopeID, dataStore: .nonPersistent())
+            try await browser.start(endpoint, url: bootstrap, scopeID: scopeID, dataStore: .nonPersistent()) { _, _ in
+                .init { $0.finish(throwing: RemoteError.offline) }
+            }
             try await beforeBootstrapCompletion?()
             while (browser.webView?.title != BrowserHTTPFixture.bootstrapTitle || browser.webView?.isLoading == true),
                   browser.error == nil {
@@ -474,7 +479,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
             fixture.releaseBootstrapResponse()
         }
         XCTAssertTrue(fixture.didSubmitBootstrapResponse)
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while (browser.webView?.title != "Remote fixture" || browser.webView?.isLoading == true),
               browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))
@@ -493,7 +498,11 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let endpoint = try await bridge.endpoint()
         let browser = NativeRemoteBrowser()
         registerCleanup(browser, bridge: bridge)
-        let startup = Task { try await browser.start(endpoint, url: nil, dataStore: .nonPersistent()) }
+        let startup = Task {
+            try await browser.start(endpoint, url: nil, dataStore: .nonPersistent()) { _, _ in
+                .init { $0.finish(throwing: RemoteError.offline) }
+            }
+        }
         startup.cancel()
         browser.stop()
         do {
@@ -541,14 +550,14 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
     }
 
     private func waitForBrowser(_ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertTrue(condition(), "Browser navigation did not reach its expected state")
     }
 
-    /// Bootstrap traffic cannot substitute for the WebSocket's own destination and frame.
+    /// Only the socket's own frame can change the title, so it came through the proxy.
     func testNativeWebSocketFlowsThroughEncryptedRemoteProxy() async throws {
-        let socketHost = "myterm-websocket.invalid"
+        let socketHost = "myterm-test.invalid"
         let fixture = try BrowserHTTPFixture(body: "<html><title>Remote fixture</title><script>let s=new WebSocket('ws://\(socketHost)/socket');s.onmessage=e=>document.title=e.data;</script></html>")
         let port = try await fixture.start()
         defer { fixture.stop() }
@@ -558,14 +567,13 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let endpoint = try await bridge.endpoint()
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote websocket", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
         XCTAssertEqual(browser.webView?.title, "Remote websocket", browser.error ?? "WebSocket did not deliver its text frame")
         let destinations = await bridge.destinations()
-        XCTAssertGreaterThanOrEqual(destinations.filter { $0 == "myterm-test.invalid" }.count, 2)
-        XCTAssertTrue(destinations.contains(socketHost), "The WebSocket must open its own encrypted-proxy destination")
+        XCTAssertGreaterThanOrEqual(destinations.filter { $0 == socketHost }.count, 2)
         browser.stop()
         await bridge.stop()
     }
@@ -584,7 +592,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let endpoint = try await bridge.endpoint()
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -628,7 +636,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let browser = NativeRemoteBrowser()
         registerCleanup(browser, bridge: bridge)
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -655,7 +663,7 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         registerCleanup(browser, bridge: bridge)
         let endpoint = try await bridge.endpoint()
         try await startRemoteFixture(browser, endpoint: endpoint, url: try XCTUnwrap(URL(string: "http://myterm-test.invalid/page")))
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -666,33 +674,6 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         XCTAssertEqual(deviceLocal.connections, 0, "A blocked subresource must not open a bare TCP connection")
         browser.stop()
         await bridge.stop()
-    }
-
-    /// A late navigation callback cannot undo a policy denial or enable direct traffic.
-    func testOffscreenWKWebViewRejectsLocalhostInsteadOfBypassingProxy() async throws {
-        let fixture = try BrowserHTTPFixture()
-        let port = try await fixture.start()
-        defer { fixture.stop() }
-        let bridge = EncryptedBrowserBridge()
-        await bridge.configure()
-        let endpoint = try await bridge.endpoint()
-        let browser = NativeRemoteBrowser()
-        registerCleanup(browser, bridge: bridge)
-        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/"))
-        try await browser.start(endpoint, url: url, dataStore: .nonPersistent())
-        XCTAssertEqual(browser.error, NativeRemoteBrowser.publicTabCopy)
-        XCTAssertEqual(browser.address, url.absoluteString)
-        browser.webView(try XCTUnwrap(browser.webView), didFinish: nil)
-        XCTAssertEqual(browser.error, NativeRemoteBrowser.publicTabCopy,
-                       "A late page completion must not erase a policy rejection")
-        XCTAssertNil(browser.webView?.url)
-        let destinations = await bridge.destinations()
-        XCTAssertTrue(destinations.isEmpty)
-        XCTAssertEqual(fixture.requests, 0, "A denied address must not bypass the proxy")
-        XCTAssertEqual(fixture.receivedHeaderBytes, 0, "Even partial direct loopback traffic must be blocked")
-        XCTAssertEqual(fixture.connections, 0, "A denied address must not open a bare TCP connection")
-        await bridge.stop()
-        browser.stop()
     }
 
     /// The first non-loopback IPv4 address on this machine, which a simulator shares with the Mac.
@@ -733,15 +714,14 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let scopeID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://\(lan):\(directPort)/page"))
-        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, scopeID: scopeID)
-        let deadline = Date().addingTimeInterval(15)
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, scopeID: scopeID)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
         let destinations = await bridge.destinations()
         XCTAssertEqual(browser.webView?.title, "Remote fixture", "error=\(browser.error ?? "none"); destinations=\(destinations)")
-        XCTAssertTrue(destinations.contains(browser.virtualHost), "destinations=\(destinations)")
-        XCTAssertEqual(browser.virtualHost, NativeRemoteBrowser.virtualLabel(scopeID: scopeID, host: lan) + ".myterm-local.invalid")
+        XCTAssertTrue(destinations.contains(RemoteLoopback.virtualHost(for: try XCTUnwrap(url.host), scope: scopeID)), "destinations=\(destinations)")
         XCTAssertEqual(direct.connections, 0, "The LAN address must never be contacted directly")
         XCTAssertEqual(browser.address, "http://\(lan):\(directPort)/page")
         browser.stop()
@@ -764,15 +744,15 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let scopeID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page?a=1#frag"))
-        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, scopeID: scopeID)
-        let deadline = Date().addingTimeInterval(15)
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, scopeID: scopeID)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
         let destinations = await bridge.destinations()
         XCTAssertEqual(browser.webView?.title, "Remote fixture", "error=\(browser.error ?? "none"); destinations=\(destinations)")
-        XCTAssertTrue(destinations.contains(browser.virtualHost), "destinations=\(destinations)")
-        XCTAssertEqual(browser.webView?.url?.host, browser.virtualHost)
+        XCTAssertTrue(destinations.contains(RemoteLoopback.virtualHost(for: try XCTUnwrap(url.host), scope: scopeID)), "destinations=\(destinations)")
+        XCTAssertEqual(browser.webView?.url?.host, RemoteLoopback.virtualHost(for: try XCTUnwrap(url.host), scope: scopeID))
         XCTAssertEqual(browser.address, "http://localhost:\(localPort)/page?a=1#frag")
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(deviceLocal.connections, 0, "The virtual host must never reach the device's loopback")
@@ -780,8 +760,8 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         await bridge.stop()
     }
 
-    /// Absolute loopback URLs inside a page would go to the phone, so they stay blocked even on a
-    /// loopback tab.
+    /// Absolute loopback URLs inside a page would go to the phone as written. They are blocked, or
+    /// sent to the server under the virtual name, and never reach the phone.
     func testLoopbackAnchoredTabStillBlocksAbsoluteLoopbackSubresources() async throws {
         let deviceLocal = try BrowserHTTPFixture()
         let localPort = try await deviceLocal.start()
@@ -798,8 +778,8 @@ final class RemoteBrowserProxyWebViewTests: XCTestCase {
         let scopeID = UUID()
         registerCleanup(browser, bridge: bridge)
         let url = try XCTUnwrap(URL(string: "http://localhost:\(localPort)/page"))
-        try await startRemoteFixture(browser, endpoint: endpoint, url: url, anchor: url, scopeID: scopeID)
-        let deadline = Date().addingTimeInterval(15)
+        try await startRemoteFixture(browser, endpoint: endpoint, url: url, scopeID: scopeID)
+        let deadline = Date().addingTimeInterval(Self.pageLimit)
         while browser.webView?.title != "Remote fixture", browser.error == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }

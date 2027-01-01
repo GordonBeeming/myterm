@@ -356,7 +356,7 @@ final class TerminalExperienceTests: XCTestCase {
 
     private func viewportCoordinator(_ state: TerminalSurfaceState) -> RemoteTerminalView.Coordinator {
         let parent = RemoteTerminalView(state: state,
-            onInput: { _ in }, onPasteImage: { _ in }, onResize: { _, _ in }, onResync: { _ in })
+            onInput: { _ in }, onPasteImage: { _ in }, onResync: { _ in })
         let coordinator = parent.makeCoordinator()
         coordinator.checkpointRevision = 0
         coordinator.followOutputRevision = state.followOutputRevision
@@ -364,18 +364,14 @@ final class TerminalExperienceTests: XCTestCase {
     }
 
     private func viewportState() -> TerminalSurfaceState {
-        TerminalSurfaceState(route: TerminalRoute(
-            connectionID: SavedConnectionID(relayOrigin: "https://relay.example.com", accountID: UUID(), hostID: UUID()),
-            workspaceID: UUID(), groupID: UUID(), tabID: UUID(), sessionID: UUID(), title: "Terminal"))
+        TerminalSurfaceState(route: testTerminalRoute())
     }
 
     func testNativeResizeRequestsFittedGeometryWithoutChangingTheEmulatorGrid() async throws {
         let view = makeView()
         let state = viewportState()
-        state.usesNativeRelay = true
         var requested: [NativeTerminalResize] = []
         let coordinator = RemoteTerminalView(state: state, onInput: { _ in }, onPasteImage: { _ in },
-            onResize: { _, _ in XCTFail("Unexpected legacy resize") },
             onNativeResize: { requested.append($0) }, onResync: { _ in }).makeCoordinator()
 
         coordinator.requestNativeResize(from: view)
@@ -460,16 +456,12 @@ final class TerminalExperienceTests: XCTestCase {
 
     func testComposerLayout() async throws {
         let scene = SceneModel()
-        let connection = SavedConnectionID(relayOrigin: "https://relay.example.com", accountID: UUID(), hostID: UUID())
+        let connection = testConnection()
         let route = TerminalRoute(connectionID: connection, workspaceID: UUID(), groupID: UUID(), tabID: UUID(),
                                   sessionID: UUID(), title: "Build pipeline")
         let state = TerminalSurfaceState(route: route)
         let bytes = try makeView().getTerminal().exportCheckpoint()
-        let checkpoint = try await CheckpointAssembler().ingest(
-            metadata: MessageMetadata(hostID: route.hostID, runtimeID: UUID(), sessionID: route.sessionID),
-            chunk: CheckpointChunkParameters(transferID: UUID(), generation: UUID(), sequence: 0,
-                chunkIndex: 0, chunkCount: 1, totalBytes: bytes.count, bytes: bytes))
-        state.apply(checkpoint: try XCTUnwrap(checkpoint))
+        state.presentNativeCheckpoint(bytes, sequence: 0, generation: UUID())
         scene.terminalStates[route.id] = state
         let draft = scene.composerDraft(for: route)
         draft.text = "Explain the failing build, then suggest the smallest fix.\n\nKeep the public API unchanged."
@@ -497,7 +489,7 @@ final class TerminalExperienceTests: XCTestCase {
 
     func testDraftsBelongToTerminalAndSurviveControlLossAndDismissal() async throws {
         let scene = SceneModel()
-        let connection = SavedConnectionID(relayOrigin: "https://relay.example.com", accountID: UUID(), hostID: UUID())
+        let connection = testConnection()
         let route = TerminalRoute(connectionID: connection, workspaceID: UUID(), groupID: UUID(), tabID: UUID(),
                                   sessionID: UUID(), title: "One")
         let second = TerminalRoute(connectionID: connection, workspaceID: route.workspaceID, groupID: route.groupID,

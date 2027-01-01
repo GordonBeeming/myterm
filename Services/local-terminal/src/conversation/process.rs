@@ -7,6 +7,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::process_end::{collect, group_runs};
+
 pub struct Output {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
@@ -28,14 +30,21 @@ pub fn signal_group(group: libc::pid_t) -> io::Result<()> {
     }
 }
 
-/// Signals until the group is empty. macOS answers `EPERM`, not `ESRCH`, while a group holds
-/// only processes that have exited and not been collected, which is what killed helpers are
-/// for a few milliseconds. A group that is still there at the end is a real failure.
-pub fn end_group(mut signal: impl FnMut() -> io::Result<()>, within: Duration) -> io::Result<()> {
+/// Signals until nothing in the group can run. Processes that have exited and not been collected
+/// are still in it, for a few milliseconds or for hours, and the signal never answers `ESRCH`
+/// while they are. A group that still runs at the end is a real failure.
+pub fn end_group(
+    group: libc::pid_t,
+    mut signal: impl FnMut() -> io::Result<()>,
+    within: Duration,
+) -> io::Result<()> {
     let deadline = Instant::now() + within;
     loop {
         let outcome = signal();
         if matches!(&outcome, Err(error) if error.raw_os_error() == Some(libc::ESRCH)) {
+            return Ok(());
+        }
+        if !group_runs(group) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -67,7 +76,7 @@ pub fn run_and_sweep(
     let mut group = None;
     let output = run_in_group(command, input, timeout, stdout_limit, &mut group);
     if let Some(group) = group {
-        if let Err(error) = end_group(|| signal_group(group), GROUP_TIMEOUT) {
+        if let Err(error) = end_group(group, || signal_group(group), GROUP_TIMEOUT) {
             log_error!("Could not stop everything a helper started: {error}");
         }
     }
@@ -110,7 +119,7 @@ fn run_in_group(
         }
         if Instant::now() >= deadline {
             kill_group(group);
-            child.wait()?;
+            collect(&mut child)?;
             return Err(timed_out());
         }
         thread::sleep(Duration::from_millis(5));

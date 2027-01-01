@@ -317,6 +317,10 @@ public enum TerminalSessionEvent: Equatable, Sendable {
     case programStatus(ProgramStatusReport)
     case workingDirectoryChanged(URL)
     case openURL(URL)
+    /// A file clicked in a terminal of another server, as written there, and the folder it is in.
+    case openRemotePath(String, directory: String?)
+    /// What another server's session list says its agent is doing. It names no conversation.
+    case serverAgentStatus(AgentActivityReport, isRestoration: Bool)
     case processTerminated(exitCode: Int32?)
     case failed(TerminalSessionFailure)
     /// A startup command could not be sent, but the terminal process is still usable.
@@ -429,6 +433,24 @@ public enum TerminalLinkRouter {
 
     private static func pathExists(atPath path: String) -> Bool {
         FileManager.default.fileExists(atPath: path)
+    }
+
+    public enum RemoteTarget: Equatable, Sendable {
+        case web(URL)
+        case path(String)
+    }
+
+    /// What a link in another server's terminal points at. Its files cannot be looked up here, so
+    /// anything without a scheme is a path there. Nil for other schemes, which this Mac opens.
+    public static func remoteTarget(from link: String) -> RemoteTarget? {
+        let candidate = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return nil }
+        if let url = webURL(from: candidate) { return .web(url) }
+        if candidate.lowercased().hasPrefix("file:") {
+            guard let url = URL(string: candidate), url.isFileURL, !url.path.isEmpty else { return nil }
+            return .path(url.path)
+        }
+        return externalURL(from: candidate) == nil ? .path(candidate) : nil
     }
 
     public static func webURL(from link: String) -> URL? {

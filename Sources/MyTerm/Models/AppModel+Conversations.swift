@@ -43,6 +43,12 @@ extension AppModel {
         conversationTabs.filter { $0.pane.conversationID == conversationID }
     }
 
+    /// Those on this Mac's own server, which this Mac starts and writes the settings of.
+    private var localConversationTabs: [(workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab,
+                                         pane: ConversationPaneSession)] {
+        conversationTabs.filter { otherServerID($0.tab.serverID) == nil }
+    }
+
     private func conversationTab(_ paneID: PaneID)
         -> (workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab, pane: ConversationPaneSession)? {
         conversationTabs.first { $0.pane.paneID == paneID }
@@ -55,8 +61,13 @@ extension AppModel {
     func startConversationsIfNeeded() {
         // Whether or not conversations start: a marker this Mac no longer wants must not stay.
         applyFullAccessSetting()
-        guard store.globalSettings.usesConversations || !conversationTabs.isEmpty
-                || conversations.memory.hasUsedConversations else { return }
+        guard store.globalSettings.usesConversations || !localConversationTabs.isEmpty
+                || conversations.memory.hasUsedConversations else {
+            do { try conversations.server?.files.forgetDurableEnablement() } catch {
+                errorDescription = "Could not turn conversations off for the server's next start: \(error.localizedDescription)"
+            }
+            return
+        }
         // Started here even with no server, so a saved pane's first render has nothing to create.
         conversations.start()
         observeConversationSummaries()
@@ -77,7 +88,7 @@ extension AppModel {
     func setAllowsFullConversationAccess(_ isAllowed: Bool) {
         updateGlobalSettings { $0.allowsFullConversationAccess = isAllowed }
         applyFullAccessSetting()
-        conversations.refreshOptions()
+        allConversationCoordinators.forEach { $0.refreshOptions() }
     }
 
     func setApprovesAllInFullAccess(_ isOn: Bool) {
@@ -87,12 +98,12 @@ extension AppModel {
 
     func setUnifiesSkillTrigger(_ isOn: Bool) {
         updateGlobalSettings { $0.unifiesSkillTrigger = isOn }
-        conversations.setUnifiedSkillTrigger(isOn)
+        allConversationCoordinators.forEach { $0.setUnifiedSkillTrigger(isOn) }
     }
 
     func setUsesConversationReadingWidth(_ isOn: Bool) {
         updateGlobalSettings { $0.usesConversationReadingWidth = isOn }
-        conversations.setUsesReadingWidth(isOn)
+        allConversationCoordinators.forEach { $0.setUsesReadingWidth(isOn) }
     }
 
     /// Window layout rather than a setting, so it stays in this device's defaults.
@@ -113,9 +124,11 @@ extension AppModel {
     func setUsesConversations(_ isOn: Bool) async {
         guard !conversations.isEnabling else { return }
         guard isOn else {
+            do { try conversations.server?.files.recordTurnedOff(true) } catch {
+                errorDescription = "Conversations are off here, but the server was not told: \(error.localizedDescription)"
+            }
             updateGlobalSettings { $0.usesConversations = false }
             conversations.refreshOptions()
-            companionHost.workspaceDidChange()
             await recordWhetherServerHasConversations()
             return
         }
@@ -129,15 +142,15 @@ extension AppModel {
         do {
             conversations.start()
             observeConversationSummaries()
+            try conversations.server?.files.recordTurnedOff(false)
             try await conversations.prepareServer(setupScript: store.globalSettings.conversationSetupScript)
             guard await conversations.waitForHost() else { throw ConversationSettingError.noAnswer }
             conversations.recordUsed()
             updateGlobalSettings { $0.usesConversations = true }
             conversations.refreshOptions()
-            companionHost.workspaceDidChange()
         } catch {
             errorDescription = error.localizedDescription
-            if !wasEnabled, conversationTabs.isEmpty, !conversations.memory.hasUsedConversations {
+            if !wasEnabled, localConversationTabs.isEmpty, !conversations.memory.hasUsedConversations {
                 do { try conversations.server?.files.disable() } catch { errorDescription = error.localizedDescription }
                 conversations.stop()
             }
@@ -166,7 +179,20 @@ extension AppModel {
     /// An agent can ask for a page before its pane has ever been on screen, so saved panes follow
     /// their conversations from launch.
     private func followSavedConversations() {
-        for location in conversationTabs where location.pane.conversationID != nil {
+        follow(localConversationTabs)
+    }
+
+    /// The same for other servers, once the account says where they are.
+    func followRemoteConversations() {
+        follow(conversationTabs.filter {
+            otherServerID($0.tab.serverID) != nil && isConversationServerKnown($0.tab.serverID)
+                && conversationCoordinator(forServer: $0.tab.serverID).model(for: $0.pane.paneID) == nil
+        })
+    }
+
+    private func follow(_ locations: [(workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab,
+                                       pane: ConversationPaneSession)]) {
+        for location in locations where location.pane.conversationID != nil {
             let model = conversationViewModel(for: location.pane, workspaceID: location.workspaceID)
             Task { await model.activate() }
         }
@@ -221,27 +247,40 @@ extension AppModel {
         guard store.globalSettings.usesConversations, conversations.isAvailable else { return nil }
         conversations.start()
         observeConversationSummaries()
-        let folder = try baseFolder().path
+        return conversationContent(
+            on: conversations, settings: settings, workspaceID: workspaceID, folder: try baseFolder().path)
+    }
+
+    /// An empty folder is one the pane still has to ask its server for.
+    func conversationContent(
+        on coordinator: ConversationCoordinator, settings: TerminalPreferences,
+        workspaceID: WorkspaceID, folder: String
+    ) -> TabContent {
         // The agent the pane will open with, so its tab shows the right one from the start.
-        let remembered = conversations.memory.choices(
-            forFolder: conversations.memory.lastProject(for: workspaceID) ?? folder)
+        let remembered = coordinator.memory.choices(
+            forFolder: coordinator.memory.lastProject(for: workspaceID) ?? folder)
         return .conversation(ConversationPaneSession(
             agent: remembered?.agent ?? settings.defaultConversationAgent, baseFolder: folder))
     }
 
     /// What was last used in a folder. Settings choose the agent where nothing was.
     private func rememberedConversationChoices(
-        forFolder folder: String, workspaceID: WorkspaceID
+        forFolder folder: String, workspaceID: WorkspaceID, on coordinator: ConversationCoordinator
     ) -> ConversationPicks {
-        var choices = conversations.memory.choices(forFolder: folder) ?? ConversationPicks()
+        var choices = coordinator.memory.choices(forFolder: folder) ?? ConversationPicks()
         if choices.agent == nil {
             choices.agent = resolvedSettings(for: .workspace(workspaceID))?.defaultConversationAgent
         }
         return choices
     }
 
-    func createConversationTab(in tabGroupID: TabGroupID? = nil) {
+    func createConversationTab(in tabGroupID: TabGroupID? = nil, on target: ServerTarget = .focused) {
         guard offersConversations else { return }
+        if let serverID = resolveServer(target, in: tabGroupID) {
+            open(.conversation, onOtherServer: serverID,
+                 at: .tab(store.selectedWorkspaceID, tabGroupID ?? selectedWorkspace.focusedTabGroupID))
+            return
+        }
         perform {
             let workspaceID = store.selectedWorkspaceID
             let workspace = selectedWorkspace
@@ -258,6 +297,8 @@ extension AppModel {
     }
 
     func conversationBaseFolder(from source: Tab?, in workspaceID: WorkspaceID) throws -> URL {
+        // A folder of another server means nothing to this one.
+        let source = otherServerID(source?.serverID) == nil ? source : nil
         if let conversation = source?.conversationSession {
             return URL(fileURLWithPath: conversation.baseFolder, isDirectory: true)
         }
@@ -265,8 +306,9 @@ extension AppModel {
             for: workspaceID, activePaneFallback: source?.terminalSession?.workingDirectory)
     }
 
-    private func addConversation(_ content: TabContent, to workspaceID: WorkspaceID, groupID: TabGroupID) throws {
-        let tabID = try store.addTab(to: workspaceID, tabGroupID: groupID, content: content)
+    private func addConversation(_ content: TabContent, to workspaceID: WorkspaceID, groupID: TabGroupID,
+                                 serverID: String? = nil) throws {
+        let tabID = try store.addTab(to: workspaceID, tabGroupID: groupID, content: content, serverID: serverID)
         restoreSplitLayoutIfFocusing(workspaceID: workspaceID, tabGroupID: groupID)
         if let tab = store.workspaces.first(where: { $0.id == workspaceID })?.tab(id: tabID) {
             focusContent(of: tab)
@@ -277,34 +319,40 @@ extension AppModel {
     /// new tab. `emptyPaneID` is the unused new-conversation pane it was picked from.
     func openExistingConversation(
         _ summary: ConversationSummary,
-        from emptyPaneID: PaneID? = nil
+        from emptyPaneID: PaneID? = nil,
+        on serverID: String? = nil
     ) {
         let source = emptyPaneID.flatMap(conversationTab)
-        if let existing = conversationTabs.first(where: { $0.pane.conversationID == summary.id }) {
+        let serverID = otherServerID(source?.tab.serverID ?? serverID)
+        let coordinator = conversationCoordinator(forServer: serverID)
+        if let existing = conversationTabs.first(where: {
+            $0.pane.conversationID == summary.id && otherServerID($0.tab.serverID) == serverID
+        }) {
             revealTab(existing.tab.id, in: existing.workspaceID)
         } else {
             perform {
-                conversations.start()
-                observeConversationSummaries()
+                coordinator.start()
+                if serverID == nil { observeConversationSummaries() }
                 let workspaceID = source?.workspaceID ?? store.selectedWorkspaceID
                 let groupID = source?.groupID
                     ?? store.workspaces.first(where: { $0.id == workspaceID })?.focusedTabGroupID
                 guard let groupID else { throw AppModelError.workspaceUnavailable(workspaceID) }
                 try addConversation(.conversation(ConversationPaneSession(
                     conversationID: summary.id, agent: summary.agent, baseFolder: summary.baseFolder,
-                    folder: summary.folder, title: summary.title)), to: workspaceID, groupID: groupID)
+                    folder: summary.folder, title: summary.title)), to: workspaceID, groupID: groupID,
+                    serverID: serverID)
             }
         }
-        conversations.recordUsed()
+        coordinator.recordUsed()
         guard let source, source.pane.conversationID == nil,
-              conversations.model(for: source.pane.paneID)?.draft.isEmpty != false,
+              coordinator.model(for: source.pane.paneID)?.draft.isEmpty != false,
               // A message being sent or held has left the draft, and the pane is still its only home.
-              conversations.model(for: source.pane.paneID)?.isSending != true,
+              coordinator.model(for: source.pane.paneID)?.isSending != true,
               store.workspaces.first(where: { $0.id == source.workspaceID })?.tab(id: source.tab.id) != nil,
               conversationTabs.contains(where: { $0.pane.conversationID == summary.id }) else { return }
         perform {
             _ = try store.closeTab(workspaceID: source.workspaceID, tabGroupID: source.groupID, tabID: source.tab.id)
-            conversations.release(source.pane.paneID)
+            releaseConversationPane(source.pane.paneID)
         }
     }
 
@@ -314,6 +362,9 @@ extension AppModel {
         for pane: ConversationPaneSession,
         workspaceID: WorkspaceID
     ) -> ConversationViewModel {
+        let paneID = pane.paneID
+        let serverID = conversationServerID(ofPane: paneID)
+        let conversations = conversationCoordinator(forServer: serverID)
         // A paired Companion can bind a tab while this pane already has a model for it.
         if let model = conversations.model(for: pane.paneID),
            pane.conversationID == nil || model.conversationID == pane.conversationID || model.isSending {
@@ -321,23 +372,26 @@ extension AppModel {
         }
         let replaced = conversations.model(for: pane.paneID)
         if replaced != nil { conversations.release(pane.paneID) }
-        let paneID = pane.paneID
         let model = ConversationViewModel(
             session: conversations.start(),
             conversationID: pane.conversationID,
             baseFolder: pane.baseFolder,
-            serverName: "this Mac",
+            serverName: serverID.map { remotePanes.name(of: $0) } ?? "this Mac",
             picks: ConversationPicks(project: conversations.memory.lastProject(for: workspaceID)),
             usedFolders: conversations.memory.usedFolders(for: workspaceID),
             rememberedChoices: { [weak self] folder in
                 guard let self else { return ConversationPicks() }
                 return self.rememberedConversationChoices(
-                    forFolder: folder, workspaceID: self.conversationTab(paneID)?.workspaceID ?? workspaceID)
+                    forFolder: folder, workspaceID: self.conversationTab(paneID)?.workspaceID ?? workspaceID,
+                    on: conversations)
             },
             openURL: { [weak self] url, fromAgent in
                 self?.openConversationURL(url, fromAgent: fromAgent, paneID: paneID)
             },
-            pickFolderElsewhere: { [weak self] in await self?.pickConversationFolder() })
+            pickFolderElsewhere: { [weak self] in
+                guard serverID != nil else { return await self?.pickConversationFolder() }
+                return await self?.pickServerFolder(paneID: paneID)
+            })
         model.autoOpensAgentPages = true
         model.unifiedSkillTrigger = store.globalSettings.unifiesSkillTrigger
         model.usesReadingWidth = store.globalSettings.usesConversationReadingWidth
@@ -352,7 +406,8 @@ extension AppModel {
                 ?? ConversationStartingChoices()
         }
         model.usesSetupScript = { [weak self] in
-            self?.store.globalSettings.conversationSetupScript.isEmpty == false
+            // This Mac's setting; another server runs whatever its owner set there.
+            serverID == nil && self?.store.globalSettings.conversationSetupScript.isEmpty == false
         }
         model.onConversationCreated = { [weak self] summary, _ in
             self?.conversationWasCreated(summary, paneID: paneID)
@@ -362,10 +417,10 @@ extension AppModel {
         }
         model.onProjectChanged = { [weak self] project in
             guard let self, let location = self.conversationTab(paneID) else { return }
-            self.perform { try self.conversations.memory.saveProject(project, for: location.workspaceID) }
+            self.perform { try conversations.memory.saveProject(project, for: location.workspaceID) }
         }
         model.onChoicesUsed = { [weak self] folder, picks in
-            self?.perform { try self?.conversations.memory.saveChoices(picks, forFolder: folder) }
+            self?.perform { try conversations.memory.saveChoices(picks, forFolder: folder) }
         }
         model.onOpenExisting = { [weak self] summary in
             self?.openExistingConversation(summary, from: paneID)
@@ -373,7 +428,7 @@ extension AppModel {
         // Every clicked link comes here; openFromConversation decides what macOS may be given.
         model.handlesAnyLink = true
         model.openFile = { [weak self] path in self?.openConversationFile(path, paneID: paneID) }
-        model.imageFiles = conversationImageFiles
+        model.imageFiles = conversationImageFiles(forServer: serverID)
         model.openTerminal = { [weak self] in self?.openTerminalForConversation(paneID: paneID) }
         model.openTerminalInFolder = { [weak self] folder in
             self?.splitConversationPane(paneID, withTerminalAt: folder)
@@ -395,6 +450,7 @@ extension AppModel {
     /// Moves an open pane over to the conversation its tab was bound to. A message being sent
     /// finishes first: the model holding it is the only place it can come back to.
     func refreshConversationModel(paneID: PaneID) {
+        let conversations = conversationCoordinator(forPane: paneID)
         guard let location = conversationTab(paneID), let bound = location.pane.conversationID,
               let model = conversations.model(for: paneID), model.conversationID != bound else { return }
         guard model.isSending else {
@@ -415,7 +471,7 @@ extension AppModel {
             _ = model.isLive
         } onChange: { [weak self, weak model] in
             Task { @MainActor in
-                guard let self, let model, self.conversations.model(for: paneID) === model else { return }
+                guard let self, let model, self.conversationCoordinator(forPane: paneID).model(for: paneID) === model else { return }
                 model.syncAgentPages()
                 self.watchAgentPages(of: model, paneID: paneID)
             }
@@ -423,6 +479,7 @@ extension AppModel {
     }
 
     private func conversationWasCreated(_ summary: ConversationSummary, paneID: PaneID) {
+        let conversations = conversationCoordinator(forPane: paneID)
         guard let location = conversationTab(paneID) else { return }
         perform {
             try store.updateConversationSession(
@@ -451,14 +508,42 @@ extension AppModel {
 
     private func openConversationURL(_ url: URL, fromAgent: Bool, paneID: PaneID) {
         guard let location = conversationTab(paneID) else { return }
+        if let serverID = otherServerID(location.tab.serverID) {
+            openRemoteConversationLink(url, fromAgent: fromAgent, serverID: serverID, location: location)
+            return
+        }
         openFromConversation(url, fromAgent: fromAgent, workspaceID: location.workspaceID,
                              tabID: location.tab.id, paneID: paneID)
+    }
+
+    /// Both a page and a file named by a conversation on another server are that server's.
+    private func openRemoteConversationLink(
+        _ url: URL, fromAgent: Bool, serverID: String,
+        location: (workspaceID: WorkspaceID, groupID: TabGroupID, tab: Tab, pane: ConversationPaneSession)
+    ) {
+        if ["http", "https"].contains(url.scheme?.lowercased()) {
+            openRemoteURL(url, serverID: serverID, workspaceID: location.workspaceID, tabID: location.tab.id,
+                          takesFocus: !fromAgent)
+        } else if fromAgent {
+            return
+        } else if url.isFileURL || (url.scheme == nil && !url.path.isEmpty) {
+            openConversationFile(url.path(percentEncoded: false), paneID: location.pane.paneID)
+        } else if url.scheme?.lowercased() == "mailto" {
+            conversationFiles.composeMail(url)
+        } else {
+            refusedConversationLink = url
+        }
     }
 
     /// A file named in a conversation, routed as one clicked in a terminal is. The name is the
     /// agent's, so what would run by reaching its default application is only shown in Finder.
     func openConversationFile(_ path: String, paneID: PaneID) {
         guard let location = conversationTab(paneID) else { return }
+        if let serverID = otherServerID(location.tab.serverID) {
+            openRemoteFile(path, relativeTo: location.pane.folder, serverID: serverID,
+                           workspaceID: location.workspaceID, tabID: location.tab.id)
+            return
+        }
         let named = path.hasPrefix("/")
             ? URL(fileURLWithPath: path)
             : URL(fileURLWithPath: location.pane.folder, isDirectory: true).appendingPathComponent(path)
@@ -496,8 +581,29 @@ extension AppModel {
         return await panel.begin() == .OK ? panel.url?.path : nil
     }
 
+    /// A conversation opened with no folder known on its server asks before anything else.
+    func chooseFirstConversationFolder(paneID: PaneID) async {
+        conversationCoordinator(forPane: paneID).start()
+        guard let folder = await pickServerFolder(paneID: paneID) else { return }
+        chooseConversationFolder(folder, paneID: paneID)
+    }
+
+    private func pickServerFolder(paneID: PaneID) async -> String? {
+        let coordinator = conversationCoordinator(forPane: paneID)
+        guard let serverID = conversationServerID(ofPane: paneID), let session = coordinator.session,
+              let workspaceID = conversationTab(paneID)?.workspaceID else { return nil }
+        return await serverFolderPicks.pick(
+            paneID: paneID, serverName: remotePanes.name(of: serverID), session: session,
+            usedFolders: coordinator.memory.usedFolders(for: workspaceID).map(\.path))
+    }
+
     private func openTerminalForConversation(paneID: PaneID) {
         guard let location = conversationTab(paneID) else { return }
+        if let serverID = otherServerID(location.tab.serverID) {
+            open(.terminal, onOtherServer: serverID, at: .tab(location.workspaceID, location.groupID),
+                 directory: location.pane.folder)
+            return
+        }
         perform {
             try createTerminalTab(
                 workingDirectory: URL(fileURLWithPath: location.pane.folder, isDirectory: true),
@@ -528,6 +634,11 @@ extension AppModel {
     /// with otherwise. A folder that is gone is an error, never a terminal somewhere else.
     func splitConversationPane(_ paneID: PaneID, withTerminalAt folder: String) {
         guard let location = conversationTab(paneID) else { return }
+        if let serverID = otherServerID(location.tab.serverID) {
+            open(.terminal, onOtherServer: serverID,
+                 at: .split(location.workspaceID, location.groupID, .right), directory: folder)
+            return
+        }
         perform {
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory),
@@ -551,8 +662,9 @@ extension AppModel {
     private var browsableConversation: ConversationViewModel? {
         guard let pane = focusedConversationPane else { return nil }
         // Read so the menu asks again once a pane has made its model; the models are not observed.
-        _ = conversations.modelsGeneration
-        guard let model = conversations.model(for: pane.paneID),
+        let coordinator = conversationCoordinator(forPane: pane.paneID)
+        _ = coordinator.modelsGeneration
+        guard let model = coordinator.model(for: pane.paneID),
               model.canBrowseCatalogue, model.composerDisabledReason == nil else { return nil }
         return model
     }
@@ -562,8 +674,9 @@ extension AppModel {
     /// Find searches the artifacts panel, so there is nothing to find while it is hidden.
     private var searchableConversation: ConversationViewModel? {
         guard let pane = focusedConversationPane else { return nil }
-        _ = conversations.modelsGeneration
-        guard let model = conversations.model(for: pane.paneID), model.isShowingArtifacts else { return nil }
+        let coordinator = conversationCoordinator(forPane: pane.paneID)
+        _ = coordinator.modelsGeneration
+        guard let model = coordinator.model(for: pane.paneID), model.isShowingArtifacts else { return nil }
         return model
     }
 
@@ -583,19 +696,31 @@ extension AppModel {
     func observeConversationSummaries() {
         guard let session = conversations.session, observedConversationSession !== session else { return }
         observedConversationSession = session
-        trackConversationSummaries(of: session)
+        trackConversationSummaries(of: session, serverID: nil)
         trackConversationStates(of: session)
         watchForResumeFailures(in: session)
     }
 
-    private func trackConversationSummaries(of session: ConversationSession) {
+    /// Another server's coordinator, told of once. Its session starts with its first pane.
+    func observeConversationSummaries(of coordinator: ConversationCoordinator, serverID: String) {
+        guard let session = coordinator.session else { return }
+        trackConversationSummaries(of: session, serverID: serverID)
+        trackConversationStates(of: session)
+        watchForResumeFailures(in: session)
+    }
+
+    private func isCurrentConversationSession(_ session: ConversationSession) -> Bool {
+        allConversationCoordinators.contains { $0.session === session }
+    }
+
+    private func trackConversationSummaries(of session: ConversationSession, serverID: String?) {
         withObservationTracking {
             _ = session.conversations
         } onChange: { [weak self, weak session] in
             Task { @MainActor in
-                guard let self, let session, self.conversations.session === session else { return }
-                self.syncConversationTabs()
-                self.trackConversationSummaries(of: session)
+                guard let self, let session, self.isCurrentConversationSession(session) else { return }
+                self.syncConversationTabs(serverID: serverID)
+                self.trackConversationSummaries(of: session, serverID: serverID)
             }
         }
     }
@@ -608,31 +733,19 @@ extension AppModel {
             }
         } onChange: { [weak self, weak session] in
             Task { @MainActor in
-                guard let self, let session, self.conversations.session === session else { return }
-                self.conversations.refreshReadConversations()
+                guard let self, let session, self.isCurrentConversationSession(session) else { return }
+                self.allConversationCoordinators.forEach { $0.refreshReadConversations() }
                 self.forgetRowReadsOfMovedOnConversations()
                 self.markConversationsInFrontOfUserRead()
-                self.tellCompanionsAboutConversations()
                 self.trackConversationStates(of: session)
             }
         }
     }
 
-    /// Changes nothing else would report to a paired Companion: what a tab shows and how it is doing.
-    private func tellCompanionsAboutConversations() {
-        let shown = conversationTabs.map { location in
-            CompanionConversationTab(
-                tabID: location.tab.id, pane: location.pane,
-                activity: conversationState(for: location.tab)?.agentActivity)
-        }
-        guard shown != companionConversationTabs else { return }
-        companionConversationTabs = shown
-        companionHost.workspaceDidChange()
-    }
-
     private func forgetRowReadsOfMovedOnConversations() {
         for location in conversationTabs where rowAcknowledgedFinishedTabs.contains(location.tab.id) {
-            guard let id = location.pane.conversationID, let state = conversations.state(for: id),
+            guard let id = location.pane.conversationID,
+                  let state = existingCoordinator(forServer: location.tab.serverID)?.state(for: id),
                   state.agentActivity != .finished else { continue }
             rowAcknowledgedFinishedTabs.remove(location.tab.id)
         }
@@ -648,15 +761,16 @@ extension AppModel {
 
     func markConversationRead(_ tab: Tab) {
         guard let id = tab.conversationSession?.conversationID else { return }
-        conversations.markRead(id)
+        existingCoordinator(forServer: tab.serverID)?.markRead(id)
     }
 
-    private func syncConversationTabs() {
-        if conversations.session?.conversations.contains(where: { !$0.archived }) == true {
-            conversations.recordUsed()
+    private func syncConversationTabs(serverID: String?) {
+        guard let coordinator = existingCoordinator(forServer: serverID) else { return }
+        if coordinator.session?.conversations.contains(where: { !$0.archived }) == true {
+            coordinator.recordUsed()
         }
-        for location in conversationTabs {
-            guard let id = location.pane.conversationID, let summary = conversations.summary(for: id),
+        for location in conversationTabs where otherServerID(location.tab.serverID) == serverID {
+            guard let id = location.pane.conversationID, let summary = coordinator.summary(for: id),
                   location.pane.title != summary.title || location.pane.folder != summary.folder
                     || location.pane.agent != summary.agent else { continue }
             perform {
@@ -673,7 +787,9 @@ extension AppModel {
 
     /// What a tab has to announce: nothing for a finished turn already read.
     func conversationState(for tab: Tab) -> ConversationState? {
-        tab.conversationSession?.conversationID.flatMap { conversations.unreadState(for: $0) }
+        tab.conversationSession?.conversationID.flatMap {
+            existingCoordinator(forServer: tab.serverID)?.unreadState(for: $0)
+        }
     }
 
     /// The state that would show most urgently, so a workspace row says what needs the person.

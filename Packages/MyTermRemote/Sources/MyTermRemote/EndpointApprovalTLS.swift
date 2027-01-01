@@ -83,6 +83,9 @@ public final class EndpointApprovalTLS {
     fileprivate struct ApplicantPacket: Codable, Sendable {
         let approval: SignedAccountEnrollment
         let directoryRegistration: SignedAccountEnrollment
+        /// What the person calls the device, for the account's list of them. Left out when there is
+        /// none, so that the packet is the one an earlier receiver knows.
+        let deviceName: String?
     }
 
     private static let maximumApplicantPacket = 8 * 1024
@@ -152,7 +155,8 @@ public final class EndpointApprovalTLS {
     }
 
     public func sendApplicantRegistration(expiresAt: Date, identity: Curve25519.Signing.PrivateKey,
-                                          agreement: P256.KeyAgreement.PrivateKey) throws {
+                                          agreement: P256.KeyAgreement.PrivateKey,
+                                          deviceName: String? = nil) throws {
         let now = Date().timeIntervalSince1970
         let expiry = expiresAt.timeIntervalSince1970
         guard role == .applicant, !applicantFinished,
@@ -163,7 +167,8 @@ public final class EndpointApprovalTLS {
             approver: binding.approver, transcriptDigest: transcriptDigest(), expiresAt: Int64(expiry))
         let registration = try DirectoryKeyPossessionRequest(account: binding.accountAnchor, identity: identity, agreement: agreement)
         let packet = try ApplicantPacket(approval: SignedAccountEnrollment(proof, signer: identity),
-                                         directoryRegistration: registration.proposal)
+                                         directoryRegistration: registration.proposal,
+                                         deviceName: deviceName)
         let body = try JSONEncoder().encode(packet)
         guard body.count <= Self.maximumApplicantPacket else { throw RemoteError.messageTooLarge }
         var length = UInt32(body.count).bigEndian

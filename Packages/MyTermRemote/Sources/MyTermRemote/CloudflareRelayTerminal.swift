@@ -184,6 +184,12 @@ struct NativeRelayCarrier: Sendable {
         Data([starts ? 1 : 0]) + generation + ciphertext
     }
 
+    /// A frame numbered so that the server keeps them in order, for sending several at once.
+    func frame(_ ciphertext: Data, sequence: UInt32) -> Data {
+        var big = sequence.bigEndian
+        return Data([2]) + generation + withUnsafeBytes(of: &big) { Data($0) } + ciphertext
+    }
+
     func serverCiphertext(_ frame: Data) -> Data? {
         let size = frame.count - Self.headerSize
         guard (1...RelayTerminalTLS.maximumRecord).contains(size), frame.first == 0,

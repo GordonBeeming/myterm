@@ -10,7 +10,9 @@ struct WorkspaceDetail: View {
     @State private var browserRenameRoute: BrowserRoute?
     @State private var browserRenameTitle = ""
     @State private var isCreatingTab = false
-    @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
+    @State private var newTab: NewTabRequest?
+    @AppStorage(CompanionConversationServer.settingKey)
+    private var usesConversations = CompanionConversationServer.settingDefault
 
     var body: some View {
         Group {
@@ -28,18 +30,18 @@ struct WorkspaceDetail: View {
                             .navigationTitle(workspace.title)
                             .toolbar {
                                 ToolbarItemGroup(placement: .primaryAction) {
-                                    if scene.projection?.offersConversations == true {
+                                    if usesConversations, scene.projection?.offersConversations == true {
                                         Button("New conversation", systemImage: RemoteTabKind.conversation.companionSymbol) {
-                                            Task { await createTab(kind: .conversation) }
+                                            requestTab(.conversation)
                                         }
                                         .disabled(isCreatingTab)
                                     }
                                     Button("New terminal", systemImage: "plus.rectangle.on.rectangle") {
-                                        Task { await createTab(kind: .terminal) }
+                                        requestTab(.terminal)
                                     }
                                     .disabled(isCreatingTab)
                                     Button("New browser tab", systemImage: "globe.badge.chevron.backward") {
-                                        Task { await createTab(kind: .browser) }
+                                        requestTab(.browser)
                                     }
                                     .disabled(isCreatingTab)
                                 }
@@ -59,6 +61,9 @@ struct WorkspaceDetail: View {
                 ContentUnavailableView("Choose a workspace", systemImage: "terminal")
             }
         }
+        .serverChooser($newTab, account: scene.account) { request, serverID in
+            Task { await createTab(request, on: serverID) }
+        }
         .onChange(of: workspacePresentation) { _, _ in
             scene.path.removeAll()
         }
@@ -74,22 +79,19 @@ struct WorkspaceDetail: View {
             .disabled(browserRenameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Enter the name shown for this browser tab on the Mac.")
+            Text("Enter the name shown for this browser tab everywhere.")
         }
     }
 
     private func terminalList(_ workspace: RemoteWorkspaceItem) -> some View {
         List {
-            if let notice = scene.conversationNotice(usesConversations: usesConversations) {
-                Label(notice, systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
-            }
             ForEach(workspace.groups, id: \.id) { group in
                 Section("Terminal group") {
                     ForEach(group.tabs, id: \.id) { tab in
                         Button {
                             Task { await open(tab: tab, group: group) }
                         } label: {
-                            TabProjectionRow(tab: tab)
+                            TabProjectionRow(tab: tab, server: scene.paneServerLabel(forTab: tab.id))
                         }
                         .buttonStyle(.plain)
                         .contextMenu { tabMenu(tab: tab, group: group) }
@@ -106,93 +108,106 @@ struct WorkspaceDetail: View {
     }
 
     private func open(tab: RemoteTabProjection, group: RemoteTabGroupProjection) async {
-        guard let workspace, let connectionID = scene.selectedConnectionID else { return }
-        await scene.setSecondaryTerminal(nil)
-        guard scene.selectedConnectionID == connectionID else { return }
+        guard let workspace else { return }
+        scene.setSecondaryTerminal(nil)
         switch tab.kind {
         case .terminal:
-            guard let sessionID = tab.terminalSessionID?.rawValue else { return }
-            scene.path.append(.terminal(TerminalRoute(
-                connectionID: connectionID, workspaceID: workspace.id.rawValue,
-                groupID: group.id.rawValue, tabID: tab.id.rawValue,
-                sessionID: sessionID, title: tab.title
-            )))
+            guard let route = scene.terminalRoute(for: tab, groupID: group.id, workspaceID: workspace.id) else { return }
+            scene.path.append(.terminal(route))
         case .browser:
-            scene.path.append(.browser(BrowserRoute(
-                connectionID: connectionID, workspaceID: workspace.id.rawValue,
-                groupID: group.id.rawValue, tabID: tab.id.rawValue,
-                title: tab.title, url: tab.browserURL
-            )))
+            guard let route = scene.browserRoute(for: tab, groupID: group.id, workspaceID: workspace.id) else { return }
+            scene.path.append(.browser(route))
         case .conversation:
-            guard let route = scene.conversationRoute(for: tab, groupID: group.id,
-                                                      workspaceID: workspace.id) else { return }
+            guard let route = scene.conversationRoute(for: tab) else { return }
             scene.path.append(.conversation(route))
         }
     }
 
     @ViewBuilder
     private func tabMenu(tab: RemoteTabProjection, group: RemoteTabGroupProjection) -> some View {
-        // A conversation is titled by the Mac from its transcript.
+        // A conversation is titled by its server from the transcript.
         if tab.kind != .conversation {
             renameButton(tab: tab, group: group)
+        } else if let workspace {
+            TabMoveButtons(scene: scene, tabID: tab.id, group: group, groups: workspace.groups)
         }
     }
 
     private func renameButton(tab: RemoteTabProjection, group: RemoteTabGroupProjection) -> some View {
         Button("Rename") {
-            guard let workspace, let connectionID = scene.selectedConnectionID else { return }
-            if tab.kind == .terminal, let sessionID = tab.terminalSessionID?.rawValue {
-                scene.sheet = .terminalActions(TerminalRoute(
-                    connectionID: connectionID, workspaceID: workspace.id.rawValue,
-                    groupID: group.id.rawValue, tabID: tab.id.rawValue,
-                    sessionID: sessionID, title: tab.title
-                ))
-            } else if tab.kind == .browser {
+            guard let workspace else { return }
+            if let route = scene.terminalRoute(for: tab, groupID: group.id, workspaceID: workspace.id) {
+                scene.sheet = .terminalActions(route)
+            } else if let route = scene.browserRoute(for: tab, groupID: group.id, workspaceID: workspace.id) {
                 browserRenameTitle = tab.title
-                browserRenameRoute = BrowserRoute(
-                    connectionID: connectionID, workspaceID: workspace.id.rawValue,
-                    groupID: group.id.rawValue, tabID: tab.id.rawValue,
-                    title: tab.title, url: tab.browserURL
-                )
+                browserRenameRoute = route
             }
         }
     }
 
     private func renameBrowser(_ route: BrowserRoute) async {
         do {
-            _ = try await scene.command(.tabRename, metadata: MessageMetadata(
-                hostID: route.hostID, workspaceID: route.workspaceID,
-                groupID: route.groupID, tabID: route.tabID
-            ), payload: try JSONEncoder().encode(RemoteRenamePayload(title: browserRenameTitle)))
+            try await scene.renameTab(TabID(rawValue: route.tabID), to: browserRenameTitle)
             browserRenameRoute = nil
         } catch { scene.errorMessage = error.localizedDescription }
     }
 
-    private func createTab(kind: RemoteTabKind) async {
-        guard !isCreatingTab else { return }
-        isCreatingTab = true
-        defer { isCreatingTab = false }
-        // The list shows every pane's tabs, so the Mac's focused pane is the least surprising
-        // target when the user is not looking at one in particular.
-        guard let workspace,
-              let group = workspace.groups.first(where: { $0.id == workspace.focusedGroupID })
-                  ?? workspace.groups.first else {
+    private func requestTab(_ kind: RemoteTabKind) {
+        // The list shows every pane's tabs, so the first pane is the least surprising target.
+        guard let workspace, let group = workspace.groups.first else {
             scene.errorMessage = "This workspace has no pane to add a tab to."
             return
         }
+        newTab = NewTabRequest(kind: kind, groupID: group.id, workspaceID: workspace.id)
+    }
+
+    private func createTab(_ request: NewTabRequest, on serverID: String) async {
+        guard !isCreatingTab else { return }
+        isCreatingTab = true
+        defer { isCreatingTab = false }
         do {
-            let tabID = try await scene.createTab(kind, in: group.id, of: workspace.id)
-            guard kind == .conversation, scene.path.isEmpty,
-                  scene.selectedWorkspaceID == workspace.id.rawValue else { return }
+            let tabID = try await scene.createTab(request.kind, in: request.groupID, of: request.workspaceID,
+                                                  on: serverID)
+            guard request.kind == .conversation, scene.path.isEmpty,
+                  let route = scene.account?.conversationRoute(tabID: tabID.rawValue) else { return }
             // Its composer is the point of making one, and the list shows only what is pushed.
-            scene.openWhenListed = tabID
-            if let projection = scene.projection { scene.pushRequestedConversation(in: projection) }
+            scene.path = [.conversation(route)]
         } catch { scene.errorMessage = error.localizedDescription }
+    }
+}
+
+/// Moving a tab that has no actions sheet of its own.
+struct TabMoveButtons: View {
+    let scene: SceneModel
+    let tabID: TabID
+    let group: RemoteTabGroupProjection
+    let groups: [RemoteTabGroupProjection]
+
+    var body: some View {
+        let index = group.tabs.firstIndex { $0.id == tabID }
+        if let index, index > 0 {
+            Button("Move earlier", systemImage: "arrow.up") {
+                Task { await scene.moveTab(tabID, toIndex: index - 1) }
+            }
+        }
+        if let index, index < group.tabs.count - 1 {
+            Button("Move later", systemImage: "arrow.down") {
+                Task { await scene.moveTab(tabID, toIndex: index + 1) }
+            }
+        }
+        ForEach(Array(groups.enumerated()), id: \.element.id) { number, other in
+            if other.id != group.id {
+                Button("Move to group \(number + 1)", systemImage: "rectangle.split.2x1") {
+                    Task { await scene.moveTab(tabID, toGroup: other.id) }
+                }
+            }
+        }
     }
 }
 
 private struct TabProjectionRow: View {
     let tab: RemoteTabProjection
+    var server: String?
 
     var body: some View {
         HStack {
@@ -223,7 +238,7 @@ struct BrowserMetadataView: View {
     let scene: SceneModel
     let route: BrowserRoute
     var embedded = false
-    @State private var closeConfirmation: CloseConfirmationPrompt?
+    @State private var running: [String]?
     @State private var tabIndex = 0
 
     var body: some View {
@@ -237,53 +252,49 @@ struct BrowserMetadataView: View {
                     .toolbar { browserActions }
             }
         }
-        .alert("Close active browser tab?", isPresented: Binding(
-            get: { closeConfirmation != nil }, set: { if !$0 { closeConfirmation = nil } }
-        ), presenting: closeConfirmation) { prompt in
-            Button("Close anyway", role: .destructive) {
-                Task { await close(confirmationToken: prompt.token) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { prompt in
-            Text("These processes are still running: \(prompt.processNames.joined(separator: ", ")).")
+        .closeConfirmation($running, title: "Close active browser tab?") {
+            Task { await close(confirmed: true) }
         }
     }
 
+    @ViewBuilder
     private var browser: some View {
-        RemoteBrowserView(scene: scene, route: route) {
-            embedded ? AnyView(browserActions.labelStyle(.iconOnly)) : AnyView(EmptyView())
+        if let problem = scene.serverProblem(route.serverID) {
+            ContentUnavailableView(problem, systemImage: "network.slash",
+                                   description: Text("This tab resumes once the server is ready."))
+        } else {
+            RemoteBrowserView(scene: scene, route: route) {
+                embedded ? AnyView(browserActions.labelStyle(.iconOnly)) : AnyView(EmptyView())
+            }
+            .id(route)
         }
-        .id(route)
     }
 
     private var browserActions: some View {
         Menu("Browser actions", systemImage: "globe") {
             Stepper("Position \(tabIndex + 1)", value: $tabIndex, in: 0...255)
-            Button("Move to position") { Task { await reorder() } }
-            ForEach(Array(destinationGroups.enumerated()), id: \.element.id) { index, group in
-                Button("Move to group \(index + 1)") { Task { await move(to: group) } }
+            Button("Move to position") {
+                let tabID = route.tabID
+                let index = tabIndex
+                Task { await edit { try $0.reorderTab(tabID, to: index) } }
             }
-            Button("Close tab", role: .destructive) { Task { await close() } }
+            ForEach(Array(destinationGroups.enumerated()), id: \.element.id) { index, group in
+                Button("Move to group \(index + 1)") {
+                    let tabID = route.tabID
+                    let groupID = group.id.rawValue
+                    Task { await edit { try $0.moveTab(tabID, toGroup: groupID) } }
+                }
+            }
+            Button("Close tab", role: .destructive) { Task { await close(confirmed: false) } }
         }
     }
 
-    private func close(confirmationToken: String? = nil) async {
+    private func close(confirmed: Bool) async {
         do {
-            _ = try await scene.command(.tabClose, metadata: MessageMetadata(
-                hostID: route.hostID, workspaceID: route.workspaceID,
-                groupID: route.groupID, tabID: route.tabID
-            ), payload: try JSONEncoder().encode(RemoteClosePayload(
-                confirmedActiveProcesses: confirmationToken != nil,
-                confirmationToken: confirmationToken
-            )))
-            closeConfirmation = nil
-        } catch let failure as RemoteCommandFailure where failure.code == "confirmation_required" {
-            do {
-                let value = try JSONDecoder().decode(RemoteCloseConfirmation.self,
-                                                     from: failure.result ?? Data())
-                closeConfirmation = CloseConfirmationPrompt(processNames: value.processNames,
-                                                            token: value.confirmationToken)
-            } catch { scene.errorMessage = error.localizedDescription }
+            switch try await scene.closeTab(TabID(rawValue: route.tabID), confirmed: confirmed) {
+            case .closed: running = nil
+            case let .needsConfirmation(names): running = names
+            }
         } catch { scene.errorMessage = error.localizedDescription }
     }
 
@@ -292,28 +303,13 @@ struct BrowserMetadataView: View {
             .groups.filter { $0.id.rawValue != route.groupID } ?? []
     }
 
-    private func reorder() async {
+    private func edit(_ change: @escaping @Sendable (inout AccountLayout) throws -> Void) async {
         do {
-            _ = try await scene.command(.tabReorder, metadata: metadata(),
-                                        payload: try JSONEncoder().encode(RemoteTabIndexPayload(index: tabIndex)))
+            guard let account = scene.account else { throw AccountModelError.notConnected }
+            try await account.edit(change)
         } catch { scene.errorMessage = error.localizedDescription }
-    }
-
-    private func move(to group: RemoteTabGroupProjection) async {
-        do {
-            _ = try await scene.command(.tabMove, metadata: metadata(),
-                                        payload: try JSONEncoder().encode(RemoteTabMovePayload(
-                                            destinationGroupID: group.id
-                                        )))
-        } catch { scene.errorMessage = error.localizedDescription }
-    }
-
-    private func metadata() -> MessageMetadata {
-        MessageMetadata(hostID: route.hostID, workspaceID: route.workspaceID,
-                        groupID: route.groupID, tabID: route.tabID)
     }
 }
-
 
 struct WorkspaceActionsView: View {
     let scene: SceneModel
@@ -322,100 +318,77 @@ struct WorkspaceActionsView: View {
     @State private var title = ""
     @State private var isSubmitting = false
     @State private var actionError: String?
-    @State private var actionStatus: String?
-    @State private var actionConnectionID: SavedConnectionID?
-    @State private var closeConfirmation: CloseConfirmationPrompt?
+    @State private var running: [String]?
     @State private var color = ""
     @State private var destinationFolderID = ""
 
     var body: some View {
         NavigationStack {
             Form {
-                if !isAvailable {
-                    Text("Reconnect to the original Mac and wait for its workspace list before making changes.")
-                        .foregroundStyle(.secondary)
+                if workspace == nil {
+                    Text("This workspace is no longer available.").foregroundStyle(.secondary)
                 }
-                if isSubmitting { ProgressView("Saving on Mac…") }
+                if isSubmitting { ProgressView("Saving…") }
                 if let actionError { Text(actionError).foregroundStyle(.red).accessibilityIdentifier("workspace-action-error") }
-                if let actionStatus { Text(actionStatus).foregroundStyle(.secondary) }
                 Section("Workspace") {
                     TextField("Name", text: $title)
                     Button("Rename workspace") {
-                        Task { await saveWorkspace() }
+                        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let id = workspaceID
+                        Task { await edit(dismisses: true) { try $0.updateWorkspace(id) { $0.title = title } } }
                     }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > 256 || isSubmitting)
-                    if title.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > 256 {
+                    .disabled(!RenameRule.accepts(title))
+                    if RenameRule.isTooLong(title) {
                         Text("This name is too long. Shorten it before renaming.").font(.footnote).foregroundStyle(.red)
                     }
-                    if workspace != nil {
-                        Button("Pin or unpin") { Task { await togglePin() } }
-                        Picker("Color", selection: $color) {
-                            Text("Default").tag("")
-                            ForEach(WorkspaceColor.allCases, id: \.rawValue) { value in
-                                Text(value.rawValue.capitalized).tag(value.rawValue)
-                            }
-                        }
-                        Button("Apply color") { Task { await applyWorkspaceColor() } }
-                        Picker("Folder", selection: $destinationFolderID) {
-                            Text("Top level").tag("")
-                            ForEach(scene.projection?.folders ?? [], id: \.id) { folder in
-                                Text(folder.title).tag(folder.id.rawValue.uuidString)
-                            }
-                        }
-                        Button("Move workspace") { Task { await moveWorkspace() } }
-                        Menu("Reorder workspace") {
-                            ForEach(otherWorkspaces, id: \.id) { target in
-                                Button("Before \(target.title)") { Task { await reorder(before: target) } }
-                            }
-                            Button("Move to end") { Task { await reorder(before: nil) } }
-                        }
-                        Button("Close workspace", role: .destructive) { Task { await closeWorkspace() } }
+                    Button("Pin or unpin") {
+                        let id = workspaceID
+                        Task { await edit { try $0.updateWorkspace(id) { $0.isPinned.toggle() } } }
                     }
+                    Picker("Color", selection: $color) {
+                        Text("Default").tag("")
+                        ForEach(WorkspaceColor.allCases, id: \.rawValue) { value in
+                            Text(value.rawValue.capitalized).tag(value.rawValue)
+                        }
+                    }
+                    Button("Apply color") {
+                        let value = color.isEmpty ? nil : color
+                        let id = workspaceID
+                        Task { await edit { try $0.updateWorkspace(id) { $0.color = value } } }
+                    }
+                    Picker("Folder", selection: $destinationFolderID) {
+                        Text("Top level").tag("")
+                        ForEach(scene.projection?.folders ?? [], id: \.id) { folder in
+                            Text(folder.title).tag(folder.id.rawValue.uuidString)
+                        }
+                    }
+                    Button("Move workspace") {
+                        let folder = UUID(uuidString: destinationFolderID)
+                        let id = workspaceID
+                        Task { await edit { try $0.moveWorkspace(id, toFolder: folder) } }
+                    }
+                    Menu("Reorder workspace") {
+                        ForEach(otherWorkspaces, id: \.id) { target in
+                            Button("Before \(target.title)") { reorder(before: target.id.rawValue) }
+                        }
+                        Button("Move to end") { reorder(before: nil) }
+                    }
+                    Button("Close workspace", role: .destructive) { Task { await close(confirmed: false) } }
                 }
             }
-            .disabled(!isAvailable || isSubmitting)
+            .disabled(workspace == nil || isSubmitting)
             .navigationTitle("Workspace actions")
             .toolbar { Button("Done") { dismiss() }.disabled(isSubmitting) }
             .interactiveDismissDisabled(isSubmitting)
             .onAppear {
-                if actionConnectionID == nil { actionConnectionID = scene.selectedConnectionID }
                 title = workspace?.title ?? ""
                 color = workspace?.color?.rawValue ?? ""
                 destinationFolderID = workspace?.folderID?.rawValue.uuidString ?? ""
             }
-            .alert("Close active workspace?", isPresented: Binding(
-                get: { closeConfirmation != nil }, set: { if !$0 { closeConfirmation = nil } }
-            ), presenting: closeConfirmation) { prompt in
-                Button("Close anyway", role: .destructive) {
-                    Task { await closeWorkspace(confirmationToken: prompt.token) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { prompt in
-                Text("These processes are still running: \(prompt.processNames.joined(separator: ", ")).")
+            .closeConfirmation($running, title: "Close active workspace?") {
+                Task { await close(confirmed: true) }
             }
         }
-    }
-
-    private var isAvailable: Bool {
-        actionConnectionID != nil && actionConnectionID == scene.selectedConnectionID
-            && scene.connectionPhase == .online && scene.hasFreshProjection && workspace != nil
-    }
-
-    private func beginAction() -> Bool {
-        guard !isSubmitting else { return false }
-        actionStatus = nil
-        guard isAvailable else {
-            actionError = "Reconnect to the original Mac before making this change."
-            return false
-        }
-        actionError = nil
-        isSubmitting = true
-        return true
-    }
-
-    private func finishAction() {
-        isSubmitting = false
-        if actionError == nil && closeConfirmation == nil { actionStatus = "Saved on Mac." }
     }
 
     private var workspace: RemoteWorkspaceItem? {
@@ -426,90 +399,36 @@ struct WorkspaceActionsView: View {
         scene.projection?.workspaces.filter { $0.id.rawValue != workspaceID } ?? []
     }
 
-    private func saveWorkspace() async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let hostID = scene.selectedHostID, let workspace else { actionError = "This workspace is no longer available."; return }
+    private func reorder(before target: UUID?) {
+        let id = workspaceID
+        Task { await edit { try $0.reorderWorkspace(id, before: target) } }
+    }
+
+    private func edit(dismisses: Bool = false,
+                      _ change: @escaping @Sendable (inout AccountLayout) throws -> Void) async {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        actionError = nil
         do {
-            _ = try await scene.command(.workspaceRename, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteRenamePayload(title: title)))
-            dismiss()
+            guard let account = scene.account else { throw AccountModelError.notConnected }
+            try await account.edit(change)
+            if dismisses { dismiss() }
         } catch { actionError = error.localizedDescription }
     }
 
-    private func togglePin() async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let workspace, let hostID = scene.selectedHostID else { actionError = "This workspace is no longer available."; return }
+    private func close(confirmed: Bool) async {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        actionError = nil
         do {
-            _ = try await scene.command(.workspacePin, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteBooleanPayload(value: !workspace.isPinned)))
+            switch try await scene.closeWorkspace(WorkspaceID(rawValue: workspaceID), confirmed: confirmed) {
+            case .closed: dismiss()
+            case let .needsConfirmation(names): running = names
+            }
         } catch { actionError = error.localizedDescription }
     }
-
-    private func applyWorkspaceColor() async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let workspace, let hostID = scene.selectedHostID else { actionError = "This workspace is no longer available."; return }
-        do {
-            _ = try await scene.command(.workspaceColor, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteColorPayload(value: color.isEmpty ? nil : color)))
-        } catch { actionError = error.localizedDescription }
-    }
-
-    private func reorder(before target: RemoteWorkspaceItem?) async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let workspace, let hostID = scene.selectedHostID else { actionError = "This workspace is no longer available."; return }
-        do {
-            _ = try await scene.command(.workspaceReorder, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteReorderPayload(beforeID: target?.id.rawValue)))
-        } catch { actionError = error.localizedDescription }
-    }
-
-    private func moveWorkspace() async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let workspace, let hostID = scene.selectedHostID else { actionError = "This workspace is no longer available."; return }
-        let destination = destinationFolderID.isEmpty
-            ? nil : UUID(uuidString: destinationFolderID).map(WorkspaceFolderID.init(rawValue:))
-        do {
-            _ = try await scene.command(.workspaceMove, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteWorkspaceMovePayload(
-                destinationFolderID: destination
-            )))
-        } catch { actionError = error.localizedDescription }
-    }
-
-    private func closeWorkspace(confirmationToken: String? = nil) async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let workspace, let hostID = scene.selectedHostID else { actionError = "This workspace is no longer available."; return }
-        do {
-            _ = try await scene.command(.workspaceClose, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteClosePayload(
-                confirmedActiveProcesses: confirmationToken != nil,
-                confirmationToken: confirmationToken
-            )))
-            closeConfirmation = nil
-            dismiss()
-        } catch let failure as RemoteCommandFailure where failure.code == "confirmation_required" {
-            do {
-                let value = try JSONDecoder().decode(RemoteCloseConfirmation.self,
-                                                     from: failure.result ?? Data())
-                closeConfirmation = CloseConfirmationPrompt(processNames: value.processNames,
-                                                            token: value.confirmationToken)
-            } catch { actionError = error.localizedDescription }
-        } catch { actionError = error.localizedDescription }
-    }
-
-
 }
 
 struct FolderActionsView: View {
@@ -519,23 +438,22 @@ struct FolderActionsView: View {
     @State private var title = ""
     @State private var isSubmitting = false
     @State private var actionError: String?
-    @State private var actionStatus: String?
-    @State private var actionConnectionID: SavedConnectionID?
-    @State private var closeConfirmation: CloseConfirmationPrompt?
     @State private var color = WorkspaceColor.blue.rawValue
 
     var body: some View {
         NavigationStack {
             Form {
-                if !isAvailable { Text("Reconnect to the original Mac and wait for its folder list before making changes.") }
-                if isSubmitting { ProgressView("Saving on Mac…") }
+                if folder == nil { Text("This folder is no longer available.").foregroundStyle(.secondary) }
+                if isSubmitting { ProgressView("Saving…") }
                 if let actionError { Text(actionError).foregroundStyle(.red).accessibilityIdentifier("folder-action-error") }
-                if let actionStatus { Text(actionStatus).foregroundStyle(.secondary) }
                 TextField("Folder name", text: $title)
-                Button("Rename folder") { Task { await rename() } }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || title.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > 256)
-                if title.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > 256 {
+                Button("Rename folder") {
+                    let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let id = folderID
+                    Task { await edit { try $0.updateFolder(id) { $0.title = title } } }
+                }
+                .disabled(!RenameRule.accepts(title))
+                if RenameRule.isTooLong(title) {
                     Text("This name is too long. Shorten it before renaming.").font(.footnote).foregroundStyle(.red)
                 }
                 Picker("Color", selection: $color) {
@@ -543,120 +461,57 @@ struct FolderActionsView: View {
                         Text(value.rawValue.capitalized).tag(value.rawValue)
                     }
                 }
-                Button("Apply color") { Task { await applyColor() } }
+                Button("Apply color") {
+                    let value = color
+                    let id = folderID
+                    Task { await edit { try $0.updateFolder(id) { $0.color = value } } }
+                }
                 Menu("Reorder folder") {
                     ForEach(otherFolders, id: \.id) { folder in
-                        Button("Before \(folder.title)") { Task { await reorder(before: folder) } }
+                        Button("Before \(folder.title)") { reorder(before: folder.id.rawValue) }
                     }
-                    Button("Move to end") { Task { await reorder(before: nil) } }
+                    Button("Move to end") { reorder(before: nil) }
                 }
-                Button("Delete folder", role: .destructive) { Task { await close() } }
+                // Its workspaces move to the top level, so nothing running is stopped.
+                Button("Delete folder", role: .destructive) {
+                    let id = folderID
+                    Task { await edit(dismisses: true) { try $0.removeFolder(id) } }
+                }
             }
-            .disabled(!isAvailable || isSubmitting)
+            .disabled(folder == nil || isSubmitting)
             .navigationTitle("Folder actions")
             .toolbar { Button("Done") { dismiss() }.disabled(isSubmitting) }
             .interactiveDismissDisabled(isSubmitting)
             .onAppear {
-                if actionConnectionID == nil { actionConnectionID = scene.selectedConnectionID }
-                title = scene.projection?.folders.first(where: { $0.id.rawValue == folderID })?.title ?? ""
-                color = scene.projection?.folders.first(where: { $0.id.rawValue == folderID })?.color.rawValue ?? WorkspaceColor.blue.rawValue
-            }
-            .alert("Close active folder?", isPresented: Binding(
-                get: { closeConfirmation != nil }, set: { if !$0 { closeConfirmation = nil } }
-            ), presenting: closeConfirmation) { prompt in
-                Button("Close anyway", role: .destructive) {
-                    Task { await close(confirmationToken: prompt.token) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { prompt in
-                Text("These processes are still running: \(prompt.processNames.joined(separator: ", ")).")
+                title = folder?.title ?? ""
+                color = folder?.color.rawValue ?? WorkspaceColor.blue.rawValue
             }
         }
     }
 
-    private var isAvailable: Bool {
-        actionConnectionID != nil && actionConnectionID == scene.selectedConnectionID
-            && scene.connectionPhase == .online && scene.hasFreshProjection
-            && scene.projection?.folders.contains(where: { $0.id.rawValue == folderID }) == true
-    }
-
-    private func beginAction() -> Bool {
-        guard !isSubmitting else { return false }
-        actionStatus = nil
-        guard isAvailable else {
-            actionError = "Reconnect to the original Mac before making this change."
-            return false
-        }
-        actionError = nil
-        isSubmitting = true
-        return true
-    }
-
-    private func finishAction() {
-        isSubmitting = false
-        if actionError == nil && closeConfirmation == nil { actionStatus = "Saved on Mac." }
-    }
-
-    private func metadata() -> MessageMetadata? {
-        guard let hostID = scene.selectedHostID else { return nil }
-        return MessageMetadata(hostID: hostID, folderID: folderID)
+    private var folder: RemoteFolderProjection? {
+        scene.projection?.folders.first { $0.id.rawValue == folderID }
     }
 
     private var otherFolders: [RemoteFolderProjection] {
         scene.projection?.folders.filter { $0.id.rawValue != folderID } ?? []
     }
 
-    private func rename() async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let metadata = metadata() else { actionError = "This folder is no longer available."; return }
-        do {
-            _ = try await scene.command(.folderRename, metadata: metadata,
-                                        payload: try JSONEncoder().encode(RemoteRenamePayload(title: title)))
-        } catch { actionError = error.localizedDescription }
+    private func reorder(before target: UUID?) {
+        let id = folderID
+        Task { await edit { try $0.reorderFolder(id, before: target) } }
     }
 
-    private func applyColor() async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let metadata = metadata() else { actionError = "This folder is no longer available."; return }
+    private func edit(dismisses: Bool = false,
+                      _ change: @escaping @Sendable (inout AccountLayout) throws -> Void) async {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        actionError = nil
         do {
-            _ = try await scene.command(.folderColor, metadata: metadata,
-                                        payload: try JSONEncoder().encode(RemoteColorPayload(value: color)))
-        } catch { actionError = error.localizedDescription }
-    }
-
-    private func reorder(before target: RemoteFolderProjection?) async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let metadata = metadata() else { actionError = "This folder is no longer available."; return }
-        do {
-            _ = try await scene.command(.folderReorder, metadata: metadata,
-                                        payload: try JSONEncoder().encode(RemoteReorderPayload(
-                                            beforeID: target?.id.rawValue
-                                        )))
-        } catch { actionError = error.localizedDescription }
-    }
-
-    private func close(confirmationToken: String? = nil) async {
-        guard beginAction() else { return }
-        defer { finishAction() }
-        guard let metadata = metadata() else { actionError = "This folder is no longer available."; return }
-        do {
-            _ = try await scene.command(.folderClose, metadata: metadata,
-                                        payload: try JSONEncoder().encode(RemoteClosePayload(
-                                            confirmedActiveProcesses: confirmationToken != nil,
-                                            confirmationToken: confirmationToken
-                                        )))
-            closeConfirmation = nil
-            dismiss()
-        } catch let failure as RemoteCommandFailure where failure.code == "confirmation_required" {
-            do {
-                let value = try JSONDecoder().decode(RemoteCloseConfirmation.self,
-                                                     from: failure.result ?? Data())
-                closeConfirmation = CloseConfirmationPrompt(processNames: value.processNames,
-                                                            token: value.confirmationToken)
-            } catch { actionError = error.localizedDescription }
+            guard let account = scene.account else { throw AccountModelError.notConnected }
+            try await account.edit(change)
+            if dismisses { dismiss() }
         } catch { actionError = error.localizedDescription }
     }
 }

@@ -74,10 +74,8 @@ targets:
           NSAllowsArbitraryLoadsInWebContent: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
-        NSCameraUsageDescription: Scan a MyTerm pairing code from your Mac.
+        NSCameraUsageDescription: Take a photo to attach to a conversation.
         NSLocalNetworkUsageDescription: Connect to a MyTerm relay hosted on your local network.
-        UIBackgroundModes:
-          - remote-notification
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

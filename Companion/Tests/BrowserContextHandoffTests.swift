@@ -1,19 +1,18 @@
 import Foundation
+import MyTermRemote
 import XCTest
 import UIKit
 @testable import MyTermCompanion
 
 @MainActor
 final class BrowserContextHandoffTests: XCTestCase {
-    private let connection = SavedConnectionID(relayOrigin: "https://relay.example", accountID: UUID(), hostID: UUID())
     private var capture: CompanionBrowserCapture {
         CompanionBrowserCapture(url: "https://example.com/settings", title: "Settings",
             selectedText: "Save changes", screenshot: nil, notes: [])
     }
 
     func testContextAppendsWithoutReplacingAnExistingDraftOrClaimingScreenshotDelivery() throws {
-        let result = try capture.appending(instructions: "  Fix button spacing  ", to: "Existing instruction",
-            capturedConnection: connection, currentConnection: connection)
+        let result = try capture.appending(instructions: "  Fix button spacing  ", to: "Existing instruction")
         XCTAssertTrue(result.hasPrefix("Existing instruction\n\nFix button spacing"))
         XCTAssertTrue(result.contains("URL: https://example.com/settings"))
         XCTAssertTrue(result.contains("Selected page text (context):\nSave changes"))
@@ -22,27 +21,18 @@ final class BrowserContextHandoffTests: XCTestCase {
 
     func testOversizeAppendFailsBeforeTheExistingDraftCanBeReplaced() {
         let original = String(repeating: "a", count: TerminalComposerDraft.maximumUTF8Bytes)
-        XCTAssertThrowsError(try capture.appending(instructions: "", to: original,
-            capturedConnection: connection, currentConnection: connection)) { error in
+        XCTAssertThrowsError(try capture.appending(instructions: "", to: original)) { error in
                 XCTAssertTrue(error is BrowserContextHandoffError)
         }
         XCTAssertEqual(original.utf8.count, TerminalComposerDraft.maximumUTF8Bytes)
     }
 
-    func testSwitchingHostOrDisconnectingCannotAppendToTheNewMacDraft() {
-        let other = SavedConnectionID(relayOrigin: connection.relayOrigin,
-                                     accountID: connection.accountID, hostID: UUID())
-        for current in [Optional(other), nil] {
-            XCTAssertThrowsError(try capture.appending(instructions: "", to: "",
-                capturedConnection: connection, currentConnection: current))
-        }
-    }
     func testNavigatedArtifactFileBecomesCapturedContextSourceRatherThanOriginalFile() throws {
         let original = URL(fileURLWithPath: "/private/tmp/browser-project/index.html")
-        let artifactHost = "capture-test.myterm-artifact.invalid"
-        let navigated = try XCTUnwrap(URL(string: "http://\(artifactHost)/docs/settings.html?tab=layout#spacing"))
-        let source = try XCTUnwrap(RemoteBrowserView.captureSourceURL(navigated, source: original,
-                                                                 artifactHost: artifactHost))
+        let navigated = try XCTUnwrap(URL(string:
+            "file:///private/tmp/browser-project/docs/settings.html?tab=layout#spacing"))
+        let served = try XCTUnwrap(RemoteFileSchemeHandler.url(for: navigated))
+        let source = try XCTUnwrap(RemoteBrowserView.captureSourceURL(NativeRemoteBrowser().displayURL(served)))
         let context = CompanionBrowserCapture(url: source.absoluteString, title: "Settings",
             selectedText: "Spacing", screenshot: nil, notes: []).context(instructions: "Fix this")
         XCTAssertEqual(source.path, "/private/tmp/browser-project/docs/settings.html")
@@ -51,7 +41,7 @@ final class BrowserContextHandoffTests: XCTestCase {
         XCTAssertTrue(context.contains("URL: \(source.absoluteString)"))
         XCTAssertFalse(context.contains(original.absoluteString))
         let external = try XCTUnwrap(URL(string: "https://example.com/other"))
-        XCTAssertEqual(RemoteBrowserView.captureSourceURL(external, source: original, artifactHost: artifactHost), external)
+        XCTAssertEqual(RemoteBrowserView.captureSourceURL(external), external)
     }
 
     func testReplacementCaptureGetsItsOwnPreviewAndPreservesOriginalScreenshotBytes() throws {
@@ -86,17 +76,9 @@ final class BrowserContextHandoffTests: XCTestCase {
             selectedText: "", screenshot: nil, notes: []).previewImage)
     }
 
-    func testCaptureRejectsMissingUnsafeOrUnmappableArtifactSourceInsteadOfExposingTransportAddress() throws {
-        let host = "capture-test.myterm-artifact.invalid"
-        let artifact = try XCTUnwrap(URL(string: "http://\(host)/other.html"))
-        let original = URL(fileURLWithPath: "/private/tmp/browser-project/index.html")
-        XCTAssertNil(RemoteBrowserView.captureSourceURL(artifact, source: nil, artifactHost: host))
-        XCTAssertNil(RemoteBrowserView.captureSourceURL(artifact, source: URL(string: "https://example.com"), artifactHost: host))
-        XCTAssertNil(RemoteBrowserView.captureSourceURL(nil, source: original, artifactHost: host))
-        let traversal = try XCTUnwrap(URL(string: "http://\(host)/../outside.html"))
-        XCTAssertNil(RemoteBrowserView.captureSourceURL(traversal, source: original, artifactHost: host))
-        let otherInternal = try XCTUnwrap(URL(string: "http://another.myterm-artifact.invalid/other.html"))
-        XCTAssertNil(RemoteBrowserView.captureSourceURL(otherInternal, source: original, artifactHost: host))
+    func testCaptureRejectsAMissingAddressAndTheNamesThisAppGives() throws {
+        XCTAssertNil(RemoteBrowserView.captureSourceURL(nil))
+        let served = RemoteFileSchemeHandler.url(for: URL(fileURLWithPath: "/srv/other.html"))
+        XCTAssertNil(RemoteBrowserView.captureSourceURL(served))
     }
-
 }

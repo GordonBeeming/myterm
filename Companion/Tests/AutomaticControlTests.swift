@@ -7,7 +7,7 @@ import XCTest
 @testable import MyTermCompanion
 
 /// Take control automatically (#277). Keys typed on a view-only terminal ask for control and wait
-/// for the answer. They are sent once if the Mac accepts, and dropped on a rejection, a stale
+/// for the answer. They are sent once if the server accepts, and dropped on a rejection, a stale
 /// revision or a timeout, following the takeover rules of #139.
 @MainActor
 final class AutomaticControlTests: XCTestCase {
@@ -15,8 +15,7 @@ final class AutomaticControlTests: XCTestCase {
     private let otherClient = UUID()
 
     private func route() -> TerminalRoute {
-        TerminalRoute(connectionID: SavedConnectionID(relayOrigin: "https://relay.example",
-                                                      accountID: UUID(), hostID: UUID()),
+        TerminalRoute(connectionID: testConnection(),
                       workspaceID: UUID(), groupID: UUID(), tabID: UUID(), sessionID: UUID(), title: "Shell")
     }
 
@@ -37,6 +36,61 @@ final class AutomaticControlTests: XCTestCase {
 
     private func bytes(_ text: String) -> Data { Data(text.utf8) }
 
+    // MARK: Control across a lost connection
+
+    /// Held control at revision 5, then lost the connection.
+    private func interrupted() -> TerminalSurfaceState {
+        let state = viewer()
+        state.beginNativeControlRequest(take: true)
+        state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
+        XCTAssertTrue(state.ownsControl)
+        state.nativeConnectionInterrupted()
+        state.nativeConnectionInterrupted()
+        XCTAssertEqual(state.receiveTypedInput(bytes("typed during the pause")), .dropped,
+                       "Nothing typed while disconnected is kept to be sent later")
+        return state
+    }
+
+    private func reattach(_ state: TerminalSurfaceState, to controller: NativeTerminalWire.Controller) {
+        state.presentNativeCheckpoint(Data("$ ".utf8), sequence: 2, generation: UUID())
+        state.applyNativeControl(controller, ownClient: ownClient)
+        state.finishNativeCheckpoint(ownClient: ownClient)
+    }
+
+    func testControlComesBackWithTheConnection() {
+        let state = interrupted()
+        reattach(state, to: controller(ownClient, revision: 5))
+        XCTAssertTrue(state.ownsControl)
+        XCTAssertFalse(state.needsControlBack)
+        XCTAssertNil(state.releaseAcceptedInput())
+    }
+
+    func testControlSomeoneElseTookMeanwhileStaysTheirs() {
+        for owner in [otherClient, nil] {
+            let state = interrupted()
+            reattach(state, to: controller(owner, revision: 7))
+            XCTAssertFalse(state.ownsControl)
+            XCTAssertFalse(state.needsControlBack)
+        }
+    }
+
+    func testAServerThatForgotTheLeaseIsAskedAgain() {
+        let state = interrupted()
+        reattach(state, to: controller(nil, revision: 0))
+        XCTAssertFalse(state.ownsControl, "Nothing is sent until the server grants it")
+        XCTAssertTrue(state.needsControlBack)
+    }
+
+    func testReleasedControlDoesNotComeBack() {
+        let state = viewer()
+        state.beginNativeControlRequest(take: true)
+        state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
+        state.beginNativeControlRequest(take: false)
+        state.nativeConnectionInterrupted()
+        reattach(state, to: controller(ownClient, revision: 5))
+        XCTAssertFalse(state.ownsControl)
+    }
+
     // MARK: Setting off
 
     func testWithTheSettingOffTypingOnAViewOnlyTerminalDoesNotTakeControl() async {
@@ -55,13 +109,14 @@ final class AutomaticControlTests: XCTestCase {
         let state = viewer()
         XCTAssertEqual(state.receiveTypedInput(bytes("l")), .requestControl(attempt: state.heldInput.attempt))
         XCTAssertEqual(state.receiveTypedInput(bytes("s")), .held)
-        XCTAssertNil(state.releaseAcceptedInput(), "Nothing is sent before the Mac accepts")
+        XCTAssertNil(state.releaseAcceptedInput(), "Nothing is sent before the server accepts")
     }
 
     func testAcceptedTakeoverSendsTheHeldKeysOnce() {
         let state = viewer(revision: 4)
         _ = state.receiveTypedInput(bytes("l"))
         _ = state.receiveTypedInput(bytes("s"))
+        state.beginNativeControlRequest(take: true)
         state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         XCTAssertTrue(state.ownsControl)
         XCTAssertEqual(state.releaseAcceptedInput(), bytes("ls"))
@@ -72,6 +127,7 @@ final class AutomaticControlTests: XCTestCase {
     func testKeyTypedAfterAcceptanceIsSentBehindTheHeldKeys() {
         let state = viewer()
         _ = state.receiveTypedInput(bytes("l"))
+        state.beginNativeControlRequest(take: true)
         state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         XCTAssertEqual(state.receiveTypedInput(bytes("s")), .send(bytes("ls")))
         XCTAssertNil(state.releaseAcceptedInput())
@@ -84,6 +140,7 @@ final class AutomaticControlTests: XCTestCase {
         XCTAssertFalse(state.heldInput.isHolding)
         XCTAssertFalse(state.ownsControl, "The device stays a viewer")
         XCTAssertEqual(state.controllerConnectionID, otherClient, "and shows the actual controller")
+        state.beginNativeControlRequest(take: true)
         state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         XCTAssertNil(state.releaseAcceptedInput(), "A key from a rejected attempt is never sent")
     }
@@ -139,6 +196,7 @@ final class AutomaticControlTests: XCTestCase {
 
     func testControllerSendsStraightAway() {
         let state = viewer()
+        state.beginNativeControlRequest(take: true)
         state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         XCTAssertEqual(state.receiveTypedInput(bytes("l")), .send(bytes("l")))
     }
@@ -183,12 +241,14 @@ final class AutomaticControlTests: XCTestCase {
         pending.beginUserControlRequest()
         XCTAssertFalse(pending.takesControlOnView, "A request is already on its way")
         let owner = viewer()
+        owner.beginNativeControlRequest(take: true)
         owner.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         XCTAssertFalse(owner.takesControlOnView, "This device already has control")
     }
 
     func testAfterTheOtherDeviceTypesBackTypingHereTakesControlAgain() {
         let state = viewer(revision: 4)
+        state.beginNativeControlRequest(take: true)
         state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         state.applyNativeControl(controller(otherClient, revision: 6), ownClient: ownClient)
         XCTAssertFalse(state.ownsControl)
@@ -232,7 +292,7 @@ final class AutomaticControlTests: XCTestCase {
     func testAnsweredRequestDoesNotExpire() {
         let state = viewer(revision: 4)
         _ = state.receiveTypedInput(bytes("l"))
-        state.beginUserControlRequest()
+        state.beginNativeControlRequest(take: true)
         let serial = state.controlRequestSerial
         state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         state.expireControlRequest(serial: serial)
@@ -246,6 +306,7 @@ final class AutomaticControlTests: XCTestCase {
         XCTAssertFalse(state.heldInput.isHolding)
         _ = state.receiveTypedInput(bytes("a"))
         XCTAssertEqual(state.receiveTypedInput(bytes("a"), asksForControl: false), .held, "A repeat waits with its press")
+        state.beginNativeControlRequest(take: true)
         state.applyNativeControl(controller(ownClient, revision: 5), ownClient: ownClient)
         XCTAssertEqual(state.releaseAcceptedInput(), bytes("aa"))
         XCTAssertEqual(state.receiveTypedInput(bytes("b"), asksForControl: false), .send(bytes("b")))
@@ -282,7 +343,7 @@ final class AutomaticControlTests: XCTestCase {
     func testAnExplicitRequestDropsKeysHeldForAnAutomaticOne() {
         let state = viewer()
         _ = state.receiveTypedInput(bytes("l"))
-        state.beginUserControlRequest()
+        state.beginNativeControlRequest(take: true)
         // An update that is not the answer clears the pending flag, and the person taps Take over.
         state.applyNativeControl(controller(otherClient, revision: 4), ownClient: ownClient)
         state.beginUserControlRequest(supersedesHeldInput: true)

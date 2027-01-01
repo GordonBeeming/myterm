@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use crate::conversation::protocol::{ErrorCode, Failure};
 use crate::conversation::util::{lock, prefix};
+use crate::process_end::collect;
 
 /// A longer line than this is not something Codex means to send.
 const LINE_LIMIT: u64 = 32 * 1024 * 1024;
@@ -126,6 +127,10 @@ impl Client {
         Ok(client)
     }
 
+    pub fn process(&self) -> Option<libc::pid_t> {
+        libc::pid_t::try_from(lock(&self.child).id()).ok()
+    }
+
     pub fn write(&self, message: Value) -> Result<(), Failure> {
         self.lines
             .send(format!("{message}\n"))
@@ -177,7 +182,7 @@ impl Drop for Client {
         self.shared.closing.store(true, Ordering::SeqCst);
         let mut child = lock(&self.child);
         kill_group(&child);
-        if let Err(error) = child.wait() {
+        if let Err(error) = collect(&mut child) {
             log_error!("Could not wait for Codex to stop: {error}.");
         }
     }

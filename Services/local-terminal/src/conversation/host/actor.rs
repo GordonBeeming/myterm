@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::older::staying;
 use super::{recovery, Core, Host, DELTA_LIMIT};
 use crate::conversation::agent::AgentFactory;
 use crate::conversation::agent::{
@@ -22,7 +23,8 @@ use crate::conversation::events::{
 };
 use crate::conversation::gh;
 use crate::conversation::images;
-use crate::conversation::protocol::{Decision, ErrorCode, Failure};
+use crate::conversation::processes::{self, Started};
+use crate::conversation::protocol::{Decision, ErrorCode, Failure, LEAVING};
 use crate::conversation::setup;
 use crate::conversation::status;
 use crate::conversation::store::{Detail, Message, Record, Request, Resume, MAX_EVENT};
@@ -110,9 +112,39 @@ pub enum Command {
         url: String,
     },
     Evict,
+    /// Gives the conversation to a newer host, if nothing of it is running.
+    Release {
+        to: i64,
+        reply: Reply,
+    },
     /// Only makes the thread look at what it owes.
     Wake,
     Stop,
+}
+
+impl Command {
+    /// Answers a command that reached a conversation's thread after the conversation had left.
+    /// Nothing of it was done, so whoever asked can ask again.
+    pub fn refuse(self) {
+        let reply = match self {
+            Self::Start { reply, .. }
+            | Self::Send { reply, .. }
+            | Self::Steer { reply, .. }
+            | Self::Answer { reply, .. }
+            | Self::Interrupt { reply, .. }
+            | Self::Set { reply, .. }
+            | Self::Archive { reply }
+            | Self::Release { reply, .. } => reply,
+            // Dropping the sender of a catalogue says that there is none.
+            Self::Catalogue { .. }
+            | Self::Agent { .. }
+            | Self::Open { .. }
+            | Self::Evict
+            | Self::Wake
+            | Self::Stop => return,
+        };
+        reply(Err(Failure::new(ErrorCode::Busy, LEAVING)));
+    }
 }
 
 struct Turn {
@@ -218,10 +250,16 @@ pub struct Running {
     status: Status,
     /// The log's row, or what it should be while the log will not take it.
     resume: Resume,
+    /// Why the agent did not start the last time a resume tried it.
+    would_not_start: Option<String>,
+    /// The process recorded for the agent.
+    process: Option<Started>,
     /// Resuming was given up on, and nobody has said anything since.
     given_up: bool,
     /// The resume that is due is waiting for disk space.
     resume_held: bool,
+    /// A newer host has the conversation now.
+    released: bool,
 }
 
 /// Below this a build or a large download can use up what is left.
@@ -267,8 +305,11 @@ impl Running {
             figures: Status::default(),
             status: Status::default(),
             resume: Resume::default(),
+            would_not_start: None,
+            process: None,
             given_up,
             resume_held: false,
+            released: false,
         }
     }
 
@@ -309,6 +350,9 @@ impl Running {
                 }
                 Some(command) => self.handle(command),
                 None => {}
+            }
+            if self.released {
+                return self.host.let_go(self.id(), &inbox);
             }
             self.retry_owed();
             self.late_answer
@@ -630,7 +674,8 @@ impl Running {
         self.retry_at = None;
         if self.tries_used() {
             let tries = self.host.config.resume_delays.len();
-            return self.give_up(recovery::gave_up(tries));
+            let why = self.would_not_start.take();
+            return self.give_up(recovery::gave_up(tries, why.as_deref()));
         }
         if self
             .resume
@@ -704,6 +749,7 @@ impl Running {
             self.id(),
             failure.message
         );
+        self.would_not_start = Some(failure.message);
         let mut used = self.resume.clone();
         used.attempts += 1;
         let next = recovery::next_try(&used, &self.host.config.resume_delays, "");
@@ -875,8 +921,49 @@ impl Running {
                     self.end_agent();
                 }
             }
+            Command::Release { to, reply } => {
+                let result = self.release(to);
+                self.released = result.is_ok();
+                reply(result);
+            }
             Command::Wake | Command::Stop => {}
         }
+    }
+
+    /// Ends the agent and hands the conversation over. A refusal's message is the reason's code,
+    /// which the newer host puts into words.
+    fn release(&mut self, to: i64) -> Result<Value, Failure> {
+        let refused = |code: &str| Failure::new(ErrorCode::Busy, code);
+        if !self.prompts.is_empty() {
+            return Err(refused(staying::AWAITING_INPUT));
+        }
+        let waits = self.sending.is_some()
+            || self.stale.is_some()
+            || self.waiting_for_room
+            || self.retry_at.is_some()
+            || self.resume.due_ms.is_some()
+            || !self.owed.is_empty()
+            || !self.steered.is_empty();
+        if waits || !self.is_quiet() || self.next_queued()?.is_some() {
+            return Err(refused(staying::WORKING));
+        }
+        if !self.background.is_empty() {
+            return Err(refused(staying::BACKGROUND_JOBS));
+        }
+        let own = libc::pid_t::try_from(std::process::id())
+            .map_err(|_| refused(staying::UNKNOWN))?;
+        let session = self.record.session_id.as_deref();
+        match processes::has_more_running(own, self.id(), session) {
+            Ok(false) => {}
+            Ok(true) => return Err(refused(staying::BACKGROUND_JOBS)),
+            Err(error) => {
+                log_error!("Conversation {} could not be checked: {error}", self.id());
+                return Err(refused(staying::UNKNOWN));
+            }
+        }
+        self.stop_agent()?;
+        self.host.give(self.id(), to)?;
+        Ok(json!({}))
     }
 
     fn create(&mut self, request: &Request) -> Result<Value, Failure> {
@@ -929,11 +1016,35 @@ impl Running {
     fn start_agent(&mut self) -> Result<(), Failure> {
         // The slot held for the new agent is the old one's until that is gone.
         self.stop_stale()?;
-        let result = self.spawn_agent();
+        let result = self
+            .host
+            .expect_agent(self.id())
+            .and_then(|()| self.spawn_agent());
         if result.is_err() {
             self.host.release_agent(self.id());
+        } else {
+            self.would_not_start = None;
         }
+        self.note_process();
         result
+    }
+
+    /// Keeps the log's record of the agent's process as it is. Without it the agent is still found
+    /// by its conversation, so a log that is full does not stop it.
+    fn note_process(&mut self) {
+        let process = self.agent.as_ref().and_then(|agent| agent.process());
+        let Some(process) = process.and_then(Started::of) else {
+            return;
+        };
+        if self.process != Some(process) {
+            let noted = lock(&self.host.core)
+                .store
+                .expect_agent(self.id(), Some(process));
+            if noted.is_ok() {
+                self.process = Some(process);
+            }
+            self.report(noted);
+        }
     }
 
     fn spawn_agent(&mut self) -> Result<(), Failure> {
@@ -1014,6 +1125,9 @@ impl Running {
                 return Err(failure);
             }
             self.stale = None;
+            self.process = None;
+            let forgotten = lock(&self.host.core).store.forget_agent(self.id());
+            self.report(forgotten);
         }
         Ok(())
     }
@@ -1282,7 +1396,9 @@ impl Running {
         let Some(agent) = &mut self.agent else {
             return;
         };
-        if let Err(failure) = agent.send(message.input()) {
+        let sent = agent.send(message.input());
+        self.note_process();
+        if let Err(failure) = sent {
             // The agent may have received it before failing to say so.
             self.awaiting_turn = false;
             if recovery::is_own_message(&message.message) {
@@ -2326,7 +2442,7 @@ impl Core {
         if self.leaving {
             return Err(Failure::new(
                 ErrorCode::Busy,
-                "The server is restarting after an update. Try again shortly.",
+                LEAVING,
             ));
         }
         Ok(())

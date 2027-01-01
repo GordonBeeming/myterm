@@ -14,6 +14,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
                             ConversationFeature.steer, ConversationFeature.stopBackground]
     private var catalogue = ScriptedConversationTransport.sampleCatalogue
     private var routeFeatures: [String]?
+    private var clientIDs: [String] = []
     private var isConnected = true
     private var isLive = false
     private var unanswered: Set<ConversationRequestKind> = []
@@ -63,15 +64,15 @@ public actor ScriptedConversationTransport: ConversationTransport {
     }
 
     /// Adds to the log, pushing it if a subscriber is live.
-    public func append(_ event: ConversationEvent) throws {
-        let entry = ConversationSequencedEvent(seq: (log.last?.seq ?? 0) + 1, event: event)
+    public func append(_ event: ConversationEvent, at: Date? = nil) throws {
+        let entry = ConversationSequencedEvent(seq: (log.last?.seq ?? 0) + 1, event: event, at: at)
         log.append(entry)
-        if isLive { try push(event, seq: entry.seq) }
+        if isLive { try push(event, seq: entry.seq, at: at) }
     }
 
     /// Pushes a frame that is not added to the log, e.g. a live-only delta.
-    public func push(_ event: ConversationEvent, seq: Int? = nil) throws {
-        try reply(.event, ConversationEventPush(conversation: conversation, seq: seq, event: event))
+    public func push(_ event: ConversationEvent, seq: Int? = nil, at: Date? = nil) throws {
+        try reply(.event, ConversationEventPush(conversation: conversation, seq: seq, event: event, at: at))
     }
 
     /// Stops pushing and says so, as a server does to a client that fell behind.
@@ -124,6 +125,11 @@ public actor ScriptedConversationTransport: ConversationTransport {
         routeFeatures = features
     }
 
+    /// What later hellos call the client; empty behaves as an older server.
+    public func setClientIDs(_ ids: [String]) {
+        clientIDs = ids
+    }
+
     public static let sampleCatalogue = ConversationCatalogue(
         agent: .scripted, state: .ready, triggers: ["/": .list, "$": .list],
         entries: [
@@ -173,7 +179,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
                 try reply(.helloOk, ConversationHelloReply(
                     id: id, protocol: ConversationProtocol.version,
                     agents: [ConversationAgentInfo(agent: .scripted, available: true)], features: features,
-                    routeFeatures: routeFeatures))
+                    routeFeatures: routeFeatures, clientIds: clientIDs))
             }
         case .list:
             try ok(id, ConversationListResult(conversations: [summary()].compactMap { $0 },

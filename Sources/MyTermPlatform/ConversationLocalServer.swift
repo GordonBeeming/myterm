@@ -23,8 +23,11 @@ public struct LocalConversationServer: ConversationServer {
         self.namespace = namespace
         self.executable = executable
         self.selectedExecutable = selectedExecutable
-        files = ConversationServerFiles(directory: LocalRustWorkspaceServerLocation(
-            namespace: namespace, appIdentifier: LocalRustTerminalEndpoint.appIdentifier, handoff: true).runtime)
+        let location = LocalRustWorkspaceServerLocation(
+            namespace: namespace, appIdentifier: LocalRustTerminalEndpoint.appIdentifier, handoff: true)
+        files = ConversationServerFiles(
+            directory: location.runtime,
+            durableDirectory: ConversationServerFiles.durableDirectory(besideRestoreDirectory: location.restoreDirectory))
     }
 
     public func ensureRunning() async throws {

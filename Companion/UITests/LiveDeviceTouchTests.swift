@@ -2,7 +2,7 @@ import UIKit
 import Vision
 import XCTest
 
-/// Touch interactions against a real paired Mac: wheel reporting through the
+/// Touch interactions against a real server on the account: wheel reporting through the
 /// relay, keyboard dismissal, tapping a link, and double-tap selection.
 final class LiveDeviceTouchTests: XCTestCase {
     private var app: XCUIApplication!
@@ -10,14 +10,12 @@ final class LiveDeviceTouchTests: XCTestCase {
     @MainActor
     func testLiveTouchInteractions() throws {
         let environment = ProcessInfo.processInfo.environment
-        guard environment["MYTERM_LIVE_DEVICE_TEST"] == "1",
-              let hostName = environment["MYTERM_LIVE_HOST_NAME"], !hostName.isEmpty else {
-            throw XCTSkip("Requires MYTERM_LIVE_DEVICE_TEST=1 and MYTERM_LIVE_HOST_NAME naming the paired development Mac.")
+        guard environment["MYTERM_LIVE_DEVICE_TEST"] == "1" else {
+            throw XCTSkip("Requires MYTERM_LIVE_DEVICE_TEST=1 and a device signed in to a development account.")
         }
         app = XCUIApplication()
         app.launchArguments = ["-workspacePresentation", "adaptive"]
         app.launch()
-        try app.openPairedServer(named: hostName)
         try app.createWorkspaceAndWaitForDetail()
         let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch
         XCTAssertTrue(surface.waitForExistence(timeout: 15))
@@ -30,7 +28,7 @@ final class LiveDeviceTouchTests: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "Taking control shows the keyboard")
         let ready = "MYTERM_READY_" + screenNonce()
         typeCommand("printf '\(octal(ready))\\n'")
-        XCTAssertTrue(waitForText(ready, timeout: 20), "The Mac shell must echo back before touch tests start")
+        XCTAssertTrue(waitForText(ready, timeout: 20), "The server's shell must echo back before touch tests start")
 
         // 1. Hide keyboard, then tap to bring it back.
         app.buttons["hide-keyboard"].tap()

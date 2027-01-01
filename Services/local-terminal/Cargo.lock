@@ -1370,6 +1370,7 @@ version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
  "hex",
  "libc",
@@ -1377,6 +1378,7 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",
@@ -1393,6 +1395,9 @@ dependencies = [
 name = "myterm-terminal-state"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
  "wezterm-term",
 ]
 

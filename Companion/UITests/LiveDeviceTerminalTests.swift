@@ -3,14 +3,12 @@ import Vision
 
 final class LiveDeviceTerminalTests: XCTestCase {
     @MainActor
-    func testLivePairedTerminalInput() throws {
+    func testLiveTerminalInput() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["MYTERM_LIVE_DEVICE_TEST"] == "1",
-                          "Requires an explicitly selected paired development Mac and physical device.")
+                          "Requires an explicitly selected physical device signed in to a development account.")
         let app = XCUIApplication()
-        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsSessionInbox", "YES"]
+        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsRecentTabs", "YES"]
         app.launch()
-        let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
-        try app.openPairedServer(named: hostName)
         try app.createWorkspaceAndWaitForDetail()
         let createdWorkspace = XCTAttachment(screenshot: app.screenshot())
         createdWorkspace.name = "live-created-workspace-opened-from-inbox"
@@ -30,7 +28,7 @@ final class LiveDeviceTerminalTests: XCTestCase {
             Self.screenContains(marker, in: app)
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [output], timeout: 15), .completed,
-                       "Decoded marker must return from the real Mac shell, not just keyboard echo")
+                       "Decoded marker must return from the real server's shell, not just keyboard echo")
         let keysToggle = app.buttons["toggle-terminal-keys"]
         XCTAssertTrue(keysToggle.exists)
         let keysWereVisible = keysToggle.label == "Hide terminal keys"
@@ -69,21 +67,16 @@ final class LiveDeviceTerminalTests: XCTestCase {
     @MainActor
     func testSwitchingTerminalsFromTheInboxAttachesEach() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["MYTERM_LIVE_DEVICE_TEST"] == "1",
-                          "Requires an explicitly selected paired development Mac.")
+                          "Requires an explicitly selected physical device signed in to a development account.")
         let app = XCUIApplication()
-        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsSessionInbox", "YES"]
+        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsRecentTabs", "YES"]
         app.launch()
         // A compact screen replaces the inbox with the terminal, so there is no row left to tap
         // and nothing is replaced in place.
         try XCTSkipUnless(app.windows.firstMatch.horizontalSizeClass == .regular,
                           "Needs a regular-width screen, where the inbox stays beside the terminal.")
-        let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
-        let host = app.staticTexts[hostName].firstMatch
-        XCTAssertTrue(host.waitForExistence(timeout: 15), "Paired development host must be available")
-        host.tap()
-
         let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "session-destination-"))
-        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 20), "The inbox must list the Mac's sessions")
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 20), "The inbox must list the account's sessions")
         let placeholder = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == %@", "Attaching terminal")).firstMatch
         let surface = app.descendants(matching: .any)["remote-terminal"].firstMatch

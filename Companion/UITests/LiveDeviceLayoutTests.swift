@@ -4,17 +4,15 @@ final class LiveDeviceLayoutTests: XCTestCase {
     @MainActor
     func testLiveWideWorkspaceMirrorsFourPanes() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["MYTERM_LIVE_IPAD_TEST"] == "1",
-                          "Requires the explicitly selected paired development iPad and Mac.")
+                          "Requires the explicitly selected development iPad signed in to a development account.")
         let oldOrientation = XCUIDevice.shared.orientation
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = oldOrientation }
         let app = XCUIApplication()
         // This test selects a workspace from the workspace list. The argument-domain override
         // is scoped to this app launch and leaves the person's saved inbox preference intact.
-        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsSessionInbox", "NO"]
+        app.launchArguments = ["-workspacePresentation", "adaptive", "-showsRecentTabs", "NO"]
         app.launch()
-        let hostName = ProcessInfo.processInfo.environment["MYTERM_LIVE_HOST_NAME"] ?? "blastoise"
-        try app.openPairedServer(named: hostName)
         let workspaceName = ProcessInfo.processInfo.environment["MYTERM_LIVE_WORKSPACE"] ?? "Companion Demo"
         let workspace = app.staticTexts[workspaceName].firstMatch
         XCTAssertTrue(workspace.waitForExistence(timeout: 20))

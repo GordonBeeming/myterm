@@ -120,6 +120,8 @@ enum SettingsSearch {
               keywords: ["url", "token", "scripts", "websites", "deep link"], isGlobalOnly: true),
         .init(section: .general, card: "Workspaces", title: "Show workspace numbers while ⌘ is held",
               keywords: ["shortcut", "command", "number keys", "sidebar"], isGlobalOnly: true),
+        .init(section: .general, card: "Server", title: "Start the MyTerm server at login",
+              keywords: ["boot", "restart", "launch", "phone"], isGlobalOnly: true),
         .init(section: .general, card: "Updates", title: "Release channel", keywords: ["beta", "stable"], isGlobalOnly: true),
         .init(section: .general, card: "Updates", title: "Check for updates automatically",
               keywords: ["upgrade", "version"], isGlobalOnly: true),
@@ -148,8 +150,6 @@ enum SettingsSearch {
 
         .init(section: .browser, card: "Sign-ins and cookies", title: "Browser data",
               keywords: ["cookies", "profile", "sign-in", "login"]),
-        .init(section: .browser, card: "Sign-ins and cookies", title: "Share sign-ins with companion",
-              keywords: ["phone", "iphone", "ipad", "cookies"]),
         .init(section: .browser, card: "Links from terminals", title: "Open web links in",
               keywords: ["default browser", "safari", "chrome", "url"]),
         .init(section: .browser, card: "Links from terminals", title: "Browser rules",
@@ -211,8 +211,8 @@ enum SettingsSearch {
               keywords: ["conversation", "worktree", "script"], isGlobalOnly: true),
 
         .init(section: .companion, card: nil, title: "Relay", keywords: ["server", "setup link", "connect"]),
-        .init(section: .companion, card: nil, title: "Pair a device", keywords: ["iphone", "ipad", "qr code", "phone"]),
-        .init(section: .companion, card: nil, title: "Paired devices", keywords: ["revoke", "phone"]),
+        .init(section: .companion, card: nil, title: "Add a device", keywords: ["iphone", "ipad", "phone", "code", "approve"]),
+        .init(section: .companion, card: nil, title: "Account devices", keywords: ["revoke", "remove", "phone"]),
         .init(section: .companion, card: nil, title: "Take control automatically",
               keywords: ["typing", "control", "iphone", "ipad", "take over", "resize"]),
         .init(section: .companion, card: nil, title: "Record this Mac's connection",

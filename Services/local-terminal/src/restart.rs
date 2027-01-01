@@ -116,12 +116,7 @@ pub fn previous_owner(owner: &Path) -> PreviousOwner {
 }
 
 fn process_exists(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: signal 0 only checks that the process exists.
-    let result = unsafe { libc::kill(pid, 0) };
-    result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    libc::pid_t::try_from(pid).is_ok_and(|pid| !myterm_server::process_end::has_ended(pid))
 }
 
 fn read_marker(owner: &Path) -> io::Result<Option<u32>> {

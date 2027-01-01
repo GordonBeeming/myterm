@@ -43,6 +43,15 @@ impl LiveTerminalState {
         })
     }
 
+    /// Puts what an earlier terminal showed above what comes next. It is no output of this one, so
+    /// nothing is replayed or answered.
+    pub fn show(&mut self, earlier: &[u8]) -> io::Result<()> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.terminal.advance_with_reply_budget(earlier, 0).map(drop)
+        }))
+        .map_err(|_| io::Error::other("Terminal output parser panicked"))?
+    }
+
     fn next_sequence(&self) -> io::Result<u64> {
         self.sequence
             .checked_add(1)

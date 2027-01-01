@@ -252,13 +252,13 @@ WebAuthn requests are passed to macOS and the user's chosen credential provider,
 
 MyTerm Companion is coming to the App Store. Interested in trying it before the public release? Email [appstore@gordonbeeming.com](mailto:appstore@gordonbeeming.com) and I can look at adding you as a TestFlight tester.
 
-For hosted relay enrollment and upgrades, follow the [companion setup guide](docs/COMPANION.md#pair-after-a-hosted-relay-upgrade). Operators can deploy the [Cloudflare relay](Services/relay-cloudflare/README.md) or continue using the [self-hosted Go relay](docs/PROXY_SETUP.md).
+For signing in and setup, follow the [companion setup guide](docs/COMPANION.md#sign-in). Operators can deploy the [Cloudflare relay](Services/relay-cloudflare/README.md) or continue using the [self-hosted Go relay](docs/PROXY_SETUP.md).
 
-The native companion connects to your running Macs through a hosted or self-hosted HTTPS relay. Save multiple Macs and relays, check which hosts are reachable, and open their workspaces and terminals from your phone or iPad. Each Mac remains responsible for its processes. A sleeping or closed host is unavailable.
+The native companion signs in to your MyTerm account over a hosted or self-hosted HTTPS relay and shows the same folders, workspaces and tabs as your Macs. Each server owns the processes and files of its own tabs. A server that's asleep or offline pauses only its own panes.
 
-Pairing combines relay passkey sign-in with a one-use QR code and approval on the Mac. Terminal traffic is encrypted between the devices. Wider screens mirror the Mac pane layout; narrow screens use a terminal picker. A per-device setting restores the terminal list. One connection controls input and terminal size at a time.
+You sign in with a passkey and approve the new device with an eight-digit code on one that's already on the account. Terminal traffic is encrypted between the devices. Wider screens mirror the pane layout; narrow screens use a terminal picker. One device controls input and terminal size at a time.
 
-The companion supports iOS and iPadOS 26 or later. Companion browser tabs use Native proxy. Web pages need a public hostname that resolves to public addresses, or a tab whose Mac pane is on localhost or an IP address, which can reach the local host in that pane's URL. That host can be another device on your network. See [the browser prototype notes](docs/REMOTE_BROWSER_PROTOTYPE.md) for setup, security boundaries, and limitations, [the companion setup guide](docs/COMPANION.md) for pairing and layouts, and [the TestFlight deployment guide](docs/TESTFLIGHT.md) for building and uploading through GitHub Actions.
+The companion supports iOS and iPadOS 26 or later. A browser tab's page is drawn on the device and its connections are made by the tab's server. See [browsing through a server](docs/REMOTE_BROWSER_PROTOTYPE.md) for what it can reach, [the companion setup guide](docs/COMPANION.md) for sign-in and layouts, and [the TestFlight deployment guide](docs/TESTFLIGHT.md) for building and uploading through GitHub Actions.
 
 ## Session workflows
 

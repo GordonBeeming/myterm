@@ -9,13 +9,23 @@ const redirectUris = new Set([
   "myterm-dev://companion-auth/callback",
 ]);
 
+// A command-line sign-in listens on this computer only, on a port picked for that one attempt. The
+// address is matched exactly, so no other spelling of this host, path or port gets through.
+const loopbackRedirect = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{3,4})\/callback$/;
+
+function allowedRedirect(redirectUri: string): boolean {
+  if (redirectUris.has(redirectUri)) return true;
+  const port = Number(loopbackRedirect.exec(redirectUri)?.[1]);
+  return port >= 1024 && port <= 65535;
+}
+
 export type NativeAuthorization = { codeChallenge: string; redirectUri: string };
 
 export function nativeAuthorization(value: unknown): NativeAuthorization | null {
   if (value === undefined) return null;
   if (!value || typeof value !== "object" ||
       !("codeChallenge" in value) || !canonicalBase64(value.codeChallenge, 32) ||
-      !("redirectUri" in value) || typeof value.redirectUri !== "string" || !redirectUris.has(value.redirectUri)) {
+      !("redirectUri" in value) || typeof value.redirectUri !== "string" || !allowedRedirect(value.redirectUri)) {
     throw new RelayRequestError(400, "invalid_authorization_request");
   }
   return { codeChallenge: value.codeChallenge, redirectUri: value.redirectUri };
@@ -37,7 +47,7 @@ export async function exchangePasskeyCode(
   const { code, codeVerifier, redirectUri } = body;
   if (!canonicalBase64(code, 32) || typeof codeVerifier !== "string" ||
       !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier) ||
-      typeof redirectUri !== "string" || !redirectUris.has(redirectUri)) {
+      typeof redirectUri !== "string" || !allowedRedirect(redirectUri)) {
     return error(400, "invalid_authorization_exchange");
   }
   const session = randomToken();

@@ -6,14 +6,27 @@ import XCTest
 /// Renders every state at the smallest window. Set MYTERM_RESTART_SNAPSHOT_DIR to keep the pictures.
 @MainActor
 final class ServerRestartViewTests: XCTestCase {
-    func testEveryStateRenders() throws {
+    func testEveryStateRenders() async throws {
         let directory = ProcessInfo.processInfo.environment["MYTERM_RESTART_SNAPSHOT_DIR"].map(URL.init(fileURLWithPath:))
         if let directory {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
-        for (name, screen) in ServerRestartFixtures.screens() {
+        var views = ServerRestartFixtures.screens().map { name, screen in
+            (name, AnyView(ServerRestartView(screen: screen)))
+        }
+        for (name, model) in ServerRestartFixtures.olderVersions() {
+            await model.refresh()
+            if name == "older-refused" {
+                let row = try XCTUnwrap(model.list?.rows.first)
+                await model.requestMove(row)
+                await model.confirmMove()
+            }
+            views.append((name, AnyView(ScrollView { OlderVersionsView(model: model).padding(20) }
+                .frame(minWidth: 568, maxWidth: .infinity, maxHeight: .infinity))))
+        }
+        for (name, view) in views {
             for (suffix, size) in [("min", NSSize(width: 568, height: 300)), ("tall", NSSize(width: 568, height: 520))] {
-                let host = NSHostingView(rootView: ServerRestartView(screen: screen)
+                let host = NSHostingView(rootView: view
                     .background(Color(nsColor: .windowBackgroundColor))
                     .environment(\.colorScheme, .dark))
                 let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled],
@@ -24,7 +37,7 @@ final class ServerRestartViewTests: XCTestCase {
                 window.contentView = host
                 host.frame = NSRect(origin: .zero, size: size)
                 host.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                try await Task.sleep(for: .milliseconds(100))
                 if let directory {
                     let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                     host.cacheDisplay(in: host.bounds, to: image)

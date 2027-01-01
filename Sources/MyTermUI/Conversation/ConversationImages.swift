@@ -1,5 +1,6 @@
 import ImageIO
 import MyTermCore
+import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
@@ -14,22 +15,74 @@ struct ConversationDraftImages: View {
         ConversationFlowLayout(spacing: Theme.Spacing.sm) {
             ForEach(model.draftImages) { image in
                 HStack(spacing: Theme.Spacing.sm) {
-                    ConversationThumbnail(path: image.path, size: 40)
-                    Text(image.name)
-                        .conversationFont(ConversationMetrics.small)
-                        .foregroundStyle(Theme.textSecondary)
-                    Button { model.removeImage(image) } label: {
-                        Image(systemName: "xmark")
-                            .imageScale(.small)
+                    if image.kind == .image {
+                        ConversationThumbnail(path: image.path, size: 40, files: model.imageFiles)
+                    } else {
+                        Image(systemName: "doc").frame(width: 40, height: 40)
                             .foregroundStyle(Theme.textSecondary)
-                            .frame(minWidth: ConversationMetrics.target, minHeight: ConversationMetrics.target)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Remove \(image.name)")
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        Text(image.fileName.map { "\(image.name): \($0)" } ?? image.name)
+                            .conversationFont(ConversationMetrics.small)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                        if let failure = image.failure {
+                            Text(failure)
+                                .conversationFont(ConversationMetrics.caption)
+                                .foregroundStyle(Theme.danger)
+                                .lineLimit(2)
+                        } else if image.path == nil {
+                            ProgressView(value: image.progress)
+                                .frame(width: 80)
+                                .accessibilityLabel("Uploading \(image.name)")
+                        }
+                    }
+                    if image.failure != nil {
+                        control("arrow.clockwise", label: "Retry \(image.name)") {
+                            model.retryAttachment(image.id)
+                        }
+                    }
+                    control("xmark", label: "Remove \(image.name)") { model.removeImage(image) }
                 }
                 .padding(Theme.Spacing.xs)
-                .conversationCard(radius: Theme.Radius.control, border: Theme.hairline)
+                .conversationCard(radius: Theme.Radius.control,
+                                  border: image.failure == nil ? Theme.hairline : Theme.danger)
+            }
+        }
+    }
+
+    private func control(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .imageScale(.small)
+                .foregroundStyle(Theme.textSecondary)
+                .frame(minWidth: ConversationMetrics.target, minHeight: ConversationMetrics.target)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// The files that went with a message, which open from the server that holds them.
+struct ConversationMessageFiles: View {
+    let model: ConversationViewModel
+    let files: [ConversationImage]
+
+    var body: some View {
+        ConversationFlowLayout(spacing: Theme.Spacing.sm) {
+            ForEach(files, id: \.self) { file in
+                Button { model.openFile?(file.path) } label: {
+                    Label((file.path as NSString).lastPathComponent, systemImage: "doc")
+                        .conversationFont(ConversationMetrics.small)
+                        .lineLimit(1)
+                        .padding(Theme.Spacing.sm)
+                        .conversationCard(radius: Theme.Radius.control)
+                        .frame(minHeight: ConversationMetrics.target)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.openFile == nil)
+                .accessibilityLabel("Open \(file.name), \((file.path as NSString).lastPathComponent)")
             }
         }
     }
@@ -56,12 +109,15 @@ struct ConversationMessageImages: View {
                     .conversationFont(ConversationMetrics.small)
                     .foregroundStyle(Theme.textSecondary)
             } else if let openFile = model.openFile {
-                Button { openFile(image.path) } label: { ConversationThumbnail(path: image.path, size: size) }
+                Button { openFile(image.path) } label: {
+                    ConversationThumbnail(path: image.path, size: size, files: model.imageFiles)
+                }
                     .buttonStyle(.plain)
                     .help(image.name)
                     .accessibilityLabel("Open \(image.name)")
             } else {
-                ConversationThumbnail(path: image.path, size: size).accessibilityLabel(image.name)
+                ConversationThumbnail(path: image.path, size: size, files: model.imageFiles)
+                    .accessibilityLabel(image.name)
             }
         }
     }
@@ -71,6 +127,7 @@ struct ConversationThumbnail: View {
     /// nil while the file is still being written.
     let path: String?
     let size: CGFloat
+    var files: ConversationImageFiles?
     @State private var image: CGImage?
     @State private var isMissing = false
 
@@ -92,8 +149,18 @@ struct ConversationThumbnail: View {
             guard let path else { return }
             // Three pixels to the point covers every screen, and the longer side is the one cut off.
             let edge = Int(size * 3)
-            image = await Task.detached(priority: .userInitiated) {
-                CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil)
+            var url = URL(fileURLWithPath: path)
+            if let files {
+                do { url = try await files.localFile(for: path) }
+                catch {
+                    Logger(subsystem: "com.gordonbeeming.myterm", category: "conversation-images")
+                        .error("Could not fetch an image: \(error.localizedDescription, privacy: .public)")
+                    isMissing = true
+                    return
+                }
+            }
+            image = await Task.detached(priority: .userInitiated) { [url] in
+                CGImageSourceCreateWithURL(url as CFURL, nil)
                     .flatMap { ConversationImageFiles.thumbnail(of: $0, edge: edge) }
             }.value
             isMissing = image == nil

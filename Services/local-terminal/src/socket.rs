@@ -4,7 +4,9 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{
+    DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -134,6 +136,41 @@ impl Drop for Socket {
     fn drop(&mut self) {
         self.remove_own_name();
     }
+}
+
+/// Makes the folder a socket goes in. It is under the system's temporary files, which a boot
+/// empties, so whichever part of the server starts first makes it again.
+pub fn prepare_parent(socket: &Path) -> io::Result<()> {
+    let parent = socket.parent().filter(|_| socket.is_absolute()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "An absolute local terminal socket path is required",
+        )
+    })?;
+    prepare_private_directory(parent)
+}
+
+/// A folder only this account can use. One that exists is taken as it is or refused: a link, or
+/// a folder of someone else, is not made private by changing it.
+pub fn prepare_private_directory(directory: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        // The umask may have taken some of this account's own access.
+        Ok(()) => fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(directory)?;
+    // SAFETY: geteuid has no preconditions.
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local terminal directory must be private and owned by this user",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a running server holds the lock of the socket at `path`.
@@ -360,4 +397,32 @@ pub fn peer_audit_token(stream: &UnixStream) -> io::Result<PeerAuditToken> {
         ));
     }
     Ok(token)
+}
+
+#[cfg(test)]
+mod parent_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    #[test]
+    fn prepare_parent_makes_a_private_folder_and_refuses_a_link() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("runtime");
+        prepare_parent(&folder.join("s"))?;
+        assert_eq!(fs::metadata(&folder)?.permissions().mode() & 0o777, 0o700);
+        // It is there already after most starts.
+        prepare_parent(&folder.join("s"))?;
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+        // One others can use is refused, and left as it was found.
+        assert!(prepare_parent(&folder.join("s")).is_err());
+        assert_eq!(fs::metadata(&folder)?.mode() & 0o077, 0o055);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
+
+        let link = root.path().join("link");
+        symlink(&folder, &link)?;
+        assert!(prepare_parent(&link.join("s")).is_err());
+        assert!(prepare_parent(Path::new("relative/s")).is_err());
+        Ok(())
+    }
 }

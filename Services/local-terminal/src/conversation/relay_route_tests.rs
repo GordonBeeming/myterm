@@ -42,7 +42,7 @@ struct Bridge {
 struct Frontend {
     offers: SyncSender<RelayCandidate>,
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<io::Result<Exit>>,
+    thread: JoinHandle<io::Result<Ended>>,
     // Kept open, as the lease is what tells the frontend its owner is alive.
     _lease: UnixStream,
 }
@@ -52,12 +52,14 @@ impl Frontend {
         let owner = directory.join("o");
         let public = Socket::bind(&directory.join("terminal.sock"))?;
         let (lease, held) = UnixStream::pair()?;
+        let owners = Arc::new(Owners::alone(Owner::leased(0, &owner, &lease)?));
         let (ingress, offers) = fixture();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let paths = paths(directory);
         let thread = thread::spawn(move || {
             let conversations = Conversations {
+                move_now: Arc::new(|_, _| Err(io::ErrorKind::Unsupported.into())),
                 host: HostEndpoint {
                     socket: paths.socket.clone(),
                     authenticate: Rc::new(|_| Ok(())),
@@ -67,14 +69,19 @@ impl Frontend {
                 }),
             };
             run(
-                public,
+                &public,
                 lease,
-                || UnixStream::connect(&owner),
+                owners,
+                Vec::new(),
                 |_| Ok(()),
+                &mut None,
+                Some(&ingress),
+                &mut Some(conversations),
                 None,
-                Some(ingress),
-                Some(conversations),
+                None,
+                &Arc::default(),
                 || None,
+                || false,
                 || stopping.load(Ordering::Acquire),
             )
         });
@@ -90,7 +97,7 @@ impl Frontend {
         self.stop.store(true, Ordering::Release);
         let result = self.thread.join();
         if !thread::panicking() {
-            assert!(matches!(result, Ok(Ok(Exit::Finished))));
+            assert!(matches!(result, Ok(Ok(Ended::Exit(Exit::Finished)))));
         }
     }
 }
@@ -178,6 +185,7 @@ impl Bridge {
                 tls: PendingRelay::new(far, server)?,
                 client_id: CLIENT,
                 authorized: Arc::clone(&authorized),
+                refused: false,
             })
             .map_err(io::Error::other)?;
         let mut stream = StreamOwned::new(client, near);
@@ -534,14 +542,24 @@ fn the_route_says_what_it_carries_and_the_host_does_not() -> io::Result<()> {
         json!([
             "catalogue",
             "images",
+            "move",
             "promptGroups",
             "steer",
-            "stopBackground"
+            "stopBackground",
+            "uploadedImages"
         ])
     );
     assert_eq!(
         answer["routeFeatures"],
-        json!(["catalogue", "promptGroups", "steer", "stopBackground"])
+        json!([
+            "catalogue",
+            "images",
+            "move",
+            "promptGroups",
+            "steer",
+            "stopBackground",
+            "uploadedImages"
+        ])
     );
     let ask = json!({"id": "c", "agent": "scripted", "baseFolder": "/"});
     phone.send(kind::CATALOGUE, ask.to_string().as_bytes())?;
@@ -719,7 +737,8 @@ fn a_host_that_never_answers_does_not_delay_the_terminal() -> io::Result<()> {
 fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
     let bridge = Bridge::with_host()?;
     let mut phone = bridge.client()?;
-    phone.hello()?;
+    phone.ask(kind::HELLO, hello("hello"))?;
+    let known_as = phone.reply("hello")?.1["clientIds"].take();
     let conversation = phone.create(&bridge.folder())?;
     phone.subscribe(&conversation)?;
     let forged = "f".repeat(32);
@@ -731,7 +750,67 @@ fn the_author_is_the_client_the_relay_vouched_for() -> io::Result<()> {
     )?;
     let message = phone.event("message.user")?;
     assert_eq!(message["author"]["clientId"], "ab".repeat(16));
+    // Told to the client, which cannot tell its own messages by a name others may share.
+    let known_as = known_as.as_array().expect("names for this client");
+    assert!(known_as.contains(&message["author"]["clientId"]));
     assert_eq!(message["author"]["name"], "Phone");
+    Ok(())
+}
+
+#[test]
+fn a_relay_client_can_only_name_images_that_it_uploaded() -> io::Result<()> {
+    let bridge = Bridge::with_host()?;
+    let mut phone = bridge.client()?;
+    let mut owner = bridge.owner()?;
+    open_terminal(&mut phone, &mut owner)?;
+    phone.hello()?;
+    let conversation = phone.create(&bridge.folder())?;
+    let image = Path::new(&bridge.folder()).join("here.png");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\n")?;
+    phone.ask(
+        kind::SEND,
+        json!({"id": "s", "conversation": conversation, "text": "look",
+               "images": [{"name": "here.png", "path": image}]}),
+    )?;
+    assert_eq!(phone.failure("s")?, "invalid");
+    Ok(())
+}
+
+#[test]
+fn a_relay_client_can_ask_for_a_move() -> io::Result<()> {
+    let bridge = Bridge::with_host()?;
+    let mut phone = bridge.client()?;
+    phone.hello()?;
+    let conversation = phone.create(&bridge.folder())?;
+    let ask = json!({"id": "m", "conversation": conversation});
+    phone.send(kind::MOVE, ask.to_string().as_bytes())?;
+    let (reply, answer) = phone.reply("m")?;
+    // No older host has it, so there is nothing left to do.
+    assert_eq!(reply, kind::OK);
+    assert_eq!(answer["result"]["moved"], json!([conversation]));
+    Ok(())
+}
+
+/// Lanes of one device are separate clients of the host, and neither takes the other's place.
+#[test]
+fn two_lanes_of_one_device_follow_a_conversation_at_once() -> io::Result<()> {
+    let bridge = Bridge::with_host()?;
+    let mut first = bridge.client()?;
+    let _first_owner = bridge.owner()?;
+    first.hello()?;
+    let conversation = first.create(&bridge.folder())?;
+    first.subscribe(&conversation)?;
+    let mut second = bridge.client()?;
+    let _second_owner = bridge.owner()?;
+    second.hello()?;
+    second.subscribe(&conversation)?;
+    second.ok(
+        kind::SEND,
+        "from-the-second",
+        json!({"conversation": conversation, "text": "hi"}),
+    )?;
+    assert_eq!(first.event("message.user")?["text"], "hi");
+    assert_eq!(second.event("message.user")?["text"], "hi");
     Ok(())
 }
 
@@ -1221,7 +1300,9 @@ fn a_relay_client_may_ask_what_can_be_typed() {
 
     assert!(is_request(kind::CATALOGUE));
     assert!(is_request(kind::STEER));
-    assert!(!is_request(kind::STEER + 1));
+    assert!(is_request(kind::MOVE));
+    assert!(!is_request(kind::MOVE + 1));
+    assert!(!is_request(kind::RELEASE));
     assert!(!is_request(kind::VOUCH));
 }
 
@@ -1230,18 +1311,24 @@ fn conversations_take_descriptors_only_from_what_the_terminals_leave() {
     let mut fits = false;
     for budget in 2..2_000 {
         for pending in [0, crate::direct::pending_limit(budget)] {
-            let relay = relay_fits(budget, pending);
-            assert_eq!(relay, budget - pending > 16);
-            let limit = connection_limit(budget, pending, relay);
-            let reserve = if relay { 16 } else { 0 };
+            let lanes = relay_lanes(budget, pending);
+            assert!(lanes <= MAX_RELAY_LANES && lanes * 8 <= budget - pending);
+            let limit = connection_limit(budget, pending, lanes);
+            let reserve = if lanes > 0 { 3 * lanes + 4 } else { 0 };
             assert_eq!(limit, 256.min((budget - pending - reserve) / 2));
-            if relay && conversations_fit(budget, pending, limit) {
+            if lanes > 0 && conversations_fit(budget, pending, limit, lanes) {
                 fits = true;
-                assert!(2 * limit + pending + 16 + MAX_RELAY_PEERS <= budget);
+                assert!(2 * limit + pending + reserve + lanes <= budget);
             }
         }
     }
     assert!(fits);
+    // With the limit the server asks for, every lane fits and no terminal gives way to them.
+    let budget = crate::server::FILE_LIMIT as usize - 32;
+    let pending = crate::direct::pending_limit(budget);
+    assert_eq!(relay_lanes(budget, pending), MAX_RELAY_LANES);
+    assert_eq!(connection_limit(budget, pending, MAX_RELAY_LANES), 256);
+    assert!(conversations_fit(budget, pending, 256, MAX_RELAY_LANES));
 
     let mut route = HostRoute::new(None, &CLIENT);
     route.submit(kind::HELLO, br#"{"id":"h"}"#, Instant::now());

@@ -78,13 +78,15 @@ struct LocalRustTerminalEndpoint: Sendable {
     private let location: LocalRustWorkspaceServerLocation
     private let runLaunchctl: @Sendable ([String]) throws -> LaunchResult
     private let launchdSleep: @Sendable (TimeInterval) -> Void
-    private var serviceLog: URL { socketDirectory.appendingPathComponent("service.stderr") }
+    let job: LocalRustServerJob
+    private var serviceLog: URL { job.errorLog }
 
     init(namespace: URL, bundledExecutable: URL?, handoff: Bool = false,
          allowFrontendRecovery: @escaping @Sendable () -> Bool = { true },
          selectedExecutable: (@Sendable () throws -> URL?)? = nil,
          launchctl: @escaping @Sendable ([String]) throws -> LaunchResult = LocalRustTerminalEndpoint.systemLaunchctl,
-         launchdSleep: @escaping @Sendable (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
+         launchdSleep: @escaping @Sendable (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+         home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.runLaunchctl = launchctl
         self.launchdSleep = launchdSleep
         self.allowFrontendRecovery = handoff ? allowFrontendRecovery : nil
@@ -94,6 +96,8 @@ struct LocalRustTerminalEndpoint: Sendable {
         location = .init(namespace: namespace, appIdentifier: Self.appIdentifier, handoff: handoff)
         serviceLabel = location.label
         socketDirectory = location.runtime
+        // Only a server that hands its shells to a separate owner can be restarted under them.
+        job = LocalRustServerJob(location: location, loginStartAllowed: handoff, home: home)
     }
 
     private func reserveFrontendRegistration() throws -> Int32? {
@@ -260,29 +264,24 @@ struct LocalRustTerminalEndpoint: Sendable {
                      startingIfAbsent: Bool = false) throws -> Bool {
         let domain = "gui/\(getuid())"
         let service = "\(domain)/\(serviceLabel)"
-        let plist = socketDirectory.appendingPathComponent("service.plist")
-        var definition: [String: Any] = [
-            "Label": serviceLabel,
-            "ProgramArguments": [executable.path, path],
-            "RunAtLoad": true,
-            // Every shell a pane runs descends from this job. Without a type launchd treats it as
-            // a background daemon and caps it, and everything it starts, at Utility priority.
-            "ProcessType": "Interactive",
-            "StandardErrorPath": serviceLog.path,
-            // Saved panes must outlive a restart, and the runtime directory is under /private/tmp.
-            "EnvironmentVariables": ["MYTERM_RESTORE_DIRECTORY": location.restoreDirectory.path],
-        ]
-        if let association = MacServerPermissionIdentity.launchdAssociation(managed: false) {
-            definition["AssociatedBundleIdentifiers"] = association
-        }
-        let data = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
+        let plist = job.file
+        let data = try job.definition(executable: executable, socketPath: path,
+                                      association: MacServerPermissionIdentity.launchdAssociation(managed: false))
         let registered = try launchctl(["print", service])
         var reloaded = false
-        let previous: Data?
-        do { previous = try Data(contentsOf: plist) }
-        catch CocoaError.fileReadNoSuchFile { previous = nil }
+        // What launchd has loaded may come from the other location, so that file is compared.
+        let loaded = try registered.definitionPath.map { try job.contents(of: URL(fileURLWithPath: $0)) }
+        let previous = try job.contents(of: plist)
         if registered.status == 0 {
-            if previous == data, !registered.hasStaleSpawnType {
+            // A healthy job from an older release is moved by the updater, which first checks
+            // that its session owner answers. A restart someone asked for still reloads it here.
+            let older = try job.contents(of: job.runtimeFile)
+            if !refreshOnly, registered.hasRunningProcess,
+               let current = loaded ?? previous ?? older, job.isFromBeforeLoginStart(current) {
+                return false
+            }
+            if (loaded ?? previous) == data, !registered.hasStaleSpawnType {
+                try job.write(data)
                 if refreshOnly { return false }
                 try launchctl(["kickstart", service]).check()
                 return false
@@ -295,12 +294,12 @@ struct LocalRustTerminalEndpoint: Sendable {
             // from that copy. A running job with a different definition is reloaded here, so the
             // frontend that comes back has the new settings. A session owner it started with
             // setsid is not part of the job and keeps running.
-            if previous != data { try data.write(to: plist, options: .atomic) }
+            try job.write(data)
             try launchctl(["bootout", service]).check()
             reloaded = true
         } else {
             if refreshOnly, !startingIfAbsent { return false }
-            if previous != data { try data.write(to: plist, options: .atomic) }
+            try job.write(data)
         }
         let loader = LaunchdJobLoader(run: { [runLaunchctl] arguments in
             let result = try runLaunchctl(arguments)
@@ -348,6 +347,13 @@ struct LocalRustTerminalEndpoint: Sendable {
             }
         }
 
+        /// The file launchd loaded the job from.
+        var definitionPath: String? {
+            let prefix = "\tpath = "
+            return output.split(separator: "\n").first { $0.hasPrefix(prefix) }
+                .map { String($0.dropFirst(prefix.count)) }
+        }
+
         /// True when launchd printed a spawn type that is not interactive. A job that prints none,
         /// or a format this does not know, is not reloaded on a guess.
         var hasStaleSpawnType: Bool {
@@ -380,6 +386,7 @@ final class LocalRustTerminalConnection: Sendable {
         case permissionStatus = 22
         case setRestore = 21
         case restartServer = 23
+        case moveNow = 60
     }
 
     private enum Reply: UInt8 {
@@ -387,6 +394,7 @@ final class LocalRustTerminalConnection: Sendable {
         case capabilities, sequencedOutput, sequencedGeometry, replayEnd
         case permissionStatus = 0x90
         case restartStatus = 0x8d
+        case moveNow = 0x93
     }
 
     struct WorkspaceLaunch: Encodable, Sendable {
@@ -550,6 +558,25 @@ final class LocalRustTerminalConnection: Sendable {
             case .ended:
                 if let answer = ServerRestartAnswer.decode(endedWith: reply) { return answer }
                 throw Self.workspaceFailure(reply)
+            default: throw LocalRustTerminalError.invalidMessage
+            }
+        }
+    }
+
+    /// Asks for sessions and conversations to be moved to the server's current version.
+    func moveSessions(_ request: ServerMoveRequest) async throws -> ServerMoveAnswer {
+        let payload = try JSONEncoder().encode(request)
+        return try await receive { connection in
+            try connection.send(.moveNow, bytes: payload)
+            // The server looks at each one before it answers, which takes longer than other requests.
+            try connection.allowReply(within: 40)
+            let (kind, reply) = try connection.readFrame()
+            switch kind {
+            case .moveNow:
+                do { return try JSONDecoder().decode(ServerMoveAnswer.self, from: reply) }
+                catch { throw LocalRustTerminalError.invalidMessage }
+            // A server from before this request ends the connection instead of answering.
+            case .ended: throw ServerMoveUnsupported()
             default: throw LocalRustTerminalError.invalidMessage
             }
         }
@@ -986,6 +1013,15 @@ final class LocalRustTerminalConnection: Sendable {
             throw LocalRustTerminalError.invalidMessage
         }
         return (reply, try read(exactly: decoded.length))
+    }
+
+    private func allowReply(within seconds: Int) throws {
+        guard case let .local(descriptor, _) = transport else { return }
+        var limit = timeval(tv_sec: seconds, tv_usec: 0)
+        guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &limit,
+                         socklen_t(MemoryLayout.size(ofValue: limit))) == 0 else {
+            throw SessionHostError.system("set socket timeout", errno)
+        }
     }
 
     private func clearTimeout(_ option: Int32) throws {

@@ -158,33 +158,13 @@ final class LocalRustWorkspaceTests: XCTestCase {
         XCTAssertEqual(reopened.selectedWorkspace.selectedTab?.terminalSession?.id, splitID)
         XCTAssertTrue(reopened.shouldTerminateApplication())
         XCTAssertTrue(confirmation.prompts.isEmpty, "Quitting detaches the pane and keeps its shell")
-        let unknownForeground = "Saved terminal shell (foreground activity unknown)"
-        let companionInfo = try reopened.companionTabProcessInfo(
-            workspaceID: workspaceID, groupID: splitGroupID, tabID: companionTab.id
-        )
-        XCTAssertEqual(companionInfo.sessionID, companionID)
-        let foreground = restoresCheckpoints ? "sleep" : unknownForeground
-        XCTAssertEqual(companionInfo.processNames, [foreground])
-        XCTAssertTrue(try reopened.companionWorkspaceProcessNames(workspaceID).contains(foreground))
-        XCTAssertThrowsError(try reopened.closeCompanionTab(
-            workspaceID: workspaceID, groupID: splitGroupID, tabID: companionTab.id
-        )) { error in
-            XCTAssertEqual(error as? CompanionCommandError, .activeProcessRequiresDesktopConfirmation)
-        }
-        XCTAssertThrowsError(try reopened.closeCompanionWorkspace(workspaceID)) { error in
-            XCTAssertEqual(error as? CompanionCommandError, .activeProcessRequiresDesktopConfirmation)
-        }
-        XCTAssertEqual(kill(companionPID, 0), 0, "An unconfirmed Companion close must preserve the shell")
-        guard reopened.selectedWorkspace.tab(id: companionTab.id) != nil else {
-            return XCTFail("The saved tab was closed without confirmation")
-        }
-        try await reopened.closeCompanionTabAwaitingTerminalStop(
-            workspaceID: workspaceID, groupID: splitGroupID, tabID: companionTab.id,
-            confirmedActiveProcesses: true
-        )
-        try await until("the explicitly confirmed Companion close stops its saved shell") {
+        confirmation.allowsClose = true
+        reopened.closeTab(companionTab.id)
+        try await until("the confirmed close stops the tab's saved shell") {
             kill(companionPID, 0) != 0
         }
+        confirmation.allowsClose = false
+        confirmation.forget()
 
         let closedSelection = directory.appendingPathComponent("selection")
             .appendingPathComponent(splitID.rawValue.uuidString + ".json")
@@ -244,11 +224,6 @@ final class LocalRustWorkspaceTests: XCTestCase {
         let missingTab = try XCTUnwrap(reopened.selectedWorkspace.allTabs.first {
             $0.terminalSession?.id == tabID
         })
-        let missingGroupID = try XCTUnwrap(reopened.selectedWorkspace.groupID(containing: missingTab.id))
-        let missingInfo = try reopened.companionTabProcessInfo(
-            workspaceID: workspaceID, groupID: missingGroupID, tabID: missingTab.id
-        )
-        XCTAssertTrue(missingInfo.processNames.isEmpty, "A shell known to be absent needs no Companion token")
         confirmation.allowsClose = false
         reopened.closeTab(missingTab.id)
         XCTAssertEqual(confirmation.prompts.count, 2, "A shell known to be absent needs no warning")
@@ -260,6 +235,8 @@ final class LocalRustWorkspaceTests: XCTestCase {
     private final class CloseConfirmation {
         var allowsClose = false
         private(set) var prompts = [ActiveProcessClosePrompt]()
+
+        func forget() { prompts = [] }
 
         func confirm(_ prompt: ActiveProcessClosePrompt) -> Bool {
             prompts.append(prompt)

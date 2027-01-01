@@ -3,9 +3,12 @@
 //! A reboot kills every shell and the session owner with them. The specs on disk let the next
 //! owner bring each shell back in its folder without waiting for a client to ask.
 
+use crate::leftover::Why;
+use crate::resume_command::extends;
 use crate::session::LaunchOptions;
+use crate::shell_integration::ShellIntegration;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -44,6 +47,8 @@ pub(crate) struct SavedSession {
     completed_rearm: Option<String>,
     saved_at: u64,
 }
+
+pub(crate) type NotKept = BTreeMap<String, BTreeSet<String>>;
 
 impl SavedSession {
     pub(crate) fn new(
@@ -84,6 +89,10 @@ impl SavedSession {
 
     pub(crate) fn command(&self) -> Option<&str> {
         self.command.as_deref()
+    }
+
+    pub(crate) fn directory(&self) -> Option<PathBuf> {
+        self.directory.clone()
     }
 
     pub(crate) fn is_expired(&self) -> bool {
@@ -132,7 +141,9 @@ impl SavedSession {
             self.completed_rearm = None;
             return false;
         };
-        if self.completed_command.as_deref() != Some(command) {
+        // The app gives a command as it knows it, without the options the server added.
+        let completed = self.completed_command.as_deref();
+        if completed.is_none_or(|ran| ran != command && !extends(ran, command)) {
             self.completed_command = None;
             self.completed_rearm = None;
             return false;
@@ -155,8 +166,17 @@ impl SavedSession {
 
     /// Why this spec's shell can never announce a prompt, when that is knowable. Waiting for an
     /// announcement that cannot come would only hide the reason.
-    pub(crate) fn missing_integration(&self, default_shell: &Path) -> Option<String> {
+    ///
+    /// `ours` is what the owner that starts the shell adds to one whose client brought nothing.
+    pub(crate) fn missing_integration_with(
+        &self,
+        default_shell: &Path,
+        ours: Option<&ShellIntegration>,
+    ) -> Option<String> {
         let shell = self.options.shell_path().unwrap_or(default_shell);
+        if let (true, Some(ours)) = (self.options.needs_integration(), ours) {
+            return ours.missing(shell, self.options.environment_value("HOME"));
+        }
         let name = shell.file_name()?.to_string_lossy().into_owned();
         let readable = |path: PathBuf| fs::metadata(path).is_ok_and(|meta| meta.is_file());
         match name.as_str() {
@@ -191,6 +211,10 @@ impl SavedSession {
         }
     }
 
+    pub(crate) fn set_geometry(&mut self, geometry: myterm_terminal_state::Geometry) {
+        self.options.set_geometry(geometry);
+    }
+
     /// The folder a restored shell belongs in.
     pub(crate) fn expected_directory(&self) -> Option<PathBuf> {
         self.directory
@@ -210,6 +234,43 @@ impl SavedSession {
             Some(directory) if !directory.is_dir() => Ok(None),
             _ => Ok(Some(options)),
         }
+    }
+}
+
+/// A session on its way to the owner that is to bring it back.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Adoption {
+    pub record: SavedSession,
+    /// The next generation of the owner that had it. The shell that replaces it must have this
+    /// one or a later.
+    pub after_generation: u64,
+    /// Whether its screen is saved beside the store.
+    #[serde(default)]
+    pub screen: bool,
+}
+
+impl Adoption {
+    /// Fails for a session that no owner could be sent, which must be known before it is stopped.
+    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if bytes.len() > crate::server::MAX_FRAME {
+            return Err(io::Error::other("The terminal session is too large to move"));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let adoption: Self = serde_json::from_slice(bytes)
+            .map_err(|_| io::Error::other("Invalid terminal session to bring back"))?;
+        if adoption
+            .record
+            .command()
+            .is_some_and(|command| command.is_empty() || !valid_command(command))
+        {
+            return Err(io::Error::other("Invalid terminal session to bring back"));
+        }
+        Ok(adoption)
     }
 }
 
@@ -309,9 +370,6 @@ impl RestoreStore {
         Ok((document.next_generation.max(1), document.sessions))
     }
 
-    /// Replace the file in one rename so a crash mid-write leaves the previous state intact. The
-    /// temporary file is created fresh and refuses a link, so a planted file cannot redirect the
-    /// write or keep looser permissions.
     pub(crate) fn save(
         &self,
         next_generation: u64,
@@ -323,37 +381,26 @@ impl RestoreStore {
             sessions: sessions.values().cloned().collect(),
         };
         let bytes = serde_json::to_vec(&document).map_err(io::Error::other)?;
-        if let Some(parent) = self.path.parent() {
-            private_directory(parent)?;
+        replace_private(&self.path, &bytes)
+    }
+
+    /// Beside the sessions, because an earlier release refuses a file of theirs that says more than
+    /// it knows.
+    fn not_kept_path(&self) -> PathBuf {
+        self.path.with_extension("not-kept")
+    }
+
+    /// What each agent loses when it is brought back, by session.
+    pub(crate) fn load_not_kept(&self) -> io::Result<NotKept> {
+        match fs::read(self.not_kept_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(NotKept::new()),
+            Err(error) => Err(error),
         }
-        let temporary = self.path.with_extension("tmp");
-        match fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        let metadata = file.metadata()?;
-        // SAFETY: geteuid has no preconditions.
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Restore state file is not private to this account",
-            ));
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, &self.path)?;
-        // The rename itself must be on disk before anything that relied on it is undone.
-        if let Some(parent) = self.path.parent() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-        Ok(())
+    }
+
+    pub(crate) fn save_not_kept(&self, not_kept: &NotKept) -> io::Result<()> {
+        replace_private(&self.not_kept_path(), &serde_json::to_vec(not_kept).map_err(io::Error::other)?)
     }
 
     /// Panes the app closed while no server was running. It cannot stop what is not there, so it
@@ -381,6 +428,12 @@ impl RestoreStore {
         let Some(directory) = self.closed_directory() else {
             return;
         };
+        // Another owner's file may still name it, and whoever reads that one needs the marker.
+        let others = self.others();
+        let ids = ids.iter().filter(|id| {
+            let name = hex::encode(id);
+            !others.iter().any(|saved| saved.contains(&name))
+        });
         for id in ids {
             if let Err(error) = fs::remove_file(directory.join(hex::encode(id))) {
                 if error.kind() != io::ErrorKind::NotFound {
@@ -390,11 +443,75 @@ impl RestoreStore {
         }
     }
 
+    /// What the other owners of this account saved beside this file, and the moves between them.
+    fn others(&self) -> Vec<String> {
+        let entries = self.path.parent().and_then(|parent| fs::read_dir(parent).ok());
+        entries
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| *path != self.path && path.extension().is_some_and(|kind| kind == "json"))
+            .filter_map(|path| fs::read_to_string(path).ok())
+            .collect()
+    }
+
     /// An unreadable file is set aside so a stuck file cannot block every later start, and the
     /// next save cannot silently destroy the evidence of what went wrong.
     pub(crate) fn quarantine(&self) -> io::Result<()> {
         fs::rename(&self.path, self.path.with_extension("rejected"))
     }
+}
+
+/// Replace the file in one rename so a crash mid-write leaves the previous state intact. The
+/// temporary file is created fresh and refuses a link, so a planted file cannot redirect the
+/// write or keep looser permissions.
+pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private(path, &path.with_extension("tmp"), bytes, true)?;
+    // The rename itself must be on disk before anything that relied on it is undone.
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The same for what means nothing after the computer itself has stopped, without the wait for the
+/// disk. It is there for every process that looks from here on.
+pub(crate) fn replace_private_for_now(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // An owner may be writing the sessions beside it at this moment, under the name above.
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    write_private(path, Path::new(&temporary), bytes, false)
+}
+
+fn write_private(path: &Path, temporary: &Path, bytes: &[u8], lasting: bool) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        private_directory(parent)?;
+    }
+    match fs::remove_file(temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(temporary)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Restore state file is not private to this account",
+        ));
+    }
+    file.write_all(bytes)?;
+    if lasting {
+        file.sync_all()?;
+    }
+    fs::rename(temporary, path)
 }
 
 /// Create the directory if needed and refuse one another account could write to or swap.
@@ -536,9 +653,7 @@ impl ScriptFiles {
     /// `None` until the launcher has started.
     fn launcher_alive(&self) -> Option<bool> {
         let pid: libc::pid_t = fs::read_to_string(&self.pid).ok()?.trim().parse().ok()?;
-        // SAFETY: signal 0 only checks that the process exists.
-        let found = unsafe { libc::kill(pid, 0) } == 0;
-        Some(found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        Some(!myterm_server::process_end::has_ended(pid))
     }
 }
 
@@ -578,6 +693,8 @@ pub(crate) enum ResumeFailure {
     Cancelled,
     /// A clean exit before the agent ever counted as back.
     Ended,
+    /// The agent that ran before could not be ended, and a second one must not work beside it.
+    StillRunning,
 }
 
 impl ResumeFailure {
@@ -593,6 +710,7 @@ impl ResumeFailure {
             Self::AgentFailed => "agentFailed",
             Self::Cancelled => "cancelled",
             Self::Ended => "ended",
+            Self::StillRunning => "stillRunning",
         }
     }
 }
@@ -659,6 +777,35 @@ impl RestoreRun {
     fn fail(&mut self, reason: ResumeFailure) {
         self.phase = Phase::Finished;
         self.state = ResumeState::Failed(reason);
+    }
+
+    /// Whether its command may still be typed, which then waits for what ran there before.
+    pub(crate) fn has_yet_to_start(&self) -> bool {
+        matches!(self.phase, Phase::AwaitingPrompt | Phase::Ready | Phase::Backoff { .. })
+    }
+
+    /// Nothing is typed, because the agent that ran here before goes on.
+    pub(crate) fn blocked_by(&mut self, why: Why) -> Effect {
+        self.fail(ResumeFailure::StillRunning);
+        let why = match why {
+            Why::Goes(Some(process)) => format!("the agent that ran here before (process {process}) could not be ended"),
+            Why::Goes(None) => "the agent that ran here before could not be ended".into(),
+            Why::Unproven(process) => {
+                format!("an agent that may have run here before (process {process}) is still running")
+            }
+            Why::Unread => "it is not known whether the agent that ran here before is still running".into(),
+        };
+        Effect::Notice(format!(
+            "{why}, so the saved command was not run. Once it has gone, run: {}",
+            self.command
+        ))
+    }
+
+    /// The time it was held back does not count as time without a prompt.
+    pub(crate) fn held_back(&mut self) {
+        if matches!(self.phase, Phase::AwaitingPrompt) {
+            self.created = Instant::now();
+        }
     }
 
     pub(crate) fn with_rearm(mut self, rearm: Option<String>) -> Self {

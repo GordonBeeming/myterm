@@ -5,7 +5,7 @@ import MyTermUI
 /// Banners for conversations, under the same setting and permission as the terminals' agents.
 extension AppModel {
     func watchForResumeFailures(in session: ConversationSession) {
-        conversationResumeFailures = [:]
+        if session === conversations.session { conversationResumeFailures = [:] }
         trackResumeFailures(of: session)
     }
 
@@ -14,7 +14,8 @@ extension AppModel {
             noteResumeFailures(in: session)
         } onChange: { [weak self, weak session] in
             Task { @MainActor in
-                guard let self, let session, self.conversations.session === session else { return }
+                guard let self, let session,
+                      self.allConversationCoordinators.contains(where: { $0.session === session }) else { return }
                 self.trackResumeFailures(of: session)
             }
         }
@@ -49,12 +50,15 @@ extension AppModel {
     }
 
     private func announceResumeFailure(_ id: String) {
-        guard agentNotifications.isEnabled, let session = conversations.session else { return }
+        guard agentNotifications.isEnabled,
+              let coordinator = allConversationCoordinators.first(where: { $0.summary(for: id) != nil
+                  || $0.session?.timelines[id] != nil }),
+              let session = coordinator.session else { return }
         let locations = conversationLocations(id)
         guard !locations.contains(where: {
             isTabInFrontOfUser(workspaceID: $0.workspaceID, tabGroupID: $0.groupID, tabID: $0.tab.id)
         }) else { return }
-        let summary = session.timelines[id]?.summary ?? conversations.summary(for: id)
+        let summary = session.timelines[id]?.summary ?? coordinator.summary(for: id)
         let location = locations.first
         let workspace = location.flatMap { location in
             store.workspaces.first { $0.id == location.workspaceID }
@@ -76,7 +80,7 @@ extension AppModel {
             revealTab(location.tab.id, in: location.workspaceID)
             return
         }
-        if conversations.summary(for: id) == nil {
+        if !allConversationCoordinators.contains(where: { $0.summary(for: id) != nil }) {
             // The click can be what launched the app, before its server has listed anything.
             _ = await conversations.waitForHost()
             observeConversationSummaries()
@@ -89,6 +93,9 @@ extension AppModel {
         }
         if let summary = conversations.summary(for: id) {
             openExistingConversation(summary)
+        } else if let remote = remoteConversations.coordinators.first(where: { $0.value.summary(for: id) != nil }),
+                  let summary = remote.value.summary(for: id) {
+            openExistingConversation(summary, on: remote.key)
         } else {
             errorDescription = "That conversation could not be found. It may have been archived."
         }

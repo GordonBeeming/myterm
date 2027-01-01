@@ -2,7 +2,6 @@ import MyTermCore
 import MyTermRemote
 import MyTermUI
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct CompanionSettingsView: View {
     private struct RelayDiscovery: Equatable {
@@ -13,20 +12,10 @@ struct CompanionSettingsView: View {
     @Bindable var companion: CompanionHostModel
     @State private var customRelayAddress = ""
     @State private var setupLink = ""
-    @State private var workerRequest = ""
-    @State private var nativeRequest = ""
-    @State private var nativeApprovalCode = ""
-    @State private var nativeApprovalMessage: String?
-    @State private var nativeApprovalFailed = false
-    @State private var nativeApprovalTask: Task<Void, Never>?
-    @State private var pickingServerDirectory = false
-    @State private var nativeServerDirectory: URL?
     @State private var detectedRelay: (choice: CompanionRelayChoice, address: String, worker: Bool)?
     @State private var relayChoice: CompanionRelayChoice?
     @State private var isEditingConnection = false
-    @State private var pairingLinkCopyError: String?
     @State private var diagnosticsError: String?
-    @State private var deviceToRevoke: PairedPeer?
     @AppStorage(CompanionHostModel.collectConnectionLogKey) private var collectsConnectionLog = false
     @AppStorage(AutomaticRemoteControl.settingKey) private var takesControlAutomatically = false
 
@@ -46,7 +35,7 @@ struct CompanionSettingsView: View {
     }
 
     private var showsLinkForm: Bool {
-        !companion.hasLinkedRelay || isEditingConnection || companion.requiresRelayEnrollment && !companion.usesWorkerRelay
+        !companion.hasLinkedRelay || isEditingConnection || companion.requiresRelayEnrollment
     }
 
     private var relayChoices: [CompanionRelayChoice] {
@@ -100,8 +89,8 @@ struct CompanionSettingsView: View {
         VStack(alignment: .leading, spacing: 24) {
             if showsLinkForm {
                 SettingsCard("Link this Mac") {
-                    if companion.requiresRelayEnrollment && !companion.usesWorkerRelay {
-                        Text("This relay has upgraded. Connect your account here, then pair your devices again.")
+                    if companion.requiresRelayEnrollment {
+                        Text("Phones no longer connect to this app. Sign in to put this Mac on your account.")
                             .font(Theme.Font.ui(12))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -150,9 +139,9 @@ struct CompanionSettingsView: View {
                     }
                     Button(companion.isSigningIn ? "Waiting for sign-in…" : companion.status == .connecting ? "Connecting…" : selectedRelay == .setupLink ? "Open setup link" : "Sign in") {
                         if selectedRelay == .setupLink {
-                            companion.signIn(bootstrapURLText: connectionInput, discoverProtocol: true)
+                            companion.signIn(bootstrapURLText: connectionInput)
                         } else {
-                            companion.signIn(relayAddress: connectionInput, discoverProtocol: true)
+                            companion.signIn(relayAddress: connectionInput)
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -165,6 +154,8 @@ struct CompanionSettingsView: View {
                         }
                         .disabled(!canSubmit)
                     }
+
+                    approvalSteps
 
                     if companion.isSigningIn {
                         Button("Cancel sign-in", role: .cancel) { companion.cancelSignIn() }
@@ -198,52 +189,20 @@ struct CompanionSettingsView: View {
                             relayActions
                         }
                     }
-                    Text("Keep this Mac awake with MyTerm running so your devices can connect.")
+                    Text(companion.serverAccount?.isReady == true
+                         ? "Keep this Mac awake so your devices can connect. MyTerm does not need to be open."
+                         : "Keep this Mac awake so its server can finish joining your account.")
                         .font(Theme.Font.ui(12))
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
 
             if !showsLinkForm {
-                if companion.usesWorkerRelay {
-                    workerPairingCard
-                } else {
-                    legacyPairingCard
-                }
+                thisMacCard
 
-                SettingsCard("Paired devices", insetRows: false) {
-                    if companion.pairedPeers.isEmpty {
-                        Text("No devices paired")
-                            .foregroundStyle(Theme.textSecondary)
-                            .padding(16)
-                    } else {
-                        ForEach(companion.pairedPeers, id: \.deviceID) { peer in
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(peer.name)
-                                    Text("Paired \(peer.pairedAt.formatted(date: .abbreviated, time: .shortened))")
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.textSecondary)
-                                }
-                                Spacer()
-                                Button("Revoke", role: .destructive) { deviceToRevoke = peer }
-                                    .disabled(companion.usesWorkerRelay && companion.status != .connected)
-                                    .accessibilityLabel("Revoke \(peer.name)")
-                                    .help("Remove this device’s access to this Mac")
-                            }
-                            .padding(.vertical, 11)
-                            .padding(.horizontal, SettingsCard.rowInset)
-                            if peer.deviceID != companion.pairedPeers.last?.deviceID {
-                                SettingsRowDivider()
-                            }
-                        }
-                    }
-                    if let error = companion.pairedDeviceError {
-                        Text(error)
-                            .font(Theme.Font.ui(12))
-                            .foregroundStyle(.red)
-                            .padding(16)
-                    }
+                // Only the account's own server can list or remove devices.
+                if let server = companion.serverAccount, server.isReady, !companion.isJoinedMac {
+                    ServerAccountDevicesCard(server: server)
                 }
 
                 deploymentCredentialCard
@@ -251,7 +210,7 @@ struct CompanionSettingsView: View {
                 SettingsCard("Terminal control") {
                     Toggle("Take control automatically", isOn: $takesControlAutomatically)
                         .toggleStyle(SettingsSwitchToggleStyle())
-                    Text("Typing in a terminal that a phone or iPad controls takes control back, and "
+                    Text("Typing in a terminal that another device controls takes control back, and "
                          + "the terminal returns to this Mac's size. The terminal shows which device "
                          + "sizes it, with Take over.")
                         .font(Theme.Font.ui(12))
@@ -271,7 +230,7 @@ struct CompanionSettingsView: View {
                             .font(Theme.Font.ui(12))
                             .foregroundStyle(Theme.textSecondary)
                         HStack {
-                            Text("This Mac's log is filed beside what paired devices send.")
+                            Text("The log stays on this Mac.")
                                 .font(Theme.Font.ui(12))
                                 .foregroundStyle(Theme.textSecondary)
                             Spacer()
@@ -283,22 +242,6 @@ struct CompanionSettingsView: View {
                                     NSWorkspace.shared.activateFileViewerSelecting([diagnostics])
                                 } catch {
                                     diagnosticsError = error.localizedDescription
-                                }
-                            }
-                        }
-                    }
-                }
-                if !companion.remoteControllers.isEmpty {
-                    SettingsCard("Remote control") {
-                        Text("Requesting control switches input and resizing to this Mac immediately.")
-                            .font(Theme.Font.ui(12))
-                            .foregroundStyle(Theme.textSecondary)
-                        ForEach(companion.remoteControllers) { controller in
-                            HStack {
-                                Text("\(controller.deviceName) controls a terminal")
-                                Spacer()
-                                Button("Request control") {
-                                    companion.takeControl(sessionID: controller.sessionID)
                                 }
                             }
                         }
@@ -321,41 +264,12 @@ struct CompanionSettingsView: View {
                 if !Task.isCancelled { detectedRelay = nil }
             }
         }
-        .onChange(of: companion.workerApproval) { _, response in
-            if response != nil { workerRequest = "" }
-        }
         .onChange(of: companion.status) { _, status in
             if status == .connected && !companion.isSigningIn {
                 setupLink = ""
                 loadRelaySelection()
                 isEditingConnection = false
             }
-        }
-        .alert(
-            "Pair this device?",
-            isPresented: Binding(
-                get: { companion.pendingPairing != nil },
-                set: { if !$0 { companion.answerPairing(approved: false) } }
-            ),
-            presenting: companion.pendingPairing
-        ) { _ in
-            Button("Pair") { companion.answerPairing(approved: true) }
-            Button("Cancel", role: .cancel) { companion.answerPairing(approved: false) }
-        } message: { prompt in
-            Text("Allow \(prompt.deviceName) to access this Mac through the configured relay?")
-        }
-        .alert(
-            "Revoke device access?",
-            isPresented: Binding(
-                get: { deviceToRevoke != nil },
-                set: { if !$0 { deviceToRevoke = nil } }
-            ),
-            presenting: deviceToRevoke
-        ) { peer in
-            Button("Revoke", role: .destructive) { companion.revoke(peer: peer) }
-            Button("Cancel", role: .cancel) {}
-        } message: { peer in
-            Text("\(peer.name) will need to pair again to access this Mac.")
         }
         .alert("Diagnostics could not be opened", isPresented: Binding(
             get: { diagnosticsError != nil },
@@ -365,163 +279,67 @@ struct CompanionSettingsView: View {
         } message: {
             Text(diagnosticsError ?? "")
         }
-        .alert(
-            "Pairing link could not be copied",
-            isPresented: Binding(
-                get: { pairingLinkCopyError != nil },
-                set: { if !$0 { pairingLinkCopyError = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(pairingLinkCopyError ?? "")
+    }
+
+    /// What a second Mac is waiting on: the app first, then its server.
+    @ViewBuilder
+    private var approvalSteps: some View {
+        if let request = companion.approvalRequest {
+            AccountApprovalRequestView(title: "Step 1 of 2: approve this app", request: request,
+                                       approver: companion.approverName,
+                                       accountDirectory: companion.serverAccount?.accountDirectory)
+        }
+        if case .awaitingApproval(let request) = companion.serverAccount?.enrollment {
+            AccountApprovalRequestView(title: "Step 2 of 2: approve this Mac's server", request: request,
+                                       approver: companion.approverName,
+                                       accountDirectory: companion.serverAccount?.accountDirectory)
         }
     }
 
-    private var workerPairingCard: some View {
-        SettingsCard("Pair a device") {
-            if companion.deploymentAccountReference != nil {
-                TextField("MyTerm server device request", text: $nativeRequest)
-                    .textFieldStyle(.roundedBorder)
-                    .modifier(SettingsFieldOutline())
-                    .disabled(nativeApprovalTask != nil)
-                SecureField("Eight-digit approval code", text: $nativeApprovalCode)
-                    .textFieldStyle(.roundedBorder)
-                    .modifier(SettingsFieldOutline())
-                    .disabled(nativeApprovalTask != nil)
-                Button(nativeServerDirectory?.lastPathComponent ?? "Choose enrolled server state folder…") {
-                    pickingServerDirectory = true
-                }
-                .disabled(nativeApprovalTask != nil)
-                HStack {
-                    Button(nativeApprovalTask == nil ? "Approve Companion" : "Approving…") { approveNativeDevice() }
-                        .disabled(nativeApprovalTask != nil || nativeRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || EndpointApprovalCode(nativeApprovalCode) == nil || nativeServerDirectory == nil)
-                    if nativeApprovalTask != nil {
-                        Button("Cancel") { nativeApprovalTask?.cancel() }
-                    }
-                }
-                if let nativeApprovalMessage {
-                    Text(nativeApprovalMessage)
-                        .font(Theme.Font.ui(12))
-                        .foregroundStyle(nativeApprovalFailed ? .red : Theme.textSecondary)
-                }
-                Divider()
+    private var hasApprovalSteps: Bool {
+        if companion.approvalRequest != nil { return true }
+        if case .awaitingApproval = companion.serverAccount?.enrollment { return true }
+        return false
+    }
+
+    private var thisMacCard: some View {
+        SettingsCard(companion.isJoinedMac ? "Adding devices" : "Add a device") {
+            // An empty row would still be given a divider.
+            if hasApprovalSteps {
+                approvalSteps
             }
-            if companion.workerApproval != nil {
-                if let qr = companion.workerApprovalQRCode {
-                    Image(nsImage: qr)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 250, height: 250)
-                        .padding(12)
-                        .background(.white, in: .rect(cornerRadius: 8))
-                        .accessibilityLabel("Device approval QR code")
+            if let server = companion.serverAccount {
+                if !companion.isJoinedMac {
+                    ServerApprovalSection(server: server)
+                } else {
+                    joinedMacStatus(server)
                 }
-                HStack {
-                    Button("Copy approval", systemImage: "doc.on.doc") {
-                        do { try companion.copyWorkerApproval() }
-                        catch { pairingLinkCopyError = error.localizedDescription }
-                    }
-                    Button("Discard response") { companion.cancelPairing() }
-                }
-                Text("Scan or paste the approval on the device that requested it.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func joinedMacStatus(_ server: ServerAccountController) -> some View {
+        switch server.enrollment {
+        case .needsJoin:
+            Text("This Mac is on your account. Its server still has to join.")
+                .font(Theme.Font.ui(12))
+            Button("Finish Joining") { companion.finishJoining() }
+        case .failed(let reason):
+            Text(reason).font(Theme.Font.ui(12)).foregroundStyle(.red).textSelection(.enabled)
+            Button("Try Again") { companion.finishJoining() }
+        case .adopting, .joining:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Joining this Mac's server to the account…")
                     .font(Theme.Font.ui(12))
                     .foregroundStyle(Theme.textSecondary)
-            } else {
-                SecureField("Device request", text: $workerRequest, prompt: Text("Paste the request from your iPhone or iPad"))
-                    .textFieldStyle(.roundedBorder)
-                    .modifier(SettingsFieldOutline())
-                    .disabled(companion.status != .connected || companion.isApprovingWorkerDevice)
-                Button(companion.isApprovingWorkerDevice ? "Approving…" : "Approve device") {
-                    companion.approveWorkerDevice(requestCode: workerRequest.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                .disabled(companion.status != .connected || companion.isApprovingWorkerDevice
-                    || workerRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Text("Sign in to the same relay on the device and copy its request directly to this Mac.")
-                    .font(Theme.Font.ui(12))
-                    .foregroundStyle(Theme.textSecondary)
-                if let error = companion.workerApprovalError {
-                    Text(error).font(Theme.Font.ui(12)).foregroundStyle(.red)
-                }
             }
-        }
-        .onDisappear { nativeApprovalTask?.cancel() }
-        .fileImporter(isPresented: $pickingServerDirectory, allowedContentTypes: [.folder]) { result in
-            do { nativeServerDirectory = try result.get() }
-            catch {
-                nativeApprovalFailed = true
-                nativeApprovalMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func approveNativeDevice() {
-        guard nativeApprovalTask == nil, let code = EndpointApprovalCode(nativeApprovalCode),
-              let directory = nativeServerDirectory else { return }
-        let request = nativeRequest.trimmingCharacters(in: .whitespacesAndNewlines)
-        nativeApprovalMessage = nil
-        nativeApprovalCode = ""
-        nativeApprovalTask = Task {
-            defer { nativeApprovalTask = nil }
-            let accessing = directory.startAccessingSecurityScopedResource()
-            defer { if accessing { directory.stopAccessingSecurityScopedResource() } }
-            do {
-                try await companion.approveNativeDevice(requestID: request, code: code, serverDirectory: directory)
-                nativeRequest = ""
-                nativeApprovalFailed = false
-                nativeApprovalMessage = "Approval sent. Finish connecting in Companion."
-            } catch is CancellationError {
-                return
-            } catch {
-                nativeApprovalFailed = true
-                nativeApprovalMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private var legacyPairingCard: some View {
-        SettingsCard("Pair a device") {
-            HStack {
-                Button("Show pairing code") { companion.beginPairing() }
-                    .disabled(
-                        companion.status != .connected
-                            || companion.pairingQRCode != nil
-                            || companion.pendingPairing != nil
-                    )
-                if companion.pairingQRCode != nil {
-                    Button("Cancel") { companion.cancelPairing() }
-                }
-                Spacer()
-                if let refresh = companion.pairingRefreshesAt,
-                   let expiry = companion.pairingExpiresAt {
-                    Text("Refreshes \(refresh, style: .relative) · Link valid \(expiry, style: .relative)")
-                        .font(Theme.Font.ui(12))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-            }
-
-            if let qr = companion.pairingQRCode {
-                VStack(alignment: .leading, spacing: 8) {
-                    Image(nsImage: qr)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 132, height: 132)
-                        .accessibilityLabel("Pairing QR code")
-                    Button("Copy pairing link", systemImage: "doc.on.doc") {
-                        do { try companion.copyPairingLink() }
-                        catch { pairingLinkCopyError = error.localizedDescription }
-                    }
-                    .accessibilityHint("Copies the current one-use pairing link")
-                }
-            }
-
-            Text("Scan the code with the other device, then approve it on this Mac.")
+        case .notStarted, .awaitingApproval, .ready:
+            Text("Approve new devices on \(companion.approverName ?? "your first Mac"). It has to be on, "
+                 + "and MyTerm does not need to be open there.")
                 .font(Theme.Font.ui(12))
                 .foregroundStyle(Theme.textSecondary)
-                .help("The code refreshes every 30 seconds. Each one-use link remains valid for 60 seconds.")
         }
     }
 
@@ -557,7 +375,7 @@ struct CompanionSettingsView: View {
                 Button("Cancel connection", role: .cancel) { companion.disconnect() }
             } else if companion.status == .connected {
                 Button("Disconnect") { companion.disconnect() }
-                    .help("Pause relay access for all paired devices until you reconnect")
+                    .help("Stop syncing with your account until you reconnect. The server on this Mac keeps serving.")
             } else {
                 Button(companion.needsSignIn ? "Sign in again" : "Reconnect") { companion.connect() }
             }

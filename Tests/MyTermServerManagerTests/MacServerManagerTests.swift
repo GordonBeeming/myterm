@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MyTermContinuity
+import SQLite3
 import XCTest
 @testable import MyTermUpdating
 
@@ -54,6 +55,342 @@ final class MacServerManagerTests: XCTestCase {
             of: "/workspaces/", with: "/other-workspaces/"))))
         XCTAssertFalse(supervisor.isLegacyBundledTool(URL(fileURLWithPath: localPath.replacingOccurrences(
             of: "MyTerm Terminal Server", with: "Another Executable"))))
+    }
+
+    private final class Commands {
+        var ran: [(server: URL, arguments: [String])] = []
+        var told: [String] = []
+        var prints: [String] = []
+        var status: Int32 = 0
+    }
+
+    func testAccountCommandsRunTheInstalledServerOnTheFolderTheServerReads() throws {
+        let commands = Commands()
+        let fixture = try Fixture(commands: commands)
+        let installed = try fixture.run("install", "--instance", "personal")
+
+        commands.prints = [#"{"state":"ready"}"#]
+        XCTAssertNil(try fixture.cli.execute(["account", "create", "--instance", "personal", "--name", "Study Mac"]))
+
+        // The server reads the folder beside MYTERM_RESTORE_DIRECTORY, which is `restore` in this state folder.
+        let account = installed.stateDirectory.appendingPathComponent("server-account").path
+        XCTAssertEqual(commands.ran.last?.server.path, installed.executable.path)
+        XCTAssertEqual(commands.ran.last?.arguments, ["enrollment", "create-account", account,
+                                                      "--relay", "https://myterm-relay.gordonbeeming.dev",
+                                                      "--name", "Study Mac"])
+        let next = try XCTUnwrap(commands.told.last)
+        XCTAssertTrue(next.contains("account approve REQUEST-ID --instance personal"), next)
+        XCTAssertTrue(next.contains("run --instance personal"), "A stopped manual server must say how to start it: \(next)")
+
+        commands.prints = []
+        let request = String(repeating: "a", count: 43)
+        for (typed, sent) in [(["approve", request], ["approve", account, request]),
+                              (["status"], ["status", account]),
+                              (["devices"], ["devices", account]),
+                              (["remove", "abc123"], ["remove-device", account, "abc123"]),
+                              (["conversations", "off"], ["conversations", account, "off"])] {
+            XCTAssertNil(try fixture.cli.execute(["account"] + typed + ["--instance", "personal"]))
+            XCTAssertEqual(commands.ran.last?.arguments, ["enrollment"] + sent)
+        }
+        XCTAssertNil(try fixture.cli.execute(["agent-hooks", "install", "all", "--instance", "personal"]))
+        XCTAssertEqual(commands.ran.last?.arguments, ["agent-hooks", "install", "all"])
+    }
+
+    func testAccountCommandsRefuseWhatTheyCannotDoCorrectly() throws {
+        let commands = Commands()
+        let fixture = try Fixture(commands: commands)
+        XCTAssertThrowsError(try fixture.cli.execute(["account", "status", "--instance", "missing"]))
+        _ = try fixture.run("install", "--instance", "personal")
+        for arguments in [["account", "status"], ["account", "approve", "short", "--instance", "personal"],
+                          ["account", "status", "--relay", "https://example.com", "--instance", "personal"],
+                          ["account", "create", "--relay", "http://example.com", "--instance", "personal"],
+                          ["account", "conversations", "maybe", "--instance", "personal"],
+                          ["agent-hooks", "install", "vim", "--instance", "personal"]] {
+            XCTAssertThrowsError(try fixture.cli.execute(arguments), arguments.joined(separator: " "))
+        }
+        XCTAssertThrowsError(try fixture.cli.execute(["account", "create", "--instance", "personal", "--owner", "someone"])) {
+            XCTAssertTrue($0.localizedDescription.contains("managed unattended"), $0.localizedDescription)
+        }
+        XCTAssertTrue(commands.ran.isEmpty)
+
+        commands.status = 1
+        XCTAssertThrowsError(try fixture.cli.execute(["account", "create", "--instance", "personal"]))
+        XCTAssertTrue(commands.told.isEmpty, "A failed sign-in must not say what to do next.")
+
+        _ = try fixture.run("uninstall", "--instance", "personal")
+        commands.status = 0
+        XCTAssertThrowsError(try fixture.cli.execute(["account", "status", "--instance", "personal"]))
+    }
+
+    private func temporaryProfile() throws -> (home: URL, server: BundledMacServer, job: LocalRustServerJob) {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("myterm-adopt-\(UUID().uuidString)")
+        let namespace = home.appendingPathComponent("Library/Application Support/myterm/workspaces")
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
+        let server = BundledMacServer(namespace: namespace)
+        let job = LocalRustServerJob(location: server.location, home: home)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(at: server.location.runtime)
+        }
+        return (home, server, job)
+    }
+
+    private func printed(file: URL, program: String) -> Data {
+        Data("service = {\n\tpath = \(file.path)\n\tprogram = \(program)\n}\n".utf8)
+    }
+
+    /// The updater and the app write one definition, so neither reloads what the other wrote.
+    func testTheUpdaterWritesTheSameBundledDefinitionAsTheApp() throws {
+        let (_, server, _) = try temporaryProfile()
+        let paths = MacServerManager.Paths(instance: "Local", owner: try MacServerManager.Owner(name: nil),
+            managed: false, root: server.location.activationDirectory, runtime: server.location.runtime,
+            label: server.location.label, bundledNamespace: server.location.namespace)
+        try FileManager.default.createDirectory(at: paths.runtime, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let plist = paths.plist(.manual, label: paths.label)
+        let executable = URL(fileURLWithPath: "/Applications/MyTerm.app/Contents/MacOS/myterm-server")
+
+        try MacServerSupervisor(paths, launchctl: { _ in Data() }).applyRegistration(
+            plist, arguments: [executable.path, paths.publicSocket.path], role: .foreground, persist: false,
+            isRegistered: true, isRunning: true)
+
+        let job = try XCTUnwrap(paths.bundledJob)
+        XCTAssertEqual(try Data(contentsOf: plist), try job.definition(
+            executable: executable, socketPath: paths.publicSocket.path,
+            association: MacServerPermissionIdentity.launchdAssociation(managed: false)))
+    }
+
+    func testAnOlderLoadedJobIsReplacedAndACurrentOneIsLeftAlone() throws {
+        let (_, server, job) = try temporaryProfile()
+        let program = "/Applications/MyTerm.app/Contents/MacOS/myterm-server"
+        try FileManager.default.createDirectory(at: job.location.runtime, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        // What earlier releases wrote: no login start and no KeepAlive.
+        let older = try PropertyListSerialization.data(fromPropertyList: [
+            "Label": job.location.label, "ProgramArguments": [program, "/tmp/terminal.sock"], "RunAtLoad": true,
+        ], format: .xml, options: 0)
+        try older.write(to: job.runtimeFile)
+        var replaced = 0
+        let loaded = printed(file: job.runtimeFile, program: program)
+
+        XCTAssertEqual(try server.adoptStartupDefinition(job: job, launchctl: { _ in loaded },
+                                                         replace: { replaced += 1; return "" }, executable: { nil }), .replaced)
+        XCTAssertEqual(replaced, 1)
+
+        let wanted = try job.definition(executable: URL(fileURLWithPath: program), socketPath: "/tmp/terminal.sock",
+            association: MacServerPermissionIdentity.launchdAssociation(managed: false))
+        try job.write(wanted)
+        let current = printed(file: job.loginFile, program: program)
+        XCTAssertEqual(try server.adoptStartupDefinition(job: job, launchctl: { _ in current },
+                                                         replace: { replaced += 1; return "" }, executable: { nil }), .current)
+        XCTAssertEqual(replaced, 1)
+    }
+
+    func testAnOlderJobStaysRunningWhenItsSessionOwnerCannotBeVerified() throws {
+        let (_, server, job) = try temporaryProfile()
+        let loaded = printed(file: job.runtimeFile, program: "/x/myterm-server")
+
+        let result = try server.adoptStartupDefinition(job: job, launchctl: { _ in loaded },
+            replace: { throw MacServerError("The session owner could not be verified.") }, executable: { nil })
+
+        guard case .deferred(let reason) = result else { return XCTFail("expected a deferral, got \(result)") }
+        XCTAssertTrue(reason.contains("The session owner could not be verified."))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.loginFile.path))
+    }
+
+    func testADefinitionNamingARemovedReleaseIsPointedAtTheSelectedOne() throws {
+        let (home, server, job) = try temporaryProfile()
+        let selected = home.appendingPathComponent("selected/myterm-server")
+        try FileManager.default.createDirectory(at: selected.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("server".utf8).write(to: selected)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: selected.path)
+        try job.write(job.definition(executable: home.appendingPathComponent("pruned/myterm-server"),
+                                     socketPath: "/tmp/terminal.sock", association: nil))
+
+        try server.keepStartupDefinitionRunnable(job: job, selected: selected, socketPath: "/tmp/terminal.sock",
+                                                 isLoaded: true)
+
+        let program = try XCTUnwrap(job.program(of: job.file))
+        XCTAssertEqual(program.path, selected.path)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: program.path))
+        // A program that still runs is left as it is.
+        let saved = try Data(contentsOf: job.file)
+        try server.keepStartupDefinitionRunnable(job: job, selected: home.appendingPathComponent("other"),
+                                                 socketPath: "/tmp/terminal.sock", isLoaded: true)
+        XCTAssertEqual(try Data(contentsOf: job.file), saved)
+    }
+
+    /// Cleanup after an update keeps the release the startup definition still names.
+    func testPruningKeepsTheReleaseTheStartupDefinitionNames() throws {
+        let (_, server, _) = try temporaryProfile()
+        let paths = MacServerManager.Paths(instance: "Local", owner: try MacServerManager.Owner(name: nil),
+            managed: false, root: server.location.activationDirectory, runtime: server.location.runtime,
+            label: server.location.label, bundledNamespace: server.location.namespace)
+        let files = FileManager.default
+        try files.createDirectory(at: paths.runtime, withIntermediateDirectories: true,
+                                  attributes: [.posixPermissions: 0o700])
+        try files.createDirectory(at: paths.payloads, withIntermediateDirectories: true,
+                                  attributes: [.posixPermissions: 0o700])
+        let named = paths.payloads.appendingPathComponent(String(repeating: "a", count: 64))
+        let unused = paths.payloads.appendingPathComponent(String(repeating: "b", count: 64))
+        for folder in [named, unused] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+        }
+        let program = named.appendingPathComponent("myterm-server")
+        try MacServerSupervisor(paths, launchctl: { _ in Data() }).applyRegistration(
+            paths.plist(.manual, label: paths.label),
+            arguments: [program.path, paths.publicSocket.path], role: .foreground, persist: false,
+            isRegistered: true, isRunning: true)
+
+        let supervisor = MacServerSupervisor(paths, launchctl: { _ in throw MacServerError("Could not find service") })
+        try supervisor.prunePayloads(retaining: [], startup: .manual)
+
+        XCTAssertTrue(files.fileExists(atPath: named.path))
+        XCTAssertFalse(files.fileExists(atPath: unused.path))
+    }
+
+    private func release(_ name: String, in home: URL) throws -> URL {
+        let server = home.appendingPathComponent(name + "/myterm-server")
+        try FileManager.default.createDirectory(at: server.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("server".utf8).write(to: server)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: server.path)
+        return server
+    }
+
+    private let notLoaded: ([String]) throws -> Data = { _ in throw MacServerError("Could not find service") }
+
+    /// Nothing else may start the server before the next login, and the phone needs it then.
+    func testAProfileWithNoLoadedJobGetsALoginDefinition() throws {
+        let (home, server, job) = try temporaryProfile()
+        let selected = try release("selected", in: home)
+
+        XCTAssertEqual(try server.adoptStartupDefinition(job: job, launchctl: notLoaded,
+            replace: { XCTFail("nothing to replace"); return "" }, executable: { selected }), .current)
+
+        XCTAssertEqual(try job.program(of: job.loginFile)?.path, selected.path)
+    }
+
+    func testAnUpdateThatSaysItIsReadyHasWrittenTheLoginDefinition() throws {
+        let (home, server, job) = try temporaryProfile()
+        let selected = try release("selected", in: home)
+        let update = { try server.keepingLoginStart(job: job, socketPath: "/tmp/terminal.sock",
+            launchctl: self.notLoaded, selected: { selected }) { "Local server 2.0 is ready." } }
+
+        XCTAssertEqual(try update(), "Local server 2.0 is ready.")
+        XCTAssertEqual(try job.program(of: job.loginFile)?.path, selected.path)
+
+        // With nothing loaded, a definition of an older release moves to the selected one.
+        try job.write(job.definition(executable: release("older", in: home), socketPath: "/tmp/terminal.sock",
+                                     association: nil))
+        _ = try update()
+        XCTAssertEqual(try job.program(of: job.loginFile)?.path, selected.path)
+    }
+
+    /// A workspaces folder and an older app to switch its server to.
+    private func switchBackProfile() throws -> (profile: URL, restore: URL, older: URL) {
+        let (home, server, _) = try temporaryProfile()
+        let profile = server.location.namespace
+        let restore = profile.appendingPathComponent("restore-state", isDirectory: true)
+        try FileManager.default.createDirectory(at: restore, withIntermediateDirectories: true)
+        let older = home.appendingPathComponent("older/myterm.app", isDirectory: true)
+        let resources = older.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: [
+            "CFBundleShortVersionString": "1.9.0", "CFBundleVersion": "1", "MyTermReleaseChannel": "stable",
+        ], format: .xml, options: 0).write(to: older.appendingPathComponent("Contents/Info.plist"))
+        let digest = String(repeating: "a", count: 64)
+        try Data(#"{"schema":1,"version":"1.9.0","build":"1","channel":"stable","serverSHA256":"\#(digest)","managerSHA256":"\#(digest)"}"#.utf8)
+            .write(to: resources.appendingPathComponent("MyTermServerManifest.json"))
+        return (profile, restore, older)
+    }
+
+    private func bundledSwitch(_ command: String, _ setup: (profile: URL, restore: URL, older: URL),
+                               _ extra: [String] = []) -> String {
+        let manager = MacServerManager(context: .init(), verifySource: MacServerProvenance.readManifest,
+                                       verifyInstalled: { _, _ in })
+        var arguments = [command, "--namespace", setup.profile.path, "--source-app", setup.older.path]
+        if command == "update-bundled" { arguments += ["--current-app", setup.older.path] }
+        do {
+            _ = try manager.execute(arguments + extra)
+            return ""
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func testTheAppsServerIsNotSwitchedBackOverTerminalsAnOlderReleaseCannotSee() throws {
+        let setup = try switchBackProfile()
+        for place in [0, 1] {
+            try Data(#"{"version":1,"sessions":[{}]}"#.utf8)
+                .write(to: ServerSwitchBack.savedSessions(in: setup.restore, place: place))
+        }
+
+        for (command, extra) in [("update-bundled", []), ("update-bundled", ["--confirm-switch-back"]),
+                                 ("sync-bundled", [])] {
+            let refusal = bundledSwitch(command, setup, extra)
+            XCTAssertTrue(refusal.contains("still on the previous server"), "\(command) \(extra): \(refusal)")
+        }
+    }
+
+    func testHiddenConversationsAreAcceptedByAPersonAndNeverByAPackageManager() throws {
+        let setup = try switchBackProfile()
+        let folder = setup.restore.appendingPathComponent("conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(folder.appendingPathComponent("conversations-2.sqlite").path, &database), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(database, """
+            CREATE TABLE moves(id TEXT);
+            CREATE TABLE conversations(id TEXT, summary TEXT);
+            CREATE TABLE messages(conversation TEXT, delivery TEXT);
+            INSERT INTO conversations VALUES ('one', '{"state":{"kind":"idle"}}');
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_close(database), SQLITE_OK)
+
+        let asked = bundledSwitch("update-bundled", setup)
+        XCTAssertTrue(asked.contains("Repeat with --confirm-switch-back"), asked)
+        let unattended = bundledSwitch("sync-bundled", setup)
+        XCTAssertTrue(unattended.contains("can’t be used in 1.9.0. It stays"), unattended)
+        XCTAssertFalse(unattended.contains("--confirm-switch-back"), unattended)
+        XCTAssertFalse(bundledSwitch("sync-bundled", setup, ["--confirm-switch-back"]).contains("can’t be used"))
+        // Past the question, this unsigned stand-in is refused for what it is.
+        let confirmed = bundledSwitch("update-bundled", setup, ["--confirm-switch-back"])
+        XCTAssertFalse(confirmed.contains("can’t be used"), confirmed)
+        XCTAssertFalse(confirmed.isEmpty)
+    }
+
+    func testStatusSaysWhatEachOwnerRunsAndHowManyTerminalsAreStillEarlier() throws {
+        let (home, _, _) = try temporaryProfile()
+        let restore = home.appendingPathComponent("restore", isDirectory: true)
+        try FileManager.default.createDirectory(at: restore, withIntermediateDirectories: true)
+        func server(_ version: String) throws -> URL {
+            let contents = home.appendingPathComponent("\(version)/MyTerm Server.app/Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contents.appendingPathComponent("MacOS"),
+                                                    withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": version],
+                format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+            return contents.appendingPathComponent("MacOS/myterm-server")
+        }
+        let older = try server("1.9.0"), newer = try server("2.0.0")
+        // New terminals go to the first listed.
+        try Data(#"{"version":1,"owners":[{"number":1,"process":{"pid":22}},{"number":0,"process":{"pid":11}}],"moves":[]}"#.utf8)
+            .write(to: restore.appendingPathComponent("owners.json"))
+        try Data(#"{"version":1,"sessions":[{},{}]}"#.utf8)
+            .write(to: ServerSwitchBack.savedSessions(in: restore, place: 0))
+        try Data(#"{"version":1,"sessions":[{}]}"#.utf8)
+            .write(to: ServerSwitchBack.savedSessions(in: restore, place: 1))
+        func report() -> MacServerOwnerReport {
+            MacServerOwnerReport(restoreDirectory: restore, running: [11, 22], selectedVersion: "2.0.0",
+                                 executable: { $0 == 11 ? older : newer })
+        }
+
+        XCTAssertEqual(report().owners, [.init(pid: 11, version: "1.9.0", sessions: 2),
+                                         .init(pid: 22, version: "2.0.0", sessions: 1)])
+        XCTAssertEqual(report().sessionsOnEarlierVersions, 2)
+
+        try Data("torn".utf8).write(to: ServerSwitchBack.savedSessions(in: restore, place: 0))
+        XCTAssertNil(report().owners[0].sessions)
+        XCTAssertNil(report().sessionsOnEarlierVersions, "An unreadable list is not an empty one")
     }
 
     func testManualInstallSurvivesSourceRemovalAndRetainsOnlySelectedInstancesState() throws {
@@ -752,6 +1089,71 @@ final class MacServerManagerTests: XCTestCase {
         XCTAssertEqual(definition["ProcessType"] as? String, "Interactive")
     }
 
+    /// Once the supervised owner has left, a numbered one answers on its names too.
+    func testAnOwnerAnsweringOnBothNamesIsOneOwnerAndTheSupervisedJobIsLeftStopped() throws {
+        let fixture = try Fixture()
+        let installed = try fixture.run("install", "--instance", "carried")
+        let root = installed.stateDirectory.deletingLastPathComponent()
+        let runtime = root.appendingPathComponent("runtime")
+        let paths = MacServerManager.Paths(instance: installed.instance, owner: try MacServerManager.Owner(name: nil),
+            managed: false, root: root, runtime: runtime, label: "com.gordonbeeming.myterm.fixture",
+            personalLaunchAgents: fixture.root.appendingPathComponent("LaunchAgents"))
+        try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+
+        // Orphaned, so that it is reaped as soon as it is stopped, as a server is.
+        let shell = Process()
+        let output = Pipe()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"]
+        shell.standardOutput = output
+        try shell.run()
+        shell.waitUntilExit()
+        let line = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let pid = try XCTUnwrap(pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+        addTeardownBlock { _ = kill(pid, SIGKILL) }
+
+        var commands: [[String]] = []
+        var supervisor = MacServerSupervisor(paths, launchctl: { arguments in
+            commands.append(arguments)
+            if arguments[0] == "print" { throw MacServerError("Could not find service") }
+            return Data()
+        }, launchdSleep: { _ in })
+        supervisor.probe = { url in
+            url.lastPathComponent == paths.publicSocket.lastPathComponent || kill(pid, 0) != 0 ? nil
+                : url.lastPathComponent.range(of: #"-[2-8]$"#, options: .regularExpression) != nil ? nil : pid
+        }
+
+        let peers = try supervisor.peers()
+        XCTAssertEqual(peers.first, pid)
+        XCTAssertEqual(peers.beside, [])
+        XCTAssertEqual(peers.owner, pid)
+        XCTAssertTrue(peers.supervisedOwnerCannotStart)
+        // What a trial and a rollback compare against.
+        let runtimeView = supervisor.activationRuntime(startup: .login, enabled: true)
+        XCTAssertEqual(try runtimeView.observe().owner?.pid, pid)
+
+        try supervisor.reconcileInactiveOwner(executable: installed.executable, startup: .login, enabled: true)
+        XCTAssertEqual(commands, [])
+
+        let manifest = MacServerProvenance.Manifest(schema: 1, version: installed.version, build: installed.build,
+            channel: installed.channel, serverSHA256: installed.payloadSHA256,
+            managerSHA256: try ApplicationUpdate.digest(installed.manager))
+        // No frontend answers here, so the start ends waiting for one. The owner job is the point.
+        XCTAssertThrowsError(try supervisor.start(executable: installed.executable, manifest: manifest,
+                                                  startup: .login, persist: true, enable: true))
+        let ownerLabel = MacServerSupervisor.Role.owner.label(in: paths)
+        XCTAssertFalse(commands.contains { command in
+            ["bootstrap", "kickstart"].contains(command[0]) && command.contains { $0.contains(ownerLabel) }
+        }, "\(commands)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath:
+            paths.plist(.login, label: ownerLabel).path), "the definition is still written for the next login")
+
+        commands.removeAll()
+        try supervisor.stop(startup: .login, confirmed: true)
+        XCTAssertNotEqual(kill(pid, 0), 0)
+    }
+
     func testOwnerBootstrapRetriesAfterTheStaleJobWasRemoved() throws {
         let fixture = try Fixture()
         let installed = try fixture.run("install", "--instance", "owner-retry")
@@ -1265,6 +1667,7 @@ final class MacServerManagerTests: XCTestCase {
 
         init(serverBytes: Data = serverBytes, bundleServerBytes: Data? = nil,
              activationRuntime: MacServerActivation.Runtime? = nil,
+             commands: Commands? = nil,
              launchctl: @escaping ([String]) throws -> Data = { _ in
             throw MacServerError("Could not find service")
         }) throws {
@@ -1297,7 +1700,15 @@ final class MacServerManagerTests: XCTestCase {
                                                        personalLaunchAgents: root.appendingPathComponent("LaunchAgents"),
                                                        runtimeRoot: root, bundledApp: app,
                                                        activationRuntime: activationRuntime, checkActivationCredentials: false,
-                                                       launchctl: launchctl),
+                                                       launchctl: launchctl,
+                                                       runServer: { server, arguments, _, line in
+                                                           guard let commands else { throw MacServerError("No command was expected.") }
+                                                           commands.ran.append((server, arguments))
+                                                           commands.prints.forEach { line?($0) }
+                                                           return commands.status
+                                                       },
+                                                       tell: { commands?.told.append($0) },
+                                                       invokedAs: "/Applications/myterm.app/Contents/MacOS/MyTermServerManager"),
                                         verifySource: { [release] _ in
                                             .init(schema: 1, version: release.version, build: "1", channel: .stable,
                                                   serverSHA256: release.serverHash ?? hash, managerSHA256: managerHash,

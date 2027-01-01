@@ -153,33 +153,6 @@ struct DeviceInternetState: Equatable, Sendable {
     }
 }
 
-enum CompanionClientSignInStage: String, Sendable {
-    case callbackConfiguration = "callback_configuration"
-    case authorizationURL = "authorization_url"
-    case browserSession = "browser_session"
-    case callbackValidation = "callback_validation"
-    case tokenExchange = "token_exchange"
-    case persistence = "persistence"
-
-    var description: String {
-        switch self {
-        case .callbackConfiguration: "preparing the app callback"
-        case .authorizationURL: "preparing the sign-in page"
-        case .browserSession: "opening the sign-in page"
-        case .callbackValidation: "checking the browser response"
-        case .tokenExchange: "finishing sign-in with the relay"
-        case .persistence: "saving the relay sign-in"
-        }
-    }
-}
-
-struct CompanionClientSignInFailure: Error, LocalizedError, Sendable {
-    let stage: CompanionClientSignInStage
-    let reason: String
-    let message: String
-    var errorDescription: String? { message }
-}
-
 enum BrowserAuthenticationError: String, Equatable, Error, LocalizedError, Sendable {
     case alreadyRunning = "already_running"
     case noPresentationWindow = "no_presentation_window"
@@ -217,126 +190,17 @@ struct BrowserAuthenticationAttemptState {
     }
 }
 
-struct CompanionIdentity: Sendable {
-    let localDeviceID: UUID
-    let agreementKey: P256.KeyAgreement.PrivateKey
-    let notificationSigningKey: P256.Signing.PrivateKey
-}
+/// The records an earlier version kept for the Macs it paired with. They are only removed once
+/// signing in to the account has worked.
+struct LegacyPairingRecords: Sendable {
+    static let storageKeys = ["saved-hosts-v1", "credential-references-v1"]
+    let secrets: any SecretStore
 
-private struct CredentialReference: Codable, Equatable, Sendable {
-    let relay: RelayEndpoint
-    let accountID: UUID
-    let deviceID: UUID
-    let createdAt: Date
-}
+    func exist() throws -> Bool { try secrets.read(account: Self.storageKeys[0]) != nil }
 
-private actor CredentialCatalog {
-    private let secrets: any SecretStore
-    private let account = "credential-references-v1"
-
-    init(secrets: any SecretStore) { self.secrets = secrets }
-
-    func save(_ record: TokenRecord) throws {
-        var values = try load()
-        values.removeAll { $0.relay == record.relay && $0.accountID == record.accountID }
-        values.append(CredentialReference(relay: record.relay, accountID: record.accountID,
-                                          deviceID: record.deviceID, createdAt: .now))
-        try secrets.write(try JSONEncoder().encode(values), account: account)
+    func delete() throws {
+        for key in Self.storageKeys { try secrets.delete(account: key) }
     }
-
-    func reference(relay: RelayEndpoint, accountID: UUID) throws -> CredentialReference? {
-        try load().filter { $0.relay == relay && $0.accountID == accountID }
-            .max { $0.createdAt < $1.createdAt }
-    }
-
-    func latestReference(relay: RelayEndpoint) throws -> CredentialReference? {
-        try load().filter { $0.relay == relay }.max { $0.createdAt < $1.createdAt }
-    }
-
-    private func load() throws -> [CredentialReference] {
-        guard let data = try secrets.read(account: account) else { return [] }
-        do { return try JSONDecoder().decode([CredentialReference].self, from: data) }
-        catch { throw RemoteError.invalidResponse }
-    }
-}
-
-struct WorkerHostRoute: Codable, Equatable, Sendable {
-    let anchor: String
-    let endpointPrivateKey: Data
-    let serverSigningKey: Data
-
-    func transport(relay: RelayEndpoint, accountID: UUID, hostID: UUID) throws -> CloudflareCompanionTransport {
-        let account = try CloudflareRelayAccount(id: accountID, anchor: anchor)
-        let key = try CloudflareRelayEndpointKey(rawRepresentation: endpointPrivateKey)
-        _ = try Curve25519.Signing.PublicKey(rawRepresentation: serverSigningKey)
-        let serverEndpointID = SHA256.hash(data: serverSigningKey).map { String(format: "%02x", $0) }.joined()
-        return try CloudflareCompanionTransport(relay: relay, account: account, key: key,
-                                                hostID: hostID, role: .client,
-                                                hostEndpointID: serverEndpointID)
-    }
-}
-
-actor HostCatalog {
-    struct Record: Codable, Sendable {
-        let host: SavedHostDescriptor
-        let worker: WorkerHostRoute?
-
-        private enum CodingKeys: String, CodingKey { case worker }
-
-        init(host: SavedHostDescriptor, worker: WorkerHostRoute?) {
-            self.host = host
-            self.worker = worker
-        }
-
-        init(from decoder: any Decoder) throws {
-            host = try SavedHostDescriptor(from: decoder)
-            try host.validate()
-            worker = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(WorkerHostRoute.self, forKey: .worker)
-        }
-
-        func encode(to encoder: any Encoder) throws {
-            try host.encode(to: encoder)
-            var container = encoder.container(keyedBy: CodingKeys.self)
-            try container.encodeIfPresent(worker, forKey: .worker)
-        }
-    }
-
-    private let secrets: any SecretStore
-    private let account = "saved-hosts-v1"
-
-    init(secrets: any SecretStore) { self.secrets = secrets }
-
-    func workerRoute(for host: SavedHostDescriptor) throws -> WorkerHostRoute? {
-        try load().first { $0.host.connectionID == host.connectionID }?.worker
-    }
-
-    func save(_ host: SavedHostDescriptor, worker: WorkerHostRoute? = nil) throws {
-        var records = try load()
-        records.removeAll { $0.host.connectionID == host.connectionID }
-        records.append(Record(host: host, worker: worker))
-        try secrets.write(try JSONEncoder().encode(records), account: account)
-    }
-
-    func remove(_ host: SavedHostDescriptor) throws {
-        var records = try load()
-        records.removeAll { $0.host.connectionID == host.connectionID }
-        if records.isEmpty { try secrets.delete(account: account) }
-        else { try secrets.write(try JSONEncoder().encode(records), account: account) }
-    }
-
-    func load() throws -> [Record] {
-        guard let data = try secrets.read(account: account) else { return [] }
-        do { return try JSONDecoder().decode([Record].self, from: data) }
-        catch let error as RemoteError { throw error }
-        catch { throw RemoteError.invalidResponse }
-    }
-}
-
-struct WorkerEnrollmentAttempt: Sendable {
-    let relay: RelayEndpoint
-    let accountID: UUID
-    let request: RelayAdmissionRequest
-    fileprivate let signingKey: Curve25519.Signing.PrivateKey
 }
 
 struct NativeCompanionAccount: Codable, Hashable, Identifiable, Sendable {
@@ -344,12 +208,6 @@ struct NativeCompanionAccount: Codable, Hashable, Identifiable, Sendable {
     let accountID: UUID
 
     var id: String { "\(relay.canonicalOrigin)/\(accountID.uuidString.lowercased())" }
-}
-
-struct NativeCompanionServer: Identifiable, Sendable {
-    let id: String
-    let name: String
-    let transport: CloudflareRelayTerminal
 }
 
 struct NativeCompanionEnrollment: Sendable {
@@ -401,96 +259,28 @@ actor NativeCompanionAccountCatalog {
 @MainActor
 @Observable
 final class CompanionServices {
-    private static let logger = Logger(subsystem: AppConfiguration.bundleIdentifier,
-                                       category: "SignIn")
-    private struct RelayEnrollmentRequired: LocalizedError {
-        var errorDescription: String? { "This relay has upgraded. Use Add Mac to pair again." }
-    }
-    private struct WorkerProbe {
-        let id: UUID
-        let route: WorkerHostRoute
-        let task: Task<Void, Error>
-    }
     private let secrets: any SecretStore
-    private let tokenStore: TokenStore
-    private let credentialCatalog: CredentialCatalog
-    private let hostCatalog: HostCatalog
-    private let nativeAccountCatalog: NativeCompanionAccountCatalog
-    private let localIDStore: LocalDeviceIDStore
-    private let agreementStore: DeviceIdentityStore
-    private let signingStore: SigningIdentityStore
+    private let accountCatalog: NativeCompanionAccountCatalog
+    private let legacy: LegacyPairingRecords
     private let browserAuthentication = BrowserAuthenticationSession()
-    private var tokenManagers: [TokenPartition: RelayTokenManager] = [:]
     private var loadTask: Task<Void, Never>?
-    private var workerSlots: [SavedConnectionID: WorkerConnectionSlot] = [:]
-    private var workerProbes: [SavedConnectionID: WorkerProbe] = [:]
-    private var workerHosts: Set<SavedConnectionID> = []
 
-    private(set) var savedHosts: [SavedHostDescriptor] = []
-    private(set) var nativeAccounts: [NativeCompanionAccount] = []
-    private(set) var hostStatuses: [SavedConnectionID: ConnectionPhase] = [:]
-    private(set) var machinePreferences: [String: MachinePreference] = [:]
+    /// nil while signed out.
+    private(set) var account: AccountModel?
+    /// An earlier version's Mac pairing is on this device, which the sign-in screen explains.
+    private(set) var hasLegacyPairing = false
     private(set) var isLoading = true
-    private(set) var hasLoadedHostCatalog = false
     var errorMessage: String?
-    var notificationEnrollment = NotificationEnrollmentModel()
 
-    private let machinePreferencesStore: MachinePreferencesStore
-
-    init(secrets: (any SecretStore)? = nil,
-         machinePreferences store: MachinePreferencesStore = MachinePreferencesStore()) {
+    init(secrets: (any SecretStore)? = nil, account: AccountModel? = nil) {
         let secrets = secrets ?? (UITestConfiguration.isIsolated
             ? EphemeralSecretStore()
             : KeychainSecretStore(service: "\(AppConfiguration.bundleIdentifier).identity"))
         self.secrets = secrets
-        tokenStore = TokenStore(secrets: secrets)
-        credentialCatalog = CredentialCatalog(secrets: secrets)
-        hostCatalog = HostCatalog(secrets: secrets)
-        nativeAccountCatalog = NativeCompanionAccountCatalog(secrets: secrets)
-        localIDStore = LocalDeviceIDStore(secrets: secrets)
-        agreementStore = DeviceIdentityStore(secrets: secrets)
-        signingStore = SigningIdentityStore(secrets: secrets)
-        machinePreferencesStore = store
-        // Before the snapshot, not from the app delegate: this initialiser runs as a property
-        // initialiser, long before `didFinishLaunchingWithOptions`, so clearing there would leave
-        // the observed copy holding a previous test run's aliases and stars.
-        if UITestConfiguration.showsMachineFixture {
-            for host in MachineUITestFixture.hosts { store.forget(host.connectionID) }
-        }
-        machinePreferences = store.all()
-    }
-
-    // MARK: - Machine preferences
-
-    func preference(for connectionID: SavedConnectionID) -> MachinePreference {
-        machinePreferences[connectionID.storageKey] ?? MachinePreference()
-    }
-
-    /// The name to show for a Mac: the alias the user typed, or the name the Mac gave at pairing.
-    func displayName(for host: SavedHostDescriptor) -> String {
-        preference(for: host.connectionID).alias ?? host.name
-    }
-
-    func isStarred(_ connectionID: SavedConnectionID) -> Bool {
-        preference(for: connectionID).isStarred
-    }
-
-    /// Returns false, having changed nothing, when the alias is longer than the store accepts.
-    @discardableResult
-    func setAlias(_ alias: String?, for connectionID: SavedConnectionID) -> Bool {
-        guard machinePreferencesStore.setAlias(alias, for: connectionID) else { return false }
-        machinePreferences = machinePreferencesStore.all()
-        return true
-    }
-
-    func setStarred(_ isStarred: Bool, for connectionID: SavedConnectionID) {
-        machinePreferencesStore.setStarred(isStarred, for: connectionID)
-        machinePreferences = machinePreferencesStore.all()
-    }
-
-    func setLastWorkspaceID(_ workspaceID: UUID?, for connectionID: SavedConnectionID) {
-        machinePreferencesStore.setLastWorkspaceID(workspaceID, for: connectionID)
-        machinePreferences = machinePreferencesStore.all()
+        accountCatalog = NativeCompanionAccountCatalog(secrets: secrets)
+        legacy = LegacyPairingRecords(secrets: secrets)
+        self.account = account
+        if account != nil { isLoading = false }
     }
 
     func load() async {
@@ -509,85 +299,107 @@ final class CompanionServices {
     }
 
     private func performLoad() async {
+        defer { isLoading = false }
         if UITestConfiguration.isIsolated {
-            savedHosts = UITestConfiguration.showsMachineFixture ? MachineUITestFixture.hosts : []
-            // Every fixture Mac reads as offline; the list, the star and the alias are what these
-            // tests drive, and none of them needs a relay.
-            hostStatuses = Dictionary(uniqueKeysWithValues: savedHosts.map { ($0.connectionID, .disconnected) })
-            isLoading = false
+            if UITestConfiguration.showsAccountFixture {
+                account = AccountUITestFixture.account(
+                    demo: ProcessInfo.processInfo.arguments.contains("-MyTermUITestWorkspaceDemo"))
+            }
+            hasLegacyPairing = UITestConfiguration.showsUpgradeFixture
             return
         }
         do {
-            try await reloadHosts()
-            nativeAccounts = try await nativeAccountCatalog.records().map(\.account)
-            let sharedSecrets = KeychainSecretStore(
-                service: "\(AppConfiguration.bundleIdentifier).push",
-                accessGroup: AppConfiguration.sharedKeychainGroup,
-                accessibility: .notificationExtension
-            )
-            let scopeID = try await LocalDeviceIDStore(
-                secrets: sharedSecrets, account: "push-scope-id-v1"
-            ).loadOrCreate()
-            await notificationEnrollment.restore(scopeID: scopeID)
+            if let record = try await accountCatalog.records().last {
+                try await open(record)
+            } else {
+                hasLegacyPairing = try legacy.exist()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            await DiagnosticsLog.shared.record(category: "account", "load failed",
+                                               detail: error.localizedDescription)
         }
-        catch { errorMessage = error.localizedDescription }
-        isLoading = false
-        await refreshHostStatuses()
     }
 
-    private func reloadHosts() async throws {
-        let records = try await hostCatalog.load()
-        workerHosts = Set(records.compactMap { $0.worker == nil ? nil : $0.host.connectionID })
-        savedHosts = records.map(\.host).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        hasLoadedHostCatalog = true
+    private func layoutCache(for accountID: UUID) throws -> URL {
+        let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                    appropriateFor: nil, create: true)
+        return directory.appendingPathComponent("account-layout-\(accountID.uuidString.lowercased()).bin")
     }
 
-    func usesWorkerRelay(_ host: SavedHostDescriptor) -> Bool {
-        workerHosts.contains(host.connectionID)
+    /// Beside the layout cache: closed tabs' sessions that are not stopped yet.
+    private func pendingStopsFile(for accountID: UUID) throws -> URL {
+        try layoutCache(for: accountID).appendingPathExtension("stops")
     }
 
-    func connection(for host: SavedHostDescriptor) async throws -> CompanionHostConnection {
-        if let probe = workerProbes[host.connectionID] {
-            // Let a status check relinquish the endpoint before opening an interactive socket.
-            _ = await probe.task.result
-            try Task.checkCancellation()
+    private func membership(of record: NativeCompanionAccountCatalog.Record,
+                            anchor: String) throws -> EnrollmentMembershipStore {
+        try EnrollmentMembershipStore(secrets: secrets, binding: record.binding, pinnedAnchor: anchor)
+    }
+
+    private func approvingServer(of record: NativeCompanionAccountCatalog.Record,
+                                 anchor: String) async throws -> AccountLayout.Server {
+        let servers = try await membership(of: record, anchor: anchor).servers()
+        for candidate in servers where candidate.membership == .canonical {
+            guard try candidate.request.server.id == record.serverEndpointID else { continue }
+            return AccountLayout.Server(
+                id: record.serverEndpointID, name: candidate.request.name, platform: "",
+                signingKey: try Self.signingKey(of: candidate.request.server))
         }
-        let worker = try await hostCatalog.workerRoute(for: host)
-        return try await makeConnection(for: host, worker: worker)
+        throw RemoteError.wrongPeer
     }
 
-    private func makeConnection(for host: SavedHostDescriptor, worker: WorkerHostRoute?) async throws -> CompanionHostConnection {
-        let identity = try await identity()
-        if let worker {
-            guard host.clientDeviceID == identity.localDeviceID else { throw RemoteError.wrongPeer }
-            let connectionID = host.connectionID
-            let slot = workerSlots[connectionID] ?? WorkerConnectionSlot()
-            workerSlots[connectionID] = slot
-            let transport = try worker.transport(relay: host.relay, accountID: host.accountID, hostID: host.hostID)
-            return CompanionHostConnection(host: host, transport: transport, identity: identity, workerSlot: slot)
+    /// The layout writes keys as base64url. The enrollment identity only exposes its encoded form.
+    private static func signingKey(of identity: EnrollmentSigningIdentity) throws -> String {
+        let encoded = try JSONDecoder().decode(String.self, from: JSONEncoder().encode(identity))
+        return encoded.replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private func open(_ record: NativeCompanionAccountCatalog.Record) async throws {
+        let relayAccount = try CloudflareRelayAccount(id: record.account.accountID, anchor: record.binding.anchor)
+        let endpointKey = try CloudflareRelayEndpointKey(rawRepresentation: record.endpointPrivateKey)
+        let relay = CloudflareRelayClient(relay: record.account.relay)
+        let keys = LayoutKeyStore(secrets: secrets, accountID: record.account.accountID)
+        let reference = AccountModelReference()
+        let store = AccountLayoutStore(account: relayAccount, endpointKey: endpointKey, relay: relay,
+                                       key: { try keys.load() },
+                                       cache: try layoutCache(for: record.account.accountID),
+                                       keyForGeneration: { [reference] generation in
+                                           await reference.model?.layoutKey(generation: generation)
+                                       })
+        let connection = AccountRelayConnection(account: relayAccount, endpointKey: endpointKey, relay: relay)
+        let approving: AccountLayout.Server?
+        do {
+            approving = try await approvingServer(of: record, anchor: relayAccount.anchor)
+        } catch {
+            // The cached workspaces still name their servers, so this is not fatal.
+            approving = nil
+            await DiagnosticsLog.shared.record(category: "account", "approving server unknown",
+                                               detail: error.localizedDescription)
         }
-        try await checkLegacyRelay(host.relay)
-        return CompanionHostConnection(host: host, tokenManager: try await tokenManager(for: host),
-                                       identity: identity)
+        let model = AccountModel(accountID: record.account.accountID,
+                                 relayOrigin: record.account.relay.canonicalOrigin, approvingServer: approving,
+                                 live: AccountModel.Live(store: store, connection: connection,
+                                                         endpointKey: endpointKey, keys: keys),
+                                 pendingStopsFile: try pendingStopsFile(for: record.account.accountID))
+        reference.model = model
+        account = model
+        model.start()
     }
 
-    func beginWorkerEnrollment(origin: String, deviceName: String = UIDevice.current.name) async throws -> WorkerEnrollmentAttempt {
-        let (client, session) = try await signInToWorker(origin: origin, deviceName: deviceName)
-        let signingKey = Curve25519.Signing.PrivateKey()
-        return WorkerEnrollmentAttempt(
-            relay: client.relay, accountID: session.accountId,
-            request: try RelayAdmissionRequest(relay: client.relay, accountID: session.accountId, signer: signingKey),
-            signingKey: signingKey
-        )
-    }
+    // MARK: Signing in
 
     func beginNativeEnrollment(origin: String, deviceName: String = UIDevice.current.name) async throws -> NativeCompanionEnrollment {
+        await DiagnosticsLog.shared.record(category: "signin", "started")
         let (client, session) = try await signInToWorker(origin: origin, deviceName: deviceName)
         let signingKey = Curve25519.Signing.PrivateKey()
         let agreementKey = P256.KeyAgreement.PrivateKey()
         let rendezvous = try CloudflareApprovalRendezvous(relay: client, applicant: session,
             signingKey: signingKey, agreementKey: agreementKey)
         try await rendezvous.publishApplicant()
+        await DiagnosticsLog.shared.record(category: "signin", "waiting for approval")
         return NativeCompanionEnrollment(
             account: NativeCompanionAccount(relay: client.relay, accountID: session.accountId),
             rendezvous: rendezvous, signingKey: signingKey, agreementKey: agreementKey
@@ -596,52 +408,36 @@ final class CompanionServices {
 
     func finishNativeEnrollment(_ attempt: NativeCompanionEnrollment) async throws {
         let approved = try await attempt.rendezvous.authenticate()
-        _ = try await attempt.rendezvous.completeAsApplicant(secrets: secrets) { [self] binding, serverEndpointID in
+        await DiagnosticsLog.shared.record(category: "signin", "approval code accepted")
+        _ = try await attempt.rendezvous.completeAsApplicant(
+            secrets: secrets, deviceName: await UIDevice.current.name
+        ) { [self] binding, serverEndpointID in
             try Task.checkCancellation()
             guard binding.anchor == approved.accountAnchor, let serverEndpointID else { throw RemoteError.wrongPeer }
             try await saveNativeEnrollment(attempt, binding: binding, serverEndpointID: serverEndpointID)
+        }
+        guard let record = try await accountCatalog.records().first(where: { $0.account == attempt.account })
+        else { throw RemoteError.invalidResponse }
+        let previous = account
+        // One relay socket per account: the old one goes before the new one opens.
+        await previous?.close()
+        try await open(record)
+        if let previous, previous.accountID != record.account.accountID { await forget(previous) }
+        await DiagnosticsLog.shared.record(category: "signin", "approved")
+        do {
+            try legacy.delete()
+            hasLegacyPairing = false
+        } catch {
+            errorMessage = "Signed in, but the old Mac pairing could not be removed: \(error.localizedDescription)"
         }
     }
 
     private func saveNativeEnrollment(_ attempt: NativeCompanionEnrollment, binding: EnrollmentAccountBinding,
                                       serverEndpointID: String) async throws {
-        let account = NativeCompanionAccountCatalog.Record(account: attempt.account, binding: binding,
+        let record = NativeCompanionAccountCatalog.Record(account: attempt.account, binding: binding,
             endpointPrivateKey: attempt.signingKey.rawRepresentation,
             directoryPrivateKey: attempt.agreementKey.rawRepresentation, serverEndpointID: serverEndpointID)
-        nativeAccounts = try await nativeAccountCatalog.save(account)
-    }
-
-    func removeNativeAccount(_ account: NativeCompanionAccount) async {
-        do { nativeAccounts = try await nativeAccountCatalog.remove(account) }
-        catch { errorMessage = error.localizedDescription }
-    }
-
-    func discoverNativeServers(for account: NativeCompanionAccount) async throws -> [NativeCompanionServer] {
-        guard let record = try await nativeAccountCatalog.records().first(where: { $0.account == account }) else {
-            throw RemoteError.authenticationRequired
-        }
-        let routeAccount = try CloudflareRelayAccount(id: account.accountID, anchor: record.binding.anchor)
-        let membership = try EnrollmentMembershipStore(secrets: secrets, binding: record.binding,
-            pinnedAnchor: routeAccount.anchor)
-        let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: record.endpointPrivateKey)
-        guard try await membership.approvedClients().contains(EnrollmentSigningIdentity(signingKey.publicKey)) else {
-            throw RemoteError.wrongPeer
-        }
-        let localKey = try CloudflareRelayEndpointKey(rawRepresentation: record.endpointPrivateKey)
-        let client = CloudflareRelayClient(relay: account.relay)
-        do {
-            _ = try await client.connectTicket(account: routeAccount, key: localKey)
-        } catch RemoteError.server(let status) where status == 401 || status == 403 {
-            throw RemoteError.authenticationRevoked
-        }
-        let servers = try await membership.servers()
-        guard let server = try servers.first(where: { candidate in
-            guard candidate.membership == .canonical, candidate.request.relayAccess else { return false }
-            return try candidate.request.server.id == record.serverEndpointID
-        }) else { throw RemoteError.wrongPeer }
-        return [NativeCompanionServer(id: record.serverEndpointID, name: server.request.name,
-            transport: try CloudflareRelayTerminal(client: client, account: routeAccount, localKey: localKey,
-                membership: membership, serverEndpointID: record.serverEndpointID))]
+        _ = try await accountCatalog.save(record)
     }
 
     private func signInToWorker(origin: String, deviceName: String) async throws
@@ -665,453 +461,52 @@ final class CompanionServices {
         return (client, session)
     }
 
-    func finishWorkerEnrollment(_ attempt: WorkerEnrollmentAttempt, approvalCode: String) async throws -> SavedHostDescriptor {
-        let approval = try RelayAdmissionApproval(code: approvalCode.trimmingCharacters(in: .whitespacesAndNewlines))
-        let pins = try approval.verify(request: attempt.request, relay: attempt.relay, accountID: attempt.accountID)
-        guard let pairingURL = pins.pairingURL,
-              let serverSigningKey = Data(base64URL: pins.serverSigningKey) else {
-            throw RemoteError.invalidMessage
-        }
-        let ticket = try PairingTicket.decode(qrURL: pairingURL)
-        guard ticket.relay == attempt.relay else { throw RemoteError.wrongPeer }
-        let worker = WorkerHostRoute(anchor: pins.anchor, endpointPrivateKey: attempt.signingKey.rawRepresentation,
-                                     serverSigningKey: serverSigningKey)
-        let identity = try await identity()
-        let transport = try worker.transport(relay: attempt.relay, accountID: attempt.accountID, hostID: ticket.hostID)
-        let host = try await PairingCoordinator.pair(ticket: ticket, accountID: attempt.accountID,
-                                                     identity: identity, transport: transport)
-        try Task.checkCancellation()
-        try await hostCatalog.save(host, worker: worker)
-        try await reloadHosts()
-        await refreshHostStatuses()
-        return host
-    }
-
-    func identity() async throws -> CompanionIdentity {
-        CompanionIdentity(localDeviceID: try await localIDStore.loadOrCreate(),
-                          agreementKey: try await agreementStore.loadOrCreate(),
-                          notificationSigningKey: try await signingStore.loadOrCreate())
-    }
-
-    func signIn(relay: RelayEndpoint, deviceName: String = UIDevice.current.name) async throws -> TokenRecord {
-        var stage = CompanionClientSignInStage.callbackConfiguration
-        var callbackFailure: AuthorizationCallbackValidationFailure?
-        do {
-            guard let redirect = URL(string: "\(AppConfiguration.urlScheme)://auth/callback") else {
-                throw RemoteError.invalidCallback
-            }
-            let attempt = try SignInAttempt(relay: relay, redirectURI: redirect)
-            stage = .authorizationURL
-            let loginURL = try attempt.loginURL(deviceName: deviceName, deviceKind: "client")
-            stage = .browserSession
-            let callback: URL
-            #if DEBUG && targetEnvironment(simulator)
-            if let configuration = try DevTestAuthorizationConfiguration.resolve(
-                environment: ProcessInfo.processInfo.environment, supportedBuild: true,
-                relay: relay, redirectURI: redirect
-            ) {
-                callback = try await RelayHTTPClient(endpoint: relay).devTestAuthorizationCallback(
-                    configuration: configuration, attempt: attempt, deviceName: deviceName)
-            } else {
-                callback = try await browserAuthentication.authenticate(
-                    url: loginURL, callbackScheme: AppConfiguration.urlScheme)
-            }
-            #else
-            // An unsupported explicit request must never silently enter the passkey workflow.
-            if let flag = ProcessInfo.processInfo.environment["MYTERM_DEV_TEST_AUTH_ENABLED"], flag != "0" {
-                throw DevTestAuthorizationError.unsupportedBuild
-            }
-            callback = try await browserAuthentication.authenticate(
-                url: loginURL, callbackScheme: AppConfiguration.urlScheme)
-            #endif
-            stage = .callbackValidation
-            if let failure = attempt.callbackValidationFailure(from: callback) {
-                callbackFailure = failure
-                throw RemoteError.invalidCallback
-            }
-            stage = .tokenExchange
-            let client = RelayHTTPClient(endpoint: relay)
-            let record = try await RelayAuthenticator(client: client, store: tokenStore)
-                .exchange(attempt: attempt, callback: callback)
-            stage = .persistence
-            try await credentialCatalog.save(record)
-            _ = try tokenManager(for: record)
-            return record
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            let reason = callbackFailure?.rawValue ?? Self.sanitizedSignInReason(error)
-            Self.logger.error("Companion sign-in failed at \(stage.rawValue, privacy: .public): \(reason, privacy: .public)")
-            throw CompanionClientSignInFailure(
-                stage: stage, reason: reason,
-                message: Self.signInFailureDescription(
-                    error: error, stage: stage, callbackFailure: callbackFailure
-                )
-            )
-        }
-    }
-
-    func credentials(for host: SavedHostDescriptor) async throws -> TokenRecord {
-        guard let reference = try await credentialCatalog.reference(relay: host.relay,
-                                                                    accountID: host.accountID),
-              let record = try await tokenStore.load(partition: TokenPartition(
-                relay: reference.relay, accountID: reference.accountID, deviceID: reference.deviceID
-              )) else { throw RemoteError.authenticationRequired }
-        return record
-    }
-
-    func tokenManager(for host: SavedHostDescriptor) async throws -> RelayTokenManager {
-        try tokenManager(for: try await credentials(for: host))
-    }
-
-    func tokenManager(for record: TokenRecord) throws -> RelayTokenManager {
-        let partition = TokenPartition(relay: record.relay, accountID: record.accountID,
-                                       deviceID: record.deviceID)
-        if let existing = tokenManagers[partition] { return existing }
-        let manager = try RelayTokenManager(client: RelayHTTPClient(endpoint: record.relay),
-                                            store: tokenStore, record: record)
-        tokenManagers[partition] = manager
-        return manager
-    }
-
-    func signInAgain(for host: SavedHostDescriptor) async throws {
-        try await checkLegacyRelay(host.relay)
-        let record = try await signIn(relay: host.relay)
-        guard record.accountID == host.accountID else {
-            throw RemoteError.wrongPeer
-        }
-    }
-
-    private func checkLegacyRelay(_ relay: RelayEndpoint) async throws {
-        guard let preset = relay.hostedRelay, preset != .development else { return }
-        let upgraded = try? await CloudflareRelayClient(relay: relay).supportsNativeRelay()
-        try Task.checkCancellation()
-        if upgraded == true { throw RelayEnrollmentRequired() }
-    }
-
     func cancelSignIn() {
         browserAuthentication.cancelActiveAttempt()
     }
 
-    func pair(url: URL) async throws -> SavedHostDescriptor {
-        let ticket = try PairingTicket.decode(qrURL: url)
-        let record: TokenRecord
-        if let cached = try await cachedPairingCredentials(for: ticket) {
-            record = cached
-        } else {
-            record = try await signIn(relay: ticket.relay)
-        }
-        let identity = try await identity()
-        let host = try await PairingCoordinator.pair(
-            ticket: ticket, accountID: record.accountID,
-            tokenManager: try tokenManager(for: record), identity: identity
-        )
-        try await hostCatalog.save(host)
-        try await reloadHosts()
-        if notificationEnrollment.isEnabled { await setNotificationsEnabled(true) }
-        await refreshHostStatuses()
-        return host
+    // MARK: Signing out
+
+    /// Asked before leaving an account: true when changes made here could not be sent and would be lost.
+    func hasUnsentChanges() async -> Bool { await account?.sendUnsentChanges() ?? false }
+
+    /// Removes the account's keys, cached workspaces, drafts and browser data from this device.
+    func signOut() async {
+        guard let current = account else { return }
+        account = nil
+        await current.close()
+        await forget(current)
+        await DiagnosticsLog.shared.record(category: "account", "signed out")
     }
 
-    private func cachedPairingCredentials(for ticket: PairingTicket) async throws -> TokenRecord? {
-        if let saved = savedHosts.first(where: {
-            $0.relay == ticket.relay && $0.hostID == ticket.hostID
-        }) {
-            do {
-                if let record = try await validateCachedPairingCredentials(
-                    try await credentials(for: saved)
-                ) { return record }
-            } catch let error as RemoteError where error == .authenticationRequired
-                || error == .authenticationRevoked {
-                // Continue to the most recent relay login before opening a new sign-in page.
-            }
+    private func forget(_ gone: AccountModel) async {
+        for server in gone.servers {
+            TerminalDraftStore.shared.forget(gone.connectionID(forServer: server.id))
         }
-        guard let reference = try await credentialCatalog.latestReference(relay: ticket.relay),
-              let record = try await tokenStore.load(partition: TokenPartition(
-                relay: reference.relay,
-                accountID: reference.accountID,
-                deviceID: reference.deviceID
-              )) else { return nil }
-        return try await validateCachedPairingCredentials(record)
-    }
-
-    private func validateCachedPairingCredentials(_ record: TokenRecord) async throws -> TokenRecord? {
-        let manager = try tokenManager(for: record)
-        let client = RelayHTTPClient(endpoint: record.relay)
+        await BrowserProfileStores.shared.removeStoresForUnknownHosts(keeping: [])
         do {
-            let accessToken = try await manager.accessToken()
-            _ = try await client.devices(bearer: accessToken)
-            return record
-        } catch let error as RemoteError where error == .authenticationRequired {
-            do {
-                let refreshed = try await manager.refresh()
-                _ = try await client.devices(bearer: refreshed.accessToken)
-                return refreshed
-            } catch let refreshError as RemoteError where refreshError == .authenticationRequired
-                || refreshError == .authenticationRevoked {
-                return nil
+            try LayoutKeyStore(secrets: secrets, accountID: gone.accountID).delete()
+            let cache = try layoutCache(for: gone.accountID)
+            if FileManager.default.fileExists(atPath: cache.path) {
+                try FileManager.default.removeItem(at: cache)
             }
-        } catch let error as RemoteError where error == .authenticationRevoked {
-            return nil
-        }
-    }
-
-    func remove(_ host: SavedHostDescriptor) async {
-        do {
-            if !usesWorkerRelay(host) {
-                let sharedSecrets = KeychainSecretStore(
-                    service: "\(AppConfiguration.bundleIdentifier).push",
-                    accessGroup: AppConfiguration.sharedKeychainGroup,
-                    accessibility: .notificationExtension
-                )
-                let scopeID = try await LocalDeviceIDStore(
-                    secrets: sharedSecrets, account: "push-scope-id-v1"
-                ).loadOrCreate()
-                try await notificationEnrollment.revoke(host: host, scopeID: scopeID) {
-                    [weak self] host, grant, registering in
-                    guard let self else { throw RemoteError.disconnected }
-                    try await self.updateNotificationGrant(host: host, grant: grant,
-                                                           registering: registering)
-                }
+            let stops = try pendingStopsFile(for: gone.accountID)
+            if FileManager.default.fileExists(atPath: stops.path) {
+                try FileManager.default.removeItem(at: stops)
             }
-            try await hostCatalog.remove(host)
-            try await reloadHosts()
-            hostStatuses.removeValue(forKey: host.connectionID)
-            await workerSlots.removeValue(forKey: host.connectionID)?.disconnect()
-            // Only here. Pruning against a freshly loaded host list would erase the user's aliases
-            // any time the keychain read failed once.
-            machinePreferencesStore.forget(SavedConnectionID(host))
-            TerminalDraftStore.shared.forget(SavedConnectionID(host))
-            machinePreferences = machinePreferencesStore.all()
-        } catch { errorMessage = error.localizedDescription }
-    }
-
-    func refreshHostStatuses() async {
-        let hosts = savedHosts
-        for host in hosts where !usesWorkerRelay(host) || hostStatuses[host.connectionID] == nil {
-            hostStatuses[host.connectionID] = .connecting
-        }
-        for start in stride(from: 0, to: hosts.count, by: 4) {
-            let end = min(start + 4, hosts.count)
-            await withTaskGroup(of: (SavedConnectionID, WorkerHostRoute?, ConnectionPhase?).self) { group in
-                for host in hosts[start..<end] {
-                    group.addTask { [weak self] in
-                        guard let self else { return (host.connectionID, nil, nil) }
-                        let worker: WorkerHostRoute?
-                        do { worker = try await self.hostCatalog.workerRoute(for: host) }
-                        catch { return (host.connectionID, nil, .failed(error.localizedDescription)) }
-                        do {
-                            try await self.probe(host, worker: worker)
-                            return (host.connectionID, worker, .online)
-                        } catch is CancellationError {
-                            return (host.connectionID, worker, nil)
-                        } catch WorkerConnectionError.inUse {
-                            return (host.connectionID, worker, nil)
-                        } catch {
-                            return (host.connectionID, worker, .failed(error.localizedDescription))
-                        }
-                    }
-                }
-                for await (id, worker, phase) in group {
-                    if let phase, let current = savedHosts.first(where: { $0.connectionID == id }),
-                       (try? await hostCatalog.workerRoute(for: current)) == worker {
-                        hostStatuses[id] = phase
-                    }
-                }
-            }
-        }
-    }
-
-    private func probe(_ host: SavedHostDescriptor, worker: WorkerHostRoute?) async throws {
-        guard let worker else {
-            try await Self.probeConnection(makeConnection(for: host, worker: nil))
-            return
-        }
-        let id = host.connectionID
-        while true {
-            guard try await hostCatalog.workerRoute(for: host) == worker else { throw CancellationError() }
-            guard let existing = workerProbes[id] else { break }
-            if existing.route == worker {
-                try await existing.task.value
-                return
-            }
-            existing.task.cancel()
-            _ = await existing.task.result
-            if workerProbes[id]?.id == existing.id { workerProbes.removeValue(forKey: id) }
-        }
-        let probeID = UUID()
-        let task = Task { @MainActor in
-            try await Self.probeConnection(makeConnection(for: host, worker: worker))
-        }
-        workerProbes[id] = WorkerProbe(id: probeID, route: worker, task: task)
-        defer { if workerProbes[id]?.id == probeID { workerProbes.removeValue(forKey: id) } }
-        try await task.value
-    }
-
-    private static func probeConnection(_ connection: CompanionHostConnection) async throws {
-        let events = try await connection.connect()
-        do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    for try await event in events {
-                        if case .phase(.online) = event { return }
-                    }
-                    throw RemoteError.disconnected
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(8))
-                    throw RemoteError.timedOut
-                }
-                _ = try await group.next()
-                group.cancelAll()
-            }
-            await connection.disconnect()
-        } catch {
-            await connection.disconnect()
-            throw error
-        }
-    }
-
-    func setNotificationsEnabled(_ enabled: Bool) async {
-        do {
-            let sharedSecrets = KeychainSecretStore(
-                service: "\(AppConfiguration.bundleIdentifier).push",
-                accessGroup: AppConfiguration.sharedKeychainGroup,
-                accessibility: .notificationExtension
-            )
-            let scopeID = try await LocalDeviceIDStore(
-                secrets: sharedSecrets, account: "push-scope-id-v1"
-            ).loadOrCreate()
-            await notificationEnrollment.setEnabled(
-                enabled, hosts: savedHosts.filter { !usesWorkerRelay($0) }, scopeID: scopeID
-            ) { [weak self] host, grant, registering in
-                guard let self else { throw RemoteError.disconnected }
-                try await self.updateNotificationGrant(host: host, grant: grant,
-                                                       registering: registering)
+            for record in try await accountCatalog.records() where record.account.accountID == gone.accountID {
+                _ = try await accountCatalog.remove(record.account)
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = "Some account data could not be removed: \(error.localizedDescription)"
         }
     }
+}
 
-    func resetLocalNotificationSetup() async {
-        let sharedSecrets = KeychainSecretStore(
-            service: "\(AppConfiguration.bundleIdentifier).push",
-            accessGroup: AppConfiguration.sharedKeychainGroup,
-            accessibility: .notificationExtension
-        )
-        do {
-            let scopeID = try await LocalDeviceIDStore(
-                secrets: sharedSecrets, account: "push-scope-id-v1"
-            ).loadOrCreate()
-            await notificationEnrollment.resetLocalSetup(scopeID: scopeID)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func handleAPNSToken(_ token: Data) async {
-        let sharedSecrets = KeychainSecretStore(
-            service: "\(AppConfiguration.bundleIdentifier).push",
-            accessGroup: AppConfiguration.sharedKeychainGroup,
-            accessibility: .notificationExtension
-        )
-        do {
-            let scopeID = try await LocalDeviceIDStore(
-                secrets: sharedSecrets, account: "push-scope-id-v1"
-            ).loadOrCreate()
-            await notificationEnrollment.updateAPNSToken(token, scopeID: scopeID)
-        } catch { errorMessage = error.localizedDescription }
-    }
-
-    private func updateNotificationGrant(host: SavedHostDescriptor,
-                                         grant: NotificationGrantRegistration,
-                                         registering: Bool) async throws {
-        let connection = try await connection(for: host)
-        let events = try await connection.connect()
-        do {
-            for try await event in events {
-                guard case .phase(.online) = event else { continue }
-                let payload = try JSONEncoder().encode(grant)
-                _ = try await connection.command(
-                    registering ? .notificationRegister : .notificationRevoke,
-                    metadata: MessageMetadata(hostID: host.hostID), payload: payload
-                )
-                await connection.disconnect()
-                return
-            }
-            throw RemoteError.disconnected
-        } catch {
-            await connection.disconnect()
-            throw error
-        }
-    }
-
-    private static func signInFailureDescription(
-        error: Error,
-        stage: CompanionClientSignInStage,
-        callbackFailure: AuthorizationCallbackValidationFailure?
-    ) -> String {
-        if let callbackFailure {
-            return "The sign-in response was rejected because \(callbackFailure.clientDescription). Start pairing again."
-        }
-        let detail: String
-        if let devTest = error as? DevTestAuthorizationError { return devTest.localizedDescription }
-        if let browser = error as? BrowserAuthenticationError {
-            detail = browser.localizedDescription
-        } else if let remote = error as? RemoteError {
-            detail = remote.localizedDescription
-        } else {
-            detail = switch stage {
-            case .callbackConfiguration, .authorizationURL:
-                "MyTerm could not prepare a secure sign-in request. Try again."
-            case .browserSession:
-                "The sign-in page did not complete. Return to MyTerm and try again."
-            case .callbackValidation:
-                "The sign-in response was invalid. Start pairing again."
-            case .tokenExchange:
-                "The relay could not finish sign-in. Try again."
-            case .persistence:
-                "MyTerm could not save this relay sign-in. Try again."
-            }
-        }
-        return "Sign-in failed while \(stage.description): \(detail)"
-    }
-
-    private static func sanitizedSignInReason(_ error: Error) -> String {
-        if let devTest = error as? DevTestAuthorizationError { return "dev_test_" + devTest.rawValue }
-        if let browser = error as? BrowserAuthenticationError { return browser.rawValue }
-        guard let remote = error as? RemoteError else {
-            let value = error as NSError
-            return "\(value.domain)#\(value.code)"
-        }
-        return switch remote {
-        case .invalidEndpoint: "invalid_endpoint"
-        case .invalidMessage: "invalid_message"
-        case .unsupportedVersion: "unsupported_version"
-        case .messageTooLarge: "message_too_large"
-        case .wrongPeer: "wrong_peer"
-        case .replayedMessage: "replayed_message"
-        case .sequenceExhausted: "sequence_exhausted"
-        case .expiredPairing: "expired_pairing"
-        case .unknownPairing: "unknown_pairing"
-        case .invalidCallback: "invalid_callback"
-        case .authenticationRequired: "authentication_required"
-        case .authenticationRevoked: "authentication_revoked"
-        case .disconnected: "disconnected"
-        case .connectionInUse: "connection_in_use"
-        case .sessionUnavailable: "session_unavailable"
-        case .terminalOutputBehind: "terminal_output_behind"
-        case .offline: "offline"
-        case .timedOut: "timed_out"
-        case .unsafeRedirect: "unsafe_redirect"
-        case .invalidResponse: "invalid_response"
-        case .checkpointIncomplete: "checkpoint_incomplete"
-        case .checkpointExpired: "checkpoint_expired"
-        case .controlDenied: "control_denied"
-        case .server(let status): "server_http_\(status)"
-        }
-    }
+/// The store is made before the model that answers its requests for older keys.
+@MainActor
+private final class AccountModelReference {
+    weak var model: AccountModel?
 }
 
 private final class EphemeralSecretStore: SecretStore, @unchecked Sendable {
@@ -1131,6 +526,9 @@ private final class BrowserAuthenticationSession: NSObject, ASWebAuthenticationP
     private var attempts = BrowserAuthenticationAttemptState()
 
     func authenticate(url: URL, callbackScheme: String) async throws -> URL {
+        #if MYTERM_ISOLATED_RUST_WORKSPACES && MYTERM_TEST_RELAY_HOOK && targetEnvironment(simulator)
+        return try await TestRelayHook.callback(for: url)
+        #endif
         let attemptID = try attempts.begin()
         guard let anchor = Self.presentationWindow() else {
             _ = attempts.complete(attemptID)
@@ -1214,23 +612,5 @@ private final class BrowserAuthenticationSession: NSObject, ASWebAuthenticationP
             preconditionFailure("Authentication started without a presentation window.")
         }
         return anchor
-    }
-}
-
-private extension AuthorizationCallbackValidationFailure {
-    var clientDescription: String {
-        switch self {
-        case .tooLarge: "it was too large"
-        case .malformedURL: "its URL was malformed"
-        case .redirectMismatch: "it returned to a different app address"
-        case .unexpectedAuthority: "it contained an unexpected authority"
-        case .fragmentPresent: "it contained an unexpected fragment"
-        case .missingQuery: "it did not contain response parameters"
-        case .errorResponse: "the relay returned an authentication error"
-        case .invalidStateCount: "its state parameter was missing or repeated"
-        case .invalidCodeCount: "its authorization code was missing or repeated"
-        case .stateMismatch: "it belonged to a different sign-in attempt"
-        case .invalidCode: "its authorization code was invalid"
-        }
     }
 }

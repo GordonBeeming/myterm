@@ -2,6 +2,16 @@ import Foundation
 import MyTermCore
 import MyTermRemote
 
+/// What the app does to a conversation connection as a whole.
+protocol ConversationLink: Sendable {
+    func suspend() async
+    func resume() async
+    func reset() async
+    func close() async
+}
+
+extension RelayServerLink: ConversationLink {}
+
 /// Conversations over the relay stream a server link owns, so they share it with the terminal.
 struct RelayConversationTransport: ConversationTransport {
     let events: AsyncStream<ConversationTransportEvent>

@@ -2,7 +2,7 @@ import Foundation
 import MyTermCore
 import Observation
 
-/// The Mac owns this catalog and shares it with paired companions through workspace snapshots.
+/// The Mac owns this catalog and the account's other devices get it through workspace sync.
 @MainActor
 @Observable
 final class DesktopTerminalSnippetStore {
@@ -17,6 +17,8 @@ final class DesktopTerminalSnippetStore {
     }()
     private(set) var snippets: [TerminalSnippet]
     @ObservationIgnored private let defaults: UserDefaults
+    /// Told after each change, so the account copy can follow.
+    @ObservationIgnored var onChange: (() -> Void)?
     private static let storageKey = "terminalSnippets.v1"
     static let maximumUTF8Bytes = 64 * 1_024
 
@@ -49,6 +51,13 @@ final class DesktopTerminalSnippetStore {
         persist()
     }
 
+    /// Takes the entries the account holds, which other devices may have changed.
+    func replaceFromAccount(_ entries: [TerminalSnippet]) {
+        guard entries != snippets else { return }
+        snippets = entries
+        persist()
+    }
+
     /// A workspace's entries belong to its lifetime. Globals and other workspaces are untouched.
     func removeWorkspace(_ workspaceID: UUID) {
         let previousCount = snippets.count
@@ -58,5 +67,6 @@ final class DesktopTerminalSnippetStore {
 
     private func persist() {
         if let data = try? JSONEncoder().encode(snippets) { defaults.set(data, forKey: Self.storageKey) }
+        onChange?()
     }
 }

@@ -14,10 +14,19 @@ public struct RelayTerminalByteChannel: Sendable {
     public let incoming: AsyncThrowingStream<Data, Error>
     private let writer: NIOAsyncChannelOutboundWriter<ByteBuffer>
 
+    private let terminal: Channel
+
     fileprivate init(incoming: AsyncThrowingStream<Data, Error>,
-                     writer: NIOAsyncChannelOutboundWriter<ByteBuffer>) {
+                     writer: NIOAsyncChannelOutboundWriter<ByteBuffer>, terminal: Channel) {
         self.incoming = incoming
         self.writer = writer
+        self.terminal = terminal
+    }
+
+    /// Tells the server this side is finished, with TLS's own closing alert. `carry` has to keep
+    /// running for the alert to leave.
+    func finish() {
+        terminal.close(promise: nil)
     }
 
     public func send(_ bytes: Data) async throws {
@@ -47,6 +56,8 @@ enum RelayTerminalTLS {
         clientKey: CloudflareRelayEndpointKey,
         pinnedServerKey: Data,
         receiveOwnerEvents: Bool = false,
+        heartbeatInterval: Duration = .seconds(1),
+        recordBuffer: Int = 16,
         carry: @escaping @Sendable (Ciphertext) async throws -> Void,
         use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
     ) async throws -> Output {
@@ -81,8 +92,10 @@ enum RelayTerminalTLS {
                     }
                     group.addTask {
                         try await secured.handshake.get()
-                        return .some(try await runTerminal(inbound, outbound, receiveOwnerEvents: receiveOwnerEvents,
-                                                           use: use))
+                        return .some(try await runTerminal(inbound, outbound, terminal: secured.terminal.channel,
+                                                           receiveOwnerEvents: receiveOwnerEvents,
+                                                           heartbeatInterval: heartbeatInterval,
+                                                           recordBuffer: recordBuffer, use: use))
                     }
                     defer {
                         // Finishing either side also wakes a handshake promise whose
@@ -126,10 +139,14 @@ enum RelayTerminalTLS {
     private static func runTerminal<Output: Sendable>(
         _ inbound: NIOAsyncChannelInboundStream<ByteBuffer>,
         _ outbound: NIOAsyncChannelOutboundWriter<ByteBuffer>,
+        terminal: Channel,
         receiveOwnerEvents: Bool,
+        heartbeatInterval: Duration,
+        recordBuffer: Int,
         use: @escaping @Sendable (RelayTerminalByteChannel) async throws -> Output
     ) async throws -> Output {
-        let (records, writer) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(16))
+        let (records, writer) = AsyncThrowingStream<Data, Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(recordBuffer))
         return try await withThrowingTaskGroup(of: Void.self) { producer in
             producer.addTask {
                 do {
@@ -143,12 +160,14 @@ enum RelayTerminalTLS {
                 writer.finish()
                 producer.cancelAll()
             }
-            return try await consumeWithHeartbeat(receiveOwnerEvents: receiveOwnerEvents, records: writer) {
+            return try await consumeWithHeartbeat(receiveOwnerEvents: receiveOwnerEvents, records: writer,
+                                                  heartbeatInterval: heartbeatInterval) {
                 var heartbeat = ByteBuffer()
                 heartbeat.writeInteger(UInt16(0))
                 try await outbound.write(heartbeat)
             } use: {
-                try await use(RelayTerminalByteChannel(incoming: records, writer: outbound))
+                try await use(RelayTerminalByteChannel(incoming: records, writer: outbound,
+                                                       terminal: terminal))
             }
         }
     }

@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import MyTermCore
 import MyTermPlatform
 import OSLog
@@ -25,6 +26,8 @@ extension AppModel {
     /// Count all workspaces, including tabs and panes that are not currently visible.
     var updateRestartBlockingAgentCount: Int {
         workspaces.flatMap(\.allTabs).filter {
+            // Another server's agents are not touched by restarting this Mac's.
+            guard $0.serverID == nil else { return false }
             guard agentAttention[$0.id] == .working || agentAttention[$0.id] == .awaitingInput else { return false }
             // An ended terminal cannot hold up restart. A missing foreground name alone is
             // ambiguous: an agent can replace the shell with exec and still be working.
@@ -39,7 +42,9 @@ extension AppModel {
     /// What holds up restarting an owner that cannot report agent state itself: the agents the app
     /// knows are busy, and every pane still connecting or replaying, whose state is not yet known.
     var legacyRestartBlockingCount: Int {
-        let connecting = terminalSessions.values.filter { $0.isStarting || ($0.isRunning && !$0.isTransportAttached) }.count
+        let connecting = terminalSessions.values.filter {
+            !($0 is RemoteTerminalSession) && ($0.isStarting || ($0.isRunning && !$0.isTransportAttached))
+        }.count
         return updateRestartBlockingAgentCount + connecting
     }
 
@@ -47,7 +52,7 @@ extension AppModel {
         if !store.globalSettings.restoresAgentSessions {
             return "Agent session restoration is off. Enable it in Settings before scheduling a restart."
         }
-        for tab in workspaces.flatMap(\.allTabs) where liveAgentTabs[tab.id] != nil {
+        for tab in workspaces.flatMap(\.allTabs) where tab.serverID == nil && liveAgentTabs[tab.id] != nil {
             switch resumeProblem(for: tab.terminalSession) {
             case .noSavedSession:
                 return "Some detected agents have not reported a resumable conversation. Automatic restart is unavailable until they do."
@@ -70,6 +75,58 @@ extension AppModel {
         return nil
     }
 
+    // MARK: Older versions
+
+    /// Whether anything is still on an earlier version, so a check that finds no newer release
+    /// still shows the window that lists it.
+    func hasSessionsOnAnEarlierVersion() async -> Bool {
+        let older = OlderVersionsModel(sources: olderVersionSources())
+        await older.refresh()
+        return older.hasLeftovers
+    }
+
+    /// What the list of things still on an earlier version reads and does.
+    func olderVersionSources() -> OlderVersionsModel.Sources? {
+        #if DEBUG || MYTERM_RUST_WORKSPACES
+        guard let engine = terminalEngine as? LocalRustWorkspaceTerminalEngine else { return nil }
+        let restarter = engine.serverRestarter
+        return OlderVersionsModel.Sources(
+            status: {
+                guard case .status(let status) = try await restarter.send(.status) else { return nil }
+                return status
+            },
+            conversations: { [weak self] in
+                guard let session = self?.conversations.session else { return [] }
+                return try await session.list()
+            },
+            tabs: { [weak self] in self?.olderVersionTabs() ?? [:] },
+            move: { try await restarter.move($0) },
+            conversationsArePartial: { [weak self] in self?.conversations.session?.conversationsTruncated ?? false }
+        )
+        #else
+        return nil
+        #endif
+    }
+
+    /// The tabs on this Mac, by what the server calls what they show.
+    func olderVersionTabs() -> [OlderVersionRow.Target: RestartTabRef] {
+        var found: [OlderVersionRow.Target: RestartTabRef] = [:]
+        for workspace in workspaces {
+            for tab in workspace.allTabs where tab.serverID == nil {
+                let session = tab.terminalSession.flatMap(serverSessionID)
+                let ref = RestartTabRef(
+                    workspaceID: workspace.id, tabID: tab.id, workspaceName: workspace.displayTitle,
+                    tabName: tab.customTitle ?? tab.automaticDisplayTitle, serverSession: session
+                )
+                if let session { found[.terminal(session)] = ref }
+                if let conversation = tab.conversationSession?.conversationID {
+                    found[.conversation(conversation)] = ref
+                }
+            }
+        }
+        return found
+    }
+
     // MARK: Restart report
 
     func connectRestartReporting() {
@@ -87,7 +144,7 @@ extension AppModel {
             do { restores = try store.resolvedSettings(for: workspace.id).restoresAgentSessions }
             catch { restores = store.globalSettings.restoresAgentSessions }
             for tab in workspace.allTabs {
-                guard let session = tab.terminalSession else { continue }
+                guard tab.serverID == nil, let session = tab.terminalSession else { continue }
                 let process = terminalSessions[session.id]
                 let ref = RestartTabRef(
                     workspaceID: workspace.id, tabID: tab.id, workspaceName: workspace.displayTitle,
@@ -270,5 +327,158 @@ extension AppModel {
                 updateRestartError = "Could not schedule the restart: \(error.localizedDescription)"
             }
         }
+    }
+}
+
+/// Follows what is still on an earlier version while the window shows it, and moves it on request.
+@MainActor @Observable
+final class OlderVersionsModel {
+    struct Sources {
+        /// Nil when the server does not answer status requests.
+        var status: @MainActor () async throws -> ServerRestartStatus?
+        var conversations: @MainActor () async throws -> [ConversationSummary]
+        var tabs: @MainActor () -> [OlderVersionRow.Target: RestartTabRef]
+        var move: @MainActor (ServerMoveRequest) async throws -> ServerMoveAnswer
+        /// Whether the last list of conversations left some out.
+        var conversationsArePartial: @MainActor () -> Bool = { false }
+    }
+
+    /// A move waiting for the person to accept what it loses.
+    struct PendingMove: Equatable {
+        let request: ServerMoveRequest
+        /// The tab being moved, or nil for all of them.
+        let tab: String?
+        let question: String
+        let warning: String
+        fileprivate let accepting: Set<Acceptance>
+    }
+
+    /// A yes covers the tab it was asked about, for the reason it was asked about.
+    fileprivate struct Acceptance: Hashable {
+        let target: OlderVersionRow.Target
+        let reason: ServerStayingReason
+    }
+
+    private(set) var list: OlderVersionList?
+    private(set) var pendingMove: PendingMove?
+    private(set) var problem: String?
+    private(set) var isMoving = false
+    /// So that a move the server refused does not ask the same question again.
+    private var accepted: Set<Acceptance> = []
+    private var conversations: [ConversationSummary] = []
+    @ObservationIgnored private let sources: Sources?
+    @ObservationIgnored private static let log = Logger(subsystem: "com.gordonbeeming.myterm",
+                                                        category: "server-restart")
+
+    init(sources: Sources?) {
+        self.sources = sources
+    }
+
+    func follow(every interval: Duration = .seconds(2)) async {
+        while !Task.isCancelled {
+            await refresh()
+            do { try await Task.sleep(for: interval) }
+            catch { return }
+        }
+    }
+
+    var hasLeftovers: Bool { list.map { !$0.rows.isEmpty || $0.unlisted > 0 } ?? false }
+
+    func refresh() async {
+        guard let sources else { return }
+        var conversationsUnknown = false
+        do {
+            conversations = try await sources.conversations()
+        } catch {
+            // What was last listed still stands, and nothing may be called all current meanwhile.
+            conversationsUnknown = true
+            Self.log.debug("Could not list conversations: \(error.localizedDescription, privacy: .public)")
+        }
+        do {
+            guard let status = try await sources.status() else {
+                list?.isStale = true
+                return
+            }
+            list = OlderVersionList(
+                terminals: status.held, heldConversations: status.heldConversations,
+                conversations: conversations, tabs: sources.tabs(), total: status.heldTotal,
+                trouble: status.trouble, didNotLeave: status.didNotLeave,
+                conversationsUnknown: conversationsUnknown, isPartial: sources.conversationsArePartial()
+            )
+        } catch {
+            // The server can be restarting or updating; the last list stays until it answers.
+            list?.isStale = true
+            Self.log.debug("Could not ask what is on an earlier version: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    func requestMove(_ row: OlderVersionRow) async {
+        let acceptance = Acceptance(target: row.target, reason: row.reason)
+        guard !accepted.contains(acceptance) else {
+            await move(row.moveRequest, tab: row.title)
+            return
+        }
+        pendingMove = PendingMove(
+            request: row.moveRequest, tab: row.title, question: "Move \(row.title) now?",
+            warning: Self.warning(for: [row.reason], where: "this tab"), accepting: [acceptance]
+        )
+    }
+
+    /// Always asks: it reaches tabs nobody has looked at here.
+    func requestMoveAll() {
+        guard let list else { return }
+        let rows = list.rows.filter { $0.reason.canMoveNow }
+        guard !rows.isEmpty else { return }
+        let reasons = Set(rows.map(\.reason))
+        let count = rows.count == 1 ? "1 tab" : "\(rows.count) tabs"
+        var sessions: [UUID] = [], conversations: [String] = []
+        for row in rows {
+            switch row.target {
+            case .terminal(let id): sessions.append(id)
+            case .conversation(let id): conversations.append(id)
+            }
+        }
+        pendingMove = PendingMove(
+            request: .listed(sessions: sessions, conversations: conversations), tab: nil,
+            question: "Move \(count) now?",
+            warning: Self.warning(for: reasons, where: rows.count == 1 ? "this tab" : "these tabs"),
+            accepting: Set(rows.map { Acceptance(target: $0.target, reason: $0.reason) })
+        )
+    }
+
+    private static func warning(for reasons: Set<ServerStayingReason>, where place: String) -> String {
+        let unsent = "Anything typed but not sent in \(place) will be lost."
+        return reasons.contains(.screenIncomplete) ? unsent + " Some screen history will be lost too." : unsent
+    }
+
+    /// - Parameter asked: The move the alert was showing; without it, the one still pending.
+    func confirmMove(_ asked: PendingMove? = nil) async {
+        guard let pending = asked ?? pendingMove else { return }
+        pendingMove = nil
+        accepted.formUnion(pending.accepting)
+        await move(pending.request, tab: pending.tab)
+    }
+
+    func cancelMove() {
+        pendingMove = nil
+    }
+
+    private func move(_ request: ServerMoveRequest, tab: String?) async {
+        guard let sources, !isMoving else { return }
+        isMoving = true
+        defer { isMoving = false }
+        problem = nil
+        do {
+            let answer = try await sources.move(request)
+            if let error = answer.error {
+                problem = error
+            } else if let tab,
+                      let refused = ((answer.sessions ?? []) + (answer.conversations ?? [])).first(where: { $0.staying != nil }) {
+                problem = "\(tab) wasn’t moved. \(ServerStayingReason(code: refused.staying).sentence)"
+            }
+        } catch {
+            problem = "Could not move \(tab ?? "them"): \(error.localizedDescription)"
+        }
+        await refresh()
     }
 }

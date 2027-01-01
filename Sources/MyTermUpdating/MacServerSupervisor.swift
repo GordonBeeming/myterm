@@ -6,11 +6,26 @@ import MyTermCore
 struct MacServerSupervisor {
     struct Peers {
         var frontend: pid_t?
-        var owner: pid_t?
+        /// The supervised owner, which has the instance's own socket names.
+        var first: pid_t?
+        /// Owners a frontend started beside it, for sessions of a newer build, oldest first. The
+        /// supervised one leaves once it is empty, so any of these alone is a running server.
+        var beside: [pid_t] = []
+        /// The owner with the instance's own names is one started beside the supervised one, which
+        /// left. It holds that one's lock, so the supervised job cannot run until it exits.
+        var firstIsBeside = false
+        var supervisedOwnerCannotStart: Bool { first == nil ? !beside.isEmpty : firstIsBeside }
+        /// The oldest stays the same while newer owners come and go beside it.
+        var owner: pid_t? { first ?? beside.first }
         var running: Bool { frontend != nil || owner != nil }
     }
 
+    /// The server's own limit on owners beside the first.
+    static let ownerSlots = 1...8
+
     let paths: MacServerManager.Paths
+    /// Stands in for connecting to a server socket, which only a signed server answers.
+    var probe: ((URL) throws -> pid_t?)?
     let launchctl: ([String]) throws -> Data
     private let verifyManager: (URL) throws -> Void
     private let launchdSleep: (TimeInterval) -> Void
@@ -18,7 +33,11 @@ struct MacServerSupervisor {
     init(_ paths: MacServerManager.Paths, launchctl: @escaping ([String]) throws -> Data,
          launchdSleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
          verifyManager: @escaping (URL) throws -> Void = {
+#if MYTERM_TEST_SERVER_MANAGER
+             try MacServerTestHook.verifyExecutable($0)
+#else
              try MacServerProvenance.verifyExecutable($0, identifier: MacServerProvenance.managerIdentifier)
+#endif
          }) {
         self.paths = paths
         self.launchctl = launchctl
@@ -27,7 +46,11 @@ struct MacServerSupervisor {
     }
 
     static func systemLaunchctl(_ arguments: [String]) throws -> Data {
+#if MYTERM_TEST_SERVER_MANAGER
+        try ApplicationUpdate.runOutput(MacServerTestHook.launchctl, arguments, timeout: 15)
+#else
         try ApplicationUpdate.runOutput("/bin/launchctl", arguments, timeout: 5)
+#endif
     }
 
     private var ownerSocket: URL { LocalRustWorkspaceServerLocation.ownerSocket(for: paths.publicSocket) }
@@ -42,10 +65,45 @@ struct MacServerSupervisor {
     func peers() throws -> Peers {
         guard try MacServerFiles.exists(paths.runtime) else { return .init() }
         try MacServerFiles.check(paths.runtime, owner: paths.owner.uid, type: S_IFDIR, forbidden: 0o077)
-        return Peers(frontend: try peer(paths.publicSocket), owner: try ownerPeer())
+        let first = try ownerPeer()
+        // After the supervised owner leaves, a numbered one also answers on the original names until
+        // it exits. It is one process, and is counted as the first.
+        let numbered = try besidePeers()
+        return Peers(frontend: try peer(paths.publicSocket), first: first, beside: numbered.filter { $0 != first },
+                     firstIsBeside: first.map(numbered.contains) ?? false)
+    }
+
+    func ownerReport(_ peers: Peers, restoreDirectory: URL, selectedVersion: String) -> MacServerOwnerReport {
+        MacServerOwnerReport(restoreDirectory: restoreDirectory,
+                             running: (peers.first.map { [$0] } ?? []) + peers.beside,
+                             selectedVersion: selectedVersion,
+                             executable: { URL(fileURLWithPath: try processPath($0)) })
+    }
+
+    private func besidePeers() throws -> [pid_t] {
+        try Self.ownerSlots.compactMap(slotPeer).compactMap { pid in
+            try processStart(pid).map { (pid: pid, start: $0) }
+        }.sorted { ($0.start.seconds, $0.start.microseconds) < ($1.start.seconds, $1.start.microseconds) }.map(\.pid)
+    }
+
+    private func slotSocket(_ socket: URL, _ slot: Int) -> URL {
+        socket.deletingLastPathComponent().appendingPathComponent("\(socket.lastPathComponent)-\(slot)")
+    }
+
+    private func slotPeer(_ slot: Int) throws -> pid_t? {
+        if let owner = try peer(slotSocket(preflightSocket, slot)) { return owner }
+        return try peer(slotSocket(ownerSocket, slot))
+    }
+
+    /// An owner whose sockets are gone still holds its lock, and its sessions with it.
+    private func slotIsHeld() throws -> Bool {
+        try Self.ownerSlots.contains { slot in
+            try SessionHostSocket.ownershipIsHeld(path: slotSocket(ownerSocket, slot).path + ".lock", ownerUID: paths.owner.uid)
+        }
     }
 
     private func peer(_ url: URL) throws -> pid_t? {
+        if let probe { return try probe(url) }
         for attempt in 0..<6 {
             do { return try probePeer(url) }
             catch SessionHostError.disconnected where attempt < 5 {
@@ -97,7 +155,10 @@ struct MacServerSupervisor {
 
     private func activationPeers() throws -> MacServerActivation.Live {
         let peers = try peers()
-        if peers.owner == nil, try SessionHostSocket.ownershipIsHeld(path: ownerSocket.path + ".lock", ownerUID: paths.owner.uid) {
+        // Without the first owner, one beside it still means sessions are live: not a cold start.
+        if peers.owner == nil,
+           try SessionHostSocket.ownershipIsHeld(path: ownerSocket.path + ".lock", ownerUID: paths.owner.uid)
+            || slotIsHeld() {
             throw MacServerError("The session owner still holds this instance. Keep it running and check server status.")
         }
         let frontend = try peers.frontend.map { URL(fileURLWithPath: try processPath($0)) }
@@ -268,7 +329,11 @@ struct MacServerSupervisor {
         } else {
             executable = registeredExecutable
             try MacServerFiles.payload(executable, owner: payloadOwner, mode: payloadMode)
+#if MYTERM_TEST_SERVER_MANAGER
+            try MacServerTestHook.verifyExecutable(executable)
+#else
             try MacServerProvenance.verifyExecutable(executable, identifier: MacServerProvenance.serverIdentifier)
+#endif
             guard try ApplicationUpdate.digest(executable) == arguments[4] else {
                 throw MacServerError("The installed server payload has changed. Run repair --action payload.")
             }
@@ -276,9 +341,9 @@ struct MacServerSupervisor {
         try MacServerFiles.check(state, owner: uid, type: S_IFDIR, forbidden: 0o077)
         try checkCredentials(in: state, server: executable, fileKeysAllowed: fileKeysAllowed)
         try MacServerFiles.directory(socket.deletingLastPathComponent(), owner: uid, group: getegid())
-        // A foreground run is not started from a plist, so it has no environment of its own. Saved
-        // panes still have to outlive a restart. A plist that set the variable keeps its value.
-        guard setenv("MYTERM_RESTORE_DIRECTORY", state.appendingPathComponent("restore").path, 0) == 0 else {
+        // The account is read from beside this folder. It must be this instance's even when `run`
+        // is typed in a shell that carries another server's value, as a MyTerm pane can.
+        guard setenv("MYTERM_RESTORE_DIRECTORY", state.appendingPathComponent("restore").path, 1) == 0 else {
             throw MacServerFiles.system("choose where saved panes are kept")
         }
         if role == .frontend {
@@ -377,6 +442,13 @@ struct MacServerSupervisor {
             let arguments = try [manager.path, "--service-entry"] + entryArguments(executable: executable, manifest: manifest, role: role)
             let active = role == .owner ? running.owner : running.frontend
             var registered = try registeredJob(role)
+            // With only an owner beside it alive, the supervised one left because it was empty.
+            // Its definition is rewritten for the next boot, and it is not started before then:
+            // launchd would retry a job that can never take the lock.
+            if role == .owner, running.supervisedOwnerCannotStart {
+                try writeRegistration(plist, arguments: arguments, role: role, persist: persist)
+                continue
+            }
             if let loaded = registered, active == nil, loaded.process == nil {
                 if role == .owner,
                    try SessionHostSocket.ownershipIsHeld(path: ownerSocket.path + ".lock", ownerUID: paths.owner.uid) {
@@ -520,6 +592,21 @@ struct MacServerSupervisor {
             try MacServerFiles.requireNoACL(plist.deletingLastPathComponent())
         }
         if try MacServerFiles.exists(plist) { try validateRegistration(plist, role: role) }
+        if let job = paths.bundledJob, role != .updates {
+            guard arguments.count == 2 else {
+                throw MacServerError("The bundled server startup definition needs its program and socket.")
+            }
+            let data = try job.definition(executable: URL(fileURLWithPath: arguments[0]), socketPath: arguments[1],
+                                          label: role.label(in: paths),
+                                          association: MacServerPermissionIdentity.launchdAssociation(managed: false))
+            let previous = try job.contents(of: plist)
+            if plist.path == job.file.path {
+                try job.write(data)
+            } else {
+                try MacServerFiles.write(data, to: plist, mode: 0o644)
+            }
+            return previous != data
+        }
         var definition: [String: Any] = [
             "Label": role.label(in: paths),
             "ProgramArguments": arguments,
@@ -531,8 +618,7 @@ struct MacServerSupervisor {
         }
         // Saved panes must outlive a restart, so they go in the instance's own state, not the
         // runtime directory under /private/tmp.
-        let restoreDirectory = (paths.bundledNamespace ?? paths.state)
-            .appendingPathComponent(paths.bundledNamespace == nil ? "restore" : "restore-state", isDirectory: true)
+        let restoreDirectory = paths.state.appendingPathComponent("restore", isDirectory: true)
         if role != .updates {
             // Every shell a pane runs descends from this job. Without a type launchd treats it as
             // a background daemon and caps it, and everything it starts, at Utility priority.
@@ -541,12 +627,6 @@ struct MacServerSupervisor {
         if role == .updates {
             definition["RunAtLoad"] = false
             definition["StartInterval"] = 60 * 60
-        } else if paths.bundledNamespace != nil {
-            definition["StandardErrorPath"] = paths.runtime.appendingPathComponent("service.stderr").path
-            definition["EnvironmentVariables"] = [
-                "MYTERM_REQUIRE_EXTERNAL_SESSION_OWNER": "1",
-                "MYTERM_RESTORE_DIRECTORY": restoreDirectory.path,
-            ]
         } else {
             definition["KeepAlive"] = ["SuccessfulExit": false]
             definition["ThrottleInterval"] = 10
@@ -570,7 +650,7 @@ struct MacServerSupervisor {
     }
 
     func reconcileInactiveOwner(executable: URL, startup: MacServerManager.Startup, enabled: Bool) throws {
-        guard startup != .manual else { return }
+        guard startup != .manual, try besidePeers().isEmpty, try !slotIsHeld() else { return }
         let job = try registeredJob(.owner)
         let selectedManager = MacServerProvenance.manager(beside: executable)
         if let job, job.process != nil || MacServerFiles.samePath(job.program.path, selectedManager.path) { return }
@@ -651,7 +731,7 @@ struct MacServerSupervisor {
                 throw MacServerError("A different server generation is running. Its startup jobs and sessions were kept.")
             }
         }
-        for pid in [before.frontend, before.owner].compactMap({ $0 }) { try verifyTrialPeer(pid) }
+        for pid in [before.frontend, before.first].compactMap({ $0 }) + before.beside { try verifyTrialPeer(pid) }
         let loaded = try roles(startup).reversed().filter { role in
             guard let job = try registeredJob(role) else { return false }
             if let coldRepair {
@@ -665,7 +745,8 @@ struct MacServerSupervisor {
         for role in loaded { try launch(["bootout", target(role)]) }
         let deadline = ProcessInfo.processInfo.systemUptime + 10
         // A frontend can be running in the foreground without a launchd registration.
-        for readPeer in [{ try peer(paths.publicSocket) }, ownerPeer] {
+        let slotReaders = Self.ownerSlots.map { slot in { try slotPeer(slot) } }
+        for readPeer in [{ try peer(paths.publicSocket) }, ownerPeer] + slotReaders {
             guard let pid = try readPeer() else { continue }
             guard let started = try processStart(pid) else { continue }
             try verifyTrialPeer(pid)
@@ -768,6 +849,9 @@ struct MacServerSupervisor {
         try MacServerFiles.directory(paths.runtime, owner: paths.owner.uid, group: paths.owner.gid)
         let owner = try reserveSocket(ownerSocket)
         defer { close(owner) }
+        guard !(try slotIsHeld()) else {
+            throw MacServerError("The session owner still holds this instance. Keep it running and check server status.")
+        }
         let frontend = try reserveSocket(paths.publicSocket)
         defer { close(frontend) }
         try body()

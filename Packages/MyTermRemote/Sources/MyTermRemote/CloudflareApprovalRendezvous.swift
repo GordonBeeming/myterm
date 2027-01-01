@@ -157,11 +157,12 @@ public actor CloudflareApprovalRendezvous {
         throw RemoteError.invalidMessage
     }
 
-    public func sendApplicantRegistration() async throws {
+    public func sendApplicantRegistration(deviceName: String? = nil) async throws {
         try beginOperation()
         defer { busy = false }
         guard let tls, let expiresAt, participant.applicant else { throw RemoteError.authenticationRequired }
-        try tls.sendApplicantRegistration(expiresAt: expiresAt, identity: identity, agreement: agreement)
+        try tls.sendApplicantRegistration(expiresAt: expiresAt, identity: identity, agreement: agreement,
+                                          deviceName: deviceName)
         try await flush(tls)
     }
 
@@ -328,11 +329,12 @@ extension CloudflareApprovalRendezvous {
     /// Complete the verified applicant flow and install its real canonical relay route.
     public func completeAsApplicant(
         secrets: any SecretStore,
+        deviceName: String? = nil,
         persistAdmission: (@Sendable (EnrollmentAccountBinding, String?) async throws -> Void)? = nil
     ) async throws -> EnrollmentAccountBinding {
         guard participant.applicant, let tls else { throw RemoteError.authenticationRequired }
         let secure = tls.binding
-        try await sendApplicantRegistration()
+        try await sendApplicantRegistration(deviceName: deviceName)
         let bootstrap = try JSONDecoder().decode(Bootstrap.self, from: await receivePrivateRecord())
         let ordering = try bootstrap.account.verifiedAuthority(pinnedAnchor: secure.accountAnchor)
         let location = try bootstrap.location.verify(EnrollmentRelayLocation.self, signer: ordering)

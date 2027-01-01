@@ -64,9 +64,6 @@ public struct BundledMacServer: Sendable {
         return recovered
     }
 
-    /// An update keeps the session owner, and every shell inherits what that was started with.
-    static let restartAdvice = " Some fixes reach terminals only after Servers > Local Server > Restart Server."
-
     /// How the app restarts a session owner that cannot restart itself.
     public var legacyOwner: any LegacyOwnerRestarting {
         let socket = (try? paths().publicSocket) ?? location.runtime.appendingPathComponent("terminal.sock")
@@ -171,11 +168,7 @@ public struct BundledMacServer: Sendable {
         let restart = try activation(paths, forRestart: true).read()
         guard current?.phase == .switching || current?.phase == .repair
                 || restart?.phase == .switching || restart?.phase == .repair else {
-            guard let current else { return nil }
-            // Only while the owner this update kept is still the one running.
-            let keepsOwner = current.phase == .activated && current.owner != nil
-                && (try? transaction.runtime.observe().owner) == current.owner
-            return current.message + (keepsOwner ? Self.restartAdvice : "")
+            return current?.message
         }
         let lock = try location.reserveFrontendRegistration(waiting: 5)
         defer { close(lock) }
@@ -186,6 +179,119 @@ public struct BundledMacServer: Sendable {
             return "Local server recovered. Terminal sessions reconnect automatically."
         }
         return record?.message
+    }
+
+    public enum LoginStart: Equatable, Sendable {
+        /// The server's startup definition is the current one.
+        case current
+        /// The frontend was reloaded from the current definition. Its shells kept running.
+        case replaced
+        /// The loaded job is older and was left running, with the reason shown to the person.
+        case deferred(String)
+    }
+
+    private var job: LocalRustServerJob { .init(location: location) }
+
+    /// Moves an already running server onto the current startup definition by replacing only its
+    /// frontend. A server that is not loaded gets its login definition written, because nothing
+    /// else may start it before the next login.
+    public func adoptStartupDefinition() throws -> LoginStart {
+        try adoptStartupDefinition(job: job, launchctl: MacServerSupervisor.systemLaunchctl,
+                                   replace: { try restartFrontend() },
+                                   executable: {
+                                       let lock = try location.reserveFrontendRegistration(waiting: 5)
+                                       defer { close(lock) }
+                                       return try activeExecutable() ?? Self.applicationServer()
+                                   })
+    }
+
+    /// The server inside the running app, for a profile that has no verified release selected.
+    private static func applicationServer() -> URL? {
+        let server = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/myterm-server")
+        return FileManager.default.isExecutableFile(atPath: server.path) ? server : nil
+    }
+
+    func adoptStartupDefinition(job: LocalRustServerJob, launchctl: ([String]) throws -> Data,
+                                replace: () throws -> String, executable: () throws -> URL?) throws -> LoginStart {
+        let service = "gui/\(getuid())/\(location.label)"
+        let printed: String
+        do {
+            printed = String(decoding: try launchctl(["print", service]), as: UTF8.self)
+        } catch {
+            let reason = error.localizedDescription
+            guard Self.isNotLoaded(reason) else { throw error }
+            if job.startsAtLogin {
+                try keepStartupDefinitionRunnable(job: job, selected: executable(),
+                                                  socketPath: paths().publicSocket.path, isLoaded: false)
+            }
+            return .current
+        }
+        let lines = printed.split(separator: "\n")
+        func value(_ prefix: String) -> String? {
+            lines.first { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
+        }
+        guard let file = value("\tpath = "), let program = value("\tprogram = ") else {
+            return .deferred("MyTerm could not read how its server was started, so it was left running as it is.")
+        }
+        if let loaded = try job.contents(of: URL(fileURLWithPath: file)),
+           let definition = try PropertyListSerialization.propertyList(from: loaded, format: nil) as? [String: Any],
+           let arguments = definition["ProgramArguments"] as? [String], arguments.count == 2,
+           arguments[0] == program {
+            let wanted = try job.definition(executable: URL(fileURLWithPath: program), socketPath: arguments[1],
+                                            association: MacServerPermissionIdentity.launchdAssociation(managed: false))
+            if loaded == wanted {
+                // The choice may have changed since the job was loaded.
+                try job.write(wanted)
+                return .current
+            }
+        }
+        do {
+            _ = try replace()
+            return .replaced
+        } catch {
+            return .deferred("The server will start at login after its next restart. \(error.localizedDescription)")
+        }
+    }
+
+    private static func isNotLoaded(_ reason: String) -> Bool {
+        reason.contains("Could not find service") || reason.contains("Could not find domain")
+    }
+
+    /// The next login starts whatever the definition names, so afterwards there is one and it names
+    /// a program that is there. While the job is loaded a definition that still runs is left for
+    /// `adoptStartupDefinition`, which compares it with what was loaded; otherwise it is brought to
+    /// the selected release.
+    func keepStartupDefinitionRunnable(job: LocalRustServerJob, selected: URL?, socketPath: String,
+                                       isLoaded: Bool) throws {
+        guard job.startsAtLogin else { return }
+        let program = try job.program(of: job.file)
+        let runs = program.map { FileManager.default.isExecutableFile(atPath: $0.path) } ?? false
+        if runs, isLoaded || selected == nil { return }
+        guard let selected else {
+            throw MacServerError("MyTerm couldn’t set its server to start at login: no server release is selected. "
+                + "Open a terminal in MyTerm, or install the update again.")
+        }
+        try job.write(job.definition(executable: selected, socketPath: socketPath,
+                                     association: MacServerPermissionIdentity.launchdAssociation(managed: false)))
+    }
+
+    /// Nothing an update does counts until the next login would find the server.
+    func keepingLoginStart(job: LocalRustServerJob, socketPath: String,
+                           launchctl: ([String]) throws -> Data, selected: () throws -> URL?,
+                           _ update: () throws -> String) throws -> String {
+        let message = try update()
+        guard job.startsAtLogin else { return message }
+        let isLoaded: Bool
+        do {
+            _ = try launchctl(["print", "gui/\(getuid())/\(location.label)"])
+            isLoaded = true
+        } catch {
+            guard Self.isNotLoaded(error.localizedDescription) else { throw error }
+            isLoaded = false
+        }
+        try keepStartupDefinitionRunnable(job: job, selected: selected(), socketPath: socketPath,
+                                          isLoaded: isLoaded)
+        return message
     }
 
     public func restartFrontend() throws -> String {
@@ -230,6 +336,17 @@ public struct BundledMacServer: Sendable {
     public func update(from sourceApp: URL, current: MacServerProvenance.Manifest?,
                        expectedVersion: AppVersion? = nil, channel: UpdateCheck.Channel,
                        automatic: Bool) throws -> String {
+        try keepingLoginStart(job: job, socketPath: paths().publicSocket.path,
+                              launchctl: MacServerSupervisor.systemLaunchctl,
+                              selected: { try selected()?.executable }) {
+            try activateUpdate(from: sourceApp, current: current, expectedVersion: expectedVersion,
+                               channel: channel, automatic: automatic)
+        }
+    }
+
+    private func activateUpdate(from sourceApp: URL, current: MacServerProvenance.Manifest?,
+                                expectedVersion: AppVersion?, channel: UpdateCheck.Channel,
+                                automatic: Bool) throws -> String {
         let paths = try paths()
         try SessionHostSocket.prepareDirectory(location.namespace)
         try SessionHostSocket.prepareDirectory(paths.root)
@@ -347,7 +464,6 @@ public struct BundledMacServer: Sendable {
             }
             pruneAfterSelection()
             return "Local server \(candidate.manifest.version) activated. Terminal sessions reconnect automatically."
-                + Self.restartAdvice
         }
         guard live.frontend == nil else {
             throw MacServerError("Legacy terminal sessions stay on their current server. Retry after those sessions finish.")

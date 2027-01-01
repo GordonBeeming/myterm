@@ -138,6 +138,7 @@ report_agent() {
   owner_command=''
   found_agent=false
   found_agy_launch=false
+  run=''
   while [ "$depth" -lt 16 ]; do
     info=$(ps -o ppid= -o tty= -o comm= -p "$pid" 2>/dev/null)
     read -r parent process_tty command <<EOF
@@ -152,6 +153,7 @@ EOF
         [ "$process_tty" = "$owner_tty" ] || break
         ;;
     esac
+    run="$run${run:+,}$pid"
     if [ "$agent" = antigravity ] && [ "$pid" = "${MYTERM_AGY_ROUTE_PID:-}" ]; then
       found_agy_launch=true
     fi
@@ -242,8 +244,24 @@ EOF
   case "$tty" in ''|'??'|'?'|'-') tty=$owner_tty;; esac
   case "$tty" in *[0-9]*) tty="/dev/${tty#/dev/}";; *) tty=/dev/tty;; esac
   [ "$activity" != title ] || return 0
-  printf '\033]7337;agent=%s;event=%s;session=%s;cwd64=%s;launcher=%s;tool=%s;title64=%s;turn=%s;turn_start=%s;snapshot=%s;work_start=%s;call=%s;captured=%s;config=%s;config64=%s;claude_observer=%s;seq=%s%s\033\134' \
-    "$agent" "$activity" "$session" "$cwd" "$launcher" "$tool" "$title" "$turn" "$turn_start" "$snapshot" "$work_start" "$tool_call" "$captured" "$config" "$config_dir" "$native_claude" "$sequence" "$agy_route" > "$tty"
+  fields=$(printf 'agent=%s;event=%s;session=%s;cwd64=%s;launcher=%s;tool=%s;title64=%s;turn=%s;turn_start=%s;snapshot=%s;work_start=%s;call=%s;captured=%s;config=%s;config64=%s;claude_observer=%s;seq=%s%s' \
+    "$agent" "$activity" "$session" "$cwd" "$launcher" "$tool" "$title" "$turn" "$turn_start" "$snapshot" "$work_start" "$tool_call" "$captured" "$config" "$config_dir" "$native_claude" "$sequence" "$agy_route")
+  # A terminal shows whatever it is given, so the server brings back only agents whose report is
+  # proven with the key it gave this shell. The key stays out of every argument list.
+  if [ -n "${MYTERM_REPORT_KEY:-}" ]; then
+    fields="$fields;run=$run"
+    # These keep a sign-in where the command that resumes them cannot say.
+    case "$agent:${CODEX_HOME:+set}:${GROK_HOME:+set}" in codex:set:*|grok:*:set) fields="$fields;profile=other";; esac
+    proof=$(printf '%s\n%s\n%s' "$MYTERM_REPORT_KEY" "$fields" "$MYTERM_REPORT_KEY" | /usr/bin/shasum -a 256)
+    fields="$fields;proof=${proof%% *}"
+  fi
+  # Opening a terminal whose server has gone never returns, and would hold the agent up with it.
+  printf '%s' "$fields" | /usr/bin/perl -e '
+    alarm 5;
+    my $fields = do { local $/; <STDIN> };
+    open(my $terminal, ">", $ARGV[0]) or exit 1;
+    print $terminal "\033]7337;$fields\033\134" or exit 1;
+    close($terminal) or exit 1' "$tty"
 }
 if [ "${1:-}:${2:-}" = claude:observer ]; then
   report_agent "$@" >/dev/null 2>&1

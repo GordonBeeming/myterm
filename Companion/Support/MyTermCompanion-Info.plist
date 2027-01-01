@@ -43,7 +43,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan a MyTerm pairing code from your Mac.</string>
+	<string>Take a photo to attach to a conversation.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to a MyTerm relay hosted on your local network.</string>
 	<key>UIApplicationSceneManifest</key>
@@ -51,10 +51,6 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<true/>
 	</dict>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>remote-notification</string>
-	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

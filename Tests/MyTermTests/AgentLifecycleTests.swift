@@ -69,7 +69,11 @@ final class AgentLifecycleTests: XCTestCase {
         fixture.session.isTransportAttached = false
 
         fixture.session.emit(.transportInterrupted("MyTerm server is unavailable."))
-        try await Task.sleep(for: .milliseconds(200))
+        // A busy machine can hold up the timer for seconds, so this waits for the notice itself.
+        let deadline = ContinuousClock.now + .seconds(30)
+        while fixture.model.terminalNotices[sessionID] == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(fixture.model.terminalNotices[sessionID],
                        TerminalPaneNotice(message: "MyTerm server is unavailable.", kind: .reconnecting))
 

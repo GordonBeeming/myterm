@@ -944,6 +944,7 @@ name = "myterm-terminal-state"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "serde",
  "serde_json",
  "wezterm-term",
 ]

@@ -60,8 +60,8 @@ pub(super) fn recovery_membership_checkpoint(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct MembershipPage {
-    authorization: Signed,
-    events: Vec<Signed>,
+    pub(super) authorization: Signed,
+    pub(super) events: Vec<Signed>,
 }
 
 pub(super) fn apply(
@@ -130,29 +130,7 @@ pub(super) fn apply(
             {
                 return Err(Error::InvalidArtifact);
             }
-            match event.change {
-                MembershipOperation::AdmitClient(value) => {
-                    let proof: ClientApprovalProof = value.proof.verify(&value.client.key()?)?;
-                    if proof.account != enrollment.account
-                        || proof.applicant != value.client
-                        || proof.approver != value.approved_by
-                        || !valid_id(&proof.transcript_digest, 64)
-                    {
-                        return Err(Error::InvalidArtifact);
-                    }
-                    store_pin(tx, &value.client)?;
-                }
-                MembershipOperation::RemoveIdentity(identity) => {
-                    tx.execute(
-                        "DELETE FROM relay_peer_pins WHERE id = ?1",
-                        [identity.id()?],
-                    )?;
-                    if identity == enrollment.server {
-                        tx.execute("UPDATE relay_peer_checkpoint SET server_removed = 1 WHERE singleton = 1", [])?;
-                    }
-                }
-                _ => {}
-            }
+            apply_change(tx, enrollment, event.change)?;
             checkpoint = RelayRoutingCheckpoint {
                 sequence: event.sequence,
                 digest: event_digest,
@@ -176,6 +154,84 @@ pub(super) fn apply(
             ],
         )?;
         Ok(checkpoint)
+    })
+}
+
+fn apply_change(
+    tx: &rusqlite::Transaction<'_>,
+    enrollment: &EnrollmentRequest,
+    change: MembershipOperation,
+) -> Result<()> {
+    match change {
+        MembershipOperation::AdmitClient(value) => {
+            let proof: ClientApprovalProof = value.proof.verify(&value.client.key()?)?;
+            if proof.account != enrollment.account
+                || proof.applicant != value.client
+                || proof.approver != value.approved_by
+                || !valid_id(&proof.transcript_digest, 64)
+            {
+                return Err(Error::InvalidArtifact);
+            }
+            store_pin(tx, &value.client)?;
+        }
+        MembershipOperation::RemoveIdentity(identity) => {
+            tx.execute("DELETE FROM relay_peer_pins WHERE id = ?1", [identity.id()?])?;
+            if identity == enrollment.server {
+                tx.execute("UPDATE relay_peer_checkpoint SET server_removed = 1 WHERE singleton = 1", [])?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Applies events another server passed on. No routing grant comes with them: each one is signed
+/// by the authority and chained to the one before, which is what makes it safe to take from anyone.
+/// Events past a gap are left for a later delivery. Says whether anything changed.
+pub(super) fn follow(
+    directory: &Path,
+    enrollment: &EnrollmentRequest,
+    mut events: Vec<Signed>,
+) -> Result<bool> {
+    let authority = provisioned_genesis(directory, &enrollment.account)?.authority.key()?;
+    let mut ordered = Vec::with_capacity(events.len());
+    for signed in events.drain(..) {
+        let event: MembershipEvent = signed.verify(&authority)?;
+        if event.account != enrollment.account {
+            return Err(Error::WrongAccount);
+        }
+        ordered.push((signed.digest::<MembershipEvent>()?, event));
+    }
+    ordered.sort_by_key(|(_, event)| event.sequence);
+    transact(directory, enrollment, |tx, _| {
+        // Only a server that has completed its first sync has pins to add to.
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            WHERE name = 'relay_peer_checkpoint' AND type = 'table')", [], |row| row.get(0))?;
+        if !exists {
+            return Err(Error::FreshApprovalRequired);
+        }
+        let (mut checkpoint, target): (RelayRoutingCheckpoint, i64) = tx.query_row(
+            "SELECT sequence, digest, target_sequence FROM relay_peer_checkpoint WHERE singleton = 1", [],
+            |row| Ok((RelayRoutingCheckpoint { sequence: row.get(0)?, digest: row.get(1)? }, row.get(2)?)),
+        )?;
+        let start = checkpoint.sequence;
+        for (digest, event) in ordered {
+            if event.sequence != checkpoint.sequence + 1 || event.previous != checkpoint.digest {
+                continue;
+            }
+            apply_change(tx, enrollment, event.change)?;
+            checkpoint = RelayRoutingCheckpoint { sequence: event.sequence, digest };
+        }
+        if checkpoint.sequence == start {
+            return Ok(false);
+        }
+        tx.execute("UPDATE relay_peer_checkpoint SET sequence = ?1, digest = ?2 WHERE singleton = 1",
+            params![checkpoint.sequence, checkpoint.digest])?;
+        if checkpoint.sequence >= target {
+            tx.execute("UPDATE relay_peer_checkpoint SET target_sequence = ?1, target_digest = ?2 WHERE singleton = 1",
+                params![checkpoint.sequence, checkpoint.digest])?;
+        }
+        Ok(true)
     })
 }
 

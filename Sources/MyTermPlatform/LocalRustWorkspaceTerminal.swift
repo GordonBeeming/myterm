@@ -10,6 +10,10 @@ import os
 @MainActor
 public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     public static var bundledExecutable: URL? { LocalRustTerminalEndpoint.bundledExecutable }
+    /// The startup job of the server that owns this profile's workspaces.
+    public static func serverJob(namespace: URL) -> LocalRustServerJob {
+        LocalRustServerJob(location: .init(namespace: namespace, appIdentifier: LocalRustTerminalEndpoint.appIdentifier))
+    }
     private let backend: LocalRustWorkspaceBackend
 
     public init(namespace: URL, executable: URL?, selectedSocketPath: String? = nil,
@@ -64,6 +68,12 @@ public final class LocalRustWorkspaceTerminalEngine: TerminalEngine {
     /// The server's session for a pane, which is how its restart reports name it.
     public func serverSessionID(paneID: UUID) throws -> UUID? {
         try backend.selection(paneID: paneID)?.sessionID
+    }
+
+    /// Points a new pane at a session this server already holds, so it attaches rather than
+    /// launching another shell. A pane that already has a session keeps it.
+    public func adoptServerSession(paneID: UUID, sessionID: UUID) throws {
+        try backend.adoptSession(paneID: paneID, sessionID: sessionID)
     }
 
     public func stopExisting(paneID: UUID, beforeStopping: (@MainActor () throws -> Void)? = nil) async throws {
@@ -426,6 +436,15 @@ final class LocalRustWorkspaceBackend {
         let selection = Selection(sessionID: UUID(), clientID: previous?.clientID ?? UUID(), route: newRoute)
         try JSONEncoder().encode(selection).write(to: selectionURL(paneID: paneID), options: .atomic)
         return selection
+    }
+
+    func adoptSession(paneID: UUID, sessionID: UUID) throws {
+        try SessionHostSocket.prepareDirectory(namespace)
+        let lock = try SessionHostSocket.acquireOwnership(path: selectionLockPath(paneID: paneID))
+        defer { close(lock) }
+        guard try selection(paneID: paneID) == nil else { return }
+        let adopted = Selection(sessionID: sessionID, clientID: UUID(), route: newRoute)
+        try JSONEncoder().encode(adopted).write(to: selectionURL(paneID: paneID), options: .atomic)
     }
 
     /// The server keeps this for the pane's shell, so a restart can bring the work back without a

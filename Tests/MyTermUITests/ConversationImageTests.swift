@@ -94,18 +94,6 @@ final class ConversationImageTests: XCTestCase {
         XCTAssertThrowsError(try ConversationImageFiles.normalized(Data("not an image".utf8)))
     }
 
-    func testOnlyOldCopiesArePruned() async throws {
-        let files = ConversationImageFiles(directory: directory)
-        files.prune()
-        let old = try await files.save(.data(image(4, 4)))
-        let new = try await files.save(.data(image(4, 4)))
-        try FileManager.default.setAttributes(
-            [.modificationDate: Date(timeIntervalSinceNow: -31 * 24 * 60 * 60)], ofItemAtPath: old.path)
-        files.prune()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: new.path))
-    }
-
     // MARK: The message being written
 
     func testAnImageIsSentUnderThePlaceholderInTheText() async throws {

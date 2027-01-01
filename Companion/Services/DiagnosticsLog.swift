@@ -89,12 +89,27 @@ actor DiagnosticsLog {
 
     var enabled: Bool { isEnabled }
 
-    /// Records one event. `detail` must already be safe to write down.
+    /// Takes out what an error message can carry and a shared log must not: page addresses, tokens,
+    /// keys and sign-in codes.
+    static func scrubbed(_ text: String) -> String {
+        let rules = [
+            (#"[a-z][a-z0-9+.-]*://[^\s"'<>]*[^\s"'<>:,.]"#, "<address>"),
+            (#"\b(localhost|\d{1,3}(\.\d{1,3}){3}|([a-z0-9-]+\.)+[a-z]{2,})(:\d+)?(/([^\s"'<>]*[^\s"'<>:,.])?)?(?![\w-])"#,
+             "<address>"),
+            (#"(?=[a-z_+/=-]*\d)[a-z0-9_+/=-]{20,}"#, "<secret>"),
+            (#"\b\d{4}[ -]?\d{4}\b"#, "<code>")
+        ]
+        return rules.reduce(text) { value, rule in
+            value.replacingOccurrences(of: rule.0, with: rule.1, options: [.regularExpression, .caseInsensitive])
+        }
+    }
+
+    /// Records one event.
     func record(category: String, _ message: String, detail: String? = nil) {
         guard isEnabled else { return }
         let entry = DiagnosticsEntry(sequence: nextSequence, at: .now, category: category,
                                      message: message,
-                                     detail: detail.map { String($0.prefix(Self.maximumDetailCharacters)) })
+                                     detail: detail.map { String(Self.scrubbed($0).prefix(Self.maximumDetailCharacters)) })
         nextSequence &+= 1
         entries.append(entry)
         if entries.count > Self.maximumEntries {
@@ -163,21 +178,6 @@ actor DiagnosticsLog {
 }
 
 extension DiagnosticsLog {
-    /// The newest entries, compressed, small enough for one upload. Returns nil when there is
-    /// nothing to send or the text will not fit however much is dropped.
-    func compressedForUpload(limit: Int = RemoteDiagnosticsPayload.maximumCompressedBytes) async -> Data? {
-        var lines = await recent().map(\.line)
-        while !lines.isEmpty {
-            let text = lines.joined(separator: "\n")
-            guard let raw = text.data(using: .utf8),
-                  let deflated = try? (raw as NSData).compressed(using: .zlib) as Data else { return nil }
-            if deflated.count <= limit { return deflated }
-            // Drop the oldest tenth and try again, so a long session still sends its recent history.
-            lines.removeFirst(max(1, lines.count / 10))
-        }
-        return nil
-    }
-
     /// A short, non-identifying prefix. Enough to tell two connections apart in a log without
     /// writing down which device or session it was.
     static func short(_ id: UUID?) -> String {

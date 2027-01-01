@@ -23,8 +23,8 @@ const END: u8 = 0x83;
 
 /// One session owner on its own thread. Dropping it ends the owner without telling any client
 /// that its sessions ended, which is what losing the machine looks like to the saved state.
-struct Owner {
-    path: PathBuf,
+pub(crate) struct Owner {
+    pub(crate) path: PathBuf,
     stop: Arc<AtomicBool>,
     forget_allowed: Arc<AtomicBool>,
     /// Set when the server was asked to restart and has stopped its shells, as the owner loop does
@@ -74,7 +74,7 @@ impl Owner {
 
     /// Runs `server` on its own thread. Dropping the owner stops and joins it, even when an
     /// assertion has panicked in between.
-    fn run(path: PathBuf, mut server: Server, restore: bool) -> io::Result<Self> {
+    pub(crate) fn run(path: PathBuf, mut server: Server, restore: bool) -> io::Result<Self> {
         if restore {
             server.restore_saved_sessions();
             server.persist_restore_state(true);
@@ -89,7 +89,7 @@ impl Owner {
         );
         let worker = thread::spawn(move || {
             while !stopping.load(Ordering::Acquire) {
-                server.step_with_control(100, [None, None])?;
+                server.step_with_control(100, [None; 3])?;
                 server.persist_restore_state(forgetting.load(Ordering::Acquire));
                 if server.restart_due() {
                     server.prepare_restart()?;
@@ -109,7 +109,7 @@ impl Owner {
         })
     }
 
-    fn connect(&self) -> io::Result<UnixStream> {
+    pub(crate) fn connect(&self) -> io::Result<UnixStream> {
         let client = UnixStream::connect(&self.path)?;
         client.set_read_timeout(Some(Duration::from_secs(30)))?;
         Ok(client)
@@ -149,7 +149,7 @@ impl Drop for Owner {
     }
 }
 
-fn fast_timing() -> RestoreTiming {
+pub(crate) fn fast_timing() -> RestoreTiming {
     RestoreTiming {
         // Generous, so a loaded machine cannot turn slowness into a failure. Tests that need a
         // window to pass set a short one and make their command outlast it.
@@ -262,7 +262,7 @@ fn set_restore(owner: &Owner, settings: &str) -> io::Result<Vec<u8>> {
     Ok(payload)
 }
 
-fn wait_for(description: &str, condition: impl Fn() -> bool) {
+pub(crate) fn wait_for(description: &str, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !condition() {
         assert!(Instant::now() < deadline, "Timed out waiting for {description}");
@@ -270,7 +270,7 @@ fn wait_for(description: &str, condition: impl Fn() -> bool) {
     }
 }
 
-fn stored(store: &Path) -> String {
+pub(crate) fn stored(store: &Path) -> String {
     fs::read_to_string(store).unwrap_or_default()
 }
 
@@ -544,6 +544,33 @@ fn work_directory(directory: &TestDirectory) -> io::Result<PathBuf> {
     let work = directory.0.join("work");
     fs::create_dir(&work)?;
     Ok(work)
+}
+
+/// The list of earlier shells is damaged, so an agent may go on that nobody knows of.
+#[test]
+fn a_command_is_not_run_when_it_is_not_known_what_ran_before() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let work = work_directory(&directory)?;
+    let store = directory.0.join("restore.json");
+    let list = directory.0.join("restore.shells");
+    {
+        let owner = Owner::start(&directory.0, "first", &store, false)?;
+        let _terminal = launch(&owner, &work)?;
+        set_restore(&owner, r#"{"command":"echo ran >> runs"}"#)?;
+        wait_for("the command to reach disk", || stored(&store).contains("command"));
+    }
+    assert!(list.exists());
+    fs::write(&list, "{")?;
+    // The second of these finds a list that the first one wrote again.
+    for name in ["second", "third"] {
+        let owner = Owner::start_with(&directory.0, name, &store, true, fast_timing(), online())?;
+        let mut terminal = attach(&owner)?;
+        expect_ready(&mut terminal)?;
+        wait_for_resume(&owner, "failed", "stillRunning");
+        assert_eq!(runs(&work, "runs"), 0, "{name}");
+        assert!(stored(&list).contains("unread"), "{name}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -1332,18 +1359,18 @@ fn a_shell_known_to_lack_the_startup_integration_is_reported_at_once() {
     };
     let default = Path::new("/bin/sh");
     assert!(spec(r#"{"shell":"/opt/homebrew/bin/fish","arguments":["-l"]}"#)
-        .missing_integration(default)
+        .missing_integration_with(default, None)
         .is_some());
     assert!(spec(
         r#"{"shell":"/opt/homebrew/bin/fish","arguments":["--init-command","source '/r/myterm-fish-startup.fish'"]}"#
     )
-    .missing_integration(default)
+    .missing_integration_with(default, None)
     .is_none());
-    assert!(spec(r#"{"shell":"/bin/zsh"}"#).missing_integration(default).is_some());
+    assert!(spec(r#"{"shell":"/bin/zsh"}"#).missing_integration_with(default, None).is_some());
     assert!(spec(r#"{"shell":"/bin/bash","environment":{"HOME":"/nonexistent"}}"#)
-        .missing_integration(default)
+        .missing_integration_with(default, None)
         .is_some());
-    assert!(spec(r#"{"shell":"/bin/unknown-shell"}"#).missing_integration(default).is_none());
+    assert!(spec(r#"{"shell":"/bin/unknown-shell"}"#).missing_integration_with(default, None).is_none());
 }
 
 #[test]
@@ -2731,3 +2758,183 @@ fn the_agent_list_follows_what_each_agent_is_doing() -> io::Result<()> {
     assert_eq!(gone["agents"].as_array().map(Vec::len), Some(0));
     Ok(())
 }
+
+fn adopt(owner: &Owner, body: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+    let mut socket = owner.connect()?;
+    send(&mut socket, crate::server::ADOPT, body)?;
+    receive(&mut socket)
+}
+
+/// What a frontend sends on for the first session in a store.
+fn left_behind(store: &Path) -> io::Result<Vec<u8>> {
+    let (after_generation, mut records) =
+        crate::restore::RestoreStore::new(store.to_path_buf()).load()?;
+    let record = records.pop().ok_or(io::ErrorKind::NotFound)?;
+    crate::restore::Adoption { record, after_generation, screen: false }.encode()
+}
+
+#[test]
+fn a_session_let_go_by_one_owner_is_brought_back_once_by_another() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let old_store = directory.0.join("old.json");
+    let new_store = directory.0.join("new.json");
+    let runs = directory.0.join("runs");
+    {
+        let old = Owner::start(&directory.0, "old", &old_store, false)?;
+        let _terminal = launch(&old, &directory.0)?;
+        set_restore(&old, &format!(r#"{{"command":"echo x >> {}"}}"#, runs.display()))?;
+    }
+    let mut state: serde_json::Value = serde_json::from_str(&stored(&old_store))?;
+    // The old owner had restored shells of its own, and the record is older than the age limit.
+    state["next_generation"] = 40.into();
+    state["sessions"][0]["saved_at"] = 1.into();
+    fs::write(&old_store, state.to_string())?;
+    let body = left_behind(&old_store)?;
+
+    {
+        let new = Owner::start(&directory.0, "new", &new_store, true)?;
+        for _ in 0..2 {
+            assert_eq!(adopt(&new, &body)?, (crate::server::ADOPTED, SESSION.to_vec()));
+        }
+        assert!(stored(&new_store).contains(&hex::encode(SESSION)), "answered before it was saved");
+        assert!(stored(&new_store).contains(r#""next_generation":41"#));
+        expect_ready(&mut attach(&new)?)?;
+        wait_for("the command to run", || stored(&runs) == "x\n");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(stored(&runs), "x\n", "a repeated request ran the command again");
+    }
+
+    // The answer may have been lost with the owner. The next one has the session from its own
+    // file, so a repeat starts nothing there either.
+    let next = Owner::start(&directory.0, "next", &new_store, true)?;
+    assert_eq!(adopt(&next, &body)?.0, crate::server::ADOPTED);
+    let saved: serde_json::Value = serde_json::from_str(&stored(&new_store))?;
+    assert_eq!(saved["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(saved["next_generation"], 42);
+    Ok(())
+}
+
+#[test]
+fn a_session_that_cannot_be_saved_or_started_is_not_taken_over() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let directory = TestDirectory::new()?;
+    let old_store = directory.0.join("old.json");
+    let work = directory.0.join("work");
+    let state = directory.0.join("state");
+    fs::create_dir(&work)?;
+    fs::DirBuilder::new().mode(0o700).create(&state)?;
+    {
+        let old = Owner::start(&directory.0, "old", &old_store, false)?;
+        let _terminal = launch(&old, &work)?;
+        wait_for("the session to be saved", || !stored(&old_store).is_empty());
+    }
+    let body = left_behind(&old_store)?;
+    let new = Owner::start(&directory.0, "new", &state.join("new.json"), true)?;
+
+    let elsewhere = directory.0.join("elsewhere");
+    fs::rename(&work, &elsewhere)?;
+    assert_eq!(adopt(&new, &body)?.0, END, "a shell was started outside its folder");
+    fs::rename(&elsewhere, &work)?;
+
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500))?;
+    let unsaved = adopt(&new, &body);
+    let attached = attach(&new).and_then(|mut socket| receive(&mut socket));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    assert_eq!(unsaved?.0, END, "taken over without being saved");
+    assert_eq!(attached?.0, END, "a session that was refused is being served");
+
+    assert_eq!(adopt(&new, &body)?.0, crate::server::ADOPTED, "a refusal must not be final");
+    Ok(())
+}
+
+#[test]
+fn a_relay_client_cannot_ask_an_owner_to_take_over_a_session() {
+    assert!(!crate::server::valid_relay_request(crate::server::ADOPT, &[72; 64], &CLIENT));
+}
+
+const GEOMETRY: myterm_terminal_state::Geometry = myterm_terminal_state::Geometry {
+    columns: 60,
+    rows: 12,
+    cell_width: 9,
+    cell_height: 16,
+};
+
+fn attach_checkpoint(owner: &Owner) -> io::Result<Vec<u8>> {
+    let mut socket = owner.connect()?;
+    send(&mut socket, 12, &[SESSION, VIEWER_OF_SCREEN].concat())?;
+    crate::tests::receive_checkpoint(&mut socket).map(|(_, _, snapshot)| snapshot)
+}
+
+const VIEWER_OF_SCREEN: [u8; 16] = [77; 16];
+
+/// The rows that were written to, as they look.
+fn shown(checkpoint: &[u8]) -> io::Result<Vec<u8>> {
+    myterm_terminal_state::History::from_checkpoint(checkpoint).map(|history| history.output)
+}
+
+#[test]
+fn a_session_starts_with_the_screen_it_had() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("new.json");
+    let mut earlier = myterm_terminal_state::TerminalState::new(GEOMETRY)?;
+    for line in 0..300 {
+        earlier.advance(
+            format!("\x1b[38;5;{}mline {line}\x1b[m \u{1f600} \x1b]8;;https://example.test/{line}\x1b\\link\x1b]8;;\x1b\\ \r\n", line % 256).as_bytes(),
+        )?;
+    }
+    earlier.advance(b"\x1b[?1049h\x1b[?1003hfull screen")?;
+    let history = myterm_terminal_state::History::from_checkpoint(&earlier.checkpoint(1)?)?;
+    let options: crate::session::LaunchOptions = serde_json::from_value(serde_json::json!({
+        "shell": "/bin/sh", "arguments": ["-c", "stty size; exec sleep 60"], "cwd": "/",
+        "columns": 80, "rows": 24, "cellWidth": 8, "cellHeight": 15,
+    }))?;
+    let record = crate::restore::SavedSession::new(SESSION, CLIENT, true, &options);
+    let owner = Owner::start(&directory.0, "new", &store, true)?;
+    crate::screen::SavedScreen { geometry: history.geometry, output: history.output.clone() }
+        .save(&directory.0, &SESSION)?;
+    assert_eq!(crate::screen::saved(&directory.0)?, [SESSION]);
+    let body = crate::restore::Adoption { record, after_generation: 5, screen: true }.encode()?;
+    assert_eq!(adopt(&owner, &body)?, (crate::server::ADOPTED, SESSION.to_vec()));
+    let wanted = [&history.output[..], b"12 60\r\n"].concat();
+    wait_for("the earlier lines and the new shell under them", || {
+        attach_checkpoint(&owner).and_then(|checkpoint| shown(&checkpoint)).is_ok_and(|shown| shown == wanted)
+    });
+    crate::screen::remove(&directory.0, &SESSION);
+    assert!(crate::screen::saved(&directory.0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_launch_shows_the_text_it_is_given_and_does_not_save_it() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let store = directory.0.join("new.json");
+    let owner = Owner::start(&directory.0, "new", &store, true)?;
+    let launch = |checkpoint: bool| -> io::Result<(u8, Vec<u8>)> {
+        let mut request = [SESSION, CLIENT].concat();
+        let mut options = serde_json::json!({
+            "shell": "/bin/sh", "arguments": ["-c", "printf now; exec sleep 60"], "cwd": "/",
+            "columns": 60, "rows": 12, "history": "then\nmore\u{1b}[6n",
+        });
+        if checkpoint {
+            options["cellWidth"] = 9.into();
+            options["cellHeight"] = 16.into();
+        }
+        request.extend(serde_json::to_vec(&options)?);
+        let mut socket = owner.connect()?;
+        send(&mut socket, if checkpoint { 11 } else { LAUNCH }, &request)?;
+        receive(&mut socket)
+    };
+    assert_eq!(launch(false)?.0, END, "a terminal without a saved state took text it cannot show");
+    assert_eq!(launch(true)?.0, READY);
+    wait_for("the text and the shell's output under it", || {
+        attach_checkpoint(&owner)
+            .and_then(|checkpoint| shown(&checkpoint))
+            .is_ok_and(|shown| shown == b"then\r\nmore\r\nnow\r\n")
+    });
+    wait_for("the session to be saved", || stored(&store).contains(&hex::encode(SESSION)));
+    assert!(!stored(&store).contains("history"));
+    Ok(())
+}
+
+#[path = "shell_integration_tests.rs"]
+mod shell_integration;

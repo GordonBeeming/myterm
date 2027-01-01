@@ -150,6 +150,10 @@ pub enum Steer {
 
 /// One running agent session. Dropping it stops the agent.
 pub trait Agent: Send {
+    /// The process it runs as now, which leads a group of its own. It may change with a message.
+    fn process(&self) -> Option<libc::pid_t> {
+        None
+    }
     fn send(&mut self, input: Input) -> Result<(), Failure>;
     /// Puts a message into the turn that is running. Unless it was refused, the agent goes on to
     /// report `Steered` or `SteerLost` for `key`; if the turn ends with neither said, the agent

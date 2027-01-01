@@ -85,14 +85,14 @@ The companion's **Compose** editor can hold text while a terminal is view-only.
 Both require terminal control. Multiline insertion requires bracketed paste, so a page
 selection or saved prompt cannot accidentally become several shell commands.
 
-Drafts are stored locally by pairing, workspace and terminal identity. A relaunch restores
+Drafts are stored locally by server, workspace and terminal identity. A relaunch restores
 the text and changes any interrupted send to **unconfirmed**. Transport success does not
 prove that the terminal displayed the text or that an agent accepted it. Check the terminal
 before retrying an uncertain insertion; MyTerm never replays it automatically.
 
 Persistent draft storage is bounded to 128 entries and 64 KiB of text per entry. When a
 new draft cannot be persisted, Compose reports that it is only in memory. An oversized
-edit keeps the previous saved text and reports the limit. Removing a pairing removes its
+edit keeps the previous saved text and reports the limit. Signing out removes the
 drafts. A fresh host snapshot prunes closed terminal drafts, while preserving in-flight
 or unconfirmed insertions and drafts for other hosts.
 
@@ -102,8 +102,8 @@ On the Mac, open **Tabs → Saved Prompts and Commands…**. On the companion, u
 entries button in Compose. Prompts and commands have separate categories and can apply
 to the whole Mac or one workspace.
 
-The Mac owns the catalog. Paired companions receive it with workspace snapshots and can
-create, edit or delete entries while connected. A saved entry has a stable identity, so
+The catalog is part of the account. Every signed-in device receives it with the workspaces
+and can create, edit or delete entries. A saved entry has a stable identity, so
 retrying a mutation after a lost acknowledgment updates that entry instead of creating a
 duplicate. A confirmed creation rotates that identity before the next new entry.
 
@@ -216,7 +216,7 @@ On the Mac, paste an image or an image file with <kbd>⌘V</kbd>. It shows as a 
 
 Under **Conversations** you can also choose the agent for new conversations and each agent's model, reasoning and permissions, for everything, a folder or one workspace. A session setup script, if set there, runs on the server before a conversation's first message. Whether a new workspace or a new pane starts as a terminal, a browser or a conversation is under **General**, in the Workspaces card.
 
-A paired iPhone or iPad shows the Mac's conversation tabs beside its terminals and browsers, once both apps are up to date. Start one from **New conversation** in the tab overview, or use **Open a conversation** there to return to one whose tab was closed. The Mac's own setting decides whether new ones can be started. The Companion's **Use conversations (beta)** switch only covers MyTerm servers it connects to directly, whose conversations it lists under **Conversations**.
+An iPhone or iPad signed in to your account shows the same conversation tabs beside its terminals and browsers, whichever server each one runs on. Start one from **New conversation** in a workspace or its tab overview, choosing the server when you have more than one, or use **Open a conversation** in the tab overview to return to one whose tab was closed. **Use conversations (beta)** in the Companion's settings is on unless you turn it off, and turning it off only hides **New conversation**.
 
 ### Commands and skills
 

@@ -19,6 +19,8 @@ public struct ApplicationUpdatePlan: Codable, Sendable {
     public let preferencesDomain: String
     public var stableChoice: ChannelConfigurationStore.StableChoice?
     public var relaunch = true
+    /// How many conversations a person agreed to lose sight of by switching back.
+    public var acceptedHiddenConversations: Int?
     public var manifestURL: URL { directory.appendingPathComponent("update.json") }
     public var agentURL: URL { directory.appendingPathComponent("MyTermUpdateAgent") }
 
@@ -121,12 +123,15 @@ public enum ApplicationUpdate {
         validateBundle: (URL, String, UpdateCheck.Channel) throws -> Void = validate,
         preflight: (ApplicationUpdatePlan) throws -> Void = preflightConfiguration,
         exchange: (URL, URL) throws -> Void = exchange,
+        checkSwitchBack: (ApplicationUpdatePlan) throws -> Void = checkSwitchBack,
         launch: (URL) throws -> Void = { try run("/usr/bin/open", ["-n", $0.path]) }
     ) throws {
         try validateSource(plan)
         try validateBundle(plan.staged, plan.version, plan.channel)
         try preflight(plan)
         let config = ChannelConfigurationStore(directory: plan.configurationDirectory, preferencesDomain: plan.preferencesDomain)
+        // Asked again here: terminals can have been split since the update was chosen.
+        try checkSwitchBack(plan)
         if plan.sourceChannel == .stable, plan.channel == .beta { try config.captureStable() }
         let originalPreferences = UserDefaults.standard.persistentDomain(forName: plan.preferencesDomain)
         try UpdateStartupTrial.begin(plan)
@@ -172,6 +177,15 @@ public enum ApplicationUpdate {
                 throw invalid("Update rollback could not finish. The previous app is preserved at \(location.path). \(error.localizedDescription)")
             }
             throw installationError
+        }
+    }
+
+    public static func checkSwitchBack(_ plan: ApplicationUpdatePlan) throws {
+        if let reason = ServerSwitchBack.refusal(
+            currentVersion: plan.sourceVersion, targetVersion: plan.version, target: plan.staged,
+            restoreDirectory: ServerSwitchBack.bundledRestoreDirectory(configurationDirectory: plan.configurationDirectory),
+            accepted: plan.acceptedHiddenConversations) {
+            throw invalid(reason)
         }
     }
 

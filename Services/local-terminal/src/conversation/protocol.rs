@@ -6,9 +6,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
-use super::events::{Image, Permissions, Summary};
+use super::events::{Image, Permissions};
 
 pub const VERSION: u32 = 1;
+/// What a host answers when it has done nothing with a request because its successor will. Released
+/// hosts say exactly this, and a newer one that passed the request on then asks again.
+pub const LEAVING: &str = "The server is restarting after an update. Try again shortly.";
 pub const MAX_PAYLOAD: usize = 65_536;
 /// A reply whose JSON is longer than this is sent as parts.
 pub const PART_THRESHOLD: usize = 60_000;
@@ -36,8 +39,12 @@ pub mod kind {
     pub const SET_PERMISSIONS: u8 = 40;
     pub const CATALOGUE: u8 = 41;
     pub const STEER: u8 = 42;
+    /// Takes conversations from the host of an earlier release now rather than once they are quiet.
+    pub const MOVE: u8 = 43;
     /// Only a frontend sends this, as its first frame, to say which client it is forwarding.
     pub const VOUCH: u8 = 64;
+    /// Only a newer host sends this, to be given a conversation that has nothing running.
+    pub const RELEASE: u8 = 65;
 
     pub const HELLO_OK: u8 = 0xA0;
     pub const OK: u8 = 0xA1;
@@ -133,6 +140,21 @@ pub struct Create {
 #[derive(Debug, Deserialize)]
 pub struct Target {
     pub conversation: String,
+}
+
+/// One conversation, or all of them.
+#[derive(Debug, Deserialize)]
+pub struct Move {
+    pub conversation: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Release {
+    pub conversation: String,
+    /// The host that is to have it, by its number in the shared log.
+    pub to: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,9 +272,10 @@ pub struct Folders {
     pub filter: Option<String>,
 }
 
+/// Summaries, some with what else this host knows about where they are.
 #[derive(Debug, Serialize)]
 pub struct ListResult {
-    pub conversations: Vec<Summary>,
+    pub conversations: Vec<Value>,
 }
 
 /// One frame: kind, big-endian length, payload.

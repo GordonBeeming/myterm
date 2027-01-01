@@ -38,6 +38,8 @@ public final class ConversationSession {
     public private(set) var connection: ConversationConnectionState = .connecting
     /// What can be used on this connection: what the server has, less what a relay route cannot carry.
     public private(set) var serverFeatures: Set<String> = []
+    /// What the server calls this client in its logs. Kept while disconnected, as the messages stay.
+    private var clientIDs: Set<String> = []
     public private(set) var conversations: [ConversationSummary] = []
     /// True when the last list left older conversations out.
     public private(set) var conversationsTruncated = false
@@ -292,6 +294,14 @@ public final class ConversationSession {
                           as: ConversationOptionsResult.self)
     }
 
+    /// Whether this device wrote it. A server reached over the account names every author, this one
+    /// included, and a person's own name over their own words says nothing.
+    public func isThisDevice(_ author: ConversationAuthor) -> Bool {
+        // Names are not unique: two phones can both be "iPhone". An older server gives nothing better.
+        if clientIDs.isEmpty { return author.name == client.name && author.kind == client.kind }
+        return clientIDs.contains(author.clientId)
+    }
+
     public func supports(_ feature: String) -> Bool {
         serverFeatures.contains(feature)
     }
@@ -456,6 +466,7 @@ public final class ConversationSession {
                     return
                 }
                 self.serverFeatures = self.usableFeatures(reply)
+                self.clientIDs = Set(reply.clientIds)
                 self.connection = .ready(agents: reply.agents)
                 for conversation in self.opened { self.synchronize(conversation) }
                 if self.watchingList { try await self.watchList(true) }
@@ -530,7 +541,7 @@ public final class ConversationSession {
         case .event:
             let push = try decoder.decode(ConversationEventPush.self, from: frame.payload)
             guard opened.contains(push.conversation) else { return }
-            timelines[push.conversation]?.apply(push.event, seq: push.seq)
+            timelines[push.conversation]?.apply(push.event, seq: push.seq, at: push.at)
             if timelines[push.conversation]?.needsCatchUp != nil { synchronize(push.conversation) }
         case .listUpdate:
             upsert(try decoder.decode(ConversationListUpdate.self, from: frame.payload).summary)

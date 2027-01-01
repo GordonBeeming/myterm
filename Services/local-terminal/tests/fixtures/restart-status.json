@@ -7,12 +7,15 @@
     {"session": "00112233-4455-6677-8899-aabbccddeeff", "activity": "working", "forSeconds": 240, "quietSeconds": 3, "resumable": true},
     {"session": "11112233-4455-6677-8899-aabbccddeeff", "activity": "awaitingInput", "forSeconds": 720, "quietSeconds": 700, "resumable": false}
   ],
-  "resumesTotal": 5,
+  "resumesTotal": 6,
   "resumes": [
     {"session": "22112233-4455-6677-8899-aabbccddeeff", "state": "waiting"},
     {"session": "33112233-4455-6677-8899-aabbccddeeff", "state": "resuming"},
     {"session": "44112233-4455-6677-8899-aabbccddeeff", "state": "waitingForNetwork"},
     {"session": "55112233-4455-6677-8899-aabbccddeeff", "state": "back"},
-    {"session": "66112233-4455-6677-8899-aabbccddeeff", "state": "failed", "reason": "folderMissing"}
-  ]
+    {"session": "66112233-4455-6677-8899-aabbccddeeff", "state": "failed", "reason": "folderMissing"},
+    {"session": "77112233-4455-6677-8899-aabbccddeeff", "state": "back", "notKept": ["permissionMode"]}
+  ],
+  "held": [],
+  "heldTotal": 0
 }

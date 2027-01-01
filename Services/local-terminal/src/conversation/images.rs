@@ -2,8 +2,10 @@
 
 use base64::Engine;
 use serde_json::{json, Value};
-use std::fs::File;
-use std::io::Read;
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::agent::Input;
@@ -41,16 +43,90 @@ pub fn check(images: &[Image]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The server's folder of images that clients sent. A file in it is opened without following
+/// links, so what was accepted cannot be turned into another file before it is read.
+pub(super) const UPLOADS: &str = "server-images";
+
+/// Whether this is, by its exact name, a plain file directly in the uploads folder.
+pub(super) fn is_upload(folder: &Path, path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    // Compared as text: paths that differ by ".." or a doubled slash are not the same name.
+    folder.file_name() == Some(OsStr::new(UPLOADS))
+        && folder.join(name).as_os_str() == path.as_os_str()
+        && open(path).is_some()
+}
+
+/// Opens a plain file, and checks what was opened rather than what the name said before.
+fn open(path: &Path) -> Option<File> {
+    let uploaded = path
+        .parent()
+        .is_some_and(|folder| folder.file_name() == Some(OsStr::new(UPLOADS)));
+    let mut options = OpenOptions::new();
+    // Never waits for the writer of a named pipe.
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    if uploaded {
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        if !path.parent()?.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+    }
+    let file = options.open(path).ok()?;
+    let found = file.metadata().ok()?;
+    // Another name for the same file would be a way out of the folder.
+    (found.is_file() && (!uploaded || found.nlink() == 1)).then_some(file)
+}
+
+/// Copies an image into the folder of images that clients sent, under a name like theirs, so that
+/// it is kept for as long as they are.
+pub(super) fn keep(image: &Image, folder: &Path) -> Result<Image, Failure> {
+    let failed = |error: std::io::Error| {
+        log_error!("Could not keep an image: {error}");
+        Failure::internal(format!("{} could not be kept.", image.name))
+    };
+    let Some((kind, bytes)) = read(image) else {
+        return Err(Failure::invalid(format!("{} could not be read.", image.name)));
+    };
+    let extension = match kind {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .map_err(failed)?;
+    let name = super::util::uuid().replace('-', "");
+    let path = folder.join(format!("{name}.{extension}"));
+    let text = path
+        .to_str()
+        .ok_or_else(|| failed(std::io::ErrorKind::InvalidFilename.into()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(failed)?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(failed)?;
+    Ok(Image {
+        name: image.name.clone(),
+        path: text.to_owned(),
+    })
+}
+
 /// The file and its type, unless it is not an image an agent takes.
 fn read(image: &Image) -> Option<(&'static str, Vec<u8>)> {
     let path = Path::new(&image.path);
-    // Asked before opening, which would wait for a writer on a named pipe.
-    if !path.is_absolute() || !path.metadata().ok()?.is_file() {
+    if !path.is_absolute() {
         return None;
     }
     let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
+    open(path)?
         .take(BYTES_LIMIT + 1)
         .read_to_end(&mut bytes)
         .ok()?;

@@ -25,7 +25,7 @@ struct TerminalUITestFixture: UIViewRepresentable {
 
 /// Touch fixture for UI tests: a terminal configured like the mirrored one, whose
 /// input loops back as visible text and whose link opens are recorded. Gestures
-/// can then be verified on a simulator without a paired Mac.
+/// can then be verified on a simulator without a server.
 struct TerminalTouchUITestFixture: View {
     @State private var model = TouchFixtureModel()
 
@@ -134,7 +134,6 @@ struct TerminalScreen: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.self) private var environment
     @State private var focusedRouteID: TerminalSurfaceID?
-    private var isNative: Bool { scene.terminalStates[route.id]?.usesNativeRelay == true }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -163,7 +162,7 @@ struct TerminalScreen: View {
                 }
                 .accessibilityIdentifier("toggle-terminal-keys")
                 .accessibilityValue(showTerminalKeys ? "Shown" : "Hidden")
-                if horizontalSizeClass == .regular, !isNative {
+                if horizontalSizeClass == .regular {
                     Menu("Terminal layout", systemImage: "rectangle.split.2x1") {
                         Menu("Primary terminal") {
                             ForEach(primaryTerminalChoices) { value in
@@ -179,36 +178,25 @@ struct TerminalScreen: View {
                         }
                     }
                 }
-                if !isNative {
-                    Button("Terminal actions", systemImage: "ellipsis.circle") {
-                        let selected = environment.usesVerticalToolbar ? focusedRoute : route
-                        scene.sheet = .terminalActions(scene.terminalStates[selected.id]?.route ?? selected)
-                    }
+                Button("Terminal actions", systemImage: "ellipsis.circle") {
+                    let selected = environment.usesVerticalToolbar ? focusedRoute : route
+                    scene.sheet = .terminalActions(scene.terminalStates[selected.id]?.route ?? selected)
                 }
             }
         }
-        // The relay ID arrives before authentication. Readiness must change the
-        // task identity too, or an early attach fails without another chance to run.
-        .task(id: "\(String(describing: horizontalSizeClass))|\(scene.terminalAttachmentConnectionID?.uuidString ?? "none")") {
-            scene.traceAttach("screen attach task", session: route.sessionID,
-                              "ready=\(scene.terminalAttachmentConnectionID != nil)")
-            guard scene.terminalAttachmentConnectionID != nil, !Task.isCancelled else { return }
+        .task(id: horizontalSizeClass) {
             if horizontalSizeClass != .regular, let secondary = scene.secondaryTerminal,
                secondary.id != route.id, scene.terminalStates[secondary.id] != nil {
                 // Release the hidden surface while keeping its route for the next unfold.
-                await scene.detach(secondary)
+                scene.detach(secondary)
             }
             for visibleRoute in scene.terminalScreenRoutes(route, includesSecondary: horizontalSizeClass == .regular) {
-                guard !Task.isCancelled else { return }
-                await scene.attach(visibleRoute)
+                scene.attach(visibleRoute)
             }
         }
         .onDisappear {
-            let secondary = scene.secondaryTerminal
-            let includesSecondary = horizontalSizeClass == .regular
-            Task {
-                await scene.terminalScreenDidDisappear(route, secondary: secondary, includesSecondary: includesSecondary)
-            }
+            scene.terminalScreenDidDisappear(route, secondary: scene.secondaryTerminal,
+                                             includesSecondary: horizontalSizeClass == .regular)
         }
     }
 
@@ -225,18 +213,11 @@ struct TerminalScreen: View {
     }
 
     private var otherTerminals: [TerminalRoute] {
-        guard let connectionID = scene.selectedConnectionID else { return [] }
-        return scene.projection?.workspaces.flatMap { workspace in
+        scene.projection?.workspaces.flatMap { workspace in
             workspace.groups.flatMap { group in
-                group.tabs.compactMap { tab in
-                    guard tab.kind == .terminal, let sessionID = tab.terminalSessionID?.rawValue,
-                          sessionID != route.sessionID else { return nil }
-                    return TerminalRoute(connectionID: connectionID, workspaceID: workspace.id.rawValue,
-                                         groupID: group.id.rawValue, tabID: tab.id.rawValue,
-                                         sessionID: sessionID, title: tab.title)
-                }
+                group.tabs.compactMap { scene.terminalRoute(for: $0, groupID: group.id, workspaceID: workspace.id) }
             }
-        } ?? []
+        }.filter { $0.id != route.id } ?? []
     }
 
     private var primaryTerminalChoices: [TerminalRoute] {
@@ -244,12 +225,12 @@ struct TerminalScreen: View {
     }
 
     private func setSecondary(_ value: TerminalRoute?) {
-        Task { await scene.setSecondaryTerminal(value) }
+        scene.setSecondaryTerminal(value)
     }
 
     private func selectPrimary(_ value: TerminalRoute) {
         let current = scene.terminalStates[route.id]?.route ?? route
-        Task { await scene.selectPrimaryTerminal(value, replacing: current) }
+        scene.selectPrimaryTerminal(value, replacing: current)
     }
 }
 
@@ -278,6 +259,26 @@ private struct ControlOnViewTrigger: Equatable {
     let isActive: Bool
 }
 
+/// A line above the terminal that waits to be read without taking anything from the person.
+private struct TerminalInputNotice: View {
+    let text: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
+            Text(text).frame(maxWidth: .infinity, alignment: .leading)
+            Button("Dismiss", systemImage: "xmark", action: dismiss)
+                .labelStyle(.iconOnly)
+        }
+        .font(.footnote)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.thinMaterial)
+        .accessibilityIdentifier("terminal-input-notice")
+    }
+}
+
 struct CompanionTerminalPane: View {
     let scene: SceneModel
     let route: TerminalRoute
@@ -295,13 +296,16 @@ struct CompanionTerminalPane: View {
 
     var body: some View {
         if let state = scene.terminalStates[route.id] {
-            let allowsAutomaticControl = takesControlAutomatically && !state.usesNativeRelay
+            let allowsAutomaticControl = takesControlAutomatically
             let currentRoute = state.route
             let palette = TerminalAppearancePalette.palette(matchesDeviceAppearance: matchesDeviceAppearance,
                                                             colorScheme: colorScheme)
             VStack(spacing: 0) {
                 if showsControlBar {
                     TerminalControlBar(scene: scene, state: state)
+                }
+                if let notice = state.inputNotice {
+                    TerminalInputNotice(text: notice) { state.inputNotice = nil }
                 }
                 RemoteTerminalView(state: state,
                                    requestsKeyboardFocus: requestsKeyboardFocus && scene.sheet == nil,
@@ -325,21 +329,30 @@ struct CompanionTerminalPane: View {
                         do { try await scene.pasteImage(data, route: currentRoute) }
                         catch { scene.errorMessage = error.localizedDescription }
                     }
-                } onResize: { columns, rows in
-                    Task { await scene.resize(columns: columns, rows: rows, route: currentRoute) }
                 } onNativeResize: { geometry in
-                    Task { await scene.resizeNative(geometry, route: currentRoute) }
+                    Task { await scene.resize(geometry, route: currentRoute) }
                 } onResync: { error in
-                    state.invalidateForCheckpoint()
                     scene.errorMessage = "The terminal view could not be restored: \(error.localizedDescription)"
-                    Task { await scene.refreshTerminal(currentRoute) }
+                    scene.restoreAgain(currentRoute)
                 } onCheckpointImported: { revision in
-                    Task { await scene.nativeRelayCheckpointImported(currentRoute, revision: revision) }
+                    Task { await scene.checkpointImported(currentRoute, revision: revision) }
+                } onOpenFile: { path in
+                    scene.openFileFromTerminal(path, route: currentRoute)
+                } onOpenServerPage: { url in
+                    Task { await scene.openFromTerminal(url, route: currentRoute) }
                 }
                 .id(currentRoute.id)
                 .padding(.horizontal, 8)
                 .padding(.top, 3)
                 .background(TerminalAppearancePalette.paneBackground(palette))
+                .modifier(FindBarAbove(state: state))
+                .background {
+                    if isFocusedPane {
+                        Button("Find in terminal") { state.isFinding = true }
+                            .keyboardShortcut("f", modifiers: .command)
+                            .hidden()
+                    }
+                }
                 .overlay(alignment: .bottomLeading) {
                     if state.showsHorizontalScrollHint && !state.isAwaitingCheckpoint {
                         Label("Scroll sideways", systemImage: "arrow.left.and.right")
@@ -393,33 +406,85 @@ struct CompanionTerminalPane: View {
                 }
             }
         } else {
-            ProgressView("Attaching terminal")
-                .task(id: route.id) {
-                    scene.traceAttach("placeholder shown", session: route.sessionID)
-                    // A restore normally lands well inside this, so a placeholder still up after it
-                    // is the stuck case. Capped at a minute so a stuck pane cannot fill the log.
-                    var waited = 0
-                    while !Task.isCancelled, waited < 60 {
-                        try? await Task.sleep(for: .seconds(5))
-                        guard !Task.isCancelled else { return }
-                        waited += 5
-                        scene.traceAttach("placeholder still shown", session: route.sessionID,
-                                          "waited=\(waited)s")
-                    }
-                }
+            if let problem = scene.serverProblem(route.serverID) {
+                ContentUnavailableView(problem, systemImage: "network.slash",
+                                       description: Text("This terminal resumes once the server is ready."))
+            } else {
+                ProgressView("Attaching terminal")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task(id: route.id) { scene.attach(route) }
+            }
         }
     }
 }
 
 /// Take control automatically: the quiet status a terminal shows while another device sizes it.
 /// It never moves the layout, and Take over is the same request as Take control.
+/// Gives the find bar its own row. Laid over the terminal it hides the first lines, and a match
+/// there can't be scrolled out from under it.
+private struct FindBarAbove: ViewModifier {
+    let state: TerminalSurfaceState
+
+    func body(content: Content) -> some View {
+        VStack(spacing: 0) {
+            if state.isFinding { TerminalFindBar(state: state) }
+            content
+        }
+    }
+}
+
+/// Searches the lines this terminal holds, through the terminal view's own search.
+private struct TerminalFindBar: View {
+    let state: TerminalSurfaceState
+    @State private var term = ""
+    @State private var found = true
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TextField("Find", text: $term)
+                .textFieldStyle(.roundedBorder)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($isFocused)
+                .onSubmit { search(backwards: true) }
+                .onChange(of: term) { search(backwards: true) }
+                .accessibilityIdentifier("terminal-find-field")
+            if !found {
+                Text("No matches").font(.caption).foregroundStyle(.secondary)
+            }
+            Button("Previous match", systemImage: "chevron.up") { search(backwards: true) }
+            Button("Next match", systemImage: "chevron.down") { search(backwards: false) }
+            Button("Close find", systemImage: "xmark") {
+                state.keyInput?.clearSearch()
+                state.isFinding = false
+            }
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.bordered)
+        .padding(8)
+        .background(.bar)
+        .onAppear { isFocused = true }
+    }
+
+    private func search(backwards: Bool) {
+        guard let view = state.keyInput, !term.isEmpty else {
+            state.keyInput?.clearSearch()
+            found = true
+            return
+        }
+        found = backwards ? view.findPrevious(term) : view.findNext(term)
+    }
+}
+
 struct SizedByAnotherDeviceStatus: View {
     let scene: SceneModel
     let state: TerminalSurfaceState
 
     var body: some View {
         if !state.ownsControl, state.controllerConnectionID != nil, !state.isAwaitingCheckpoint,
-           state.restoreFailure == nil, !scene.connectionPhase.isDown {
+           state.restoreFailure == nil, scene.serverProblem(state.route.serverID) == nil {
             HStack(spacing: 6) {
                 Text("Sized by another device")
                     .foregroundStyle(.secondary)
@@ -499,7 +564,7 @@ struct TerminalControlBar: View {
                             .tint(.primary)
                             .controlSize(.small)
                     } else if state.controllerConnectionID == nil {
-                        controlAction(state.usesNativeRelay ? "Take control" : "Request control", action: .acquire)
+                        controlAction("Take control", action: .acquire)
                     } else {
                         controlAction("Take control", action: .takeover)
                     }
@@ -519,7 +584,7 @@ struct TerminalControlBar: View {
                             request(.release)
                         }
                     } else if state.controllerConnectionID == nil {
-                        Button(state.usesNativeRelay ? "Take control" : "Request control", systemImage: "keyboard") { request(.acquire) }
+                        Button("Take control", systemImage: "keyboard") { request(.acquire) }
                     } else {
                         Button("Take control", systemImage: "keyboard") { request(.takeover) }
                     }
@@ -545,7 +610,7 @@ struct TerminalControlBar: View {
     }
 
     private func retry() {
-        Task { await scene.retryTerminal(state.route) }
+        scene.retryTerminal(state.route)
     }
 
     private func controlAction(_ title: String, action: ControlAction) -> some View {
@@ -560,37 +625,32 @@ struct TerminalControlBar: View {
             scene.sheet = .terminalComposer(state.route)
         }
         .accessibilityIdentifier("compose-terminal-text")
-        if !state.usesNativeRelay {
-            Button("Upload image", systemImage: "photo.badge.plus") {
-                scene.sheet = .terminalImageUpload(state.route)
-            }
-            .disabled(!state.ownsControl || state.isAwaitingCheckpoint || isStalled)
-            .accessibilityIdentifier("upload-terminal-image")
+        Button("Upload image", systemImage: "photo.badge.plus") {
+            scene.sheet = .terminalImageUpload(state.route)
         }
+        .disabled(!state.ownsControl || state.isAwaitingCheckpoint || isStalled)
+        .accessibilityIdentifier("upload-terminal-image")
     }
 
     /// True when nothing is going to arrive without something being retried, which is when the bar
     /// offers the retry rather than a spinner.
-    private var isStalled: Bool { scene.connectionPhase.isDown || state.restoreFailure != nil }
+    private var isStalled: Bool { serverProblem != nil || state.restoreFailure != nil }
+
+    private var serverProblem: String? { scene.serverProblem(state.route.serverID) }
+
+    /// Names the tab, so a test can tell which session the pane shows and read its state.
+    private var statusIdentifier: String { "terminal-status-\(state.route.tabID)" }
 
     /// The connection is consulted ahead of `isAwaitingCheckpoint`, because that flag stays set when
     /// a restore never lands. Reporting it as progress is what made a dropped connection look like a
     /// terminal that was still busy restoring.
-    /// Names the tab, so a test can tell which session the pane shows and read its state.
-    private var statusIdentifier: String { "terminal-status-\(state.route.tabID)" }
-
     private var status: String {
-        if state.usesNativeRelay {
-            if let failure = state.restoreFailure { return "Paused. \(failure)" }
-            if scene.connectionPhase.isDown { return "Paused. Disconnected from the MyTerm server." }
-            if state.isAwaitingCheckpoint, state.checkpoint != nil { return "Paused. Restoring terminal…" }
-        }
-        if scene.connectionPhase.isDown { return "Disconnected from the Mac" }
-        if let failure = state.restoreFailure { return failure }
+        if let serverProblem { return "Paused. \(serverProblem)." }
+        if let failure = state.restoreFailure { return "Paused. \(failure)" }
         if state.isAwaitingCheckpoint { return "Restoring terminal…" }
         if state.isControlRequestPending { return "Requesting control…" }
         if state.ownsControl { return "You have control" }
-        if state.controllerConnectionID != nil { return "View only — another device has control" }
+        if state.controllerConnectionID != nil, !state.holdsLease { return "View only — another device has control" }
         return "View only"
     }
 }
@@ -632,10 +692,11 @@ struct RemoteTerminalView: UIViewRepresentable {
     var onFollowUpInput: ((Data) -> Void)?
     let onInput: (Data) -> Void
     let onPasteImage: (Data) -> Void
-    let onResize: (Int, Int) -> Void
     var onNativeResize: ((NativeTerminalResize) -> Void)?
     let onResync: (Error) -> Void
     var onCheckpointImported: ((Int) -> Void)?
+    var onOpenFile: ((String) -> Void)?
+    var onOpenServerPage: ((URL) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -707,14 +768,13 @@ struct RemoteTerminalView: UIViewRepresentable {
         }
         let acceptsControl = state.ownsControl && !state.isAwaitingCheckpoint
         // With Take control automatically on, a view-only terminal takes keys too. The coordinator
-        // passes on only typed keys, and the scene holds them until the Mac grants control.
+        // passes on only typed keys, and the scene holds them until the server grants control.
         let acceptsKeys = acceptsControl || (takesControlAutomatically && !state.isAwaitingCheckpoint)
         let gainedControl = !context.coordinator.hadControl && acceptsControl
         let gainedKeys = !view.acceptsUserInput && acceptsKeys
         context.coordinator.hadControl = acceptsControl
         let gainedFocus = requestsKeyboardFocus && !context.coordinator.requestedFocus
         context.coordinator.requestedFocus = requestsKeyboardFocus
-        view.automaticallyResizesTerminal = acceptsControl && !state.usesNativeRelay
         let fontSize = context.coordinator.displayFontSize(for: view)
         let changedFont = view.font.pointSize != fontSize
         if changedFont {
@@ -725,34 +785,21 @@ struct RemoteTerminalView: UIViewRepresentable {
         // A view-only pane cannot reach the application, so its pans scroll the
         // local scrollback instead of being reported as wheel movement.
         view.allowMouseReporting = acceptsControl
-        if !state.usesNativeRelay, context.coordinator.gridRevision != state.gridRevision {
-            context.coordinator.gridRevision = state.gridRevision
-            context.coordinator.lastAppliedAuthoritativeSize = (
-                state.authoritativeColumns, state.authoritativeRows
-            )
-            let dimensions = view.getTerminal().getDims()
-            if dimensions.cols != state.authoritativeColumns
-                || dimensions.rows != state.authoritativeRows {
-                view.resize(cols: state.authoritativeColumns, rows: state.authoritativeRows)
-            }
-        }
         if context.coordinator.checkpointRevision != state.checkpointRevision,
-           let checkpoint = state.checkpoint {
+           state.checkpoint != nil {
             do {
                 let viewport = context.coordinator.checkpointRevision < 0
                     ? state.viewport ?? view.captureViewport() : view.captureViewport()
-                try view.getTerminal().importCheckpoint(checkpoint)
+                try state.restoreScreen(into: view)
                 context.coordinator.applyAppearance(to: view, importedCheckpoint: true)
                 view.restoreViewport(viewport)
                 context.coordinator.checkpointRevision = state.checkpointRevision
                 context.coordinator.outputIndex = 0
                 feedPendingOutput(into: view, coordinator: context.coordinator)
-                try view.invalidateAfterCheckpointImport()
                 onCheckpointImported?(state.checkpointRevision)
             } catch {
                 view.acceptsUserInput = false
                 context.coordinator.hadControl = false
-                view.automaticallyResizesTerminal = false
                 if context.coordinator.failedCheckpointRevision != state.checkpointRevision {
                     context.coordinator.failedCheckpointRevision = state.checkpointRevision
                     let onResync = onResync
@@ -773,15 +820,11 @@ struct RemoteTerminalView: UIViewRepresentable {
         context.coordinator.followOutputRevision = state.followOutputRevision
         context.coordinator.synchronizeViewport(from: view)
         view.acceptsUserInput = acceptsKeys
-        if state.usesNativeRelay {
-            if !acceptsControl {
-                context.coordinator.pendingResize?.cancel()
-                context.coordinator.lastRequestedNativeSize = nil
-            } else if gainedControl || gainedFocus || changedFont {
-                context.coordinator.requestNativeResize(from: view)
-            }
-        } else if gainedControl {
-            view.resizeToFit()
+        if !acceptsControl {
+            context.coordinator.pendingResize?.cancel()
+            context.coordinator.lastRequestedNativeSize = nil
+        } else if gainedControl || gainedFocus || changedFont {
+            context.coordinator.requestNativeResize(from: view)
         }
         if requestsKeyboardFocus && (gainedControl || gainedKeys || gainedFocus) {
             let coordinator = context.coordinator
@@ -859,10 +902,8 @@ struct RemoteTerminalView: UIViewRepresentable {
         var checkpointRevision = -1
         var compactionPending = false
         var outputIndex = 0
-        var gridRevision = -1
-        var lastAppliedAuthoritativeSize: (Int, Int)?
         var lastRequestedNativeSize: NativeTerminalResize?
-        /// Coalesces viewport changes so only a size the view settles on reaches the Mac.
+        /// Coalesces viewport changes so only a size the view settles on reaches the server.
         var pendingResize: Task<Void, Never>?
         var failedCheckpointRevision = -1
         var followOutputRevision: Int?
@@ -915,13 +956,13 @@ struct RemoteTerminalView: UIViewRepresentable {
             let detail = "boundsW=\(view.bounds.width) contentW=\(view.contentSize.width)"
                 + " offsetX=\(view.contentOffset.x) cols=\(dims.cols) cellW=\(dims.cols > 0 ? view.contentSize.width / CGFloat(dims.cols) : 0)"
                 + " font=\(view.font.pointSize) owns=\(state.ownsControl) fit=\(parent.fitsToScreen)"
-                + " awaiting=\(state.isAwaitingCheckpoint) native=\(state.usesNativeRelay) inWindow=\(view.window != nil)"
+                + " awaiting=\(state.isAwaitingCheckpoint) inWindow=\(view.window != nil)"
             Task { await DiagnosticsLog.shared.record(category: "display", message, detail: detail) }
         }
 
         /// Recolors the terminal's default text and background for the device appearance.
         ///
-        /// A checkpoint carries the Mac's colors, which are its theme's defaults, so the palette
+        /// A checkpoint carries the server's colors, which are its theme's defaults, so the palette
         /// replaces them after `importedCheckpoint`. A color a program sets later with OSC 10 or 11
         /// stays until the next checkpoint, and the palette still recolors the other one. A
         /// terminal reset puts SwiftTerm's own defaults back, which are not a program's choice, so
@@ -1000,13 +1041,13 @@ struct RemoteTerminalView: UIViewRepresentable {
         }
 
         @MainActor func requestNativeResize(from view: TerminalView) {
-            guard parent.state.usesNativeRelay, parent.state.ownsControl, !parent.state.isAwaitingCheckpoint,
+            guard parent.state.ownsControl, !parent.state.isAwaitingCheckpoint,
                   parent.requestsKeyboardFocus, !isDismantled else { return }
             pendingResize?.cancel()
             pendingResize = Task { @MainActor [weak self, weak view] in
                 try? await Task.sleep(for: .milliseconds(400))
                 guard let self, let view, !Task.isCancelled, !self.isDismantled,
-                      self.parent.state.usesNativeRelay, self.parent.state.ownsControl,
+                      self.parent.state.ownsControl,
                       !self.parent.state.isAwaitingCheckpoint, self.parent.requestsKeyboardFocus,
                       let geometry = NativeTerminalResize(fitting: view),
                       geometry != self.lastRequestedNativeSize else { return }
@@ -1015,30 +1056,8 @@ struct RemoteTerminalView: UIViewRepresentable {
             }
         }
 
-        nonisolated func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-            guard newCols > 0, newRows > 0 else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // A sheet takes the keyboard away and hands it back, and each step reports a new
-                // size. Only the size the view comes to rest on is worth resizing the Mac's pty
-                // for: every resize makes a full-screen program repaint, and that burst is what
-                // overruns the buffer and suspends input.
-                self.pendingResize?.cancel()
-                self.pendingResize = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(400))
-                    guard let self, !Task.isCancelled, !self.isDismantled,
-                          self.parent.state.ownsControl,
-                          // A presented sheet takes the keyboard, which changes this view's size
-                          // for as long as it stays open. That is the app's layout, not the
-                          // terminal's, so it must not move the Mac's pty. The size is reported
-                          // again when the sheet closes and the view settles back.
-                          self.parent.requestsKeyboardFocus,
-                          self.lastAppliedAuthoritativeSize?.0 != newCols
-                            || self.lastAppliedAuthoritativeSize?.1 != newRows else { return }
-                    self.parent.onResize(newCols, newRows)
-                }
-            }
-        }
+        // The grid comes from the server. This device asks for a size through `requestNativeResize`.
+        nonisolated func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
 
         nonisolated func setTerminalTitle(source: TerminalView, title: String) {}
         nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
@@ -1070,8 +1089,15 @@ struct RemoteTerminalView: UIViewRepresentable {
             }
         }
         nonisolated func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+            if let path = TerminalLinks.serverPath(link) {
+                Task { @MainActor [weak self] in self?.parent.onOpenFile?(path) }
+                return
+            }
             guard let url = TerminalLinks.openableURL(link) else { return }
-            Task { @MainActor in UIApplication.shared.open(url) }
+            Task { @MainActor [weak self] in
+                if await TerminalLinks.isOnServer(url) { self?.parent.onOpenServerPage?(url) }
+                else { await UIApplication.shared.open(url) }
+            }
         }
         nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
     }
@@ -1097,6 +1123,25 @@ enum TerminalLinks {
         guard let url = URL(string: link), let scheme = url.scheme?.lowercased(),
               ["http", "https", "mailto"].contains(scheme) else { return nil }
         return url
+    }
+
+    /// Whether only the terminal's server can reach the page, so this device must not open it itself.
+    /// Whether the terminal's server has to load this page: its own addresses, and names that this
+    /// device cannot find or that lead to a private network.
+    static func isOnServer(_ url: URL, resolve: RemoteNameResolver = RemoteNames.system) async -> Bool {
+        guard let host = url.host(percentEncoded: false) else { return false }
+        return await RemoteLoopback.placement(of: host, resolve: resolve) == .server
+    }
+
+    /// The file on the terminal's server that a link names, or nil when it names none. Anything
+    /// without a scheme is a path there.
+    static func serverPath(_ link: String) -> String? {
+        let value = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        if value.hasPrefix("/") { return value }
+        guard let scheme = URLComponents(string: value)?.scheme else { return value }
+        guard scheme.lowercased() == "file", let url = URL(string: value), !url.path.isEmpty else { return nil }
+        return url.path
     }
 }
 
@@ -1198,9 +1243,10 @@ struct TerminalActionsView: View {
     let route: TerminalRoute
     @Environment(\.dismiss) private var dismiss
     @State private var title: String
-    @State private var isSendingImage = false
-    @State private var closeConfirmation: CloseConfirmationPrompt?
+    @State private var running: [String]?
     @State private var tabIndex = 0
+    @State private var isSendingImage = false
+    @State private var newSplit: NewTabRequest?
 
     init(scene: SceneModel, route: TerminalRoute) {
         self.scene = scene
@@ -1222,7 +1268,7 @@ struct TerminalActionsView: View {
                                 Task { await scene.requestControl(.release, route: surface.route) }
                             }
                         } else if surface.controllerConnectionID == nil {
-                            Button("Request control") {
+                            Button("Take control") {
                                 Task { await scene.requestControl(.acquire, route: surface.route) }
                             }
                         } else {
@@ -1239,23 +1285,70 @@ struct TerminalActionsView: View {
                     }
                 }
                 Section("Tab") {
+                    if let note = scene.account?.agentResumeNote(forTab: route.tabID) {
+                        Text(note)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("agent-resume-note")
+                    }
                     TextField("Title", text: $title)
-                    Button("Rename") { Task { await rename() } }
-                    Stepper("Position \(tabIndex + 1)", value: $tabIndex, in: 0...255)
-                    Button("Move to position") { Task { await reorder() } }
+                    Button("Rename") {
+                        let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let tabID = route.tabID
+                        Task { await edit { try $0.updateTab(tabID) { $0.customTitle = value } } }
+                    }
+                    .disabled(!RenameRule.accepts(title))
+                    Stepper("Position \(tabIndex + 1)", value: $tabIndex, in: 0...max(0, ownTabs.count - 1))
+                        // Starting anywhere else would move the tab when the button is pressed unchanged.
+                        .onAppear { tabIndex = ownTabs.firstIndex { $0.id.rawValue == route.tabID } ?? 0 }
+                    Button("Move to position") {
+                        let tabID = route.tabID
+                        let index = tabIndex
+                        Task { await edit { try $0.reorderTab(tabID, to: index) } }
+                    }
                     Menu("Move to group") {
                         ForEach(Array(destinationGroups.enumerated()), id: \.element.id) { index, group in
-                            Button("Group \(index + 1)") { Task { await move(to: group) } }
+                            Button("Group \(index + 1)") {
+                                let tabID = route.tabID
+                                let groupID = group.id.rawValue
+                                Task { await edit { try $0.moveTab(tabID, toGroup: groupID) } }
+                            }
                         }
                     }
                     Menu("Split tab") {
                         ForEach([PaneEdge.left, .right, .top, .bottom], id: \.self) { edge in
-                            Button(String(describing: edge).capitalized) { Task { await split(edge) } }
+                            Button(String(describing: edge).capitalized) {
+                                let tabID = route.tabID
+                                let groupID = route.groupID
+                                let newGroup = UUID().uuidString
+                                let split = UUID().uuidString
+                                Task {
+                                    await edit {
+                                        try $0.splitTab(tabID, beside: groupID, edge: edge,
+                                                        newGroupID: newGroup, splitID: split)
+                                    }
+                                }
+                            }
                         }
                     }
-                    Button("Close tab", role: .destructive) { Task { await close() } }
+                    Menu("New split") {
+                        ForEach([PaneEdge.left, .right, .top, .bottom], id: \.self) { edge in
+                            Button(String(describing: edge).capitalized) {
+                                newSplit = NewTabRequest(
+                                    kind: .terminal, groupID: TabGroupID(rawValue: route.groupID),
+                                    workspaceID: WorkspaceID(rawValue: route.workspaceID), splitEdge: edge)
+                            }
+                        }
+                    }
+                    Button("Close tab", role: .destructive) { Task { await close(confirmed: false) } }
                 }
                 if let surface {
+                    Section {
+                        Button("Find in terminal", systemImage: "magnifyingglass") {
+                            surface.isFinding = true
+                            dismiss()
+                        }
+                    }
                     Section("Text size") {
                         Stepper("Text size: \(Int(surface.fontSize))", onIncrement: {
                             surface.fontSize = min(28, surface.fontSize + 1)
@@ -1272,31 +1365,28 @@ struct TerminalActionsView: View {
             .navigationTitle("Terminal actions")
             .toolbar { Button("Done") { dismiss() }.disabled(isSendingImage) }
             .interactiveDismissDisabled(isSendingImage)
-            .alert("Close active terminal?", isPresented: Binding(
-                get: { closeConfirmation != nil }, set: { if !$0 { closeConfirmation = nil } }
-            ), presenting: closeConfirmation) { prompt in
-                Button("Close anyway", role: .destructive) {
-                    Task { await close(confirmationToken: prompt.token) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { prompt in
-                Text("These processes are still running: \(prompt.processNames.joined(separator: ", ")).")
+            .serverChooser($newSplit, account: scene.account) { request, serverID in
+                Task { await create(request, on: serverID) }
+            }
+            .closeConfirmation($running, title: "Close active terminal?") {
+                Task { await close(confirmed: true) }
             }
         }
     }
 
     private var surface: TerminalSurfaceState? { scene.terminalStates[route.id] }
 
-    private func metadata() -> MessageMetadata {
-        MessageMetadata(hostID: route.hostID, sessionID: route.sessionID,
-                        workspaceID: route.workspaceID, groupID: route.groupID, tabID: route.tabID)
+    private func create(_ request: NewTabRequest, on serverID: String) async {
+        do {
+            _ = try await scene.createTab(request.kind, in: request.groupID, of: request.workspaceID,
+                                          on: serverID, splitting: request.splitEdge)
+            dismiss()
+        } catch { scene.errorMessage = error.localizedDescription }
     }
 
-    private func rename() async {
-        do {
-            _ = try await scene.command(.tabRename, metadata: metadata(),
-                                        payload: try JSONEncoder().encode(RemoteRenamePayload(title: title)))
-        } catch { scene.errorMessage = error.localizedDescription }
+    private var ownTabs: [RemoteTabProjection] {
+        scene.projection?.workspaces.first(where: { $0.id.rawValue == route.workspaceID })?
+            .groups.first(where: { $0.id.rawValue == route.groupID })?.tabs ?? []
     }
 
     private var destinationGroups: [RemoteTabGroupProjection] {
@@ -1304,49 +1394,21 @@ struct TerminalActionsView: View {
             .groups.filter { $0.id.rawValue != route.groupID } ?? []
     }
 
-    private func reorder() async {
+    private func edit(_ change: @escaping @Sendable (inout AccountLayout) throws -> Void) async {
         do {
-            _ = try await scene.command(.tabReorder, metadata: metadata(),
-                                        payload: try JSONEncoder().encode(RemoteTabIndexPayload(index: tabIndex)))
+            guard let account = scene.account else { throw AccountModelError.notConnected }
+            try await account.edit(change)
         } catch { scene.errorMessage = error.localizedDescription }
     }
 
-    private func move(to group: RemoteTabGroupProjection) async {
+    private func close(confirmed: Bool) async {
         do {
-            _ = try await scene.command(.tabMove, metadata: metadata(),
-                                        payload: try JSONEncoder().encode(RemoteTabMovePayload(
-                                            destinationGroupID: group.id
-                                        )))
+            switch try await scene.closeTab(TabID(rawValue: route.tabID), confirmed: confirmed) {
+            case .closed: dismiss()
+            case let .needsConfirmation(names): running = names
+            }
         } catch { scene.errorMessage = error.localizedDescription }
     }
-
-    private func split(_ edge: PaneEdge) async {
-        do {
-            _ = try await scene.command(.tabSplit, metadata: metadata(), payload: try JSONEncoder().encode(
-                RemoteTabSplitPayload(targetGroupID: TabGroupID(rawValue: route.groupID), edge: edge)
-            ))
-        } catch { scene.errorMessage = error.localizedDescription }
-    }
-
-    private func close(confirmationToken: String? = nil) async {
-        do {
-            _ = try await scene.command(.tabClose, metadata: metadata(),
-                                        payload: try JSONEncoder().encode(RemoteClosePayload(
-                                            confirmedActiveProcesses: confirmationToken != nil,
-                                            confirmationToken: confirmationToken
-                                        )))
-            closeConfirmation = nil
-            dismiss()
-        } catch let failure as RemoteCommandFailure where failure.code == "confirmation_required" {
-            do {
-                let value = try JSONDecoder().decode(RemoteCloseConfirmation.self,
-                                                     from: failure.result ?? Data())
-                closeConfirmation = CloseConfirmationPrompt(processNames: value.processNames,
-                                                            token: value.confirmationToken)
-            } catch { scene.errorMessage = error.localizedDescription }
-        } catch { scene.errorMessage = error.localizedDescription }
-    }
-
 }
 
 @MainActor
@@ -1509,7 +1571,6 @@ private struct TerminalImageUploadControls: View {
     let route: TerminalRoute
     @Binding var isUploading: Bool
     @State private var imageItem: PhotosPickerItem?
-    @State private var imageProgress = 0.0
     @State private var isCancelling = false
     @State private var imageTask: Task<Void, Never>?
     @State private var errorMessage: String?
@@ -1517,12 +1578,9 @@ private struct TerminalImageUploadControls: View {
 
     private var surface: TerminalSurfaceState? { scene.terminalStates[route.id] }
     private var isOnline: Bool {
-        scene.selectedConnectionID == route.connectionID && scene.connectionPhase == .online
-            && surface?.isAwaitingCheckpoint == false
+        scene.serverProblem(route.serverID) == nil && surface?.isAwaitingCheckpoint == false
     }
-    private var canPaste: Bool {
-        isOnline && surface?.ownsControl == true && surface?.leaseID != nil && surface?.generation != nil
-    }
+    private var canPaste: Bool { isOnline && surface?.ownsControl == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1534,7 +1592,7 @@ private struct TerminalImageUploadControls: View {
             if !isOnline {
                 Text("Reconnect to this terminal before uploading an image.").foregroundStyle(.secondary)
             } else if surface?.ownsControl != true, let surface {
-                Button(surface.controllerConnectionID == nil ? "Request control" : "Take control") {
+                Button("Take control") {
                     Task { await scene.requestControl(surface.controllerConnectionID == nil ? .acquire : .takeover,
                                                       route: surface.route) }
                 }
@@ -1542,7 +1600,7 @@ private struct TerminalImageUploadControls: View {
                 Text("Terminal control is required to paste the image.").font(.footnote)
             }
             if isUploading {
-                ProgressView(isCancelling ? "Cancelling upload…" : "Uploading image…", value: imageProgress)
+                ProgressView(isCancelling ? "Cancelling upload…" : "Uploading image…")
                 Button("Cancel upload", role: .destructive) {
                     isCancelling = true
                     imageTask?.cancel()
@@ -1554,7 +1612,7 @@ private struct TerminalImageUploadControls: View {
                 Text(controlError).foregroundStyle(.red)
             }
             if let status { Text(status).foregroundStyle(.secondary) }
-            Text("Images are pasted into the terminal on your Mac. Large photos are resized and HEIC photos are converted automatically. No Return is sent.")
+            Text("Images are copied to the terminal's server and their path is typed into the terminal. Large photos are resized and HEIC photos are converted automatically. No Return is sent.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .onChange(of: imageItem) { _, item in
@@ -1564,7 +1622,6 @@ private struct TerminalImageUploadControls: View {
             isUploading = true
             errorMessage = nil
             status = nil
-            imageProgress = 0
             imageTask = Task { @MainActor in
                 defer { isUploading = false; isCancelling = false; imageItem = nil; imageTask = nil }
                 do {
@@ -1575,11 +1632,11 @@ private struct TerminalImageUploadControls: View {
                                       userInfo: [NSLocalizedDescriptionKey: "The selected photo could not be loaded. Choose another image."])
                     }
                     try Task.checkCancellation()
-                    try await scene.pasteImage(data, route: route) { imageProgress = $0 }
-                    status = "Image pasted on Mac. Check the terminal to confirm the agent accepted it."
+                    try await scene.pasteImage(data, route: route)
+                    status = "Image path typed into the terminal. Check the terminal to confirm the agent accepted it."
                 } catch {
                     if error is CancellationError || Task.isCancelled {
-                        status = "Upload cancelled. Check the terminal before trying again; a completed paste cannot be undone."
+                        status = "Upload cancelled. Check the terminal before trying again; text already typed cannot be undone."
                     } else { errorMessage = error.localizedDescription }
                 }
             }

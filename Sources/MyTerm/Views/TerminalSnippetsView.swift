@@ -89,7 +89,6 @@ struct TerminalSnippetsView: View {
                                     .contextMenu {
                                         Button("Delete", role: .destructive) {
                                             store.remove(snippet.id)
-                                            model.companionHost.workspaceDidChange()
                                         }
                                     }
                                 }
@@ -118,8 +117,7 @@ struct TerminalSnippetsView: View {
                     HStack {
                         Button("Save entry") {
                             if store.save(editing) {
-                                model.companionHost.workspaceDidChange()
-                                message = "Saved on this Mac and shared with connected companions."
+                                message = "Saved."
                             } else { message = "Could not save: the catalog or entry is too large." }
                         }.disabled(!canSave)
                         Spacer()
@@ -129,7 +127,7 @@ struct TerminalSnippetsView: View {
                     }
                 }
             }
-            Text("Stored on this Mac and shared with its paired companions. Review the text and destination before inserting. No Return is added. Multiline insertion requires bracketed paste.")
+            Text("Shared with the other devices on your account. Review the text and destination before inserting. No Return is added. Multiline insertion requires bracketed paste.")
                 .font(.caption).foregroundStyle(.secondary)
             if let message { Text(message).font(.callout).accessibilityIdentifier("snippet-outcome") }
         }

@@ -1,3 +1,6 @@
+mod history;
+pub use history::{from_text, History, Missing};
+
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 use wezterm_term::color::ColorPalette;

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use super::events::Author;
 use super::fanout::Outbox;
 use super::folders;
+use super::forward::Legs;
 use super::host::{Change, Command, Host, Reply};
 use super::protocol::{self, kind, ErrorCode, Failure};
 use super::store::Request;
@@ -22,16 +23,20 @@ use super::util::lock;
 
 /// What this server does beyond the first protocol. A client sends a new kind of request only
 /// when it is named here: an older server may close the stream on one it does not know.
-const FEATURES: [&str; 5] = [
+const FEATURES: [&str; 7] = [
     "catalogue",
     "images",
+    "move",
     "promptGroups",
     "steer",
     "stopBackground",
+    "uploadedImages",
 ];
 const MAX_CONNECTIONS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const NAME_LIMIT: usize = 200;
+/// How often a host looks whether a newer one has started.
+const SUCCESSOR_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Who is on the other end of an accepted socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +47,8 @@ enum PeerKind {
     Frontend,
 }
 
-/// The client a frontend says it is forwarding.
-#[derive(serde::Deserialize)]
+/// The client a frontend, or a newer host, says it is forwarding.
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Vouched {
     #[serde(default)]
@@ -51,12 +56,23 @@ struct Vouched {
     client_id: String,
     name: Option<String>,
     kind: Option<String>,
+    /// A newer host, which passes on its clients' requests and its own.
+    #[serde(default)]
+    router: bool,
+    /// That host has the client's word for paths on this computer.
+    #[serde(default)]
+    local: bool,
 }
 
 fn vouched_client(payload: &[u8]) -> Option<Vouched> {
     let vouched: Vouched = serde_json::from_slice(payload).ok()?;
     let id = &vouched.client_id;
-    (id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(vouched)
+    let authenticated = id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    // A newer host also speaks for programs on this computer, which it named itself.
+    let named = vouched.router
+        && (1..=100).contains(&id.len())
+        && id.bytes().all(|byte| byte.is_ascii_graphic());
+    (authenticated || named).then_some(vouched)
 }
 
 /// Serves `listener` until `stopping` is true or nothing needs the host, then stops every agent. A peer that is not this
@@ -70,7 +86,24 @@ pub fn serve(
     listener.set_nonblocking(true)?;
     let open = Arc::new(AtomicUsize::new(0));
     let mut checked = Instant::now();
+    let mut looked = Instant::now();
     while !stopping() {
+        if looked.elapsed() >= SUCCESSOR_INTERVAL.min(host.config.retire_interval) {
+            looked = Instant::now();
+            // The updater went back, and what is created from now on has to be where that release
+            // finds it.
+            if host.was_gone_back_from() && host.leave_for_new_build() {
+                host.make_way_for_older();
+                break;
+            }
+            if host.is_superseded() {
+                // They come back to the newer host, which answers on the usual socket by now.
+                lock(&host.core).hub.close_clients();
+                if host.has_handed_over() {
+                    break;
+                }
+            }
+        }
         if checked.elapsed() >= host.config.retire_interval {
             checked = Instant::now();
             if open.load(Ordering::Relaxed) == 0 && host.may_retire() {
@@ -157,17 +190,19 @@ fn start(
                 vouched: None,
                 client: None,
                 background: Arc::default(),
+                legs: Arc::default(),
             };
             if let Err(error) = connection.read(stream) {
                 log_error!("Closed a conversation client: {error}");
             }
-            lock(&connection.host.core).hub.leave(connection.id);
+            connection.legs.close();
+            lock(&connection.host.core).forget_client(connection.id);
         })?;
     Ok(())
 }
 
 /// The identity of a request: who sent it, under what id, asking exactly what.
-fn accepted(author: &Author, frame: u8, id: &str, body: &Value) -> Request {
+pub(super) fn accepted(author: &Author, frame: u8, id: &str, body: &Value) -> Request {
     let mut asked = body.clone();
     if let Some(fields) = asked.as_object_mut() {
         fields.remove("id");
@@ -198,15 +233,17 @@ impl Drop for Owed {
     }
 }
 
-struct Connection {
-    host: Arc<Host>,
-    outbox: Arc<Outbox>,
+#[derive(Clone)]
+pub(super) struct Connection {
+    pub(super) host: Arc<Host>,
+    pub(super) outbox: Arc<Outbox>,
     peer: PeerKind,
-    id: u64,
+    pub(super) id: u64,
     vouched: Option<Vouched>,
-    client: Option<Author>,
+    pub(super) client: Option<Author>,
     /// Requests of this client still being worked on.
     background: Arc<AtomicUsize>,
+    pub(super) legs: Arc<Legs>,
 }
 
 /// One open connection's place in the count, and its writer's reason to keep going.
@@ -265,6 +302,9 @@ impl Connection {
                     .flatten()
                     .ok_or_else(|| refused("The frontend did not say which client it forwards"))?;
                 self.outbox.reply(&vouched.id, Ok(json!({})));
+                if vouched.router {
+                    lock(&self.host.core).hub.mark_host(self.id);
+                }
                 self.vouched = Some(vouched);
                 continue;
             }
@@ -278,14 +318,18 @@ impl Connection {
                 self.refuse("", Failure::invalid("The request has no id."));
                 continue;
             };
-            if let Err(failure) = self.handle(frame, &request, value) {
+            let result = match frame {
+                kind::HELLO => self.hello(&request, value),
+                _ => self.dispatch(frame, &request, value),
+            };
+            if let Err(failure) = result {
                 self.refuse(&request, failure);
             }
         }
         Ok(())
     }
 
-    fn refuse(&self, request: &str, failure: Failure) {
+    pub(super) fn refuse(&self, request: &str, failure: Failure) {
         match protocol::encode(kind::ERROR, &failure.body(request)) {
             Ok(frames) => self.outbox.push(frames),
             Err(failure) => log_error!("Could not refuse a request: {}", failure.message),
@@ -310,6 +354,15 @@ impl Connection {
         request: &str,
         work: impl FnOnce(&Arc<Host>) -> Result<Value, Failure> + Send + 'static,
     ) -> Result<(), Failure> {
+        self.in_background_unless_passed(request, |host| work(host).map(Some))
+    }
+
+    /// As `in_background`, for work that gives nothing when another host answers instead.
+    pub(super) fn in_background_unless_passed(
+        &self,
+        request: &str,
+        work: impl FnOnce(&Arc<Host>) -> Result<Option<Value>, Failure> + Send + 'static,
+    ) -> Result<(), Failure> {
         let busy = || {
             Failure::new(
                 ErrorCode::Busy,
@@ -329,7 +382,9 @@ impl Connection {
                 let result = work(&host);
                 // Given back before the reply, so a client can send its next one at once.
                 drop((mine, everyone));
-                reply(result);
+                if let Some(result) = result.transpose() {
+                    reply(result);
+                }
             })
             .map(|_| ())
             .map_err(|_| busy())
@@ -361,31 +416,63 @@ impl Connection {
                 let digest = Sha256::digest(format!("{client_kind}\0{name}").as_bytes());
                 format!("local-{}", hex::encode(&digest[..8]))
             });
+        // Everything this client is called in a log, so that it can tell its own messages from those
+        // of another device with the same name. An older host may hold the second form.
+        let known_as = [
+            client_id.clone(),
+            super::store::forwarded_client(&client_id),
+        ];
         self.client = Some(Author {
             client_id,
             name,
             kind: client_kind,
             account: None,
         });
-        let reply = json!({
+        let mut reply = json!({
             "id": request,
             "protocol": protocol::VERSION,
             "agents": self.host.agents(),
             "features": FEATURES,
+            "clientIds": known_as,
         });
+        if self.is_router() {
+            reply["host"] = lock(&self.host.core).store.host().into();
+        }
         self.outbox.push(protocol::encode(kind::HELLO_OK, &reply)?);
         Ok(())
     }
 
-    fn handle(&mut self, frame: u8, request: &str, value: Value) -> Result<(), Failure> {
-        if frame == kind::HELLO {
-            return self.hello(request, value);
+    fn is_router(&self) -> bool {
+        self.vouched.as_ref().is_some_and(|vouched| vouched.router)
+    }
+
+    /// Whether the client is a program on this computer, so that its paths mean files here.
+    pub(super) fn is_local(&self) -> bool {
+        self.peer == PeerKind::LocalClient
+            || self.vouched.as_ref().is_some_and(|vouched| vouched.local)
+    }
+
+    /// Refuses paths from another computer. One of those means this computer's file only when this
+    /// server chose it, for an image that computer sent.
+    pub(super) fn may_send(&self, images: &[super::events::Image]) -> Result<(), Failure> {
+        if self.is_local() || images.iter().all(|image| self.host.was_uploaded(&image.path)) {
+            return Ok(());
         }
-        let Some(author) = self.client.clone() else {
-            return Err(Failure::invalid("Say hello first."));
-        };
+        Err(Failure::invalid(
+            "Images can only be sent on the server itself.",
+        ))
+    }
+
+    /// Carries out a request about a conversation that this host has, or about none.
+    pub(super) fn handle(
+        &self,
+        frame: u8,
+        request: &str,
+        value: Value,
+        author: Author,
+        accepted: Request,
+    ) -> Result<(), Failure> {
         let reply = |result| self.outbox.reply(request, result);
-        let accepted = accepted(&author, frame, request, &value);
         match frame {
             kind::LIST => reply(self.host.list()),
             kind::WATCH_LIST => {
@@ -394,8 +481,8 @@ impl Connection {
                 reply(Ok(json!({})));
             }
             kind::CREATE => {
-                let create: protocol::Create = body(value)?;
-                self.in_background(request, move |host| host.create(accepted, create))?;
+                let create: protocol::Create = body(value.clone())?;
+                self.create(request, value, create, author, accepted)?;
             }
             kind::SUBSCRIBE => self.subscribe(request, body(value)?)?,
             kind::UNSUBSCRIBE => {
@@ -424,12 +511,7 @@ impl Connection {
             kind::ITEM_DETAIL => reply(self.host.item_detail(body(value)?)),
             kind::SEND => {
                 let send: protocol::Send = body(value)?;
-                // They are paths on this computer, which only a client on it can mean.
-                if self.peer == PeerKind::Frontend && !send.images.is_empty() {
-                    return Err(Failure::invalid(
-                        "Images can only be sent on the server itself.",
-                    ));
-                }
+                self.may_send(&send.images)?;
                 self.host.command(
                     &send.conversation,
                     Command::Send {
@@ -495,6 +577,20 @@ impl Connection {
                 self.host.command(
                     &target.conversation,
                     Command::Archive {
+                        reply: self.responder(request),
+                    },
+                )?;
+            }
+            kind::MOVE => {
+                let target: protocol::Move = body(value)?;
+                self.in_background(request, move |host| host.move_now(target))?;
+            }
+            kind::RELEASE if self.is_router() => {
+                let release: protocol::Release = body(value)?;
+                self.host.command(
+                    &release.conversation,
+                    Command::Release {
+                        to: release.to,
                         reply: self.responder(request),
                     },
                 )?;

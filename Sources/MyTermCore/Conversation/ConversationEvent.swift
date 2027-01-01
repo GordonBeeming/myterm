@@ -591,10 +591,13 @@ public enum ConversationEvent: Codable, Hashable, Sendable {
 public struct ConversationSequencedEvent: Codable, Hashable, Sendable {
     public var seq: Int
     public var event: ConversationEvent
+    /// When it happened. Older servers do not say.
+    public var at: Date?
 
-    public init(seq: Int, event: ConversationEvent) {
+    public init(seq: Int, event: ConversationEvent, at: Date? = nil) {
         self.seq = seq
         self.event = event
+        self.at = at
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -605,5 +608,33 @@ public struct ConversationSequencedEvent: Codable, Hashable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         seq = try container.decode(Int.self, forKey: .seq)
         event = try ConversationEvent.tolerant(from: container.superDecoder(forKey: .event))
+        at = ConversationEventTime.decode(from: try container.superDecoder(forKey: .event))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(seq, forKey: .seq)
+        try ConversationEventTime.encode(event, at: at, to: container.superEncoder(forKey: .event))
+    }
+}
+
+/// The time the server puts inside each logged event, in milliseconds since 1970.
+enum ConversationEventTime {
+    private enum CodingKeys: String, CodingKey { case at }
+
+    /// An unreadable time leaves the event itself readable.
+    static func decode(from decoder: Decoder) -> Date? {
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self),
+              let milliseconds = try? container.decodeIfPresent(Int64.self, forKey: .at) else { return nil }
+        return Date(timeIntervalSince1970: Double(milliseconds) / 1000)
+    }
+
+    static func encode(_ event: ConversationEvent, at: Date?, to encoder: Encoder) throws {
+        try event.encode(to: encoder)
+        // An unknown event is kept whole, its time included.
+        if case .unknown = event { return }
+        guard let at else { return }
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(Int64((at.timeIntervalSince1970 * 1000).rounded()), forKey: .at)
     }
 }

@@ -1,27 +1,20 @@
 # iPhone and iPad companion
 
-The companion connects to a running MyTerm app through a hosted or self-hosted HTTPS relay. Each Mac owns its terminal processes and workspace state. Closing MyTerm, sleeping the Mac, or losing its connection makes that host unavailable. The relay does not run replacement shells.
+The companion signs in to your MyTerm account, not to one computer. The account holds one set of folders, workspaces and tabs, the same on every device, and one workspace can mix tabs from several servers. Each server owns the processes, files and conversations of its own tabs. A server that is asleep, offline or disconnected pauses only its own panes; the relay does not run replacement shells, and the rest keep working.
 
-The app supports iOS and iPadOS 26 or later. Builds use the iOS 27.1 SDK or newer so iPhone Duo can fill the inner and outer displays, including the system's vertical navigation bars. The main Mac and workspace navigation uses a native split view, which collapses on the outer display and keeps its sidebar on the regular-width inner display. Custom terminal splits avoid active fold regions while preserving the Mac's saved proportions when the device is flat.
+The app supports iOS and iPadOS 26 or later. Builds use the iOS 27.1 SDK or newer so iPhone Duo can fill the inner and outer displays, including the system's vertical navigation bars. The workspace navigation uses a native split view, which collapses on the outer display and keeps its sidebar on the regular-width inner display. Custom terminal splits avoid active fold regions while preserving the Mac's saved proportions when the device is flat.
 
-## Pair after a hosted relay upgrade
+## Sign in
 
-Development builds offer the Development, Beta and Production relays. The macOS Beta and TestFlight builds offer Beta and Production. Stable macOS offers Production. All builds also support self-hosted relays. Before switching a Mac linked to Beta over to Stable, sign in or create an account on the Production relay and pair your mobile devices there.
+1. Open the app and choose a relay, or **Self-hosted** and its address. Select **Sign in with a passkey**.
+2. The phone shows a request ID and an eight-digit code. Approve it from a device or server that is already on the account.
+3. After approval the phone fetches the account's layout key from the approving server, keeps it in the keychain, and opens on the workspaces.
 
-The Mac can open workspaces and terminals before relay setup. Once your hosted relay upgrades, open **Settings → Companion** on your Mac and select your relay. Use **Create an account** for your first passkey on the new relay, or **Sign in** if you already created one. An account on the earlier relay cannot sign in to the replacement.
+An account with no servers yet says how to add one after sign-in: install MyTerm on a Mac and turn on account access, or run `myterm-server enrollment create-account` on a server. **Settings** lists the account, this phone and each server with its state, and has **Sign out**, which removes the keys, the cached workspaces and the connections from the phone. If changes made on the phone haven't reached the account yet, signing out or switching accounts says so first, and you choose whether to discard them.
 
-1. On the iPhone or iPad, open **Add Mac**. Choose the same relay and select **Sign in with a passkey**.
-2. Share the approval request with your Mac. Paste it into **Pair a device** in MyTerm and select **Approve device**.
-3. Scan the approval in the Companion or paste it into the requesting device. Repeat with each iPhone or iPad.
-4. After the new connection works, remove the old pairing from **Manage Mac**. Browser data shared with the current pairing stays on the device.
+A phone that was paired with a Mac by an earlier version opens on the sign-in screen and says why. The old pairing records are deleted only after sign-in works.
 
-The existing self-hosted Go relay continues to use the legacy pairing QR code. Operators of the new Cloudflare relay can follow its [deployment guide](../Services/relay-cloudflare/README.md).
-
-### Open a Rust terminal with the Mac app closed
-
-Start with a running MyTerm server whose enrollment and relay activation are complete. In Companion, open **Add Mac → Connect to a MyTerm server** and sign in to the same Cloudflare relay account.
-
-In MyTerm on the Mac that runs the server, paste the device request into **Settings → Companion**, enter the eight-digit code, choose the server's enrollment state folder, and select **Approve Companion**. After approval, open **MyTerm servers** in Companion and select the existing terminal. You can quit the Mac app while the MyTerm server keeps running.
+**Connection diagnostics** is available before and after sign-in and can be shared. It records connection steps and no secrets.
 
 ## Build and test
 
@@ -45,7 +38,7 @@ For a physical device, copy `Companion/Support/Local.xcconfig.example` to `Compa
 
 Use Debug when installing directly from Xcode. Debug installs as **MyTerm Dev** with bundle ID `com.gordonbeeming.myterm.companion.dev`; its notification extension, app group, keychain group, and URL scheme are also separate. Release/TestFlight keeps `com.gordonbeeming.myterm.companion`. Only the Release app needs an App Store Connect record.
 
-Automatic signing must provision the Debug app and extension IDs and the `group.com.gordonbeeming.myterm.companion.dev` App Group for your team. Pair the Debug app separately; it does not read production credentials or saved connections. Use a relay version that supports `myterm-companion-dev://auth/callback` and scan the QR in the app you intend to pair. Older production pairing links remain supported.
+Automatic signing must provision the Debug app and extension IDs and the `group.com.gordonbeeming.myterm.companion.dev` App Group for your team. Sign the Debug app in separately; it does not read production credentials. Use a relay version that supports `myterm-companion-dev://auth/callback`.
 
 If an older Debug build replaced the TestFlight app, reinstall production from TestFlight, then install the updated Debug build from Xcode. The new identities allow both apps to coexist; reinstalling cannot undo any data changes made by the older shared-identity build.
 
@@ -78,7 +71,7 @@ Build with the iOS 27.1 SDK or later and use a dedicated iPhone Duo simulator. R
 
 In the overview, check pane grouping, the selected card, the New block (conversation above terminal, browser on the right) and the close confirmation. Preview text comes from the active renderer or the last output rendered on this device. A tab opened for the first time can show a placeholder. Check that opening the overview leaves existing sessions attached.
 
-Run the Companion unit suite and the matching UI tests. The outer regression checks the tab overview and terminal control menu. The wide workspace UI tests check that maximising and restoring change the visible pane count. An isolated fixture can verify navigation, layout, enabled states and terminal rendering. Use a paired development server to verify control leases, real input, browser navigation and session recovery.
+Run the Companion unit suite and the matching UI tests. The outer regression checks the tab overview and terminal control menu. The wide workspace UI tests check that maximising and restoring change the visible pane count. An isolated fixture can verify navigation, layout, enabled states and terminal rendering. Use a signed-in development account with a running server to verify control leases, real input, browser navigation and session recovery.
 
 #### Drive the simulator without Device Hub access
 
@@ -99,7 +92,7 @@ Use `axe rotate left` or `axe rotate right` with the same UDID and confirm the d
 
 If the open Duo stays in landscape after a rotation timeout, set the simulator sensor with `xcrun devicectl device orientation set --device "$duo_udid" landscapeLeft`, then use `axe hinge set 100 --udid "$duo_udid"` and reopen. Verify the inner display reports portrait before naming the capture.
 
-Use `axe describe-ui --udid "$duo_udid"` to verify the target before tapping or capturing. For fold continuity, record the selected tab from the overview button's accessibility label before and after the hinge change. If a capture comes from a fixture that launches into the workspace, also check back navigation from a workspace opened through the app's Mac and workspace lists.
+Use `axe describe-ui --udid "$duo_udid"` to verify the target before tapping or capturing. For fold continuity, record the selected tab from the overview button's accessibility label before and after the hinge change. If a capture comes from a fixture that launches into the workspace, also check back navigation from a workspace opened through the app's workspace list.
 
 For Split View, open the inner display and return to the simulated Home Screen. Hold the first app's icon for about a second and choose **Open in Split View**. Launch the second app with `xcrun simctl launch "$duo_udid" <bundle-id>`. Start with Settings to test MyTerm on the right, then start with MyTerm to test it on the left. If the accessibility tree reports the other app, use the current screenshot and AXe's selected-display input to tap MyTerm's visible control. Drag the divider to the opposite edge to return to full screen.
 
@@ -115,15 +108,23 @@ Review the actual PNGs with Fable and record a verdict per file. Include the in-
 
 Existing desktop validation remains `swift test --parallel`, `bash script/channel_isolation_test.sh`, and `make verify`. Use `--bundle` when running the desktop build script without launching the app. Normal launches now focus the existing healthy instance. Quit it explicitly before launching a rebuilt version.
 
+## Add a second Mac
+
+Nothing connects to the Mac app, from a phone or from another computer. Phones reach each Mac's server, and the app is a client of the account like any other device.
+
+Sign in on the second Mac under **Settings → Companion**. It shows two requests, each with an eight-digit code: one for its app and one for its server. Approve both on the Mac or server that created the account, which has to be on. MyTerm doesn't need to be open there: its server's `enrollment approve` command does the same, and the second Mac shows the command to run. If signing in stops partway, the second Mac offers **Finish Joining** and never opens a browser on its own.
+
+**Disconnect** stops the app syncing with the account. The workspaces stay on the Mac and its server goes on serving.
+
 ## Run for development
 
 Start the local Rust workspace build with `./run.sh --local-rust-workspaces`. Local tabs and splits work before you link a relay. To test a companion against this Mac, open **Settings → Companion**, select an existing relay you can sign in to, and continue. Choose **Self-hosted** to enter an address or **Use a setup link** if a relay operator sent you one.
 
-The app launch and the relay deployment are separate. Developers with access to an existing development or self-hosted relay can test pairing and terminal control with the companion. Developers without relay access can still work on local workspaces and run the companion's isolated simulator tests with `bash script/test_companion.sh`.
+The app launch and the relay deployment are separate. Developers with access to an existing development or self-hosted relay can test sign-in and terminal control with the companion. Developers without relay access can still work on local workspaces and run the companion's isolated simulator tests with `bash script/test_companion.sh`.
 
 ## Deploy a relay
 
-For dev and prod on one Linux server behind cloudflared, follow [the Cloudflare proxy setup guide](PROXY_SETUP.md). It covers containers, tunnel routes, passkeys, pairing, backups, and upgrades without managing certificates on the server.
+For dev and prod on one Linux server behind cloudflared, follow [the Cloudflare proxy setup guide](PROXY_SETUP.md). It covers containers, tunnel routes, passkeys, sign-in, backups, and upgrades without managing certificates on the server.
 
 Follow [the relay deployment instructions](../Services/relay/README.md). The service needs a stable DNS name, trusted HTTPS, and persistent SQLite storage. Its container and Caddy example are included with its source. Keep the relay's HTTP listener behind the HTTPS proxy.
 
@@ -146,27 +147,29 @@ Both token variables must contain the same randomly generated credential: 32–5
 
 The relay accepts this mode only on HTTPS `localhost`, a `.localhost` hostname, or `myterm-relay-dev.gordonbeeming.dev`. It rejects production origins and requires an existing owner with an enrolled passkey. Release builds and physical-device builds cannot use the simulator path. An invalid explicit configuration fails instead of silently opening passkey sign-in.
 
-The test credential authorizes a normal one-use PKCE code through `POST /v1/dev-test/authorize`. The usual token exchange, encrypted pairing and approval on the Mac follow. Disabling the mode removes that authorization endpoint; devices already enrolled retain their normal revocable credentials. Unset the flags to return new sign-ins to passkeys.
+The test credential authorizes a normal one-use PKCE code through `POST /v1/dev-test/authorize`. The usual token exchange and device approval follow. Disabling the mode removes that authorization endpoint; devices already enrolled retain their normal revocable credentials. Unset the flags to return new sign-ins to passkeys.
 
-## Pair and use a Mac
+## Use the workspaces
 
-Connect the Mac to its relay and choose **Show pairing code** in Companion settings. Scan the code in the companion app, or paste the pairing link when using a simulator. Complete relay sign-in, then approve the device on the Mac.
+The app opens on the folders and workspaces, in the account's order with their names, emoji and colours. **Show recent** in the toolbar switches to the tabs you used last. Creating, renaming, closing, reordering, moving, splitting, pinning and colouring change the shared layout, so every device sees them. A new terminal, conversation, browser tab or workspace asks which server only when the account has more than one, and a pane shows its server's name only then. Closing a tab whose process is still running asks first. When the relay can't be reached, the phone shows the workspaces it last read.
 
-The QR code refreshes every 30 seconds; each code remains valid for 60 seconds so sign-in can finish across a refresh. The pairing ticket is generated and consumed on the Mac. The relay forwards encrypted pairing messages. Paired devices retain the peer's public keys and establish a fresh authenticated session on each connection.
+Wider screens show the pane arrangement and split proportions; narrow screens show one tab at a time, with a row of pane chips and a second row for a pane's tabs. Settings → Workspace view can switch this device to the terminal list. Each device keeps its own selected tab and focus. The keyboard button in the terminal toolbar shows or hides the extra terminal keys.
 
-Save several Macs, including Macs using different relays. The connection picker checks reachability independently. By default, wider screens mirror the Mac's pane arrangement and split proportions. Narrow screens show one tab at a time. A row of pane chips sits above it, with a second row for that pane's tabs when it holds more than one. A workspace opens on its first pane, then reopens on the tab you last had on screen on that device, including one opened from the inbox or a notification. If that tab is gone, it opens the first tab in the same pane, or in the first pane. Settings → Workspace view can switch this device back to the terminal list. The desktop's workspace and pane-group identities remain authoritative while each companion scene keeps its own tab and focus selection. Extra terminal-key rows are hidden by default. The keyboard button in the terminal toolbar shows or hides them and remembers the choice on this device.
+Opening a terminal starts in view-only mode. Use **Request control** or **Take control** to type and set its size; other devices keep viewing. Leaving the terminal leaves the process running on its server. Uncertain keystrokes are never queued for replay: when a connection drops while some input may not have arrived, the terminal says so and leaves it to you to check. If the connection comes back and no other device took control in the meantime, the phone gets control again by itself. The terminal follows live output; scrolling up pauses that and **Jump to live** resumes it. **Find** searches the terminal, and a file path or `file:` link opens that file from the terminal's server. An image can be pasted or picked: it is uploaded to that server and its path typed, without Return.
 
-Opening a terminal starts in view-only mode. Use **Request control** or **Take control** explicitly to control its input and dimensions. Other connections keep viewing it. **Take control** explicitly transfers that lease. After the Mac yields control, its input stays paused even if Companion releases control or disconnects. On the Mac, **Request control** switches input and resizing to the Mac without waiting for approval from the other client. Known late input/resize packets from a former controller are rejected without disconnecting the viewer. Detaching a mobile view leaves the process running on the Mac. Disconnecting disables input; uncertain keystrokes are never queued for replay.
+Use **Compose** to write a longer command or prompt and **Insert into terminal** or **Insert + Enter**. Drafts are kept per terminal and interrupted insertions are never replayed automatically. Storage limits and uncertainty messages are described in [the session workflow guide](AGENT_WORKFLOWS.md).
 
-Opening a terminal that is producing output continuously attaches from a snapshot of its screen, and may skip the output that arrived while it was attaching. The Mac tries to hand that gap over first, and retakes the snapshot if the session outruns it, but it attaches either way. On a terminal that repaints, which is what most full-screen programs do, there is nothing to notice; with plain scrolling output a few lines may pass unseen between the snapshot and the first live chunk. An attach that fails for one terminal leaves the other terminals and the connection alone: that terminal says so and offers **Retry**.
+### Conversations and attachments
 
-When a connection fault needs explaining, turn on the Mac's own connection log first, under Companion settings. It is off by default, and it records the half of the exchange the phone cannot see.
+A conversation runs on its tab's server, with that server's folders, agents and models. A message takes up to ten attachments, images and files mixed, from the photo library, the camera, paste or Files. Each uploads on its own and can be removed or retried without losing the others or the text, and Send waits for them all. Photos are scaled down so that ten fit in one message; files are sent as they are. A server that doesn't announce `uploadedImages` receives image paths in the message text, and the transcript still shows them as images.
 
-The terminal follows live output even in view-only mode. Scrolling up pauses following so you can read earlier output. **Jump to live** resumes it. Each device keeps its own reading position through screen updates, keyboard changes, and reconnects, without resizing the Mac's terminal while viewing.
+### Browser tabs
 
-Use **Compose** beside the control button to write a longer prompt or command in a native text editor. **Insert into terminal** pastes the text; **Insert + Enter** also sends Return. Sending requires control, but drafting does not. Drafts are persisted by pairing, workspace and terminal, including after insertion or dismissal. Interrupted insertions restore as unconfirmed and are never replayed automatically. Multiline insertion requires bracketed paste. Storage limits and uncertainty messages are described in [the session workflow guide](AGENT_WORKFLOWS.md).
+A browser tab, on the Mac or the phone, loads through its own server. Public sites open directly. A localhost, IP or local-network address reaches that host as seen from the server. Typing a different local address in the address bar points the tab there; a page can't send a public tab to a local address. A tab showing a file reads it from its server, along with what sits beside it in the same folder. The plus button beside a folder creates a workspace in it.
 
-Companion browser tabs use Native proxy. Public hostnames and shared local artifacts can open on Companion. A tab whose Mac pane is on localhost or an IP address can reach the host in that pane's URL on any port, over plain HTTP. The host can be another device on your network, because the Mac connects to whatever address the pane names. It can't reach other local hosts, and a tab on a public site can't reach local addresses. Cookies synchronize when **Share sign-ins with companion** is enabled. See the [Companion browser notes](REMOTE_BROWSER_PROTOTYPE.md) for profile sharing, artifact access and the WebRTC limitation. The plus button beside a folder creates a workspace that inherits that folder's settings.
+For plain HTTP and websockets the server sees the address it would from a browser of its own: `Host`, `Origin` and `Referer` name the real host, and redirects, CORS headers and cookie domains are mapped back. Hot reload and a page on one port calling an API on another work. Inside the page, `location.hostname` is a name ending in `myterm-loopback.localhost` or `myterm-local.invalid`, and absolute local addresses in CSS `url()` or a service worker don't load.
+
+HTTPS behaves as a local tab does: the certificate has to be trusted by the device showing the tab, and there is no button to continue past a refusal. A development certificate trusted only on the server (the ASP.NET or Aspire one, for example) is refused until the Mac or phone trusts it too. HTTPS traffic stays encrypted end to end between the page and the server, so its headers aren't rewritten: a server that checks `Host` or `Origin` there sees the virtual name and may refuse it.
 
 ## Prepare a MyTerm server for deployment
 
@@ -240,13 +243,7 @@ Submit `{"operation":"manage","request":<signed proof>}` to the same authority t
 
 The shared [push gateway](../Services/push-gateway/README.md) sends APNs notifications for the distributed companion app. It is separate from user-operated relays. Its Apple signing key must never be distributed to relay operators or included in a container image.
 
-Enable Push Notifications and App Attest for the companion's App ID. Configure the app and notification extension's shared Keychain group. Development builds use development entitlements; TestFlight and App Store builds use production entitlements. Set the developer team and push-gateway origin in the Xcode build configuration before archiving.
-
-The phone proves its app identity through App Attest and confirms ownership of its APNs token. It then grants a paired Mac permission to notify that recipient. Notification content is encrypted for the phone and signed by the Mac. The extension decrypts it using its shared Keychain material; a generic alert remains when decryption cannot finish.
-
-APNs delivery is best effort. A gateway outage does not stop terminal connections. Notification taps select the saved connection and terminal, or show that the host is offline.
-
-A signed physical-device enrollment and delivery test is required before release. Simulator tests and generated cryptographic fixtures do not prove Apple push delivery.
+This version does not enroll the phone for notifications: enrollment granted one paired Mac permission to notify it, and there is no pairing any more. The notification extension and its encrypted envelope stay in the build for the account-based replacement. Neither MyTerm on a Mac nor its server sends push notifications yet.
 
 ## Protocol and dependency maintenance
 

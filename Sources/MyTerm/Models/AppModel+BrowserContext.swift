@@ -25,12 +25,21 @@ extension AppModel {
         }
     }
 
+    /// Returns once the terminal has the text, so the draft can be kept until then.
     func insertBrowserContext(_ text: String, screenshot: Data?,
                               target: BrowserContextTerminalTarget,
-                              artifactRoot: URL? = nil) throws {
+                              artifactRoot: URL? = nil) async throws {
         guard browserContextTargets(in: target.workspaceID).contains(target),
               let session = terminalSessions[target.sessionID] else {
             throw BrowserContextDeliveryError.targetUnavailable
+        }
+        // A shell on another server cannot read a file of this Mac, so the picture goes there.
+        if let remote = session as? RemoteTerminalSession, let screenshot {
+            try await remote.insert(image: screenshot) { path in
+                text + "\n\nScreenshot file on \(remote.serverName) (read this image): \(path)"
+            }
+            revealTab(target.tabID, in: target.workspaceID)
+            return
         }
         #if MYTERM_RUST_RELEASE_REHEARSAL
         let artifactRoot = artifactRoot ?? browserContextArtifactDirectory

@@ -16,6 +16,7 @@ struct BrowserContextView: View {
     @State private var targetID: TabID?
     @State private var includesScreenshot = true
     @State private var errorMessage: String?
+    @State private var insertion: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
     init(model: AppModel, workspaceID: WorkspaceID, capture: BrowserContextCapture) {
@@ -55,12 +56,14 @@ struct BrowserContextView: View {
             HStack {
                 Text("Capture covers the visible page and selected text only.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                if insertion != nil { ProgressView().controlSize(.small).accessibilityLabel("Inserting") }
                 Button("Insert into terminal") { insert() }
-                    .disabled(targetID == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(insertion != nil || targetID == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20).frame(minWidth: 650, minHeight: 430)
+        .onDisappear { insertion?.cancel() }
     }
 
     private func insert() {
@@ -68,10 +71,17 @@ struct BrowserContextView: View {
             errorMessage = "Choose an available terminal."
             return
         }
-        do {
-            try model.insertBrowserContext(text, screenshot: includesScreenshot ? capture.screenshotPNG : nil, target: target)
-            dismiss()
-        } catch { errorMessage = error.localizedDescription }
+        errorMessage = nil
+        insertion = Task {
+            defer { insertion = nil }
+            do {
+                try await model.insertBrowserContext(
+                    text, screenshot: includesScreenshot ? capture.screenshotPNG : nil, target: target)
+                dismiss()
+            } catch is CancellationError {
+                return
+            } catch { errorMessage = error.localizedDescription }
+        }
     }
 }
 

@@ -289,6 +289,21 @@ final class ApplicationUpdateTests: XCTestCase {
         XCTAssertEqual(UserDefaults.standard.persistentDomain(forName: plan.preferencesDomain)?["updates.selectedChannel"] as? String, "beta")
     }
 
+    /// Terminals can be split between servers after the update was chosen and before the app quits.
+    func testSwitchingBackIsRefusedWhenTheServersSplitBeforeTheInstall() throws {
+        var plan = try fixture()
+        plan.relaunch = false
+        XCTAssertNoThrow(try ApplicationUpdate.checkSwitchBack(plan))
+        let restore = ServerSwitchBack.bundledRestoreDirectory(configurationDirectory: plan.configurationDirectory)
+        try FileManager.default.createDirectory(at: restore, withIntermediateDirectories: true)
+        try Data("not a server's record".utf8).write(to: restore.appendingPathComponent("owners.json"))
+
+        XCTAssertThrowsError(try ApplicationUpdate.apply(plan, validateBundle: { _, _, _ in }, preflight: { _ in }, exchange: { _, _ in
+            XCTFail("Nothing may be replaced")
+        }, launch: { _ in XCTFail("Nothing may be launched") }))
+        XCTAssertEqual(try String(contentsOf: plan.target.appendingPathComponent("version.txt"), encoding: .utf8), plan.sourceVersion)
+    }
+
     /// A stale plan must not replace an app another updater has already changed.
     func testChangedSourceAppIsRejectedBeforeSwap() throws {
         let plan = try fixture()
