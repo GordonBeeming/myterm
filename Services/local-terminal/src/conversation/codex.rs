@@ -3,7 +3,6 @@
 //! The protocol is experimental and changes between versions, so unknown methods, items and
 //! fields are ignored rather than treated as errors.
 
-mod rpc;
 mod skills;
 mod translate;
 
@@ -22,9 +21,9 @@ use super::agent::{
 use super::events::Permissions;
 use super::images;
 use super::protocol::{Decision, ErrorCode, Failure};
+use super::rpc::{Client, Incoming, Protocol, Replies};
 use super::util::lock;
 use super::{environment, process};
-use rpc::{Client, Incoming, Replies};
 use translate::{Output, Translator, RETRY};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -229,7 +228,7 @@ impl CodexProgram {
             .ok_or_else(|| unavailable(NOT_INSTALLED))?;
         let home = self.environment().get("HOME").map(PathBuf::from);
         let folder = home.unwrap_or_else(|| "/".into());
-        let client = Client::spawn(&program, &folder, self.environment(), |_| {
+        let client = Client::spawn(Protocol::Codex, &program, &folder, self.environment(), |_| {
             Replies::default()
         })?;
         initialize(&client, REQUEST_TIMEOUT)?;
@@ -277,7 +276,7 @@ impl CodexProgram {
             .ok_or_else(|| unavailable(NOT_INSTALLED))?;
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let left = || deadline.saturating_duration_since(Instant::now());
-        let client = Client::spawn(&program, folder, environment, |_| Replies::default())?;
+        let client = Client::spawn(Protocol::Codex, &program, folder, environment, |_| Replies::default())?;
         initialize(&client, left())?;
         let answer = client.request("skills/list", skills::params(folder), left())?;
         let mut catalogue = skills::catalogue(&answer);
@@ -351,7 +350,7 @@ impl AgentFactory for CodexProgram {
                 }
             }
         };
-        let client = Client::spawn(&program, &options.folder, &options.environment, incoming)?;
+        let client = Client::spawn(Protocol::Codex, &program, &options.folder, &options.environment, incoming)?;
         initialize(&client, REQUEST_TIMEOUT)?;
         let (approval, sandbox) = thread_policy(options.permissions);
         let mut params = json!({

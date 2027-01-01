@@ -1,4 +1,4 @@
-//! The JSON-RPC connection to one `codex app-server` child.
+//! The JSON-RPC connection to one agent child.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -16,7 +16,7 @@ use crate::conversation::protocol::{ErrorCode, Failure};
 use crate::conversation::util::{lock, prefix};
 use crate::process_end::collect;
 
-/// A longer line than this is not something Codex means to send.
+/// A longer line than this is not something the agent means to send.
 const LINE_LIMIT: u64 = 32 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(200);
 
@@ -35,7 +35,7 @@ pub struct Replies {
 }
 
 enum Waiter {
-    /// Told the answer, or why Codex refused.
+    /// Told the answer, or why the agent refused.
     Reply(Sender<Result<Value, String>>),
     /// Nobody waits, but a refusal is still passed on as a message.
     Report,
@@ -48,24 +48,46 @@ struct Shared {
     closing: AtomicBool,
 }
 
+#[derive(Clone, Copy)]
+pub enum Protocol {
+    Codex,
+    Grok,
+}
+
+impl Protocol {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Grok => "Grok",
+        }
+    }
+}
+
 pub struct Client {
     shared: Arc<Shared>,
     lines: Sender<String>,
     next: AtomicU64,
     child: Arc<Mutex<Child>>,
+    protocol: Protocol,
 }
 
 impl Client {
     /// `incoming` runs on the reading thread and returns what to write back.
     pub fn spawn(
+        protocol: Protocol,
         program: &Path,
         folder: &Path,
         environment: &BTreeMap<String, String>,
         incoming: impl FnMut(Incoming) -> Replies + Send + 'static,
     ) -> Result<Self, Failure> {
+        let args = match protocol {
+            // Without the feature, newer Codex models ask questions that do not wait for an answer.
+            Protocol::Codex => ["app-server", "--enable", "default_mode_request_user_input"],
+            Protocol::Grok => ["agent", "--no-leader", "stdio"],
+        };
+        let name = protocol.name();
         let mut child = Command::new(program)
-            // Without the feature, newer models ask questions that do not wait for an answer.
-            .args(["app-server", "--enable", "default_mode_request_user_input"])
+            .args(args)
             .current_dir(folder)
             .env_clear()
             .envs(environment)
@@ -77,7 +99,7 @@ impl Client {
             .map_err(|error| {
                 Failure::new(
                     ErrorCode::AgentUnavailable,
-                    format!("Codex could not be started: {error}."),
+                    format!("{name} could not be started: {error}."),
                 )
             })?;
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -88,19 +110,20 @@ impl Client {
         let client = Self {
             shared: Arc::clone(&shared),
             lines: lines.clone(),
+            protocol,
             next: AtomicU64::new(1),
             child: Arc::clone(&child),
         };
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) = pipes else {
-            return Err(Failure::internal("Codex started without its pipes."));
+            return Err(Failure::internal("The agent started without its pipes."));
         };
-        let failed = |_| Failure::internal("Codex could not be connected.");
+        let failed = |_| Failure::internal("The agent could not be connected.");
         thread::Builder::new()
-            .name("codex-write".into())
+            .name("agent-write".into())
             .spawn(move || {
                 for line in outbox {
                     if let Err(error) = stdin.write_all(line.as_bytes()) {
-                        log_error!("Could not write to Codex: {error}.");
+                        log_error!("Could not write to the agent: {error}.");
                         return;
                     }
                 }
@@ -108,30 +131,39 @@ impl Client {
             .map_err(failed)?;
         // Its log can quote the conversation, so it is emptied and thrown away.
         thread::Builder::new()
-            .name("codex-stderr".into())
+            .name("agent-stderr".into())
             .spawn(move || {
                 if let Err(error) = io::copy(&mut stderr, &mut io::sink()) {
-                    log_error!("Could not read Codex's log: {error}.");
+                    log_error!("Could not read the agent's log: {error}.");
                 }
             })
             .map_err(failed)?;
         thread::Builder::new()
-            .name("codex-read".into())
-            .spawn(move || read(BufReader::new(stdout), shared, lines, incoming))
+            .name("agent-read".into())
+            .spawn(move || read(BufReader::new(stdout), shared, lines, name, incoming))
             .map_err(failed)?;
         let shared = Arc::clone(&client.shared);
         thread::Builder::new()
-            .name("codex-wait".into())
+            .name("agent-wait".into())
             .spawn(move || watch(child, shared))
             .map_err(failed)?;
         Ok(client)
+    }
+
+    /// A partially applied policy must not be used by another turn. The reader
+    /// reports the exit so that the host retires the connection.
+    pub fn terminate(&self) {
+        kill_group(&lock(&self.child));
     }
 
     pub fn process(&self) -> Option<libc::pid_t> {
         libc::pid_t::try_from(lock(&self.child).id()).ok()
     }
 
-    pub fn write(&self, message: Value) -> Result<(), Failure> {
+    pub fn write(&self, mut message: Value) -> Result<(), Failure> {
+        if matches!(self.protocol, Protocol::Grok) {
+            message["jsonrpc"] = json!("2.0");
+        }
         self.lines
             .send(format!("{message}\n"))
             .map_err(|_| stopped())
@@ -171,7 +203,10 @@ impl Client {
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 lock(&self.shared.waiting).remove(&id);
-                Err(Failure::internal("Codex did not answer in time."))
+                Err(Failure::internal(format!(
+                    "{} did not answer in time.",
+                    self.protocol.name()
+                )))
             }
         }
     }
@@ -183,13 +218,13 @@ impl Drop for Client {
         let mut child = lock(&self.child);
         kill_group(&child);
         if let Err(error) = collect(&mut child) {
-            log_error!("Could not wait for Codex to stop: {error}.");
+            log_error!("Could not wait for the agent to stop: {error}.");
         }
     }
 }
 
 fn stopped() -> Failure {
-    Failure::internal("Codex has stopped.")
+    Failure::internal("The agent has stopped.")
 }
 
 /// Stops the child and everything it started, unless it has already been collected.
@@ -199,12 +234,12 @@ fn kill_group(child: &Child) {
         let error = io::Error::last_os_error();
         // macOS answers EPERM for a group that holds only a finished process.
         if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
-            log_error!("Could not stop Codex: {error}.");
+            log_error!("Could not stop the agent: {error}.");
         }
     }
 }
 
-/// A tool Codex started can hold its output open after it has died, which would hide the death.
+/// A tool the agent started can hold its output open after it has died, which would hide the death.
 fn watch(child: Arc<Mutex<Child>>, shared: Arc<Shared>) {
     while !shared.closing.load(Ordering::SeqCst) {
         {
@@ -216,7 +251,7 @@ fn watch(child: Arc<Mutex<Child>>, shared: Arc<Shared>) {
                     return;
                 }
                 Err(error) => {
-                    log_error!("Could not check on Codex: {error}.");
+                    log_error!("Could not check on the agent: {error}.");
                     return;
                 }
             }
@@ -227,14 +262,14 @@ fn watch(child: Arc<Mutex<Child>>, shared: Arc<Shared>) {
 
 fn write_later(lines: Sender<String>, wait: Duration, message: Value) {
     let started = thread::Builder::new()
-        .name("codex-later".into())
+        .name("agent-later".into())
         .spawn(move || {
             thread::sleep(wait);
-            // Codex may have gone meanwhile, and then there is nobody to ask.
+            // The agent may have gone meanwhile, and then there is nobody to ask.
             let _ = lines.send(format!("{message}\n"));
         });
     if let Err(error) = started {
-        log_error!("Could not write to Codex later: {error}.");
+        log_error!("Could not write to the agent later: {error}.");
     }
 }
 
@@ -242,6 +277,7 @@ fn read(
     mut reader: impl BufRead,
     shared: Arc<Shared>,
     lines: Sender<String>,
+    name: &'static str,
     mut incoming: impl FnMut(Incoming) -> Replies,
 ) {
     let mut line = Vec::new();
@@ -251,7 +287,7 @@ fn read(
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
-                log_error!("Could not read from Codex: {error}.");
+                log_error!("Could not read from the agent: {error}.");
                 break;
             }
         }
@@ -265,7 +301,7 @@ fn read(
         };
         let refusal = message.get("error").map(|error| {
             let text = error["message"].as_str().unwrap_or("no reason given");
-            format!("Codex refused: {}", prefix(text, 500))
+            format!("{name} refused: {}", prefix(text, 500))
         });
         // The translator sees answers too, before their sender goes on.
         let replies = incoming(Incoming::Message(message.clone()));
