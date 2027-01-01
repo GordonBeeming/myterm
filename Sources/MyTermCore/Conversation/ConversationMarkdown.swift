@@ -597,11 +597,9 @@ public enum ConversationMarkdown {
         }
         var end = index
         var text: [Character] = []
-        var lastEscapedEnd = index
+        var escapedEnds: Set<Int> = []
         var parentheses = 0, brackets = 0, braces = 0
-        let wrappers: [Character: Character] = ["(": ")", "[": "]", "{": "}", "<": ">", "\"": "\"",
-                                                 "'": "'", "*": "*", "`": "`", "“": "”", "‘": "’"]
-        let wrapper = index > 0 ? wrappers[characters[index - 1]] : nil
+        let escapedQuote = index >= 2 && isEscape(characters, at: index - 2) && characters[index - 1] == "\""
         while end < characters.count, !characters[end].isWhitespace, !"<>\"`".contains(characters[end]) {
             let escaped = isEscape(characters, at: end)
             let character = characters[escaped ? end + 1 : end]
@@ -616,24 +614,23 @@ public enum ConversationMarkdown {
             }
             text.append(character)
             end += escaped ? 2 : 1
-            if escaped { lastEscapedEnd = end }
+            if escaped { escapedEnds.insert(end) }
         }
+        let closedWithQuote = end < characters.count && characters[end] == "\""
         let punctuation = first == "h" ? ".,;:!?'*_”’" : ".,;:!?'*”’"
         // Sentence punctuation and a wrapping bracket are not part of the address.
-        while end > lastEscapedEnd {
+        while end > index {
             let last = characters[end - 1]
-            if last == ")", parentheses < 0 { parentheses += 1 }
+            if escapedEnds.contains(end) {
+                guard escapedQuote, !closedWithQuote, last == "\"" else { break }
+                end -= 2
+                text.removeLast()
+                continue
+            } else if last == ")", parentheses < 0 { parentheses += 1 }
             else if last == "]", brackets < 0 { brackets += 1 }
             else if last == "}", braces < 0 { braces += 1 }
             else if !punctuation.contains(last) { break }
             end -= 1
-            text.removeLast()
-        }
-        if end == lastEscapedEnd, let wrapper, text.last == wrapper,
-           (wrapper != ")" || parentheses < 0),
-           (wrapper != "]" || brackets < 0),
-           (wrapper != "}" || braces < 0) {
-            end -= 2
             text.removeLast()
         }
         let reference = String(text)

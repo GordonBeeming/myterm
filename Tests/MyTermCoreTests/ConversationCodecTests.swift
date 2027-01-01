@@ -327,6 +327,12 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(ConversationMarkdown.inlines(#"(/tmp/a\).md)"#), [
             .init("("), .init("/tmp/a).md", link: URL(filePath: "/tmp/a).md")), .init(")"),
         ])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"(/tmp/a\))"#), [
+            .init("("), .init("/tmp/a)", link: URL(filePath: "/tmp/a)")), .init(")"),
+        ])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"\"/tmp/my\_report.md.\""#), [
+            .init("\""), .init("/tmp/my_report.md", link: file), .init(".\""),
+        ])
     }
 
     func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {
