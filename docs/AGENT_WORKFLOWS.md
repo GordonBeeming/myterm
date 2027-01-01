@@ -228,4 +228,6 @@ Codex keeps its own `/` commands to its terminal interface, so a Codex conversat
 
 ### Questions from the agent
 
-When an agent asks several questions at once they arrive as one card with a step for each. Pick an option, add a note to it if you want the agent to read one, or type your own answer. Nothing is sent until you answer the last step. A preview appears beside the options when the agent supplied one, which only Claude Code does. The card shows on every device attached to the conversation, and the first answer wins.
+When an agent asks several questions at once, they arrive as one card with a step for each. Picking a single choice advances automatically. When you choose several options or pick one with a preview, continue when you're ready. Use the note button beside an option to select it and write a note, then choose **Answer**.
+
+After the last question, you can edit any answer in the review. Choose **Submit answers** to send them. The card appears on every device attached to the conversation, and the first submission wins.

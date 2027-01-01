@@ -489,7 +489,7 @@ final class ConversationCommandMenuTests: XCTestCase {
         model.promptNotes["g1"] = ["a": " only here ", "b": "not chosen"]
         XCTAssertEqual(model.previewedOption(of: first)?.preview, "a preview")
         XCTAssertFalse(model.canSubmit(group))
-        XCTAssertEqual(model.questionStep(in: group), 0, "answering does not move on")
+        XCTAssertEqual(model.questionStep(in: group), 0, "updating a draft does not navigate")
         model.promptText["g1"] = "typing"
         XCTAssertEqual(model.questionStep(in: group), 0)
         model.promptText["g1"] = nil
@@ -505,6 +505,42 @@ final class ConversationCommandMenuTests: XCTestCase {
         XCTAssertEqual(sent.map(\.prompt), ["g1", "g2"])
         XCTAssertEqual(sent.first?.decision, .question(choices: ["a"], text: nil, notes: ["a": "only here"]))
         XCTAssertEqual(sent.last?.decision, .question(choices: ["b"], text: nil, notes: nil))
+    }
+
+    func testSingleChoiceAdvancesToReviewAndEditsStayLocalUntilSubmit() async throws {
+        let (model, transport, group) = try await askTwo()
+        let first = group.prompts[0].request
+        let second = group.prompts[1].request
+        let quickChoice = try XCTUnwrap(first.options.first { $0.id == "b" })
+
+        model.selectAndAdvance(quickChoice, in: first) { model.advanceQuestion(from: 0, in: group) }
+        XCTAssertEqual(model.questionStep(in: group), 1)
+        model.promptText[second.prompt] = "  A different answer  "
+        model.advanceQuestion(from: 1, in: group)
+        XCTAssertEqual(model.questionStep(in: group), group.count)
+        XCTAssertEqual(model.draftAnswerLines(for: first), ["B"])
+        XCTAssertEqual(model.draftAnswerLines(for: second), ["A different answer"])
+
+        model.showQuestion(0, in: group)
+        let previewChoice = try XCTUnwrap(first.options.first { $0.id == "a" })
+        model.selectAndAdvance(previewChoice, in: first) { model.advanceQuestion(from: 0, in: group) }
+        XCTAssertEqual(model.questionStep(in: group), 0)
+        model.selectForNote(quickChoice, in: first)
+        XCTAssertEqual(model.questionStep(in: group), 0)
+        model.promptNotes[first.prompt] = ["b": "Please keep this"]
+        model.advanceQuestion(from: 0, in: group)
+        XCTAssertEqual(model.questionStep(in: group), group.count)
+        XCTAssertEqual(model.draftAnswerLines(for: first), ["B", "Note — Please keep this"])
+        let beforeSubmit = await transport.requests(of: .answer)
+        XCTAssertTrue(beforeSubmit.isEmpty)
+
+        await model.submit(group)
+        let answers = await transport.requests(of: .answer)
+        let sent = try answers.map { try JSONDecoder().decode(ConversationRequest.Answer.self, from: $0.payload) }
+        XCTAssertEqual(sent.map(\.decision), [
+            .question(choices: ["b"], text: nil, notes: ["b": "Please keep this"]),
+            .question(choices: [], text: "A different answer", notes: nil),
+        ])
     }
 
     func testATooLongNoteStopsTheWholeGroup() async throws {
