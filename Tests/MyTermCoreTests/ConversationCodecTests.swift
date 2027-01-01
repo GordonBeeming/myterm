@@ -275,6 +275,11 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(ConversationMarkdown.inlines("`/tmp/a (1).html`"), [
             .init("/tmp/a (1).html", isCode: true, link: file),
         ])
+        XCTAssertEqual(ConversationMarkdown.inlines("`/tmp/a%20b.html` `file:///tmp/a%20b.html`"), [
+            .init("/tmp/a%20b.html", isCode: true, link: URL(filePath: "/tmp/a%20b.html")),
+            .init(" "),
+            .init("file:///tmp/a%20b.html", isCode: true, link: URL(filePath: "/tmp/a b.html")),
+        ])
         XCTAssertEqual(ConversationMarkdown.inlines("{/tmp/a%20(1).html}"), [
             .init("{"), .init("/tmp/a%20(1).html", link: file), .init("}"),
         ])
@@ -319,6 +324,9 @@ final class ConversationMarkdownTests: XCTestCase {
         ])
         let mixed = URL(filePath: "/tmp/a(1)", directoryHint: .notDirectory)
         XCTAssertEqual(ConversationMarkdown.inlines(#"/tmp/a\(1)"#), [.init("/tmp/a(1)", link: mixed)])
+        XCTAssertEqual(ConversationMarkdown.inlines(#"(/tmp/a\).md)"#), [
+            .init("("), .init("/tmp/a).md", link: URL(filePath: "/tmp/a).md")), .init(")"),
+        ])
     }
 
     func testAutomaticLinksRespectCodeAndExplicitDestinations() throws {

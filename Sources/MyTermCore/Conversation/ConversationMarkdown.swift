@@ -416,7 +416,7 @@ public enum ConversationMarkdown {
                 // Code keeps its backslashes except the escape used for a table pipe.
                 run.text = inTableCell ? span.text.replacingOccurrences(of: "\\|", with: "|") : span.text
                 run.isCode = true
-                if labels == 0 { run.link = automaticLink(run.text) }
+                if labels == 0 { run.link = automaticLink(run.text, literalPath: true) }
                 emit(run)
                 index = span.end
             } else if character == "[", style.link == nil, labels < deepestLabel,
@@ -565,12 +565,12 @@ public enum ConversationMarkdown {
         return (label, webURL(destination) ?? fileURL(destination), end + 1)
     }
 
-    private static func automaticLink(_ text: String) -> URL? {
+    private static func automaticLink(_ text: String, literalPath: Bool = false) -> URL? {
         if text.hasPrefix("/") {
             // Arguments to a slash command can themselves contain paths or version numbers.
             let firstWord = text.dropFirst().prefix { !$0.isWhitespace }
             guard firstWord.contains("/") || firstWord.contains(".") else { return nil }
-            return fileURL(text)
+            return fileURL(text, literalPath: literalPath)
         }
         guard !text.contains(where: \.isWhitespace) else { return nil }
         if text.hasPrefix("file://") { return fileURL(text) }
@@ -582,6 +582,7 @@ public enum ConversationMarkdown {
         -> (text: String, url: URL, end: Int)? {
         let first = characters[index]
         guard first == "/" || first == "f" || first == "h" else { return nil }
+        if first == "/", index + 1 < characters.count, characters[index + 1] == "/" { return nil }
         if index > 0 {
             let previous = characters[index - 1]
             if first == "/" {
@@ -604,12 +605,6 @@ public enum ConversationMarkdown {
         while end < characters.count, !characters[end].isWhitespace, !"<>\"`".contains(characters[end]) {
             let escaped = isEscape(characters, at: end)
             let character = characters[escaped ? end + 1 : end]
-            if escaped, character == wrapper,
-               (character != ")" || parentheses == 0),
-               (character != "]" || brackets == 0),
-               (character != "}" || braces == 0) {
-                break
-            }
             switch character {
             case "(": parentheses += 1
             case ")": parentheses -= 1
@@ -634,6 +629,13 @@ public enum ConversationMarkdown {
             end -= 1
             text.removeLast()
         }
+        if end == lastEscapedEnd, let wrapper, text.last == wrapper,
+           (wrapper != ")" || parentheses < 0),
+           (wrapper != "]" || brackets < 0),
+           (wrapper != "}" || braces < 0) {
+            end -= 2
+            text.removeLast()
+        }
         let reference = String(text)
         guard let url = automaticLink(reference) else { return nil }
         return (reference, url, end)
@@ -641,10 +643,10 @@ public enum ConversationMarkdown {
 
     /// An absolute path or `file:` URL, naming a file on the server. A line number after it is
     /// dropped, since the address is of the file. Relative paths have no folder to resolve against.
-    private static func fileURL(_ destination: String) -> URL? {
+    private static func fileURL(_ destination: String, literalPath: Bool = false) -> URL? {
         var path: String
         if destination.hasPrefix("/"), !destination.hasPrefix("//") {
-            path = destination.removingPercentEncoding ?? destination
+            path = literalPath ? destination : destination.removingPercentEncoding ?? destination
         } else if let url = URL(string: destination), url.scheme?.lowercased() == "file",
                   ["", "localhost"].contains(url.host() ?? "") {
             path = url.path(percentEncoded: false)
