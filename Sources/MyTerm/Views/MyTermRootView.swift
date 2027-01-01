@@ -443,12 +443,12 @@ private struct WorkspaceContentView: View {
                     model.toggleJumpPalette()
                 }
                 if !showsInboxInSidebar { sessionInboxButton }
-                Button(action: model.createTerminalTab) {
+                Button(action: { model.createTerminalTab() }) {
                     Label("New Terminal Tab", systemImage: "plus.rectangle.on.rectangle")
                 }
                 .accessibilityLabel("New terminal tab")
 
-                Button(action: model.createBrowserTab) {
+                Button(action: { model.createBrowserTab() }) {
                     Label("New Browser Tab", systemImage: "globe")
                 }
                 .accessibilityLabel("New browser tab")
@@ -456,6 +456,10 @@ private struct WorkspaceContentView: View {
                 Menu("Split", systemImage: "rectangle.split.2x1") {
                     Button("Split Right") { model.splitFocusedTerminal(orientation: .horizontal) }
                     Button("Split Below") { model.splitFocusedTerminal(orientation: .vertical) }
+                    ServerChoiceMenu(title: "Split on", model: model) { server in
+                        Button("Right") { model.splitFocusedTerminal(orientation: .horizontal, on: server) }
+                        Button("Below") { model.splitFocusedTerminal(orientation: .vertical, on: server) }
+                    }
                 }
 
                 if model.showsAgentNotificationBell {
@@ -1205,6 +1209,9 @@ private struct WorkspaceFolderRow: View {
             }
             Divider()
             Button("New Workspace") { model.createWorkspace(in: folder.id) }
+            ServerChoiceMenu(title: "New Workspace on", model: model) { server in
+                Button("Create") { model.createWorkspace(in: folder.id, on: server) }
+            }
             Button("Rename Folder…") { model.beginRenamingFolder(folder.id) }
             Menu("Folder Color") {
                 ForEach(WorkspaceFolderColor.allCases, id: \.self) { color in

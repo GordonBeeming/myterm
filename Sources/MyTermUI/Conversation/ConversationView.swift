@@ -90,6 +90,7 @@ public struct ConversationView: View {
             } else {
                 Spacer(minLength: 0)
             }
+            if !model.entries.isEmpty { ConversationTimesButton() }
             if model.artifactCount > 0 {
                 Button {
                     model.isShowingArtifacts.toggle()
@@ -134,7 +135,7 @@ public struct ConversationView: View {
                 }
                 if !model.messageQueue.isEmpty { ConversationMessageQueue(model: model) }
                 ConversationComposer(model: model, isPaneFocused: isPaneFocused, onFocus: onFocus)
-                if model.status != nil || model.artifactCount > 0 {
+                if model.status != nil || model.artifactCount > 0 || !model.entries.isEmpty {
                     bottomRow
                 }
             }

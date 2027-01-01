@@ -125,6 +125,13 @@ struct WorkspaceTabStrip: View {
                         if model.offersConversations {
                             Button("New Conversation") { model.createConversationTab(in: tabGroup.id) }
                         }
+                        ServerChoiceMenu(title: "New on", model: model) { server in
+                            Button("Terminal Tab") { model.createTerminalTab(in: tabGroup.id, on: server) }
+                            Button("Browser Tab") { model.createBrowserTab(in: tabGroup.id, on: server) }
+                            if model.offersConversations {
+                                Button("Conversation") { model.createConversationTab(in: tabGroup.id, on: server) }
+                            }
+                        }
                     } label: {
                         Image(systemName: "plus")
                     }
@@ -214,6 +221,8 @@ struct WorkspaceTabStrip: View {
             marksFocus: tab.id == tabGroup.selectedTabID && marksFocusedPane,
             isDragged: isDragged,
             title: title(for: tab),
+            serverName: model.tabServerLabel(of: tab),
+            shortServerName: model.tabShortLabel(of: tab),
             agentAttention: model.agentAttention(forTab: tab.id),
             agentIdentity: model.agentIdentity(forTab: tab.id),
             claudeAccount: model.claudeAccount(forTab: tab.id),
@@ -393,6 +402,9 @@ private struct WorkspaceTabItem: View {
     let marksFocus: Bool
     let isDragged: Bool
     let title: String
+    /// Set only for a tab on another server, so that a command is not typed on the wrong machine.
+    let serverName: String?
+    let shortServerName: String?
     let agentAttention: AgentActivity?
     let agentIdentity: AgentIdentity?
     let claudeAccount: ClaudeAccount?
@@ -424,9 +436,29 @@ private struct WorkspaceTabItem: View {
         return claudeAccountLabel.map { "\(value), Claude account \($0)" } ?? value
     }
 
+    private var namedTitle: String { serverName.map { "\(title) · \($0)" } ?? title }
+
     private var helpText: String {
-        guard let claudeAccount else { return title }
-        return "\(title)\nClaude Code as \(claudeAccount.detail)"
+        guard let claudeAccount else { return namedTitle }
+        return "\(namedTitle)\nClaude Code as \(claudeAccount.detail)"
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .font(Theme.Font.ui(13, weight: isSelected ? .medium : .regular))
+            .foregroundStyle(isSelected ? Theme.textStrong : Theme.textSecondary)
+    }
+
+    private func titled(_ suffix: String) -> some View {
+        HStack(spacing: 6) {
+            titleText
+            Text("· \(suffix)")
+                .lineLimit(1)
+                .font(Theme.Font.ui(13))
+                .foregroundStyle(Theme.textSecondary)
+        }
     }
 
     var body: some View {
@@ -442,11 +474,19 @@ private struct WorkspaceTabItem: View {
                         .foregroundStyle(Theme.textSecondary)
                         .accessibilityHidden(true)
                 }
-                Text(title)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .font(Theme.Font.ui(13, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? Theme.textStrong : Theme.textSecondary)
+                // The title wins: the server's name is dropped before the title loses a letter, and stays
+                // in the tooltip and the accessibility label.
+                if let serverName {
+                    ViewThatFits(in: .horizontal) {
+                        titled(serverName)
+                        if let shortServerName {
+                            titled(shortServerName)
+                        }
+                        titleText
+                    }
+                } else {
+                    titleText
+                }
                 Spacer(minLength: 18)
             }
             .padding(.horizontal, 8)
@@ -476,7 +516,7 @@ private struct WorkspaceTabItem: View {
                     .onEnded { value in dragEnded(value.location) }
             )
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
+            .accessibilityLabel(namedTitle)
             .accessibilityValue(conversationState.map(ConversationWording.stateDescription) ?? accessibilityValue)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction(.default, select)
@@ -494,7 +534,7 @@ private struct WorkspaceTabItem: View {
             .opacity(isSelected || isHovering ? 1 : 0)
             .allowsHitTesting(isSelected || isHovering)
             .accessibilityHidden(!(isSelected || isHovering))
-            .accessibilityLabel("Close \(title) tab")
+            .accessibilityLabel("Close \(namedTitle) tab")
             .help("Close Tab")
             .padding(.trailing, 2)
         }

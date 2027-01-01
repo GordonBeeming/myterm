@@ -261,10 +261,24 @@ impl DirectoryAgreementKey {
     fn open_nonce(&self, challenge: &DirectoryKeyChallenge) -> Result<Zeroizing<[u8; 32]>> {
         let enc = decode::<65>(&challenge.encapsulated_key)?;
         let ciphertext = decode::<48>(&challenge.ciphertext)?;
-        let aad = challenge.aad()?;
+        let sealed = [&enc[..], &ciphertext[..]].concat();
+        let opened = self.open(INFO, challenge.aad()?.as_bytes(), &sealed)?;
+        let mut nonce = Zeroizing::new([0; 32]);
+        if opened.len() != nonce.len() {
+            return Err(Error::InvalidArtifact);
+        }
+        nonce.copy_from_slice(&opened);
+        Ok(nonce)
+    }
+
+    /// Opens one HPKE record laid out as the encapsulated key followed by the ciphertext.
+    pub(super) fn open(&self, info: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let (enc, ciphertext) = sealed
+            .split_first_chunk::<65>()
+            .ok_or(Error::InvalidArtifact)?;
         let context =
             HpkeContext(NonNull::new(unsafe { hpke_new() }).ok_or(Error::InvalidArtifact)?);
-        let mut nonce = Zeroizing::new([0; 32]);
+        let mut plaintext = Zeroizing::new(vec![0; ciphertext.len()]);
         let mut size = 0;
         // The initialized key, context and disjoint buffers live across both synchronous calls.
         let opened = unsafe {
@@ -275,24 +289,25 @@ impl DirectoryAgreementKey {
                 hpke_aes_256_gcm(),
                 enc.as_ptr(),
                 enc.len(),
-                INFO.as_ptr(),
-                INFO.len(),
+                info.as_ptr(),
+                info.len(),
             ) == 1
                 && hpke_open(
                     context.0.as_ptr(),
-                    nonce.as_mut_ptr(),
+                    plaintext.as_mut_ptr(),
                     &mut size,
-                    nonce.len(),
+                    plaintext.len(),
                     ciphertext.as_ptr(),
                     ciphertext.len(),
                     aad.as_ptr(),
                     aad.len(),
                 ) == 1
         };
-        if !opened || size != nonce.len() {
+        if !opened || size > plaintext.len() {
             return Err(Error::InvalidArtifact);
         }
-        Ok(nonce)
+        plaintext.truncate(size);
+        Ok(plaintext)
     }
 }
 
@@ -306,12 +321,27 @@ impl Drop for HpkeContext {
 }
 
 fn seal_nonce(key: &[u8; 65], aad: &[u8], nonce: &[u8; 32]) -> Result<([u8; 65], [u8; 48])> {
-    // The buffers are disjoint, fixed-width and remain live for the synchronous FFI calls.
+    let sealed = seal(key, INFO, aad, nonce)?;
+    let (enc, ciphertext) = sealed
+        .split_first_chunk::<65>()
+        .ok_or(Error::InvalidArtifact)?;
+    Ok((
+        *enc,
+        ciphertext.try_into().map_err(|_| Error::InvalidArtifact)?,
+    ))
+}
+
+/// Seals to a registered directory key with the directory's HPKE suite, returning the
+/// encapsulated key followed by the ciphertext.
+pub(super) fn seal(key: &[u8; 65], info: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    const ENCAPSULATED: usize = 65;
+    const TAG: usize = 16;
     let context = HpkeContext(NonNull::new(unsafe { hpke_new() }).ok_or(Error::InvalidArtifact)?);
-    let mut enc = [0; 65];
-    let mut ciphertext = [0; 48];
+    let mut sealed = vec![0; ENCAPSULATED + plaintext.len() + TAG];
+    let (enc, ciphertext) = sealed.split_at_mut(ENCAPSULATED);
     let (mut enc_size, mut ciphertext_size) = (0, 0);
-    let sealed = unsafe {
+    // The buffers are disjoint and remain live for the synchronous FFI calls.
+    let done = unsafe {
         hpke_setup(
             context.0.as_ptr(),
             enc.as_mut_ptr(),
@@ -322,24 +352,24 @@ fn seal_nonce(key: &[u8; 65], aad: &[u8], nonce: &[u8; 32]) -> Result<([u8; 65],
             hpke_aes_256_gcm(),
             key.as_ptr(),
             key.len(),
-            INFO.as_ptr(),
-            INFO.len(),
+            info.as_ptr(),
+            info.len(),
         ) == 1
             && hpke_seal(
                 context.0.as_ptr(),
                 ciphertext.as_mut_ptr(),
                 &mut ciphertext_size,
                 ciphertext.len(),
-                nonce.as_ptr(),
-                nonce.len(),
+                plaintext.as_ptr(),
+                plaintext.len(),
                 aad.as_ptr(),
                 aad.len(),
             ) == 1
     };
-    if !sealed || enc_size != enc.len() || ciphertext_size != ciphertext.len() {
+    if !done || enc_size != enc.len() || ciphertext_size != ciphertext.len() {
         return Err(Error::InvalidArtifact);
     }
-    Ok((enc, ciphertext))
+    Ok(sealed)
 }
 
 #[cfg(test)]

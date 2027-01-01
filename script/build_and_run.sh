@@ -162,6 +162,10 @@ if [[ "$RUST_WORKSPACES" == "1" ]]; then
 fi
 if [[ "$ISOLATED_RUST_WORKSPACES" == "1" ]]; then
   BUILD_ARGS+=(-Xswiftc -DMYTERM_ISOLATED_RUST_WORKSPACES)
+  # Only script/run_account_dev.sh asks for this: it points the app at a relay on this machine.
+  if [[ "${MYTERM_BUILD_TEST_RELAY_HOOK:-0}" == "1" ]]; then
+    BUILD_ARGS+=(-Xswiftc -DMYTERM_TEST_RELAY_HOOK)
+  fi
 fi
 
 if [[ "$MODE" == "--print-plan" ]]; then
@@ -280,6 +284,8 @@ cp "$ROOT_DIR/Packaging/Info.plist" "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c "Add :MyTermReleaseChannel string $RELEASE_CHANNEL" "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c 'Add :MyTermChannelConfigurationVersion integer 1' "$INFO_PLIST"
+# Read before switching back to a release: one without it sees only one server's terminals.
+/usr/libexec/PlistBuddy -c 'Add :MyTermSeveralServerOwners bool true' "$INFO_PLIST"
 if [[ "$RUST_RELEASE_REHEARSAL" == "1" || "$SHIP_RUST_WORKSPACES" == "1" ]]; then
   /usr/libexec/PlistBuddy -c 'Add :MyTermRustWorkspaces bool true' "$INFO_PLIST"
 fi
@@ -399,6 +405,11 @@ PY
     "$VERSION" "$BUILD_NUMBER" "$RELEASE_CHANNEL" "$SERVER_SHA256" "$MANAGER_SHA256" "$SERVER_BUNDLE_SHA256" > "$APP_RESOURCES/MyTermServerManifest.json"
 fi
 codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE"
+
+# Every packaged release, beta included, is built here.
+if [[ "$BUILD_CONFIGURATION" == "release" ]]; then
+  bash "$ROOT_DIR/script/check_no_test_hooks.sh" "$APP_BUNDLE"
+fi
 
 if [[ "$RUST_RELEASE_REHEARSAL" == "1" || "$SHIP_RUST_WORKSPACES" == "1" ]]; then
   bash "$ROOT_DIR/script/verify_rust_workspace_bundle.sh" "$APP_BUNDLE" "$BUNDLE_ID"

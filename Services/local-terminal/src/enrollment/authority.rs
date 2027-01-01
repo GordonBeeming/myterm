@@ -133,6 +133,10 @@ impl Authority {
                 sequence INTEGER PRIMARY KEY CHECK (sequence >= 0),
                 receipt BLOB NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS client_names (
+                endpoint_id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS client_admissions (
                 id TEXT PRIMARY KEY NOT NULL,
                 request_digest TEXT NOT NULL,
@@ -184,6 +188,21 @@ impl Authority {
             clock_start: wall_clock()?.max(last_clock),
             started_at: Instant::now(),
         })
+    }
+
+    /// What a device called itself. It only labels a list: nothing is decided by it.
+    pub fn name_client(&mut self, endpoint_id: &str, name: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR REPLACE INTO client_names (endpoint_id, name) VALUES (?1, ?2)",
+            [endpoint_id, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn client_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut statement = self.connection.prepare("SELECT endpoint_id, name FROM client_names")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn relay_location(&self) -> Result<Option<Signed>> {

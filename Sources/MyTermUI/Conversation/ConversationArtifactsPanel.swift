@@ -177,7 +177,7 @@ struct ConversationArtifactsPanel: View {
 
     private func row(_ artifact: ConversationArtifact) -> some View {
         let url = URL(string: artifact.url)
-        let reachable = url.map(model.canOpen) ?? false
+        let reachable = url.map(model.offersToOpen) ?? false
         return Button {
             model.open(artifact.url, fromAgent: false)
             if isCompact { model.isShowingArtifacts = false }

@@ -12,11 +12,11 @@ struct ConversationRoute: Hashable, Sendable {
     var baseFolder: String
     /// Tells one new conversation from the next, even in the same folder.
     var draftID: UUID? = nil
-    /// Set on a paired Mac, where a tab shows the conversation and keys its pane state and draft.
+    /// The tab that shows the conversation and keys its pane state and draft.
     var tabID: UUID? = nil
     var workspaceID: UUID? = nil
     var groupID: UUID? = nil
-    /// What a paired Mac chose for a tab that has no conversation yet.
+    /// The choice saved on a tab that has no conversation yet.
     var agent: ConversationAgent? = nil
     var folder: String? = nil
     var id: String {
@@ -37,6 +37,7 @@ final class ConversationDrafts {
         var text: String
         var picks: ConversationPicks
         var baseFolder: String
+        var attachments: [ConversationAttachedImage] = []
     }
 
     private struct Key: Hashable {
@@ -66,13 +67,15 @@ final class ConversationDrafts {
     }
 }
 
-/// The conversations of the one MyTerm server that is selected: whether it has them at all, the
-/// session that follows them and the pane state of those that have been opened.
+/// The conversations of one MyTerm server: the session that follows them and the pane state of those that have been opened.
 @MainActor
 @Observable
 final class CompanionConversationServer {
     static let settingKey = "usesConversations"
-    /// This device's own choice; the Mac's is not synced here.
+    /// On until someone turns it off. Every server runs conversations, so starting from off would
+    /// leave no visible way to start one.
+    static let settingDefault = true
+    /// This device's own choice.
     static let unifiedSkillTriggerKey = "usesUnifiedSkillTrigger"
     static let readingWidthKey = "usesConversationReadingWidth"
     static let needsUpdateMessage = "This server needs updating"
@@ -101,7 +104,7 @@ final class CompanionConversationServer {
     private(set) var presentingModel: ObjectIdentifier?
     /// Goes up when a tab's pane state is replaced, so the view asks for the new one.
     private var modelRevision = 0
-    /// A paired Mac binds the tab that started a conversation, and shows existing ones in tabs.
+    /// Binds the tab that started a conversation, and shows existing ones in tabs.
     @ObservationIgnored var conversationCreated: (@MainActor (ConversationRoute, ConversationSummary, String?) -> Void)?
     @ObservationIgnored var openExisting: (@MainActor (ConversationRoute, ConversationSummary) -> Void)?
 
@@ -112,7 +115,7 @@ final class CompanionConversationServer {
 
     @ObservationIgnored private var models: [String: ConversationViewModel] = [:]
     @ObservationIgnored private var modelRoutes: [ObjectIdentifier: ConversationRoute] = [:]
-    /// What each conversation tab showed in the latest list from the Mac.
+    /// What each conversation tab showed in the latest layout.
     @ObservationIgnored private var tabRoutes: [ConversationRoute] = []
     @ObservationIgnored private var tabsAwaitingBind: Set<UUID> = []
     /// How many views are showing each pane state.
@@ -123,7 +126,6 @@ final class CompanionConversationServer {
     @ObservationIgnored private let drafts: ConversationDrafts
     @ObservationIgnored private var settingChanges: Task<Void, Never>?
     private var listState = ListStatus.connecting
-    @ObservationIgnored private var preparation: Task<Void, Never>?
     @ObservationIgnored private var closed = false
     @ObservationIgnored private var suspended = false
     @ObservationIgnored private var folderChoice: CheckedContinuation<String?, Never>?
@@ -251,56 +253,17 @@ final class CompanionConversationServer {
             .filter { seen.insert($0).inserted }
     }
 
-    /// Checks the server and starts following its conversations. Nothing else may hold this
-    /// device's relay connection while it checks. Calling it again retries a server that failed.
-    func prepare(support: RelayConversationSupport, open: @escaping RelayServerOpener) async {
-        if let preparation {
-            await preparation.value
+    /// Follows the conversations over `link`, which also carries this server's requests.
+    func start(link: RelayServerLink) async {
+        guard session == nil, !closed else {
+            await link.close()
             return
         }
-        guard session == nil, !closed else { return }
-        guard !suspended else {
-            availability = .unreachable
-            return
-        }
-        let task = Task { await check(support: support, open: open) }
-        preparation = task
-        await task.value
-        preparation = nil
-    }
-
-    /// Gives the relay connection up to a terminal. A check cut short can be retried.
-    func stopChecking() async {
-        preparation?.cancel()
-        await preparation?.value
-    }
-
-    private func check(support: RelayConversationSupport, open: @escaping RelayServerOpener) async {
-        availability = .checking
-        do {
-            let hello = try ConversationFrameCodec.frame(
-                ConversationRequest.Hello(client: Self.clientInfo), id: UUID().uuidString)
-            let supported = try await support.supportsConversations(
-                server: serverID, hello: RelayConversationFrame(kind: hello.kind, payload: hello.payload),
-                open: open)
-            guard !closed else { return }
-            guard supported else {
-                availability = .needsUpdate
-                return
-            }
-            let link = RelayServerLink(open: open)
-            self.link = link
-            channel = link
-            if suspended { await link.suspend() }
-            await follow(RelayConversationTransport(link: link))
-            await link.startConversations()
-        } catch {
-            guard !closed else { return }
-            availability = .unreachable
-            guard !Task.isCancelled else { return }
-            await DiagnosticsLog.shared.record(category: "conversation", "support check failed",
-                                               detail: error.localizedDescription)
-        }
+        self.link = link
+        channel = link
+        if suspended { await link.suspend() }
+        await follow(RelayConversationTransport(link: link))
+        await link.startConversations()
     }
 
     /// Follows the server behind `transport`.
@@ -339,15 +302,31 @@ final class CompanionConversationServer {
             }
         }
 
+        /// A page this device could load by address alone may still be one only the server can find,
+        /// such as a name on its private network.
+        static func placed(_ url: URL, isReachable: Bool,
+                           resolve: RemoteNameResolver = RemoteNames.system) async -> Opening {
+            let opening = Opening(url, isReachable: isReachable)
+            guard opening == .web, let host = url.host(percentEncoded: false),
+                  await RemoteLoopback.placement(of: host, resolve: resolve) == .server else { return opening }
+            return .serverPage
+        }
+
         var problem: String? {
-            switch self {
-            case .web: nil
-            case .serverPage: "Opening pages from the server is not available yet."
-            case .serverFile: "Downloading files to this device is not available yet."
-            case .unsupported: "That link can't be opened on this device."
-            }
+            self == .unsupported ? "That link can't be opened on this device." : nil
         }
     }
+
+    /// Something only the server has, which the app opens on the conversation's behalf.
+    struct ServerTarget: Equatable {
+        let url: URL
+        let route: ConversationRoute
+    }
+    var serverTarget: ServerTarget?
+    /// How a link's host name is looked up, to tell whose network it is on.
+    @ObservationIgnored var resolveNames: RemoteNameResolver = RemoteNames.system
+    /// Where this server's conversations put and read images.
+    @ObservationIgnored var imageFiles: ConversationImageFiles?
 
     /// The pane state for a conversation, kept while this server is selected.
     func model(for route: ConversationRoute) -> ConversationViewModel? {
@@ -360,6 +339,7 @@ final class CompanionConversationServer {
                               picks: saved?.picks ?? ConversationPicks(
                                   agent: route.agent, project: route.folder == route.baseFolder ? nil : route.folder))
         model.draft = saved?.text ?? ""
+        model.restoreAttachments(saved?.attachments ?? [])
         models[route.id] = model
         if isNew {
             let replaced = newConversation
@@ -386,12 +366,14 @@ final class CompanionConversationServer {
             openURL: { url, _ in opener.open(url) },
             pickFolderElsewhere: { await opener.server?.pickFolder(for: opener.model) })
         opener.canOpen = model.canOpen
+        model.opensOnServer = { Opening($0, isReachable: false) == .serverPage }
         opener.model = ObjectIdentifier(model)
         // Without this the file rows are disabled and give no reason.
         model.openFile = { [weak self] path in
             self?.presentingModel = opener.model
-            self?.openProblem = Opening(URL(fileURLWithPath: path), isReachable: false).problem
+            self?.openOnServer(URL(fileURLWithPath: path), from: opener.model)
         }
+        model.imageFiles = imageFiles
         model.onConversationCreated = { [weak self, weak model] summary, replacing in
             guard let self, let model else { return }
             if let current = modelRoutes[ObjectIdentifier(model)], current.tabID != nil {
@@ -414,7 +396,7 @@ final class CompanionConversationServer {
     }
 
     /// A tab's binding can change under a pane that already has it open. `awaiting` names the tabs
-    /// this device is still binding itself, whose panes are ahead of the Mac's list.
+    /// this device is still binding itself, whose panes are ahead of the layout.
     func follow(tabs: [ConversationRoute], awaiting: Set<UUID>) {
         tabRoutes = tabs
         tabsAwaitingBind = awaiting
@@ -446,7 +428,7 @@ final class CompanionConversationServer {
         }
     }
 
-    /// The Mac showed a tab's conversation in another tab, so its pane state goes with it.
+    /// Another tab showed a tab's conversation in another tab, so its pane state goes with it.
     func move(from origin: ConversationRoute, to destination: ConversationRoute) {
         guard origin.id != destination.id, let model = models[origin.id],
               model.conversationID == destination.conversationID else { return }
@@ -556,7 +538,8 @@ final class CompanionConversationServer {
         let last = newConversation?.model
         let ordered = models.values.filter { $0 !== last } + [last].compactMap(\.self)
         for model in ordered where !model.draft.isEmpty {
-            drafts.keep(ConversationDrafts.Draft(text: model.draft, picks: model.picks, baseFolder: model.baseFolder),
+            drafts.keep(ConversationDrafts.Draft(text: model.draft, picks: model.picks, baseFolder: model.baseFolder,
+                                                 attachments: model.heldAttachments),
                         serverID: serverID, conversationID: model.conversationID,
                         tabID: modelRoutes[ObjectIdentifier(model)]?.tabID)
         }
@@ -585,7 +568,6 @@ final class CompanionConversationServer {
     /// The app has left the screen: nothing connects, or keeps checking, until `resume`.
     func suspend() async {
         suspended = true
-        await stopChecking()
         await channel?.suspend()
     }
 
@@ -598,8 +580,6 @@ final class CompanionConversationServer {
         closed = true
         settingChanges?.cancel()
         finishPickingFolder(nil)
-        preparation?.cancel()
-        await preparation?.value
         // A held message waits on the person, and stopping the session does not end that send.
         for model in models.values { model.shutDown() }
         session?.stop()
@@ -613,6 +593,11 @@ final class CompanionConversationServer {
         link = nil
     }
 
+    private func openOnServer(_ url: URL, from model: ObjectIdentifier?) {
+        guard let model, let route = modelRoutes[model] else { return }
+        serverTarget = ServerTarget(url: url, route: route)
+    }
+
     @MainActor
     private final class PageOpener {
         weak var server: CompanionConversationServer?
@@ -623,12 +608,15 @@ final class CompanionConversationServer {
 
         func open(_ url: URL) {
             guard let server else { return }
+            let model = model
             server.presentingModel = model
-            let opening = Opening(url, isReachable: canOpen?(url) == true)
-            if let problem = opening.problem {
-                server.openProblem = problem
-            } else {
-                server.presentedPage = PresentedPage(url: url)
+            let isReachable = canOpen?(url) == true
+            Task {
+                switch await Opening.placed(url, isReachable: isReachable, resolve: server.resolveNames) {
+                case .web: server.presentedPage = PresentedPage(url: url)
+                case .serverPage, .serverFile: server.openOnServer(url, from: model)
+                case .unsupported: server.openProblem = Opening.unsupported.problem
+                }
             }
         }
     }

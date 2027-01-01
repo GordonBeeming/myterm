@@ -1,5 +1,10 @@
 import MyTermCore
 import SwiftUI
+import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+import UIKit
+#endif
 
 struct ConversationComposer: View {
     @Bindable var model: ConversationViewModel
@@ -115,6 +120,7 @@ struct ConversationComposer: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Browse commands and skills")
                 }
+                if model.imageFiles != nil { ConversationAttachMenu(model: model) }
                 Spacer(minLength: 0)
                 actions
             }
@@ -123,6 +129,15 @@ struct ConversationComposer: View {
         .padding(.vertical, Theme.Spacing.md)
         .conversationCard(radius: Theme.Radius.field, fill: Theme.surface)
         .disabled(!model.isConnected || model.summary?.archived == true)
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL)
+            guard model.imageFiles != nil, !files.isEmpty else { return false }
+            model.addAttachments(files.map { ConversationImageFiles.Source(picked: $0) })
+            return true
+        }
+        .onChange(of: model.isConnected) { _, connected in
+            if connected { model.retryFailedAttachments() }
+        }
     }
 
     private var placeholder: String {

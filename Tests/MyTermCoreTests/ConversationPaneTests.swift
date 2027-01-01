@@ -189,6 +189,45 @@ final class ConversationPaneTests: XCTestCase {
         XCTAssertFalse(files.isEnabled)
     }
 
+    func testEverySwitchIsKeptInACopyThatOutlivesARestart() throws {
+        let restore = directory.appendingPathComponent("profile/restore-state")
+        let durable = ConversationServerFiles.durableDirectory(besideRestoreDirectory: restore)
+        XCTAssertEqual(durable.path, directory.appendingPathComponent("profile/conversation-switches").path)
+        let files = ConversationServerFiles(directory: directory.appendingPathComponent("runtime"),
+                                            durableDirectory: durable)
+        try files.enable()
+        try files.writeSetupScript("/usr/local/bin/setup")
+        try files.setFullAccess(true, approvesAll: true)
+        let names = ["conversations.enabled", "conversations.setup-script",
+                     "conversations.full-access", "conversations.approve-all"]
+        for name in names {
+            let copy = durable.appendingPathComponent(name)
+            XCTAssertEqual(try Data(contentsOf: copy), try Data(contentsOf: files.directory.appendingPathComponent(name)), name)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: copy.path)[.posixPermissions] as? Int, 0o600, name)
+        }
+        try files.setFullAccess(false, approvesAll: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: durable.appendingPathComponent("conversations.full-access").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: durable.appendingPathComponent("conversations.approve-all").path))
+
+        try files.forgetDurableEnablement()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: durable.appendingPathComponent("conversations.enabled").path),
+                      "never chosen is not off, so what joining an account turned on stays on")
+
+        try files.recordTurnedOff(true)
+        let off = durable.appendingPathComponent("conversations.disabled")
+        XCTAssertEqual(try Data(contentsOf: off), Data())
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: off.path)[.posixPermissions] as? Int, 0o600)
+        try files.enable()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: off.path), "saved panes needing a host are not a choice")
+        try files.forgetDurableEnablement()
+        XCTAssertTrue(files.isEnabled, "the running server keeps its own switch")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: durable.appendingPathComponent("conversations.enabled").path))
+
+        try files.recordTurnedOff(false)
+        try files.recordTurnedOff(false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: off.path))
+    }
+
     func testPaletteOffersANewConversationByName() {
         XCTAssertEqual(
             JumpPalette.newConversationRow(for: JumpPaletteQuery(parsing: "new conv"))?.destination, .newConversation)

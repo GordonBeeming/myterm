@@ -403,6 +403,10 @@ private struct JumpPaletteTextField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSTextField {
         let field = JumpPaletteNSTextField(string: text)
         field.delegate = context.coordinator
+        field.onJoinWindow = { [weak field, weak coordinator = context.coordinator] in
+            guard let field, let coordinator else { return }
+            coordinator.focusIfRequested(field, token: coordinator.parent.focusToken)
+        }
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -435,6 +439,14 @@ private struct JumpPaletteTextField: NSViewRepresentable {
 
     /// Keeps menu shortcuts that act on the pane under the palette from firing while it is open.
     final class JumpPaletteNSTextField: NSTextField {
+        /// Called once the field is in a window, which can be well after SwiftUI made it.
+        var onJoinWindow: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { onJoinWindow?() }
+        }
+
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             switch JumpPaletteKeyEquivalents.decision(
                 characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags
@@ -454,10 +466,11 @@ private struct JumpPaletteTextField: NSViewRepresentable {
 
         func focusIfRequested(_ field: NSTextField, token: UInt64) {
             guard token != lastFocusedToken else { return }
-            lastFocusedToken = token
-            DispatchQueue.main.async { [weak field] in
-                guard let field, let window = field.window else { return }
-                window.makeFirstResponder(field)
+            DispatchQueue.main.async { [weak self, weak field] in
+                // A field that isn't in a window yet keeps the request, and asks again when it is.
+                guard let self, let field, let window = field.window, token != self.lastFocusedToken,
+                      window.makeFirstResponder(field) else { return }
+                self.lastFocusedToken = token
                 if let editor = field.currentEditor() {
                     editor.selectedRange = NSRange(location: editor.string.utf16.count, length: 0)
                 }

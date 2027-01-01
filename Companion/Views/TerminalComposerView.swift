@@ -19,7 +19,7 @@ struct TerminalComposerView: View {
         canSend && !draft.requiresRepeatConfirmation
     }
     private var canSend: Bool {
-        scene.connectionPhase == .online && scene.selectedConnectionID == route.connectionID
+        scene.serverProblem(route.serverID) == nil
             && surface?.ownsControl == true && surface?.isAwaitingCheckpoint == false
             && !draft.isSending && !draft.text.isEmpty
     }
@@ -260,11 +260,9 @@ private struct TerminalSnippetPicker: View {
     @State private var errorMessage: String?
 
     private var isOnline: Bool {
-        scene.selectedConnectionID == route.connectionID && scene.connectionPhase == .online
-            && scene.hasFreshProjection && scene.projection?.terminalSnippets != nil
+        scene.account != nil && scene.projection != nil
     }
     private var snippets: [TerminalSnippet] {
-        guard scene.selectedConnectionID == route.connectionID else { return [] }
         return scene.projection?.terminalSnippets ?? []
     }
 
@@ -278,7 +276,7 @@ private struct TerminalSnippetPicker: View {
                         ForEach(TerminalSnippet.Kind.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
                     Toggle("Only this workspace", isOn: $workspaceOnly)
-                    Button("Save current draft to Mac") {
+                    Button("Save current draft to account") {
                         let snippet = TerminalSnippet(id: creation.id, title: title, text: draft.text, kind: kind,
                             workspaceID: workspaceOnly ? route.workspaceID : nil)
                         mutate(snippet)
@@ -287,12 +285,12 @@ private struct TerminalSnippetPicker: View {
                               || draft.text.isEmpty || draft.text.utf8.count > TerminalComposerDraft.maximumUTF8Bytes)
                     .accessibilityIdentifier("save-terminal-snippet")
                 } footer: {
-                    Text("Stored on this Mac and shared with its paired companions. Choosing an entry fills Compose for review; it never adds Return.")
+                    Text("Stored with your account and shared with your devices. Choosing an entry fills Compose for review; it never adds Return.")
                 }
                 if !isOnline {
                     Section {
                         Text(scene.projection?.terminalSnippets == nil
-                             ? "This Mac does not offer a shared catalog yet. Connect to an updated MyTerm host."
+                             ? "Your workspaces have not loaded yet."
                              : "Offline: showing the last catalog received. Reconnect to save, edit or delete entries.")
                             .foregroundStyle(.secondary)
                     }
@@ -348,7 +346,7 @@ private struct TerminalSnippetPicker: View {
         Task { @MainActor in
             defer { isSaving = false }
             do {
-                try await scene.updateSharedSnippet(snippet, deleting: id, route: route)
+                try await scene.updateSharedSnippet(snippet, deleting: id)
                 if let snippet { creation.didConfirmSave(of: snippet.id) }
                 title = ""
             } catch { errorMessage = "Change is unconfirmed. Refresh the catalog before trying again. " + error.localizedDescription }
@@ -391,12 +389,12 @@ private struct CompanionSnippetEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isSaving) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save to Mac") {
+                    Button("Save to account") {
                         isSaving = true
                         Task { @MainActor in
                             defer { isSaving = false }
                             do {
-                                try await scene.updateSharedSnippet(snippet, route: route)
+                                try await scene.updateSharedSnippet(snippet)
                                 dismiss()
                             } catch { errorMessage = "Save is unconfirmed. Check the catalog before trying again. " + error.localizedDescription }
                         }

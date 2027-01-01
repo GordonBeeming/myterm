@@ -472,8 +472,12 @@ fn the_status_reply_matches_the_sample_the_app_decodes() -> io::Result<()> {
             fixture_id(0x66),
             ResumeState::Failed(ResumeFailure::FolderMissing),
         ),
+        (fixture_id(0x77), ResumeState::Back),
     ];
-    let status = status_reply("none", 4242, None, agents, resumes);
+    let lost = BTreeSet::from(["permissionMode".to_owned()]);
+    // One that is not back yet has lost nothing so far.
+    let not_kept = BTreeMap::from([(fixture_id(0x33), &lost), (fixture_id(0x77), &lost)]);
+    let status = status_reply("none", 4242, None, agents, resumes, &not_kept);
     assert_eq!(by_session(status), by_session(fixture));
     Ok(())
 }
@@ -505,7 +509,7 @@ fn a_status_with_thousands_of_sessions_stays_within_a_frame() -> io::Result<()> 
         })
         .collect();
     let error = "The restart was cancelled because the terminal sessions could not be saved.";
-    let status = status_reply("restarting", u32::MAX, Some(error), agents, resumes);
+    let status = status_reply("restarting", u32::MAX, Some(error), agents, resumes, &BTreeMap::new());
     let length = serde_json::to_vec(&status)?.len();
     assert!(length < MAX_FRAME, "{length}");
     for key in ["busy", "agentsTotal", "resumesTotal"] {
@@ -527,6 +531,36 @@ fn a_status_with_thousands_of_sessions_stays_within_a_frame() -> io::Result<()> 
 }
 
 #[test]
+fn a_full_status_of_agents_that_all_lost_something_stays_within_a_frame() -> io::Result<()> {
+    let id = |number: u32| {
+        let mut id = [0xff; 16];
+        id[..4].copy_from_slice(&number.to_be_bytes());
+        id
+    };
+    let agents = (0..2000)
+        .map(|number| AgentEntry {
+            session: id(number),
+            awaiting_input: true,
+            for_seconds: u64::MAX,
+            quiet_seconds: u64::MAX,
+            resumable: false,
+        })
+        .collect();
+    let resumes = (0..2000).map(|number| (id(number), ResumeState::Back)).collect();
+    let lost = ["launchOptions", "permissionMode", "pluginMissing"].map(str::to_owned).into();
+    let not_kept = (1500..2000).map(|number| (id(number), &lost)).collect();
+    let error = "The restart was cancelled because the terminal sessions could not be saved.";
+    let status = status_reply("restarting", u32::MAX, Some(error), agents, resumes, &not_kept);
+    let length = serde_json::to_vec(&status)?.len();
+    assert!(length < MAX_FRAME, "{length}");
+    let listed = status["resumes"].as_array().map_or(0, |entries| {
+        entries.iter().filter(|entry| entry["notKept"].as_array().is_some_and(|codes| codes.len() == 3)).count()
+    });
+    assert_eq!(listed, MAX_STATUS_ENTRIES, "what was lost is listed before what was not");
+    Ok(())
+}
+
+#[test]
 fn the_activity_clock_restarts_only_when_the_activity_changes() {
     let mut scanner = AgentActivityScanner::default();
     assert!(scanner.observe(&report("working")));
@@ -543,4 +577,96 @@ fn the_activity_clock_restarts_only_when_the_activity_changes() {
         !scanner.observe(&report("exited")),
         "an agent leaving is not one that came back"
     );
+}
+
+/// A server with one shell that is being stopped. It stands for one the kernel never finishes.
+fn with_a_stuck_shell(
+    directory: &TestDirectory,
+    grace: Duration,
+) -> io::Result<(Server, libc::pid_t)> {
+    let path = directory.0.join("s");
+    let ready = directory.0.join("ready");
+    let mut server = Server::bind(&path, |_| Ok(()), Shell::for_test())?;
+    let mut socket = UnixStream::connect(&path)?;
+    let script = format!("trap '' HUP; : > '{}'; while :; do sleep 0.1; done", ready.display());
+    let settings = serde_json::json!({ "shell": "/bin/sh", "arguments": ["-c", script] });
+    let mut request = [[22; 16], [23; 16]].concat();
+    request.extend(serde_json::to_vec(&settings)?);
+    send(&mut socket, LAUNCH, &request)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "the shell did not start");
+        server.step(20)?;
+    }
+    let (_, session) = server.sessions.drain().next().ok_or(io::ErrorKind::NotFound)?;
+    let mut shell = session.pty.begin_stop_with_grace(grace);
+    shell.never_reaped = true;
+    let pid = libc::pid_t::try_from(shell.id()).map_err(io::Error::other)?;
+    server.stopping_shells.push(shell);
+    Ok((server, pid))
+}
+
+#[test]
+fn a_server_leaves_without_a_killed_shell_that_stays() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    // Longer than it waits after a kill, so that leaving before the kill would show.
+    let grace = KILLED_SHELL_LIMIT + Duration::from_millis(500);
+    let (server, pid) = with_a_stuck_shell(&directory, grace)?;
+    // SAFETY: it only asks whether the process is there.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the hangup ended it");
+    let began = Instant::now();
+    drop(server);
+    let took = began.elapsed();
+    assert!(took >= KILLED_SHELL_LIMIT + Duration::from_secs(1), "it left after {took:?}");
+    assert!(took < grace + KILLED_SHELL_LIMIT * 3, "it left after {took:?}");
+    let mut status = 0;
+    // SAFETY: the shell is a child of this process, and nothing else waits for it.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) }, pid);
+    assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL);
+    Ok(())
+}
+
+/// A session that was closed holds a place, and keeps its owner from being empty, until its shell
+/// is gone.
+#[test]
+fn a_killed_shell_that_stays_does_not_hold_its_place() -> io::Result<()> {
+    for whole_session in [false, true] {
+        let directory = TestDirectory::new()?;
+        let (mut server, pid) = with_a_stuck_shell(&directory, Duration::from_millis(200))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if whole_session {
+            // How a restart waits for the shells.
+            let mut shell = server.stopping_shells.pop().ok_or(io::ErrorKind::NotFound)?;
+            shell.whole_session = true;
+            while !shell.advance(&SessionTable::scan()) {
+                assert!(Instant::now() < deadline, "the restart still waits for the shell");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        while !server.stopping_shells.is_empty() {
+            assert!(Instant::now() < deadline, "it still waits for the shell");
+            server.step(20)?;
+        }
+        let mut status = 0;
+        // SAFETY: the shell is a child of this process, and nothing else waits for it.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) }, pid);
+        assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL);
+    }
+    Ok(())
+}
+
+/// The same when the shell had left already, which a signal cannot reach.
+#[test]
+fn a_server_leaves_without_a_shell_that_is_on_its_way_out() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let (server, pid) = with_a_stuck_shell(&directory, Duration::from_secs(1))?;
+    // SAFETY: the shell is a child of this process.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let began = Instant::now();
+    drop(server);
+    assert!(began.elapsed() < Duration::from_secs(5), "it left after {:?}", began.elapsed());
+    let mut status = 0;
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) }, pid);
+    Ok(())
 }

@@ -48,6 +48,12 @@ struct LocalRustServerRestarter: ServerRestarting {
         try await Task.detached { try refreshRegistration() }.value
     }
 
+    func move(_ request: ServerMoveRequest) async throws -> ServerMoveAnswer {
+        let connection = try await connect()
+        defer { connection.disconnect() }
+        return try await connection.moveSessions(request)
+    }
+
     func send(_ action: ServerRestartAction, ownerPid: UInt32?) async throws -> ServerRestartAnswer {
         let connection = try await connect()
         defer { connection.disconnect() }

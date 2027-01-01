@@ -354,7 +354,7 @@ On your Mac, open the compatible **myterm-dev** build and go to **Settings → C
 
 1. Paste the complete generated URL, including its fragment, into **Relay address or setup link**.
 2. Choose **Continue** and complete passkey registration in the system browser.
-3. MyTerm connects automatically. Confirm the status says **Connected**; phone pairing controls now appear.
+3. MyTerm connects automatically. Confirm the status says **Connected**.
 
 Keep the bootstrap link private. It expires after 15 minutes and is consumed during registration. Opening it directly without the Mac app's authentication parameters does not complete Mac sign-in.
 
@@ -378,9 +378,9 @@ sudo docker exec myterm-relay-prod \
 
 Open the compatible **myterm** build on the Mac, paste the complete generated prod URL into **Relay address or setup link**, and complete passkey registration. Confirm that prod connects without signing out, re-enrolling, or otherwise changing the existing dev connection.
 
-For another Mac on an existing environment, enter the relay address in **Relay address or setup link** and choose **Continue** using that environment's passkey. You do not bootstrap the account again. Each Mac registers its own host identity.
+For another Mac on an existing environment, enter the relay address in **Relay address or setup link** and choose **Continue** using that environment's passkey. You do not bootstrap the account again. A second Mac shows two requests to approve, as described under [Add a second Mac](COMPANION.md#add-a-second-mac).
 
-## 8. Install and pair the companion
+## 8. Install and sign in the companion
 
 Use compatible desktop and mobile builds from the same release. For source builds, follow [Build and test](COMPANION.md#build-and-test). For a fresh two-instance setup, these commands create separate dev and prod Mac bundles:
 
@@ -399,19 +399,17 @@ After a fresh setup, open the bundle for the environment being configured: `dist
 
 Open `Companion/MyTermCompanion.xcodeproj` in Xcode, select the `MyTermCompanion` scheme, configure your Apple development team for the app and notification extension, and run on your iPhone or iPad. Both targets need their shared Keychain and App Group configuration. The current app requires iOS/iPadOS 26 or later.
 
-Pair each newly configured Mac. Complete both environments after a fresh setup; in an isolated prod setup, pair only the new prod connection:
+Sign the companion in to each environment:
 
-1. In the connected Mac's Companion settings, choose **Show pairing code**.
-2. In the phone app, choose **Add Mac** and scan its QR code.
-3. Complete passkey sign-in for that relay.
-4. Approve **Pair this phone?** on the Mac.
-5. Select the saved Mac, open a workspace and terminal, and take control when needed.
+1. In the phone app, choose the relay and **Sign in with a passkey**.
+2. The phone shows a request ID and an eight-digit code. Approve it on the Mac or server that created the account.
+3. Open a workspace and terminal, and take control when needed.
 
-The QR code refreshes every 30 seconds. Each code stays valid for 60 seconds, so the previous and current codes overlap. Each code can be used only once. Scan the current code if pairing expires. Pair the iPad separately. One companion installation can retain connections to both relays and multiple Macs; separate side-by-side dev/prod iOS bundle identities are not configured in the current project.
+Sign in the iPad separately. Separate side-by-side dev/prod iOS bundle identities are not configured in the current project.
 
 ### Optional authentication for automated Debug Simulators
 
-Passkeys remain the normal sign-in method. The [development test-authentication guide](COMPANION.md#opt-in-authentication-for-automated-simulator-tests) describes the separately enabled server/client flags, approved development origins and secret handling. Pairing still requires approval on the Mac.
+Passkeys remain the normal sign-in method. The [development test-authentication guide](COMPANION.md#opt-in-authentication-for-automated-simulator-tests) describes the separately enabled server/client flags, approved development origins and secret handling. A new device still has to be approved with its code.
 
 The existing development installation can use `/opt/myterm-relay/compose.dev-test-auth.yaml` alongside its normal `compose.yaml`. Its matching server credential belongs in the root-owned, mode `0600` file `/opt/myterm-relay/dev-test-auth.env`, outside the checkout. Keep the base Compose file and production configuration unchanged. Read current image references and take a consistent development-data backup before a deployment; keep that backup private.
 
@@ -442,7 +440,7 @@ Routine app tests use the existing development deployment. They do not deploy, r
 
 Use synthetic terminal output and disposable folders during testing.
 
-For a fresh two-instance setup, test both environments and switching between them. For an isolated prod setup, run the prod tests only. Do not restart, re-pair, or modify dev; observe that its existing container and client connection remain available while prod is tested.
+For a fresh two-instance setup, test both environments and switching between them. For an isolated prod setup, run the prod tests only. Do not restart, sign in again on, or modify dev; observe that its existing container and client connection remain available while prod is tested.
 
 | Test | Expected result |
 |---|---|
@@ -453,9 +451,9 @@ For a fresh two-instance setup, test both environments and switching between the
 | Switch between dev, prod, and another Mac | Workspace and terminal identities stay with the selected host. |
 | Rename, move, or split a test terminal | The Mac reflects changes and the shell continues running. |
 | Rotate the phone or resize the iPad scene | Navigation adapts to the available width. |
-| Restart the relay being tested | It reconnects without pairing again. In a fresh setup, the other relay stays connected. |
+| Restart the relay being tested | It reconnects without signing in again. In a fresh setup, the other relay stays connected. |
 | Sleep or quit one Mac | That host becomes unavailable; other hosts remain reachable. |
-| Revoke a paired device on the Mac | The device loses access to that host. |
+| Remove a device under **Account devices** | The device loses access to the account. |
 
 ## 10. Day-to-day operations
 
@@ -628,7 +626,7 @@ If you operate the companion distribution, the push gateway can use another host
 ## References
 
 - [Relay configuration and account recovery](../Services/relay/README.md)
-- [Companion build, pairing, and notification setup](COMPANION.md)
+- [Companion build, sign-in, and notification setup](COMPANION.md)
 - [Cloudflare dashboard tunnel setup](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
 - [Cloudflare package repository](https://pkg.cloudflare.com/)
 - [Cloudflare HTTP request headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/)

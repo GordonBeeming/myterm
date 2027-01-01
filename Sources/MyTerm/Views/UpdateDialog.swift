@@ -10,11 +10,13 @@ struct UpdateDialog: View {
     /// Keeps the restart heading after the flow ends, so the result does not sit under "Check for
     /// updates". A new update check ends it.
     @State private var restartHeadingShown = false
+    @State private var olderVersions: OlderVersionsModel
 
     init(model: AppModel, release: AppRelease?, close: @escaping () -> Void) {
         self.model = model
         self.close = close
         _release = State(initialValue: release)
+        _olderVersions = State(initialValue: OlderVersionsModel(sources: model.olderVersionSources()))
     }
 
     private var updates: UpdateController { model.updates }
@@ -63,12 +65,20 @@ struct UpdateDialog: View {
     var body: some View {
         Group {
             if let restartScreen {
-                ServerRestartView(screen: restartScreen, actions: restartActions, closeDisabled: closeDisabled)
+                ServerRestartView(screen: restartScreen, actions: restartActions, closeDisabled: closeDisabled,
+                                  olderVersions: olderVersions)
             } else {
                 updateDetails
             }
         }
         .frame(minWidth: 568, minHeight: 300)
+        .alert("Switch back to an earlier version?", isPresented: switchingBack) {
+            Button("Cancel", role: .cancel) { updates.cancelSwitchBack() }
+                .keyboardShortcut(.defaultAction)
+            Button("Switch Back") { Task { await updates.confirmSwitchBack() } }
+        } message: {
+            Text(updates.pendingSwitchBack?.message ?? "")
+        }
         .onAppear { if restartInProgress { restartHeadingShown = true } }
         .onChange(of: updates.serverRestartPhase) { _, phase in
             if phase != .idle { restartHeadingShown = true }
@@ -82,6 +92,11 @@ struct UpdateDialog: View {
             case .idle, .checking, .failed: break
             }
         }
+    }
+
+    private var switchingBack: Binding<Bool> {
+        // A button answers it; the alert closing is not an answer of its own.
+        Binding(get: { updates.pendingSwitchBack != nil }, set: { _ in })
     }
 
     private var updateDetails: some View {
@@ -121,6 +136,7 @@ struct UpdateDialog: View {
                 if updates.canRetryServerUpdate {
                     Button("Retry Server Update") { Task { await updates.retryServerUpdate() } }
                 }
+                OlderVersionsView(model: olderVersions, show: model.showRestartTab)
                 HStack {
                     if let release {
                         Link("Release Notes", destination: release.releaseURL)

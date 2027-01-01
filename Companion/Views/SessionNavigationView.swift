@@ -3,7 +3,7 @@ import MyTermRemote
 import MyTermUI
 import SwiftUI
 
-/// The selected Mac's authoritative projection, with no second client-side attention engine.
+/// The account's tabs, with attention taken from each tab's server.
 struct CompanionSessionNavigationView: View {
     let scene: SceneModel
     let inbox: Bool
@@ -43,15 +43,10 @@ struct CompanionSessionNavigationView: View {
                         .accessibilityIdentifier("quick-jump-search")
                 }
             }
-            if scene.connectionPhase != .online {
+            // The inbox column already shows this above the list; the jump sheet has nothing else to.
+            if !inbox, let notice = scene.account?.status.notice {
                 Section {
-                    Label("\(scene.connectionPhase.title(deviceOffline: DeviceNetworkMonitor.shared.isOffline)) · Last received list",
-                          systemImage: "network.slash")
-                        .font(.footnote).foregroundStyle(supportingText)
-                }
-            } else if !scene.hasFreshProjection {
-                Section {
-                    Label("Showing the last received list", systemImage: "clock.arrow.circlepath")
+                    Label(notice, systemImage: "network.slash")
                         .font(.footnote).foregroundStyle(supportingText)
                 }
             }
@@ -81,7 +76,7 @@ struct CompanionSessionNavigationView: View {
 
     private func row(_ item: SessionNavigationItem) -> some View {
         Button {
-            Task { await open(item) }
+            open(item)
         } label: {
             HStack {
                 if inbox {
@@ -96,6 +91,9 @@ struct CompanionSessionNavigationView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(inbox ? item.workspaceTitle : item.tab.title).foregroundStyle(.primary)
                         .fontWeight(inbox && isUnread(item) ? .semibold : .regular)
+                    if let server = scene.paneServerLabel(forTab: item.id) {
+                        Text(server).font(.caption2).foregroundStyle(supportingText).lineLimit(1)
+                    }
                     if inbox {
                         Text([item.tab.title, item.tab.workingDirectory?.lastPathComponent]
                             .compactMap { $0 }.joined(separator: " · "))
@@ -141,7 +139,7 @@ struct CompanionSessionNavigationView: View {
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if inbox && isUnread(item) {
                 Button("Mark read", systemImage: "envelope.open") {
-                    Task { await markRead(item) }
+                    scene.markInboxRowRead(item.tab)
                 }
                 .tint(.blue)
                 .accessibilityIdentifier("session-mark-read-\(item.id.rawValue)")
@@ -161,52 +159,26 @@ struct CompanionSessionNavigationView: View {
 
     private func dismiss(_ item: SessionNavigationItem) {
         scene.dismissInboxRow(item.tab)
-        Task { await markRead(item) }
+        scene.markInboxRowRead(item.tab)
     }
 
-    private func open(_ item: SessionNavigationItem) async {
-        guard let connection = scene.selectedConnectionID else { return }
-        await scene.setSecondaryTerminal(nil)
-        guard scene.selectedConnectionID == connection else { return }
+    private func open(_ item: SessionNavigationItem) {
+        scene.setSecondaryTerminal(nil)
         scene.navigateToWorkspace(item.workspaceID.rawValue)
         switch item.tab.kind {
         case .terminal:
-            guard let sessionID = item.tab.terminalSessionID else { return }
-            scene.path = [.terminal(TerminalRoute(connectionID: connection,
-                workspaceID: item.workspaceID.rawValue, groupID: item.groupID.rawValue,
-                tabID: item.id.rawValue, sessionID: sessionID.rawValue, title: item.tab.title))]
+            guard let route = scene.terminalRoute(for: item.tab, groupID: item.groupID,
+                                                  workspaceID: item.workspaceID) else { return }
+            scene.path = [.terminal(route)]
         case .browser:
-            scene.path = [.browser(BrowserRoute(connectionID: connection,
-                workspaceID: item.workspaceID.rawValue, groupID: item.groupID.rawValue,
-                tabID: item.id.rawValue, title: item.tab.title, url: item.tab.browserURL))]
+            guard let route = scene.browserRoute(for: item.tab, groupID: item.groupID,
+                                                 workspaceID: item.workspaceID) else { return }
+            scene.path = [.browser(route)]
         case .conversation:
-            guard let route = scene.conversationRoute(for: item.tab, groupID: item.groupID,
-                                                      workspaceID: item.workspaceID) else { return }
+            guard let route = scene.conversationRoute(for: item.tab) else { return }
             scene.path = [.conversation(route)]
         }
         didOpen()
-        await markRead(item)
-    }
-
-    /// Read clears finished work, while the host retains an unanswered question. The dot goes
-    /// at once. If the host does not take the read, the dot comes back, so a finished tab does
-    /// not look read here while the host still has it unread.
-    private func markRead(_ item: SessionNavigationItem) async {
-        guard let connection = scene.selectedConnectionID else { return }
         scene.markInboxRowRead(item.tab)
-        guard scene.connectionPhase == .online else {
-            scene.clearInboxRowRead(item.tab, connection: connection)
-            return
-        }
-        do {
-            _ = try await scene.command(.markRead, metadata: MessageMetadata(hostID: connection.hostID,
-                sessionID: item.tab.terminalSessionID?.rawValue,
-                workspaceID: item.workspaceID.rawValue, groupID: item.groupID.rawValue,
-                tabID: item.id.rawValue),
-                payload: JSONEncoder().encode(RemoteEmptyPayload()))
-        } catch {
-            scene.clearInboxRowRead(item.tab, connection: connection)
-            scene.errorMessage = "Could not mark the tab read: \(error.localizedDescription)"
-        }
     }
 }

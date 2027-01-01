@@ -40,6 +40,8 @@ const LIVE_TIMEOUT: Duration = Duration::from_secs(120);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFER_BACKOFF: Duration = Duration::from_millis(100);
 const ACCESS_CHECK: Duration = Duration::from_millis(250);
+/// Checks in a row, about ten seconds, that the setting may go unread before the link gives up.
+const ACCESS_FAILURES: u32 = 40;
 const OPT_OUT_RECEIPT_BUDGET: Duration = Duration::from_millis(500);
 
 pub enum Event {
@@ -239,13 +241,18 @@ async fn wait_until_disabled(mut enabled: watch::Receiver<bool>, events: &mpsc::
 }
 
 async fn watch_settings(directory: PathBuf, identity: Arc<Identity>) -> Result<()> {
+    let mut failures = 0;
     loop {
         let (path, endpoint) = (directory.clone(), identity.clone());
         let still_current = tokio::task::spawn_blocking(move || endpoint.current(&path))
             .await
-            .map_err(io::Error::other)??;
-        if !still_current {
-            return Ok(());
+            .map_err(io::Error::other)?;
+        match still_current {
+            Ok(true) => failures = 0,
+            Ok(false) => return Ok(()),
+            // Another process writing to the store is no reason to drop live terminals.
+            Err(Error::Store(_)) if failures < ACCESS_FAILURES => failures += 1,
+            Err(error) => return Err(error),
         }
         sleep(ACCESS_CHECK).await;
     }
@@ -310,18 +317,86 @@ async fn retry_connections(
     directory: &Path,
     events: &mpsc::Sender<Event>,
 ) -> Result<Option<Delivery>> {
-    let client = reqwest::Client::builder()
+    let relay = LocalRelay::from_environment(&identity.settings.selection.location.relay_origin)?;
+    let mut builder = reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(DIAL_TIMEOUT)
+        .timeout(DIAL_TIMEOUT);
+    if let Some(relay) = &relay {
+        builder = relay.apply(builder)?;
+    }
+    let client = builder
         .build()
         .map_err(|_| Error::RelayDeliveryUnavailable)?;
     retry_with_dial(identity.clone(), directory, events, || {
-        dial(&identity, &client)
+        dial(&identity, &client, relay.as_ref())
     })
     .await
+}
+
+/// A relay running on this Mac for an end to end test, reached under its real name with the
+/// test's own certificate authority. Production builds never look for one.
+struct LocalRelay {
+    host: String,
+    address: std::net::SocketAddr,
+    authority: Vec<u8>,
+}
+
+impl LocalRelay {
+    fn from_environment(origin: &str) -> Result<Option<Self>> {
+        if cfg!(feature = "production") {
+            return Ok(None);
+        }
+        let (Some(address), Some(authority)) = (
+            std::env::var_os("MYTERM_TEST_RELAY_ADDRESS"),
+            std::env::var_os("MYTERM_TEST_RELAY_CA"),
+        ) else {
+            return Ok(None);
+        };
+        let address = address
+            .to_str()
+            .and_then(|address| address.parse().ok())
+            .ok_or(Error::InvalidRelayLocation)?;
+        let authority = std::fs::read(authority)?;
+        let host = origin
+            .strip_prefix("https://")
+            .and_then(|host| host.split([':', '/']).next())
+            .ok_or(Error::InvalidRelayLocation)?
+            .to_owned();
+        Ok(Some(Self {
+            host,
+            address,
+            authority,
+        }))
+    }
+
+    fn apply(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        let certificate = reqwest::Certificate::from_pem(&self.authority)
+            .map_err(|_| Error::InvalidRelayLocation)?;
+        Ok(builder
+            .resolve(&self.host, self.address)
+            .add_root_certificate(certificate))
+    }
+
+    fn tls(&self) -> Result<tokio_tungstenite::Connector> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in CertificateDer::pem_slice_iter(&self.authority) {
+            roots
+                .add(certificate.map_err(|_| Error::InvalidRelayLocation)?)
+                .map_err(|_| Error::InvalidRelayLocation)?;
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::InvalidRelayLocation)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
+    }
 }
 
 async fn retry_with_dial<S, F>(
@@ -399,6 +474,7 @@ struct ConnectTicket {
 async fn dial(
     identity: &Identity,
     client: &reqwest::Client,
+    relay: Option<&LocalRelay>,
 ) -> Result<WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
     let location = &identity.settings.selection.location;
     let endpoint_id = &identity.settings.intent.endpoint_id;
@@ -441,10 +517,21 @@ async fn dial(
         .max_write_buffer_size(MAX_INCOMING * 2)
         .max_message_size(Some(MAX_INCOMING))
         .max_frame_size(Some(MAX_INCOMING));
-    tokio_tungstenite::connect_async_with_config(request, Some(config), true)
-        .await
-        .map(|(socket, _)| socket)
-        .map_err(socket_failure)
+    let connected = match relay {
+        None => tokio_tungstenite::connect_async_with_config(request, Some(config), true).await,
+        Some(relay) => {
+            let stream = tokio::net::TcpStream::connect(relay.address).await?;
+            stream.set_nodelay(true)?;
+            tokio_tungstenite::client_async_tls_with_config(
+                request,
+                stream,
+                Some(config),
+                Some(relay.tls()?),
+            )
+            .await
+        }
+    };
+    connected.map(|(socket, _)| socket).map_err(socket_failure)
 }
 
 async fn post<T: DeserializeOwned>(request: reqwest::RequestBuilder, body: String) -> Result<T> {
@@ -720,8 +807,9 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                     Message::Ping(_) => timeout(DELIVERY_TIMEOUT, socket.flush()).await
                         .map_err(|_| Error::RelayDeliveryUnavailable)?.map_err(socket_failure)?,
                     Message::Pong(_) => {}
+                    // A lease that ran out, a replaced socket and a refused frame all close an
+                    // accepted endpoint. One that was removed is refused when it next dials.
                     Message::Close(frame) => return Err(match frame.map(|frame| u16::from(frame.code)) {
-                        Some(4400 | 4403 | 4409) => Error::RelayDeliveryRejected,
                         Some(4401) if !state.ready => Error::RelayDeliveryRejected,
                         _ => Error::RelayDeliveryUnavailable,
                     }),

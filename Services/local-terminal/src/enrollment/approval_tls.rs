@@ -30,7 +30,7 @@ pub struct ApprovalApplicantStep {
 
 pub struct VerifiedApprovalApplicant {
     binding: ApprovalBinding,
-    packet: ApplicantPacket,
+    packet: Applicant,
 }
 
 pub struct RegisteredApprovalApplicant {
@@ -44,19 +44,76 @@ pub struct PendingApprovalApplicant {
     pub challenge: Signed,
 }
 
+/// What a server asking to join sends where a client sends its approval.
+#[derive(Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JoinRequest {
+    pub name: String,
+    pub holder: SigningIdentity,
+    pub directory_registration: Signed,
+    /// Present when an earlier attempt already prepared this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::enrollment::command::EnrollmentPresentation>,
+}
+
+/// Someone chooses which device to remove by this text, and another device wrote it: no
+/// control or direction-changing characters, one line, and short.
+fn shown_name(name: &str) -> Option<String> {
+    let visible: String = name
+        .chars()
+        .map(|character| if character.is_whitespace() { ' ' } else { character })
+        .filter(|character| {
+            !character.is_control()
+                && !matches!(character, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect();
+    let words = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = words.chars().take(40).collect();
+    let short = short.trim();
+    (!short.is_empty()).then(|| short.to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Applicant {
+    Server { server: Box<JoinRequest> },
+    Client(ApplicantPacket),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ApplicantPacket {
     approval: Signed,
     directory_registration: Signed,
+    #[serde(default)]
+    device_name: Option<String>,
 }
 
 impl VerifiedApprovalApplicant {
+    /// The request, when the applicant is a server.
+    pub fn server(&self) -> Option<&JoinRequest> {
+        match &self.packet {
+            Applicant::Server { server } => Some(server),
+            Applicant::Client(_) => None,
+        }
+    }
+
+    /// The name a client asked to be listed under, made safe to show.
+    pub fn device_name(&self) -> Option<String> {
+        match &self.packet {
+            Applicant::Client(packet) => packet.device_name.as_deref().and_then(shown_name),
+            Applicant::Server { .. } => None,
+        }
+    }
+
     pub fn register(
         &self,
         authority: &mut Authority,
         identity: &SigningKey,
     ) -> Result<PendingApprovalApplicant> {
+        let Applicant::Client(packet) = &self.packet else {
+            return Err(Error::InvalidArtifact);
+        };
         if SigningIdentity::from_key(identity) != self.binding.approver_public_key {
             return Err(Error::UntrustedEndpoint);
         }
@@ -67,12 +124,12 @@ impl VerifiedApprovalApplicant {
                 account: self.binding.account_anchor.clone(),
                 operation: hex::encode(&transcript[..16]),
                 actor: self.binding.approver_public_key.clone(),
-                change: MembershipOperation::ApproveClient(self.packet.approval.clone()),
+                change: MembershipOperation::ApproveClient(packet.approval.clone()),
             },
         )?;
         let admission = authority.manage(&approval)?;
         let challenge =
-            authority.begin_directory_key_possession(&self.packet.directory_registration)?;
+            authority.begin_directory_key_possession(&packet.directory_registration)?;
         Ok(PendingApprovalApplicant {
             binding: self.binding.clone(),
             admission,
@@ -306,23 +363,34 @@ impl ApprovalTls {
         }
         self.applicant_verified = true;
         let bytes = std::mem::take(&mut self.applicant_packet);
-        let packet: ApplicantPacket =
+        let packet: Applicant =
             serde_json::from_slice(&bytes[4..]).map_err(|_| Error::InvalidArtifact)?;
         let signing_key = self.binding.new_public_key.key()?;
-        let proof: ClientApprovalProof = packet.approval.verify(&signing_key)?;
-        let registration: ManagementRequest = packet.directory_registration.verify(&signing_key)?;
+        let (registration, approval) = match &packet {
+            Applicant::Server { server } => (&server.directory_registration, None),
+            Applicant::Client(packet) => {
+                (&packet.directory_registration, Some(&packet.approval))
+            }
+        };
+        let registration: ManagementRequest = registration.verify(&signing_key)?;
         let MembershipOperation::RegisterDirectoryKey(directory) = registration.change else {
             return Err(Error::InvalidArtifact);
         };
-        if proof.account != self.binding.account_anchor
-            || proof.applicant != self.binding.new_public_key
-            || proof.approver != self.binding.approver_public_key
-            || proof.transcript_digest
-                != hex::encode(Sha256::digest(self.binding.canonical_bytes()?))
-            || registration.account != proof.account
-            || registration.actor != proof.applicant
+        if let Some(approval) = approval {
+            let proof: ClientApprovalProof = approval.verify(&signing_key)?;
+            if proof.account != self.binding.account_anchor
+                || proof.applicant != self.binding.new_public_key
+                || proof.approver != self.binding.approver_public_key
+                || proof.transcript_digest
+                    != hex::encode(Sha256::digest(self.binding.canonical_bytes()?))
+            {
+                return Err(Error::InvalidArtifact);
+            }
+        }
+        if registration.account != self.binding.account_anchor
+            || registration.actor != self.binding.new_public_key
             || !valid_id(&registration.operation, 32)
-            || directory.endpoint != proof.applicant
+            || directory.endpoint != self.binding.new_public_key
             || directory.agreement_key != self.binding.new_agreement_key
         {
             return Err(Error::InvalidArtifact);
@@ -338,5 +406,17 @@ impl Drop for ApprovalTls {
     fn drop(&mut self) {
         // No other owner has access to this native context.
         unsafe { mt_approval_tls_free(self.context.as_ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::shown_name;
+
+    #[test]
+    fn a_device_name_is_one_short_plain_line() {
+        assert_eq!(shown_name("  Sam's\u{202e}\n\tiPhone\u{7} ").as_deref(), Some("Sam's iPhone"));
+        assert_eq!(shown_name(&"é".repeat(90)).map(|name| name.chars().count()), Some(40));
+        assert_eq!(shown_name("\u{200b}\n"), None);
     }
 }

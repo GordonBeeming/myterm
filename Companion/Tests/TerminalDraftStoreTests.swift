@@ -30,10 +30,9 @@ final class TerminalDraftStoreTests: XCTestCase {
         return defaults
     }
 
-    private func route(connection: SavedConnectionID? = nil, workspace: UUID = UUID(),
+    private func route(connection: ServerConnectionID? = nil, workspace: UUID = UUID(),
                        session: UUID = UUID()) -> TerminalRoute {
-        TerminalRoute(connectionID: connection ?? SavedConnectionID(
-            relayOrigin: "https://relay.example", accountID: UUID(), hostID: UUID()),
+        TerminalRoute(connectionID: connection ?? testConnection(),
             workspaceID: workspace, groupID: UUID(), tabID: UUID(), sessionID: session, title: "Test")
     }
 
@@ -52,7 +51,7 @@ final class TerminalDraftStoreTests: XCTestCase {
         XCTAssertFalse(restored.isSending)
     }
 
-    func testDraftScopeIncludesPairingWorkspaceAndSessionAndForgetOnlyClearsThatPairing() {
+    func testDraftScopeIncludesServerWorkspaceAndSessionAndForgetOnlyClearsThatServer() {
         let store = TerminalDraftStore(defaults: defaults())
         let original = route()
         store.draft(for: original).text = "original"
@@ -60,14 +59,14 @@ final class TerminalDraftStoreTests: XCTestCase {
         XCTAssertEqual(store.draft(for: anotherWorkspace).text, "")
         let anotherSession = route(connection: original.connectionID, workspace: original.workspaceID)
         XCTAssertEqual(store.draft(for: anotherSession).text, "")
-        let anotherPairing = route(workspace: original.workspaceID, session: original.sessionID)
-        store.draft(for: anotherPairing).text = "other pairing"
+        let anotherServer = route(workspace: original.workspaceID, session: original.sessionID)
+        store.draft(for: anotherServer).text = "other server"
         let retained = store.draft(for: original)
         store.forget(original.connectionID)
         XCTAssertEqual(retained.text, "")
         retained.text = "stale editor must not restore forgotten draft"
         XCTAssertEqual(store.draft(for: original).text, "")
-        XCTAssertEqual(store.draft(for: anotherPairing).text, "other pairing")
+        XCTAssertEqual(store.draft(for: anotherServer).text, "other server")
     }
 
     func testTransportSuccessAndFailureKeepDraftAndDescribeOnlyKnownOutcome() {

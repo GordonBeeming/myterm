@@ -7,6 +7,8 @@ enum MyTermBrowserLauncher {
     static let workspaceIDEnvironmentKey = "MYTERM_WORKSPACE_ID"
     static let tabIDEnvironmentKey = "MYTERM_TAB_ID"
     static let paneIDEnvironmentKey = "MYTERM_PANE_ID"
+    /// The server brings a pane's agent back by itself, and reads this to leave it alone.
+    static let resumeAgentsEnvironmentKey = "MYTERM_RESUME_AGENTS"
     static let zdotdirEnvironmentKey = "ZDOTDIR"
     static let resourceDirectoryEnvironmentKey = "MYTERM_RESOURCE_DIR"
     static let originalZDOTDIREnvironmentKey = "MYTERM_ORIGINAL_ZDOTDIR"
@@ -65,6 +67,7 @@ enum MyTermBrowserLauncher {
         tabID: TabID? = nil,
         paneID: PaneID? = nil,
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        resumesAgents: Bool = true,
         zshDirectory: URL? = nil,
         claudeActivityDirectory: URL? = nil
     ) -> [String: String] {
@@ -138,6 +141,12 @@ enum MyTermBrowserLauncher {
         if let paneID {
             environment[paneIDEnvironmentKey] = paneID.description
         }
+        if !resumesAgents {
+            environment[resumeAgentsEnvironmentKey] = "off"
+        } else if baseEnvironment[resumeAgentsEnvironmentKey] != nil {
+            // Inherited from the pane this app was launched in, whose setting is not this one.
+            environment[resumeAgentsEnvironmentKey] = ""
+        }
         return environment
     }
 
@@ -146,6 +155,7 @@ enum MyTermBrowserLauncher {
     static func preparedEnvironment(
         executableURL: URL?, workspaceID: WorkspaceID? = nil, tabID: TabID? = nil, paneID: PaneID? = nil,
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        resumesAgents: Bool = true,
         runtimeDirectory: URL
     ) throws -> [String: String] {
         guard let executableURL else { return [:] }
@@ -162,7 +172,7 @@ enum MyTermBrowserLauncher {
         let source = executableURL.deletingLastPathComponent().appendingPathComponent("zsh")
         guard FileManager.default.fileExists(atPath: source.appendingPathComponent(".zshenv").path) else {
             return environment(executableURL: executableURL, workspaceID: workspaceID, tabID: tabID,
-                               paneID: paneID, baseEnvironment: baseEnvironment,
+                               paneID: paneID, baseEnvironment: baseEnvironment, resumesAgents: resumesAgents,
                                claudeActivityDirectory: claudeActivity)
         }
         let names = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout", "_myterm_common", "_myterm_startup"]
@@ -183,7 +193,7 @@ enum MyTermBrowserLauncher {
             }
         }
         return environment(executableURL: executableURL, workspaceID: workspaceID, tabID: tabID,
-                           paneID: paneID, baseEnvironment: baseEnvironment, zshDirectory: destination,
+                           paneID: paneID, baseEnvironment: baseEnvironment, resumesAgents: resumesAgents, zshDirectory: destination,
                            claudeActivityDirectory: claudeActivity)
     }
 

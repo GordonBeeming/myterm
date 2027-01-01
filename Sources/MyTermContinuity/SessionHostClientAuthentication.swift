@@ -135,9 +135,22 @@ public final class SessionHostClientAuthentication {
     }
 
     static func installedLocalRustRequirement() throws -> SecRequirement {
-        try makeSigningRequirement(identifier: "com.gordonbeeming.myterm.local-terminal",
+#if MYTERM_TEST_SERVER_MANAGER
+#if !DEBUG
+#error("The relaxed server signature check must never be built for release.")
+#endif
+        // The manager built by script/test_standalone_server_end_to_end.sh installs a
+        // development server, which a development certificate of any team signs.
+        var development: SecRequirement?
+        let expression = "anchor apple generic and identifier \"com.gordonbeeming.myterm.dev.local-terminal\""
+        guard SecRequirementCreateWithString(expression as CFString, [], &development) == errSecSuccess,
+              let development else { throw SessionHostError.untrustedController }
+        return development
+#else
+        return try makeSigningRequirement(identifier: "com.gordonbeeming.myterm.local-terminal",
                                    team: "89DBN36T4T", production: true,
                                    requiresDeveloperIDIntermediate: true)
+#endif
     }
 
     static func installedServerPermissionIdentityRequirement() throws -> SecRequirement {

@@ -27,6 +27,7 @@ struct ServerRestartView: View {
     let screen: ServerRestartScreen
     var actions = ServerRestartActions()
     var closeDisabled = false
+    var olderVersions: OlderVersionsModel?
     @State private var showsAll = false
 
     var body: some View {
@@ -78,6 +79,9 @@ struct ServerRestartView: View {
             unresumable(inventory.agents.filter { $0.problem != nil })
             Text("Running commands such as dev servers stop and don’t restart.")
                 .font(.callout).foregroundStyle(.secondary)
+            if let olderVersions {
+                OlderVersionsView(model: olderVersions, show: actions.show)
+            }
         case .requesting:
             EmptyView()
         case .report(let report, let reconnecting, let actionError, _):
@@ -117,8 +121,8 @@ struct ServerRestartView: View {
     @ViewBuilder private func resuming(_ report: RestartReport) -> some View {
         let rows = report.resumeRows
         if report.isFinished {
-            ForEach(rows.filter { $0.state.isProblem }) { row($0) }
-            let quiet = rows.filter { !$0.state.isProblem }
+            ForEach(rows.filter(\.needsSaying)) { row($0) }
+            let quiet = rows.filter { !$0.needsSaying }
             if !quiet.isEmpty {
                 DisclosureGroup("Show all", isExpanded: $showsAll) {
                     VStack(alignment: .leading, spacing: 8) { ForEach(quiet) { row($0) } }
@@ -222,6 +226,105 @@ struct ServerRestartView: View {
     }
 }
 
+/// What is still on an earlier version after an update, with a way to move it. It draws nothing
+/// until it has something to say, and sits inside a scrolling window.
+struct OlderVersionsView: View {
+    let model: OlderVersionsModel
+    var show: (RestartTabRef) -> Void = { _ in }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let list = model.list, list.isShown {
+                content(list)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task { await model.follow() }
+        .alert(model.pendingMove?.question ?? "Move now?", isPresented: confirming, presenting: model.pendingMove) { asked in
+            // The alert clears the pending move as it closes, before the task below runs.
+            Button("Move") { Task { await model.confirmMove(asked) } }
+            Button("Cancel", role: .cancel) { model.cancelMove() }
+        } message: { asked in
+            Text(asked.warning)
+        }
+    }
+
+    private var confirming: Binding<Bool> {
+        Binding(get: { model.pendingMove != nil }, set: { if !$0 { model.cancelMove() } })
+    }
+
+    @ViewBuilder private func content(_ list: OlderVersionList) -> some View {
+        Divider()
+        if list.isCurrent {
+            Label("Everything is on the new version.", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+            if let lingering = list.lingering {
+                Text(lingering).font(.callout).foregroundStyle(.secondary)
+            }
+        } else if list.rows.isEmpty, list.unlisted == 0 {
+            if let trouble = list.trouble {
+                Text(trouble).font(.callout).foregroundStyle(.orange)
+            }
+            if let doubt = list.doubt {
+                Text(doubt).font(.callout).foregroundStyle(.secondary)
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline) {
+                // The count says there are more when the window is too short to show them.
+                Text("Still on an earlier version (\(list.rows.count + list.unlisted))").font(.headline)
+                Spacer()
+                if list.canMoveAny {
+                    Button("Move All Idle") { model.requestMoveAll() }
+                        .disabled(model.isMoving)
+                }
+            }
+            Text(list.explanation)
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let lingering = list.lingering {
+                Text(lingering).font(.callout).foregroundStyle(.secondary)
+            }
+            if let problem = model.problem {
+                Text(problem).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let trouble = list.trouble {
+                Text(trouble).font(.callout).foregroundStyle(.orange)
+            }
+            if let doubt = list.doubt {
+                Text(doubt).font(.callout).foregroundStyle(.secondary)
+            }
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(list.rows) { row($0) }
+            }
+            if list.unlisted > 0 {
+                Text("and \(list.unlisted) more \(list.unlisted == 1 ? "terminal" : "terminals")")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func row(_ row: OlderVersionRow) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title).lineLimit(1).truncationMode(.middle).help(row.title)
+                Text("\(row.detail) · \(row.reason.sentence)")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(row.title), \(row.detail). \(row.reason.sentence)")
+            Spacer(minLength: 8)
+            if let tab = row.tab {
+                Button("Show") { show(tab) }
+            }
+            if row.reason.canMoveNow {
+                Button("Move Now") { Task { await model.requestMove(row) } }
+                    .disabled(model.isMoving)
+            }
+        }
+    }
+}
+
 /// A row's words and symbol, so a status never rests on colour and reads as one sentence.
 struct RestartRowText {
     let symbol: String
@@ -244,7 +347,9 @@ struct RestartRowText {
         case .waiting: (symbol, word, color) = ("clock", "Waiting", .secondary)
         case .resuming: (symbol, word, color) = ("arrow.clockwise", "Resuming", .blue)
         case .waitingForNetwork: (symbol, word, color) = ("wifi.exclamationmark", "Waiting for the network", .orange)
-        case .back: (symbol, word, color) = ("checkmark.circle.fill", "Back", .green)
+        case .back:
+            (symbol, word, color) = ("checkmark.circle.fill", "Back", .green)
+            if !row.losses.isEmpty { spoken = row.losses.map(\.sentence).joined(separator: " ") }
         case .problem(let problem):
             (symbol, word, color) = ("xmark.circle.fill",
                                      problem == .noSavedSession ? "Not resumed" : "Didn’t come back", .red)

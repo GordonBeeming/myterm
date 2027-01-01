@@ -777,6 +777,83 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
         try await next.value
     }
 
+    func testAnotherShellAfterAQuickReconnectWarnsThatTypedInputMayBeGone() async throws {
+        let notices = try await noticesAfterUnansweredInput(shellComingBack: 35)
+        XCTAssertEqual(notices, [UncertainInput.message])
+    }
+
+    func testTheSameShellAfterAQuickReconnectIsNotWarnedOf() async throws {
+        let notices = try await noticesAfterUnansweredInput(shellComingBack: 34)
+        XCTAssertEqual(notices, [])
+    }
+
+    /// Types into a pane on shell 34, drops its connection before anything answers, and brings the
+    /// pane back at once on `shellComingBack`.
+    private func noticesAfterUnansweredInput(shellComingBack: UInt8) async throws -> [String] {
+        // The screen below was written after one event.
+        let checkpoint = try XCTUnwrap(RemoteTerminalSessionTests.checkpoint)
+        let namespace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: namespace) }
+        let (first, firstPeer) = try makeConnection()
+        let (resumed, resumedPeer) = try makeConnection()
+        let (fresh, freshPeer) = try makeConnection()
+        let server = QueuedServerFixture(first: first, afterwards: [resumed, fresh])
+        await server.allowAfterwards()
+        let backend = LocalRustWorkspaceBackend(namespace: namespace, newRoute: .selected("/fixture.sock")) { _, starting in
+            try await server.connect(starting: starting)
+        }
+        let engine = LocalRustWorkspaceTerminalEngine(backend: backend)
+        let session = try XCTUnwrap(try engine.makeSession(configuration: .init(
+            workingDirectory: FileManager.default.temporaryDirectory, continuityIdentifier: UUID()
+        )) as? SwiftTermTerminalSession)
+        defer {
+            session.detach()
+            first.disconnect()
+            resumed.disconnect()
+            fresh.disconnect()
+        }
+        session.maximumReattachJitter = .zero
+        session.setRemoteCaptureEnabled(true)
+        var notices: [String] = []
+        session.onEvent = { event in
+            if case .runtimeNotice(let message) = event { notices.append(message) }
+        }
+
+        let serving = Task.detached {
+            try Self.replyToReplayProbe(firstPeer)
+            let (operation, launch) = try Self.readFrame(firstPeer)
+            XCTAssertEqual(operation, 17)
+            let ids = Data(launch.prefix(32))
+            let client = Data(ids.suffix(16))
+            try Self.writeAttachment(firstPeer, client: client, checkpoint: checkpoint, sequence: 1)
+            XCTAssertEqual(try Self.readFrame(firstPeer).0, 13)
+            while try Self.readFrame(firstPeer).0 != 3 {}
+            shutdown(firstPeer.fileDescriptor, SHUT_RDWR)
+
+            try Self.replyToReplayProbe(resumedPeer)
+            XCTAssertEqual(try Self.readFrame(resumedPeer).0, 19)
+            try Self.writeAttachment(resumedPeer, client: client, checkpoint: nil, shell: shellComingBack)
+            guard shellComingBack != 34 else {
+                try resumedPeer.write(contentsOf: Self.frame(0x8c, payload: Self.sequenceBytes(1)))
+                return
+            }
+            // A shell that is not the one the screen came from is attached to afresh.
+            try Self.replyToReplayProbe(freshPeer)
+            XCTAssertEqual(try Self.readFrame(freshPeer).0, 18)
+            try Self.writeAttachment(freshPeer, client: client, checkpoint: checkpoint,
+                                     shell: shellComingBack, sequence: 1)
+        }
+        try session.start()
+        try await Self.until("the pane attaches") { session.isRunning && !session.isStarting }
+        try session.sendRemoteInput(Data("once".utf8), generation: session.remoteGeneration)
+        try await serving.value
+        try await Self.until("the pane is back") {
+            !session.isStarting && session.isTransportAttached
+                && session.shellProcessID == pid_t(shellComingBack)
+        }
+        return notices
+    }
+
     func testAPaneResumesThroughReplayAfterWaitingPastItsWindow() async throws {
         guard let path = ProcessInfo.processInfo.environment["MYTERM_HANDOFF_REPLAY_CHECKPOINT_FIXTURE"] else {
             throw XCTSkip("Run Services/terminal-state/check.sh to generate the handoff checkpoint")
@@ -960,13 +1037,14 @@ final class LocalRustTerminalConnectionTests: XCTestCase {
     }
 
     private nonisolated static func writeAttachment(_ peer: FileHandle, client: Data, checkpoint: Data?,
-                                                        shellReady: Bool = false) throws {
-        try peer.write(contentsOf: frame(0x81, payload: Data([0, 0, 0, 12, 0, 0, 0, 34, shellReady ? 3 : 1])))
+                                                        shellReady: Bool = false, shell: UInt8 = 34,
+                                                        sequence: UInt64 = 0) throws {
+        try peer.write(contentsOf: frame(0x81, payload: Data([0, 0, 0, 12, 0, 0, 0, shell, shellReady ? 3 : 1])))
         try peer.write(contentsOf: frame(0x84, payload: client + sequenceBytes(1) + Data([1])))
         guard let checkpoint else { return }
         var length = UInt32(checkpoint.count).bigEndian
         let header = withUnsafeBytes(of: &length) { Data($0) }
-        try peer.write(contentsOf: frame(0x86, payload: sequenceBytes(0) + header))
+        try peer.write(contentsOf: frame(0x86, payload: sequenceBytes(sequence) + header))
         for index in stride(from: 0, to: checkpoint.count, by: 65_536) {
             try peer.write(contentsOf: frame(0x87, payload: checkpoint.subdata(in: index..<min(index + 65_536, checkpoint.count))))
         }
@@ -1041,6 +1119,7 @@ final class LocalRustServiceReloadTests: XCTestCase {
         var registered: Bool
         /// The line launchd prints for the loaded job, or nil when it prints none.
         var spawnType: String?
+        var definitionPath: String?
         /// Answers for the next bootstraps, in order; once empty they succeed.
         var bootstrapResults: [LocalRustTerminalEndpoint.LaunchResult] = []
 
@@ -1067,6 +1146,7 @@ final class LocalRustServiceReloadTests: XCTestCase {
                 var lines = ["service = {"]
                 if running { lines.append("\tpid = 4242") }
                 if let spawnType { lines.append("\tspawn type = \(spawnType)") }
+                if let definitionPath { lines.append("\tpath = \(definitionPath)") }
                 lines.append("}")
                 return .init(status: 0, output: lines.joined(separator: "\n"))
             }
@@ -1225,6 +1305,102 @@ final class LocalRustServiceReloadTests: XCTestCase {
             XCTAssertTrue($0.localizedDescription.contains("Input/output error"))
         }
         XCTAssertEqual(recorder.commands.filter { $0 == "bootstrap" }.count, 5)
+    }
+
+    private func makeHomeEndpoint(_ recorder: Recorder, handoff: Bool = true) throws -> (LocalRustTerminalEndpoint, URL) {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-login-\(UUID().uuidString)", isDirectory: true)
+        let namespace = home.appendingPathComponent("Library/Application Support/myterm", isDirectory: true)
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
+        let endpoint = LocalRustTerminalEndpoint(namespace: namespace, bundledExecutable: nil, handoff: handoff,
+                                                 launchctl: { recorder.run($0) }, launchdSleep: { _ in }, home: home)
+        try SessionHostSocket.prepareDirectory(endpoint.socketDirectory)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(at: endpoint.socketDirectory)
+        }
+        return (endpoint, home)
+    }
+
+    private func definition(at file: URL) throws -> [String: Any] {
+        try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
+    }
+
+    func testALoginStartJobIsSavedInLaunchAgentsWithTheSharedDefinition() throws {
+        let (endpoint, home) = try makeHomeEndpoint(Recorder(registered: false, running: false))
+
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+
+        let job = endpoint.job
+        XCTAssertEqual(job.file, job.loginFile)
+        XCTAssertTrue(job.loginFile.path.hasPrefix(home.resolvingSymlinksInPath().path + "/Library/LaunchAgents/"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.runtimeFile.path))
+        let saved = try definition(at: job.loginFile)
+        XCTAssertEqual(saved["RunAtLoad"] as? Bool, true)
+        XCTAssertEqual(saved["KeepAlive"] as? [String: Bool], ["SuccessfulExit": false])
+        XCTAssertEqual(saved["ThrottleInterval"] as? Int, 10)
+        XCTAssertEqual(saved["ProgramArguments"] as? [String], [executable.path, "/tmp/myterm-test.sock"])
+        let environment = try XCTUnwrap(saved["EnvironmentVariables"] as? [String: String])
+        XCTAssertEqual(environment, ["MYTERM_RESTORE_DIRECTORY": job.location.restoreDirectory.path])
+        let log = try XCTUnwrap(saved["StandardErrorPath"] as? String)
+        XCTAssertFalse(log.hasPrefix("/private/tmp"), "launchd cannot open a log in a folder a restart removed")
+        XCTAssertEqual(try Data(contentsOf: job.loginFile),
+                       try job.definition(executable: executable, socketPath: "/tmp/myterm-test.sock",
+                                          association: MacServerPermissionIdentity.launchdAssociation(managed: false)))
+    }
+
+    func testTurningLoginStartOffMovesTheDefinitionWithoutTouchingLaunchd() throws {
+        let recorder = Recorder(registered: false, running: false)
+        let (endpoint, _) = try makeHomeEndpoint(recorder)
+        try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock")
+        let job = endpoint.job
+        let saved = try Data(contentsOf: job.loginFile)
+        let commands = recorder.commands
+
+        try job.setStartsAtLogin(false)
+
+        XCTAssertFalse(job.startsAtLogin)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.loginFile.path))
+        XCTAssertEqual(try Data(contentsOf: job.runtimeFile), saved)
+        try job.setStartsAtLogin(true)
+        XCTAssertEqual(try Data(contentsOf: job.loginFile), saved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.runtimeFile.path))
+        XCTAssertEqual(recorder.commands, commands)
+    }
+
+    /// The first launch after updating: the job was loaded from the runtime folder by the older
+    /// release and is serving. Connecting must not reload it; the checked move does that.
+    func testAHealthyJobFromAnOlderReleaseIsLeftForTheCheckedMove() throws {
+        let recorder = Recorder(registered: true, running: true, spawnType: "interactive (4)")
+        let (endpoint, _) = try makeHomeEndpoint(recorder)
+        let job = endpoint.job
+        let older = try PropertyListSerialization.data(fromPropertyList: [
+            "Label": job.location.label, "ProgramArguments": ["/old/myterm-server", "/tmp/myterm-test.sock"],
+            "RunAtLoad": true,
+        ], format: .xml, options: 0)
+        try older.write(to: job.runtimeFile)
+        recorder.definitionPath = job.runtimeFile.path
+
+        XCTAssertFalse(try endpoint.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock"))
+
+        XCTAssertEqual(recorder.commands, ["print"])
+        XCTAssertEqual(try Data(contentsOf: job.runtimeFile), older)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.loginFile.path))
+
+        // With nothing running under it there are no clients to drop, so it is reloaded.
+        let dead = Recorder(registered: true, running: false, spawnType: "interactive (4)")
+        let (other, _) = try makeHomeEndpoint(dead)
+        try older.write(to: other.job.runtimeFile)
+        dead.definitionPath = other.job.runtimeFile.path
+        XCTAssertTrue(try other.loadService(executable: executable, socketPath: "/tmp/myterm-test.sock"))
+        XCTAssertEqual(dead.commands, ["print", "bootout", "print", "bootstrap"])
+    }
+
+    func testATemporaryOrUnsplitServerNeverGetsALoginItem() throws {
+        let (temporary, _) = try makeEndpoint(Recorder(registered: false, running: false))
+        XCTAssertFalse(temporary.job.supportsLoginStart)
+        let (unsplit, _) = try makeHomeEndpoint(Recorder(registered: false, running: false), handoff: false)
+        XCTAssertFalse(unsplit.job.supportsLoginStart)
     }
 
     func testAJobThatIsNotLoadedIsBootstrapped() throws {

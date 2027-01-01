@@ -1,58 +1,28 @@
 import SwiftUI
 
-/// Shows what the connection has been doing and lets the user send it in.
+/// Shows what the connection has been doing and lets the user share it.
 ///
 /// Collection is off until asked for, and nothing leaves the device until the user shares it.
 struct DiagnosticsView: View {
-    let scene: SceneModel
     @AppStorage("collectDiagnostics") private var collectDiagnostics = false
-    @AppStorage("sendDiagnosticsToMac") private var sendDiagnosticsToMac = false
     @State private var entries: [DiagnosticsEntry] = []
     @State private var exportURL: URL?
-    @State private var isSending = false
-    @State private var uploadOutcome: DiagnosticsUploadOutcome?
 
     var body: some View {
         List {
             Section {
                 Toggle("Collect diagnostics", isOn: $collectDiagnostics)
                     .accessibilityIdentifier("collect-diagnostics")
-                Toggle("Send to Mac", isOn: $sendDiagnosticsToMac)
-                    .accessibilityIdentifier("send-diagnostics-to-mac")
-                    .disabled(!collectDiagnostics)
-                if collectDiagnostics && sendDiagnosticsToMac {
-                    Button {
-                        Task {
-                            isSending = true
-                            // Cleared first, or the last run's "Sent" sits under the spinner and
-                            // reads as the outcome of the send still in flight.
-                            uploadOutcome = nil
-                            uploadOutcome = await scene.uploadDiagnostics()
-                            isSending = false
-                            await reload()
-                        }
-                    } label: {
-                        HStack {
-                            Text("Send now")
-                            if isSending {
-                                Spacer()
-                                ProgressView().controlSize(.small)
-                            }
-                        }
-                    }
-                    .disabled(isSending)
-                    .accessibilityIdentifier("send-diagnostics-now")
-                    if let uploadOutcome {
-                        Text(uploadOutcome.message)
-                            .font(.footnote)
-                            .foregroundStyle(uploadOutcome.isFailure ? AnyShapeStyle(.red)
-                                                                     : AnyShapeStyle(.secondary))
-                            .accessibilityIdentifier("send-diagnostics-status")
-                    }
-                }
             } footer: {
                 Text("Records connection and control events. Terminal content and input stay private.")
                     .foregroundStyle(Color(uiColor: .label).opacity(0.82))
+            }
+
+            if let exportURL {
+                Section {
+                    ShareLink(item: exportURL) { Label("Share diagnostics", systemImage: "square.and.arrow.up") }
+                        .accessibilityIdentifier("share-diagnostics")
+                }
             }
 
             if !entries.isEmpty {
@@ -85,10 +55,6 @@ struct DiagnosticsView: View {
         .navigationTitle("Diagnostics")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                if let exportURL {
-                    ShareLink(item: exportURL) { Label("Share", systemImage: "square.and.arrow.up") }
-                        .accessibilityIdentifier("share-diagnostics")
-                }
                 Button("Clear", systemImage: "trash") {
                     Task {
                         await DiagnosticsLog.shared.clear()

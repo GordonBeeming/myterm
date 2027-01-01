@@ -27,6 +27,7 @@ use super::process::{end_group, signal_group, GROUP_TIMEOUT};
 use super::protocol::{Decision, ErrorCode, Failure};
 use super::util::lock;
 use super::{environment, process};
+use crate::process_end::group_runs;
 use protocol::{Output, Protocol};
 
 const MISSING: &str = "Claude Code is not installed on this computer. Install it there, then try \
@@ -400,7 +401,7 @@ impl Process {
         } else {
             if gone.left_behind {
                 gone.left_behind =
-                    end_group(|| (self.ending.signal)(group), GROUP_TIMEOUT).is_err();
+                    end_group(group, || (self.ending.signal)(group), GROUP_TIMEOUT).is_err();
             }
             Ok(())
         };
@@ -409,6 +410,10 @@ impl Process {
             .ended
             .wait_timeout_while(gone, self.ending.exit, |gone| !gone.exited)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The kernel can keep one that has ended, and its watcher then waits with it.
+        if !gone.exited && !(self.ending.runs)(group) {
+            return true;
+        }
         if let (false, Err(error)) = (gone.exited, signalled) {
             log_error!("Could not stop Claude: {error}");
         }
@@ -425,6 +430,7 @@ impl Process {
 #[derive(Clone, Copy)]
 struct Ending {
     signal: fn(libc::pid_t) -> io::Result<()>,
+    runs: fn(libc::pid_t) -> bool,
     exit: Duration,
     /// How long it has to answer a refresh.
     reply: Duration,
@@ -434,6 +440,7 @@ impl Default for Ending {
     fn default() -> Self {
         Self {
             signal: signal_group,
+            runs: group_runs,
             exit: EXIT_TIMEOUT,
             reply: CONTROL_TIMEOUT,
         }
@@ -569,6 +576,10 @@ impl Claude {
 }
 
 impl Agent for Claude {
+    fn process(&self) -> Option<libc::pid_t> {
+        self.process.as_ref().map(|process| process.group)
+    }
+
     fn catalogue(&self, refresh: bool) -> Catalogue {
         let Some(process) = self.process.as_ref().filter(|process| !process.stopping()) else {
             return Catalogue::unavailable(NO_CATALOGUE);
@@ -746,7 +757,7 @@ fn watch(
         .spawn(move || {
             let status = child.wait();
             // Anything it left behind would hold the pipes open.
-            let ended = end_group(|| (ending.signal)(group), GROUP_TIMEOUT);
+            let ended = end_group(group, || (ending.signal)(group), GROUP_TIMEOUT);
             if let Err(error) = &ended {
                 log_error!("Could not stop everything Claude started: {error}");
             }
@@ -867,7 +878,7 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(10);
 
     fn end(group: libc::pid_t) -> io::Result<()> {
-        end_group(|| signal_group(group), PATIENCE)
+        end_group(group, || signal_group(group), PATIENCE)
     }
 
     fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
@@ -959,10 +970,10 @@ mod tests {
                 _ => Ok(()),
             }
         };
-        let error = end_group(probe, Duration::from_millis(50)).unwrap_err();
+        let error = end_group(group, probe, Duration::from_millis(50)).unwrap_err();
         assert_eq!(error.to_string(), "it is still running");
         let refused = || Err(io::Error::from_raw_os_error(libc::EPERM));
-        let outcome = end_group(refused, Duration::from_millis(50));
+        let outcome = end_group(group, refused, Duration::from_millis(50));
         assert_eq!(errno(outcome), Some(libc::EPERM));
         signal_group(group).unwrap();
         child.wait().unwrap();
@@ -1036,6 +1047,7 @@ mod tests {
             restart: false,
             ending: Ending {
                 signal,
+                runs: group_runs,
                 exit: Duration::from_millis(300),
                 reply: Duration::from_millis(100),
             },
@@ -1087,6 +1099,22 @@ mod tests {
 
         stops(&mut claude);
         assert!(claude.process.is_none());
+    }
+
+    #[test]
+    fn a_process_the_kernel_keeps_after_it_ended_is_stopped() {
+        fn nothing(_: libc::pid_t) -> io::Result<()> {
+            Ok(())
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut claude = sleeping(root.path(), nothing);
+        // The watcher of this one never hears that it ended, as it would not of a kept one.
+        claude.ending.runs = |_| false;
+        claude.launch().unwrap();
+        let group = claude.process.as_ref().unwrap().group;
+        claude.stop().unwrap();
+        assert!(claude.process.is_none());
+        end(group).unwrap();
     }
 
     #[test]

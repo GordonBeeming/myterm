@@ -16,5 +16,10 @@ pub fn write_log(message: &str) {
     let _ = std::io::stderr().write_all(format!("{message}\n").as_bytes());
 }
 
+pub mod agent_hooks;
 pub mod conversation;
 pub mod enrollment;
+pub mod layout_key;
+pub mod release;
+pub mod process_end;
+pub mod update_journal;

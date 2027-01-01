@@ -111,6 +111,9 @@ private struct PaneContentView: View {
 
     var body: some View {
         switch tab.content {
+        case .browser(let browser) where tab.serverID != nil:
+            RemoteBrowserPaneView(model: model, workspaceID: workspaceID, tabGroupID: tabGroupID, tab: tab,
+                                  browser: browser, closeLabel: closeLabel, isFocused: isFocused)
         case .terminal(let session):
             TerminalPaneView(
                 model: model,
@@ -122,15 +125,28 @@ private struct PaneContentView: View {
                 isFocused: isFocused
             )
         case .browser(let browser):
-            BrowserTabView(
-                model: model,
-                workspaceID: workspaceID,
-                tabGroupID: tabGroupID,
-                tab: tab,
-                browser: browser,
-                closeLabel: closeLabel,
-                isFocused: isFocused
-            )
+            // The stack is there whether or not the notice is, so the web view keeps its identity.
+            VStack(spacing: 0) {
+                if let notice = model.copyNotice(for: tab) {
+                    Label(notice, systemImage: "lock")
+                        .font(Theme.Font.ui(12))
+                        .foregroundStyle(Theme.textStrong)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Theme.accent.opacity(0.12))
+                }
+                BrowserTabView(
+                    model: model,
+                    workspaceID: workspaceID,
+                    tabGroupID: tabGroupID,
+                    tab: tab,
+                    browser: browser,
+                    closeLabel: closeLabel,
+                    isFocused: isFocused
+                )
+            }
         case .conversation(let conversation):
             ConversationPaneView(
                 model: model,

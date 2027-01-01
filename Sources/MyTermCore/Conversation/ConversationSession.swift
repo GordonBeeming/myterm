@@ -292,6 +292,12 @@ public final class ConversationSession {
                           as: ConversationOptionsResult.self)
     }
 
+    /// Whether this device wrote it. A server reached over the account names every author, this one
+    /// included, and a person's own name over their own words says nothing.
+    public func isThisDevice(_ author: ConversationAuthor) -> Bool {
+        author.name == client.name && author.kind == client.kind
+    }
+
     public func supports(_ feature: String) -> Bool {
         serverFeatures.contains(feature)
     }
@@ -530,7 +536,7 @@ public final class ConversationSession {
         case .event:
             let push = try decoder.decode(ConversationEventPush.self, from: frame.payload)
             guard opened.contains(push.conversation) else { return }
-            timelines[push.conversation]?.apply(push.event, seq: push.seq)
+            timelines[push.conversation]?.apply(push.event, seq: push.seq, at: push.at)
             if timelines[push.conversation]?.needsCatchUp != nil { synchronize(push.conversation) }
         case .listUpdate:
             upsert(try decoder.decode(ConversationListUpdate.self, from: frame.payload).summary)

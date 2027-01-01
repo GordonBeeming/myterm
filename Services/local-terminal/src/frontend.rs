@@ -1,7 +1,12 @@
+use crate::account_route::{self, AccountRoute};
+use crate::move_now::{Desk, MoveConversations};
+use crate::inventory::Inventory;
+use crate::mover::{Gate, Typing};
+use crate::owners::{Decision, Identifier, Owner, Owners, Unrouted};
 use crate::conversation_route::{self, HostEndpoint, HostRoute};
 use crate::conversation_supervisor::Supervisor;
 use crate::direct::{self, DirectListener, DirectStream, PendingDirect};
-use crate::relay_ingress::{RelayCandidate, RelayIngress, MAX_RELAY_PEERS};
+use crate::relay_ingress::{RelayCandidate, RelayIngress, LANES_FULL, MAX_RELAY_LANES};
 use crate::restart::Exit;
 use crate::server::{
     descriptor_budget, flush, queue_frame, send_rejection, valid_relay_request, HEADER_SIZE,
@@ -14,6 +19,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +27,8 @@ use std::time::{Duration, Instant};
 const MAX_PENDING_PER_ADDRESS: usize = 4;
 const BUFFER: usize = 16 * 1024;
 const POLL_TIMEOUT: i32 = 100;
+/// While another thread owes a client a reply, which poll cannot see arrive.
+const THREAD_POLL_TIMEOUT: i32 = 10;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 const DIRECT_DRAIN_IDLE: Duration = Duration::from_secs(3);
@@ -30,9 +38,8 @@ const RETIRE_DRAIN: Duration = Duration::from_secs(3);
 const RETIRE_QUIET: Duration = Duration::from_millis(200);
 /// How long, in all, the replies an owner left behind get to reach their clients.
 const OWNER_REPLY_DRAIN: Duration = Duration::from_secs(1);
-/// Descriptors kept for relay clients beside the two that every connection has: the far end of the
-/// carrier and both ends of a handshake that has not finished.
-const RELAY_RESERVE: usize = 3 * MAX_RELAY_PEERS + 4;
+/// Descriptors the budget must hold for each relay lane this server admits.
+const BUDGET_PER_RELAY_LANE: usize = 8;
 const FAILURE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
 // The terminal frames the bridge needs to recognise when a relay client also has conversations.
@@ -43,6 +50,10 @@ const QUERY_CONTROL: u8 = 15;
 const CAPABILITIES: u8 = 16;
 const REPLAY_ATTACH: u8 = 18;
 const RESUME: u8 = 19;
+const LAUNCH: u8 = 5;
+const CHECKPOINT_LAUNCH: u8 = 11;
+const STOP_SESSION: u8 = 14;
+const REPLAY_LAUNCH: u8 = 17;
 const LIST_SESSIONS: u8 = 20;
 const RESTART_SERVER: u8 = 23;
 const READY: u8 = 0x81;
@@ -54,6 +65,7 @@ const OUTPUT_BEHIND: u8 = 0x91;
 pub struct Conversations {
     pub supervisor: Supervisor,
     pub host: HostEndpoint,
+    pub move_now: Arc<MoveConversations>,
 }
 
 pub fn preflight() -> io::Result<()> {
@@ -66,18 +78,33 @@ pub fn preflight() -> io::Result<()> {
     Ok(())
 }
 
+/// Why the frontend stopped serving the owners it was given.
+pub enum Ended {
+    Exit(Exit),
+    /// The owners have to be looked for again. Everything else goes on as it is.
+    LookAgain,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    public: Socket,
+    public: &Socket,
     lease: UnixStream,
-    connect_owner: impl Fn() -> io::Result<UnixStream>,
+    owners: Arc<Owners>,
+    // The leases of the older owners, which end with this frontend or with the owner.
+    mut older: Vec<(u32, UnixStream)>,
     authenticate_client: impl Fn(&UnixStream) -> io::Result<()>,
-    mut direct: Option<DirectListener>,
-    relay: Option<RelayIngress>,
-    mut conversations: Option<Conversations>,
+    direct: &mut Option<DirectListener>,
+    relay: Option<&RelayIngress>,
+    conversations: &mut Option<Conversations>,
+    // The server's account folder, for the layout key.
+    account: Option<PathBuf>,
+    inventory: Option<Arc<Inventory>>,
+    gate: &Arc<Gate>,
     owner_restarted: impl Fn() -> Option<Exit>,
+    mut look_again: impl FnMut() -> bool,
     stopping: impl Fn() -> bool,
-) -> io::Result<Exit> {
+) -> io::Result<Ended> {
+    let connect_owner = || owners.current.connect();
     let peers = PeerEvents::queue()?;
     let budget = descriptor_budget()?;
     let pending_limit = if direct.is_some() {
@@ -85,12 +112,20 @@ pub fn run(
     } else {
         0
     };
-    let relay = relay.filter(|_| relay_fits(budget, pending_limit));
-    let limit = connection_limit(budget, pending_limit, relay.is_some());
+    let relay = relay.filter(|_| relay_lanes(budget, pending_limit) > 0);
+    let lanes = relay
+        .as_ref()
+        .map_or(0, |_| relay_lanes(budget, pending_limit));
+    let limit = connection_limit(budget, pending_limit, lanes);
+    let desk = Arc::new(Desk {
+        owners: Arc::clone(&owners),
+        gate: Arc::clone(gate),
+        conversations: conversations.as_ref().map(|conversations| Arc::clone(&conversations.move_now)),
+    });
     let host_endpoint = conversations
         .as_ref()
         .map(|conversations| conversations.host.clone())
-        .filter(|_| conversations_fit(budget, pending_limit, limit));
+        .filter(|_| conversations_fit(budget, pending_limit, limit, lanes));
     if relay.is_some() && conversations.is_some() && host_endpoint.is_none() {
         log_error!("The open-file limit leaves no room for conversations over the relay.");
     }
@@ -100,20 +135,32 @@ pub fn run(
     let mut retire_at = None;
     let mut pending = VecDeque::<PendingDirect>::new();
     let mut relay_pending = VecDeque::<RelayCandidate>::new();
+    let mut refused = VecDeque::<(Instant, DirectStream)>::new();
     loop {
+        refused.retain(|(told, _)| told.elapsed() < REFUSAL_LINGER);
         let now = Instant::now();
         if stopping() {
             retire_at.get_or_insert(now + RETIRE_DRAIN);
         }
         if retire_at.is_some_and(|deadline| connections.is_empty() || now >= deadline) {
-            return Ok(Exit::Finished);
+            return Ok(Ended::Exit(Exit::Finished));
         }
         let retiring = retire_at.is_some();
+        if !retiring && look_again() {
+            // To a client this is an update: it connects again and finds its session.
+            drain_owner_replies(&mut connections, Instant::now() + OWNER_REPLY_DRAIN);
+            return Ok(Ended::LookAgain);
+        }
         if let Some(conversations) = conversations.as_mut().filter(|_| !retiring) {
             conversations.supervisor.tick(now);
         }
+        for slot in gate.take_let_go() {
+            older.retain(|(held, _)| *held != slot);
+        }
+        // Last before the poll, so that everything read until now has been passed on.
+        hold_still(&mut connections, gate, &owners, retiring);
         if let Some(relay) = relay.as_ref().filter(|_| !retiring) {
-            while relay_pending.len() < MAX_RELAY_PEERS {
+            while relay_pending.len() < lanes {
                 let Some(candidate) = relay.take_candidate() else {
                     break;
                 };
@@ -143,6 +190,12 @@ pub fn run(
                 libc::POLLIN,
             ),
         ];
+        let first_pending = readiness.len() + older.len();
+        readiness.extend(
+            older
+                .iter()
+                .map(|(_, lease)| poll_entry(lease.as_raw_fd(), libc::POLLIN)),
+        );
         readiness.extend(pending.iter().map(|candidate| {
             io_events(candidate, !retiring, !retiring && candidate.wants_write())
         }));
@@ -155,10 +208,19 @@ pub fn run(
             )
         }));
         let first_connection = readiness.len();
-        let ready =
-            |proxy: &mut Forwarder| proxy.has_buffered_input() || proxy.can_queue_host_reply();
+        let ready = |proxy: &mut Forwarder| {
+            proxy.has_buffered_input()
+                || proxy.can_queue_host_reply()
+                || proxy.can_queue_account_reply()
+        };
         let timeout = if connections.values_mut().any(ready) {
             0
+        } else if connections
+            .values()
+            .any(|proxy| proxy.account.is_waiting_on_a_thread())
+            || gate.held().is_some()
+        {
+            THREAD_POLL_TIMEOUT
         } else {
             POLL_TIMEOUT
         };
@@ -166,6 +228,11 @@ pub fn run(
         readiness.extend(connections.values().flat_map(Forwarder::poll_entries));
         let first_host = readiness.len();
         readiness.extend(connections.values().map(Forwarder::host_poll_entry));
+        readiness.extend(
+            connections
+                .values()
+                .flat_map(|proxy| proxy.account.poll_entries()),
+        );
         if let Err(error) = check(unsafe {
             libc::poll(
                 readiness.as_mut_ptr(),
@@ -183,7 +250,7 @@ pub fn run(
             // in the streams. They go to the clients before the connections are dropped.
             drain_owner_replies(&mut connections, Instant::now() + OWNER_REPLY_DRAIN);
             if let Some(exit) = owner_restarted() {
-                return Ok(exit);
+                return Ok(Ended::Exit(exit));
             }
             return Err(io::Error::other(
                 "Local terminal session owner disconnected",
@@ -192,6 +259,17 @@ pub fn run(
         if readiness[1].revents & FAILURE != 0 {
             return Err(io::Error::other("Local terminal public listener failed"));
         }
+        let mut leases = readiness[3..first_pending].iter();
+        older.retain(|(slot, _)| {
+            let ended = leases
+                .next()
+                .is_some_and(|lease| lease.revents & (FAILURE | libc::POLLIN) != 0);
+            if ended {
+                log_error!("The earlier session owner {slot} has gone.");
+                owners.lose(*slot);
+            }
+            !ended
+        });
         // Darwin poll can suppress EOF when both bridge queues are full.
         let mut hangups = BTreeSet::new();
         for _ in 0..2 * MAX_CONNECTIONS {
@@ -203,7 +281,10 @@ pub fn run(
             }
         }
         let (connection_events, _) = readiness[first_connection..first_host].as_chunks::<2>();
-        let events = connection_events.iter().zip(&readiness[first_host..]);
+        let events = connection_events
+            .iter()
+            .zip(&readiness[first_host..]);
+        let mut announced = Vec::new();
         for (key, (events, host)) in keys.into_iter().zip(events) {
             if let Some(proxy) = connections.get_mut(&key) {
                 let mut client = events[0].revents;
@@ -224,16 +305,34 @@ pub fn run(
                     continue;
                 }
                 proxy.advance_host(host.revents, now);
-                match proxy.step_at(client, owner, now, retiring) {
+                proxy.advance_account();
+                let stepped = proxy.step_at(client, owner, now, retiring);
+                if let Some(revision) = proxy.account.take_announcement() {
+                    announced.push((key, revision));
+                }
+                match stepped {
                     Ok(true) if proxy.wants_owner() => match open_owner(&connect_owner, &peers) {
-                        Ok(owner) => proxy.attach_owner(owner),
+                        Ok(owner) => {
+                            proxy.attach_owner(owner);
+                            proxy.route_among(&owners);
+                        }
                         Err(error) => {
                             // Only the terminal failed. The client hears so and may ask again.
                             log_error!("Could not open a relay terminal owner stream: {error}");
                             proxy.release_owner();
                         }
                     },
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if let Some(next) = proxy.next_owner.take() {
+                            match open_owner(&|| next.connect(), &peers) {
+                                Ok(owner) => proxy.switch_owner(owner, gate),
+                                Err(error) => {
+                                    log_error!("Could not open an earlier owner's stream: {error}");
+                                    connections.remove(&key);
+                                }
+                            }
+                        }
+                    }
                     Ok(false) => {
                         connections.remove(&key);
                     }
@@ -241,6 +340,16 @@ pub fn run(
                         log_error!("Local terminal client disconnected: {error}");
                         connections.remove(&key);
                     }
+                }
+            }
+        }
+
+        for (from, revision) in announced {
+            for (key, proxy) in &mut connections {
+                // Their replies share numbers with these, so a lane in use for conversations
+                // would read one of these as theirs.
+                if *key != from && !proxy.has_conversations() {
+                    proxy.account.notify(revision);
                 }
             }
         }
@@ -257,7 +366,9 @@ pub fn run(
                         send_rejection(client, "Local terminal connection limit reached");
                     } else {
                         match connect_client(ClientStream::Local(client), &connect_owner, &peers) {
-                            Ok(proxy) => {
+                            Ok(mut proxy) => {
+                                proxy.route_among(&owners);
+                                proxy.account = AccountRoute::new(account.clone(), inventory.clone(), Some(Arc::clone(&desk)));
                                 connections.insert(proxy.client.as_raw_fd(), proxy);
                             }
                             Err(error) if descriptor_exhausted(&error) => {
@@ -285,7 +396,7 @@ pub fn run(
                 );
             }
             pending.clear();
-            direct = None;
+            *direct = None;
         }
         for readiness in &readiness[first_relay..first_connection] {
             let Some(mut candidate) = relay_pending.pop_front() else {
@@ -298,7 +409,7 @@ pub fn run(
                 continue;
             }
             match candidate.tls.authenticate() {
-                Ok(true) if connections.len() < limit => {
+                Ok(true) if !candidate.refused && connections.len() < limit => {
                     let client = ClientStream::Relay {
                         stream: Box::new(candidate.tls.into_stream()),
                         frames: RelayOwnerFrames::new(candidate.client_id),
@@ -306,6 +417,9 @@ pub fn run(
                     };
                     match connect_client(client, &connect_owner, &peers) {
                         Ok(mut proxy) => {
+                            proxy.route_among(&owners);
+                            proxy.account = AccountRoute::new(account.clone(), inventory.clone(), Some(Arc::clone(&desk)));
+                            proxy.account.for_relay_client(candidate.client_id);
                             if conversations.is_some() {
                                 proxy.route_conversations(HostRoute::new(
                                     host_endpoint.clone(),
@@ -319,13 +433,22 @@ pub fn run(
                         }
                     }
                 }
-                Ok(true) => log_error!("Relay terminal connection limit reached"),
+                Ok(true) => {
+                    log_error!("Relay terminal connection limit reached");
+                    // Kept a moment, so that closing it cannot overtake what it was told.
+                    if refused.len() < MAX_REFUSED {
+                        match refuse(candidate.tls.into_stream()) {
+                            Ok(stream) => refused.push_back((Instant::now(), stream)),
+                            Err(error) => log_error!("Could not tell a client why: {error}"),
+                        }
+                    }
+                }
                 Ok(false) => relay_pending.push_back(candidate),
                 Err(_) => log_error!("Rejected relay terminal peer TLS handshake"),
             }
         }
-        if let Some(listener) = &direct {
-            for readiness in &readiness[3..first_relay] {
+        if let Some(listener) = direct.as_ref() {
+            for readiness in &readiness[first_pending..first_relay] {
                 let Some(mut candidate) = pending.pop_front() else {
                     break;
                 };
@@ -336,7 +459,8 @@ pub fn run(
                     Ok(true) if connections.len() < limit => {
                         let client = ClientStream::Direct(Box::new(candidate.into_stream()));
                         match connect_client(client, &connect_owner, &peers) {
-                            Ok(proxy) => {
+                            Ok(mut proxy) => {
+                                proxy.route_among(&owners);
                                 connections.insert(proxy.client.as_raw_fd(), proxy);
                             }
                             Err(error) => {
@@ -380,6 +504,60 @@ pub fn run(
     }
 }
 
+/// How long a client that was refused has to read why before its connection is closed.
+const REFUSAL_LINGER: Duration = Duration::from_secs(2);
+const MAX_REFUSED: usize = 8;
+
+/// Says there is no room, in the frame that ends a terminal.
+fn refuse(mut stream: DirectStream) -> io::Result<DirectStream> {
+    let length = u32::try_from(LANES_FULL.len()).map_err(io::Error::other)?;
+    let mut frame = vec![END];
+    frame.extend(length.to_be_bytes());
+    frame.extend(LANES_FULL.as_bytes());
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut written = 0;
+    loop {
+        let progress = if written < frame.len() {
+            stream.write(&frame[written..]).map(|count| written += count)
+        } else {
+            match stream.flush() {
+                Ok(()) => return Ok(stream),
+                result => result,
+            }
+        };
+        match progress {
+            Ok(()) => {}
+            Err(error) if retryable(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Keeps the clients of the session that is about to move from being read, and ends their
+/// connections once it has been told to stop. They find it again by connecting again.
+fn hold_still(
+    connections: &mut BTreeMap<RawFd, Forwarder>,
+    gate: &Gate,
+    owners: &Owners,
+    retiring: bool,
+) {
+    let held = gate.held();
+    let mut disturbed = retiring;
+    let mut settled = true;
+    for proxy in connections.values_mut() {
+        proxy.held = held.is_some() && proxy.older_session == held;
+        if proxy.held {
+            disturbed |= proxy.has_unread_input();
+            settled &= proxy.has_passed_everything_on();
+        }
+    }
+    if held.is_some() && gate.report(disturbed, settled, |session| owners.set_moving(session)) {
+        connections.retain(|_, proxy| !proxy.held);
+    }
+}
+
 /// Pass on the replies the owner left behind, a step at a time to each connection in turn, so a
 /// client that does not read cannot take the time the others need.
 fn drain_owner_replies(connections: &mut BTreeMap<RawFd, Forwarder>, deadline: Instant) {
@@ -412,20 +590,30 @@ fn open_owner(
     Ok(owner)
 }
 
-fn relay_fits(budget: usize, pending: usize) -> bool {
-    budget.saturating_sub(pending) > RELAY_RESERVE
+/// How many relay lanes the descriptors left by Direct admission can carry.
+fn relay_lanes(budget: usize, pending: usize) -> usize {
+    MAX_RELAY_LANES.min(budget.saturating_sub(pending) / BUDGET_PER_RELAY_LANE)
 }
 
-/// Whether each relay client can have a connection to the conversation host as well, out of what
+/// Descriptors kept for relay lanes beside the two that every connection has: the far end of the
+/// carrier and both ends of a handshake that has not finished.
+fn relay_reserve(lanes: usize) -> usize {
+    if lanes == 0 {
+        0
+    } else {
+        3 * lanes + 4
+    }
+}
+
+/// Whether each relay lane can have a connection to the conversation host as well, out of what
 /// the terminals leave. Conversations never lower the number of terminals.
-fn conversations_fit(budget: usize, pending: usize, limit: usize) -> bool {
-    budget.saturating_sub(pending + RELAY_RESERVE + 2 * limit) >= MAX_RELAY_PEERS
+fn conversations_fit(budget: usize, pending: usize, limit: usize, lanes: usize) -> bool {
+    budget.saturating_sub(pending + relay_reserve(lanes) + 2 * limit) >= lanes.max(1)
 }
 
 /// How many clients fit when each needs a descriptor for itself and one for its owner.
-fn connection_limit(budget: usize, pending: usize, relay: bool) -> usize {
-    let reserve = if relay { RELAY_RESERVE } else { 0 };
-    MAX_CONNECTIONS.min((budget - pending - reserve) / 2)
+fn connection_limit(budget: usize, pending: usize, lanes: usize) -> usize {
+    MAX_CONNECTIONS.min(budget.saturating_sub(pending + relay_reserve(lanes)) / 2)
 }
 
 enum ClientStream {
@@ -556,7 +744,9 @@ struct RelayOwnerFrames {
     permitted: bool,
     /// Whether conversation requests are accepted, rather than refused as unknown.
     conversations: bool,
-    /// A whole conversation request, to be taken before the next read.
+    /// Whether a restart is for more owners than the one this client has.
+    many_owners: bool,
+    /// A whole conversation or account request, to be taken before the next read.
     request: Option<(u8, Vec<u8>)>,
     /// Whether the client outlives its owner connection.
     outlives_owner: bool,
@@ -573,6 +763,7 @@ impl RelayOwnerFrames {
             read_offset: 0,
             permitted: false,
             conversations: false,
+            many_owners: false,
             request: None,
             outlives_owner: false,
             stage: OwnerStage::Serving,
@@ -625,7 +816,12 @@ impl RelayOwnerFrames {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             self.fill(stream, HEADER_SIZE + payload)?;
-            if self.conversations && conversation_route::is_request(self.bytes[0]) {
+            if (self.conversations && conversation_route::is_request(self.bytes[0]))
+                || account_route::is_request(self.bytes[0], &self.bytes[HEADER_SIZE..])
+                || (self.many_owners
+                    && self.bytes[0] == RESTART_SERVER
+                    && valid_relay_request(RESTART_SERVER, &self.bytes[HEADER_SIZE..], &self.client_id))
+            {
                 let payload = self.bytes.split_off(HEADER_SIZE);
                 self.request = Some((self.bytes[0], payload));
                 self.bytes.clear();
@@ -683,11 +879,136 @@ impl RelayOwnerFrames {
     }
 }
 
+/// Takes the account requests out of what a local client sends, and passes the rest to the
+/// owner as it arrives. A local client is not checked frame by frame: the owner does that.
+#[derive(Default)]
+struct LocalFrames {
+    header: [u8; HEADER_SIZE],
+    header_len: usize,
+    /// Payload of the frame in hand still to pass through.
+    remaining: usize,
+    /// A frame that may be an account request, kept until it can be told.
+    collected: Vec<u8>,
+    /// Bytes for the owner that did not fit the last read.
+    held: VecDeque<u8>,
+    requests: VecDeque<(u8, Vec<u8>)>,
+    /// Whether a restart is for more owners than the one this client has.
+    many_owners: bool,
+}
+
+impl LocalFrames {
+    fn is_idle(&self) -> bool {
+        self.collected.is_empty() && self.held.is_empty() && self.requests.is_empty()
+    }
+
+    fn read(&mut self, source: &mut impl Read, output: &mut [u8]) -> io::Result<usize> {
+        if self.held.is_empty() {
+            let mut input = [0; BUFFER];
+            let limit = output.len().min(BUFFER);
+            let count = source.read(&mut input[..limit])?;
+            if count == 0 {
+                return Ok(0);
+            }
+            self.demux(&input[..count]);
+            if self.held.is_empty() {
+                // Nothing for the owner, but more may follow at once.
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        self.held.read(output)
+    }
+
+    fn may_be_request(&self, kind: u8) -> bool {
+        account_route::may_be_request(kind) || (self.many_owners && kind == RESTART_SERVER)
+    }
+
+    fn demux(&mut self, mut data: &[u8]) {
+        while let Some(&first) = data.first() {
+            if !self.collected.is_empty()
+                || (self.header_len == 0 && self.remaining == 0 && self.may_be_request(first))
+            {
+                data = self.collect(data);
+            } else if self.remaining != 0 {
+                let count = self.remaining.min(data.len());
+                self.held.extend(&data[..count]);
+                self.remaining -= count;
+                data = &data[count..];
+            } else {
+                let count = (HEADER_SIZE - self.header_len).min(data.len());
+                self.header[self.header_len..self.header_len + count].copy_from_slice(&data[..count]);
+                self.held.extend(&data[..count]);
+                self.header_len += count;
+                data = &data[count..];
+                if self.header_len == HEADER_SIZE {
+                    self.remaining = payload_length(&self.header);
+                    self.header_len = 0;
+                }
+            }
+        }
+    }
+
+    fn collect<'a>(&mut self, mut data: &'a [u8]) -> &'a [u8] {
+        let mut take = |collected: &mut Vec<u8>, length: usize| {
+            let count = length.saturating_sub(collected.len()).min(data.len());
+            collected.extend_from_slice(&data[..count]);
+            data = &data[count..];
+        };
+        take(&mut self.collected, HEADER_SIZE);
+        let Some(header) = self.collected.first_chunk::<HEADER_SIZE>().copied() else {
+            return data;
+        };
+        let length = payload_length(&header);
+        if length > MAX_FRAME {
+            // Not a request. The owner says what is wrong with it.
+            self.held.extend(self.collected.drain(..));
+            self.remaining = length;
+            return data;
+        }
+        take(&mut self.collected, HEADER_SIZE + length);
+        if self.collected.len() == HEADER_SIZE + length {
+            let payload = self.collected.split_off(HEADER_SIZE);
+            if account_route::is_request(header[0], &payload)
+                || (self.many_owners && header[0] == RESTART_SERVER)
+            {
+                self.requests.push_back((header[0], payload));
+            } else {
+                self.held.extend(self.collected.drain(..));
+                self.held.extend(payload);
+            }
+            self.collected.clear();
+        }
+        data
+    }
+}
+
+fn payload_length(header: &[u8; HEADER_SIZE]) -> usize {
+    let [_, a, b, c, d] = *header;
+    u32::from_be_bytes([a, b, c, d]) as usize
+}
+
+struct LocalRead<'a> {
+    client: &'a mut ClientStream,
+    frames: &'a mut LocalFrames,
+}
+
+impl Read for LocalRead<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match &mut *self.client {
+            ClientStream::Local(stream) => self.frames.read(stream, bytes),
+            client => client.read(bytes),
+        }
+    }
+}
+
 /// Whether a session owner accepts this as the first thing a connection says.
 fn opens_owner(kind: u8) -> bool {
     matches!(
         kind,
-        VIEW_ATTACH
+        LAUNCH
+            | CHECKPOINT_LAUNCH
+            | REPLAY_LAUNCH
+            | STOP_SESSION
+            | VIEW_ATTACH
             | CHECKPOINT_ATTACH
             | QUERY_CONTROL
             | CAPABILITIES
@@ -716,9 +1037,21 @@ struct Forwarder {
     client_quiet_since: Option<Instant>,
     /// Set for relay clients of a server that offers conversations.
     host: Option<HostRoute>,
+    account: AccountRoute,
+    local: LocalFrames,
     owner_frame: FrameBoundary,
     /// How much of `to_client` goes out before the last conversation frame in it has.
     host_queued: usize,
+    /// Set while there are older owners, until the client has named its session.
+    unrouted: Option<Unrouted>,
+    /// The owner of that session, when it is not the one this is connected to.
+    next_owner: Option<Arc<Owner>>,
+    /// The session, when an older owner has it.
+    older_session: Option<Identifier>,
+    /// Notes what is typed in that session.
+    typing: Option<Typing>,
+    /// The client is not read while its session is looked at for the last time.
+    held: bool,
 }
 
 impl Forwarder {
@@ -739,9 +1072,86 @@ impl Forwarder {
             client_frame: FrameBoundary::default(),
             client_quiet_since: None,
             host: None,
+            account: AccountRoute::default(),
+            local: LocalFrames::default(),
             owner_frame: FrameBoundary::default(),
             host_queued: 0,
+            unrouted: None,
+            next_owner: None,
+            older_session: None,
+            typing: None,
+            held: false,
         }
+    }
+
+    fn route_among(&mut self, owners: &Arc<Owners>) {
+        if !owners.is_settled() || owners.starts_elsewhere() {
+            self.local.many_owners = true;
+            if let Some(frames) = self.client.frames_mut() {
+                frames.many_owners = true;
+            }
+            let mut unrouted = Unrouted::new(Arc::clone(owners));
+            // What came before there was an owner to ask has to be looked at as well.
+            let arrived = self.to_owner.len();
+            let decision = unrouted.sort(&mut self.to_owner, arrived, false);
+            self.unrouted = Some(unrouted);
+            self.decide(decision);
+        }
+    }
+
+    fn decide(&mut self, decision: Decision) {
+        match decision {
+            Decision::Undecided | Decision::Stay => {}
+            Decision::Switch(owner) => self.next_owner = Some(owner),
+            Decision::Refuse(frame) => {
+                self.owner_frame.observe(&frame);
+                self.to_client.extend(frame);
+                self.owner_read_finished = true;
+                self.unrouted = None;
+            }
+        }
+    }
+
+    /// Takes the client to the owner of the session it named. The one it leaves has answered
+    /// everything it was asked.
+    fn switch_owner(&mut self, owner: UnixStream, gate: &Arc<Gate>) {
+        self.owner = Some(owner);
+        self.owner_hangup = false;
+        self.owner_frame = FrameBoundary::default();
+        if let Some(unrouted) = &mut self.unrouted {
+            self.to_owner.extend(unrouted.switched());
+            self.older_session = unrouted.session();
+            self.typing = self.older_session.map(|session| {
+                let mut typing = Typing::new(Arc::clone(gate), session);
+                typing.observe(self.to_owner.make_contiguous());
+                typing
+            });
+        }
+    }
+
+    /// Whether the client sent something that was not taken from it, or has gone.
+    fn has_unread_input(&mut self) -> bool {
+        let mut entry = [poll_entry(self.client.as_raw_fd(), libc::POLLIN)];
+        // SAFETY: one initialised entry is passed. A failure counts as input.
+        let waiting = unsafe { libc::poll(entry.as_mut_ptr(), 1, 0) } != 0;
+        waiting
+            || !self.local.held.is_empty()
+            || self.client.has_buffered_input()
+            || self.client_read_finished
+            || self.client_hangup
+    }
+
+    fn has_passed_everything_on(&self) -> bool {
+        self.owed_to_owner() == 0
+            && self.client_frame.is_at_boundary()
+            && self.client.is_at_record_boundary()
+            && self.local.is_idle()
+            && self.unrouted.is_none()
+    }
+
+    /// Bytes of the client that no owner has yet.
+    fn owed_to_owner(&self) -> usize {
+        self.to_owner.len() + self.unrouted.as_ref().map_or(0, Unrouted::held)
     }
 
     fn route_conversations(&mut self, host: HostRoute) {
@@ -767,14 +1177,36 @@ impl Forwarder {
         self.host.as_ref().is_some_and(HostRoute::is_in_use)
     }
 
-    fn submit_conversation_request(&mut self, now: Instant) {
+    fn submit_requests(&mut self, now: Instant) {
         let request = self
             .client
             .frames_mut()
             .and_then(|frames| frames.request.take());
-        if let (Some(host), Some((kind, payload))) = (&mut self.host, request) {
-            host.submit(kind, &payload, now);
+        let has_terminal = self.has_terminal();
+        if let Some((kind, payload)) = request {
+            if account_route::is_request(kind, &payload) || kind == RESTART_SERVER {
+                self.account.submit(kind, payload, has_terminal);
+            } else if let Some(host) = &mut self.host {
+                host.submit(kind, &payload, now);
+            }
         }
+        while let Some((kind, payload)) = self.local.requests.pop_front() {
+            self.account.submit(kind, payload, has_terminal);
+        }
+    }
+
+    fn has_terminal(&self) -> bool {
+        self.owner.is_some() && self.owner_frame.ready && !self.owner_said_goodbye()
+    }
+
+    fn advance_account(&mut self) {
+        let has_terminal = self.has_terminal();
+        self.account.advance(has_terminal);
+    }
+
+    /// Whether the client uses its stream for more than its terminal, and so stays without one.
+    fn keeps_client(&self) -> bool {
+        self.has_conversations() || self.account.is_aware()
     }
 
     /// Whether the client asked for a terminal and has no owner connection to ask.
@@ -792,7 +1224,7 @@ impl Forwarder {
     /// recovers by connecting again, so there the connection closes. An attach the owner never
     /// answered gave the client no terminal: it met a connection that was already timing out.
     fn outlives_owner(&self, retiring: bool) -> bool {
-        self.has_conversations()
+        self.keeps_client()
             && !retiring
             && !self.client_read_finished
             && !self.client_write_finished
@@ -815,6 +1247,10 @@ impl Forwarder {
         if let Some(frames) = self.client.frames_mut() {
             frames.release_owner();
         }
+        self.unrouted = None;
+        self.next_owner = None;
+        self.older_session = None;
+        self.typing = None;
         self.owner = None;
         self.owner_hangup = false;
         self.owner_read_finished = false;
@@ -832,18 +1268,36 @@ impl Forwarder {
         let Some(owner) = &self.owner else {
             return Ok(());
         };
-        let turn = self.host_queued == 0 && self.host.as_ref().is_some_and(HostRoute::has_reply);
+        let turn = self.host_queued == 0
+            && (self.host.as_ref().is_some_and(HostRoute::has_reply) || self.account.has_reply());
         let limit = match self.owner_frame.until_boundary() {
             0 if turn => return Ok(()),
             rest if turn => rest,
             _ => BUFFER,
         };
-        let observed = self.host.is_some().then_some(&mut self.owner_frame);
-        let progress = read_up_to(&mut &*owner, &mut self.to_client, limit, |bytes| {
-            if let Some(frame) = observed {
-                frame.observe(bytes);
+        let observed = &mut self.owner_frame;
+        let progress = if let Some(unrouted) = &mut self.unrouted {
+            if self.to_client.len() >= BUFFER {
+                return Ok(());
             }
-        })?;
+            let mut arrived = VecDeque::new();
+            let progress = read_up_to(&mut &*owner, &mut arrived, limit, |_| {})?;
+            let mut frames = Vec::new();
+            unrouted.answer(arrived, &mut frames);
+            if progress == ReadProgress::Closed {
+                frames.extend(unrouted.leftover());
+            }
+            observed.observe(&frames);
+            self.to_client.extend(frames);
+            if unrouted.is_done() {
+                self.unrouted = None;
+            }
+            progress
+        } else {
+            read_up_to(&mut &*owner, &mut self.to_client, limit, |bytes| {
+                observed.observe(bytes)
+            })?
+        };
         self.owner_read_finished = progress == ReadProgress::Closed;
         Ok(())
     }
@@ -856,6 +1310,21 @@ impl Forwarder {
             && !self.client_write_finished
             && self.owner_frame.is_at_boundary()
             && self.host.as_ref().is_some_and(HostRoute::has_reply)
+    }
+
+    fn can_queue_account_reply(&self) -> bool {
+        self.host_queued == 0
+            && !self.owner_read_finished
+            && !self.client_write_finished
+            && self.owner_frame.is_at_boundary()
+            && self.account.has_reply()
+    }
+
+    fn queue_account_reply(&mut self) {
+        if self.can_queue_account_reply() {
+            self.to_client.extend(self.account.take_replies());
+            self.host_queued = self.to_client.len();
+        }
     }
 
     /// Queues the next conversation frame once the last one is out and no terminal frame is open,
@@ -875,6 +1344,9 @@ impl Forwarder {
     fn drain_step(&mut self) -> bool {
         if !self.client.is_authorized() {
             return true;
+        }
+        if let Some(mut unrouted) = self.unrouted.take() {
+            self.to_client.extend(unrouted.leftover());
         }
         if !self.owner_read_finished {
             let progress = match &self.owner {
@@ -904,9 +1376,10 @@ impl Forwarder {
 
     fn has_buffered_input(&mut self) -> bool {
         !self.client_read_finished
+            && !self.account.is_blocked()
             && (self.owner_read_finished
-                || (!self.owner_write_finished && self.to_owner.len() < BUFFER))
-            && self.client.has_buffered_input()
+                || (!self.owner_write_finished && self.owed_to_owner() < BUFFER))
+            && (!self.local.held.is_empty() || self.client.has_buffered_input())
     }
 
     fn poll_entries(&self) -> [libc::pollfd; 2] {
@@ -915,8 +1388,9 @@ impl Forwarder {
             .frames()
             .is_some_and(RelayOwnerFrames::waits_for_owner);
         let client_read = !self.client_read_finished
+            && !self.account.is_blocked()
             && !(held && !self.owner_read_finished)
-            && ((!self.owner_write_finished && self.to_owner.len() < BUFFER)
+            && ((!self.owner_write_finished && self.owed_to_owner() < BUFFER)
                 || (self.owner_read_finished && self.client.is_tls()));
         let owner_read = !self.owner_read_finished && self.to_client.len() < BUFFER;
         [
@@ -955,9 +1429,11 @@ impl Forwarder {
         }
         self.client_hangup |= client_events & (libc::POLLHUP | libc::POLLERR) != 0;
         self.owner_hangup |= owner_events & libc::POLLHUP != 0;
-        let queued_before_read = self.to_owner.len();
+        let queued_before_read = self.owed_to_owner();
         if !self.client_read_finished
             && !self.owner_write_finished
+            && !self.account.is_blocked()
+            && !self.held
             && (retiring
                 || self.client_hangup
                 || self.client.is_tls()
@@ -966,12 +1442,19 @@ impl Forwarder {
             // Once an existing client has no more bytes ready, half-close its
             // owner stream after flushing. Keep the lease while the owner reads
             // those requests, so it cannot fence them out during replacement.
-            let outlives_owner = self.has_conversations();
+            let outlives_owner = self.keeps_client();
             if let Some(frames) = self.client.frames_mut() {
                 frames.outlives_owner = outlives_owner;
             }
-            let progress = read_into(&mut self.client, &mut self.to_owner, |bytes| {
-                self.client_frame.observe(bytes)
+            let mut source = LocalRead {
+                client: &mut self.client,
+                frames: &mut self.local,
+            };
+            let progress = read_into(&mut source, &mut self.to_owner, |bytes| {
+                self.client_frame.observe(bytes);
+                if let Some(typing) = &mut self.typing {
+                    typing.observe(bytes);
+                }
             })?;
             self.client_read_finished = match progress {
                 ReadProgress::Closed => true,
@@ -979,6 +1462,7 @@ impl Forwarder {
                     if retiring
                         && self.client_frame.is_at_boundary()
                         && self.client.is_at_record_boundary()
+                        && self.local.is_idle()
                         && !self.has_buffered_input() =>
                 {
                     now.duration_since(*self.client_quiet_since.get_or_insert(now)) >= RETIRE_QUIET
@@ -989,12 +1473,33 @@ impl Forwarder {
                 }
             };
         }
-        self.submit_conversation_request(now);
-        let queued_before_write = self.to_owner.len();
+        if self.next_owner.is_none() {
+            if let Some(unrouted) = &mut self.unrouted {
+                let before = queued_before_read - unrouted.held();
+                let arrived = self.to_owner.len() - before;
+                let finished = self.client_read_finished;
+                let decision = unrouted.sort(&mut self.to_owner, arrived, finished);
+                self.decide(decision);
+            }
+        }
+        self.submit_requests(now);
+        if self.account.has_tunnel() {
+            // The lane is the tunnel's from here. A terminal asked for on it has nowhere to go.
+            if !self.to_owner.is_empty() {
+                return Ok(false);
+            }
+            if self.owner.is_some() {
+                if let Some(frames) = self.client.frames_mut() {
+                    frames.asked = false;
+                }
+                self.release_owner();
+            }
+        }
+        let queued_before_write = self.owed_to_owner();
         if !self.owner_read_finished && (self.owner_hangup || owner_events & libc::POLLIN != 0) {
             self.read_owner()?;
         }
-        if self.has_conversations() && self.owner_said_goodbye() {
+        if self.keeps_client() && self.owner_said_goodbye() {
             if let Some(frames) = self.client.frames_mut() {
                 frames.stage = OwnerStage::Finishing;
             }
@@ -1003,6 +1508,7 @@ impl Forwarder {
             self.release_owner();
         }
         self.queue_host_reply();
+        self.queue_account_reply();
 
         if self.owner_read_finished {
             self.owner_write_finished = true;
@@ -1037,13 +1543,13 @@ impl Forwarder {
         if let Some(owner) = self.owner.as_ref().filter(|_| !self.owner_write_finished) {
             if !flush_to_peer(&mut self.to_owner, &mut &*owner)? {
                 self.owner_write_finished = true;
-            } else if self.client_read_finished && self.to_owner.is_empty() {
+            } else if self.client_read_finished && self.owed_to_owner() == 0 {
                 // Signal EOF only after all residual client bytes reached the owner.
                 // Leave the read side open while the owner dispatches those frames.
                 owner.shutdown(Shutdown::Write)?;
                 self.owner_write_finished = true;
             }
-        } else if self.owner.is_none() && self.client_read_finished && self.to_owner.is_empty() {
+        } else if self.owner.is_none() && self.client_read_finished && self.owed_to_owner() == 0 {
             // With no owner left to end the connection, the client's last byte does.
             self.owner_read_finished = true;
         }
@@ -1060,13 +1566,16 @@ impl Forwarder {
             && !owner_draining
             && self
                 .client
-                .expired(self.to_owner.len() == BUFFER || held, now)
+                .expired(
+                    self.owed_to_owner() >= BUFFER || held || self.account.is_blocked(),
+                    now,
+                )
         {
             return Ok(false);
         }
         if !retiring && !owner_draining && client_draining {
             // A closing client may still have a complete request in the bridge or kernel buffers.
-            if queued_before_read < queued_before_write || self.to_owner.len() < queued_before_write
+            if queued_before_read < queued_before_write || self.owed_to_owner() < queued_before_write
             {
                 self.input_drain_until = Some(now + CLOSE_DRAIN);
             }
@@ -1092,6 +1601,7 @@ impl Forwarder {
                 .host
                 .as_ref()
                 .is_some_and(HostRoute::has_unsent_requests)
+            || self.account.has_unsent()
             || (direct && (!self.client_read_finished || !self.client_write_finished)))
     }
 }

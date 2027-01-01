@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ConversationTranscript: View {
     let model: ConversationViewModel
+    @AppStorage(ConversationTimes.settingKey) private var showsTimes = false
     private static let bottom = "conversation-bottom"
     private static let space = "conversation-scroll"
 
@@ -13,7 +14,9 @@ struct ConversationTranscript: View {
                     VStack(spacing: 0) {
                         LazyVStack(spacing: Theme.Spacing.lg) {
                             ForEach(model.transcript) { entry in
-                                ConversationEntryView(model: model, entry: entry)
+                                ConversationTimedRow(time: model.time(of: entry), showsTime: showsTimes) {
+                                    ConversationEntryView(model: model, entry: entry)
+                                }
                             }
                         }
                         .frame(maxWidth: model.columnWidth)
@@ -33,6 +36,9 @@ struct ConversationTranscript: View {
                 }
                 .coordinateSpace(name: Self.space)
                 .defaultScrollAnchor(.bottom)
+                #if os(macOS)
+                .background(ConversationSidewaysScroll { showsTimes = $0 })
+                #endif
                 // A taller composer shrinks the viewport without moving the content.
                 .onChange(of: viewport.size.height) {
                     if model.isPinnedToBottom { proxy.scrollTo(Self.bottom, anchor: .bottom) }
@@ -143,14 +149,17 @@ private struct ConversationMessageView: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: Theme.Spacing.xs) {
-            if let author = message.author {
+            if let author = message.author, !model.isOwn(author) {
                 Text(ConversationWording.authorLabel(author))
                     .conversationFont(ConversationMetrics.caption)
                     .foregroundStyle(Theme.textTertiary)
             }
             if !message.images.isEmpty { ConversationMessageImages(model: model, images: message.images) }
-            ConversationSelectableText(text: ConversationAttributedText(scale: scale).plain(message.text),
-                                       source: .message(message.text), hugs: true)
+            let parts = ConversationFileLines.split(message.text)
+            if !parts.images.isEmpty { ConversationMessageImages(model: model, images: parts.images) }
+            if !parts.documents.isEmpty { ConversationMessageFiles(model: model, files: parts.documents) }
+            ConversationSelectableText(text: ConversationAttributedText(scale: scale).plain(parts.text),
+                                       source: .message(parts.text), hugs: true)
                 .padding(.horizontal, Theme.Spacing.lg)
                 .padding(.vertical, Theme.Spacing.md)
                 .conversationCard(fill: message.delivery == .delivered ? Theme.surfaceRaised : .clear,
@@ -197,7 +206,7 @@ private struct ConversationOpenedPageCard: View {
 
     var body: some View {
         let url = URL(string: request.url)
-        let reachable = url.map(model.canOpen) ?? false
+        let reachable = url.map(model.offersToOpen) ?? false
         HStack(spacing: Theme.Spacing.lg) {
             Image(systemName: "macwindow").foregroundStyle(Theme.textSecondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {

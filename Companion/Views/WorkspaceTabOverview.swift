@@ -9,8 +9,8 @@ struct WorkspaceTabOverview: View {
     let selection: TabID?
     let terminalRoute: (RemoteTabProjection, RemoteTabGroupProjection) -> TerminalRoute?
     let onSelect: (RemoteTabProjection, RemoteTabGroupProjection) -> Void
-    let onCreate: (RemoteTabKind, RemoteTabGroupProjection) async throws -> Void
-    let onOpenConversation: (ConversationSummary, RemoteTabGroupProjection) -> Void
+    let onCreate: (RemoteTabKind, RemoteTabGroupProjection, String) async throws -> Void
+    let onOpenConversation: (ConversationSummary, String, RemoteTabGroupProjection) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -20,17 +20,20 @@ struct WorkspaceTabOverview: View {
     @State private var terminalActions: TerminalRoute?
     @State private var errorMessage: String?
     @State private var choosesConversationFor: ConversationTarget?
-    @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
+    @State private var newTab: NewTabRequest?
+    @State private var conversationServers: [CompanionConversationServer] = []
+    @AppStorage(CompanionConversationServer.settingKey)
+    private var usesConversations = CompanionConversationServer.settingDefault
 
     private struct ConversationTarget: Identifiable {
+        let server: CompanionConversationServer
         let group: RemoteTabGroupProjection
-        var id: TabGroupID { group.id }
+        var id: String { "\(server.serverID)|\(group.id.rawValue)" }
     }
 
     private struct CloseRequest {
         let tab: RemoteTabProjection
-        let groupID: TabGroupID
-        var confirmation: RemoteCloseConfirmation?
+        var running: [String]?
     }
 
     private func columns(for group: RemoteTabGroupProjection) -> [GridItem] {
@@ -46,12 +49,6 @@ struct WorkspaceTabOverview: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
-                    if let notice = scene.conversationNotice(usesConversations: usesConversations) {
-                        Label(notice, systemImage: "info.circle")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("conversation-notice")
-                    }
                     ForEach(Array(workspace.groups.enumerated()), id: \.element.id) { index, group in
                         paneSection(index: index, group: group)
                     }
@@ -77,12 +74,17 @@ struct WorkspaceTabOverview: View {
             if !hasTabs { dismiss() }
         }
         .sheet(item: $choosesConversationFor) { target in
-            if let server = scene.macConversations {
-                OpenConversationSheet(server: server) { summary in
-                    onOpenConversation(summary, target.group)
-                    dismiss()
-                }
+            OpenConversationSheet(server: target.server) { summary in
+                onOpenConversation(summary, target.server.serverID, target.group)
+                dismiss()
             }
+        }
+        .serverChooser($newTab, account: scene.account) { request, serverID in
+            guard let group = workspace.groups.first(where: { $0.id == request.groupID }) else { return }
+            Task { await create(request.kind, in: group, on: serverID) }
+        }
+        .task {
+            conversationServers = scene.account?.servers.compactMap { scene.conversations(for: $0.id) } ?? []
         }
         .sheet(item: $terminalActions) { route in
             TerminalActionsView(scene: scene, route: route)
@@ -91,13 +93,13 @@ struct WorkspaceTabOverview: View {
             get: { closeRequest != nil },
             set: { if !$0 { closeRequest = nil } }
         ), presenting: closeRequest) { request in
-            Button(request.confirmation == nil ? "Close tab" : "Close anyway", role: .destructive) {
+            Button(request.running == nil ? "Close tab" : "Close anyway", role: .destructive) {
                 Task { await close(request) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { request in
-            if let confirmation = request.confirmation {
-                Text("These processes are still running: \(confirmation.processNames.joined(separator: ", ")).")
+            if let running = request.running {
+                Text("These may still be running: \(running.joined(separator: ", ")).")
             } else {
                 Text(request.tab.title)
             }
@@ -123,17 +125,18 @@ struct WorkspaceTabOverview: View {
                 }
             }
             NewTabBlock(paneNumber: index + 1,
-                        offersConversation: scene.projection?.offersConversations == true,
+                        offersConversation: usesConversations && scene.projection?.offersConversations == true,
                         isDisabled: operationInFlight) { kind in
-                Task { await create(kind, in: group) }
+                newTab = NewTabRequest(kind: kind, groupID: group.id, workspaceID: workspace.id)
             }
-            // Listed whenever the Mac answers, even with new conversations turned off there.
-            if scene.macConversations?.listStatus == .live, scene.projection?.conversationsOmitted != true {
-                Button("Open a conversation", systemImage: "text.bubble") {
-                    choosesConversationFor = ConversationTarget(group: group)
+            // Listed for every server that answers, even with new conversations turned off.
+            ForEach(conversationServers.filter { $0.listStatus == .live }, id: \.serverID) { server in
+                Button(conversationServers.count > 1 ? "Open a conversation on \(server.name)" : "Open a conversation",
+                       systemImage: "text.bubble") {
+                    choosesConversationFor = ConversationTarget(server: server, group: group)
                 }
                 .frame(minHeight: 44)
-                .accessibilityLabel("Open a conversation in pane \(index + 1)")
+                .accessibilityHint("Adds it to pane \(index + 1)")
                 .disabled(operationInFlight)
             }
         }
@@ -144,7 +147,7 @@ struct WorkspaceTabOverview: View {
         let state = route.flatMap { scene.terminalPreviewState(for: $0) }
         let isSelected = selection == tab.id
         let close = {
-            if !operationInFlight { closeRequest = CloseRequest(tab: tab, groupID: group.id) }
+            if !operationInFlight { closeRequest = CloseRequest(tab: tab) }
         }
         return Button {
             onSelect(tab, group)
@@ -156,9 +159,13 @@ struct WorkspaceTabOverview: View {
                 HStack(spacing: 6) {
                     Image(systemName: tab.kind.companionSymbol)
                         .foregroundStyle(.secondary)
-                    Text(tab.title)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading) {
+                        Text(tab.title).lineLimit(2)
+                        if let server = scene.paneServerLabel(forTab: tab.id) {
+                            Text(server).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .font(.subheadline.weight(isSelected ? .semibold : .regular))
                 .padding(.horizontal, 10)
@@ -175,7 +182,7 @@ struct WorkspaceTabOverview: View {
             .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(tab.title)
+        .accessibilityLabel([tab.title, scene.paneServerLabel(forTab: tab.id)].compactMap { $0 }.joined(separator: ", "))
         .accessibilityIdentifier("workspace-tab-card")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .disabled(operationInFlight)
@@ -191,6 +198,10 @@ struct WorkspaceTabOverview: View {
                     }
                 }
             }
+            if tab.kind == .conversation, let workspace = scene.projection?.workspaces
+                .first(where: { $0.groups.contains { $0.id == group.id } }) {
+                TabMoveButtons(scene: scene, tabID: tab.id, group: group, groups: workspace.groups)
+            }
             Button("Close tab", systemImage: "xmark", role: .destructive, action: close)
                 .disabled(operationInFlight)
         }
@@ -202,12 +213,12 @@ struct WorkspaceTabOverview: View {
         })
     }
 
-    private func create(_ kind: RemoteTabKind, in group: RemoteTabGroupProjection) async {
+    private func create(_ kind: RemoteTabKind, in group: RemoteTabGroupProjection, on serverID: String) async {
         guard !operationInFlight else { return }
         operationInFlight = true
         defer { operationInFlight = false }
         do {
-            try await onCreate(kind, group)
+            try await onCreate(kind, group, serverID)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -216,27 +227,13 @@ struct WorkspaceTabOverview: View {
 
     private func close(_ request: CloseRequest) async {
         guard !operationInFlight else { return }
-        guard let hostID = scene.selectedHostID else {
-            errorMessage = RemoteError.disconnected.localizedDescription
-            return
-        }
         operationInFlight = true
         defer { operationInFlight = false }
         do {
-            _ = try await scene.command(.tabClose, metadata: MessageMetadata(
-                hostID: hostID, workspaceID: workspace.id.rawValue, groupID: request.groupID.rawValue,
-                tabID: request.tab.id.rawValue
-            ), payload: try JSONEncoder().encode(RemoteClosePayload(
-                confirmedActiveProcesses: request.confirmation != nil,
-                confirmationToken: request.confirmation?.confirmationToken
-            )))
-        } catch let failure as RemoteCommandFailure where failure.code == "confirmation_required" {
-            do {
-                let confirmation = try JSONDecoder().decode(RemoteCloseConfirmation.self,
-                                                            from: failure.result ?? Data())
-                closeRequest = CloseRequest(tab: request.tab, groupID: request.groupID, confirmation: confirmation)
-            } catch {
-                errorMessage = error.localizedDescription
+            // The first alert asked about closing the tab, not about stopping what runs in it.
+            if case let .needsConfirmation(running) = try await scene.closeTab(request.tab.id,
+                                                                             confirmed: request.running != nil) {
+                closeRequest = CloseRequest(tab: request.tab, running: running)
             }
         } catch {
             errorMessage = error.localizedDescription

@@ -14,6 +14,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::resume_command::KEY_VARIABLE;
+use crate::shell_integration::ShellIntegration;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchOptions {
@@ -35,6 +38,15 @@ pub struct LaunchOptions {
     scrollback: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     environment: Option<BTreeMap<String, String>>,
+    /// Text the terminal starts with, above what the shell writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<String>,
+    /// The pane's identifier and MyTerm's own shell files, set by the server itself.
+    #[serde(skip)]
+    integration: Option<(String, ShellIntegration)>,
+    /// The startup token of a shell that is to have this server's own environment.
+    #[serde(skip)]
+    startup_token: Option<String>,
 }
 
 impl LaunchOptions {
@@ -84,6 +96,7 @@ impl LaunchOptions {
     /// claim it.
     pub fn for_restore(&self) -> Self {
         let mut options = self.clone();
+        options.history = None;
         if let Some(environment) = &mut options.environment {
             let keeps_bash_env = managed_bash_env(environment);
             environment.retain(|name, _| restorable_variable(name) || (keeps_bash_env && name == "BASH_ENV"));
@@ -93,7 +106,10 @@ impl LaunchOptions {
 
     /// Ask the shell's startup integration to announce its first prompt with this token.
     pub fn with_startup_token(mut self, token: &str) -> Self {
-        let environment = self.environment.get_or_insert_with(BTreeMap::new);
+        let Some(environment) = &mut self.environment else {
+            self.startup_token = Some(token.into());
+            return self;
+        };
         environment.insert("MYTERM_STARTUP_TOKEN".into(), token.into());
         // The owner replaces this with its own process ID when it starts the shell.
         environment.insert("MYTERM_STARTUP_PARENT_PID".into(), "0".into());
@@ -106,12 +122,36 @@ impl LaunchOptions {
         Self::parse(&payload)
     }
 
+    pub fn take_history(&mut self) -> Option<String> {
+        self.history.take()
+    }
+
+    pub fn set_geometry(&mut self, geometry: Geometry) {
+        self.columns = Some(geometry.columns);
+        self.rows = Some(geometry.rows);
+        self.cell_width = Some(geometry.cell_width);
+        self.cell_height = Some(geometry.cell_height);
+    }
+
     pub fn shell_path(&self) -> Option<&std::path::Path> {
         self.shell.as_deref()
     }
 
     pub fn arguments(&self) -> &[String] {
         self.arguments.as_deref().unwrap_or(&[])
+    }
+
+    /// Agent hooks and the shell's reports come only from a shell that says which pane it is. The
+    /// app on this computer says so itself and brings its own files; a client on another device
+    /// cannot know where they are here.
+    pub(crate) fn with_integration(mut self, pane: String, integration: &ShellIntegration) -> Self {
+        self.integration = Some((pane, integration.clone()));
+        self
+    }
+
+    /// Whether the client that asked for this shell brought no integration, so the server adds it.
+    pub fn needs_integration(&self) -> bool {
+        self.environment_value("MYTERM_PANE_ID").is_none()
     }
 
     pub fn environment_value(&self, name: &str) -> Option<&str> {
@@ -127,7 +167,10 @@ impl LaunchOptions {
     }
 
     pub fn readiness_marker(&self) -> Option<Vec<u8>> {
-        let token = self.environment.as_ref()?.get("MYTERM_STARTUP_TOKEN")?;
+        let token = self
+            .startup_token
+            .as_deref()
+            .or_else(|| self.environment_value("MYTERM_STARTUP_TOKEN"))?;
         if token.len() != 36
             || !token
                 .bytes()
@@ -140,7 +183,7 @@ impl LaunchOptions {
 
     pub fn checkpoint_settings(&self, enabled: bool) -> io::Result<Option<(Geometry, usize)>> {
         if !enabled {
-            if self.cell_width.is_some() || self.cell_height.is_some() || self.scrollback.is_some()
+            if self.history.is_some() || self.cell_width.is_some() || self.cell_height.is_some() || self.scrollback.is_some()
             {
                 return Err(io::Error::other(
                     "Terminal checkpoint settings require checkpoint launch",
@@ -241,6 +284,7 @@ fn restorable_variable(name: &str) -> bool {
         "MYTERM_WORKSPACE_ID",
         "MYTERM_TAB_ID",
         "MYTERM_PANE_ID",
+        "MYTERM_RESUME_AGENTS",
         "MYTERM_RESOURCE_DIR",
         "MYTERM_ORIGINAL_ZDOTDIR",
         "MYTERM_ORIGINAL_BASH_ENV",
@@ -363,6 +407,16 @@ impl Shell {
     }
 
     #[cfg(test)]
+    pub fn for_test_account(shell: PathBuf, home: PathBuf) -> Self {
+        Self {
+            executable: shell,
+            directory: Some(home),
+            login: true,
+            file_limit: None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn with_file_limit(mut self, limit: libc::rlimit) -> Self {
         self.file_limit = Some(limit);
         self
@@ -370,6 +424,11 @@ impl Shell {
 
     pub fn executable(&self) -> &std::path::Path {
         &self.executable
+    }
+
+    /// The account's home folder.
+    pub fn home(&self) -> Option<&std::path::Path> {
+        self.directory.as_deref()
     }
 
     pub fn start(&self, mut options: LaunchOptions) -> io::Result<Session> {
@@ -409,6 +468,25 @@ impl Shell {
 
         let executable = options.shell.as_ref().unwrap_or(&self.executable);
         let mut command = Command::new(executable);
+        let integration = options
+            .integration
+            .take()
+            .filter(|_| options.needs_integration())
+            .map(|(pane, integration)| {
+                let inherited = |name: &str| match (&options.environment, &self.directory) {
+                    (Some(environment), home) => environment
+                        .get(name)
+                        .map(Into::into)
+                        .or_else(|| home.as_ref().filter(|_| name == "HOME").map(Into::into)),
+                    (None, Some(home)) if name == "HOME" => Some(home.into()),
+                    (None, _) => std::env::var_os(name),
+                };
+                let additions = integration.prepare(executable, inherited).unwrap_or_else(|error| {
+                    log_error!("A shell starts without MyTerm's start-up files: {error}");
+                    Default::default()
+                });
+                (pane, integration, additions)
+            });
         if let Some(mut environment) = options.environment.take() {
             if let Some(parent) = environment.get_mut("MYTERM_STARTUP_PARENT_PID") {
                 *parent = std::process::id().to_string();
@@ -427,6 +505,24 @@ impl Shell {
                 command.env("HOME", home);
             }
         }
+        if let Some(token) = options.startup_token {
+            command
+                .env("MYTERM_STARTUP_TOKEN", token)
+                .env("MYTERM_STARTUP_PARENT_PID", std::process::id().to_string());
+        }
+        let mut added_arguments = Vec::new();
+        if let Some((pane, integration, additions)) = integration {
+            command
+                .env("MYTERM_PANE_ID", pane)
+                .env("MYTERM_RESOURCE_DIR", integration.resources());
+            for (name, value) in additions.environment {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            added_arguments = additions.arguments;
+        }
         if let Some(arguments) = options.arguments {
             command.args(arguments);
         } else {
@@ -435,10 +531,13 @@ impl Shell {
             }
             command.arg("-i");
         }
+        command.args(added_arguments);
         if let Some(directory) = options.cwd.as_ref().or(self.directory.as_ref()) {
             command.current_dir(directory);
         }
+        let report_key = hex::encode(rand::random::<[u8; 32]>());
         command
+            .env(KEY_VARIABLE, &report_key)
             .env("SHELL", executable)
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
@@ -449,6 +548,12 @@ impl Shell {
         unsafe {
             command.pre_exec(move || {
                 apply_child_file_limit(file_limit)?;
+                // What the server was told to ignore, as a script's background job is for Ctrl-C,
+                // would stay ignored in everything that runs in this terminal.
+                for signal in 1..libc::SIGUSR2 + 1 {
+                    // It fails for the two that cannot be ignored.
+                    libc::signal(signal, libc::SIG_DFL);
+                }
                 check(libc::setsid())?;
                 check(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY.into(), 0))?;
                 #[cfg(target_os = "macos")]
@@ -468,15 +573,53 @@ impl Shell {
         Ok(Session {
             master,
             child,
+            report_key,
             image: None,
             image_taken: false,
         })
     }
 }
 
+impl Session {
+    /// The program in front of the shell, or the one the shell was replaced with. Nil at a
+    /// prompt, where closing the terminal interrupts nothing.
+    pub fn foreground_process_name(&self) -> Option<String> {
+        // SAFETY: the descriptor is the session's own open terminal.
+        let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        let process = u32::try_from(foreground).ok().filter(|pid| *pid > 0)?;
+        if process == self.child.id() && !self.image_changed() {
+            return None;
+        }
+        process_name(process)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_name(process: u32) -> Option<String> {
+    let mut name = [0_u8; 256];
+    // SAFETY: the buffer is writable for the length given with it.
+    let length = unsafe {
+        libc::proc_name(
+            i32::try_from(process).ok()?,
+            name.as_mut_ptr().cast(),
+            u32::try_from(name.len()).ok()?,
+        )
+    };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    Some(String::from_utf8_lossy(name.get(..length)?).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_name(process: u32) -> Option<String> {
+    let name = std::fs::read_to_string(format!("/proc/{process}/comm")).ok()?;
+    Some(name.trim_end().to_owned()).filter(|name| !name.is_empty())
+}
+
 pub struct Session {
     pub master: File,
     pub child: Child,
+    /// What a hook in this shell proves its reports with.
+    pub report_key: String,
     /// The program the shell runs once it is up. An agent started with `exec` replaces the shell
     /// in its process, and keeps its group, so the process looks the same from outside but this
     /// differs.
@@ -556,9 +699,12 @@ pub struct StoppingShell {
     deadline: Instant,
     wait_error_logged: bool,
     kill_error_logged: bool,
-    kill_sent: bool,
+    killed_at: Option<Instant>,
+    /// Stands for one that the kernel does not finish.
+    #[cfg(test)]
+    pub(crate) never_reaped: bool,
     /// Every process in the shell's session is stopped, not only its group.
-    whole_session: bool,
+    pub(crate) whole_session: bool,
     child_gone: bool,
     killed: usize,
     /// Processes already signalled, so each is hung up once and counted once when killed.
@@ -583,7 +729,9 @@ impl StoppingShell {
             deadline,
             wait_error_logged: false,
             kill_error_logged: false,
-            kill_sent: false,
+            killed_at: None,
+            #[cfg(test)]
+            never_reaped: false,
             whole_session: session.is_some(),
             child_gone: false,
             killed: 0,
@@ -611,8 +759,30 @@ impl StoppingShell {
         }
     }
 
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Whether the shell was killed that long ago. It runs nothing after that, even if the kernel
+    /// has not finished with it.
+    pub fn killed_for(&self, time: Duration) -> bool {
+        self.killed_at.is_some_and(|at| at.elapsed() >= time)
+    }
+
+    /// Whether the shell ended and the kernel keeps it all the same. It would have been collected
+    /// long before, and it can run nothing, so it is left behind.
+    fn is_kept(&self) -> bool {
+        self.deadline.elapsed() >= myterm_server::process_end::COLLECTED
+            && libc::pid_t::try_from(self.child.id())
+                .is_ok_and(myterm_server::process_end::has_ended)
+    }
+
     pub fn reaped(&mut self) -> bool {
-        match self.child.try_wait() {
+        #[cfg(test)]
+        let stays = self.never_reaped;
+        #[cfg(not(test))]
+        let stays = false;
+        match if stays { Ok(None) } else { self.child.try_wait() } {
             Ok(Some(_)) => return true,
             // The kernel no longer has a waitable child. Its PID can be reused.
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return true,
@@ -626,16 +796,21 @@ impl StoppingShell {
                 }
                 return false;
             }
+            Ok(None) if self.is_kept() => return true,
             Ok(None) => {}
         }
-        if !self.kill_sent && Instant::now() >= self.deadline {
+        if self.killed_at.is_none() && Instant::now() >= self.deadline {
             // An unreaped child pins its PID so the signal cannot hit a reused group.
-            let result = shell_group(&self.child)
-                .and_then(|group| signal_group(group, libc::SIGKILL))
-                .or_else(|_| self.child.kill());
+            let group = shell_group(&self.child).and_then(|group| signal_group(group, libc::SIGKILL));
+            let result = match self.child.kill() {
+                // It is on its way out, and only its parent is still to hear of it.
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                // Either of them reaches the shell.
+                result => result.or(group),
+            };
             match result {
                 Ok(()) => {
-                    self.kill_sent = true;
+                    self.killed_at = Some(Instant::now());
                     self.killed = 1;
                 }
                 Err(error) => {
@@ -660,7 +835,11 @@ impl StoppingShell {
     /// each pass, since a job can start another as it dies.
     fn session_reaped(&mut self, table: &SessionTable) -> bool {
         if !self.child_gone {
-            match self.child.try_wait() {
+            #[cfg(test)]
+            let stays = self.never_reaped;
+            #[cfg(not(test))]
+            let stays = false;
+            match if stays { Ok(None) } else { self.child.try_wait() } {
                 Ok(Some(_)) => self.child_gone = true,
                 // The kernel no longer has a waitable child. Its PID can be reused.
                 Err(error) if error.raw_os_error() == Some(libc::ECHILD) => self.child_gone = true,
@@ -674,6 +853,7 @@ impl StoppingShell {
                     }
                     return false;
                 }
+                Ok(None) if self.is_kept() => self.child_gone = true,
                 Ok(None) => {}
             }
         }
@@ -833,4 +1013,81 @@ pub fn check(result: libc::c_int) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod hook_environment_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn read_until(master: &mut File, wanted: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = String::new();
+        let mut buffer = [0; 4096];
+        while !seen.contains(wanted) && Instant::now() < deadline {
+            match master.read(&mut buffer) {
+                Ok(length) => seen.push_str(&String::from_utf8_lossy(&buffer[..length])),
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_shell_started_for_another_device_says_which_pane_it_is() -> io::Result<()> {
+        let parent = std::env::temp_dir().join(format!("myterm-pane-{}", std::process::id()));
+        let integration = ShellIntegration::install(&parent, None)?;
+        let wanted = format!("<pane-7 {}>", integration.resources().display());
+        let options = LaunchOptions::default().with_integration("pane-7".into(), &integration);
+        let mut session = Shell::for_test().start(options)?;
+        session
+            .master
+            .write_all(b"echo \"<$MYTERM_PANE_ID $MYTERM_RESOURCE_DIR>\"\n")?;
+        let seen = read_until(&mut session.master, &wanted).replace("\r\n", "");
+        assert!(seen.contains(&wanted), "{seen}");
+
+        // A client that names its own pane keeps it.
+        let options = LaunchOptions::parse(br#"{"environment":{"MYTERM_PANE_ID":"its-own"}}"#)?
+            .with_integration("pane-7".into(), &integration);
+        let mut session = Shell::for_test().start(options)?;
+        session.master.write_all(b"echo \"<$MYTERM_PANE_ID>\"\n")?;
+        let seen = read_until(&mut session.master, "<its-own>");
+        assert!(seen.contains("<its-own>"), "{seen}");
+        std::fs::remove_dir_all(parent)
+    }
+
+    /// A script that starts the server in the background has it ignore Ctrl-C.
+    #[test]
+    fn ctrl_c_reaches_a_program_when_the_server_ignores_it() -> io::Result<()> {
+        // SAFETY: the disposition is put back at once, and nothing interrupts the tests.
+        let before = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let started = Shell::for_test().start(LaunchOptions::default());
+        unsafe { libc::signal(libc::SIGINT, before) };
+        let mut session = started?;
+        session.master.write_all(b"sh -c 'echo up-$((1+1)); sleep 3; echo over-$((1+1))'\n")?;
+        read_until(&mut session.master, "up-2\r\n");
+        session.master.write_all(&[3])?;
+        let seen = read_until(&mut session.master, "over-2");
+        assert!(!seen.contains("over-2"), "{seen}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_program_in_front_of_the_shell_is_named_and_a_prompt_is_not() -> io::Result<()> {
+        let mut session = Shell::for_test().start(LaunchOptions::default())?;
+        session.master.write_all(b"echo ready\n")?;
+        read_until(&mut session.master, "ready\r\n");
+        assert_eq!(session.foreground_process_name(), None);
+        session.master.write_all(b"sleep 30\n")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.foreground_process_name().as_deref() != Some("sleep") {
+            assert!(Instant::now() < deadline, "{:?}", session.foreground_process_name());
+            let mut buffer = [0; 1024];
+            let _ = session.master.read(&mut buffer);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: the job started by this test, in its own shell's terminal.
+        unsafe { libc::kill(-libc::tcgetpgrp(session.master.as_raw_fd()), libc::SIGKILL) };
+        Ok(())
+    }
 }

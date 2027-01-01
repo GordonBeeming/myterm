@@ -105,31 +105,6 @@ final class BrowserProfileStoresTests: XCTestCase {
     }
 
     @MainActor
-    func testBaselineSurvivesPerProfileAndClearsWhenEmptied() {
-        let (defaults, suiteName) = makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let stores = BrowserProfileStores(defaults: defaults)
-        let first = Self.testIdentifier()
-        let second = Self.testIdentifier()
-
-        XCTAssertTrue(stores.baseline(identifier: first).isEmpty)
-
-        stores.setBaseline(["a\u{1F}/\u{1F}one"], identifier: first)
-        stores.setBaseline(["b\u{1F}/\u{1F}two"], identifier: second)
-
-        XCTAssertEqual(stores.baseline(identifier: first), ["a\u{1F}/\u{1F}one"])
-        XCTAssertEqual(stores.baseline(identifier: second), ["b\u{1F}/\u{1F}two"])
-        // A fresh instance reads the same rows, which is what makes a deletion survive a relaunch.
-        XCTAssertEqual(
-            BrowserProfileStores(defaults: defaults).baseline(identifier: first),
-            ["a\u{1F}/\u{1F}one"])
-
-        stores.setBaseline([], identifier: first)
-        XCTAssertTrue(stores.baseline(identifier: first).isEmpty)
-        XCTAssertEqual(stores.baseline(identifier: second), ["b\u{1F}/\u{1F}two"])
-    }
-
-    @MainActor
     func testColdLaunchSweepsAnOrphanedBrowserProfileWithNoPairings() async {
         let (defaults, suiteName) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -143,7 +118,7 @@ final class BrowserProfileStoresTests: XCTestCase {
     }
 
     @MainActor
-    func testRemovingTheLastMacClearsItsBrowserStoreAndRelaunchCanSweepAgain() async throws {
+    func testRemovingTheLastServerClearsItsBrowserStoreAndRelaunchCanSweepAgain() async throws {
         let (defaults, suiteName) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let stores = BrowserProfileStores(defaults: defaults)
@@ -154,14 +129,12 @@ final class BrowserProfileStoresTests: XCTestCase {
         ]))
         await stores.acquire(identifier: identifier, owner: owner, hostID: hostA) {}
             .httpCookieStore.setCookie(cookie)
-        stores.setBaseline(["example.test\u{1F}/\u{1F}myterm-regression"], identifier: identifier)
         stores.release(identifier: identifier, owner: owner)
 
         await stores.removeStores(hostID: hostA)
         await BrowserProfileStores(defaults: defaults).removeStoresForUnknownHosts(keeping: [])
 
         XCTAssertNil(stores.store(identifier: identifier))
-        XCTAssertTrue(stores.baseline(identifier: identifier).isEmpty)
         let reopened = await stores.acquire(identifier: identifier, owner: owner, hostID: hostA) {}
         let cookies = await reopened.httpCookieStore.allCookies()
         XCTAssertFalse(cookies.contains { $0.name == cookie.name })

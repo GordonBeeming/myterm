@@ -63,15 +63,15 @@ public actor ScriptedConversationTransport: ConversationTransport {
     }
 
     /// Adds to the log, pushing it if a subscriber is live.
-    public func append(_ event: ConversationEvent) throws {
-        let entry = ConversationSequencedEvent(seq: (log.last?.seq ?? 0) + 1, event: event)
+    public func append(_ event: ConversationEvent, at: Date? = nil) throws {
+        let entry = ConversationSequencedEvent(seq: (log.last?.seq ?? 0) + 1, event: event, at: at)
         log.append(entry)
-        if isLive { try push(event, seq: entry.seq) }
+        if isLive { try push(event, seq: entry.seq, at: at) }
     }
 
     /// Pushes a frame that is not added to the log, e.g. a live-only delta.
-    public func push(_ event: ConversationEvent, seq: Int? = nil) throws {
-        try reply(.event, ConversationEventPush(conversation: conversation, seq: seq, event: event))
+    public func push(_ event: ConversationEvent, seq: Int? = nil, at: Date? = nil) throws {
+        try reply(.event, ConversationEventPush(conversation: conversation, seq: seq, event: event, at: at))
     }
 
     /// Stops pushing and says so, as a server does to a client that fell behind.

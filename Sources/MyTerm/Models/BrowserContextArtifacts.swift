@@ -9,6 +9,10 @@ enum BrowserContextArtifacts {
 
     static func pruneExpired(in root: URL = FileManager.default.temporaryDirectory,
                              now: Date = Date()) {
+        #if MYTERM_ISOLATED_RUST_WORKSPACES
+        // The user's temporary folder ignores TMPDIR and is shared with the installed app.
+        guard root.standardizedFileURL != FileManager.default.temporaryDirectory.standardizedFileURL else { return }
+        #endif
         do {
             let candidates = try FileManager.default.contentsOfDirectory(at: root,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])

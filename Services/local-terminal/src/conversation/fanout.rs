@@ -84,6 +84,8 @@ impl Outbox {
 
 struct Client {
     outbox: Arc<Outbox>,
+    /// A newer host speaking for one of its clients, or for itself.
+    is_host: bool,
     conversations: HashSet<String>,
     watches_list: bool,
 }
@@ -101,11 +103,45 @@ impl Hub {
             self.next,
             Client {
                 outbox,
+                is_host: false,
                 conversations: HashSet::new(),
                 watches_list: false,
             },
         );
         self.next
+    }
+
+    pub fn mark_host(&mut self, client: u64) {
+        if let Some(client) = self.clients.get_mut(&client) {
+            client.is_host = true;
+        }
+    }
+
+    /// Hangs up on everyone but newer hosts.
+    pub fn close_clients(&self) {
+        for client in self.clients.values().filter(|client| !client.is_host) {
+            client.outbox.close();
+        }
+    }
+
+    pub fn send(&self, client: u64, frames: Vec<u8>) {
+        if let Some(client) = self.clients.get(&client) {
+            client.outbox.push(frames);
+        }
+    }
+
+    /// Tells a client that it has to subscribe again to be up to date.
+    pub fn fell_behind(&self, client: u64, conversation: &str) {
+        let failure = Failure::new(
+            ErrorCode::Busy,
+            "This conversation fell behind. Subscribe again to catch up.",
+        );
+        let mut body = failure.body("");
+        body["conversation"] = Value::from(conversation);
+        match protocol::encode(kind::ERROR, &body) {
+            Ok(notice) => self.send(client, notice),
+            Err(failure) => log_error!("{}", failure.message),
+        }
     }
 
     pub fn leave(&mut self, client: u64) {
@@ -129,7 +165,8 @@ impl Hub {
     }
 
     pub fn publish(&mut self, conversation: &str, frames: &[u8]) {
-        for client in self.clients.values_mut() {
+        let mut behind = Vec::new();
+        for (id, client) in &mut self.clients {
             if !client.conversations.contains(conversation) {
                 continue;
             }
@@ -138,17 +175,10 @@ impl Hub {
                 continue;
             }
             client.conversations.remove(conversation);
-            // Without this a client would not know to subscribe again.
-            let failure = Failure::new(
-                ErrorCode::Busy,
-                "This conversation fell behind. Subscribe again to catch up.",
-            );
-            let mut body = failure.body("");
-            body["conversation"] = Value::from(conversation);
-            match protocol::encode(kind::ERROR, &body) {
-                Ok(notice) => client.outbox.push(notice),
-                Err(failure) => log_error!("{}", failure.message),
-            }
+            behind.push(*id);
+        }
+        for client in behind {
+            self.fell_behind(client, conversation);
         }
     }
 

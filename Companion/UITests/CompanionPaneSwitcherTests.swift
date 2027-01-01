@@ -1,7 +1,7 @@
 import XCTest
 
 /// The compact pane switcher driven against the workspace fixture, so the default pane, the switch,
-/// and the memory of it survive a real launch without a paired Mac.
+/// and the memory of it survive a real launch without a server.
 final class CompanionPaneSwitcherTests: XCTestCase {
     private func launch(forgettingPanes: Bool, splitLayout: Bool = false,
                         conversations: Bool = false) -> XCUIApplication {
@@ -9,7 +9,8 @@ final class CompanionPaneSwitcherTests: XCTestCase {
         app.launchArguments = ["-MyTermUITestIsolated", "1", "-MyTermUITestWorkspaceFixture", "1"]
             + (forgettingPanes ? ["-MyTermUITestForgetPaneSelection", "1"] : [])
             + (splitLayout ? ["-MyTermUITestWorkspaceSplitLayout", "1"] : [])
-            + (conversations ? ["-MyTermUITestWorkspaceConversations", "1"] : [])
+            // Asking for conversations leaves the setting unset, which is how a person first meets it.
+            + (conversations ? ["-MyTermUITestWorkspaceConversations", "1"] : ["-usesConversations", "NO"])
         app.launch()
         return app
     }
@@ -32,7 +33,7 @@ final class CompanionPaneSwitcherTests: XCTestCase {
                       "The strip carries the identifier the wide-layout test asserts is absent")
         XCTAssertTrue(pane(app, 0).isSelected,
                       "A workspace this device has not opened starts at the first pane, "
-                      + "even though the fixture reports the Mac focused on the third")
+                      + "even though the fixture has tabs in the third")
         XCTAssertFalse(pane(app, 2).isSelected)
         attach(XCUIScreen.main.screenshot(), named: "pane-switcher-first-pane")
 
@@ -108,6 +109,10 @@ final class CompanionPaneSwitcherTests: XCTestCase {
         let button = app.buttons["New conversation in pane 1"].firstMatch
         for _ in 0..<4 where !button.isHittable { overview.swipeUp() }
         button.tap()
+        // The fixture's account has two servers, so the new conversation asks which one.
+        let server = app.buttons["Studio Mac"].firstMatch
+        XCTAssertTrue(server.waitForExistence(timeout: 5))
+        server.tap()
 
         XCTAssertTrue(overview.waitForNonExistence(timeout: 10))
         let composer = app.descendants(matching: .any).matching(NSPredicate(
@@ -131,8 +136,9 @@ final class CompanionPaneSwitcherTests: XCTestCase {
     @MainActor
     private func transcript(in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any)
+            // The transcript opens at its end, where the question card is; earlier messages are lazy.
             .matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@",
-                                  "fast typing drop", "fast typing drop"))
+                                  "Which reconnect", "Which reconnect"))
             .firstMatch
     }
 
@@ -155,18 +161,16 @@ final class CompanionPaneSwitcherTests: XCTestCase {
         picker.tap()
         let overview = app.scrollViews["workspace-tab-overview"]
         XCTAssertTrue(overview.waitForExistence(timeout: 5))
-        let tab = app.buttons.matching(NSPredicate(format: "label == %@", "pane2-b")).firstMatch
+        let tab = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "pane2-b")).firstMatch
         if !tab.isHittable { overview.swipeUp() }
         XCTAssertTrue(tab.waitForExistence(timeout: 5))
         tab.tap()
         XCTAssertEqual(picker.label, "Switch panes and tabs, pane2-b")
 
-        XCTAssertFalse(app.staticTexts["Disconnected from the Mac"].exists)
         let controls = app.buttons["terminal-control-menu"].firstMatch
         XCTAssertTrue(controls.isHittable)
         controls.tap()
-        XCTAssertTrue(app.buttons["Retry"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Compose"].exists)
+        XCTAssertTrue(app.buttons["Compose"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Upload image"].isEnabled)
     }
 

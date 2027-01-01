@@ -180,6 +180,8 @@ public struct ConversationTimeline: Sendable {
     public internal(set) var staleDetails: Set<String> = []
 
     private var logged: [ConversationEntry] = []
+    /// When each entry last got something from the agent or the person, by its id.
+    private var times: [String: Date] = [:]
     var local: [LocalMessage] = []
     /// How many of `logged` are waiting, so that the usual none costs no search.
     private var waitingCount = 0
@@ -211,6 +213,39 @@ public struct ConversationTimeline: Sendable {
         return settled + local.filter { !$0.entry.isWaiting }.map { .userMessage($0.entry) }
     }
 
+    /// When a message was sent, when an answer was finished, or when work last moved on. Nil for
+    /// what was logged before servers kept it.
+    public func time(of entry: ConversationEntry) -> Date? { times[entry.id] }
+
+    /// The entries that an event says something new about.
+    private func touched(by event: ConversationEvent, seq: Int) -> [String] {
+        switch event {
+        case .userMessage(let message): ["message:\(message.message)"]
+        case .turnStarted(let turn): ["work:\(turn)"]
+        case .turnCompleted(let result): ["work:\(result.turn)"]
+        case .itemStarted(let start): ["answer:\(start.item)", "work:\(start.turn)"]
+        case .itemCompleted(let completion):
+            ["answer:\(completion.item)"] + [turn(of: completion.item)].compactMap { $0.map { "work:\($0)" } }
+        case .promptRequested(let prompt): ["prompt:\(prompt.prompt)"]
+        case .promptResolved(let resolution): ["prompt:\(resolution.prompt)"]
+        case .openRequested(let request): ["open:\(request.open)"]
+        case .settingsChanged: ["settings:\(seq)"]
+        case .failure: ["error:\(seq)"]
+        default: []
+        }
+    }
+
+    private func turn(of item: String) -> String? {
+        for entry in logged.reversed() {
+            switch entry {
+            case .work(let group) where group.items.contains(where: { $0.id == item }): return group.id
+            case .answer(let answer) where answer.id == item: return answer.turn
+            default: continue
+            }
+        }
+        return nil
+    }
+
     /// In the order the agent will get them.
     public var waitingMessages: [ConversationMessageEntry] {
         let queued = waitingCount == 0 ? [] : logged.compactMap(\.waitingMessage)
@@ -228,7 +263,7 @@ public struct ConversationTimeline: Sendable {
 
     /// Applies one event. A sequence already applied changes nothing; one past the next
     /// sets `needsCatchUp`. Live-only events have no sequence.
-    public mutating func apply(_ event: ConversationEvent, seq: Int?) {
+    public mutating func apply(_ event: ConversationEvent, seq: Int?, at: Date? = nil) {
         guard let seq else {
             applyLive(event)
             return
@@ -241,6 +276,9 @@ public struct ConversationTimeline: Sendable {
         lastSequence = seq
         needsCatchUp = nil
         applyLogged(event, seq: seq)
+        if let at {
+            for id in touched(by: event, seq: seq) where index(of: id) != nil { times[id] = at }
+        }
     }
 
     /// A new page is being asked for from `lastSequence`; only a gap seen from here on counts.
@@ -249,7 +287,7 @@ public struct ConversationTimeline: Sendable {
     }
 
     public mutating func apply(_ events: [ConversationSequencedEvent]) {
-        for event in events { apply(event.event, seq: event.seq) }
+        for event in events { apply(event.event, seq: event.seq, at: event.at) }
     }
 
     /// Takes a newer summary from the list without disturbing the log.

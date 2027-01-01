@@ -11,12 +11,14 @@ release-rehearsal = ["production"]
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 myterm-terminal-state = { path = "../terminal-state" }
 base64 = "0.22"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
+flate2 = "1"
+ring = "0.17"
 rand = "0.8"
 rcgen = "0.14.9"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }

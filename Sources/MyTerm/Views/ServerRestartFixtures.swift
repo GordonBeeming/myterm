@@ -29,7 +29,7 @@ enum ServerRestartFixtures {
         var problems = restarting
         problems.beginResuming(at: now)
         problems.recordResumes([
-            ServerRestartResume(session: sessions[0], state: .back),
+            ServerRestartResume(session: sessions[0], state: .back, notKept: ["permissionMode"]),
             ServerRestartResume(session: sessions[1], state: .back),
             ServerRestartResume(session: sessions[2], state: .back),
             ServerRestartResume(session: sessions[4], state: .failed, reason: .folderMissing),
@@ -70,6 +70,46 @@ enum ServerRestartFixtures {
             agent("game", "prototype", .codex, problem: .noSavedSession),
             agent("api", "worker with a very long tab name that has to be truncated somewhere", .claude),
         ], connecting: [tab("tools", "logs")])
+    }
+
+    /// Every state of the list of what is still on an earlier version.
+    @MainActor
+    static func olderVersions() -> [(name: String, model: OlderVersionsModel)] {
+        let codes = ["working", "awaitingInput", "programRunning", "backgroundJobs", "recentInput", "inputUnknown",
+                     "notResumable", "screenIncomplete", "folderMissing", "noRoom", "lowSpace", "clientConnected",
+                     "stopping", "supervised", "unknown", "aCodeFromLater", nil]
+        func model(_ held: [ServerHeldSession]?, conversations: [ConversationSummary] = [],
+                   refusing: String? = nil) -> OlderVersionsModel {
+            var tabs: [OlderVersionRow.Target: RestartTabRef] = [:]
+            for (index, session) in (held ?? []).enumerated() where index % 5 != 4 {
+                tabs[.terminal(session.session)] = RestartTabRef(
+                    workspaceID: WorkspaceID(), tabID: TabID(), workspaceName: "storefront",
+                    tabName: "tab \(index + 1)", serverSession: session.session)
+            }
+            return OlderVersionsModel(sources: .init(
+                status: { ServerRestartStatus(state: .none, busy: 0, held: held) },
+                conversations: { conversations },
+                tabs: { tabs },
+                move: { _ in
+                    let sessions: [ServerMoveAnswer.Entry] = refusing.map {
+                        [ServerMoveAnswer.Entry(id: "refused", staying: $0)]
+                    } ?? []
+                    return ServerMoveAnswer(sessions: sessions)
+                }))
+        }
+        func session(_ code: String?) -> ServerHeldSession {
+            ServerHeldSession(session: UUID(), heldBy: "1.9.38", staying: code)
+        }
+        let conversation = ConversationSummary(
+            id: "conversation-a", title: "Checkout flow", agent: .claude, baseFolder: "/tmp/storefront",
+            folder: "/tmp/storefront", updatedAt: "2027-01-01T00:00:00Z", heldBy: "1.9.38", staying: "awaitingInput")
+        return [
+            ("older-every-reason", model(codes.map(session), conversations: [conversation])),
+            ("older-none", model([])),
+            ("older-no-list", model(nil)),
+            ("older-forty", model((0..<40).map { session($0.isMultiple(of: 2) ? "inputUnknown" : "working") })),
+            ("older-refused", model([session("inputUnknown")], refusing: "programRunning")),
+        ]
     }
 }
 #endif

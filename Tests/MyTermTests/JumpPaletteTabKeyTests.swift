@@ -30,10 +30,13 @@ final class JumpPaletteTabKeyTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.makeKeyAndOrderFront(nil)
         addTeardownBlock { window.close() }
-        // The field takes focus on the next run-loop turns after it appears.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        XCTAssertTrue((window.firstResponder as? NSTextView)?.isFieldEditor == true,
-                      "the palette's field should hold focus before keys are sent")
+        // The field takes focus some run-loop turns after it appears, later on a busy machine.
+        func fieldHasFocus() -> Bool { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+        let deadline = Date().addingTimeInterval(10)
+        while !fieldHasFocus(), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertTrue(fieldHasFocus(), "the palette's field should hold focus before keys are sent")
 
         func press(_ characters: String, code: UInt16, flags: NSEvent.ModifierFlags = []) throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(

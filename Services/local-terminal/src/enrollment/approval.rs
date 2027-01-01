@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 #[path = "approval_tls.rs"]
 mod tls;
 pub use tls::{
-    ApprovalApplicantStep, ApprovalTls, ApprovalTlsStep, PendingApprovalApplicant, RegisteredApprovalApplicant,
+    JoinRequest, ApprovalApplicantStep, ApprovalTls, ApprovalTlsStep, PendingApprovalApplicant, RegisteredApprovalApplicant,
     VerifiedApprovalApplicant,
 };
 

@@ -63,23 +63,10 @@ extension AppModel {
             setIfChanged(\.agentAttention, forTab: tabID, to: report.activity == .finished
                 ? (agentInbox.activity(forTab: tabID) == .finished ? .finished : nil)
                 : (isInFrontOfUser ? shown.flatMap(\.afterReading) : shown))
-            companionHost.workspaceDidChange()
             return
         }
         setIfChanged(\.agentAttention, forTab: tabID, to: isInFrontOfUser ? shown.flatMap(\.afterReading) : shown)
         agentLastChangeDates[tabID] = Date()
-        if let sessionID = store.workspaces
-            .first(where: { $0.id == workspaceID })?
-            .tab(groupID: tabGroupID, tabID: tabID)?
-            .terminalSession?.id {
-            companionHost.publishAgentActivity(
-                report,
-                workspaceID: workspaceID,
-                groupID: tabGroupID,
-                tabID: tabID,
-                sessionID: sessionID
-            )
-        }
         // The bell keeps the same answer as the cook: a tab in front of the user has nothing to file.
         updateAgentInbox {
             $0.record(
@@ -90,7 +77,6 @@ extension AppModel {
                 isTabVisible: isInFrontOfUser
             )
         }
-        companionHost.workspaceDidChange()
         // A banner is for being away from the app. With MyTerm in front, the cook has already said it.
         guard !isApplicationActive() else { return }
         postAgentNotification(for: report, workspaceID: workspaceID, tabID: tabID)
@@ -99,7 +85,8 @@ extension AppModel {
     /// Called when the user reaches a tab, switches workspace, leaves a pane's full screen, or
     /// comes back to the app.
     func markVisibleTabsAsRead(in workspaceID: WorkspaceID) {
-        guard !agentAttention.isEmpty || conversations.session != nil,
+        guard !agentAttention.isEmpty || conversations.session != nil
+                || !remoteConversations.coordinators.isEmpty,
               let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else {
             return
         }
@@ -108,12 +95,10 @@ extension AppModel {
         }
         // The row has only been seen when MyTerm is in front. Coming to the front runs this again.
         guard isApplicationActive() else { return }
-        var rowChanged = false
         for tab in workspace.allTabs where agentAttention[tab.id] == .finished
             || conversationState(for: tab)?.agentActivity == .finished {
-            if rowAcknowledgedFinishedTabs.insert(tab.id).inserted { rowChanged = true }
+            rowAcknowledgedFinishedTabs.insert(tab.id)
         }
-        if rowChanged { companionHost.workspaceDidChange() }
     }
 
     func markVisibleTabsAsRead() {
@@ -124,12 +109,9 @@ extension AppModel {
         if let tab = store.workspaces.lazy.flatMap(\.allTabs).first(where: { $0.id == tabID }) {
             markConversationRead(tab)
         }
-        let didRead = updateAgentInbox { $0.markRead(tabID: tabID) }
+        updateAgentInbox { $0.markRead(tabID: tabID) }
         let activity = agentAttention[tabID]
         setIfChanged(\.agentAttention, forTab: tabID, to: activity?.afterReading)
-        if didRead || activity != agentAttention[tabID] {
-            companionHost.workspaceDidChange()
-        }
     }
 
     func forgetAgentAttention(forTab tabID: TabID) {

@@ -442,6 +442,13 @@ impl Event {
         })
     }
 
+    /// One that happens now, which is what goes into the log.
+    pub fn now(body: EventBody) -> serde_json::Result<Self> {
+        let mut event = Self::new(body)?;
+        event.raw["at"] = super::util::now_ms().into();
+        Ok(event)
+    }
+
     pub fn from_value(raw: Value) -> Self {
         let body = EventBody::deserialize(&raw).ok();
         Self { raw, body }

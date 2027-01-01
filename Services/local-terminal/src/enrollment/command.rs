@@ -22,11 +22,11 @@ const MAX_INPUT: u64 = 96 * 1024;
 const DEPLOYMENT_CREDENTIAL_VERSION: u8 = 1;
 const SINGLE_USE_CREDENTIAL_VERSION: u8 = 1;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct AccountBinding {
-    anchor: String,
-    genesis: Signed,
+pub(super) struct AccountBinding {
+    pub(super) anchor: String,
+    pub(super) genesis: Signed,
 }
 
 #[derive(Deserialize)]
@@ -142,15 +142,15 @@ pub struct EnrollmentPresentation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ProvisioningInput<Holder> {
-    binding: AccountBinding,
-    pinned_anchor: String,
-    credential: Signed,
-    name: String,
+pub(super) struct ProvisioningInput<Holder> {
+    pub(super) binding: AccountBinding,
+    pub(super) pinned_anchor: String,
+    pub(super) credential: Signed,
+    pub(super) name: String,
     #[serde(default)]
-    relay_access: bool,
+    pub(super) relay_access: bool,
     #[serde(rename = "holderSeed")]
-    holder: Holder,
+    pub(super) holder: Holder,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -188,7 +188,13 @@ enum DeploymentExportResult {
 
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-struct Secret(String);
+pub(super) struct Secret(String);
+
+impl Secret {
+    pub(super) fn text(&self) -> &str {
+        &self.0
+    }
+}
 
 impl Drop for Secret {
     fn drop(&mut self) {
@@ -219,7 +225,7 @@ impl From<CredentialStatus> for ExpiryWarning {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProvisioningStatus {
+pub(super) struct ProvisioningStatus {
     server: SigningIdentity,
     expiry_warning: ExpiryWarning,
     presentation: EnrollmentPresentation,
@@ -548,7 +554,7 @@ pub(super) fn provisioned_authority(directory: &Path, account: &str) -> Result<V
     provisioned_genesis(directory, account)?.authority.key()
 }
 
-fn server_directory_key_request(
+pub(super) fn server_directory_key_request(
     directory: &Path,
     operation: String,
     challenge: Option<Signed>,
@@ -770,7 +776,7 @@ pub(super) fn saved_server(
     Ok((credential, request, presentation))
 }
 
-fn configure_authority(binding: AccountBinding, directory: &Path) -> Result<String> {
+pub(super) fn configure_authority(binding: AccountBinding, directory: &Path) -> Result<String> {
     prepare_state_directory(directory)?;
     let signer = signing_key(&directory.join("authority-signing.key"), false)?;
     if AccountGenesis::anchor(&binding.genesis)? != binding.anchor {
@@ -796,7 +802,7 @@ fn configure_authority(binding: AccountBinding, directory: &Path) -> Result<Stri
     Ok(binding.anchor)
 }
 
-fn existing_binding(path: &Path) -> Result<Option<AccountBinding>> {
+pub(super) fn existing_binding(path: &Path) -> Result<Option<AccountBinding>> {
     match read_json(path, MAX_INPUT) {
         Ok(binding) => Ok(Some(binding)),
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -817,7 +823,7 @@ fn install_binding(path: &Path, binding: &AccountBinding) -> Result<()> {
     }
 }
 
-fn prepare_server<Holder>(
+pub(super) fn prepare_server<Holder>(
     input: ProvisioningInput<Holder>,
     directory: &Path,
     expected_mode: Option<CredentialMode>,
@@ -960,7 +966,7 @@ fn bounded_input<T: DeserializeOwned>(limit: u64) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidArtifact)
 }
 
-fn reopen_authority(directory: &Path) -> Result<(Authority, AccountBinding)> {
+pub(super) fn reopen_authority(directory: &Path) -> Result<(Authority, AccountBinding)> {
     prepare_state_directory(directory)?;
     let binding: AccountBinding = read_json(&directory.join("account.json"), MAX_INPUT)?;
     let signer = signing_key(&directory.join("authority-signing.key"), false)?;

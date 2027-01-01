@@ -292,11 +292,16 @@ public struct ConversationSummary: Codable, Hashable, Sendable, Identifiable {
     public var archived: Bool
     /// The absolute folder the conversation was created for. Older servers do not send it.
     public var startFolder: String?
+    /// The version of an earlier host that still has this conversation, where that is known.
+    public var heldBy: String?
+    /// Why an earlier host still has it. Nil for a conversation the current one has.
+    public var staying: String?
 
     public init(id: String, title: String, agent: ConversationAgent, profile: String? = nil,
                 model: String? = nil, reasoning: String? = nil, permissions: ConversationPermissions = .ask,
                 baseFolder: String, folder: String, state: ConversationState = .idle,
-                updatedAt: String, archived: Bool = false, startFolder: String? = nil) {
+                updatedAt: String, archived: Bool = false, startFolder: String? = nil,
+                heldBy: String? = nil, staying: String? = nil) {
         self.id = id
         self.title = title
         self.agent = agent
@@ -310,6 +315,8 @@ public struct ConversationSummary: Codable, Hashable, Sendable, Identifiable {
         self.updatedAt = updatedAt
         self.archived = archived
         self.startFolder = startFolder
+        self.heldBy = heldBy
+        self.staying = staying
     }
 
     /// Whether this is one of `folder`'s own conversations: exactly that folder, not one below it.
@@ -946,11 +953,14 @@ public struct ConversationEventPush: Codable, Sendable {
     public var conversation: String
     public var seq: Int?
     public var event: ConversationEvent
+    /// When it happened. Older servers do not say, and nothing that is only live has one.
+    public var at: Date?
 
-    public init(conversation: String, seq: Int?, event: ConversationEvent) {
+    public init(conversation: String, seq: Int?, event: ConversationEvent, at: Date? = nil) {
         self.conversation = conversation
         self.seq = seq
         self.event = event
+        self.at = at
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -962,6 +972,14 @@ public struct ConversationEventPush: Codable, Sendable {
         conversation = try container.decode(String.self, forKey: .conversation)
         seq = try container.decodeIfPresent(Int.self, forKey: .seq)
         event = try ConversationEvent.tolerant(from: container.superDecoder(forKey: .event))
+        at = ConversationEventTime.decode(from: try container.superDecoder(forKey: .event))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(conversation, forKey: .conversation)
+        try container.encodeIfPresent(seq, forKey: .seq)
+        try ConversationEventTime.encode(event, at: at, to: container.superEncoder(forKey: .event))
     }
 }
 

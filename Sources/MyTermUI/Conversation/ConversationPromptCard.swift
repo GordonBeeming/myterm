@@ -27,11 +27,12 @@ struct ConversationPromptCard: View {
 
     private func resolved(_ prompt: ConversationPrompt,
                           _ resolution: ConversationPromptResolution) -> some View {
-        ConversationResolvedPrompt(prompt: prompt, resolution: resolution)
+        ConversationResolvedPrompt(model: model, prompt: prompt, resolution: resolution)
     }
 }
 
 private struct ConversationResolvedPrompt: View {
+    let model: ConversationViewModel
     let prompt: ConversationPrompt
     let resolution: ConversationPromptResolution
 
@@ -46,7 +47,7 @@ private struct ConversationResolvedPrompt: View {
                 HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.md) {
                     Image(systemName: "checkmark").foregroundStyle(Theme.success).accessibilityHidden(true)
                     Text(Self.answer(prompt, resolution)).conversationFont(weight: .medium)
-                    if let author = resolution.by {
+                    if let author = resolution.by, !model.isOwn(author) {
                         Text("Answered by \(ConversationWording.authorLabel(author))")
                             .conversationFont(ConversationMetrics.small)
                             .foregroundStyle(Theme.textTertiary)
@@ -274,7 +275,7 @@ private struct ConversationQuestionGroupCard: View {
                 Text(detail).conversationFont().foregroundStyle(Theme.textSecondary).textSelection(.enabled)
             }
             if let resolution = current.resolution {
-                ConversationResolvedPrompt(prompt: current.request, resolution: resolution)
+                ConversationResolvedPrompt(model: model, prompt: current.request, resolution: resolution)
             } else {
                 ConversationQuestionBody(model: model, prompt: current.request) { advance(from: step) }
                     .id(current.id)

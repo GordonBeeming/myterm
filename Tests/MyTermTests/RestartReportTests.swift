@@ -57,6 +57,34 @@ final class RestartReportTests: XCTestCase {
         XCTAssertFalse(report.needsFollowing)
     }
 
+    func testAnAgentBackWithoutItsApprovalsSettingStillCountsAndSaysSo() throws {
+        let agents = [agent("one"), agent("two"), agent("three")]
+        var report = resuming(agents)
+        let session = try XCTUnwrap(agents[1].tab.serverSession)
+        func record(_ state: ServerRestartResumeState) throws {
+            report.recordResumes([
+                try resume(agents[0], .back),
+                ServerRestartResume(session: session, state: state, notKept: ["aCodeFromLater", "permissionMode"]),
+                ServerRestartResume(session: try XCTUnwrap(agents[2].tab.serverSession), state: .back,
+                                    notKept: ["aCodeFromLater"]),
+            ], live: [], now: start)
+        }
+        try record(.resuming)
+        XCTAssertEqual(report.resumeRows.first?.losses, [], "it isn't back yet")
+
+        try record(.back)
+        XCTAssertEqual(report.headline, "All 3 agents are back")
+        XCTAssertEqual(report.problemCount, 0)
+        XCTAssertTrue(report.isFinished)
+        XCTAssertEqual(report.resumeRows.map(\.needsSaying), [true, false, false])
+        let row = try XCTUnwrap(report.resumeRows.first)
+        XCTAssertEqual(row.tab.tabName, "two")
+        XCTAssertEqual(RestartRowText(row).word, "Back")
+        XCTAssertEqual(RestartRowText(row).sentence,
+                       "api, two, Claude Code · Came back asking for approvals again. Back.")
+        XCTAssertEqual(Set(ServerRestartLoss.allCases.map(\.sentence)).count, 3)
+    }
+
     func testAnAgentThatReportsAndThenFailsIsNoLongerBack() throws {
         let one = agent("one")
         var report = resuming([one])
@@ -68,6 +96,15 @@ final class RestartReportTests: XCTestCase {
         report.recordResumes([try resume(one, .failed, .agentFailed)], live: [], now: start.addingTimeInterval(20))
         XCTAssertEqual(report.resumeRows.first?.state, .problem(.resumeFailed(.agentFailed)))
         XCTAssertEqual(report.headline, "The agent didn’t come back")
+    }
+
+    func testAnAgentThatCouldNotBeEndedSaysWhyItWasNotStartedAgain() throws {
+        let one = agent("one")
+        var report = resuming([one])
+        let session = try XCTUnwrap(one.tab.serverSession)
+        let reply = Data(#"{"session":"\#(session.uuidString)","state":"failed","reason":"stillRunning"}"#.utf8)
+        report.recordResumes([try JSONDecoder().decode(ServerRestartResume.self, from: reply)], live: [], now: start)
+        XCTAssertEqual(report.resumeRows.first?.state, .problem(.resumeFailed(.stillRunning)))
     }
 
     func testAReportCountsFromWhenTheOldShellsMayHaveStopped() {

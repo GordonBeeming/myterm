@@ -499,3 +499,47 @@ private actor BrowserOpeningBarrier {
     try await host.receive(.init(streamID: UUID(), action: .ack))
     await host.closeAll()
 }
+
+/// The far end closing must not throw away what the web view has yet to read.
+@Test(.timeLimit(.minutes(1))) func closingABrowserStreamDeliversEverythingWrittenToASlowReader()
+    async throws
+{
+    let (sent, frames) = AsyncStream.makeStream(of: BrowserTunnelParameters.self)
+    let proxy = RemoteBrowserProxy { frames.yield($0) }
+    let endpoint = try await proxy.start()
+    let port = try #require(NWEndpoint.Port(rawValue: endpoint.port))
+    let reader = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+    reader.start(queue: .global())
+    defer { reader.cancel() }
+    let authorization = Data("\(endpoint.username):\(endpoint.password)".utf8).base64EncodedString()
+    reader.send(content: Data("CONNECT localhost:80 HTTP/1.1\r\nProxy-Authorization: Basic \(authorization)\r\n\r\n".utf8),
+                completion: .idempotent)
+    let count = Task { try await slowlyCounted(reader) }
+    var frame = sent.makeAsyncIterator()
+    let id = try #require(await frame.next()).streamID
+    try await proxy.receive(.init(streamID: id, action: .opened))
+    let pieces = 32
+    for _ in 0..<pieces {
+        try await proxy.receive(.init(streamID: id, action: .data, bytes: Data(repeating: 7, count: 32_768)))
+        #expect(try #require(await frame.next()).action == .ack)
+    }
+    try await proxy.receive(.init(streamID: id, action: .close))
+    let established = "HTTP/1.1 200 Connection Established\r\n\r\n".utf8.count
+    #expect(try await count.value == established + pieces * 32_768)
+    await proxy.stop()
+}
+
+private func slowlyCounted(_ connection: NWConnection) async throws -> Int {
+    var total = 0
+    while true {
+        let received: (count: Int, complete: Bool) = try await withCheckedThrowingContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8_192) { data, _, complete, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: (data?.count ?? 0, complete)) }
+            }
+        }
+        total += received.count
+        if received.complete { return total }
+        try await Task.sleep(for: .milliseconds(2))
+    }
+}

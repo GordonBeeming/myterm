@@ -153,7 +153,7 @@ final class TerminalDisplayTests: XCTestCase {
 
         coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: nil,
                                                 onInput: { _ in }, onPasteImage: { _ in },
-                                                onResize: { _, _ in }, onResync: { _ in })
+                                                onResync: { _ in })
         coordinator.applyAppearance(to: view)
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.dark.foreground))
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.layer.backgroundColor.map { UIColor(cgColor: $0) }, .black))
@@ -170,7 +170,7 @@ final class TerminalDisplayTests: XCTestCase {
 
         coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: .dark,
                                                 onInput: { _ in }, onPasteImage: { _ in },
-                                                onResize: { _, _ in }, onResync: { _ in })
+                                                onResync: { _ in })
         coordinator.applyAppearance(to: view)
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, .red),
                       "Changing the appearance keeps the program's color")
@@ -219,7 +219,7 @@ final class TerminalDisplayTests: XCTestCase {
 
         coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: .light,
                                                 onInput: { _ in }, onPasteImage: { _ in },
-                                                onResize: { _, _ in }, onResync: { _ in })
+                                                onResync: { _ in })
         coordinator.applyAppearance(to: view)
         XCTAssertTrue(TerminalAppearancePalette.sameColor(view.nativeForegroundColor, TerminalAppearancePalette.light.foreground))
     }
@@ -246,7 +246,7 @@ final class TerminalDisplayTests: XCTestCase {
 
         coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: nil,
                                                 onInput: { _ in }, onPasteImage: { _ in },
-                                                onResize: { _, _ in }, onResync: { _ in })
+                                                onResync: { _ in })
         coordinator.applyAppearance(to: view)
         XCTAssertNil(view.inverseDefaultBackgroundColor, "SwiftTerm's own inversion is back")
     }
@@ -277,7 +277,7 @@ final class TerminalDisplayTests: XCTestCase {
 
         coordinator.parent = RemoteTerminalView(state: coordinator.parent.state, palette: nil,
                                                 onInput: { _ in }, onPasteImage: { _ in },
-                                                onResize: { _, _ in }, onResync: { _ in })
+                                                onResync: { _ in })
         coordinator.applyAppearance(to: view)
         XCTAssertNil(view.inverseDefaultBackgroundColor)
         XCTAssertNil(coordinator.appliedPalette)
@@ -337,12 +337,12 @@ final class TerminalDisplayTests: XCTestCase {
     private func makePane(fitsToScreen: Bool,
                           palette: TerminalAppearancePalette? = nil) -> (TerminalView, RemoteTerminalView.Coordinator) {
         let route = TerminalRoute(
-            connectionID: SavedConnectionID(relayOrigin: "https://relay.example", accountID: UUID(), hostID: UUID()),
+            connectionID: testConnection(),
             workspaceID: UUID(), groupID: UUID(), tabID: UUID(), sessionID: UUID(), title: "Shell")
         let state = TerminalSurfaceState(route: route)
         let representable = RemoteTerminalView(state: state, fitsToScreen: fitsToScreen, palette: palette,
                                                onInput: { _ in }, onPasteImage: { _ in },
-                                               onResize: { _, _ in }, onResync: { _ in })
+                                               onResync: { _ in })
         let coordinator = RemoteTerminalView.Coordinator(parent: representable)
         let view: TerminalView = ClipboardTerminalView(frame: CGRect(x: 0, y: 0, width: 600, height: 300))
         view.automaticallyResizesTerminal = false

@@ -44,6 +44,13 @@ public struct RemoteBrowserProxyEndpoint: Sendable {
     public let port: UInt16
     public let username: String
     public let password: String
+
+    public init(protocolKind: RemoteBrowserProxyProtocol, port: UInt16, username: String, password: String) {
+        self.protocolKind = protocolKind
+        self.port = port
+        self.username = username
+        self.password = password
+    }
 }
 
 protocol BrowserTunnelSocket: AnyObject, Sendable {
@@ -174,18 +181,23 @@ actor BrowserStreams {
         var opened = false
     }
     let send: Sender
+    let limits: BrowserStreamLimits
     var streams: [UUID: Stream] = [:]
-    init(send: @escaping Sender) { self.send = send }
+    init(send: @escaping Sender, limits: BrowserStreamLimits = .pairedDevice) {
+        self.send = send
+        self.limits = limits
+    }
     func insert(_ socket: any BrowserTunnelSocket, id: UUID, opened: Bool) throws {
-        guard streams.count < 32, streams[id] == nil else { throw RemoteError.invalidMessage }
+        guard streams.count < limits.streams, streams[id] == nil else { throw RemoteError.invalidMessage }
         streams[id] = Stream(socket: socket, opened: opened)
         refreshTimeout(id)
     }
     func refreshTimeout(_ id: UUID) {
         streams[id]?.timeout?.cancel()
+        guard let idle = limits.idle else { return }
         streams[id]?.timeout = Task { [weak self] in
             do {
-                try await Task.sleep(for: .seconds(120))
+                try await Task.sleep(for: idle)
                 await self?.close(id, notify: true)
             } catch { return }
         }
@@ -383,6 +395,19 @@ public actor RemoteBrowserHostTunnel {
     }
 }
 
+/// How many connections a proxy carries, and how long a silent one is kept.
+public struct BrowserStreamLimits: Sendable {
+    public let streams: Int
+    /// nil keeps a silent connection for as long as both ends do.
+    public let idle: Duration?
+
+    /// What the paired-device protocol's far end accepts.
+    public static let pairedDevice = BrowserStreamLimits(streams: 32, idle: .seconds(120))
+    /// As many as the server carries on one connection. Quiet websockets stay open, as they would
+    /// in a tab on the server itself.
+    public static let account = BrowserStreamLimits(streams: 256, idle: nil)
+}
+
 public actor RemoteBrowserProxy {
     public static let capability = "browser-proxy-v1"
     public typealias Sender = @Sendable (BrowserTunnelParameters) async throws -> Void
@@ -393,9 +418,11 @@ public actor RemoteBrowserProxy {
     private var listener: NWListener?
     private var protocolKind: RemoteBrowserProxyProtocol = .httpConnect
     private var pending: [UUID: BrowserTCP] = [:]
-    public init(send: @escaping Sender) {
+    private let limits: BrowserStreamLimits
+    public init(send: @escaping Sender, limits: BrowserStreamLimits = .pairedDevice) {
         self.send = send
-        streams = BrowserStreams(send: send)
+        self.limits = limits
+        streams = BrowserStreams(send: send, limits: limits)
     }
     public func start(protocolKind: RemoteBrowserProxyProtocol = .httpConnect) async throws
         -> RemoteBrowserProxyEndpoint
@@ -433,7 +460,7 @@ public actor RemoteBrowserProxy {
         return .init(protocolKind: protocolKind, port: port, username: username, password: password)
     }
     private func accept(_ connection: NWConnection) async {
-        guard listener != nil, pending.count < 32 else {
+        guard listener != nil, pending.count < limits.streams else {
             connection.cancel()
             return
         }

@@ -128,6 +128,9 @@ final class MyTermApplicationDelegate: NSObject, NSApplicationDelegate {
         urlDispatcher.connect(handler: model)
         model?.startAgentNotifications()
         model?.startCompanionHostIfEnabled()
+        #if MYTERM_ISOLATED_RUST_WORKSPACES && MYTERM_TEST_RELAY_HOOK
+        if let model { TestRunDriver.start(model) }
+        #endif
         guard model != nil, !hasVerifiedCallbackRouting else { return }
         hasVerifiedCallbackRouting = true
         do {
@@ -412,7 +415,14 @@ final class MyTermStartup {
         let updates = UpdateController(configurationDirectory: config, serverActivation: { request in
             switch request {
             case .recover:
-                return try await Task.detached { try server.recover() }.value
+                return try await Task.detached {
+                    let recovered = try server.recover()
+                    // Only after recovery, so a half finished switch is never reloaded over.
+                    switch try server.adoptStartupDefinition() {
+                    case .current, .replaced: return recovered
+                    case .deferred(let reason): return reason
+                    }
+                }.value
             case .restart:
                 return try await Task.detached { try server.restartFrontend() }.value
             case .download(let release, let automatic):
@@ -436,11 +446,17 @@ final class MyTermStartup {
                 }.value
             }
         }, serverRestarter: engine.serverRestarter, legacyOwner: server.legacyOwner)
-        return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
+        let model = try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
                             terminalEngine: engine, updates: updates,
                             conversationServer: LocalConversationServer(
                                 namespace: namespace, executable: LocalRustWorkspaceTerminalEngine.bundledExecutable,
                                 selectedExecutable: { try server.activeExecutable() }))
+        model.serverLoginStart = Self.loginStartSetting(namespace: namespace)
+        model.serverAccount = Self.serverAccount(namespace: namespace) {
+            try server.activeExecutable() ?? LocalRustWorkspaceTerminalEngine.bundledExecutable
+        }
+        model.recordAccountDeletions()
+        return model
         #else
         let engine = LocalRustWorkspaceTerminalEngine(namespace: namespace,
             executable: LocalRustWorkspaceTerminalEngine.bundledExecutable)
@@ -448,10 +464,15 @@ final class MyTermStartup {
         // itself, so only that action is wired. Updating stays production-only.
         let config = MyTermChannel.active.persistenceURL(applicationSupportDirectory: supportDirectory).deletingLastPathComponent()
         let updates = UpdateController(configurationDirectory: config, serverRestarter: engine.serverRestarter)
-        return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
+        let model = try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory,
                             terminalEngine: engine, updates: updates,
                             conversationServer: LocalConversationServer(
                                 namespace: namespace, executable: LocalRustWorkspaceTerminalEngine.bundledExecutable))
+        model.serverLoginStart = Self.loginStartSetting(namespace: namespace)
+        let bundledServer = LocalRustWorkspaceTerminalEngine.bundledExecutable
+        model.serverAccount = Self.serverAccount(namespace: namespace) { bundledServer }
+        model.recordAccountDeletions()
+        return model
         #endif
         #else
         #if DEBUG
@@ -470,6 +491,28 @@ final class MyTermStartup {
         return try AppModel(channel: MyTermChannel.active, applicationSupportDirectory: supportDirectory)
         #endif
     }
+
+    #if MYTERM_RUST_WORKSPACES
+    private static func serverAccount(namespace: URL,
+                                      executable: @escaping @Sendable () throws -> URL?) -> ServerAccountController {
+        let directory = namespace.appendingPathComponent("server-account", isDirectory: true)
+        return ServerAccountController(commands: ServerAccountProcess(
+            accountDirectory: directory,
+            executable: {
+                guard let url = try executable() else {
+                    throw ServerAccountError(message: "The MyTerm server is missing from this app.")
+                }
+                return url
+            }), accountDirectory: directory)
+    }
+
+    private static func loginStartSetting(namespace: URL) -> ServerLoginStartSetting? {
+        let job = LocalRustWorkspaceTerminalEngine.serverJob(namespace: namespace)
+        guard job.supportsLoginStart else { return nil }
+        return ServerLoginStartSetting(read: { job.startsAtLogin },
+                                       write: { try job.setStartsAtLoginReserving($0) })
+    }
+    #endif
 
     private var startupTrial: ApplicationUpdatePlan?
     private var didConfirmStartup = false
@@ -614,6 +657,9 @@ final class MyTermStartup {
 
     /// Resolve this installation’s profile and acquire ownership before constructing its application model.
     init() {
+        #if MYTERM_ISOLATED_RUST_WORKSPACES && MYTERM_TEST_RELAY_HOOK
+        TestRelayHook.installOrExit()
+        #endif
         let channel = MyTermChannel.active
         let applicationSupportOverride = ProcessInfo.processInfo.environment["MYTERM_APPLICATION_SUPPORT_DIRECTORY"]
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
@@ -700,12 +746,15 @@ final class MyTermStartup {
             }
             // Refresh before restored terminals can start an agent and load its hooks.
             var hookFailures: [String] = []
+            // An isolated profile leaves the agents' settings to the installed app.
+            #if !MYTERM_ISOLATED_RUST_WORKSPACES
             for target in AgentHookTarget.all {
                 let hooks = AgentHooksController(target: target)
                 if case .failed(let message) = hooks.state {
                     hookFailures.append("Could not refresh \(target.displayName) hooks: \(message)")
                 }
             }
+            #endif
             #if !MYTERM_RUST_RELEASE_REHEARSAL
             BrowserContextArtifacts.pruneExpired()
             #endif

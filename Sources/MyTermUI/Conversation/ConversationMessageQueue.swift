@@ -39,7 +39,10 @@ private struct ConversationQueuedMessageView: View {
         VStack(alignment: .trailing, spacing: Theme.Spacing.xs) {
             HStack(spacing: Theme.Spacing.md) {
                 if !message.images.isEmpty { ConversationMessageImages(model: model, images: message.images, size: 28) }
-                Text(message.text)
+                let parts = ConversationFileLines.split(message.text)
+                if !parts.images.isEmpty { ConversationMessageImages(model: model, images: parts.images) }
+            if !parts.documents.isEmpty { ConversationMessageFiles(model: model, files: parts.documents) }
+                Text(parts.text)
                     .conversationFont()
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(2)

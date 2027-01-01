@@ -1,9 +1,9 @@
-#if os(macOS)
+#if os(macOS) || os(iOS) || os(visionOS)
 // Client-side conversion of retained Rust image resources using the native renderer.
 import Foundation
-import AppKit
 import CoreGraphics
 import ImageIO
+import UniformTypeIdentifiers
 
 struct BridgeImageBytes: Decodable {
     let data: Data
@@ -28,6 +28,15 @@ struct BridgeGraphicPlacement: Decodable {
 }
 private final class BridgeGraphicsDelegate: TerminalDelegate {
     func send(source: Terminal, data: ArraySlice<UInt8>) {}
+}
+
+private func bridgePNG(_ image: CGImage) -> Data? {
+    let data = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+        return nil
+    }
+    CGImageDestinationAddImage(destination, image, nil)
+    return CGImageDestinationFinalize(destination) ? data as Data : nil
 }
 
 func bridgeRenderResources(_ resources: [BridgeGraphicResource], cellPixels: [Int], columns: Int,
@@ -95,7 +104,7 @@ func bridgeRenderResources(_ resources: [BridgeGraphicResource], cellPixels: [In
                 bytesPerRow: resource.width*4,space: colorSpace,
                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
                 provider: provider,decode: nil,shouldInterpolate: true,intent: .defaultIntent),
-              let bytes = NSBitmapImageRep(cgImage: image).representation(using: .png,properties: [:]) else {
+              let bytes = bridgePNG(image) else {
             throw TerminalCheckpointError.corrupt("bridge image encoding")
         }
         png = bytes
@@ -132,7 +141,7 @@ func bridgeRenderResources(_ resources: [BridgeGraphicResource], cellPixels: [In
     return result
 }
 
-#if DEBUG
+#if DEBUG && os(macOS)
 // Flush the same native display update used by the app before headless raster capture.
 extension TerminalView {
     public func refreshRustPrototypeView() { updateDisplay() }

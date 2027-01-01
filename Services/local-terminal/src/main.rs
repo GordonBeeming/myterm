@@ -3,6 +3,7 @@
 #[macro_use(log_error)]
 extern crate myterm_server;
 
+mod account_route;
 mod authentication;
 mod checkpoint_stream;
 #[cfg(target_os = "macos")]
@@ -12,14 +13,28 @@ mod conversation_route;
 mod direct;
 mod frontend;
 mod handoff;
+mod idle;
+mod images;
+mod inventory;
+mod ledger;
+mod leftover;
+mod line;
+mod move_now;
+mod mover;
+mod owners;
 mod permissions;
 mod relay_ingress;
 mod restart;
 mod restore;
+mod launch_options;
+mod resume_command;
 mod retire;
+mod screen;
 mod server;
 mod session;
+mod shell_integration;
 mod socket;
+mod tunnel;
 
 use authentication::ClientAuthentication;
 use direct::DirectListener;
@@ -40,6 +55,38 @@ mod tests;
 
 #[cfg(test)]
 mod restore_tests;
+
+/// The account's folder and the conversation switches beside it. A relay state that was named
+/// is an account's own, so everything else comes from that account: the lane must never belong
+/// to one account and the keys to another. Otherwise both sit beside the saved panes.
+fn account_folders(durable: Option<&Path>, relay_state: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let parent = |path: &Path| {
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()).map(Path::to_owned)
+    };
+    let account = match relay_state {
+        Some(state) => parent(state),
+        None => durable.and_then(parent).map(|parent| parent.join("server-account")),
+    };
+    let switches = account.as_deref().and_then(parent).map(|parent| parent.join("conversation-switches"));
+    (account, switches)
+}
+
+#[cfg(test)]
+mod account_folder_tests {
+    use super::account_folders;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_named_relay_state_decides_the_account_and_its_switches() {
+        let durable = Some(Path::new("/one/restore"));
+        let from = |account: &str, switches: &str| (Some(PathBuf::from(account)), Some(PathBuf::from(switches)));
+        assert_eq!(account_folders(durable, None), from("/one/server-account", "/one/conversation-switches"));
+        let other = Some(Path::new("/two/account/server"));
+        assert_eq!(account_folders(durable, other), from("/two/account", "/two/conversation-switches"));
+        assert_eq!(account_folders(None, other), from("/two/account", "/two/conversation-switches"));
+        assert_eq!(account_folders(None, None), (None, None));
+    }
+}
 
 fn main() -> ExitCode {
     // First, so that everything started from here inherits it. The server is still of use without.
@@ -153,9 +200,22 @@ fn run() -> io::Result<Exit> {
             )),
         };
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("agent-hooks")) {
+        let rest: Vec<std::ffi::OsString> = second.into_iter().chain(args).collect();
+        return finished(myterm_server::agent_hooks::run(&rest));
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("enrollment")) {
         let operation = second.and_then(|operation| operation.into_string().ok());
         let directory = args.next();
+        if let Some(name) = operation
+            .as_deref()
+            .filter(|name| myterm_server::enrollment::account::handles(name))
+        {
+            let rest: Vec<std::ffi::OsString> = directory.into_iter().chain(args).collect();
+            return finished(
+                myterm_server::enrollment::account::run(name, &rest).map_err(io::Error::other),
+            );
+        }
         if operation.as_deref() == Some("single-use-holder") {
             let attempt = args.next().and_then(|value| value.into_string().ok());
             if let (Some(directory), Some(attempt), None) = (directory, attempt, args.next()) {
@@ -250,10 +310,17 @@ fn run() -> io::Result<Exit> {
     let authentication = ClientAuthentication::new()?;
     install_shutdown_handler()?;
     let stopping = || STOPPING.load(Ordering::Relaxed);
+    // After a boot this is the first thing to run, and the folder is gone.
+    socket::prepare_parent(&path)?;
     if owns_sessions {
         let idle_grace = std::env::var_os("MYTERM_SESSION_OWNER_RETIRE_WHEN_IDLE")
             .is_some_and(|value| value == "1")
             .then_some(Duration::from_secs(30));
+        let slot = match std::env::var(SLOT_VARIABLE) {
+            Ok(slot) => slot.parse().map_err(io::Error::other)?,
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(error) => return Err(io::Error::other(error)),
+        };
         // An owner a frontend started inherits the frontend's job name but is not a job itself.
         let service = idle_grace
             .is_none()
@@ -261,6 +328,7 @@ fn run() -> io::Result<Exit> {
             .flatten();
         handoff::run_owner(
             &path,
+            slot,
             Shell::for_user()?,
             idle_grace,
             service
@@ -282,11 +350,31 @@ fn run() -> io::Result<Exit> {
                 }
             }
         });
+        let durable = std::env::var_os("MYTERM_RESTORE_DIRECTORY")
+            .map(PathBuf::from)
+            .filter(|directory| directory.is_absolute());
+        // A no-op unless someone ran `agent-hooks install` here.
+        if let Err(error) = myterm_server::agent_hooks::refresh_installed() {
+            log_error!("Could not bring the agent hooks up to date: {error}");
+        }
+        let (account, switches) = account_folders(durable.as_deref(), relay_state.as_deref());
+        if let (Some(kept), Some(runtime)) = (switches, path.parent()) {
+            conversation_supervisor::restore_switches(&kept, runtime);
+        }
+        let relay_state = relay_state.or_else(|| account.as_ref().map(|account| account.join("server")));
         let relay = relay_state.and_then(|directory| {
             let state = directory.clone();
-            match relay_ingress::RelayIngress::start(directory, move |endpoint| {
-                myterm_server::enrollment::approved_client_pin(&state, endpoint).map_err(io::Error::other)
-            }) {
+            match relay_ingress::RelayIngress::start(
+                directory,
+                move |endpoint| {
+                    myterm_server::enrollment::approved_client_pin(&state, endpoint)
+                        .map_err(io::Error::other)
+                },
+                |directory| {
+                    myterm_server::enrollment::account::pull_membership(directory)
+                        .map_err(io::Error::other)
+                },
+            ) {
                 Ok(ingress) => Some(ingress),
                 Err(error) => {
                     log_error!("Could not start native relay ingress: {error}. The local socket remains available.");
@@ -295,15 +383,17 @@ fn run() -> io::Result<Exit> {
             }
         });
         let authentication = std::rc::Rc::new(authentication);
-        let conversations = conversations(&path, std::rc::Rc::clone(&authentication));
+        let uploads = account.as_deref().and_then(images::folder);
+        let conversations = conversations(&path, uploads, std::rc::Rc::clone(&authentication));
         handoff::run_frontend_with_conversations(
             &path,
-            Some(|| start_owner(&path)),
+            Some(|slot| start_owner(&path, slot)),
             |stream| authentication.authenticate_server(stream),
             |stream| authentication.authenticate(stream),
             direct,
             relay,
             conversations,
+            account,
             FrontendRestart::from_environment(reload_log(&path)),
             stopping,
         )
@@ -312,16 +402,31 @@ fn run() -> io::Result<Exit> {
 
 fn conversations(
     path: &Path,
+    uploads: Option<PathBuf>,
     authentication: std::rc::Rc<ClientAuthentication>,
 ) -> Option<frontend::Conversations> {
     let durable = std::env::var_os("MYTERM_RESTORE_DIRECTORY").map(PathBuf::from);
-    let Some(paths) = conversation_supervisor::Paths::new(path, durable.as_deref()) else {
+    let Some(mut paths) = conversation_supervisor::Paths::new(path, durable.as_deref()) else {
         log_error!(
             "This server has no conversations, because its socket has another name than usual."
         );
         return None;
     };
+    paths.uploads = uploads;
+    images::conversations_are_in(&paths.state);
+    let hosts = match ClientAuthentication::new() {
+        Ok(hosts) => HostAuthentication(std::sync::Mutex::new(hosts)),
+        Err(error) => {
+            log_error!("This server has no conversations: {error}");
+            return None;
+        }
+    };
+    let host = paths.socket.clone();
     Some(frontend::Conversations {
+        move_now: std::sync::Arc::new(move |conversation, limit| {
+            let authenticate = |stream: &std::os::unix::net::UnixStream| hosts.authenticate(stream);
+            myterm_server::conversation::move_now(&host, &authenticate, conversation, limit)
+        }),
         host: conversation_route::HostEndpoint {
             socket: paths.socket.clone(),
             authenticate: std::rc::Rc::new(move |stream| {
@@ -344,11 +449,24 @@ fn run_conversation_host(path: &Path, state: PathBuf) -> io::Result<()> {
 
     let authentication = ClientAuthentication::new()?;
     install_shutdown_handler()?;
-    // Binding holds the socket's lock, so a second host for this path stops here.
-    let socket = socket::Socket::bind(path)?;
+    // Reserving takes the socket's lock, so a second host for this path stops here.
+    let reserved = socket::Socket::reserve(path)?;
     let mut config = conversation::Config::new(state, environment::login_shell());
+    match &config.build_line {
+        Some(build) => conversation_supervisor::announce(path, build)?,
+        // The next frontend takes it for another build and starts a successor.
+        None => log_error!("Could not tell which build this conversation host is."),
+    }
+    let socket = reserved.publish()?;
+    config.version = libc::pid_t::try_from(std::process::id())
+        .ok()
+        .and_then(myterm_server::release::of_process);
+    let hosts = HostAuthentication(std::sync::Mutex::new(ClientAuthentication::new()?));
+    config.authenticate_host = Box::new(move |stream| hosts.authenticate(stream));
     config.setup_script = std::env::var_os("MYTERM_CONVERSATION_SETUP").map(PathBuf::from);
     config.socket_directory = path.parent().map(Path::to_owned);
+    config.uploads_directory =
+        std::env::var_os(conversation_supervisor::UPLOADS_VARIABLE).map(PathBuf::from);
     // A server updated in place runs its frontend from a new path, which only its signature
     // identifies. The identity is read now, while this process's own file is still there.
     let own = ClientAuthentication::new()?;
@@ -380,6 +498,24 @@ fn run_conversation_host(path: &Path, state: PathBuf) -> io::Result<()> {
         |stream| authentication.authenticate(stream),
         || STOPPING.load(Ordering::Relaxed),
     )
+}
+
+/// Checks that an older conversation host is this server's own program, from any thread.
+struct HostAuthentication(std::sync::Mutex<ClientAuthentication>);
+
+// SAFETY: it owns immutable Core Foundation objects, which any thread may use and release, and the
+// mutex lets one thread at a time do so.
+unsafe impl Send for HostAuthentication {}
+// SAFETY: as above.
+unsafe impl Sync for HostAuthentication {}
+
+impl HostAuthentication {
+    fn authenticate(&self, stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .authenticate_server(stream)
+    }
 }
 
 /// Whether the peer may say which client it forwards. Its path is not enough for that: a path says
@@ -419,12 +555,16 @@ fn usage() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, syntax)
 }
 
-fn start_owner(path: &Path) -> io::Result<()> {
+/// Names the place of a session owner among the ones that run side by side.
+const SLOT_VARIABLE: &str = "MYTERM_SESSION_OWNER_SLOT";
+
+fn start_owner(path: &Path, slot: u32) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("session-owner")
         .arg(path)
         .env("MYTERM_SESSION_OWNER_RETIRE_WHEN_IDLE", "1")
+        .env(SLOT_VARIABLE, slot.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     spawn_detached(command)?;

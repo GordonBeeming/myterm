@@ -1,5 +1,8 @@
 import CoreFoundation
 import Foundation
+#if MYTERM_ISOLATED_RUST_WORKSPACES && MYTERM_TEST_RELAY_HOOK
+import os
+#endif
 
 public enum CloudflareRelayEvent: Equatable, Sendable {
     case ready
@@ -16,6 +19,12 @@ public actor CloudflareRelaySocket {
     /// answered for 120. Three missed challenges mean this end is talking to nobody, which TCP alone
     /// never reports to a side that only listens.
     static let silenceLimit = Duration.seconds(90)
+
+    #if MYTERM_ISOLATED_RUST_WORKSPACES && MYTERM_TEST_RELAY_HOOK
+    /// Lets a development build open the socket against a relay on this computer.
+    public static let testSocketTask =
+        OSAllocatedUnfairLock<(@Sendable (URLRequest) -> URLSessionWebSocketTask)?>(initialState: nil)
+    #endif
 
     private let client: CloudflareRelayClient
     private let account: CloudflareRelayAccount
@@ -38,9 +47,27 @@ public actor CloudflareRelaySocket {
     private var receipts: [String] = []
     private var writer: Task<Void, Error>?
     private var pendingWrites = 0
-    private var deliveryWriter: Task<Void, Error>?
+    /// One frame at a time per destination: a reply names only the destination, and a server that
+    /// is slow to take frames must not hold up the frames for another.
+    ///
+    /// Who is waiting to send to a destination. An entry means one frame is on its way to it.
+    private struct Turns {
+        var urgent: [CheckedContinuation<Void, Error>] = []
+        var others: [CheckedContinuation<Void, Error>] = []
+    }
+    /// A health record or a keystroke. Those go ahead of bulk output waiting for the same server,
+    /// which closes a connection it has not heard from in five seconds.
+    private static let urgentBytes = 128
+    private var turns: [String: Turns] = [:]
     private var pendingDeliveries = 0
-    private var delivery: (destination: String, reply: AsyncStream<DeliveryReply>.Continuation)?
+    /// The frames on their way to one destination that the relay has yet to answer.
+    private struct Delivery {
+        let replies: AsyncStream<DeliveryReply>.Continuation
+        var unanswered: Int
+    }
+    private var deliveries: [String: Delivery] = [:]
+    /// Longer than one frame's five seconds: a slow link has many to carry.
+    private static let batchPatience = Duration.seconds(30)
 
     public init(client: CloudflareRelayClient, account: CloudflareRelayAccount, key: CloudflareRelayEndpointKey) {
         self.init(client: client, account: account, key: key, nativeToken: nil)
@@ -65,7 +92,6 @@ public actor CloudflareRelaySocket {
         reader?.cancel()
         silenceWatch?.cancel()
         writer?.cancel()
-        deliveryWriter?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         continuation?.finish()
         session.invalidateAndCancel()
@@ -100,7 +126,18 @@ public actor CloudflareRelaySocket {
         }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("Bearer \(ticket.ticket)", forHTTPHeaderField: "Authorization")
-        return listen(on: Self.makeWebSocketTask(session: session, request: request), attempt: attempt)
+        return listen(on: openTask(request), attempt: attempt)
+    }
+
+    private func openTask(_ request: URLRequest) -> URLSessionWebSocketTask {
+        #if MYTERM_ISOLATED_RUST_WORKSPACES && MYTERM_TEST_RELAY_HOOK
+        if let make = Self.testSocketTask.withLock({ $0 }) {
+            let task = make(request)
+            task.maximumMessageSize = Self.maximumMessageSize
+            return task
+        }
+        #endif
+        return Self.makeWebSocketTask(session: session, request: request)
     }
 
     /// Starts reading a socket for the attempt that owns it.
@@ -136,32 +173,43 @@ public actor CloudflareRelaySocket {
         end(failure: RemoteError.timedOut)
     }
 
+    private static let maximumMessageSize = 128 * 1_024
+
     static func makeWebSocketTask(session: URLSession, request: URLRequest) -> URLSessionWebSocketTask {
         let task = session.webSocketTask(with: request)
         // URLSession can apply this limit before decompression. Encrypted frames can grow
         // under permessage-deflate, so leave headroom and validate the decoded frame separately.
-        task.maximumMessageSize = 128 * 1_024
+        task.maximumMessageSize = maximumMessageSize
         return task
     }
 
     public func send(destination: String, ciphertext: Data) async throws {
+        try await send(destination: destination, ciphertexts: [ciphertext])
+    }
+
+    /// Puts several frames on their way at once. When the relay defers any, all of them are sent
+    /// again, so the receiver has to be one that drops what it already has and what is out of order.
+    public func send(destination: String, ciphertexts: [Data]) async throws {
         guard let socket, ready else { throw RemoteError.disconnected }
-        guard pendingDeliveries < 32 else { throw RemoteError.messageTooLarge }
-        let payload = try CloudflareRelayFrame.outgoing(destination: destination, ciphertext: ciphertext)
-        let attempt = generation
-        let previous = deliveryWriter
-        let operation = Task { [weak self] in
-            if let previous {
-                do { try await previous.value }
-                catch is PeerUnavailable {}
-            }
-            guard let self else { throw RemoteError.disconnected }
-            try await self.deliver(payload, destination: destination, socket: socket, attempt: attempt)
+        guard pendingDeliveries < 128, !ciphertexts.isEmpty, ciphertexts.count <= 16 else {
+            throw RemoteError.messageTooLarge
         }
-        deliveryWriter = operation
+        let payloads = try ciphertexts.map {
+            try CloudflareRelayFrame.outgoing(destination: destination, ciphertext: $0)
+        }
+        let attempt = generation
         pendingDeliveries += 1
         defer { if attempt == generation { pendingDeliveries -= 1 } }
-        do { try await operation.value }
+        let urgent = ciphertexts.count == 1 && ciphertexts[0].count <= Self.urgentBytes
+        try await takeTurn(destination, urgent: urgent)
+        defer { if attempt == generation { endTurn(destination) } }
+        // Not cancelled with its caller: a frame half delivered leaves the flow control unsure.
+        let delivery = Task { [weak self] in
+            guard let self else { throw RemoteError.disconnected }
+            try await self.deliver(payloads, destination: destination, urgent: urgent,
+                                   socket: socket, attempt: attempt)
+        }
+        do { try await delivery.value }
         catch is PeerUnavailable { throw RemoteError.disconnected }
         catch {
             if attempt == generation { end(failure: error) }
@@ -169,40 +217,90 @@ public actor CloudflareRelaySocket {
         }
     }
 
+    /// - Parameter first: for a frame that had its turn already and goes before the others waiting.
+    private func takeTurn(_ destination: String, urgent: Bool, first: Bool = false) async throws {
+        guard turns[destination] != nil else {
+            turns[destination] = Turns()
+            return
+        }
+        try await withCheckedThrowingContinuation { turn in
+            if urgent { turns[destination]?.urgent.append(turn) }
+            else if first { turns[destination]?.others.insert(turn, at: 0) }
+            else { turns[destination]?.others.append(turn) }
+        }
+    }
+
+    private func endTurn(_ destination: String) {
+        guard var waiting = turns[destination] else { return }
+        let next: CheckedContinuation<Void, Error>
+        if !waiting.urgent.isEmpty {
+            next = waiting.urgent.removeFirst()
+        } else if !waiting.others.isEmpty {
+            next = waiting.others.removeFirst()
+        } else {
+            turns[destination] = nil
+            return
+        }
+        turns[destination] = waiting
+        next.resume()
+    }
+
     /// A deferred frame never entered the receiver's queue. Only that frame can be retried.
-    private func deliver(_ payload: Data, destination: String, socket: URLSessionWebSocketTask,
-                         attempt: UUID) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    private func deliver(_ payloads: [Data], destination: String, urgent: Bool,
+                         socket: URLSessionWebSocketTask, attempt: UUID) async throws {
+        let deadline = ContinuousClock.now.advanced(
+            by: payloads.count == 1 ? .seconds(5) : Self.batchPatience)
         while ContinuousClock.now < deadline {
-            try Task.checkCancellation()
-            guard attempt == generation else { throw RemoteError.disconnected }
-            let (replies, reply) = AsyncStream<DeliveryReply>.makeStream(bufferingPolicy: .bufferingOldest(1))
-            delivery = (destination, reply)
-            defer {
-                reply.finish()
-                if attempt == generation { delivery = nil }
-            }
-            try await write(.data(payload), to: socket)
-            let result = try await withThrowingTaskGroup(of: DeliveryReply.self) { group in
-                group.addTask {
-                    for await value in replies { return value }
-                    throw RemoteError.disconnected
-                }
-                group.addTask {
-                    try await ContinuousClock().sleep(until: deadline)
-                    throw RemoteError.timedOut
-                }
-                defer { group.cancelAll() }
-                guard let result = try await group.next() else { throw RemoteError.disconnected }
-                return result
-            }
-            switch result {
+            switch try await offer(payloads, destination: destination, deadline: deadline,
+                                   socket: socket, attempt: attempt) {
             case .queued: return
             case .unavailable: throw PeerUnavailable()
-            case .deferred: try await Task.sleep(for: .milliseconds(100))
+            case .deferred:
+                try await Task.sleep(for: .milliseconds(100))
+                // A small frame often fits where a large one was refused, and the server's five
+                // seconds of patience are running while this one is retried.
+                if !urgent, attempt == generation, turns[destination]?.urgent.isEmpty == false {
+                    endTurn(destination)
+                    try await takeTurn(destination, urgent: false, first: true)
+                }
             }
         }
-        throw RemoteError.timedOut
+        // Every attempt was answered, so the socket is fine; only this destination is not taking frames.
+        throw PeerUnavailable()
+    }
+
+    /// Sends the frames once and waits for what the relay says of each.
+    private func offer(_ payloads: [Data], destination: String, deadline: ContinuousClock.Instant,
+                       socket: URLSessionWebSocketTask, attempt: UUID) async throws -> DeliveryReply {
+        try Task.checkCancellation()
+        guard attempt == generation else { throw RemoteError.disconnected }
+        let (replies, reply) = AsyncStream<DeliveryReply>.makeStream()
+        deliveries[destination] = Delivery(replies: reply, unanswered: payloads.count)
+        defer {
+            reply.finish()
+            if attempt == generation { deliveries[destination] = nil }
+        }
+        for payload in payloads { try await write(.data(payload), to: socket) }
+        let count = payloads.count
+        return try await withThrowingTaskGroup(of: DeliveryReply.self) { group in
+            group.addTask {
+                var answered = 0
+                var worst = DeliveryReply.queued
+                for await value in replies {
+                    if value == .unavailable || (value == .deferred && worst == .queued) { worst = value }
+                    answered += 1
+                    if answered == count { return worst }
+                }
+                throw RemoteError.disconnected
+            }
+            group.addTask {
+                try await ContinuousClock().sleep(until: deadline)
+                throw RemoteError.timedOut
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw RemoteError.disconnected }
+            return result
+        }
     }
 
     /// Call only once the application has authenticated and accepted the encrypted frame.
@@ -264,7 +362,7 @@ public actor CloudflareRelaySocket {
             try yield(.ready)
         case .unavailable(let id):
             guard ready else { throw RemoteError.invalidMessage }
-            if delivery?.destination == id { try completeDelivery(to: id, result: .unavailable) }
+            if deliveries[id] != nil { try completeDelivery(to: id, result: .unavailable) }
             try yield(.unavailable(endpointID: id))
         case .queued(let id):
             try completeDelivery(to: id, result: .queued)
@@ -274,9 +372,10 @@ public actor CloudflareRelaySocket {
     }
 
     private func completeDelivery(to destination: String, result: DeliveryReply) throws {
-        guard ready, let delivery, delivery.destination == destination,
-              case .enqueued = delivery.reply.yield(result) else { throw RemoteError.invalidMessage }
-        self.delivery = nil
+        guard ready, var delivery = deliveries[destination],
+              case .enqueued = delivery.replies.yield(result) else { throw RemoteError.invalidMessage }
+        delivery.unanswered -= 1
+        deliveries[destination] = delivery.unanswered == 0 ? nil : delivery
     }
 
     private func yield(_ event: CloudflareRelayEvent) throws {
@@ -308,11 +407,12 @@ public actor CloudflareRelaySocket {
         ready = false
         receipts.removeAll()
         pendingWrites = 0
-        delivery?.reply.finish()
-        delivery = nil
+        for delivery in deliveries.values { delivery.replies.finish() }
+        deliveries.removeAll()
         pendingDeliveries = 0
-        deliveryWriter?.cancel()
-        deliveryWriter = nil
+        let waiting = turns.values.flatMap { $0.urgent + $0.others }
+        turns.removeAll()
+        for turn in waiting { turn.resume(throwing: RemoteError.disconnected) }
         reader?.cancel()
         reader = nil
         silenceWatch?.cancel()

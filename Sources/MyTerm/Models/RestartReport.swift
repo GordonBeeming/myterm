@@ -56,6 +56,11 @@ struct RestartRow: Identifiable, Equatable, Sendable {
     /// How long the state has held, where that is worth saying.
     var duration: TimeInterval?
     var isRetrying = false
+    /// What an agent that is back came back without.
+    var losses: [ServerRestartLoss] = []
+
+    /// Whether a finished report should show it without being asked.
+    var needsSaying: Bool { state.isProblem || !losses.isEmpty }
 
     var id: TabID { tab.tabID }
 }
@@ -227,18 +232,23 @@ struct RestartReport: Equatable, Sendable {
         connecting.map { RestartRow(tab: $0, agent: nil, state: .connecting) }
     }
 
-    /// Every expected agent, problems first, then those still coming, then those back.
+    /// Every expected agent, problems first, then those still coming, then those back, where the
+    /// ones that lost something come first.
     var resumeRows: [RestartRow] {
         let rows = agents.map { agent in
-            RestartRow(tab: agent.tab, agent: agent.agent, state: state(of: agent),
-                       isRetrying: retries[agent.tab.tabID] != nil)
+            let state = state(of: agent)
+            let resume = agent.tab.serverSession.flatMap { resumes[$0] }
+            return RestartRow(tab: agent.tab, agent: agent.agent, state: state,
+                              isRetrying: retries[agent.tab.tabID] != nil,
+                              losses: state == .back ? resume?.losses ?? [] : [])
         }
-        func rank(_ state: RestartRowState) -> Int {
-            if state.isProblem { return 0 }
-            return state == .back ? 2 : 1
+        func rank(_ row: RestartRow) -> Int {
+            if row.state.isProblem { return 0 }
+            guard row.state == .back else { return 1 }
+            return row.losses.isEmpty ? 3 : 2
         }
         return rows.enumerated()
-            .sorted { (rank($0.element.state), $0.offset) < (rank($1.element.state), $1.offset) }
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
             .map(\.element)
     }
 
@@ -309,8 +319,20 @@ extension RestartProblem {
             case .agentFailed: return "\(name) stopped with an error."
             case .cancelled: return "Resuming was cancelled."
             case .ended: return "\(name) closed before it finished starting."
+            case .stillRunning: return "\(name) may still be running from before, so it wasn’t started again."
             case .folderMissing, .unknown, nil: return "\(name) didn’t come back."
             }
+        }
+    }
+}
+
+extension ServerRestartLoss {
+    /// Said after the restart, about an agent that is back.
+    var sentence: String {
+        switch self {
+        case .permissionMode: "Came back asking for approvals again."
+        case .pluginMissing: "Came back without a plugin, because the plugin’s folder no longer exists."
+        case .launchOptions: "Came back without some of the options it was started with."
         }
     }
 }
@@ -323,5 +345,127 @@ extension RestartResumeProblem {
         case .folderMissing: "The folder no longer exists. It will reopen as a plain shell."
         case .restorationOff: "Restoring agent sessions is off. It will reopen as a plain shell."
         }
+    }
+}
+
+// MARK: Older versions
+
+/// A terminal or conversation that is still on an earlier version after an update.
+struct OlderVersionRow: Identifiable, Equatable, Sendable {
+    enum Target: Hashable, Sendable {
+        case terminal(UUID)
+        case conversation(String)
+    }
+
+    let target: Target
+    /// Nil for one that no tab on this Mac shows, such as a terminal a phone started.
+    let tab: RestartTabRef?
+    let title: String
+    let version: String?
+    let reason: ServerStayingReason
+
+    var id: Target { target }
+
+    var detail: String {
+        let kind = switch target {
+        case .terminal: "Terminal"
+        case .conversation: "Conversation"
+        }
+        return [kind, version.map { "version \($0)" } ?? "earlier version"].joined(separator: " · ")
+    }
+
+    var moveRequest: ServerMoveRequest {
+        switch target {
+        case .terminal(let session): .session(session)
+        case .conversation(let id): .conversation(id)
+        }
+    }
+}
+
+/// What the window knows about earlier versions.
+struct OlderVersionList: Equatable, Sendable {
+    var rows: [OlderVersionRow]
+    /// Whether the server says what terminals it has on earlier versions. Without that, an empty
+    /// list does not mean everything is on the new one.
+    var isComplete: Bool
+    /// Terminals the server counts but did not list.
+    var unlisted = 0
+    /// The conversations could not be asked about, so there may be more than the rows show.
+    var conversationsUnknown = false
+    /// Only some of the conversations were listed.
+    var isPartial = false
+    /// The server has not answered since this was read.
+    var isStale = false
+    /// Why nothing is moving at all, as a sentence.
+    var trouble: String?
+    /// An earlier version that should have gone and has not.
+    var lingering: String?
+
+    var canMoveAny: Bool { rows.contains { $0.reason.canMoveNow } }
+
+    /// - Parameters:
+    ///   - terminals: Nil from a server that has no such list.
+    ///   - conversations: Every listed conversation; only those an earlier host has are kept.
+    ///   - tabs: The tab showing a terminal's server session or a conversation, on this Mac.
+    init(terminals: [ServerHeldSession]?, heldConversations: [ServerHeldConversation]?,
+         conversations: [ConversationSummary], tabs: [OlderVersionRow.Target: RestartTabRef],
+         total: Int? = nil, trouble: String? = nil, didNotLeave: [String]? = nil,
+         conversationsUnknown: Bool = false, isPartial: Bool = false) {
+        func name(_ tab: RestartTabRef) -> String { "\(tab.workspaceName) / \(tab.tabName)" }
+        var rows = (terminals ?? []).map { held in
+            let tab = tabs[.terminal(held.session)]
+            return OlderVersionRow(
+                target: .terminal(held.session), tab: tab, title: tab.map(name) ?? "Terminal not open on this Mac",
+                version: held.heldBy, reason: ServerStayingReason(code: held.staying)
+            )
+        }
+        let listed = Dictionary(conversations.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let held = heldConversations ?? conversations.compactMap { summary in
+            summary.staying.map { ServerHeldConversation(id: summary.id, heldBy: summary.heldBy, staying: $0) }
+        }
+        rows += held.map { held in
+            let tab = tabs[.conversation(held.id)]
+            let title = tab.map(name) ?? listed[held.id].map(\.title).flatMap { $0.isEmpty ? nil : $0 }
+            return OlderVersionRow(
+                target: .conversation(held.id), tab: tab, title: title ?? "Conversation",
+                version: held.heldBy, reason: ServerStayingReason(code: held.staying)
+            )
+        }
+        self.rows = rows
+        self.conversationsUnknown = conversationsUnknown
+        self.isPartial = isPartial
+        isComplete = terminals != nil
+        unlisted = max(0, (total ?? 0) - (terminals?.count ?? 0))
+        self.trouble = trouble.map { code in
+            code == "updateUnfinished"
+                ? "Nothing can be moved until the server update finishes. Check for a server update to finish it."
+                : "Nothing can be moved right now."
+        }
+        lingering = (didNotLeave?.isEmpty ?? true) ? nil : "The earlier version is empty but is still running."
+    }
+
+    /// Nothing is shown when there is nothing to say: a server with no list and no held
+    /// conversations.
+    var isShown: Bool {
+        isComplete || !rows.isEmpty || unlisted > 0 || conversationsUnknown || isPartial || trouble != nil
+    }
+    /// Only a fresh and complete answer with nothing wrong in it may say everything has moved.
+    var isCurrent: Bool {
+        isComplete && !conversationsUnknown && !isPartial && !isStale && trouble == nil
+            && rows.isEmpty && unlisted == 0
+    }
+
+    /// What keeps the answer from being trusted, apart from `trouble`.
+    var doubt: String? {
+        if conversationsUnknown { return "Couldn’t check the conversations. Trying again." }
+        if isStale { return "The server isn’t answering. Trying again." }
+        if isPartial { return "There are too many conversations to check them all." }
+        return nil
+    }
+
+    var explanation: String {
+        let automatic = "These move by themselves once they’re idle."
+        guard rows.contains(where: { $0.reason == .inputUnknown }) else { return automatic }
+        return automatic + " A tab you haven’t used since the update needs one more Return, or Move Now."
     }
 }

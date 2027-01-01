@@ -2,13 +2,17 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use sha2::Digest;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::agent::Input;
 use super::events::{Delivery, Event, EventBody, Image, Sequenced, Summary};
+use super::membership::{self, Membership};
+use super::processes::Started;
 use super::protocol::{ErrorCode, Failure};
 use super::util::prefix;
 
@@ -81,6 +85,69 @@ impl Resume {
 
 pub struct Store {
     connection: Connection,
+    /// How many changes are open inside each other.
+    depth: Cell<u32>,
+    /// The host this log is open for, which sees and changes only the conversations it holds.
+    /// Without one every conversation is seen.
+    member: Option<Membership>,
+}
+
+/// Which log a host keeps its conversations in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Log {
+    /// The one that releases before the second log have. Such a host knows of no other host.
+    First,
+    #[default]
+    Second,
+}
+
+/// A host as the others see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub id: i64,
+    pub process: libc::pid_t,
+    pub version: Option<String>,
+}
+
+/// What a conversation was like just before its host was asked to give it up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Intent {
+    pub conversation: String,
+    /// Its last event.
+    pub head: u64,
+    pub summary: Summary,
+    pub resume: Resume,
+    /// It was asked, did not answer, and has the conversation again. It may still act on it.
+    pub given_back: bool,
+}
+
+/// A message that went to an older host with its images as text, and how the client said it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rewritten {
+    pub fingerprint: String,
+    pub sent: String,
+    pub text: String,
+    pub images: Vec<Image>,
+}
+
+const LOG: &str = "conversations.sqlite";
+/// Each of its conversations belongs to the host that has this log, and the other log keeps the
+/// ones that an earlier release may still be running.
+const MOVED_LOG: &str = "conversations-2.sqlite";
+
+/// The conversation logs in a state folder, oldest first. Whoever decides by what a conversation
+/// mentions has to read all of them.
+pub fn logs(state_directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for name in [LOG, MOVED_LOG] {
+        let path = state_directory.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => found.push(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
 }
 
 fn failed(error: rusqlite::Error) -> Failure {
@@ -98,8 +165,16 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Failure> {
 }
 
 impl Store {
+    /// The log that hosts share, seen whole.
     pub fn open(state_directory: &Path) -> Result<Self, Failure> {
-        let path = state_directory.join("conversations.sqlite");
+        Self::open_log(state_directory, Log::Second)
+    }
+
+    pub fn open_log(state_directory: &Path, log: Log) -> Result<Self, Failure> {
+        let path = state_directory.join(match log {
+            Log::First => LOG,
+            Log::Second => MOVED_LOG,
+        });
         // Created before SQLite sees it, so it is never readable by anyone else.
         let file = OpenOptions::new()
             .append(true)
@@ -113,8 +188,11 @@ impl Store {
         let connection = Connection::open(path).map_err(failed)?;
         connection
             .execute_batch(
+                // A checkpoint overwrites what was durable before it, so the drive has to have that
+                // in its final place first.
                 "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
+                 PRAGMA checkpoint_fullfsync=ON;
                  CREATE TABLE IF NOT EXISTS conversations (
                      id TEXT PRIMARY KEY, summary TEXT NOT NULL, session_id TEXT,
                      environment TEXT NOT NULL, needs_setup INTEGER NOT NULL,
@@ -147,14 +225,667 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS resumes (
                      conversation TEXT PRIMARY KEY, attempts INTEGER NOT NULL, due_ms INTEGER,
                      lost TEXT NOT NULL, stopped INTEGER NOT NULL, failed INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS agents (
+                     conversation TEXT PRIMARY KEY, process INTEGER, started INTEGER);
                  CREATE INDEX IF NOT EXISTS queued_messages
                      ON messages (conversation, delivery, position);",
             )
             .map_err(failed)?;
-        Ok(Self { connection })
+        if log == Log::Second {
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS hosts (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT, process INTEGER NOT NULL,
+                         version TEXT);
+                     CREATE TABLE IF NOT EXISTS holders (
+                         conversation TEXT PRIMARY KEY, host INTEGER);
+                     CREATE TABLE IF NOT EXISTS moves (
+                         conversation TEXT PRIMARY KEY, head INTEGER NOT NULL,
+                         summary TEXT NOT NULL, attempts INTEGER NOT NULL, due_ms INTEGER,
+                         lost TEXT NOT NULL, stopped INTEGER NOT NULL, failed INTEGER NOT NULL);
+                     CREATE TABLE IF NOT EXISTS given_back (conversation TEXT PRIMARY KEY);
+                     CREATE TABLE IF NOT EXISTS passed_creates (
+                         client TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (client, id));
+                     CREATE TABLE IF NOT EXISTS rewritten (
+                         client TEXT NOT NULL, id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                         sent TEXT NOT NULL, text TEXT NOT NULL, images TEXT NOT NULL,
+                         PRIMARY KEY (client, id));",
+                )
+                .map_err(failed)?;
+        }
+        Ok(Self {
+            connection,
+            depth: Cell::new(0),
+            member: None,
+        })
+    }
+
+    /// The first log, for reading only, when there is one. A host of an earlier release may be
+    /// writing it.
+    pub fn view_first(state_directory: &Path) -> Result<Option<Self>, Failure> {
+        let path = state_directory.join(LOG);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Failure::internal(format!(
+                    "Could not look at the earlier conversation log: {error}."
+                )))
+            }
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(path, flags).map_err(failed)?;
+        let view = Self {
+            connection,
+            depth: Cell::new(0),
+            member: None,
+        };
+        // Made but not yet filled in by a host that is only just starting.
+        Ok(view.has_table("conversations")?.then_some(view))
+    }
+
+    fn has_table(&self, name: &str) -> Result<bool, Failure> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(failed)
+    }
+
+    /// Makes this the log of a new host, which from now on is the newest one.
+    pub fn join(&mut self, state_directory: &Path, version: Option<&str>) -> Result<(), Failure> {
+        let process = i64::from(std::process::id());
+        let member = self.atomically(|| {
+            self.connection
+                .execute(
+                    "INSERT INTO hosts (process, version) VALUES (?1, ?2)",
+                    params![process, version],
+                )
+                .map_err(failed)?;
+            // Held before anyone can read of it, so that it never looks gone while it starts.
+            Membership::take(state_directory, self.connection.last_insert_rowid())
+        })?;
+        self.member = Some(member);
+        Ok(())
+    }
+
+    /// Lets the others see that this host has gone.
+    pub fn leave(&mut self) {
+        if let Some(member) = &mut self.member {
+            member.end();
+        }
+    }
+
+    pub fn host(&self) -> Option<i64> {
+        self.member.as_ref().map(Membership::id)
+    }
+
+    /// Whether no host has started since this one. Only the newest may take conversations.
+    pub fn is_newest(&self) -> Result<bool, Failure> {
+        let Some(own) = self.host() else {
+            return Ok(true);
+        };
+        self.connection
+            .query_row("SELECT COALESCE(MAX(id), 0) <= ?1 FROM hosts", [own], |row| {
+                row.get(0)
+            })
+            .map_err(failed)
+    }
+
+    /// Narrows a condition on the conversation in `column` to what this host holds.
+    fn held(&self, column: &str) -> String {
+        self.host().map_or_else(String::new, |host| {
+            format!(" AND {column} IN (SELECT conversation FROM holders WHERE host = {host})")
+        })
+    }
+
+    /// The host that has a conversation: nobody's if it is not in this log.
+    pub fn holder(&self, conversation: &str) -> Result<Option<i64>, Failure> {
+        self.connection
+            .prepare_cached("SELECT host FROM holders WHERE conversation = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_row([conversation], |row| row.get::<_, Option<i64>>(0))
+                    .optional()
+            })
+            .map(Option::flatten)
+            .map_err(failed)
+    }
+
+    pub fn has(&self, conversation: &str) -> Result<bool, Failure> {
+        self.connection
+            .prepare_cached("SELECT 1 FROM conversations WHERE id = ?1")
+            .and_then(|mut statement| statement.exists([conversation]))
+            .map_err(failed)
+    }
+
+    /// Every conversation in this log.
+    pub fn known(&self) -> Result<HashSet<String>, Failure> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT id FROM conversations")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| row.get(0))
+            .map_err(failed)?;
+        rows.map(|row| row.map_err(failed)).collect()
+    }
+
+    /// The other hosts that still run.
+    pub fn others(&self, state_directory: &Path) -> Result<Vec<Member>, Failure> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT id, process, version FROM hosts ORDER BY id")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(Member {
+                    id: row.get(0)?,
+                    process: row.get(1)?,
+                    version: row.get(2)?,
+                })
+            })
+            .map_err(failed)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let other = row.map_err(failed)?;
+            if Some(other.id) != self.host() && membership::is_running(state_directory, other.id)? {
+                found.push(other);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Takes the conversations of every host that has gone, and says which they are. Nothing is
+    /// taken once a newer host has started.
+    pub fn claim(&self, state_directory: &Path) -> Result<Vec<String>, Failure> {
+        let Some(own) = self.host() else {
+            return Ok(Vec::new());
+        };
+        self.atomically(|| {
+            if !self.is_newest()? {
+                return Ok(Vec::new());
+            }
+            let mut running: Vec<_> = self
+                .others(state_directory)?
+                .into_iter()
+                .map(|other| other.id)
+                .collect();
+            running.push(own);
+            let running = running
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let claimed = {
+                let mut statement = self
+                    .connection
+                    .prepare(&format!(
+                        "SELECT id FROM conversations WHERE id NOT IN
+                         (SELECT conversation FROM holders WHERE host IN ({running}))"
+                    ))
+                    .map_err(failed)?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(failed)?;
+                rows.map(|row| row.map_err(failed))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for conversation in &claimed {
+                self.hold(conversation, own)?;
+            }
+            let gone = {
+                let mut statement = self
+                    .connection
+                    .prepare(&format!("SELECT id FROM hosts WHERE id NOT IN ({running})"))
+                    .map_err(failed)?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .map_err(failed)?;
+                rows.map(|row| row.map_err(failed))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for host in gone {
+                self.connection
+                    .execute("DELETE FROM hosts WHERE id = ?1", [host])
+                    .map_err(failed)?;
+                membership::forget(state_directory, host);
+            }
+            Ok(claimed)
+        })
+    }
+
+    fn hold(&self, conversation: &str, host: i64) -> Result<(), Failure> {
+        self.connection
+            .execute(
+                "INSERT INTO holders (conversation, host) VALUES (?1, ?2)
+                 ON CONFLICT (conversation) DO UPDATE SET host = excluded.host",
+                params![conversation, host],
+            )
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    /// Gives a conversation this host holds to a newer one. Refused unless that one is the newest.
+    pub fn give(&self, conversation: &str, to: i64) -> Result<(), Failure> {
+        self.durably(|| {
+            let given = self
+                .connection
+                .execute(
+                    "UPDATE holders SET host = ?2 WHERE conversation = ?1 AND host = ?3
+                     AND ?2 > ?3 AND ?2 = (SELECT MAX(id) FROM hosts)",
+                    params![conversation, to, self.host()],
+                )
+                .map_err(failed)?;
+            if given == 1 {
+                Ok(())
+            } else {
+                Err(Failure::invalid("That host cannot take the conversation."))
+            }
+        })
+    }
+
+    /// As `atomically`, and on the disk by the time it returns, whatever then happens to the
+    /// computer. The log otherwise waits for its next checkpoint.
+    pub fn durably<T>(&self, work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+        debug_assert_eq!(self.depth.get(), 0, "an open transaction keeps the mode it began with");
+        let mode = |mode: &str| self.connection.execute_batch(mode).map_err(failed);
+        // Without the second, macOS may leave it in the drive's own cache.
+        mode("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON")?;
+        let result = self.atomically(work);
+        // Left as it is, it is only slower.
+        if let Err(failure) = mode("PRAGMA fullfsync=OFF; PRAGMA synchronous=NORMAL") {
+            log_error!("{}", failure.message);
+        }
+        result
+    }
+
+    /// Records that a conversation's older host is about to be asked to stop it. Refused once a
+    /// newer host has started, which then does the moving.
+    pub fn intend(&self, intent: &Intent) -> Result<(), Failure> {
+        self.durably(|| {
+            if !self.is_newest()? {
+                return Err(Failure::new(ErrorCode::Busy, "A newer server has started."));
+            }
+            self.withdraw(&intent.conversation)?;
+            self.write_intent(intent)
+        })
+    }
+
+    fn write_intent(&self, intent: &Intent) -> Result<(), Failure> {
+        let resume = &intent.resume;
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO moves
+                 (conversation, head, summary, attempts, due_ms, lost, stopped, failed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    intent.conversation,
+                    i64::try_from(intent.head).unwrap_or(i64::MAX),
+                    encode(&intent.summary)?,
+                    resume.attempts,
+                    resume.due_ms.map(|due| i64::try_from(due).unwrap_or(i64::MAX)),
+                    resume.lost,
+                    resume.stopped,
+                    resume.failed
+                ],
+            )
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    /// Leaves a conversation with its older host, which may still do what it was asked.
+    pub fn give_back(&self, conversation: &str) -> Result<(), Failure> {
+        self.durably(|| {
+            self.connection
+                .execute(
+                    "INSERT OR IGNORE INTO given_back (conversation) VALUES (?1)",
+                    [conversation],
+                )
+                .map(|_| ())
+                .map_err(failed)
+        })
+    }
+
+    /// Notes how a conversation that was given back has gone on, unless a person has archived it
+    /// meanwhile.
+    pub fn renew(&self, intent: &Intent) -> Result<(), Failure> {
+        self.atomically(|| {
+            let known = self.intent(&intent.conversation)?;
+            match known.is_some_and(|known| known.given_back) {
+                true => self.write_intent(intent),
+                false => Ok(()),
+            }
+        })
+    }
+
+    pub fn intent(&self, conversation: &str) -> Result<Option<Intent>, Failure> {
+        let mut intents = self.intents()?.into_iter();
+        Ok(intents.find(|intent| intent.conversation == conversation))
+    }
+
+    pub fn intents(&self) -> Result<Vec<Intent>, Failure> {
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT conversation, head, summary, attempts, due_ms, lost, stopped, failed,
+                 conversation IN (SELECT conversation FROM given_back)
+                 FROM moves",
+            )
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    Resume {
+                        attempts: row.get(3)?,
+                        due_ms: row.get::<_, Option<i64>>(4)?.map(i64::unsigned_abs),
+                        lost: row.get(5)?,
+                        stopped: row.get(6)?,
+                        failed: row.get(7)?,
+                    },
+                    row.get::<_, bool>(8)?,
+                ))
+            })
+            .map_err(failed)?;
+        rows.map(|row| {
+            let (conversation, head, summary, resume, given_back) = row.map_err(failed)?;
+            Ok(Intent {
+                conversation,
+                head: head.unsigned_abs(),
+                summary: decode_summary(&summary)?,
+                resume,
+                given_back,
+            })
+        })
+        .collect()
+    }
+
+    pub fn withdraw(&self, conversation: &str) -> Result<(), Failure> {
+        for table in ["moves", "given_back"] {
+            self.connection
+                .execute(
+                    &format!("DELETE FROM {table} WHERE conversation = ?1"),
+                    [conversation],
+                )
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Copies a conversation out of the first log as it is there, makes it this host's, and then
+    /// does `settle`: all of it or nothing. Says `false`, and does nothing, if it is here already.
+    pub fn import(
+        &self,
+        state_directory: &Path,
+        conversation: &str,
+        settle: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<bool, Failure> {
+        let own = self
+            .host()
+            .ok_or_else(|| Failure::internal("No host is there to take the conversation."))?;
+        let path = state_directory.join(LOG);
+        // Attached for this only, so that nothing here keeps the older host's log open.
+        self.connection
+            .execute("ATTACH DATABASE ?1 AS old", [read_only_address(&path)])
+            .map_err(failed)?;
+        let result = self.durably(|| {
+            if !self.is_newest()? {
+                return Err(Failure::new(ErrorCode::Busy, "A newer server has started."));
+            }
+            if self.has(conversation)? {
+                self.withdraw(conversation)?;
+                return Ok(false);
+            }
+            self.copy_rows(conversation)?;
+            self.hold(conversation, own)?;
+            // That release does not say whether it left an agent running.
+            self.expect_agent(conversation, None)?;
+            self.restore_images(conversation)?;
+            settle()?;
+            self.withdraw(conversation)?;
+            Ok(true)
+        });
+        let detached = self
+            .connection
+            .execute_batch("DETACH DATABASE old")
+            .map_err(failed);
+        let moved = result?;
+        detached?;
+        Ok(moved)
+    }
+
+    fn copy_rows(&self, conversation: &str) -> Result<(), Failure> {
+        for (table, key) in [
+            ("conversations", "id"),
+            ("events", "conversation"),
+            ("details", "conversation"),
+            ("messages", "conversation"),
+            ("message_images", "conversation"),
+            ("prompts", "conversation"),
+            ("artifact_keys", "conversation"),
+            ("open_work", "conversation"),
+            ("resumes", "conversation"),
+        ] {
+            let Some(columns) = self.first_log_columns(table)? else {
+                continue;
+            };
+            self.connection
+                .execute(
+                    &format!(
+                        "INSERT INTO main.{table} ({columns})
+                         SELECT {columns} FROM old.{table} WHERE {key} = ?1"
+                    ),
+                    [conversation],
+                )
+                .map_err(failed)?;
+        }
+        // These name no conversation. Without them a request repeated after the move would be
+        // carried out again.
+        self.connection
+            .execute_batch(
+                "INSERT OR IGNORE INTO main.accepted_requests (client, id, fingerprint, result)
+                     SELECT client, id, fingerprint, result FROM old.accepted_requests;
+                 UPDATE main.accepted_requests SET fingerprint = (
+                     SELECT fingerprint FROM rewritten
+                     WHERE rewritten.client = accepted_requests.client
+                     AND rewritten.id = accepted_requests.id)
+                 WHERE EXISTS (
+                     SELECT 1 FROM rewritten WHERE rewritten.client = accepted_requests.client
+                     AND rewritten.id = accepted_requests.id);",
+            )
+            .map_err(failed)
+    }
+
+    /// The columns of a table in the attached log, or `None` where that release had no such table.
+    fn first_log_columns(&self, table: &str) -> Result<Option<String>, Failure> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name FROM pragma_table_info(?1, 'old')")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([table], |row| row.get::<_, String>(0))
+            .map_err(failed)?;
+        let columns = rows
+            .map(|row| row.map_err(failed))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((!columns.is_empty()).then(|| columns.join(", ")))
+    }
+
+    /// Shows the images of messages that went to the older host as text as images again. A message
+    /// is one of them if that very request of that client made it. That it reads the same is not
+    /// enough: somebody may have quoted it.
+    fn restore_images(&self, conversation: &str) -> Result<(), Failure> {
+        let rewritten = {
+            let mut statement = self
+                .connection
+                .prepare_cached("SELECT client, id, sent, text, images FROM rewritten")
+                .map_err(failed)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(failed)?;
+            rows.map(|row| row.map_err(failed))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (client, id, sent, text, images) in rewritten {
+            let messages = {
+                let mut statement = self
+                    .connection
+                    .prepare_cached(
+                        "SELECT message FROM messages WHERE conversation = ?1 AND text = ?2
+                         AND message NOT IN
+                         (SELECT message FROM message_images WHERE conversation = ?1)
+                         AND message IN (
+                             SELECT json_extract(body, '$.message') FROM events
+                             WHERE conversation = ?1
+                             AND json_extract(body, '$.type') = 'message.user'
+                             AND json_extract(body, '$.request') = ?3
+                             AND json_extract(body, '$.author.clientId') IN (?4, ?5))",
+                    )
+                    .map_err(failed)?;
+                let forwarded = forwarded_client(&client);
+                let rows = statement
+                    .query_map([conversation, &sent, &id, &client, &forwarded], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(failed)?;
+                rows.map(|row| row.map_err(failed))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for message in messages {
+                self.connection
+                    .execute(
+                        "UPDATE messages SET text = ?3 WHERE conversation = ?1 AND message = ?2",
+                        [conversation, &message, &text],
+                    )
+                    .and_then(|_| {
+                        self.connection.execute(
+                            "INSERT INTO message_images (conversation, message, images)
+                             VALUES (?1, ?2, ?3)",
+                            [conversation, &message, &images],
+                        )
+                    })
+                    .and_then(|_| {
+                        self.connection.execute(
+                            "UPDATE events SET body = json_set(
+                                 body, '$.text', ?3, '$.images', json(?4))
+                             WHERE conversation = ?1
+                             AND json_extract(body, '$.type') = 'message.user'
+                             AND json_extract(body, '$.message') = ?2",
+                            [conversation, &message, &text, &images],
+                        )
+                    })
+                    .map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remembers how a message was put to an older host, before it goes there.
+    pub fn rewrite(&self, client: &str, id: &str, rewritten: &Rewritten) -> Result<(), Failure> {
+        self.durably(|| {
+            self.connection
+                .execute(
+                    "INSERT INTO rewritten (client, id, fingerprint, sent, text, images)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        client,
+                        id,
+                        rewritten.fingerprint,
+                        rewritten.sent,
+                        rewritten.text,
+                        encode(&rewritten.images)?
+                    ],
+                )
+                .map(|_| ())
+                .map_err(failed)
+        })
+    }
+
+    pub fn rewritten(&self, client: &str, id: &str) -> Result<Option<Rewritten>, Failure> {
+        let found = self
+            .connection
+            .query_row(
+                "SELECT fingerprint, sent, text, images FROM rewritten
+                 WHERE client = ?1 AND id = ?2",
+                [client, id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(failed)?;
+        found
+            .map(|(fingerprint, sent, text, images)| {
+                Ok(Rewritten {
+                    fingerprint,
+                    sent,
+                    text,
+                    images: decode(&images)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Roughly how many bytes a conversation takes.
+    pub fn size(&self, conversation: &str) -> Result<u64, Failure> {
+        self.connection
+            .query_row(
+                "SELECT
+                 (SELECT COALESCE(SUM(LENGTH(body)), 0) FROM events WHERE conversation = ?1) +
+                 (SELECT COALESCE(SUM(COALESCE(LENGTH(input), 0) + COALESCE(LENGTH(output), 0)
+                     + COALESCE(LENGTH(text), 0)), 0) FROM details WHERE conversation = ?1)",
+                [conversation],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(i64::unsigned_abs)
+            .map_err(failed)
+    }
+
+    /// Drops the events after `head`.
+    pub fn cut(&self, conversation: &str, head: u64) -> Result<(), Failure> {
+        self.connection
+            .execute(
+                "DELETE FROM events WHERE conversation = ?1 AND seq > ?2",
+                params![conversation, i64::try_from(head).unwrap_or(i64::MAX)],
+            )
+            .map(|_| ())
+            .map_err(failed)
     }
 
     pub fn save(&self, record: &Record) -> Result<(), Failure> {
+        self.atomically(|| {
+            self.write_record(record)?;
+            let Some(own) = self.host() else {
+                return Ok(());
+            };
+            match self.holder(&record.summary.id)? {
+                Some(holder) if holder == own => Ok(()),
+                None => self.hold(&record.summary.id, own),
+                Some(_) => Err(Failure::internal("Another server has this conversation now.")),
+            }
+        })
+    }
+
+    fn write_record(&self, record: &Record) -> Result<(), Failure> {
         self.connection
             .execute(
                 "INSERT OR REPLACE INTO conversations
@@ -175,13 +906,23 @@ impl Store {
     }
 
     pub fn records(&self) -> Result<Vec<Record>, Failure> {
-        self.select("SELECT summary, session_id, environment, needs_setup, untitled, worktree FROM conversations", [])
+        self.select(
+            &format!(
+                "SELECT summary, session_id, environment, needs_setup, untitled, worktree
+                 FROM conversations WHERE 1{}",
+                self.held("id")
+            ),
+            [],
+        )
     }
 
     pub fn record(&self, id: &str) -> Result<Record, Failure> {
         self.select(
-            "SELECT summary, session_id, environment, needs_setup, untitled, worktree
-             FROM conversations WHERE id = ?1",
+            &format!(
+                "SELECT summary, session_id, environment, needs_setup, untitled, worktree
+                 FROM conversations WHERE id = ?1{}",
+                self.held("id")
+            ),
             [id],
         )?
         .pop()
@@ -246,24 +987,37 @@ impl Store {
     }
 
     pub fn begin(&self) -> Result<(), Failure> {
-        self.connection
-            .execute_batch("SAVEPOINT work")
-            .map_err(failed)
+        // Writing from the start, because two hosts share the log: one that first reads and then
+        // writes is refused when the other wrote in between.
+        let sql = match self.depth.get() {
+            0 => "BEGIN IMMEDIATE",
+            _ => "SAVEPOINT work",
+        };
+        self.connection.execute_batch(sql).map_err(failed)?;
+        self.depth.set(self.depth.get() + 1);
+        Ok(())
     }
 
     pub fn commit(&self) -> Result<(), Failure> {
-        self.connection
-            .execute_batch("RELEASE work")
-            .map_err(failed)
+        let sql = match self.depth.get() {
+            1 => "COMMIT",
+            _ => "RELEASE work",
+        };
+        self.connection.execute_batch(sql).map_err(failed)?;
+        self.depth.set(self.depth.get().saturating_sub(1));
+        Ok(())
     }
 
     pub fn rollback(&self) {
+        let depth = self.depth.get();
+        self.depth.set(depth.saturating_sub(1));
         // SQLite ends the transaction itself after some errors, which leaves nothing to undo.
         if !self.connection.is_autocommit() {
-            if let Err(error) = self
-                .connection
-                .execute_batch("ROLLBACK TO work; RELEASE work")
-            {
+            let sql = match depth {
+                0 | 1 => "ROLLBACK",
+                _ => "ROLLBACK TO work; RELEASE work",
+            };
+            if let Err(error) = self.connection.execute_batch(sql) {
                 log_error!("Could not undo a conversation log change: {error}");
             }
         }
@@ -285,8 +1039,11 @@ impl Store {
     pub fn busy(&self) -> Result<bool, Failure> {
         self.connection
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM open_work)
-                     OR EXISTS (SELECT 1 FROM messages WHERE delivery IN (?1, ?2, ?3))",
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM open_work WHERE 1{held})
+                     OR EXISTS (SELECT 1 FROM messages WHERE delivery IN (?1, ?2, ?3){held})",
+                    held = self.held("conversation")
+                ),
                 [
                     encode(&Delivery::Queued)?,
                     encode(&Delivery::Sending)?,
@@ -327,6 +1084,13 @@ impl Store {
                 ErrorCode::TooLarge,
                 "That is too large to keep.",
             ));
+        }
+        if self.host().is_some()
+            && self
+                .holder(conversation)?
+                .is_some_and(|holder| Some(holder) != self.host())
+        {
+            return Err(Failure::internal("Another server has this conversation now."));
         }
         let seq = self.head(conversation)? + 1;
         self.connection
@@ -493,6 +1257,10 @@ impl Store {
     }
 
     pub fn resume(&self, conversation: &str) -> Result<Resume, Failure> {
+        // A release that never resumed an agent has no such table.
+        if !self.has_table("resumes")? {
+            return Ok(Resume::default());
+        }
         self.connection
             .query_row(
                 "SELECT attempts, due_ms, lost, stopped, failed FROM resumes WHERE conversation = ?1",
@@ -543,10 +1311,11 @@ impl Store {
     pub fn waiting_to_send(&self) -> Result<Vec<String>, Failure> {
         let mut statement = self
             .connection
-            .prepare_cached(
-                "SELECT conversation FROM resumes WHERE due_ms IS NOT NULL
-                 UNION SELECT conversation FROM messages WHERE delivery = ?1",
-            )
+            .prepare_cached(&format!(
+                "SELECT conversation FROM resumes WHERE due_ms IS NOT NULL{held}
+                 UNION SELECT conversation FROM messages WHERE delivery = ?1{held}",
+                held = self.held("conversation")
+            ))
             .map_err(failed)?;
         let rows = statement
             .query_map([encode(&Delivery::Queued)?], |row| row.get(0))
@@ -642,17 +1411,28 @@ impl Store {
     /// The result already given for this request, or `None` if it is new. An id used before for
     /// something else is refused.
     pub fn replay(&self, request: &Request) -> Result<Option<Value>, Failure> {
+        // An older host that it was passed on to knew the client by another id.
+        let forwarded = forwarded_client(&request.client);
         let found: Option<(String, String)> = self
             .connection
             .query_row(
-                "SELECT fingerprint, result FROM accepted_requests WHERE client = ?1 AND id = ?2",
-                [&request.client, &request.id],
+                "SELECT fingerprint, result FROM accepted_requests
+                 WHERE client IN (?1, ?3) AND id = ?2",
+                [&request.client, &request.id, &forwarded],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(failed)?;
         match found {
             Some((fingerprint, result)) if fingerprint == request.fingerprint => {
+                decode(&result).map(Some)
+            }
+            // What the older host accepted was the message with its images as text.
+            Some((_, result))
+                if self
+                    .rewritten(&request.client, &request.id)?
+                    .is_some_and(|sent| sent.fingerprint == request.fingerprint) =>
+            {
                 decode(&result).map(Some)
             }
             Some(_) => Err(Failure::invalid(
@@ -749,11 +1529,99 @@ impl Store {
             .map_err(failed)
     }
 
+    /// Records that a host from before the second log is about to be asked for a new conversation.
+    /// Whatever becomes of the answer, that host may have made it.
+    pub fn pass_create(&self, request: &Request) -> Result<(), Failure> {
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO passed_creates (client, id) VALUES (?1, ?2)",
+                [&request.client, &request.id],
+            )
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    pub fn has_passed_create(&self, request: &Request) -> Result<bool, Failure> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM passed_creates WHERE client = ?1 AND id = ?2)",
+                [&request.client, &request.id],
+                |row| row.get(0),
+            )
+            .map_err(failed)
+    }
+
+    /// Records that an agent may be running for a conversation from now on, and as which process
+    /// once that is known. It stays until the agent is known to have gone, whoever started it.
+    pub fn expect_agent(&self, conversation: &str, process: Option<Started>) -> Result<(), Failure> {
+        let (pid, at) = match process {
+            Some(process) => (
+                Some(process.pid),
+                Some(i64::try_from(process.at).unwrap_or(i64::MAX)),
+            ),
+            None => (None, None),
+        };
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO agents (conversation, process, started)
+                 VALUES (?1, ?2, ?3)",
+                params![conversation, pid, at],
+            )
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    pub fn forget_agent(&self, conversation: &str) -> Result<(), Failure> {
+        self.connection
+            .execute("DELETE FROM agents WHERE conversation = ?1", [conversation])
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    /// Nothing if no agent can be running for a conversation, and otherwise what is known of it.
+    pub fn expected_agent(&self, conversation: &str) -> Result<Option<Option<Started>>, Failure> {
+        self.connection
+            .query_row(
+                "SELECT process, started FROM agents WHERE conversation = ?1",
+                [conversation],
+                |row| {
+                    let (pid, at): (Option<libc::pid_t>, Option<i64>) = (row.get(0)?, row.get(1)?);
+                    Ok(pid.zip(at).map(|(pid, at)| Started {
+                        pid,
+                        at: at.unsigned_abs(),
+                    }))
+                },
+            )
+            .optional()
+            .map_err(failed)
+    }
+
+    /// The conversations this host has to see to for which an agent may be running: its own and,
+    /// with no other host about, the ones whose creation was cut off.
+    pub fn agents_expected(&self, alone: bool) -> Result<Vec<String>, Failure> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT conversation FROM agents WHERE
+                 (conversation IN (SELECT id FROM conversations){})
+                 OR (?1 AND conversation NOT IN (SELECT id FROM conversations))",
+                self.held("conversation")
+            ))
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([alone], |row| row.get(0))
+            .map_err(failed)?;
+        rows.map(|row| row.map_err(failed)).collect()
+    }
+
     /// Every conversation's summary, without what else is kept about it.
     pub fn summaries(&self) -> Result<Vec<Summary>, Failure> {
         let mut statement = self
             .connection
-            .prepare_cached("SELECT summary FROM conversations")
+            .prepare_cached(&format!(
+                "SELECT summary FROM conversations WHERE 1{}",
+                self.held("id")
+            ))
             .map_err(failed)?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
@@ -761,6 +1629,29 @@ impl Store {
         rows.map(|row| decode_summary(&row.map_err(failed)?))
             .collect()
     }
+}
+
+/// The client id an older host is given for a client it did not meet itself. A release from before
+/// the second log takes only 32 hexadecimal digits.
+pub fn forwarded_client(client: &str) -> String {
+    if client.len() == 32 && client.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return client.to_owned();
+    }
+    hex::encode(&sha2::Sha256::digest(client.as_bytes())[..16])
+}
+
+/// How SQLite is told to open a file for reading only, whatever its path holds.
+fn read_only_address(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut address = String::from("file:");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            address.push(char::from(byte));
+        } else {
+            address.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    address + "?mode=ro"
 }
 
 /// One stored before the starting folder was kept is taken to have started in its base folder.
@@ -783,6 +1674,37 @@ pub struct Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_log_is_named_and_one_that_cannot_be_checked_is_not_left_out() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(logs(directory.path()).unwrap().is_empty());
+        Store::open_log(directory.path(), Log::First).unwrap();
+        let first = directory.path().join(LOG);
+        assert_eq!(logs(directory.path()).unwrap(), [first.clone()]);
+        let second = directory.path().join(MOVED_LOG);
+        std::fs::write(&second, b"").unwrap();
+        assert_eq!(logs(directory.path()).unwrap(), [first.clone(), second]);
+        assert!(logs(&first).is_err());
+    }
+
+    #[test]
+    fn a_durable_change_reaches_the_drive_and_the_next_ones_are_as_fast_as_before() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mode = || {
+            ["synchronous", "fullfsync", "checkpoint_fullfsync"].map(|name| {
+                let value = store.connection.pragma_query_value(None, name, |row| row.get(0));
+                value.unwrap_or(-1_i64)
+            })
+        };
+        assert_eq!(mode(), [1, 0, 1]);
+        assert_eq!(store.durably(|| Ok(mode())), Ok([2, 1, 1]));
+        assert_eq!(mode(), [1, 0, 1]);
+        let refused = store.durably(|| Err::<(), _>(Failure::invalid("no")));
+        assert!(refused.is_err());
+        assert_eq!(mode(), [1, 0, 1]);
+    }
 
     #[test]
     fn refuses_large_events_and_cuts_large_detail() {

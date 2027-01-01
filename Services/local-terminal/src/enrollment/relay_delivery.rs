@@ -83,12 +83,46 @@ pub(super) fn deliver(
 }
 
 pub(super) fn client() -> ClientBuilder {
-    Client::builder()
+    let builder = Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10));
+    #[cfg(not(feature = "production"))]
+    let builder = local_relay(builder);
+    builder
+}
+
+/// Lets tests reach a Worker on this machine under the relay's real name, so that signed origins
+/// are unchanged. Release builds have no way to redirect the relay.
+#[cfg(not(feature = "production"))]
+fn local_relay(builder: ClientBuilder) -> ClientBuilder {
+    struct Fixed(std::net::SocketAddr);
+    impl reqwest::dns::Resolve for Fixed {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let address = self.0;
+            Box::pin(std::future::ready(Ok(
+                Box::new(std::iter::once(address)) as reqwest::dns::Addrs
+            )))
+        }
+    }
+    let (Ok(address), Ok(authority)) = (
+        std::env::var("MYTERM_TEST_RELAY_ADDRESS"),
+        std::env::var("MYTERM_TEST_RELAY_CA"),
+    ) else {
+        return builder;
+    };
+    let certificate = std::fs::read(authority)
+        .ok()
+        .and_then(|pem| reqwest::Certificate::from_pem(&pem).ok());
+    match (certificate, address.parse()) {
+        (Some(certificate), Ok(address)) => builder
+            .add_root_certificate(certificate)
+            .dns_resolver(std::sync::Arc::new(Fixed(address))),
+        // A half-configured test must not fall through to the real relay.
+        _ => builder.dns_resolver(std::sync::Arc::new(Fixed(([127, 0, 0, 1], 1).into()))),
+    }
 }
 
 fn deliver_with(

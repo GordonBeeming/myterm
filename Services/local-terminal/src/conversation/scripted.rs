@@ -3,6 +3,9 @@
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -70,11 +73,14 @@ impl AgentFactory for ScriptedFactory {
     fn start(&self, options: StartOptions, events: AgentSink) -> Result<Box<dyn Agent>, Failure> {
         let (commands, inbox) = mpsc::channel();
         let resumed = options.session_id.is_some();
+        let folder = std::env::temp_dir();
         let session_id = options
             .session_id
             .unwrap_or_else(|| format!("scripted-{}", super::util::uuid()));
+        let held = folder.join(format!("myterm-{session_id}.attachments"));
         events(AgentEvent::Session { session_id });
         let turn = Turn {
+            held,
             inbox,
             events,
             timing: self.timing,
@@ -89,9 +95,26 @@ impl AgentFactory for ScriptedFactory {
     }
 }
 
+/// The name a message gives an attachment, and where it is.
+type Attachment = (String, String);
+
+/// Images come beside the text. Any other file is named in it, on a line of its own.
+fn attachments(input: Input) -> Vec<Attachment> {
+    let images = input
+        .images
+        .iter()
+        .map(|image| (image.name.clone(), image.path.clone()));
+    let files = input.text.lines().filter_map(|line| {
+        let (name, path) = line.strip_prefix('[')?.split_once("] is /")?;
+        name.starts_with("File ")
+            .then(|| (name.to_owned(), format!("/{path}")))
+    });
+    images.chain(files).collect()
+}
+
 enum Command {
-    Send(String),
-    Steer(String, String),
+    Send(String, Vec<Attachment>),
+    Steer(String, String, Vec<Attachment>),
     Answer(String),
     Interrupt,
 }
@@ -114,11 +137,12 @@ impl Agent for Scripted {
     }
 
     fn send(&mut self, input: Input) -> Result<(), Failure> {
-        self.command(Command::Send(input.text.to_owned()))
+        self.command(Command::Send(input.text.to_owned(), attachments(input)))
     }
 
     fn steer(&mut self, key: &str, input: Input) -> Result<Steer, Failure> {
-        self.command(Command::Steer(key.to_owned(), input.text.to_owned()))?;
+        let text = input.text.to_owned();
+        self.command(Command::Steer(key.to_owned(), text, attachments(input)))?;
         Ok(Steer::Taken)
     }
 
@@ -159,6 +183,9 @@ struct Turn {
     events: AgentSink,
     timing: Timing,
     resumed: bool,
+    /// Where this session's attachments are listed. A real agent remembers them in its own
+    /// transcript, which a restart does not lose.
+    held: std::path::PathBuf,
     /// What was steered into the turn, which its answer repeats.
     steered: RefCell<Vec<String>>,
 }
@@ -167,9 +194,13 @@ impl Turn {
     fn run(self) {
         while let Ok(command) = self.inbox.recv() {
             let text = match command {
-                Command::Send(text) => text,
+                Command::Send(text, attached) => {
+                    self.remember(&attached);
+                    text
+                }
                 // Too late for the turn it was meant for.
-                Command::Steer(key, text) => {
+                Command::Steer(key, text, attached) => {
+                    self.remember(&attached);
                     (self.events)(AgentEvent::TurnStarted);
                     (self.events)(AgentEvent::Steered { key });
                     text
@@ -227,8 +258,9 @@ impl Turn {
                 Ok(Command::Interrupt) => return Err(Stop::Interrupted),
                 Ok(Command::Answer(answer)) => return Ok(Some(answer)),
                 // The host sends the next message only once the turn has ended.
-                Ok(Command::Send(_)) => {}
-                Ok(Command::Steer(key, text)) => {
+                Ok(Command::Send(..)) => {}
+                Ok(Command::Steer(key, text, attached)) => {
+                    self.remember(&attached);
                     self.steered.borrow_mut().push(text);
                     (self.events)(AgentEvent::Steered { key });
                 }
@@ -236,6 +268,40 @@ impl Turn {
                 Err(RecvTimeoutError::Disconnected) => return Err(Stop::Closed),
             }
         }
+    }
+
+    fn remember(&self, attached: &[Attachment]) {
+        if attached.is_empty() {
+            return;
+        }
+        let written = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&self.held)
+            .and_then(|mut held| {
+                attached
+                    .iter()
+                    .try_for_each(|(name, path)| writeln!(held, "{name}\t{path}"))
+            });
+        if let Err(error) = written {
+            (self.events)(AgentEvent::Error {
+                message: format!("The attachments could not be noted: {error}"),
+                code: None,
+            });
+        }
+    }
+
+    /// A line for every attachment of the conversation so far, saying whether it can be read.
+    fn readings(&self) -> String {
+        let held = std::fs::read_to_string(&self.held).unwrap_or_default();
+        held.lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(name, path)| match std::fs::read(path) {
+                Ok(bytes) => format!("\nread {name} {}", bytes.len()),
+                Err(_) => format!("\ncannot read {name}"),
+            })
+            .collect()
     }
 
     fn step(&self) -> Result<(), Stop> {
@@ -403,9 +469,11 @@ impl Turn {
             .iter()
             .map(|text| format!(", then {text}"))
             .collect::<String>();
+        let readings = self.readings();
         let pieces = pieces
             .into_iter()
             .chain((!steered.is_empty()).then_some(steered))
+            .chain((!readings.is_empty()).then_some(readings))
             .collect::<Vec<_>>();
         for piece in &pieces {
             self.step()?;

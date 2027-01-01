@@ -208,7 +208,8 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     /// in practice. The notice is for a gap long enough that the person may have noticed it.
     var reconnectNoticeGrace: Duration = RustReconnectGap.defaultGrace
     private var rustReconnectGap = RustReconnectGap()
-    private static let uncertainRustInputMessage = "Some input may not have reached this terminal before it disconnected. Check the shell before sending it again."
+    /// The shell the doubtful input was typed into.
+    private var rustUncertainShellPID: pid_t?
     private struct RustGeometry: Equatable {
         let columns: Int
         let rows: Int
@@ -1086,7 +1087,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
                 let gapWasNoticeable = rustReconnectGap.reattached(grace: reconnectNoticeGrace)
                 if rustInputDeliveryUncertain {
                     rustInputDeliveryUncertain = false
-                    if gapWasNoticeable { onEvent?(.runtimeNotice(Self.uncertainRustInputMessage)) }
+                    if UncertainInput.isWorthSaying(shellChanged: rustUncertainShellPID != attached.state.shellPID,
+                                                    gapWasNoticeable: gapWasNoticeable) {
+                        onEvent?(.runtimeNotice(UncertainInput.message))
+                    }
                 }
                 if let token = deferredRustStartupToken {
                     deferredRustStartupToken = nil
@@ -1538,7 +1542,10 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
         }
         // The screen and Companion bridge remain on the same run. A write that lost
         // its connection is never moved to the replacement stream.
-        if rustConnection?.disconnectWithUnacknowledgedInput() == true { rustInputDeliveryUncertain = true }
+        if rustConnection?.disconnectWithUnacknowledgedInput() == true {
+            if !rustInputDeliveryUncertain { rustUncertainShellPID = rustShellPID }
+            rustInputDeliveryUncertain = true
+        }
         // The pane's own notice waits out a quick restart, so it is told once, as the outage
         // starts, and decides for itself whether the pane stays away long enough to show it.
         if rustReconnectGap.dropped() {
@@ -1658,8 +1665,12 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
 
     private func rustAttachmentFailed(_ error: Error) {
         // The same gap rule applies as on a reattach: a blip is not worth a warning, an outage is.
-        let uncertainInput = rustInputDeliveryUncertain
-            && rustReconnectGap.isNoticeable(grace: reconnectNoticeGrace, whenNeverDropped: true)
+        // A session the server no longer has took its shell with it, however quickly that was found.
+        let shellGone: Bool
+        if case LocalRustTerminalError.missingSession = error { shellGone = true } else { shellGone = false }
+        let uncertainInput = rustInputDeliveryUncertain && UncertainInput.isWorthSaying(
+            shellChanged: shellGone,
+            gapWasNoticeable: rustReconnectGap.isNoticeable(grace: reconnectNoticeGrace, whenNeverDropped: true))
         closeRustAttachment()
         var waiting = false
         switch error {
@@ -1676,7 +1687,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
             }
         }
         let description = waiting ? LocalRustTerminalError.serverWaitingMessage : error.localizedDescription
-        let message = uncertainInput ? description + " " + Self.uncertainRustInputMessage : description
+        let message = uncertainInput ? description + " " + UncertainInput.message : description
         if waiting {
             // The pane is not ended: reporting a failure would leave a banner that only a dismissal
             // clears and tell Companion the session is over. An interruption clears on attach.
@@ -1981,11 +1992,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     }
 
     public func showFind() {
-        // SwiftTerm only exposes its find bar through the AppKit text-finder action, which reads
-        // the action out of the sender's tag, so a detached menu item is the way to drive it.
-        let action = NSMenuItem()
-        action.tag = NSTextFinder.Action.showFindInterface.rawValue
-        terminal.performTextFinderAction(action)
+        terminal.showFindBar()
     }
 
     public func revealMatch(_ text: String, occurrenceFromEnd: Int) {
@@ -2078,16 +2085,7 @@ public final class SwiftTermTerminalSession: NSObject, TerminalProcessSession, T
     public func insertLocalText(_ text: String) throws {
         guard isRunning else { throw TerminalRemoteSessionError.notRunning }
         guard terminal.acceptsUserInput else { throw TerminalRemoteSessionError.unavailable }
-        guard !text.isEmpty, text.utf8.count <= 64 * 1_024,
-              !text.unicodeScalars.contains(where: { ($0.value < 32 && $0 != "\n" && $0 != "\t") || $0.value == 127 }) else {
-            throw TerminalRemoteSessionError.invalidInput
-        }
-        guard terminal.getTerminal().bracketedPasteMode || !text.contains("\n") else {
-            throw TerminalSessionFailure(message: "This terminal has not enabled bracketed paste. Multiline text cannot be inserted safely. Wait for a compatible prompt or insert one line at a time.")
-        }
-        let paste = terminal.getTerminal().bracketedPasteMode
-            ? "\u{1b}[200~" + text + "\u{1b}[201~" : text
-        try sendProcessInput(Data(paste.utf8))
+        try sendProcessInput(try terminal.pasteBytes(for: text))
     }
 
     private func sendProcessInput(_ bytes: Data) throws {
@@ -2566,6 +2564,12 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
     var onKeyWithoutControl: ((NSEvent) -> Bool)?
     /// Take control automatically: asked first about each key release. Returns true when it held it.
     var onKeyUpWithoutControl: ((NSEvent) -> Bool)?
+    /// Set when the shell is on another server: links are its own, so local files say nothing.
+    var onRemoteLink: ((String) -> Bool)?
+    /// Returns true when it took the clipboard's image instead of the terminal.
+    var onPasteImage: (() -> Bool)?
+    var onMovedToWindow: (() -> Void)?
+    var onLeftWindow: (() -> Void)?
     var currentWorkingDirectory: URL?
     private let contentChangeCoalescer = TerminalContentChangeCoalescer()
     // AppKit owns local monitor tokens and requires the opaque value again for removal.
@@ -2770,7 +2774,12 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { onPersistentImageGeometryChanged?() }
+        if window != nil {
+            onPersistentImageGeometryChanged?()
+            onMovedToWindow?()
+        } else {
+            onLeftWindow?()
+        }
         applyGPURendering()
         guard window != nil, shouldFocusWhenAttachedToWindow else { return }
         focusWhenPossible()
@@ -3067,6 +3076,7 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
             return nil
         }
         let shouldInspectPasteboard = input.keyCode == 9 && input.modifiers.meaningful == [.command]
+        if shouldInspectPasteboard, acceptsUserInput, onPasteImage?() == true { return nil }
         guard let sequence = TerminalInputTranslator.sequence(
             for: input,
             kittyKeyboardEnabled: kittyKeyboardEnabled,
@@ -3161,6 +3171,12 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
 
     override func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
         guard !isSelectingTextForCurrentGesture else { return }
+        if let onRemoteLink {
+            if !onRemoteLink(link), let url = TerminalLinkRouter.externalURL(from: link) {
+                super.requestOpenLink(source: source, link: url.absoluteString, params: params)
+            }
+            return
+        }
         guard let url = TerminalLinkRouter.url(
             from: link,
             clickedRowText: pendingLinkClickRowText,
@@ -3172,6 +3188,32 @@ final class MyTermLocalProcessTerminalView: LocalProcessTerminalView {
             return
         }
         onOpenWebURL?(url)
+    }
+
+    override func paste(_ sender: Any) {
+        if acceptsUserInput, onPasteImage?() == true { return }
+        super.paste(sender)
+    }
+
+    func showFindBar() {
+        // SwiftTerm only exposes its find bar through the AppKit text-finder action, which reads
+        // the action out of the sender's tag, so a detached menu item is the way to drive it.
+        let action = NSMenuItem()
+        action.tag = NSTextFinder.Action.showFindInterface.rawValue
+        performTextFinderAction(action)
+    }
+
+    /// The bytes that put text at the prompt without running it.
+    func pasteBytes(for text: String) throws -> Data {
+        guard !text.isEmpty, text.utf8.count <= 64 * 1_024,
+              !text.unicodeScalars.contains(where: { ($0.value < 32 && $0 != "\n" && $0 != "\t") || $0.value == 127 }) else {
+            throw TerminalRemoteSessionError.invalidInput
+        }
+        let bracketed = getTerminal().bracketedPasteMode
+        guard bracketed || !text.contains("\n") else {
+            throw TerminalSessionFailure(message: "This terminal has not enabled bracketed paste. Multiline text cannot be inserted safely. Wait for a compatible prompt or insert one line at a time.")
+        }
+        return Data((bracketed ? "\u{1b}[200~" + text + "\u{1b}[201~" : text).utf8)
     }
 
     private func terminalRowText(at event: NSEvent) -> String? {
@@ -3268,6 +3310,23 @@ private final class RemoteControlBannerView: NSVisualEffectView {
 }
 
 enum TerminalPasteboard {
+    /// The image on the clipboard in a form a server accepts.
+    static func imageData(in pasteboard: NSPasteboard) throws -> Data {
+        if let png = pasteboard.data(forType: .png) { return png }
+        if let tiff = pasteboard.data(forType: .tiff) {
+            guard let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
+                throw TerminalRemoteSessionError.invalidInput
+            }
+            return png
+        }
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? []
+        guard let url = urls.first(where: { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }) else {
+            throw TerminalRemoteSessionError.invalidInput
+        }
+        return try Data(contentsOf: url)
+    }
+
     static func containsImage(in pasteboard: NSPasteboard) -> Bool {
         if pasteboard.availableType(from: [.png, .tiff]) != nil {
             return true
@@ -3405,6 +3464,17 @@ struct DeferredResume: Equatable {
     }
 }
 
+
+/// Input sent just before a connection dropped may never have reached the shell. It is never sent
+/// again by itself: the person is told, and decides.
+enum UncertainInput {
+    static let message = "Some input may not have reached this terminal before it disconnected. Check the shell before sending it again."
+
+    /// A different shell means the input is certainly not in it, however quickly the pane came back.
+    static func isWorthSaying(shellChanged: Bool, gapWasNoticeable: Bool) -> Bool {
+        shellChanged || gapWasNoticeable
+    }
+}
 
 /// When an attachment dropped, so a reattach can tell a blip from an outage.
 struct RustReconnectGap {

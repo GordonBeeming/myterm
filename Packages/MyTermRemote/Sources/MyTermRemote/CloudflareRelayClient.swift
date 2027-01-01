@@ -114,6 +114,16 @@ public struct CloudflareRelayClient: Sendable {
         private enum CodingKeys: String, CodingKey { case accountId, expiresAt, session }
 
         func isBound(to relay: RelayEndpoint) -> Bool { origin == relay }
+
+        /// Lets this machine's own server join under this sign-in. It holds the bearer, so it goes
+        /// only to that server, over its stdin.
+        public func serverHandover() throws -> Data {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            var line = try encoder.encode(["accountId": accountId.uuidString.lowercased(), "session": session])
+            line.append(0x0A)
+            return line
+        }
     }
 
     public struct ConnectTicket: Decodable, Sendable {

@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import MyTermCore
 import MyTermPlatform
+import MyTermRemote
 import MyTermUI
 import Observation
 import OSLog
@@ -70,7 +71,7 @@ final class AppModel {
         nil
         #endif
     }
-    private let terminalContinuityDirectory: URL
+    let terminalContinuityDirectory: URL
     private let startsTerminalProcesses: Bool
     let browserDataProfileResolver: BrowserDataProfileResolver
     private let browserSessionFactory: any BrowserSessionFactory
@@ -270,7 +271,6 @@ final class AppModel {
     var newFolderDraft = ""
     var settingsScope = TerminalSettingsScope.global
     private(set) var stateVersion = 0
-    @ObservationIgnored var companionConversationTabs: [CompanionConversationTab] = []
     @ObservationIgnored var updateWindow: NSWindow?
     @ObservationIgnored var updateRestartTask: Task<Void, Never>?
     var waitsToRestartAfterUpdate = false
@@ -291,6 +291,19 @@ final class AppModel {
         return manager
     }()
     let updates: UpdateController
+    /// Nil when this build's terminals do not run in a server with a startup job.
+    var serverLoginStart: ServerLoginStartSetting?
+    /// This Mac's server on the account. Nil where there is no server binary to run.
+    var serverAccount: ServerAccountController?
+    /// Keeps the workspaces here and the account's copy the same, once this Mac has joined.
+    @ObservationIgnored var accountWorkspaces: AccountWorkspaceSync?
+    /// The panes showing sessions of the account's other servers.
+    let remotePanes = RemotePanes()
+    @ObservationIgnored let remoteBrowsers = RemoteBrowserSessions()
+    @ObservationIgnored var accountRemovals: AccountDeletionLog?
+    /// The account and server the sync was started for, so a reconnect does not start a second.
+    @ObservationIgnored var accountWorkspacesKey: String?
+    @ObservationIgnored var accountConnectionWatch: Task<Void, Never>?
     @ObservationIgnored lazy var companionHost = makeCompanionHost(
         self,
         channel,
@@ -338,7 +351,6 @@ final class AppModel {
             path: "conversation-images", directoryHint: .isDirectory))
         conversationImageFiles = imageFiles
         DispatchQueue.global(qos: .utility).async {
-            imageFiles.prune()
             PersistentTerminalRuntime.pruneUnusedHelperCopies(directory: continuityDirectory)
         }
         let loadedStore = try WorkspaceStore(persistenceURL: persistenceURL)
@@ -347,6 +359,8 @@ final class AppModel {
             server: conversationServer,
             memory: ConversationMemoryStore(url: continuityDirectory.appending(
                 path: "conversation-picks.json", directoryHint: .notDirectory)))
+        remoteConversations = RemoteConversations(directory: continuityDirectory.appending(
+            path: "server-conversations", directoryHint: .isDirectory))
         let focusURL = continuityDirectory.appending(path: "workspace-terminal-focus.json", directoryHint: .notDirectory)
         terminalStatusFocusURL = focusURL
         if FileManager.default.fileExists(atPath: focusURL.path) {
@@ -457,6 +471,9 @@ final class AppModel {
 
     let conversationImageFiles: ConversationImageFiles
     let conversations: ConversationCoordinator
+    /// The conversations of the account's other servers.
+    let remoteConversations: RemoteConversations
+    let serverFolderPicks = ServerFolderPicks()
     @ObservationIgnored weak var observedConversationSession: ConversationSession?
     @ObservationIgnored var conversationStartup: Task<Void, Never>?
 
@@ -644,8 +661,15 @@ final class AppModel {
         return directory
     }
 
-    func createWorkspace(in folderID: WorkspaceFolderID? = nil) {
+    func createWorkspace(in folderID: WorkspaceFolderID? = nil, on target: ServerTarget = .focused) {
         cancelPaneTabDrag()
+        if let serverID = resolveServer(target) {
+            perform {
+                let settings = try store.resolvedSettings(for: store.selectedWorkspaceID)
+                open(settings.newWorkspaceContent, onOtherServer: serverID, at: .workspace(folderID))
+            }
+            return
+        }
         perform {
             let inheritedActiveDirectory = activeTerminalDirectory(in: selectedWorkspace)
             let targetFolderID = folderID ?? selectedWorkspace.folderID
@@ -756,7 +780,7 @@ final class AppModel {
 
     /// Leaving full screen brings the other panes back on screen, which is as much reaching their
     /// selected tabs as clicking them. Safe to call when nothing is full screen.
-    private func exitPaneFullScreen() {
+    func exitPaneFullScreen() {
         guard maximizedTabGroupID != nil else { return }
         maximizedTabGroupID = nil
         markVisibleTabsAsRead()
@@ -887,6 +911,7 @@ final class AppModel {
             case .available(let release): presentUpdateAvailable(release)
             case .upToDate(let version):
                 if updates.canRetryServerUpdate { presentUpdateDialog() }
+                else if await hasSessionsOnAnEarlierVersion() { presentUpdateDialog() }
                 else { presentUpToDate(version) }
             case .failed(let reason): errorDescription = reason
             case .idle, .checking: break
@@ -1123,8 +1148,6 @@ final class AppModel {
             guard fenced, terminalSessions[sessionID] === process,
                   let saved = tab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID)?.terminalSession,
                   saved.id == sessionID else { return true }
-            companionHost.sessionEnded(sessionID: sessionID, workspaceID: workspaceID, groupID: groupID,
-                                       tabID: tabID, message: "The terminal is restarting after a server update.")
             terminalSnapshotTasks.removeValue(forKey: sessionID)?.cancel()
             terminalSessions.removeValue(forKey: sessionID)
             process.onEvent = nil
@@ -1149,7 +1172,7 @@ final class AppModel {
         updates.installedChannel == .beta && companionHost.isLinkedToBetaRelay
     }
 
-    static let productionRelayBeforeStableMessage = "In Companion settings, choose Production and sign in or create an account there. Pair your devices again, then switch to Stable."
+    static let productionRelayBeforeStableMessage = "In Companion settings, choose Production and sign in or create an account there. Sign in again on your phone and other Macs, then switch to Stable."
 
     /// Select the release feed and surface any failure to retire the previously staged update.
     func changeUpdateChannel(_ channel: UpdateCheck.Channel) {
@@ -1220,7 +1243,7 @@ final class AppModel {
 
     private func presentUpdateDialog(release: AppRelease? = nil) {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 568, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 568, height: 600),
             styleMask: [.titled, .resizable], backing: .buffered, defer: false
         )
         window.title = "Update myterm"
@@ -1380,7 +1403,12 @@ final class AppModel {
         selectWorkspace(target.id)
     }
 
-    func createTerminalTab() {
+    func createTerminalTab(on target: ServerTarget = .focused) {
+        if let serverID = resolveServer(target) {
+            open(.terminal, onOtherServer: serverID,
+                 at: .tab(store.selectedWorkspaceID, selectedWorkspace.focusedTabGroupID))
+            return
+        }
         perform {
             let workspaceID = store.selectedWorkspaceID
             let workingDirectory = try newSessionWorkingDirectory(for: workspaceID)
@@ -1421,7 +1449,8 @@ final class AppModel {
         in workspaceID: WorkspaceID? = nil,
         besideTabID: TabID? = nil,
         paneID: PaneID? = nil,
-        isAgentNamed: Bool = false
+        isAgentNamed: Bool = false,
+        copyOfServer: String? = nil
     ) {
         let hasExactOrigin = workspaceID.flatMap { workspaceID in
             store.workspaces.first(where: { $0.id == workspaceID })
@@ -1461,8 +1490,8 @@ final class AppModel {
             } else if openTextFile(
                 url,
                 in: workspaceID ?? store.selectedWorkspaceID,
-                tabID: hasExactOrigin ? besideTabID : nil,
-                paneID: hasExactOrigin ? paneID : nil,
+                tabID: copyOfServer.map(copyOrigin) ?? (hasExactOrigin ? besideTabID : nil),
+                paneID: copyOfServer != nil ? PaneID() : hasExactOrigin ? paneID : nil,
                 isAgentNamed: isAgentNamed
             ) {
                 return
@@ -1487,7 +1516,11 @@ final class AppModel {
             if hasExactOrigin, let workspaceID, let besideTabID, let paneID {
                 createBrowserPane(url: url, in: workspaceID, tabID: besideTabID, beside: paneID)
             } else if let workspaceID {
-                createBrowserTab(url: url, in: workspaceID)
+                if createBrowserTab(url: url, in: workspaceID),
+                   let serverID = besideTabID.flatMap({ remotePanes.copyOrigins[$0] }),
+                   let opened = store.workspaces.first(where: { $0.id == workspaceID })?.focusedTabGroup?.selectedTabID {
+                    remotePanes.markCopy(opened, of: serverID, showing: url)
+                }
             } else {
                 createBrowserTab(url: url)
             }
@@ -1503,6 +1536,12 @@ final class AppModel {
         default:
             errorDescription = "MyTerm cannot open \(url.absoluteString)."
         }
+    }
+
+    private func copyOrigin(of serverID: String) -> TabID {
+        let token = TabID()
+        remotePanes.copyOrigins[token] = serverID
+        return token
     }
 
     /// A link from a conversation pane. A page an agent asked for opens beside the conversation
@@ -1947,7 +1986,11 @@ final class AppModel {
         terminalSessions[session.id]?.focus()
     }
 
-    func createTerminalTab(in tabGroupID: TabGroupID) {
+    func createTerminalTab(in tabGroupID: TabGroupID, on target: ServerTarget = .focused) {
+        if let serverID = resolveServer(target, in: tabGroupID) {
+            open(.terminal, onOtherServer: serverID, at: .tab(store.selectedWorkspaceID, tabGroupID))
+            return
+        }
         perform {
             let workspaceID = store.selectedWorkspaceID
             try createTerminalTab(
@@ -1963,7 +2006,12 @@ final class AppModel {
     /// variant, and a companion asking for a browser tab without one.
     static let browserStartPage = URL(string: "https://www.google.com")
 
-    func createBrowserTab() {
+    func createBrowserTab(on target: ServerTarget = .focused) {
+        if let serverID = resolveServer(target) {
+            open(.browser, onOtherServer: serverID,
+                 at: .tab(store.selectedWorkspaceID, selectedWorkspace.focusedTabGroupID))
+            return
+        }
         guard let defaultURL = Self.browserStartPage else {
             errorDescription = AppModelError.defaultBrowserURLInvalid.localizedDescription
             return
@@ -1971,7 +2019,11 @@ final class AppModel {
         createBrowserTab(url: defaultURL)
     }
 
-    func createBrowserTab(in tabGroupID: TabGroupID) {
+    func createBrowserTab(in tabGroupID: TabGroupID, on target: ServerTarget = .focused) {
+        if let serverID = resolveServer(target, in: tabGroupID) {
+            open(.browser, onOtherServer: serverID, at: .tab(store.selectedWorkspaceID, tabGroupID))
+            return
+        }
         guard let defaultURL = Self.browserStartPage else {
             errorDescription = AppModelError.defaultBrowserURLInvalid.localizedDescription
             return
@@ -1992,7 +2044,8 @@ final class AppModel {
         tabGroupID: TabGroupID? = nil,
         sourceWorkingDirectory: URL? = nil,
         profile sourceProfile: BrowserDataProfile? = nil,
-        selectsNewTab: Bool = true
+        selectsNewTab: Bool = true,
+        serverID: String? = nil
     ) -> Bool {
         var created = false
         perform {
@@ -2007,11 +2060,11 @@ final class AppModel {
                 workspace: workspace,
                 sourceWorkingDirectory: sourceWorkingDirectory
             )
-            let tabID = try store.addBrowserTab(
+            let tabID = try store.addTab(
                 to: workspaceID,
                 tabGroupID: targetGroupID,
-                url: url,
-                profile: profile
+                content: .browser(BrowserSession(url: url, profile: profile)),
+                serverID: serverID
             )
             if !selectsNewTab, let previousTabID {
                 try store.selectTab(
@@ -2109,6 +2162,7 @@ final class AppModel {
                 .group(id: destinationGroupID)?
                 .tabs.first(where: {
                     $0.browserSession?.url == url && $0.browserSession?.profile == profile
+                        && $0.serverID == sourceTab.serverID
                 }) {
                 // A page that opens by itself must not take the place of what the pane is showing.
                 if takesFocus {
@@ -2120,12 +2174,13 @@ final class AppModel {
                     focusContent(of: existingTab)
                 }
             } else {
-                let browserTabID = try store.addBrowserTab(
+                // A page opened from a pane of another server is that server's.
+                let browserTabID = try store.addTab(
                     to: workspaceID,
                     tabGroupID: destinationGroupID,
-                    url: url,
-                    profile: profile,
-                    selectsCreatedTab: takesFocus || placeholderTabID != nil
+                    content: .browser(BrowserSession(url: url, profile: profile)),
+                    selectsCreatedTab: takesFocus || placeholderTabID != nil,
+                    serverID: sourceTab.serverID
                 )
                 guard let browserTab = tab(
                     workspaceID: workspaceID,
@@ -2234,41 +2289,37 @@ final class AppModel {
         let workspaceID = store.selectedWorkspaceID
         performClosing(tabs: [tab]) { [self] in
             try validateTabForClose(tab, workspaceID: workspaceID, groupID: group.id)
-            let terminalSession = tab.terminalSession
-            let browserSession = tab.browserSession
-            if let terminalSession {
-                persistTerminalSnapshot(
-                    workspaceID: workspaceID,
-                    tabGroupID: group.id,
-                    tabID: tab.id,
-                    sessionID: terminalSession.id
-                )
-            }
-            let lifecycle = try closeTabRememberingIt(
+            try closeTab(
                 workspaceID: workspaceID,
                 tabGroupID: group.id,
-                tabID: tab.id
+                tabID: tab.id,
+                reason: .paneClosed
             )
-            if let terminalSession {
-                removeTerminalRuntime(terminalSession.id, reason: .paneClosed)
-            } else if let browserSession {
-                browserControllers.removeValue(forKey: browserSession.id)?.webView.stopLoading()
-            }
-            handle(lifecycle)
         }
     }
 
-    func splitFocusedTerminal(orientation: SplitOrientation) {
+    func splitFocusedTerminal(orientation: SplitOrientation, on target: ServerTarget = .focused) {
         guard let group = selectedWorkspace.focusedTabGroup else {
             errorDescription = AppModelError.noFocusedTerminalTab.localizedDescription
+            return
+        }
+        if let serverID = resolveServer(target, in: group.id) {
+            perform {
+                let workspaceID = store.selectedWorkspaceID
+                let settings = try store.resolvedSettings(for: workspaceID)
+                open(settings.newPaneContent, onOtherServer: serverID,
+                     at: .split(workspaceID, group.id, orientation == .horizontal ? .right : .bottom))
+            }
             return
         }
 
         perform {
             let workspaceID = store.selectedWorkspaceID
+            // A pane of another server has no folder on this Mac to start in.
             let source = group.selectedTab
-            let workingDirectory = try (source.terminalSession?.workingDirectory
-                ?? source.conversationSession.map { URL(fileURLWithPath: $0.folder, isDirectory: true) }
+            let local = otherServerID(source.serverID) == nil ? source : nil
+            let workingDirectory = try (local?.terminalSession?.workingDirectory
+                ?? local?.conversationSession.map { URL(fileURLWithPath: $0.folder, isDirectory: true) }
                 ?? newSessionWorkingDirectory(for: workspaceID))
             let settings = try store.resolvedSettings(for: workspaceID)
             if let content = try newPaneTabContent(
@@ -2682,15 +2733,6 @@ final class AppModel {
                     sessionID: session.id
                 )
             }
-            if let remote = process as? any TerminalRemoteSession {
-                companionHost.observe(
-                    session: remote,
-                    workspaceID: workspaceID,
-                    groupID: tabGroupID,
-                    tabID: tab.id,
-                    sessionID: session.id
-                )
-            }
         } else if let browser = tab.browserSession,
                   let controller = browserControllers[browser.id] {
             controller.onCloseRequest = { [weak self, weak controller] in
@@ -2845,7 +2887,7 @@ final class AppModel {
                 )? in
                     guard let browser = tab.browserSession,
                           let controller = browserControllers[browser.id],
-                          let url = controller.webView.url,
+                          let url = controller.currentAddress,
                           url != browser.url else { return nil }
                     return (workspace.id, group.id, tab.id, url)
                 }
@@ -3000,7 +3042,7 @@ final class AppModel {
         }
     }
 
-    private func nextWorkspaceTitle() -> String {
+    func nextWorkspaceTitle() -> String {
         var number = 1
         let usedNumbers = Set(workspaces.compactMap { Self.defaultWorkspaceNumber(in: $0.title) })
         while usedNumbers.contains(number) {
@@ -3020,6 +3062,24 @@ final class AppModel {
         return number
     }
 
+    private func openRemoteTerminal(_ tab: Tab, session: TerminalSession,
+                                    workspaceID: WorkspaceID, tabGroupID: TabGroupID) throws {
+        guard let serverID = tab.serverID,
+              let serverSession = tab.serverSessionID.flatMap({ UUID(uuidString: $0) }) else { return }
+        let settings = try store.resolvedSettings(for: workspaceID)
+        let pane = RemoteTerminalSession(serverName: remotePanes.name(of: serverID),
+                                         runtimeConfiguration: runtimeConfiguration(for: settings))
+        terminalSessions[session.id] = pane
+        rebindRuntimeCallbacks(for: tab, workspaceID: workspaceID, tabGroupID: tabGroupID)
+        guard !remotePanes.hasEnded(serverSession) else {
+            let command = agentResumeCommand(for: session, name: tab.customTitle, settings: settings)
+            restartRemoteTerminal(pane, tab: tab, terminal: session, serverID: serverID,
+                                  command: command, workspaceID: workspaceID, tabGroupID: tabGroupID)
+            return
+        }
+        remotePanes.add(pane, tabID: tab.id, serverID: serverID, session: serverSession)
+    }
+
     /// Reattach a compatible persistent terminal or restore its saved shell and agent state.
     private func restoreTerminalSession(
         _ session: TerminalSession,
@@ -3030,6 +3090,11 @@ final class AppModel {
         startOnCurrentLocalServer: Bool = false
     ) throws {
         guard terminalSessions[session.id] == nil, startsTerminalProcesses else { return }
+        // A tab of another server has its shell there; the pane connects to it.
+        if let remote = tab(workspaceID: workspaceID, tabID: tabID), remote.serverID != nil {
+            try openRemoteTerminal(remote, session: session, workspaceID: workspaceID, tabGroupID: tabGroupID)
+            return
+        }
         guard let terminalEngine else {
             throw AppModelError.terminalEngineUnavailable
         }
@@ -3095,6 +3160,7 @@ final class AppModel {
                     workspaceID: workspaceID,
                     tabID: tabID,
                     paneID: session.paneID,
+                    resumesAgents: settings.restoresAgentSessions,
                     runtimeDirectory: terminalContinuityDirectory.appendingPathComponent("zsh-startup", isDirectory: true)
                 ),
                 runtimeConfiguration: runtimeConfiguration(for: settings),
@@ -3119,15 +3185,6 @@ final class AppModel {
             self?.scheduleTerminalSnapshot(
                 workspaceID: workspaceID,
                 tabGroupID: tabGroupID,
-                tabID: tabID,
-                sessionID: session.id
-            )
-        }
-        if let remote = process as? any TerminalRemoteSession {
-            companionHost.observe(
-                session: remote,
-                workspaceID: workspaceID,
-                groupID: tabGroupID,
                 tabID: tabID,
                 sessionID: session.id
             )
@@ -3227,7 +3284,17 @@ final class AppModel {
             )
         }
 
-        let controller = browserSessionFactory.makeSession(profile: profile)
+        let controller: BrowserSessionController
+        if let serverID = tab(workspaceID: workspaceID, tabID: tabID)?.serverID {
+            controller = remoteBrowsers.makeSession(
+                serverID: serverID, profile: profile, factory: browserSessionFactory
+            ) { [weak self] in
+                guard let self else { throw RemoteError.offline }
+                return try remoteClient(serverID)
+            }
+        } else {
+            controller = browserSessionFactory.makeSession(profile: profile)
+        }
         controller.allowsLocalFileJavaScript = settings.allowsLocalFileJavaScript
         controller.onCloseRequest = { [weak self, weak controller] in
             guard let controller else { return }
@@ -3268,7 +3335,7 @@ final class AppModel {
               let tab = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID),
               let browser = tab.browserSession,
               browser.id == browserID,
-              Self.canOpenNewBrowserTab(url, from: controller.webView.url) else {
+              Self.canOpenNewBrowserTab(url, from: controller.currentAddress) else {
             return false
         }
         return createBrowserTab(
@@ -3276,7 +3343,8 @@ final class AppModel {
             in: workspaceID,
             tabGroupID: tabGroupID,
             profile: browser.profile,
-            selectsNewTab: false
+            selectsNewTab: false,
+            serverID: tab.serverID
         )
     }
 
@@ -3344,8 +3412,18 @@ final class AppModel {
                 )
             }
             syncServerRestoreCommand(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)
-            companionHost.workspaceDidChange()
+        case .openRemotePath(let path, let directory):
+            guard let serverID = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.serverID else { return }
+            openRemoteFile(path, relativeTo: directory, serverID: serverID, workspaceID: workspaceID, tabID: tabID)
+        case .serverAgentStatus(let report, let isRestoration):
+            agentLastReportedActivity[tabID] = report.activity
+            recordAgentActivity(report, workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID,
+                                isRestoration: isRestoration)
         case .openURL(let url):
+            if let serverID = tab(workspaceID: workspaceID, tabGroupID: tabGroupID, tabID: tabID)?.serverID {
+                openRemoteURL(url, serverID: serverID, workspaceID: workspaceID, tabID: tabID)
+                return
+            }
             guard let tab = tab(
                 workspaceID: workspaceID,
                 tabGroupID: tabGroupID,
@@ -3358,13 +3436,6 @@ final class AppModel {
         case .failed(let error):
             cancelReconnectNotice(sessionID: sessionID)
             presentTerminalNotice(error.localizedDescription, kind: .error, sessionID: sessionID)
-            companionHost.sessionEnded(
-                sessionID: sessionID,
-                workspaceID: workspaceID,
-                groupID: tabGroupID,
-                tabID: tabID,
-                message: error.localizedDescription
-            )
         case .transportAttached:
             cancelReconnectNotice(sessionID: sessionID)
             if terminalNotices[sessionID]?.kind == .reconnecting {
@@ -3373,10 +3444,6 @@ final class AppModel {
                     presentTerminalNotice(notice, kind: .error, sessionID: sessionID)
                 }
             }
-            guard let remote = terminalSessions[sessionID] as? any TerminalRemoteSession else { return }
-            companionHost.observe(session: remote, workspaceID: workspaceID, groupID: tabGroupID,
-                                  tabID: tabID, sessionID: sessionID)
-            companionHost.workspaceDidChange()
         case .transportInterrupted(let message):
             noteLegacyRestartBlocker()
             scheduleReconnectNotice(message, sessionID: sessionID)
@@ -3426,13 +3493,6 @@ final class AppModel {
             if let exitCode, exitCode != 0 {
                 presentTerminalNotice("Terminal exited with status \(exitCode).", kind: .error, sessionID: sessionID)
             }
-            companionHost.sessionEnded(
-                sessionID: sessionID,
-                workspaceID: workspaceID,
-                groupID: tabGroupID,
-                tabID: tabID,
-                message: exitCode.map { "Terminal exited with status \($0)." } ?? "Terminal closed."
-            )
             // Nothing is running in a pane whose shell has gone, whatever the last hook said, and
             // the foreground poll that would have noticed an agent killed before it has stopped.
             // Markers are forwarded asynchronously, so one can still be queued behind this event;
@@ -3582,7 +3642,6 @@ final class AppModel {
             let line = report.statusLine(replacing: agentStatusLines[tabID])
             guard line != agentStatusLines[tabID] else { return }
             agentStatusLines[tabID] = line
-            companionHost.workspaceDidChange()
         case .titleChanged(let title):
             recordAgentTitle(
                 title,
@@ -3620,7 +3679,8 @@ final class AppModel {
     private func stopRustTerminalsBeforeClosing(_ tabs: [Tab]) async throws {
         #if DEBUG || MYTERM_RUST_WORKSPACES
         guard let engine = terminalEngine as? LocalRustWorkspaceTerminalEngine else { return }
-        let ids = tabs.compactMap { $0.terminalSession?.id }
+        // A tab of another server is stopped there, by closing it.
+        let ids = tabs.filter { $0.serverID == nil }.compactMap { $0.terminalSession?.id }
         guard rustTerminalsStopping.isDisjoint(with: ids) else {
             throw TerminalSessionFailure(message: "A terminal in this selection is already closing.")
         }
@@ -3683,8 +3743,14 @@ final class AppModel {
     }
 
     private func cleanUpRuntimeObjects(in tab: Tab, reason: TerminalStopReason) {
+        if tab.serverID != nil {
+            // Its shell belongs to another server, so only closing the tab stops anything there.
+            if reason != .allSessionsTerminated && reason != .restoreFailed { closeRemoteTab(tab) }
+            releaseRuntimeObjects(in: tab)
+            return
+        }
         if let conversation = tab.conversationSession {
-            conversations.release(conversation.paneID)
+            releaseConversationPane(conversation.paneID)
         }
         if let browser = tab.browserSession {
             browserControllers.removeValue(forKey: browser.id)?.webView.stopLoading()
@@ -3788,6 +3854,33 @@ final class AppModel {
         if isApplicationActive() {
             markVisibleTabsAsRead()
         }
+    }
+
+    /// Takes down the panes of tabs closed on another device. Their shells and conversations are
+    /// left running: that device decides what becomes of them.
+    func releaseRuntimeObjects(in tab: Tab) {
+        remotePanes.release(tab.id)
+        if let conversation = tab.conversationSession {
+            releaseConversationPane(conversation.paneID)
+        }
+        if let browser = tab.browserSession {
+            browserControllers.removeValue(forKey: browser.id)?.webView.stopLoading()
+        }
+        if let sessionID = tab.terminalSession?.id {
+            terminalSnapshotTasks.removeValue(forKey: sessionID)?.cancel()
+            terminalNotices.removeValue(forKey: sessionID)
+            cancelReconnectNotice(sessionID: sessionID)
+            stoppedShellSessions.remove(sessionID)
+            pendingInitialAgentResumes.removeValue(forKey: sessionID)
+            if let process = terminalSessions.removeValue(forKey: sessionID) {
+                process.onEvent = nil
+                process.setContentChangeHandler(nil)
+                process.detach()
+            }
+        }
+        forgetAgentAttention(forTab: tab.id)
+        forgetAgentPresence(forTab: tab.id)
+        if retiredAgentSessions[tab.id] != nil { retiredAgentSessions.removeValue(forKey: tab.id) }
     }
 
     private func removeTerminalRuntime(_ sessionID: TerminalSessionID, reason: TerminalStopReason) {
@@ -4257,267 +4350,6 @@ final class AppModel {
         return value
     }
 
-    func createCompanionWorkspace(title: String?, folderID: WorkspaceFolderID?,
-                                  sourceWorkspaceID: WorkspaceID? = nil) throws -> WorkspaceID {
-        let sourceWorkspace: Workspace?
-        if let sourceWorkspaceID {
-            guard let source = store.workspaces.first(where: { $0.id == sourceWorkspaceID }) else {
-                throw CompanionCommandError.wrongTarget
-            }
-            sourceWorkspace = source
-        } else { sourceWorkspace = nil }
-        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? nextWorkspaceTitle()
-        guard !trimmed.isEmpty, trimmed.utf8.count <= 256 else {
-            throw CompanionCommandError.invalidPayload
-        }
-        return try performCompanionMutation {
-            let activeDirectory = sourceWorkspace.flatMap { activeTerminalDirectory(in: $0) }
-            let workspaceID = try store.createWorkspace(
-                title: trimmed,
-                folderID: folderID ?? sourceWorkspace?.folderID,
-                selectsCreatedWorkspace: false
-            )
-            guard let created = store.workspaces.first(where: { $0.id == workspaceID }) else {
-                throw AppModelError.workspaceUnavailable(workspaceID)
-            }
-            let directory = try newSessionWorkingDirectory(
-                for: workspaceID,
-                activePaneFallback: activeDirectory
-            )
-            for group in created.orderedGroups {
-                for tab in group.tabs where tab.terminalSession?.workingDirectory == nil {
-                    try store.updateTerminalWorkingDirectory(
-                        workspaceID: workspaceID,
-                        tabGroupID: group.id,
-                        tabID: tab.id,
-                        workingDirectory: directory
-                    )
-                }
-            }
-            if let workspace = store.workspaces.first(where: { $0.id == workspaceID }) {
-                restoreRuntimeObjects(in: workspace)
-            }
-            return workspaceID
-        }
-    }
-
-    func createCompanionTab(
-        workspaceID: WorkspaceID,
-        groupID: TabGroupID,
-        payload: RemoteTabCreatePayload
-    ) throws -> TabID {
-        try performCompanionMutation {
-            let tabID: TabID
-            switch payload.kind {
-            case .conversation:
-                let settings = try store.resolvedSettings(for: workspaceID)
-                let source = store.workspaces.first { $0.id == workspaceID }?.group(id: groupID)?.selectedTab
-                guard let content = try newConversationContent(
-                    settings: settings, workspaceID: workspaceID,
-                    baseFolder: { try conversationBaseFolder(from: source, in: workspaceID) }) else {
-                    throw CompanionCommandError.conversationsUnavailable
-                }
-                tabID = try store.addTab(
-                    to: workspaceID, tabGroupID: groupID, content: content, selectsCreatedTab: false)
-            case .terminal:
-                let directory = try newSessionWorkingDirectory(for: workspaceID)
-                tabID = try store.addTerminalTab(
-                    to: workspaceID,
-                    tabGroupID: groupID,
-                    workingDirectory: directory,
-                    selectsCreatedTab: false
-                )
-            case .browser:
-                // A companion asking for a browser tab without naming a page is not an error: the
-                // Mac's own new-tab command has no page in mind either and opens the same start
-                // page. Only a URL this app will not render is rejected, and an unusable start
-                // page is this app's problem rather than something wrong with the command, so it
-                // is reported as itself instead of as a bad payload.
-                let url: URL
-                if let requested = payload.url { url = requested }
-                else if let fallback = Self.browserStartPage { url = fallback }
-                else { throw AppModelError.defaultBrowserURLInvalid }
-                guard ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "") else {
-                    throw CompanionCommandError.invalidPayload
-                }
-                guard let target = store.workspaces.first(where: { $0.id == workspaceID }) else {
-                    throw AppModelError.workspaceUnavailable(workspaceID)
-                }
-                // Resolved here rather than left to controller restoration, which skips any
-                // workspace the Mac does not have selected. With no profile the renderer falls back
-                // to a store that keeps nothing, so the configured data scope is ignored and the
-                // tab opens without cookies: a site that was signed in asks for a login again.
-                let settings = try store.resolvedSettings(for: workspaceID)
-                tabID = try store.addBrowserTab(
-                    to: workspaceID,
-                    tabGroupID: groupID,
-                    url: url,
-                    profile: browserDataProfileResolver.resolve(
-                        scope: settings.browserDataScope,
-                        workspace: target
-                    ),
-                    selectsCreatedTab: false
-                )
-            }
-            if let workspace = store.workspaces.first(where: { $0.id == workspaceID }) {
-                restoreRuntimeObjects(in: workspace)
-            }
-            return tabID
-        }
-    }
-
-    private func workspaceForCompanionClose(_ workspaceID: WorkspaceID, confirmed: Bool) throws -> Workspace {
-        guard let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else {
-            throw AppModelError.workspaceUnavailable(workspaceID)
-        }
-        guard confirmed || companionCloseProcessNames(in: workspace.allTabs).isEmpty else {
-            throw CompanionCommandError.activeProcessRequiresDesktopConfirmation
-        }
-        return workspace
-    }
-
-    func closeCompanionWorkspace(_ workspaceID: WorkspaceID, confirmedActiveProcesses: Bool = false) throws {
-        let workspace = try workspaceForCompanionClose(workspaceID, confirmed: confirmedActiveProcesses)
-        try performCompanionMutation { try closeWorkspace(workspace, reason: .workspaceClosedFromCompanion) }
-    }
-
-    func closeCompanionWorkspaceAwaitingTerminalStop(
-        _ workspaceID: WorkspaceID,
-        confirmedActiveProcesses: Bool = false
-    ) async throws {
-        let workspace = try workspaceForCompanionClose(workspaceID, confirmed: confirmedActiveProcesses)
-        try await stopRustTerminalsBeforeClosing(workspace.allTabs)
-        try performCompanionMutation { try closeWorkspace(workspace, reason: .workspaceClosedFromCompanion) }
-    }
-
-    private func tabForCompanionClose(workspaceID: WorkspaceID, groupID: TabGroupID, tabID: TabID,
-                                      confirmed: Bool) throws -> Tab {
-        guard let tab = tab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID) else {
-            throw AppModelError.tabUnavailable(tabID)
-        }
-        guard confirmed || companionCloseProcessNames(in: [tab]).isEmpty else {
-            throw CompanionCommandError.activeProcessRequiresDesktopConfirmation
-        }
-        return tab
-    }
-
-    func closeCompanionTab(
-        workspaceID: WorkspaceID,
-        groupID: TabGroupID,
-        tabID: TabID,
-        confirmedActiveProcesses: Bool = false
-    ) throws {
-        _ = try tabForCompanionClose(workspaceID: workspaceID, groupID: groupID, tabID: tabID,
-                                     confirmed: confirmedActiveProcesses)
-        try performCompanionMutation {
-            try closeTab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID,
-                         reason: .tabClosedFromCompanion)
-        }
-    }
-
-    func closeCompanionTabAwaitingTerminalStop(
-        workspaceID: WorkspaceID,
-        groupID: TabGroupID,
-        tabID: TabID,
-        confirmedActiveProcesses: Bool = false
-    ) async throws {
-        let tab = try tabForCompanionClose(workspaceID: workspaceID, groupID: groupID, tabID: tabID,
-                                           confirmed: confirmedActiveProcesses)
-        try await stopRustTerminalsBeforeClosing([tab])
-        try performCompanionMutation {
-            try validateTabForClose(tab, workspaceID: workspaceID, groupID: groupID)
-            try closeTab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID,
-                         reason: .tabClosedFromCompanion)
-        }
-    }
-
-    func companionTerminalSession(_ sessionID: TerminalSessionID) -> (any TerminalRemoteSession)? {
-        terminalSessions[sessionID] as? any TerminalRemoteSession
-    }
-
-    func companionWorkspaceProcessNames(_ workspaceID: WorkspaceID) throws -> [String] {
-        guard let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else {
-            throw AppModelError.workspaceUnavailable(workspaceID)
-        }
-        return companionCloseProcessNames(in: workspace.allTabs)
-    }
-
-    func companionTabProcessInfo(
-        workspaceID: WorkspaceID,
-        groupID: TabGroupID,
-        tabID: TabID
-    ) throws -> (processNames: [String], sessionID: TerminalSessionID?) {
-        guard let tab = tab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID) else {
-            throw AppModelError.tabUnavailable(tabID)
-        }
-        return (companionCloseProcessNames(in: [tab]), tab.terminalSession?.id)
-    }
-
-    private func companionCloseProcessNames(in tabs: [Tab]) -> [String] {
-        tabs.flatMap { tab in
-            if hasUnverifiedSavedShell(in: tab) {
-                return ["Saved terminal shell (foreground activity unknown)"]
-            }
-            return activeProcessNames(in: tab)
-        }
-    }
-
-    func moveCompanionTab(
-        workspaceID: WorkspaceID,
-        sourceGroupID: TabGroupID,
-        tabID: TabID,
-        destinationGroupID: TabGroupID,
-        index: Int?
-    ) throws {
-        try performCompanionMutation {
-            if let failure = stoppingTerminalMovementFailure(workspaceID: workspaceID, groupID: sourceGroupID, tabID: tabID) {
-                throw failure
-            }
-            _ = try store.moveTab(
-                workspaceID: workspaceID,
-                sourceTabGroupID: sourceGroupID,
-                tabID: tabID,
-                to: destinationGroupID,
-                at: index,
-                selectsMovedTab: false
-            )
-            guard let moved = tab(
-                workspaceID: workspaceID,
-                tabGroupID: destinationGroupID,
-                tabID: tabID
-            ) else { throw AppModelError.tabUnavailable(tabID) }
-            rebindRuntimeCallbacks(for: moved, workspaceID: workspaceID, tabGroupID: destinationGroupID)
-        }
-    }
-
-    @discardableResult
-    func splitCompanionTab(
-        workspaceID: WorkspaceID,
-        sourceGroupID: TabGroupID,
-        tabID: TabID,
-        targetGroupID: TabGroupID,
-        edge: PaneEdge
-    ) throws -> TabGroupID {
-        try performCompanionMutation {
-            if let failure = stoppingTerminalMovementFailure(workspaceID: workspaceID, groupID: sourceGroupID, tabID: tabID) {
-                throw failure
-            }
-            guard let created = try store.moveTabToNewGroup(
-                workspaceID: workspaceID,
-                sourceTabGroupID: sourceGroupID,
-                tabID: tabID,
-                beside: targetGroupID,
-                edge: edge,
-                selectsMovedTab: false
-            ) else { throw CompanionCommandError.invalidPayload }
-            guard let moved = tab(workspaceID: workspaceID, tabGroupID: created, tabID: tabID) else {
-                throw AppModelError.tabUnavailable(tabID)
-            }
-            rebindRuntimeCallbacks(for: moved, workspaceID: workspaceID, tabGroupID: created)
-            return created
-        }
-    }
-
     private func stoppingTerminalMovementFailure(workspaceID: WorkspaceID, groupID: TabGroupID,
                                                   tabID: TabID) -> TerminalSessionFailure? {
         guard let id = tab(workspaceID: workspaceID, tabGroupID: groupID, tabID: tabID)?.terminalSession?.id,
@@ -4525,120 +4357,7 @@ final class AppModel {
         return TerminalSessionFailure(message: "Wait for the terminal to finish updating, then move the tab.")
     }
 
-    func applyCompanionSettings(_ payload: RemoteSettingsUpdatePayload) throws {
-        let reset = Set(payload.reset)
-        guard reset.count == payload.reset.count,
-              !reset.contains(where: { companionPatch(payload.patch, contains: $0) }) else {
-            throw CompanionCommandError.invalidPayload
-        }
-        try performCompanionMutation {
-            switch payload.scope {
-            case .global:
-                guard reset.isEmpty else { throw CompanionCommandError.invalidPayload }
-                try store.updateGlobalSettings { $0 = payload.patch.applying(to: $0) }
-                applyResolvedRuntimeSettings(to: Set(store.workspaces.map(\.id)))
-            case .folder(let folderID):
-                guard store.folders.contains(where: { $0.id == folderID }) else {
-                    throw CompanionCommandError.wrongTarget
-                }
-                try store.updateFolderSettings(folderID) { overrides in
-                    mergeCompanionPatch(payload.patch, reset: reset, into: &overrides)
-                }
-                applyResolvedRuntimeSettings(to: workspaceIDs(in: folderID))
-            case .workspace(let workspaceID):
-                guard store.workspaces.contains(where: { $0.id == workspaceID }) else {
-                    throw CompanionCommandError.wrongTarget
-                }
-                try store.updateWorkspaceSettings(workspaceID) { overrides in
-                    mergeCompanionPatch(payload.patch, reset: reset, into: &overrides)
-                }
-                applyResolvedRuntimeSettings(to: [workspaceID])
-            }
-        }
-    }
-
-    private func companionPatch(
-        _ patch: TerminalPreferencesOverrides,
-        contains field: RemoteSettingField
-    ) -> Bool {
-        switch field {
-        case .browserDataScope: patch.browserDataScope != nil
-        case .webLinkDestination: patch.webLinkDestination != nil
-        case .webLinkRules: patch.webLinkRules != nil
-        case .textFileOpenCommand: patch.textFileOpenCommand != nil
-        case .nativeTextFilePatterns: patch.nativeTextFilePatterns != nil
-        case .browserFilePatterns: patch.browserFilePatterns != nil
-        case .allowsLocalFileJavaScript: patch.allowsLocalFileJavaScript != nil
-        case .sharesBrowserSignInsWithCompanion: patch.sharesBrowserSignInsWithCompanion != nil
-        case .companionBrowserMode, .compactSidebar: false
-        case .fontPostScriptName: patch.fontPostScriptName != nil
-        case .fontSize: patch.fontSize != nil
-        case .terminalAppearance: patch.terminalAppearance != nil
-        case .terminalTheme: patch.terminalTheme != nil
-        case .shell: patch.shell != nil
-        case .newSessionWorkingDirectory: patch.newSessionWorkingDirectory != nil
-        case .scrollbackLines: patch.scrollbackLines != nil
-        case .cursorShape: patch.cursorShape != nil
-        case .cursorBlink: patch.cursorBlink != nil
-        case .optionAsMeta: patch.optionAsMeta != nil
-        case .lineEditingMode: patch.lineEditingMode != nil
-        }
-    }
-
-    private func mergeCompanionPatch(
-        _ patch: TerminalPreferencesOverrides,
-        reset: Set<RemoteSettingField>,
-        into overrides: inout TerminalPreferencesOverrides
-    ) {
-        if let value = patch.browserDataScope { overrides.browserDataScope = value }
-        if let value = patch.webLinkDestination { overrides.webLinkDestination = value }
-        if let value = patch.webLinkRules { overrides.webLinkRules = value }
-        if let value = patch.textFileOpenCommand { overrides.textFileOpenCommand = value }
-        if let value = patch.nativeTextFilePatterns { overrides.nativeTextFilePatterns = value }
-        if let value = patch.browserFilePatterns { overrides.browserFilePatterns = value }
-        if let value = patch.allowsLocalFileJavaScript { overrides.allowsLocalFileJavaScript = value }
-        if let value = patch.sharesBrowserSignInsWithCompanion {
-            overrides.sharesBrowserSignInsWithCompanion = value
-        }
-        if let value = patch.fontPostScriptName { overrides.fontPostScriptName = value }
-        if let value = patch.fontSize { overrides.fontSize = value }
-        if let value = patch.terminalAppearance { overrides.terminalAppearance = value }
-        if let value = patch.terminalTheme { overrides.terminalTheme = value }
-        if let value = patch.shell { overrides.shell = value }
-        if let value = patch.newSessionWorkingDirectory { overrides.newSessionWorkingDirectory = value }
-        if let value = patch.scrollbackLines { overrides.scrollbackLines = value }
-        if let value = patch.cursorShape { overrides.cursorShape = value }
-        if let value = patch.cursorBlink { overrides.cursorBlink = value }
-        if let value = patch.optionAsMeta { overrides.optionAsMeta = value }
-        if let value = patch.lineEditingMode { overrides.lineEditingMode = value }
-
-        for field in reset {
-            switch field {
-            case .browserDataScope: overrides.browserDataScope = nil
-            case .webLinkDestination: overrides.webLinkDestination = nil
-            case .webLinkRules: overrides.webLinkRules = nil
-            case .textFileOpenCommand: overrides.textFileOpenCommand = nil
-            case .nativeTextFilePatterns: overrides.nativeTextFilePatterns = nil
-            case .browserFilePatterns: overrides.browserFilePatterns = nil
-            case .allowsLocalFileJavaScript: overrides.allowsLocalFileJavaScript = nil
-            case .sharesBrowserSignInsWithCompanion: overrides.sharesBrowserSignInsWithCompanion = nil
-            case .companionBrowserMode, .compactSidebar: break
-            case .fontPostScriptName: overrides.fontPostScriptName = nil
-            case .fontSize: overrides.fontSize = nil
-            case .terminalAppearance: overrides.terminalAppearance = nil
-            case .terminalTheme: overrides.terminalTheme = nil
-            case .shell: overrides.shell = nil
-            case .newSessionWorkingDirectory: overrides.newSessionWorkingDirectory = nil
-            case .scrollbackLines: overrides.scrollbackLines = nil
-            case .cursorShape: overrides.cursorShape = nil
-            case .cursorBlink: overrides.cursorBlink = nil
-            case .optionAsMeta: overrides.optionAsMeta = nil
-            case .lineEditingMode: overrides.lineEditingMode = nil
-            }
-        }
-    }
-
-    private func present(_ error: Error) {
+    func present(_ error: Error) {
         errorDescription = error.localizedDescription
     }
 

@@ -1,16 +1,35 @@
 import MyTermCore
 import MyTermRemote
 import MyTermUI
+import SwiftUI
 import XCTest
 import os
 @testable import MyTermCompanion
 
 @MainActor
 final class ConversationTests: XCTestCase {
+    func testNewConversationIsOfferedUntilSomeoneTurnsItOff() throws {
+        let suite = "conversation-setting-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // Read the way the screens read it.
+        func offered() -> Bool {
+            AppStorage(wrappedValue: CompanionConversationServer.settingDefault,
+                       CompanionConversationServer.settingKey, store: defaults).wrappedValue
+        }
+
+        XCTAssertTrue(offered(), "never chosen")
+        defaults.set(false, forKey: CompanionConversationServer.settingKey)
+        XCTAssertFalse(offered(), "turned off")
+        defaults.set(true, forKey: CompanionConversationServer.settingKey)
+        XCTAssertTrue(offered(), "turned on")
+    }
+
     func testFixtureServerListsAndOpensAConversation() async throws {
-        let scene = SceneModel()
+        let account = AccountUITestFixture.account()
+        let scene = SceneModel(account: account)
         let server = try await ConversationUITestFixture.makeServer()
-        scene.conversationServer = server
+        account.adopt(server)
         try await eventually { !server.conversations.isEmpty }
         let summary = try XCTUnwrap(server.conversations.first)
         XCTAssertEqual(summary.title, "Fast input drops")
@@ -25,7 +44,7 @@ final class ConversationTests: XCTestCase {
         try await eventually { model.isLive }
         XCTAssertFalse(model.entries.isEmpty)
         XCTAssertTrue(server.model(for: route) === model)
-        await scene.closeConversations()
+        await server.close()
     }
 
     func testAnExistingConversationStillSendsWithConversationsTurnedOff() async throws {
@@ -51,14 +70,24 @@ final class ConversationTests: XCTestCase {
 
     func testOnlyReachableWebPagesOpenInTheApp() async throws {
         let server = try await ConversationUITestFixture.makeServer()
+        server.resolveNames = { _ in [Data([93, 184, 216, 34])] }
         let model = try XCTUnwrap(server.model(for: ConversationRoute(
             serverID: server.serverID, conversationID: nil, baseFolder: "/tmp/projects")))
+        // Where a link goes is decided after its name is looked up.
+        func settle(_ done: () -> Bool) async throws {
+            for _ in 0..<200 where !done() { try await Task.sleep(for: .milliseconds(5)) }
+        }
 
+        XCTAssertTrue(model.opensOnServer(try XCTUnwrap(URL(string: "http://localhost:4000/review"))),
+                      "the page card offers it, since the server can load it")
         model.open("http://localhost:4000/review", fromAgent: true)
+        try await settle { server.serverTarget != nil }
         XCTAssertNil(server.presentedPage)
-        XCTAssertNotNil(server.openProblem)
+        XCTAssertEqual(server.serverTarget?.url.absoluteString, "http://localhost:4000/review",
+                       "only the server can load it, so the app opens it there")
 
         model.open("https://example.com/pull/1", fromAgent: false)
+        try await settle { server.presentedPage != nil }
         XCTAssertEqual(server.presentedPage?.url.absoluteString, "https://example.com/pull/1")
         await server.close()
     }
@@ -142,53 +171,6 @@ final class ConversationTests: XCTestCase {
         await sending.value
 
         XCTAssertEqual(drafts.draft(serverID: "held-server", conversationID: "c1")?.text, "/ping")
-    }
-
-    func testLeavingAServerClosesItsConversationsAndRemembersThatOneWasWaiting() async throws {
-        let scene = SceneModel()
-        let server = CompanionConversationServer(serverID: "waiting-server", name: "Server")
-        let summary = ConversationSummary(
-            id: "c1", title: "Waiting", agent: .scripted, permissions: .ask, baseFolder: "/tmp/a",
-            folder: "/tmp/a", state: ConversationState(kind: .waiting, waitingFor: .permission),
-            updatedAt: "2026-12-28T00:00:00Z", archived: false)
-        await server.follow(ScriptedConversationTransport(
-            events: [ConversationSequencedEvent(seq: 1, event: .created(summary))]))
-        scene.conversationServer = server
-        try await eventually { server.isWaitingForPerson }
-        scene.showConversation(ConversationRoute(serverID: server.serverID, conversationID: "c1",
-                                                 baseFolder: "/tmp/a"))
-
-        await scene.disconnect()
-
-        XCTAssertNil(scene.conversationServer)
-        XCTAssertTrue(scene.path.isEmpty)
-        XCTAssertEqual(scene.serversWaitingForPerson, ["waiting-server"])
-    }
-
-    func testAServerThatCutsTheStreamNeedsUpdating() async throws {
-        let server = CompanionConversationServer(serverID: "old-server", name: "Old")
-        await server.prepare(support: RelayConversationSupport(retryDelays: []), open: { use in
-            try await use(ClosedStream())
-        })
-        XCTAssertEqual(server.availability, .needsUpdate)
-        XCTAssertNil(server.link)
-        XCTAssertNil(server.session)
-        await server.close()
-    }
-
-    func testAServersTerminalStillAttachesWhileItsConversationsAreActive() async throws {
-        let server = CompanionConversationServer(serverID: "shared-server", name: "Server")
-        await server.prepare(support: RelayConversationSupport(retryDelays: []), open: { use in
-            try await use(HostLosingStream())
-        })
-        let link = try XCTUnwrap(server.link, "Terminals attach through this link")
-        try await eventually { server.listStatus == .live }
-
-        let attached = try await link.withTerminal(clientID: UUID()) { _ in true }
-
-        XCTAssertTrue(attached)
-        XCTAssertEqual(server.listStatus, .live)
-        await server.close()
     }
 
     func testTheNewConversationFolderIsFoundByBrowsingTheServer() async throws {
@@ -585,24 +567,6 @@ final class ConversationTests: XCTestCase {
         }
     }
 
-    func testNothingConnectsToCheckASuspendedServer() async throws {
-        let opens = OSAllocatedUnfairLock(initialState: 0)
-        let server = CompanionConversationServer(serverID: "background-server", name: "Server")
-        let open: RelayServerOpener = { use in
-            opens.withLock { $0 += 1 }
-            try await use(ClosedStream())
-        }
-        await server.suspend()
-        await server.prepare(support: RelayConversationSupport(retryDelays: []), open: open)
-        XCTAssertEqual(opens.withLock { $0 }, 0)
-        XCTAssertEqual(server.availability, .unreachable)
-
-        await server.resume()
-        await server.prepare(support: RelayConversationSupport(retryDelays: []), open: open)
-        XCTAssertEqual(opens.withLock { $0 }, 1)
-        await server.close()
-    }
-
     private func summary(id: String, waitingFor: ConversationWaitingFor) -> ConversationSummary {
         ConversationSummary(
             id: id, title: "Waiting", agent: .scripted, permissions: .ask, baseFolder: "/tmp/a",
@@ -619,10 +583,6 @@ final class ConversationTests: XCTestCase {
     }
 }
 
-private struct ClosedStream: RelayServerByteStream {
-    let incoming = AsyncThrowingStream<Data, Error> { $0.finish() }
-    func send(_ bytes: Data) async throws {}
-}
 
 private final class ControlledTransport: ConversationTransport, Sendable {
     let events: AsyncStream<ConversationTransportEvent>

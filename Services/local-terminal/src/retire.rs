@@ -4,6 +4,7 @@
 //! that outlives it then does what it does for any requested restart.
 
 use crate::restart;
+use myterm_server::process_end::has_ended;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,10 +41,7 @@ pub fn retire(public: &Path, pid: u32, started: u64, processes: &dyn Processes) 
     let signal_pid = libc::pid_t::try_from(pid).map_err(|_| refusal(pid, "its number is invalid"))?;
     // The number can have been reused while the marker was written.
     if let Err(error) = verify(public, &owner, pid, started, processes) {
-        // SAFETY: signal 0 only checks that the process exists.
-        let gone = unsafe { libc::kill(signal_pid, 0) } == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if gone {
+        if has_ended(signal_pid) {
             stopped_after_marker();
             return Ok(());
         }

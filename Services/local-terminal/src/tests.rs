@@ -29,6 +29,21 @@ impl TestDirectory {
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
+        // What owners started here type resumes from is outside it, and named for their sockets.
+        for name in fs::read_dir(&self.0).into_iter().flatten().flatten().map(|entry| entry.file_name()) {
+            let name = name.to_string_lossy();
+            let Some(owner) = [".o.", ".r."].iter().find_map(|kind| name.strip_prefix(kind)) else {
+                continue;
+            };
+            let owner = owner.split('.').next().unwrap_or_default();
+            let launchers = crate::restore::launcher_directory(&self.0.join(format!(".o.{owner}")));
+            match fs::remove_dir_all(&launchers) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    eprintln!("Could not clean up {}: {error}", launchers.display());
+                }
+                _ => {}
+            }
+        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
             eprintln!("Could not clean up test directory: {error}");
         }
@@ -740,7 +755,7 @@ fn viewer_requires_explicit_current_revision_to_control_and_resize() -> io::Resu
     Ok(())
 }
 
-fn receive_checkpoint(client: &mut UnixStream) -> io::Result<(Vec<u8>, u64, Vec<u8>)> {
+pub(crate) fn receive_checkpoint(client: &mut UnixStream) -> io::Result<(Vec<u8>, u64, Vec<u8>)> {
     let (identity, _, sequence, checkpoint) = receive_checkpoint_with_control(client)?;
     Ok((identity, sequence, checkpoint))
 }
@@ -749,7 +764,7 @@ fn receive_checkpoint_with_control(
     client: &mut UnixStream,
 ) -> io::Result<(Vec<u8>, Vec<u8>, u64, Vec<u8>)> {
     let (kind, identity) = receive(client)?;
-    assert_eq!(kind, 0x81);
+    assert_eq!(kind, 0x81, "{}", String::from_utf8_lossy(&identity));
     assert_eq!(identity.len(), 9);
     assert_eq!(identity[8], 1);
     let controls = receive_frame(client, 0x84)?;
@@ -1016,7 +1031,7 @@ fn explicit_environment_clears_daemon_variables_and_preserves_terminal_defaults(
     let mut client = server.connect()?;
     let mut payload = [[42; 16], [43; 16]].concat();
     payload.extend(
-        br#"{"shell":"/usr/bin/env","arguments":[],"environment":{"MYTERM_TEST_ENV":"expected"}}"#,
+        br#"{"shell":"/usr/bin/env","arguments":[],"environment":{"MYTERM_TEST_ENV":"expected","MYTERM_REPORT_KEY":"chosen"}}"#,
     );
     send(&mut client, 5, &payload)?;
     assert_eq!(receive(&mut client)?.0, 0x81);
@@ -1034,6 +1049,10 @@ fn explicit_environment_clears_daemon_variables_and_preserves_terminal_defaults(
     let text = String::from_utf8(output).expect("environment output is ASCII");
     let mut lines: Vec<_> = text.lines().collect();
     lines.sort_unstable();
+    // The server's own, whatever the client asked for.
+    let key = lines.iter().position(|line| line.starts_with("MYTERM_REPORT_KEY="));
+    let key = lines.remove(key.expect("the shell has a report key"));
+    assert_eq!(key.len(), "MYTERM_REPORT_KEY=".len() + 64);
     assert_eq!(
         lines,
         [
@@ -1832,8 +1851,8 @@ fn only_an_idle_detached_owner_retires() -> io::Result<()> {
     Ok(())
 }
 
-struct HandoffProcess {
-    child: std::process::Child,
+pub(crate) struct HandoffProcess {
+    pub(crate) child: std::process::Child,
 }
 
 impl HandoffProcess {
@@ -1843,7 +1862,16 @@ impl HandoffProcess {
     }
 
     fn command(role: &str, path: &std::path::Path, peer: u32) -> io::Result<std::process::Command> {
-        let mut command = std::process::Command::new(std::env::current_exe()?);
+        Ok(Self::command_of(&std::env::current_exe()?, role, path, peer))
+    }
+
+    fn command_of(
+        binary: &std::path::Path,
+        role: &str,
+        path: &std::path::Path,
+        peer: u32,
+    ) -> std::process::Command {
+        let mut command = std::process::Command::new(binary);
         command
             .args([
                 "--ignored",
@@ -1855,7 +1883,7 @@ impl HandoffProcess {
             .env("MYTERM_TEST_HANDOFF_PATH", path)
             .env("MYTERM_TEST_HANDOFF_PEER", peer.to_string())
             .stdout(std::process::Stdio::null());
-        Ok(command)
+        command
     }
 
     fn id(&self) -> u32 {
@@ -1966,9 +1994,14 @@ fn handoff_process_fixture() -> io::Result<()> {
         }
         return Ok(());
     }
+    if role == "side-by-side-frontend" || role == "supervised-frontend" {
+        return handover_tests::frontend_beside(&path, role == "supervised-frontend", stopping);
+    }
     if role == "owner" || role == "idle-retiring-owner" {
+        let slot = std::env::var("MYTERM_SESSION_OWNER_SLOT").map_or(0, |slot| slot.parse().unwrap());
         handoff::run_owner(
             &path,
+            slot,
             Shell::for_test(),
             (role == "idle-retiring-owner").then_some(Duration::from_millis(400)),
             None,
@@ -2499,6 +2532,16 @@ fn write_direct_fixture_ready(
     std::fs::rename(temporary, directory.join(name))
 }
 
+#[path = "handover_tests.rs"]
+pub(crate) mod handover_tests;
+#[path = "mover_tests.rs"]
+mod mover_tests;
+#[path = "first_place_tests.rs"]
+mod first_place_tests;
+#[path = "resume_command_tests.rs"]
+mod resume_command_tests;
+#[path = "upgrade_tests.rs"]
+mod upgrade_tests;
 #[path = "relay_session_tests.rs"]
 mod relay_session_tests;
 
@@ -2714,9 +2757,125 @@ fn owner_connected_client_at(path: &std::path::Path) -> io::Result<UnixStream> {
                 let _ = error;
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                show_what_runs("no server answers");
+                return Err(error);
+            }
         }
     }
+}
+
+/// With MYTERM_TEST_TRACE, prints what every process of a test does right now. A test that waited
+/// in vain is over before anyone can look.
+fn show_what_runs(why: &str) {
+    if std::env::var_os("MYTERM_TEST_TRACE").is_none() {
+        return;
+    }
+    let run = |program: &str, arguments: &[&str]| {
+        let output = std::process::Command::new(program).args(arguments).output();
+        output.map_or_else(|error| error.to_string(), |output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    println!("{why}: {}", run("/usr/bin/uptime", &[]));
+    let listed = run("/bin/ps", &["-axww", "-o", "pid=,ppid=,stat=,etime=,time=,command="]);
+    for process in listed.lines().filter(|line| line.contains("handoff_process_fixture")) {
+        println!("{process}");
+        if let Some(pid) = process.split_whitespace().next() {
+            println!("{}", run("/usr/bin/sample", &[pid, "1", "-mayDie", "-file", "/dev/stdout"]));
+        }
+    }
+}
+
+/// An owner as an earlier release runs it: named by its arguments, holding only the locks in
+/// the temporary folder.
+#[cfg(target_os = "macos")]
+fn start_named_owner(path: &std::path::Path) -> io::Result<HandoffProcess> {
+    let mut command = HandoffProcess::command("owner", path, std::process::id())?;
+    command.arg("session-owner").arg(path);
+    Ok(HandoffProcess {
+        child: command.spawn()?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn process_is_running(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_owner_whose_folder_was_emptied_is_not_joined_by_a_second_one() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let mut owner = start_named_owner(&path)?;
+    let mut first = HandoffProcess::start("reloading-frontend", &path, owner.id())?;
+    assert_eq!(restart_status(&path)?["ownerPid"], owner.id());
+    let (client, shell) = relay_session_tests::launch_fixture_session(&path, [81; 16])?;
+    drop(client);
+    terminate(first.id());
+    first.child.wait()?;
+    // A frontend that replaces it, as an update does, joins the owner that is there.
+    let mut replaced = HandoffProcess::start("reloading-frontend", &path, owner.id())?;
+    assert_eq!(restart_status(&path)?["ownerPid"], owner.id());
+    assert!(!namespace.0.join("replacement-owner.pid").exists());
+    assert!(process_is_running(shell), "the shell did not survive");
+    terminate(replaced.id());
+    replaced.child.wait()?;
+    for entry in fs::read_dir(&namespace.0)? {
+        fs::remove_file(entry?.path())?;
+    }
+
+    // Another owner started by itself, as a service job would, leaves at once.
+    let mut job = start_named_owner(&path)?;
+    assert!(!job.child.wait()?.success());
+
+    let _second = HandoffProcess::start("reloading-frontend", &path, 0)?;
+    let mut client = owner_connected_client_at(&path)?;
+    let (kind, reason) = receive(&mut client)?;
+    let reason = String::from_utf8_lossy(&reason).into_owned();
+    assert_eq!(kind, 0x83, "{reason}");
+    assert!(reason.contains("still running"), "{reason}");
+    // It goes on refusing rather than giving up and starting one.
+    thread::sleep(Duration::from_secs(3));
+    assert!(!namespace.0.join("replacement-owner.pid").exists());
+    assert!(owner.child.try_wait()?.is_none());
+    assert!(process_is_running(shell), "the shell did not survive");
+
+    // Once that owner has crashed, a new one is started.
+    owner.child.kill()?;
+    owner.child.wait()?;
+    let replacement = wait_for_replacement(&namespace.0)?;
+    let status = restart_status(&path)?;
+    assert_eq!(status["ownerPid"], replacement);
+    terminate(replacement);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_replacement(directory: &std::path::Path) -> io::Result<u32> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match fs::read_to_string(directory.join("replacement-owner.pid")) {
+            Ok(text) if !text.is_empty() => {
+                return text.trim().parse().map_err(io::Error::other)
+            }
+            result if std::time::Instant::now() >= deadline => {
+                return Err(io::Error::other(format!("no owner was started: {result:?}")))
+            }
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_boot_with_no_owner_process_starts_one() -> io::Result<()> {
+    let namespace = TestDirectory::new()?;
+    let path = namespace.0.join("s");
+    let _frontend = HandoffProcess::start("reloading-frontend", &path, 0)?;
+    let replacement = wait_for_replacement(&namespace.0)?;
+    assert_eq!(restart_status(&path)?["ownerPid"], replacement);
+    terminate(replacement);
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

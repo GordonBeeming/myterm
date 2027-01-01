@@ -166,6 +166,10 @@ for ((attempt=0; attempt<10; attempt++)); do
   [[ "$(field sessionOwnerPID <<<"$status")" == "$owner" ]]
 done
 
+# The account folder is the manager's to choose; a new instance has none.
+account="$(manager_command "$TRIAL/account.stderr" "$manager" account status --instance "$FIRST")"
+[[ "$(field state <<<"$account")" == signed-out ]]
+
 if manager_command "$TRIAL/refusal.stderr" "$manager" uninstall --instance "$FIRST" >"$TRIAL/uninstall.log" 2>&1; then
   echo "A running instance was removed without confirmation." >&2
   exit 1

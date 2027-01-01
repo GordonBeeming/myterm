@@ -1,3 +1,4 @@
+pub mod account;
 mod approval;
 mod authority;
 pub mod command;
@@ -21,7 +22,7 @@ mod routing;
 mod statements;
 mod storage;
 
-pub use approval::{ApprovalApplicantStep, ApprovalAttempt, ApprovalBinding, ApprovalRole, ApprovalTls,
+pub use approval::{JoinRequest, ApprovalApplicantStep, ApprovalAttempt, ApprovalBinding, ApprovalRole, ApprovalTls,
     ApprovalTlsStep, ApproverRole, ConfirmedApproval, PendingApprovalApplicant, RegisteredApprovalApplicant, VerifiedApprovalApplicant};
 pub use authority::Authority;
 pub use directory_possession::{DirectoryKeyChallenge, DirectoryKeyProof};

@@ -3,88 +3,7 @@ import MyTermUI
 import SafariServices
 import SwiftUI
 
-/// The conversations of a server, beside its terminals in the server sidebar.
-struct ServerConversationSection: View {
-    let scene: SceneModel
-    let server: CompanionConversationServer
-    let retry: () -> Void
-    @AppStorage(CompanionConversationServer.settingKey) private var usesConversations = false
-    @State private var choosesFolder = false
-
-    var body: some View {
-        Section("Conversations") {
-            switch server.availability {
-            case .checking:
-                ProgressView("Checking for conversations")
-            case .needsUpdate:
-                Label(CompanionConversationServer.needsUpdateMessage, systemImage: "arrow.up.circle")
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("conversations-need-update")
-            case .unreachable:
-                Label("Conversations are unavailable.", systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.secondary)
-                Button("Retry", action: retry)
-            case .available:
-                status
-                rows
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var status: some View {
-        switch server.listStatus {
-        case .live:
-            EmptyView()
-        case .connecting:
-            ProgressView("Connecting")
-        case .reconnecting:
-            Label("Reconnecting. This list may be out of date.", systemImage: "arrow.clockwise")
-                .foregroundStyle(.secondary)
-        case .failed(let message):
-            Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-            Button("Retry") { Task { await server.retryList() } }
-        }
-    }
-
-    @ViewBuilder
-    private var rows: some View {
-        if server.conversations.isEmpty, server.listStatus == .live {
-            Text("No conversations yet.").foregroundStyle(.secondary)
-        }
-        ForEach(server.conversations) { summary in
-            Button {
-                scene.showConversation(ConversationRoute(
-                    serverID: server.serverID, conversationID: summary.id, baseFolder: summary.baseFolder))
-            } label: {
-                CompanionConversationRow(summary: summary)
-            }
-            .accessibilityIdentifier("conversation-\(summary.id)")
-        }
-        if let notice = server.olderConversationsNotice {
-            Text(notice).font(.footnote).foregroundStyle(.secondary)
-                .accessibilityIdentifier("older-conversations-not-shown")
-        }
-        if usesConversations {
-            Button("New conversation", systemImage: "plus.bubble") {
-                if let unsent = server.resumedNewConversation() {
-                    scene.showConversation(unsent)
-                } else {
-                    choosesFolder = true
-                }
-            }
-                .accessibilityIdentifier("new-conversation")
-                .sheet(isPresented: $choosesFolder) {
-                    ServerFolderPicker(server: server) { folder in
-                        choosesFolder = false
-                        scene.showConversation(.new(serverID: server.serverID, baseFolder: folder))
-                    }
-                }
-        }
-    }
-}
-
-/// One conversation in the server sidebar. Its state is drawn with the glyphs a terminal's agent
+/// One conversation in a list. Its state is drawn with the glyphs a terminal's agent
 /// has, so the two lists read the same way.
 struct CompanionConversationRow: View {
     let summary: ConversationSummary
@@ -131,7 +50,7 @@ struct CompanionConversationRow: View {
 }
 
 /// Asks for a folder on the server: one used before, or one found by browsing.
-private struct ServerFolderPicker: View {
+struct ServerFolderPicker: View {
     let server: CompanionConversationServer
     let choose: (String) -> Void
     @State private var browser = ServerFolderBrowser()
@@ -189,24 +108,65 @@ private struct ServerFolderPicker: View {
 
 struct ConversationScreen: View {
     let scene: SceneModel
-    let route: ConversationRoute
+    private let openedRoute: ConversationRoute
     /// Inside a workspace pane the workspace owns the navigation title.
-    var embedded = false
+    private let embedded: Bool
+    @State private var choosesFolder = false
+
+    init(scene: SceneModel, route: ConversationRoute, embedded: Bool = false) {
+        self.scene = scene
+        openedRoute = route
+        self.embedded = embedded
+    }
+
+    private var route: ConversationRoute { scene.currentConversationRoute(openedRoute) }
 
     var body: some View {
-        if let server = scene.conversations(for: route.serverID),
-           let model = server.model(for: route) {
-            ConversationPane(server: server, model: model, embedded: embedded)
-                .onAppear { server.appeared(model, for: route) }
-                .onDisappear { server.disappeared(model, for: route) }
-                .id(ObjectIdentifier(model))
+        if let problem = scene.serverProblem(route.serverID) {
+            ContentUnavailableView(problem, systemImage: "network.slash",
+                                   description: Text("This conversation resumes once the server is ready."))
+        } else if let server = scene.conversations(for: route.serverID) {
+            if route.conversationID == nil, route.baseFolder.isEmpty, let tabID = route.tabID {
+                ContentUnavailableView {
+                    Label("Choose a folder", systemImage: "folder")
+                } description: {
+                    Text("The conversation starts in a folder on \(server.name).")
+                } actions: {
+                    Button("Choose folder") { choosesFolder = true }.buttonStyle(.borderedProminent)
+                }
+                .sheet(isPresented: $choosesFolder) {
+                    ServerFolderPicker(server: server) { folder in
+                        choosesFolder = false
+                        Task { await choose(folder, tabID: tabID) }
+                    }
+                }
+            } else if let model = server.model(for: route) {
+                ConversationPane(scene: scene, server: server, model: model, embedded: embedded)
+                    .onAppear { server.appeared(model, for: route) }
+                    .onDisappear { server.disappeared(model, for: route) }
+                    .id(ObjectIdentifier(model))
+            } else {
+                ProgressView("Connecting to \(server.name)")
+            }
         } else {
             ContentUnavailableView("This conversation is not connected", systemImage: "bubble.left.and.bubble.right")
         }
     }
+
+    private func choose(_ folder: String, tabID: UUID) async {
+        do {
+            try await scene.account?.edit { layout in
+                try layout.updateTab(tabID) { tab in
+                    tab.conversation?.baseFolder = folder
+                    tab.conversation?.folder = folder
+                }
+            }
+        } catch { scene.errorMessage = error.localizedDescription }
+    }
 }
 
 private struct ConversationPane: View {
+    let scene: SceneModel
     @Bindable var server: CompanionConversationServer
     let model: ConversationViewModel
     let embedded: Bool
@@ -215,6 +175,11 @@ private struct ConversationPane: View {
 
     var body: some View {
         titled
+            .onChange(of: server.serverTarget) { _, target in
+                guard isPresenting, let target else { return }
+                server.serverTarget = nil
+                Task { await scene.openFromConversation(target.url, route: target.route) }
+            }
             .sheet(isPresented: Binding(
                 get: { isPresenting && server.isPickingFolder },
                 set: { if !$0 { server.finishPickingFolder(nil) } }
@@ -247,7 +212,7 @@ private struct ConversationPane: View {
     }
 }
 
-/// The conversations a paired Mac already has, for opening one in a pane.
+/// The conversations a server already has, for opening one in a pane.
 struct OpenConversationSheet: View {
     let server: CompanionConversationServer
     let open: (ConversationSummary) -> Void

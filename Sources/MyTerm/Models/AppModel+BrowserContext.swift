@@ -32,6 +32,21 @@ extension AppModel {
               let session = terminalSessions[target.sessionID] else {
             throw BrowserContextDeliveryError.targetUnavailable
         }
+        // A shell on another server cannot read a file of this Mac, so the picture goes there.
+        if let remote = session as? RemoteTerminalSession, let screenshot {
+            guard remote.canInsertText else { throw TerminalRemoteSessionError.inputTemporarilyUnavailable }
+            Task { [weak self] in
+                do {
+                    try await remote.insert(image: screenshot) { path in
+                        text + "\n\nScreenshot file on \(remote.serverName) (read this image): \(path)"
+                    }
+                    self?.revealTab(target.tabID, in: target.workspaceID)
+                } catch {
+                    self?.present(error)
+                }
+            }
+            return
+        }
         #if MYTERM_RUST_RELEASE_REHEARSAL
         let artifactRoot = artifactRoot ?? browserContextArtifactDirectory
         try FileManager.default.createDirectory(at: artifactRoot, withIntermediateDirectories: true,

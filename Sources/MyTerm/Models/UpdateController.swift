@@ -15,6 +15,15 @@ struct RestartClock: Sendable {
     )
 }
 
+struct PendingSwitchBack: Equatable {
+    let plan: ApplicationUpdatePlan
+    let release: AppRelease
+    let hidden: Int
+    let message: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.plan.id == rhs.plan.id }
+}
+
 /// Checks GitHub for a newer release and works out how this copy should be upgraded.
 ///
 /// Homebrew owns bundle replacement and its installation records; the app runs that upgrade
@@ -200,6 +209,8 @@ final class UpdateController {
         didSet { preferenceRoot.set(stableConfigurationChoice.rawValue, forKey: "updates.stableConfigurationChoice") }
     }
     private(set) var stagedUpdate: ApplicationUpdatePlan?
+    /// A verified update to an earlier release, waiting for a person to accept what it hides.
+    private(set) var pendingSwitchBack: PendingSwitchBack?
     private(set) var isPreparingRestart = false
     private let bundleURL: URL
     private let configurationDirectory: URL
@@ -488,7 +499,8 @@ final class UpdateController {
 
     /// Installation is independent of checking: a timer cannot erase progress or enable a second brew.
     func install(release requestedRelease: AppRelease? = nil) async {
-        guard installation != .running, !serverActivationInFlight, supportsInAppInstallation else { return }
+        guard installation != .running, !serverActivationInFlight, supportsInAppInstallation,
+              pendingSwitchBack == nil else { return }
         guard var release = requestedRelease ?? status.release else {
             installation = .failed("Check for an available update before installing.")
             return
@@ -527,23 +539,29 @@ final class UpdateController {
                     stableChoice: needsStableConfigurationChoice ? stableConfigurationChoice : nil) { [weak self] message in
                         await self?.appendOutput(Data((message + "\n").utf8))
                     }
-                do {
-                    if let previous = stagedUpdate { try ApplicationUpdate.retirePreparedUpdate(previous) }
-                } catch {
-                    do { try ApplicationUpdate.retirePreparedUpdate(prepared) }
-                    catch { installationOutput += "\nCould not discard unused prepared update: \(error.localizedDescription)" }
-                    throw error
+                switch ServerSwitchBack.verdict(
+                    currentVersion: prepared.sourceVersion, targetVersion: prepared.version, target: prepared.staged,
+                    restoreDirectory: ServerSwitchBack.bundledRestoreDirectory(
+                        configurationDirectory: prepared.configurationDirectory)) {
+                case .goAhead:
+                    try await accept(prepared, release: release)
+                case .wait(let reason):
+                    discard(prepared)
+                    throw ApplicationUpdateError.invalid(reason)
+                case .confirm(let hidden, let message):
+                    pendingSwitchBack = PendingSwitchBack(plan: prepared, release: release,
+                                                          hidden: hidden, message: message)
+                    installation = .ready
                 }
-                if release.channel == installedChannel {
-                    await activateServer(.installed(prepared.staged, release))
-                }
-                stagedUpdate = prepared
-                verifiedInstalledVersion = release.version
-                preferenceRoot.set(stagedUpdate?.manifestURL.path, forKey: "updates.stagedManifest")
-                installation = .installed
                 return
             }
             guard let command = upgradeCommand else { throw ApplicationUpdateError.invalid("No installer is available.") }
+            // Homebrew installs a bundle that can't be looked at first.
+            if let reason = ServerSwitchBack.refusal(
+                currentVersion: currentVersion.description, targetVersion: release.version.description, target: nil,
+                restoreDirectory: ServerSwitchBack.bundledRestoreDirectory(configurationDirectory: configurationDirectory)) {
+                throw ApplicationUpdateError.invalid(reason)
+            }
             let code = try await runUpgrade(command) { [weak self] data in
                 await self?.appendOutput(data)
             }
@@ -561,6 +579,52 @@ final class UpdateController {
         } catch {
             installation = .failed(error.localizedDescription)
         }
+    }
+
+    func confirmSwitchBack() async {
+        guard let pending = pendingSwitchBack else { return }
+        pendingSwitchBack = nil
+        installation = .running
+        var plan = pending.plan
+        plan.acceptedHiddenConversations = pending.hidden
+        do {
+            // Asked again: something can have started while the question was up.
+            try ApplicationUpdate.checkSwitchBack(plan)
+            try plan.save()
+            try await accept(plan, release: pending.release)
+        } catch {
+            discard(plan)
+            installation = .failed(error.localizedDescription)
+        }
+    }
+
+    func cancelSwitchBack() {
+        guard let pending = pendingSwitchBack else { return }
+        pendingSwitchBack = nil
+        discard(pending.plan)
+        installation = .ready
+    }
+
+    /// Takes a verified update as the one to install when the app quits.
+    private func accept(_ prepared: ApplicationUpdatePlan, release: AppRelease) async throws {
+        do {
+            if let previous = stagedUpdate { try ApplicationUpdate.retirePreparedUpdate(previous) }
+        } catch {
+            discard(prepared)
+            throw error
+        }
+        if release.channel == installedChannel {
+            await activateServer(.installed(prepared.staged, release))
+        }
+        stagedUpdate = prepared
+        verifiedInstalledVersion = release.version
+        preferenceRoot.set(prepared.manifestURL.path, forKey: "updates.stagedManifest")
+        installation = .installed
+    }
+
+    private func discard(_ prepared: ApplicationUpdatePlan) {
+        do { try ApplicationUpdate.retirePreparedUpdate(prepared) }
+        catch { installationOutput += "\nCould not discard unused prepared update: \(error.localizedDescription)" }
     }
 
     private func activateServer(_ request: ServerActivationRequest) async {

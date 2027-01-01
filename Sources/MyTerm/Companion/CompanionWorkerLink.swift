@@ -7,10 +7,16 @@ struct CompanionWorkerLink: Codable, Sendable {
     let relay: RelayEndpoint
     let accountID: UUID
     let approverSeed: Data
-    let routeSeed: Data
     var anchor: String?
     var directoryAgreementSeed: Data?
     var directoryAgreementOperation: UUID?
+    /// Set on a Mac that joined an account another machine holds: its key is an ordinary
+    /// client's and it keeps no authority.
+    var joined: Bool?
+    /// The server that approved this Mac, and so the one that approves other devices.
+    var approverName: String?
+
+    var isJoined: Bool { joined == true }
 
     var account: CloudflareRelayAccount {
         get throws {
@@ -33,11 +39,6 @@ struct CompanionWorkerLink: Codable, Sendable {
             return try P256.KeyAgreement.PrivateKey(rawRepresentation: directoryAgreementSeed)
         }
     }
-
-    /// The GUI owns this relay projection key. The Rust authority keeps its own canonical key.
-    var serverRoute: CloudflareRelayEndpointKey {
-        get throws { try CloudflareRelayEndpointKey(rawRepresentation: routeSeed) }
-    }
 }
 
 struct DeploymentCredentialAccount: Sendable {
@@ -56,12 +57,16 @@ actor CompanionWorkerLinkStore {
         self.authorityDirectory = authorityDirectory
     }
 
+    /// The authority folder of an account, which the account's server uses in place.
+    func authorityStateDirectory(relay: RelayEndpoint, accountID: UUID) -> URL {
+        authorityDirectory.appendingPathComponent(partition(relay: relay, accountID: accountID), isDirectory: true)
+    }
+
     func load(relay: RelayEndpoint, accountID: UUID) throws -> CompanionWorkerLink? {
         guard let data = try secrets.read(account: partition(relay: relay, accountID: accountID)) else { return nil }
         let link = try JSONDecoder().decode(CompanionWorkerLink.self, from: data)
         guard link.relay == relay, link.accountID == accountID else { throw RemoteError.wrongPeer }
         _ = try link.approverRoute
-        _ = try link.serverRoute
         return link
     }
 
@@ -71,12 +76,12 @@ actor CompanionWorkerLinkStore {
         defer { finishEnrollmentTurn(partition) }
         try Task.checkCancellation()
         var link: CompanionWorkerLink
-        if let saved = try load(relay: relay, accountID: accountID) {
+        // A join that the account no longer knows is not a founder's identity.
+        if let saved = try load(relay: relay, accountID: accountID), !saved.isJoined {
             link = saved
         } else {
             link = CompanionWorkerLink(relay: relay, accountID: accountID,
-                approverSeed: Curve25519.Signing.PrivateKey().rawRepresentation,
-                routeSeed: CloudflareRelayEndpointKey().rawRepresentation)
+                approverSeed: Curve25519.Signing.PrivateKey().rawRepresentation)
             try save(link)
         }
         try FileManager.default.createDirectory(at: authorityDirectory, withIntermediateDirectories: true,
@@ -91,6 +96,14 @@ actor CompanionWorkerLinkStore {
         link.anchor = binding.anchor
         try save(link)
         return link
+    }
+
+    /// Keeps what a Mac was admitted with. It replaces whatever was saved for the account.
+    func saveJoined(relay: RelayEndpoint, accountID: UUID, anchor: String, signingKey: Curve25519.Signing.PrivateKey,
+                    agreementKey: P256.KeyAgreement.PrivateKey, approverName: String?) throws {
+        try save(CompanionWorkerLink(relay: relay, accountID: accountID, approverSeed: signingKey.rawRepresentation,
+                                     anchor: anchor, directoryAgreementSeed: agreementKey.rawRepresentation,
+                                     joined: true, approverName: approverName))
     }
 
     func recordEstablishedRelayLocation(_ link: CompanionWorkerLink, executable: URL) async throws {
@@ -135,28 +148,6 @@ actor CompanionWorkerLinkStore {
         try save(saved)
         _ = try await authority.registerDirectoryKey(binding: binding, role: .client, identity: identity,
                                                      agreement: key, operation: operation)
-    }
-
-    func approveNativeDevice(
-        _ link: CompanionWorkerLink, client: CloudflareRelayClient, executable: URL,
-        requestID: String, code: EndpointApprovalCode, serverDirectory: URL
-    ) async throws {
-        guard link.relay == client.relay else { throw RemoteError.wrongPeer }
-        let partition = partition(relay: link.relay, accountID: link.accountID)
-        await waitForEnrollmentTurn(partition)
-        defer { finishEnrollmentTurn(partition) }
-        try Task.checkCancellation()
-        let account = try link.account
-        let authority = enrollmentAuthority(partition: partition, executable: executable)
-        let binding = try await authority.savedBinding(pinnedAnchor: account.anchor)
-        try await authority.requireReadyLocalRelayServer(at: serverDirectory, pinnedAnchor: account.anchor)
-        try await registerFounderDirectoryKey(link: link, authority: authority, binding: binding)
-        guard let saved = try load(relay: link.relay, accountID: link.accountID),
-              let agreement = try saved.directoryAgreementKey else { throw RemoteError.authenticationRequired }
-        let approval = try CloudflareApprovalRendezvous(relay: client, approver: account, rendezvousID: requestID,
-            code: code, signingKey: saved.approver, agreementKey: agreement)
-        _ = try await approval.authenticate()
-        try await approval.completeAsApprover(in: authority, localServerDirectory: serverDirectory)
     }
 
     func publishRoutingRemovals(
@@ -286,7 +277,9 @@ actor CompanionWorkerLinkStore {
     private func deploymentContext(
         relay: RelayEndpoint, accountID: UUID, partition: String, executable: URL
     ) async throws -> (CompanionWorkerLink, LocalEnrollmentAuthorityClient, EnrollmentAccountBinding, EnrollmentMembershipStore) {
-        guard let link = try load(relay: relay, accountID: accountID) else { throw RemoteError.authenticationRequired }
+        guard let link = try load(relay: relay, accountID: accountID), !link.isJoined else {
+            throw RemoteError.authenticationRequired
+        }
         let anchor = try link.account.anchor
         let authority = enrollmentAuthority(partition: partition, executable: executable)
         let binding = try await authority.savedBinding(pinnedAnchor: anchor)

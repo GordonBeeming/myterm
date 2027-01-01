@@ -9,10 +9,10 @@ use crate::conversation::events::{
     TurnStatus, WaitingFor,
 };
 use crate::conversation::protocol::Failure;
-use crate::conversation::store::{Record, Resume, Store};
+use crate::conversation::store::{Intent, Record, Resume, Store};
 use crate::conversation::util;
 
-const STOPPED: &str = "The conversation server stopped while this was running.";
+pub const STOPPED: &str = "The conversation server stopped while this was running.";
 /// What a waiting client shows while a resume is owed.
 pub const RESUMING: &str = "Resuming the agent";
 pub const WAITING_FOR_SPACE: &str = "Waiting for disk space to resume";
@@ -60,11 +60,13 @@ pub fn instruction(lost: &str) -> String {
     )
 }
 
-pub fn gave_up(tries: usize) -> String {
-    format!(
-        "MyTerm tried {tries} times to resume the agent and it did not finish a turn. \
-         Send a message to carry on."
-    )
+/// `why` is what kept the agent from starting, if that is what went wrong the last time.
+pub fn gave_up(tries: usize, why: Option<&str>) -> String {
+    let why = why.map_or_else(
+        || "it did not finish a turn.".to_owned(),
+        |why| format!("it did not start. {why}"),
+    );
+    format!("MyTerm tried {tries} times to resume the agent and {why} Send a message to carry on.")
 }
 
 /// Whether an agent cut off in the middle of its work may be resumed for this conversation.
@@ -106,6 +108,73 @@ pub fn run(store: &mut Store, delays: &[Duration]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Brings a conversation that has just been copied from a host that could only archive it back to
+/// how it was before that. `intent` is from before the host was asked, when it was idle. If the
+/// agent started something in between, the archiving cut that off, and it is owed a resume.
+pub fn carry_over(store: &Store, delays: &[Duration], intent: &Intent) -> Result<(), Failure> {
+    let id = &intent.conversation;
+    let mut record = store.record(id)?;
+    let mut since = Vec::new();
+    let mut last = intent.head;
+    loop {
+        let page = store.after(id, last)?;
+        let Some(newest) = page.last() else {
+            break;
+        };
+        last = newest.seq;
+        since.extend(page.into_iter().map(|line| line.event));
+    }
+    let only_archived = since
+        .iter()
+        .all(|event| matches!(event.body(), Some(EventBody::StateChanged { .. })));
+    if only_archived {
+        // No client was shown these, and the numbers are free for what comes next.
+        store.cut(id, intent.head)?;
+        store.save_resume(id, &intent.resume)?;
+        record.summary = intent.summary.clone();
+        record.summary.archived = false;
+        return store.save(&record);
+    }
+    let append = |body: EventBody| -> Result<(), Failure> {
+        let event = Event::now(body)
+            .map_err(|_| Failure::internal("A conversation event could not be encoded."))?;
+        store.append(id, &event).map(|_| ())
+    };
+    let mut lost = String::new();
+    let mut cut_off = false;
+    for event in &since {
+        match event.body() {
+            Some(EventBody::StateChanged { state }) if !state.background.is_empty() => {
+                lost = lost_work(&state.background);
+            }
+            Some(EventBody::TurnCompleted { status, .. }) => {
+                cut_off = *status == TurnStatus::Interrupted;
+            }
+            Some(EventBody::MessageDelivery {
+                message,
+                delivery: Delivery::Undelivered,
+            }) => {
+                store.set_delivery(id, message, Delivery::Queued)?;
+                append(EventBody::MessageDelivery {
+                    message: message.clone(),
+                    delivery: Delivery::Queued,
+                })?;
+            }
+            _ => {}
+        }
+    }
+    record.summary.archived = false;
+    record.summary.state = State::waiting(WaitingFor::Message, None);
+    if cut_off && eligible(&record, &intent.resume) {
+        store.save_resume(id, &next_try(&intent.resume, delays, &lost))?;
+        record.summary.state = State::working(Some(RESUMING.into()));
+    }
+    append(EventBody::StateChanged {
+        state: record.summary.state.clone(),
+    })?;
+    store.save(&record)
+}
+
 /// What closing a conversation off wrote, for whoever is watching it.
 pub struct Closed {
     pub record: Record,
@@ -123,7 +192,7 @@ pub fn close(
 ) -> Result<Closed, Failure> {
     let mut events = Vec::new();
     let mut append = |conversation: &str, body: EventBody| -> Result<(), Failure> {
-        let event = Event::new(body)
+        let event = Event::now(body)
             .map_err(|_| Failure::internal("A conversation event could not be encoded."))?;
         let seq = store.append(conversation, &event)?;
         events.push((seq, event));
@@ -273,7 +342,7 @@ pub fn close(
         append(
             &id,
             EventBody::Error {
-                message: gave_up(delays.len()),
+                message: gave_up(delays.len(), None),
                 code: Some(RESUME_FAILED.into()),
             },
         )?;

@@ -15,41 +15,12 @@ enum WorkspacePresentationStyle: String, CaseIterable {
 
 private struct WorkspaceVisibilityRequest: Hashable {
     let ownerID: UUID?
-    /// Becomes available after the Mac handshake, so authentication completing
-    /// restarts attachment even when the relay connection identifier stays unchanged.
-    let connectionID: UUID?
     let routes: [TerminalRoute]
-}
-
-/// A conversation on screen, and where its tab sat.
-struct OpenConversationTab: Equatable {
-    let groupID: TabGroupID
-    let index: Int
-    let tab: RemoteTabProjection
-}
-
-extension RemoteWorkspaceItem {
-    /// Puts back conversations the Mac left out of its list, at the places they had.
-    func keeping(_ open: [OpenConversationTab]) -> RemoteWorkspaceItem {
-        let listed = Set(groups.flatMap(\.tabs).map(\.id))
-        let missing = open.filter { !listed.contains($0.tab.id) }
-        guard !missing.isEmpty else { return self }
-        return RemoteWorkspaceItem(
-            id: id, title: title, folderID: folderID, isPinned: isPinned, color: color, emoji: emoji,
-            preferences: preferences, layout: layout, focusedGroupID: focusedGroupID,
-            groups: groups.map { group in
-                var tabs = group.tabs
-                for kept in missing where kept.groupID == group.id {
-                    tabs.insert(kept.tab, at: min(kept.index, tabs.count))
-                }
-                return RemoteTabGroupProjection(id: group.id, selectedTabID: group.selectedTabID, tabs: tabs)
-            })
-    }
 }
 
 struct AdaptiveWorkspaceView: View {
     let scene: SceneModel
-    private let listedWorkspace: RemoteWorkspaceItem
+    let workspace: RemoteWorkspaceItem
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.self) private var environment
     @AppStorage("showTerminalKeys") private var showTerminalKeys = false
@@ -63,30 +34,14 @@ struct AdaptiveWorkspaceView: View {
     @State private var focusedGroupID: TabGroupID?
     @State private var maximizedGroupID: TabGroupID?
     @State private var showsTabOverview = false
-    @State private var openConversations: [OpenConversationTab] = []
+    @State private var newTab: NewTabRequest?
     @State private var hasShownCompact = false
 
     init(scene: SceneModel, workspace: RemoteWorkspaceItem) {
         self.scene = scene
-        listedWorkspace = workspace
+        self.workspace = workspace
     }
 
-    private var omitsConversations: Bool { scene.projection?.conversationsOmitted == true }
-    /// The Mac's list, with what is open here kept while conversations are left out of it. Only this
-    /// view sees the difference: positions sent to the Mac are read against the list it sent.
-    private var workspace: RemoteWorkspaceItem {
-        omitsConversations ? listedWorkspace.keeping(openConversations) : listedWorkspace
-    }
-    private var conversationsOnScreen: [OpenConversationTab] {
-        let shown: [(RemoteTabGroupProjection, RemoteTabProjection)] = usesWideLayout
-            ? workspace.groups.compactMap { group in selectedTab(in: group).map { (group, $0) } }
-            : resolvedCompactSelection.map { [$0] } ?? []
-        return shown.compactMap { group, tab in
-            guard tab.kind == .conversation,
-                  let index = group.tabs.firstIndex(where: { $0.id == tab.id }) else { return nil }
-            return OpenConversationTab(groupID: group.id, index: index, tab: tab)
-        }
-    }
     private var usesWideLayout: Bool { horizontalSizeClass == .regular && workspace.layout != nil }
     private var usesVerticalToolbar: Bool { environment.usesVerticalToolbar }
     private var validMaximizedGroupID: TabGroupID? {
@@ -126,7 +81,6 @@ struct AdaptiveWorkspaceView: View {
 
     var body: some View {
         let visibility = WorkspaceVisibilityRequest(ownerID: visibilityOwnerID,
-                                                    connectionID: scene.terminalAttachmentConnectionID,
                                                     routes: visibleRoutes)
         Group {
             if usesWideLayout, let layout = workspace.layout {
@@ -146,8 +100,19 @@ struct AdaptiveWorkspaceView: View {
                         }
                     }
             } else {
-                ContentUnavailableView("No terminals", systemImage: "terminal",
-                                       description: Text("Create a terminal in this workspace."))
+                ContentUnavailableView {
+                    Label("No tabs", systemImage: "terminal")
+                } description: {
+                    Text("Create a terminal in this workspace.")
+                } actions: {
+                    if let group = workspace.groups.first {
+                        Button("New terminal") {
+                            newTab = NewTabRequest(kind: .terminal, groupID: group.id, workspaceID: workspace.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("new-terminal")
+                    }
+                }
             }
         }
         .navigationTitle("")
@@ -219,27 +184,41 @@ struct AdaptiveWorkspaceView: View {
                 scene: scene, workspace: workspace, selection: toolbarSelection?.1.id,
                 terminalRoute: route(for:group:),
                 onSelect: selectFromOverview(tab:group:),
-                onCreate: createTab(kind:in:),
-                onOpenConversation: { summary, group in
-                    scene.openConversation(summary.id, in: group.id, of: workspace.id)
+                onCreate: createTab(kind:in:on:),
+                onOpenConversation: { summary, serverID, group in
+                    Task {
+                        do {
+                            let tabID = try await scene.openConversation(summary, on: serverID, in: group.id,
+                                                                         of: workspace.id)
+                            follow(tabID, in: group.id)
+                        } catch { scene.errorMessage = error.localizedDescription }
+                    }
                 }
             )
+        }
+        .serverChooser($newTab, account: scene.account) { request, serverID in
+            Task {
+                do {
+                    let tabID = try await scene.createTab(request.kind, in: request.groupID,
+                                                          of: request.workspaceID, on: serverID)
+                    follow(tabID, in: request.groupID)
+                } catch { scene.errorMessage = error.localizedDescription }
+            }
         }
         .onAppear {
             visibilityOwnerID = UUID()
             // Restored even when the pane it names is gone: `validMaximizedGroupID` renders that
-            // as unmaximised, and the Mac re-opening the pane should bring the layout back rather
-            // than having quietly dropped it.
+            // as unmaximised, and the pane coming back should bring the layout back rather than
+            // having quietly dropped it.
             if maximizedGroupID == nil,
                let remembered = paneSelections.maximizedGroupID(for: workspace.id) {
                 maximizedGroupID = remembered
                 // Focus follows it. A maximised pane is the only one on screen, and leaving focus
-                // on whichever pane the Mac happens to be on renders it as a bystander: no
+                // on another pane renders it as a bystander: no
                 // keyboard, and the terminal keys hidden until it is tapped.
                 if focusedGroupID == nil { focusedGroupID = remembered }
             }
         }
-        .onChange(of: conversationsOnScreen, initial: true) { _, shown in openConversations = shown }
         .onChange(of: compactOnScreen, initial: true) { _, selection in
             guard let selection else { return }
             if !hasShownCompact {
@@ -260,7 +239,11 @@ struct AdaptiveWorkspaceView: View {
             guard let requested, let tabID = requested.tabID,
                   workspace.groups.contains(where: { $0.id == requested.groupID }) else { return }
             scene.requestedTab = nil
-            guard usesWideLayout else { return }
+            guard usesWideLayout else {
+                tabChosenHere = tabID
+                scene.selectPane(requested, for: workspace.id)
+                return
+            }
             focusedGroupID = requested.groupID
             selectedTabs[requested.groupID] = tabID
             if validMaximizedGroupID != nil { setMaximised(requested.groupID) }
@@ -276,28 +259,25 @@ struct AdaptiveWorkspaceView: View {
                 let picked = selectedTabs[group.id]
                 let open = group.tabs.first { $0.id == picked }
                 if open == nil, scene.paneSelection(for: workspace.id)?.groupID == group.id { return }
-                // A picked tab closed since leaves the pane at its first one, not at the Mac's.
+                // A picked tab closed since leaves the pane at its first one.
                 select(group: group, tab: picked == nil ? selectedTab(in: group) : open)
             }
         }
         .task(id: visibility) {
-            // Attaching without a connection only raises an error the user cannot act on. The
-            // request carries the connection, so this runs again by itself once one is back.
-            guard let owner = visibility.ownerID, visibility.connectionID != nil,
-                  !Task.isCancelled else { return }
-            await scene.configureVisibleWorkspaceTerminals(visibility.routes, ownerID: owner)
+            guard let owner = visibility.ownerID, !Task.isCancelled else { return }
+            scene.configureVisibleWorkspaceTerminals(visibility.routes, ownerID: owner)
         }
         .onDisappear {
             if scene.shownWorkspaceTab == reportedTab { scene.shownWorkspaceTab = nil }
             visibilityOwnerID = nil
             guard let owner = visibility.ownerID else { return }
-            Task { await scene.clearVisibleWorkspaceTerminals(ownerID: owner) }
+            scene.clearVisibleWorkspaceTerminals(ownerID: owner)
         }
     }
 
     /// Maximising is a view choice this device makes about this workspace, so it is stored the way
     /// the compact pane choice is — otherwise every return to the workspace rebuilds this view and
-    /// drops back to the Mac's pane arrangement.
+    /// drops back to the shared pane arrangement.
     private func setMaximised(_ groupID: TabGroupID?) {
         maximizedGroupID = groupID
         paneSelections.setMaximizedGroupID(groupID, for: workspace.id)
@@ -349,7 +329,7 @@ struct AdaptiveWorkspaceView: View {
                 switcherStrip(identifier: "workspace-terminal-switcher",
                               selectedID: selectedTab.id.rawValue) {
                     ForEach(Array(selectedGroup.tabs.enumerated()), id: \.element.id) { index, tab in
-                        paneChip(title: tab.title, detail: nil,
+                        paneChip(title: tab.title, detail: scene.paneServerLabel(forTab: tab.id),
                                  isSelected: tab.id == selectedTab.id,
                                  identifier: "workspace-terminal-chip-\(index)") {
                             select(group: selectedGroup, tab: tab)
@@ -411,17 +391,12 @@ struct AdaptiveWorkspaceView: View {
 
     private func selectedTab(in group: RemoteTabGroupProjection) -> RemoteTabProjection? {
         group.tabs.first { $0.id == selectedTabs[group.id] }
-            ?? (omitsConversations ? group.tabs.first { tab in openConversations.contains { $0.tab.id == tab.id } } : nil)
             ?? group.tabs.first { $0.id == group.selectedTabID }
             ?? group.tabs.first
     }
 
     private func route(for tab: RemoteTabProjection, group: RemoteTabGroupProjection) -> TerminalRoute? {
-        guard tab.kind == .terminal, let sessionID = tab.terminalSessionID?.rawValue,
-              let connectionID = scene.selectedConnectionID else { return nil }
-        return TerminalRoute(connectionID: connectionID, workspaceID: workspace.id.rawValue,
-                             groupID: group.id.rawValue, tabID: tab.id.rawValue,
-                             sessionID: sessionID, title: tab.title)
+        scene.terminalRoute(for: tab, groupID: group.id, workspaceID: workspace.id)
     }
 
     @ViewBuilder
@@ -443,15 +418,13 @@ struct AdaptiveWorkspaceView: View {
                 ContentUnavailableView("Terminal unavailable", systemImage: "terminal")
             }
         case .browser:
-            if let connectionID = scene.selectedConnectionID {
-                BrowserMetadataView(scene: scene, route: BrowserRoute(
-                    connectionID: connectionID, workspaceID: workspace.id.rawValue,
-                    groupID: group.id.rawValue, tabID: tab.id.rawValue,
-                    title: tab.title, url: tab.browserURL
-                ), embedded: true)
+            if let route = scene.browserRoute(for: tab, groupID: group.id, workspaceID: workspace.id) {
+                BrowserMetadataView(scene: scene, route: route, embedded: true)
+            } else {
+                ContentUnavailableView("Browser unavailable", systemImage: tab.kind.companionSymbol)
             }
         case .conversation:
-            if let route = scene.conversationRoute(for: tab, groupID: group.id, workspaceID: workspace.id) {
+            if let route = scene.conversationRoute(for: tab) {
                 ConversationScreen(scene: scene, route: route, embedded: true)
                     .id(route.id)
             } else {
@@ -495,6 +468,13 @@ struct AdaptiveWorkspaceView: View {
                     .lineLimit(1)
             }
             .accessibilityIdentifier("pane-tab-picker")
+            if let server = scene.paneServerLabel(forTab: tab.id) {
+                Text(server)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .accessibilityLabel("On \(server)")
+                    .accessibilityIdentifier("pane-server-label")
+            }
             Spacer()
             Button(maximizedGroupID == group.id ? "Restore panes" : "Maximise pane",
                    systemImage: maximizedGroupID == group.id ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
@@ -514,16 +494,21 @@ struct AdaptiveWorkspaceView: View {
         .background(.bar)
     }
 
-    /// Tab creation leaves the Mac's selection alone. This client follows the new tab.
-    private func createTab(kind: RemoteTabKind, in group: RemoteTabGroupProjection) async throws {
-        let tabID = try await scene.createTab(kind, in: group.id, of: workspace.id)
-        focusedGroupID = group.id
-        selectedTabs[group.id] = tabID
+    private func createTab(kind: RemoteTabKind, in group: RemoteTabGroupProjection,
+                           on serverID: String) async throws {
+        let tabID = try await scene.createTab(kind, in: group.id, of: workspace.id, on: serverID)
+        follow(tabID, in: group.id)
+    }
+
+    /// Selection belongs to each device, so this one moves to what it just made.
+    private func follow(_ tabID: TabID, in groupID: TabGroupID) {
+        focusedGroupID = groupID
+        selectedTabs[groupID] = tabID
         if usesWideLayout {
-            if validMaximizedGroupID != nil { setMaximised(group.id) }
+            if validMaximizedGroupID != nil { setMaximised(groupID) }
         } else {
             tabChosenHere = tabID
-            scene.selectPane(PaneSelection(groupID: group.id, tabID: tabID), for: workspace.id)
+            scene.selectPane(PaneSelection(groupID: groupID, tabID: tabID), for: workspace.id)
         }
     }
 
