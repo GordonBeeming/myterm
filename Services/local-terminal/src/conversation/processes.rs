@@ -237,23 +237,22 @@ pub fn commands_of(agent: Started) -> io::Result<Commands> {
         return Ok(groups);
     }
     let table = table()?;
-    let Some(own) = table.get(&agent.pid).map(|process| process.group) else {
+    let Some(own) = table.get(&agent.pid).map(|process| process.session) else {
         return Ok(groups);
     };
-    // SAFETY: getuid and getpgrp have no preconditions.
-    let (user, host) = unsafe { (libc::getuid(), libc::getpgrp()) };
+    // SAFETY: getuid has no preconditions.
+    let user = unsafe { libc::getuid() };
     for (&pid, process) in &table {
         let group = libc::pid_t::try_from(process.group).map_err(io::Error::other)?;
-        if process.group == own || process.user != user || group <= 1 || group == host {
+        // The host and every agent share one session, and there a process can join another agent's
+        // group. Nothing can join a group of a session it was not started in.
+        if process.session == own || process.user != user || group <= 1 {
             continue;
         }
-        // Its leader says whose a group is: a process can join one that another agent leads. With
-        // the leader gone, only a session that began with the group is known to be a command's.
-        let is_ours = match table.get(&group) {
-            Some(leader) => is_below(&table, leader, agent.pid),
-            None => process.session == group && is_below(&table, process, agent.pid),
-        };
-        if is_ours {
+        let began_below = table
+            .get(&process.session)
+            .is_some_and(|leader| is_below(&table, leader, agent.pid));
+        if began_below || is_below(&table, process, agent.pid) {
             // Nothing if it ended since the list was read.
             groups.entry(group).or_default().extend(Started::of(pid));
         }
@@ -265,8 +264,12 @@ pub fn commands_of(agent: Started) -> io::Result<Commands> {
 pub fn end_commands(commands: &mut Commands) -> io::Result<()> {
     let mut outcome = Ok(());
     commands.retain(|&group, members| {
-        // The number may be another group's by now, unless something of it still runs.
-        if !members.iter().any(|member| Started::of(member.pid) == Some(*member)) {
+        // The number may be another group's by now, unless something of it is still in it.
+        let is_there = members.iter().any(|member| {
+            // SAFETY: getpgid has no preconditions.
+            Started::of(member.pid) == Some(*member) && unsafe { libc::getpgid(member.pid) } == group
+        });
+        if !is_there {
             return false;
         }
         match end(group) {

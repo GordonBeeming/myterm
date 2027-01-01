@@ -464,7 +464,10 @@ final class AccountModel {
     /// device that moved or renamed a tab meanwhile keeps it, and its session keeps running.
     func finishClosing(_ tabs: [AccountLayout.Tab]) async {
         willClose(tabs)
-        for tab in tabs where tab.kind == .conversation { conversations[tab.serverID]?.tabClosed(tab.id.accountUUID) }
+        // One that names its conversation already is ended with the other stops, unless it is shown elsewhere.
+        for tab in tabs where tab.kind == .conversation && PendingStop(tab) == nil {
+            conversations[tab.serverID]?.tabClosed(tab.id.accountUUID)
+        }
         if await saveLayout() { await stopClosedSessions() }
     }
 
