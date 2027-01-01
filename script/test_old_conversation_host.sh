@@ -37,7 +37,7 @@ fi
     (cd "$repository/Services/local-terminal" && cargo +1.99.1 build --bin myterm-server)
 cp "${NEW_SERVER:-$target/debug/myterm-server}" "$scratch/new-server"
 (cd "$repository/Services/local-terminal" &&
-    cargo +1.99.1 test --no-run --test conversation_moves --message-format=json-render-diagnostics) \
+    cargo +1.99.1 test --no-run --features slow-tests --test conversation_moves --message-format=json-render-diagnostics) \
     >"$scratch/build.jsonl"
 program=$(sed -n 's/.*"executable":"\([^"]*conversation_moves-[^"]*\)".*/\1/p' "$scratch/build.jsonl" | tail -1)
 [[ -x "$program" ]] || { echo "The tests did not build" >&2; exit 1; }

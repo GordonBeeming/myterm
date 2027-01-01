@@ -42,6 +42,8 @@ final class ConversationSocketTransportTests: XCTestCase {
         try host.listen()
         let peer = OSAllocatedDescriptor()
         let stillOpen = expectation(description: "the descriptor was still open")
+        // Releasing the transport closes it again, and may find the reader still on its way out.
+        stillOpen.assertForOverFulfill = false
         let transport = ConversationSocketTransport(
             path: host.path, initialDelay: 0.02, maximumDelay: 0.05, authenticate: { _ in },
             beforeShutdown: { descriptor in

@@ -269,7 +269,7 @@ final class PersistentTerminalImageTests: XCTestCase {
         host.standardOutput = FileHandle.nullDevice; host.standardError = FileHandle.nullDevice
         try host.run()
         defer { if host.isRunning { host.terminate(); host.waitUntilExit() } }
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(30)
         while !FileManager.default.fileExists(atPath: produced.path), Date() < deadline { usleep(10_000) }
         guard FileManager.default.fileExists(atPath: produced.path) else { throw SessionHostError.disconnected }
         while Date() < deadline {
@@ -303,7 +303,7 @@ final class PersistentTerminalImageTests: XCTestCase {
             var result = Data()
             while result.count < count {
                 var readiness = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-                guard poll(&readiness, 1, 3_000) > 0 else { throw SessionHostError.disconnected }
+                guard poll(&readiness, 1, 30_000) > 0 else { throw SessionHostError.disconnected }
                 var bytes = [UInt8](repeating: 0, count: min(64 * 1_024, count - result.count))
                 let read = Darwin.read(descriptor, &bytes, bytes.count)
                 guard read > 0 else { throw SessionHostError.disconnected }

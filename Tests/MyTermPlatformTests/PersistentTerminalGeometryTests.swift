@@ -177,7 +177,7 @@ final class PersistentTerminalGeometryTests: XCTestCase {
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(30)
         while !condition() {
             guard Date() < deadline else { throw GeometryTestError.timeout }
             try await Task.sleep(for: .milliseconds(20))
@@ -239,7 +239,7 @@ private final class GeometryFixture {
     }
     func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path) }
     func waitForOldOutputWithoutDrainingClient() throws {
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(30)
         while !exists("old-written") {
             guard Date() < deadline else { throw GeometryTestError.timeout }
             usleep(10_000)

@@ -452,8 +452,9 @@ final class MyTermStartup {
                                 namespace: namespace, executable: LocalRustWorkspaceTerminalEngine.bundledExecutable,
                                 selectedExecutable: { try server.activeExecutable() }))
         model.serverLoginStart = Self.loginStartSetting(namespace: namespace)
+        let bundledServer = LocalRustWorkspaceTerminalEngine.bundledExecutable
         model.serverAccount = Self.serverAccount(namespace: namespace) {
-            try server.activeExecutable() ?? LocalRustWorkspaceTerminalEngine.bundledExecutable
+            try server.activeExecutable() ?? bundledServer
         }
         model.recordAccountDeletions()
         return model

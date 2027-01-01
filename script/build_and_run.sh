@@ -214,7 +214,13 @@ if [[ "$RUST_RELEASE_REHEARSAL" == "1" ]]; then
 else
   SIGNING_IDENTITY="$(myterm_select_signing_identity "$DISTRIBUTION")"
 fi
-if [[ "$LOCAL_RUST_TERMINAL" == "1" && "$SIGNING_IDENTITY" == "-" ]]; then
+# Pull requests build the release bundle without the certificate. Version 0.0.0 is never released,
+# so this can't produce an ad hoc build that anyone could ship.
+if [[ "${MYTERM_AD_HOC_RELEASE_CHECK:-0}" == "1" && "$VERSION" != "0.0.0" ]]; then
+  echo "MYTERM_AD_HOC_RELEASE_CHECK only builds version 0.0.0." >&2
+  exit 2
+fi
+if [[ "$LOCAL_RUST_TERMINAL" == "1" && "$SIGNING_IDENTITY" == "-" && "${MYTERM_AD_HOC_RELEASE_CHECK:-0}" != "1" ]]; then
   echo "The local Rust terminal requires an Apple-issued signing identity." >&2
   exit 2
 fi
