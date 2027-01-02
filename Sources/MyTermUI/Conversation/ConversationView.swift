@@ -177,7 +177,11 @@ public struct ConversationView: View {
         } else if model.conversationID == nil {
             ConversationNewContent(model: model)
         } else if model.entries.isEmpty {
-            if model.isLive {
+            if let problem = model.earlierProblem {
+                ConversationNotice(title: "This conversation could not be loaded", message: problem) {
+                    Button("Try again") { model.loadEarlier() }.buttonStyle(ConversationButtonStyle())
+                }
+            } else if model.isLive, !model.hasEarlier {
                 ConversationNotice(
                     title: "Ask \(model.agentName) about \(ConversationWording.folderName(model.summary?.folder ?? model.baseFolder))",
                     message: "It works on \(model.serverName). You'll see what it's doing as a headline, "
@@ -187,6 +191,8 @@ public struct ConversationView: View {
                 ProgressView("Loading conversation…")
                     .conversationFont()
                     .foregroundStyle(Theme.textSecondary)
+                    // The newest part can be all one piece of work, which shows with its beginning.
+                    .onChange(of: model.isLive, initial: true) { if model.isLive { model.loadEarlier() } }
             }
         } else {
             ConversationTranscript(model: model)

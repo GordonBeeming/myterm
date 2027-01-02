@@ -6,7 +6,10 @@ struct ConversationTranscript: View {
     @AppStorage(ConversationTimes.settingKey) private var showsTimes = false
     @State private var details = ConversationDetailTexts()
     @State private var scroll = ConversationScrollReporter()
+    @State private var reading = ConversationReadingPlace()
     private static let bottom = "conversation-bottom"
+    /// How close to the top, in heights of the view, the part before it is asked for.
+    private static let loadsWithin: CGFloat = 2
     private static let space = "conversation-scroll"
 
     var body: some View {
@@ -15,8 +18,10 @@ struct ConversationTranscript: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
+                        if model.hasEarlier { ConversationEarlierRow(model: model) }
                         LazyVStack(spacing: Theme.Spacing.lg) {
-                            ForEach(ConversationTranscriptRow.byEntry(rows), id: \.first?.id) { entry in
+                            ForEach(ConversationTranscriptRow.byEntry(rows), id: \.place) { entry in
+                                let place = ConversationPlaceNoting(reading: reading, place: entry.place, space: Self.space)
                                 if case .group = entry.first?.part {
                                     // Its own stack, so the height of a row not built yet is judged
                                     // by the rows of this group and not by whole messages. A bad
@@ -24,8 +29,9 @@ struct ConversationTranscript: View {
                                     LazyVStack(spacing: 0) {
                                         ForEach(entry) { timed($0) }
                                     }
+                                    .modifier(place)
                                 } else {
-                                    ForEach(entry) { timed($0) }
+                                    ForEach(entry) { timed($0) }.modifier(place)
                                 }
                             }
                         }
@@ -41,6 +47,15 @@ struct ConversationTranscript: View {
                                 viewportHeight: viewport.size.height, rows: rows.count)
                             model.scrollChanged(offset: position.offset, contentHeight: position.contentHeight,
                                                 viewportHeight: viewport.size.height)
+                            scroll.offset = -frame.minY
+                            if model.hasEarlier, !scroll.isChecking {
+                                scroll.isChecking = true
+                                // Once the position has settled: what was just put in front moves it.
+                                Task {
+                                    scroll.isChecking = false
+                                    if scroll.offset < Self.loadsWithin * viewport.size.height { model.loadEarlier() }
+                                }
+                            }
                             if model.isPinnedToBottom, frame.maxY - viewport.size.height > 2 {
                                 proxy.scrollTo(Self.bottom, anchor: .bottom)
                             }
@@ -49,6 +64,9 @@ struct ConversationTranscript: View {
                 }
                 .coordinateSpace(name: Self.space)
                 .defaultScrollAnchor(.bottom)
+                // Opened anew when the earlier parts are let go: a lazy stack that suddenly gets much
+                // shorter can be left at its end with none of its rows built.
+                .id(model.timeline?.beginnings)
                 #if os(macOS)
                 .background(ConversationSidewaysScroll { showsTimes = $0 })
                 #endif
@@ -56,6 +74,12 @@ struct ConversationTranscript: View {
                 .onChange(of: viewport.size.height) {
                     if model.isPinnedToBottom { proxy.scrollTo(Self.bottom, anchor: .bottom) }
                 }
+                .onChange(of: model.timeline?.firstSequence) {
+                    guard !model.isPinnedToBottom,
+                          let anchor = reading.anchor(viewportHeight: viewport.size.height) else { return }
+                    proxy.scrollTo(anchor.place, anchor: anchor.point)
+                }
+                .onChange(of: model.timeline?.beginnings) { model.closeDetailsLetGo() }
                 .overlay(alignment: .bottom) {
                     if !model.isPinnedToBottom {
                         Button {
@@ -89,6 +113,31 @@ struct ConversationTranscript: View {
                 details.text(for: item, $0)
             }
         }
+    }
+}
+
+/// Above the first message while the conversation goes further back. Its height is the same whatever
+/// it says, so that nothing below it moves.
+private struct ConversationEarlierRow: View {
+    let model: ConversationViewModel
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            if let problem = model.earlierProblem {
+                Text("Earlier messages could not be loaded. \(problem)")
+                    .lineLimit(1)
+                    .help(problem)
+                Button("Try again") { model.loadEarlier() }.buttonStyle(ConversationButtonStyle())
+            } else {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+                Text("Loading earlier messages…")
+            }
+        }
+        .conversationFont(ConversationMetrics.small)
+        .foregroundStyle(Theme.textSecondary)
+        .frame(maxWidth: .infinity)
+        .frame(height: ConversationMetrics.target + 2 * Theme.Spacing.md)
+        .accessibilityElement(children: .combine)
     }
 }
 

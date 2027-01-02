@@ -179,6 +179,7 @@ extension ConversationViewModel {
     /// once that send has run, so `isSending` says when.
     public func shutDown() {
         isShutDown = true
+        reportReading()
         takeBackHeld()
     }
 

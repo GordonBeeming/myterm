@@ -524,6 +524,7 @@ final class CompanionConversationServer {
         if newConversation?.model === model { newConversation = nil }
         models = models.filter { $0.value !== model }
         modelRoutes[ObjectIdentifier(model)] = nil
+        model.shutDown()
         guard let conversation = model.conversationID, let session else { return }
         Task {
             // Opened again in the meantime, it stays followed.

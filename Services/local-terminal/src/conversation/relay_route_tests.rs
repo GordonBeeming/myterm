@@ -829,6 +829,45 @@ fn two_lanes_of_one_device_follow_a_conversation_at_once() -> io::Result<()> {
 
 #[test]
 #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
+fn a_conversation_opens_with_its_newest_part_and_the_rest_is_there_to_ask_for() -> io::Result<()> {
+    let bridge = Bridge::with_host()?;
+    let mut phone = bridge.client()?;
+    let _owner = bridge.owner()?;
+    phone.hello()?;
+    let conversation = phone.create(&bridge.folder())?;
+    phone.subscribe(&conversation)?;
+    phone.ok(kind::SEND, "send", json!({"conversation": conversation, "text": "hi"}))?;
+    phone.event("turn.completed")?;
+
+    let body = json!({"conversation": conversation, "after": 0, "latest": 2});
+    let page = phone.ok(kind::SUBSCRIBE, "newest", body)?;
+    let events = page["events"].as_array().unwrap();
+    let head = page["head"].as_u64().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!((&page["live"], &events[1]["seq"]), (&json!(true), &json!(head)));
+    let context = page["context"].as_array().unwrap();
+    assert!(context.iter().any(|line| line["event"]["type"] == "conversation.created"));
+    assert!(context.iter().all(|line| line["seq"].as_u64() < events[0]["seq"].as_u64()));
+
+    let body = json!({"conversation": conversation, "before": events[0]["seq"], "limit": 256});
+    let earlier = phone.ok(kind::HISTORY, "earlier", body)?;
+    assert_eq!(earlier["events"].as_array().unwrap().len() as u64, head - 2);
+    assert_eq!(earlier["context"], json!([]));
+
+    // Followed from there on.
+    phone.ok(kind::SEND, "again", json!({"conversation": conversation, "text": "more"}))?;
+    assert_eq!(phone.event("message.user")?["text"], "more");
+
+    // A client that doesn't ask for it gets what it always did.
+    let body = json!({"conversation": conversation, "after": 0});
+    let page = phone.ok(kind::SUBSCRIBE, "all", body)?;
+    assert_eq!(page["events"][0]["seq"], 1);
+    assert!(page.get("context").is_none());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(feature = "offline-tests"), ignore = "offline: relay")]
 fn conversations_go_on_when_the_terminal_ends_and_another_opens() -> io::Result<()> {
     for goodbye in [
         (END, b"Detached from local terminal session".as_slice()),

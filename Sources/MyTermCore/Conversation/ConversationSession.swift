@@ -48,6 +48,10 @@ public final class ConversationSession {
     public private(set) var subscriptionProblems: [String: String] = [:]
     /// Conversations whose transcript has caught up and is receiving live events.
     public private(set) var liveConversations: Set<String> = []
+    /// Conversations whose earlier part is on its way.
+    public private(set) var loadingEarlier: Set<String> = []
+    /// Why the earlier part of a conversation could not be loaded.
+    public private(set) var earlierProblems: [String: String] = [:]
     /// The last frame that could not be read.
     public private(set) var protocolProblem: String?
 
@@ -55,6 +59,7 @@ public final class ConversationSession {
     @ObservationIgnored private let client: ConversationClientInfo
     @ObservationIgnored private let timeout: Duration
     @ObservationIgnored private let helloRetryWindow: Duration
+    @ObservationIgnored private let trimDelay: Duration
     @ObservationIgnored private var assembler = ConversationPartAssembler()
     @ObservationIgnored private var pending: [String: Pending] = [:]
     @ObservationIgnored private var reader: Task<Void, Never>?
@@ -68,6 +73,18 @@ public final class ConversationSession {
     /// Messages the log never took, kept when their transcript is dropped.
     @ObservationIgnored private var unlogged: [String: [ConversationTimeline.LocalMessage]] = [:]
     private static let keptClosedTimelines = 8
+    /// Events on their way to a transcript, which shows them once it has them all.
+    @ObservationIgnored private var gathered: [String: [ConversationSequencedEvent]] = [:]
+    /// The views that show an earlier part of a conversation, which has to stay.
+    @ObservationIgnored private var readers: [String: Set<UUID>] = [:]
+    @ObservationIgnored private var trims: [String: Task<Void, Never>] = [:]
+    /// With more events than this held, a transcript goes back to its newest part.
+    private static let heldEventLimit = 3 * ConversationProtocol.latestEvents
+    private static let earlierEvents = 3 * ConversationProtocol.maximumHistoryLimit
+    /// Large events come few to a reply.
+    private static let earlierRequests = 6
+    /// How many events it took to fill the view at the end, which has to stay.
+    @ObservationIgnored private var needed: [String: Int] = [:]
 
     private struct Pending {
         /// Runs in the reader, before the next frame, so a page is applied ahead of the pushes behind it.
@@ -79,11 +96,13 @@ public final class ConversationSession {
     }
 
     public init(transport: any ConversationTransport, client: ConversationClientInfo,
-                timeout: Duration = .seconds(30), helloRetryWindow: Duration = .seconds(30)) {
+                timeout: Duration = .seconds(30), helloRetryWindow: Duration = .seconds(30),
+                trimDelay: Duration = .seconds(30)) {
         self.transport = transport
         self.client = client
         self.timeout = timeout
         self.helloRetryWindow = helloRetryWindow
+        self.trimDelay = trimDelay
     }
 
     public func start() {
@@ -127,6 +146,11 @@ public final class ConversationSession {
         opened.remove(conversation)
         liveConversations.remove(conversation)
         syncs.removeValue(forKey: conversation)?.task.cancel()
+        trims.removeValue(forKey: conversation)?.cancel()
+        gathered[conversation] = nil
+        earlierProblems[conversation] = nil
+        needed[conversation] = nil
+        readers[conversation] = nil
         retire(conversation)
         guard isReady else { return }
         do {
@@ -147,7 +171,9 @@ public final class ConversationSession {
         closed.append(conversation)
         var excess = closed.count - Self.keptClosedTimelines
         // A send still waiting for its reply has to find its transcript.
-        for candidate in closed where excess > 0 && timelines[candidate]?.isSending != true {
+        for candidate in closed where timelines[candidate]?.isSending != true {
+            // A long one is as quick to get again as to keep.
+            guard excess > 0 || (timelines[candidate]?.heldEvents ?? 0) > Self.heldEventLimit else { continue }
             if let messages = timelines[candidate]?.local {
                 unlogged[candidate] = messages.isEmpty ? nil : messages
             }
@@ -579,6 +605,7 @@ public final class ConversationSession {
             guard opened.contains(push.conversation) else { return }
             timelines[push.conversation]?.apply(push.event, seq: push.seq, at: push.at)
             if timelines[push.conversation]?.needsCatchUp != nil { synchronize(push.conversation) }
+            trimIfLong(push.conversation)
         case .listUpdate:
             upsert(try decoder.decode(ConversationListUpdate.self, from: frame.payload).summary)
         case .part, nil:
@@ -592,45 +619,49 @@ public final class ConversationSession {
 
     // MARK: Catch-up
 
-    private func synchronize(_ conversation: String) {
+    /// `restarting` swaps what is held for the newest part, which leaves the transcript as live as it was.
+    private func synchronize(_ conversation: String, restarting: Bool = false) {
         guard isReady, syncs[conversation] == nil else { return }
-        liveConversations.remove(conversation)
+        if !restarting { liveConversations.remove(conversation) }
         let token = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.catchUp(conversation)
+            await self.catchUp(conversation, restarting: restarting)
             if self.syncs[conversation]?.token == token { self.syncs[conversation] = nil }
         }
         syncs[conversation] = (token, task)
     }
 
-    private func catchUp(_ conversation: String) async {
+    private func catchUp(_ conversation: String, restarting: Bool) async {
         subscriptionProblems[conversation] = nil
         var stalls = 0
+        var wantsLatest = restarting || reached(conversation) == 0
+        var sendsLatest = true
         while !Task.isCancelled, opened.contains(conversation) {
-            let after = timeline(for: conversation).lastSequence
+            let after = reached(conversation)
+            let latest = wantsLatest ? ConversationProtocol.latestEvents : nil
             timelines[conversation]?.beginCatchUp()
             do {
                 let page = try await request(
-                    ConversationRequest.Subscribe(conversation: conversation, after: after),
+                    ConversationRequest.Subscribe(conversation: conversation, after: after, latest: latest),
                     as: ConversationPage.self
                 ) { [weak self] page in
-                    self?.timelines[conversation]?.apply(page.events)
+                    self?.receive(page, for: conversation, after: after)
                 }
                 // Cancelled means a newer catch-up has taken over.
                 guard !Task.isCancelled else { return }
                 let timeline = timeline(for: conversation)
                 if page.live, timeline.needsCatchUp == nil {
-                    // The log's opening summary can be older than the list's, e.g. after a setup
-                    // script moved the conversation into a worktree.
-                    if let summary = conversations.first(where: { $0.id == conversation }) {
-                        timelines[conversation]?.update(summary: summary)
-                    }
                     liveConversations.insert(conversation)
                     return
                 }
+                // An older server, or more to send beside the newest part than fits.
+                if latest != nil, page.context == nil { sendsLatest = false }
+                // After a long time away the newest part is nearer than all that was missed.
+                wantsLatest = sendsLatest && !isBeingRead(conversation)
+                    && page.head - reached(conversation) > ConversationProtocol.latestEvents
                 // An empty page can still be followed by a push from beyond it, so ask again.
-                stalls = timeline.lastSequence > after ? 0 : stalls + 1
+                stalls = reached(conversation) > after ? 0 : stalls + 1
                 guard stalls < 3 else {
                     subscriptionProblems[conversation] = "The conversation could not be caught up."
                     return
@@ -641,6 +672,116 @@ public final class ConversationSession {
                 return
             }
         }
+    }
+
+    private func reached(_ conversation: String) -> Int {
+        gathered[conversation]?.last?.seq ?? timeline(for: conversation).lastSequence
+    }
+
+    /// A transcript changes once, when all that it was missing is here, and not page by page.
+    private func receive(_ page: ConversationPage, for conversation: String, after: Int) {
+        guard opened.contains(conversation) else { return }
+        if page.context != nil, isBeingRead(conversation), timeline(for: conversation).lastSequence > 0 {
+            // Someone went to read further up since this was asked for. What is new goes at the end, and
+            // a gap before it is caught up with.
+            timelines[conversation]?.apply((gathered.removeValue(forKey: conversation) ?? []) + page.events)
+        } else if let context = page.context {
+            timelines[conversation]?.settleSent(in: gathered.removeValue(forKey: conversation) ?? [])
+            timelines[conversation]?.begin(with: page.events, context: context)
+        } else {
+            // A reply to a catch-up that another has overtaken.
+            guard reached(conversation) == after else { return }
+            gathered[conversation, default: []] += page.events
+            guard page.live else { return }
+            timelines[conversation]?.apply(gathered.removeValue(forKey: conversation) ?? [])
+        }
+        // The log's opening summary can be older than the list's, e.g. after a setup
+        // script moved the conversation into a worktree.
+        if let summary = conversations.first(where: { $0.id == conversation }) {
+            timelines[conversation]?.update(summary: summary)
+        }
+    }
+
+    // MARK: Earlier parts
+
+    /// Loads the part before what is held, until there is something more to show.
+    public func loadEarlier(_ conversation: String) async {
+        guard isReady, timelines[conversation]?.hasEarlier == true,
+              loadingEarlier.insert(conversation).inserted else { return }
+        defer { loadingEarlier.remove(conversation) }
+        earlierProblems[conversation] = nil
+        let shown = timelines[conversation]?.settledEntries.count ?? 0
+        while opened.contains(conversation), let timeline = timelines[conversation], timeline.hasEarlier,
+              timeline.settledEntries.count <= shown {
+            let first = timeline.firstSequence
+            var events: [ConversationSequencedEvent] = []
+            var context: [ConversationSequencedEvent] = []
+            var requests = 0
+            do {
+                while opened.contains(conversation), (events.first?.seq ?? first) > 1,
+                      events.count < Self.earlierEvents && requests < Self.earlierRequests
+                        || ConversationTimeline.missesMessage(events, context: context) {
+                    requests += 1
+                    let page = try await request(
+                        ConversationRequest.History(conversation: conversation, before: events.first?.seq ?? first),
+                        as: ConversationPage.self)
+                    guard !page.events.isEmpty else {
+                        throw ConversationSessionError.invalidReply("empty history")
+                    }
+                    events = page.events + events
+                    context = (page.context ?? []) + context
+                }
+            } catch {
+                // What did arrive is still shown, unless something in it would be missing unsaid.
+                if events.isEmpty || ConversationTimeline.missesMessage(events, context: context) {
+                    if opened.contains(conversation) { earlierProblems[conversation] = error.localizedDescription }
+                    return
+                }
+            }
+            // The transcript went back to its newest part meanwhile.
+            guard opened.contains(conversation), timelines[conversation]?.firstSequence == first else { return }
+            timelines[conversation]?.prepend(events, context: context)
+            if readers[conversation] == nil { needed[conversation] = timelines[conversation]?.heldEvents }
+        }
+    }
+
+    /// Says whether a view shows something other than the end of the conversation.
+    public func setReading(_ isReading: Bool, earlierPartOf conversation: String, reader: UUID) {
+        if isReading {
+            readers[conversation, default: []].insert(reader)
+            trims.removeValue(forKey: conversation)?.cancel()
+        } else if readers[conversation]?.remove(reader) != nil {
+            if readers[conversation]?.isEmpty == true { readers[conversation] = nil }
+            trimIfLong(conversation)
+        }
+    }
+
+    private func isBeingRead(_ conversation: String) -> Bool {
+        readers[conversation] != nil || loadingEarlier.contains(conversation)
+    }
+
+    private func isLong(_ conversation: String) -> Bool {
+        guard let timeline = timelines[conversation], timeline.isWindowed else { return false }
+        // Twice what fills the view, or letting go of it would have it asked for again.
+        let limit = max(Self.heldEventLimit, 2 * (needed[conversation] ?? 0))
+        return timeline.heldEvents > limit && readers[conversation] == nil
+    }
+
+    private func trimIfLong(_ conversation: String) {
+        guard isLong(conversation), trims[conversation] == nil else { return }
+        trims[conversation] = Task { [weak self, trimDelay] in
+            // Someone who just came back to the end may be on the way up again.
+            guard (try? await Task.sleep(for: trimDelay)) != nil, let self else { return }
+            self.trims[conversation] = nil
+            self.trim(conversation)
+        }
+    }
+
+    /// Lets go of everything but the newest part. A text being written would be blank for a moment.
+    private func trim(_ conversation: String) {
+        guard isLong(conversation), liveConversations.contains(conversation), !loadingEarlier.contains(conversation),
+              timelines[conversation]?.isStreaming == false else { return }
+        synchronize(conversation, restarting: true)
     }
 
     private func makeTimeline(_ conversation: String) -> ConversationTimeline {

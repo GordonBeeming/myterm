@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::Digest;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::OpenOptions;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ pub const MAX_EVENT: usize = 1024 * 1024 - 8 * 1024;
 pub const MAX_DETAIL: usize = 1024 * 1024;
 const PAGE_EVENTS: u64 = 256;
 const PAGE_BYTES: usize = 1024 * 1024 - 4 * 1024;
+/// The most events the newest part of a log is sent with.
+const LATEST_EVENTS: u64 = 1024;
 
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -162,6 +164,41 @@ fn encode(value: &impl serde::Serialize) -> Result<String, Failure> {
 fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Failure> {
     serde_json::from_str(text)
         .map_err(|_| Failure::internal("A conversation record could not be read."))
+}
+
+/// What an event's place in the log takes in a page, beside its body.
+const LINE_BYTES: usize = 32;
+
+fn body_length(row: &rusqlite::Row) -> Result<usize, Failure> {
+    let body = row.get_ref(1).map_err(failed)?;
+    Ok(body.as_bytes().map_err(|error| failed(error.into()))?.len())
+}
+
+fn bound(seq: u64) -> i64 {
+    i64::try_from(seq).unwrap_or(i64::MAX)
+}
+
+fn sequenced(row: &rusqlite::Row) -> Result<Sequenced, Failure> {
+    let body: String = row.get(1).map_err(failed)?;
+    Ok(Sequenced {
+        seq: row.get::<_, i64>(0).map_err(failed)?.unsigned_abs(),
+        event: decode(&body)?,
+    })
+}
+
+/// The messages that `events` report on without holding them.
+fn named_messages(events: &[Sequenced]) -> BTreeSet<String> {
+    let mut named = BTreeSet::new();
+    let mut held = BTreeSet::new();
+    for line in events {
+        match line.event.body() {
+            Some(EventBody::MessageUser { message, .. }) => held.insert(message.clone()),
+            Some(EventBody::MessageDelivery { message, .. }) => named.insert(message.clone()),
+            _ => false,
+        };
+    }
+    named.retain(|message| !held.contains(message));
+    named
 }
 
 impl Store {
@@ -1109,6 +1146,7 @@ impl Store {
             conversation,
             after,
             PAGE_EVENTS,
+            PAGE_BYTES,
         )
     }
 
@@ -1125,9 +1163,143 @@ impl Store {
             conversation,
             before,
             limit.min(PAGE_EVENTS),
+            PAGE_BYTES / 2,
         )?;
         events.reverse();
         Ok(events)
+    }
+
+    /// The newest events, oldest first, and the earlier ones that what they show depends on.
+    /// `None` when those do not fit beside them, so that nothing is ever left out unsaid.
+    pub fn latest(
+        &self,
+        conversation: &str,
+        limit: u64,
+    ) -> Result<Option<(Vec<Sequenced>, Vec<Sequenced>)>, Failure> {
+        let mut events = self.page(
+            "SELECT seq, body FROM events WHERE conversation = ?1 AND seq <= ?2
+             ORDER BY seq DESC LIMIT ?3",
+            conversation,
+            u64::MAX,
+            limit.clamp(1, LATEST_EVENTS),
+            PAGE_BYTES / 2,
+        )?;
+        events.reverse();
+        let room = PAGE_BYTES.saturating_sub(encode(&events)?.len());
+        let context = self.context(conversation, &events, room)?;
+        Ok(context.map(|context| (events, context)))
+    }
+
+    /// What a reader of `events` alone would be missing: where the conversation stands, what was
+    /// collected, the answer being written, and the prompts and messages that are open or named in
+    /// them. `None` when it takes more than `most` bytes.
+    fn context(
+        &self,
+        conversation: &str,
+        events: &[Sequenced],
+        most: usize,
+    ) -> Result<Option<Vec<Sequenced>>, Failure> {
+        let Some(first) = events.first().map(|line| line.seq).filter(|seq| *seq > 1) else {
+            return Ok(Some(Vec::new()));
+        };
+        // The questions of a group are answered together, wherever the page begins.
+        let groups: BTreeSet<_> = events
+            .iter()
+            .filter_map(|line| match line.event.body() {
+                Some(EventBody::PromptRequested { group, .. }) => group.clone(),
+                _ => None,
+            })
+            .collect();
+        let mut messages = named_messages(events);
+        for delivery in [Delivery::Queued, Delivery::Sending, Delivery::Steering] {
+            let mut statement = self
+                .connection
+                .prepare_cached(
+                    "SELECT message FROM messages WHERE conversation = ?1 AND delivery = ?2",
+                )
+                .map_err(failed)?;
+            let waiting = statement
+                .query_map(params![conversation, encode(&delivery)?], |row| row.get(0))
+                .map_err(failed)?;
+            for message in waiting {
+                messages.insert(message.map_err(failed)?);
+            }
+        }
+        self.earlier(
+            "WITH earlier AS MATERIALIZED (
+                 SELECT seq, body, json_extract(body, '$.type') AS type,
+                        json_extract(body, '$.prompt') AS prompt,
+                        json_extract(body, '$.group') AS asked
+                 FROM events WHERE conversation = ?1 AND seq < ?2),
+             open AS (
+                 SELECT prompt, asked FROM earlier WHERE type = 'prompt.requested' AND prompt IN (
+                     SELECT id FROM open_work WHERE conversation = ?1 AND kind = 'prompt')),
+             wanted AS (
+                 SELECT prompt FROM earlier WHERE type = 'prompt.requested' AND (
+                     prompt IN (SELECT prompt FROM open)
+                     OR asked IN (SELECT asked FROM open WHERE asked IS NOT NULL)
+                     OR asked IN (SELECT value FROM json_each(?4))))
+             SELECT seq, body FROM earlier WHERE
+                 seq IN (SELECT MAX(seq) FROM earlier WHERE type IN (
+                     'conversation.created', 'agent.session', 'status.changed', 'state.changed')
+                     GROUP BY type)
+                 OR type = 'artifact.added'
+                 OR type = 'settings.changed' AND seq > COALESCE(
+                     (SELECT MAX(seq) FROM earlier WHERE type = 'status.changed'), 0)
+                 OR type IN ('prompt.requested', 'prompt.resolved')
+                     AND prompt IN (SELECT prompt FROM wanted)
+                 OR type IN ('message.user', 'message.delivery')
+                     AND json_extract(body, '$.message') IN (SELECT value FROM json_each(?3))
+                 OR type = 'item.started' AND json_extract(body, '$.kind') = 'text'
+                     AND json_extract(body, '$.item') IN (
+                         SELECT id FROM open_work WHERE conversation = ?1 AND kind = 'item')
+             ORDER BY seq",
+            params![conversation, bound(first), encode(&messages)?, encode(&groups)?],
+            most,
+        )
+    }
+
+    /// The messages that `events` say something about and do not hold. None when they would not
+    /// fit: they are in the page that has them.
+    pub fn messages_named(
+        &self,
+        conversation: &str,
+        events: &[Sequenced],
+    ) -> Result<Vec<Sequenced>, Failure> {
+        let messages = named_messages(events);
+        let Some(first) = events.first().filter(|_| !messages.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let found = self.earlier(
+            "SELECT seq, body FROM events WHERE conversation = ?1 AND seq < ?2
+                 AND json_extract(body, '$.type') IN ('message.user', 'message.delivery')
+                 AND json_extract(body, '$.message') IN (SELECT value FROM json_each(?3))
+             ORDER BY seq",
+            params![conversation, bound(first.seq), encode(&messages)?],
+            PAGE_BYTES / 3,
+        )?;
+        Ok(found.unwrap_or_default())
+    }
+
+    /// `None` when the events take more than `most` bytes.
+    fn earlier(
+        &self,
+        sql: &str,
+        values: &[&dyn rusqlite::ToSql],
+        most: usize,
+    ) -> Result<Option<Vec<Sequenced>>, Failure> {
+        let mut statement = self.connection.prepare_cached(sql).map_err(failed)?;
+        let mut rows = statement.query(values).map_err(failed)?;
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next().map_err(failed)? {
+            bytes += body_length(row)? + LINE_BYTES;
+            if bytes > most {
+                return Ok(None);
+            }
+            events.push(sequenced(row)?);
+        }
+        Ok(Some(events))
     }
 
     fn page(
@@ -1136,9 +1308,10 @@ impl Store {
         conversation: &str,
         bound: u64,
         limit: u64,
+        most: usize,
     ) -> Result<Vec<Sequenced>, Failure> {
         // SQLite integers are signed, so an unbounded cursor is clamped.
-        let bound = i64::try_from(bound).unwrap_or(i64::MAX);
+        let bound = self::bound(bound);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut statement = self.connection.prepare_cached(sql).map_err(failed)?;
         let mut rows = statement
@@ -1147,15 +1320,11 @@ impl Store {
         let mut events = Vec::new();
         let mut bytes = 0;
         while let Some(row) = rows.next().map_err(failed)? {
-            let body: String = row.get(1).map_err(failed)?;
-            bytes += body.len() + 32;
-            if bytes > PAGE_BYTES && !events.is_empty() {
+            bytes += body_length(row)? + LINE_BYTES;
+            if bytes > most && !events.is_empty() {
                 break;
             }
-            events.push(Sequenced {
-                seq: row.get::<_, i64>(0).map_err(failed)?.unsigned_abs(),
-                event: decode(&body)?,
-            });
+            events.push(sequenced(row)?);
         }
         Ok(events)
     }
@@ -1674,6 +1843,7 @@ pub struct Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn every_log_is_named_and_one_that_cannot_be_checked_is_not_left_out() {
@@ -1726,5 +1896,117 @@ mod tests {
         let kept = store.detail("c", "i").expect("read").expect("kept");
         assert!(kept.truncated);
         assert_eq!(kept.output.map(|text| text.len()), Some(MAX_DETAIL));
+    }
+
+    fn log(store: &Store, events: &[Value]) {
+        for event in events {
+            store.append("c", &Event::from_value(event.clone())).unwrap();
+        }
+    }
+
+    fn seqs(events: &[Sequenced]) -> Vec<u64> {
+        events.iter().map(|line| line.seq).collect()
+    }
+
+    fn message(id: &str) -> Value {
+        json!({"type": "message.user", "message": id, "text": id, "delivery": "queued",
+            "author": {"clientId": "a", "name": "A", "kind": "mac"}})
+    }
+
+    fn prompt(id: &str, group: &str) -> Value {
+        json!({"type": "prompt.requested", "prompt": id, "turn": "t", "kind": "question",
+            "title": id, "options": [], "blocking": true, "group": group})
+    }
+
+    #[test]
+    fn the_newest_part_comes_with_what_it_depends_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        log(
+            &store,
+            &[
+                json!({"type": "agent.session", "sessionId": "old"}),
+                json!({"type": "agent.session", "sessionId": "new"}),
+                json!({"type": "settings.changed", "model": "before the status"}),
+                json!({"type": "status.changed", "model": "one"}),
+                json!({"type": "settings.changed", "model": "two"}),
+                json!({"type": "artifact.added", "artifact": "a", "kind": "link", "url": "u"}),
+                message("delivered-later"),
+                message("finished"),
+                json!({"type": "message.delivery", "message": "finished", "delivery": "delivered"}),
+                prompt("answered-sibling", "g"),
+                prompt("open", "g"),
+                json!({"type": "prompt.resolved", "prompt": "answered-sibling", "outcome": "answered"}),
+                prompt("closed", "h"),
+                json!({"type": "prompt.resolved", "prompt": "closed", "outcome": "answered"}),
+                json!({"type": "state.changed", "state": {"kind": "idle"}}),
+                json!({"type": "state.changed", "state": {"kind": "working"}}),
+                json!({"type": "message.delivery", "message": "delivered-later", "delivery": "delivered"}),
+                json!({"type": "turn.started", "turn": "t"}),
+            ],
+        );
+        let (events, context) = store.latest("c", 2).unwrap().unwrap();
+        assert_eq!(seqs(&events), [17, 18]);
+        assert_eq!(seqs(&context), [2, 4, 5, 6, 7, 10, 11, 12, 16]);
+        // All of it needs nothing else.
+        let (events, context) = store.latest("c", 500).unwrap().unwrap();
+        assert_eq!(seqs(&events), (1..=18).collect::<Vec<_>>());
+        assert!(context.is_empty());
+        let (events, context) = store.latest("none", 5).unwrap().unwrap();
+        assert!(events.is_empty() && context.is_empty());
+    }
+
+    #[test]
+    fn the_newest_part_comes_with_an_answer_being_written_and_the_rest_of_its_questions() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let item = |id: &str, kind: &str| json!({"type": "item.started", "item": id, "turn": "t", "kind": kind, "headline": ""});
+        log(
+            &store,
+            &[
+                json!({"type": "turn.started", "turn": "t"}),
+                item("written", "text"),
+                json!({"type": "item.completed", "item": "written", "status": "ok", "headline": "", "durationMs": 1, "text": "x"}),
+                item("writing", "text"),
+                item("running", "tool"),
+                prompt("answered", "g"),
+                json!({"type": "prompt.resolved", "prompt": "answered", "outcome": "answered"}),
+                prompt("open", "g"),
+            ],
+        );
+        let (events, context) = store.latest("c", 1).unwrap().unwrap();
+        assert_eq!(seqs(&events), [8]);
+        assert_eq!(seqs(&context), [4, 6, 7]);
+    }
+
+    #[test]
+    fn an_earlier_page_comes_with_the_messages_it_reports_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        log(
+            &store,
+            &[
+                message("m"),
+                json!({"type": "turn.started", "turn": "t"}),
+                json!({"type": "message.delivery", "message": "m", "delivery": "delivered"}),
+            ],
+        );
+        let page = store.before("c", 4, 1).unwrap();
+        assert_eq!(seqs(&page), [3]);
+        assert_eq!(seqs(&store.messages_named("c", &page).unwrap()), [1]);
+        let page = store.before("c", 4, 3).unwrap();
+        assert!(store.messages_named("c", &page).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_newest_part_is_not_sent_without_something_it_depends_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let url = "u".repeat(PAGE_BYTES / 3);
+        let artifacts: Vec<_> = (0..4)
+            .map(|id| json!({"type": "artifact.added", "artifact": format!("{id}"), "kind": "link", "url": url}))
+            .collect();
+        log(&store, &artifacts);
+        assert!(store.latest("c", 1).unwrap().is_none());
     }
 }
