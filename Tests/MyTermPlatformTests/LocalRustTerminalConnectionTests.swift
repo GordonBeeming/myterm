@@ -544,9 +544,12 @@ final class LocalRustServiceReloadTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("myterm-reload-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let endpoint = LocalRustTerminalEndpoint(namespace: root, bundledExecutable: nil,
                                                  launchctl: { recorder.run($0) }, launchdSleep: { _ in })
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: endpoint.socketDirectory)
+        }
         try FileManager.default.createDirectory(at: endpoint.socketDirectory, withIntermediateDirectories: true)
         return (endpoint, endpoint.socketDirectory.appendingPathComponent("service.plist"))
     }

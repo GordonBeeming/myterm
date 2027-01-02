@@ -48,7 +48,7 @@ class AccountWorkspaceSyncTestCase: XCTestCase {
     var adopted: [TerminalSessionID: UUID] = [:]
 
     override func setUpWithError() throws {
-        folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)/profile")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         released = []
         adopted = [:]
@@ -61,7 +61,7 @@ class AccountWorkspaceSyncTestCase: XCTestCase {
 
     override func tearDownWithError() throws {
         UserDefaults.standard.removePersistentDomain(forName: suite)
-        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.removeItem(at: folder.deletingLastPathComponent())
     }
 
     var storeURL: URL { folder.appendingPathComponent("workspace-state.json") }

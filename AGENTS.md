@@ -46,6 +46,12 @@ A test that can skip itself, because it needs a program or a setting, gets that 
 - **Go:** a `*_offline_test.go` file with `//go:build offline` and an `// offline: <category>` comment
 - **TypeScript and JavaScript:** a `*.offline.test.*` file with an `// offline: <category>` comment
 
+### What a test leaves behind
+
+**Nothing.** A test ends every program it starts and removes every file and folder it makes, including when it fails. Name what goes in the temporary folder `myterm-...`, or give it a UUID. When something stops on its own time, such as a terminal's host, wait until it has gone before the test ends.
+
+`script/check_leftovers.sh` checks this. The offline packs fail when a program is left running, and CI also when a file or folder is.
+
 ## Companion testing
 
 Put as much Companion behavior and regression coverage as possible in unit tests. Reserve UI tests for behavior that needs the rendered interface or real interactions. PR and Beta CI run Companion unit tests only. Run the full simulator suite locally when changing those flows or validating a Stable release. See [Companion testing](docs/COMPANION.md#local-dev-installs-and-testflight).

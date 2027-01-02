@@ -139,7 +139,17 @@ pub(crate) struct Ledger {
     path: PathBuf,
     document: Document,
     /// One frontend writes at a time, even while another is taking its place.
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Ledger {
+    /// Closing the file is not enough: a program being started holds a copy of every open file until
+    /// it runs, and the lock with it.
+    fn drop(&mut self) {
+        if let Err(error) = self.lock.unlock() {
+            log_error!("Could not release the ledger of terminal moves: {error}");
+        }
+    }
 }
 
 impl Ledger {
@@ -187,7 +197,7 @@ impl Ledger {
         Ok(Self {
             path,
             document,
-            _lock: lock,
+            lock,
         })
     }
 

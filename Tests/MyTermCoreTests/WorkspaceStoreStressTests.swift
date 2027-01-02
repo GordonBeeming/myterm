@@ -5,12 +5,12 @@ import XCTest
 /// What `WorkspaceStoreStressTests` and `WorkspaceStoreStressOfflineTests` share.
 class WorkspaceStoreStressTestCase: XCTestCase {
     func temporaryURL() -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MyTermCoreStressTests", isDirectory: true)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-core-tests-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("profile", isDirectory: true)
         XCTAssertNoThrow(try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true))
-        return directory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("json")
+        return directory.appendingPathComponent("workspace-state.json")
     }
 
     /// 500 workspaces spread over 50 folders, every workspace holding one terminal tab.

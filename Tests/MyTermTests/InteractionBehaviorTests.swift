@@ -1534,9 +1534,10 @@ final class InteractionBehaviorTests: XCTestCase {
     }
 
     private func temporaryStoreURL() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("sidebar-drop-preview-\(UUID().uuidString)")
-            .appendingPathExtension("json")
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-drop-preview-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder.appendingPathComponent("profile/workspace-state.json")
     }
 
     func testSidebarVisibleRowsKeepStableIDsAcrossFolderExpansionAndInsertions() {

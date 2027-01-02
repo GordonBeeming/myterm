@@ -5,6 +5,12 @@ import MyTermUpdating
 import XCTest
 
 /// What `UpdateControllerTests` and `UpdateControllerOfflineTests` share.
+/// A profile that isn't there. Without one an `UpdateController` reads the person's own, and the test
+/// depends on what their MyTerm is doing.
+func noProfile() -> URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("myterm-no-profile-\(UUID().uuidString)")
+}
+
 @MainActor
 class UpdateControllerTestCase: XCTestCase {
     /// Time that only moves when the controller sleeps, so quiet periods do not depend on the machine.
@@ -35,7 +41,7 @@ class UpdateControllerTestCase: XCTestCase {
         clock: RestartClock = .continuous
     ) throws -> UpdateController {
         UpdateController(currentVersion: "0.68", releaseChannel: .stable, upgradeRoute: .releasePage,
-            defaults: try defaults(), serverActivation: activation, serverRestarter: restarter,
+            defaults: try defaults(), configurationDirectory: noProfile(), serverActivation: activation, serverRestarter: restarter,
             legacyOwner: legacyOwner, legacyRestartTimeout: legacyTimeout, legacyQuietPeriod: legacyQuiet,
             restartPollInterval: .milliseconds(10), restartReconnectTimeout: reconnectTimeout,
             restartClock: clock)
@@ -86,7 +92,7 @@ class UpdateControllerTestCase: XCTestCase {
             defaults: defaults,
             environment: [:],
             now: now,
-            fetch: fetch ?? { [json = releaseJSON(tag: latestTag)] _ in json }
+            fetch: fetch ?? { [json = releaseJSON(tag: latestTag)] _ in json }, configurationDirectory: noProfile()
         )
     }
 
@@ -99,7 +105,7 @@ class UpdateControllerTestCase: XCTestCase {
             upgradeRoute: .homebrew(command: "brew upgrade --cask x"),
             defaults: try defaults(), environment: [:],
             fetch: { [json = releaseJSON(tag: "v0.24")] _ in json },
-            runUpgrade: runner, installedVersion: { version }
+            runUpgrade: runner, installedVersion: { version }, configurationDirectory: noProfile()
         )
     }
 }
@@ -114,7 +120,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         "assets":[{"name":"myterm-0.0.119-aarch64.dmg"}]}]
         """.utf8)
         let updater = UpdateController(currentVersion: "0.0.118", releaseChannel: .beta,
-            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data })
+            upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data }, configurationDirectory: noProfile())
         _ = await updater.check()
         await updater.install()
         XCTAssertEqual(updater.installation, .failed("The release changed or its verified download is not ready. Check for updates again."))
@@ -139,7 +145,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
                     return stable
                 }
                 return beta
-            })
+            }, configurationDirectory: noProfile())
         let old = Task { await controller.check() }
         var events = entered.stream.makeAsyncIterator()
         _ = await events.next()
@@ -151,7 +157,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         XCTAssertEqual(controller.status.release?.tag, "v0.0.123-beta")
         XCTAssertEqual(store.string(forKey: "updates.selectedChannel"), "beta")
         let restored = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
-                                        upgradeRoute: .releasePage, defaults: store)
+                                        upgradeRoute: .releasePage, defaults: store, configurationDirectory: noProfile())
         XCTAssertEqual(restored.selectedChannel, .beta)
         XCTAssertEqual(restored.status.release?.tag, "v0.0.123-beta")
     }
@@ -166,10 +172,10 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         "assets":[{"name":"myterm-0.69-aarch64.dmg","browser_download_url":"\(url)","digest":"sha256:\(hash)"}]}
         """.utf8)
         let controller = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
-            upgradeRoute: .releasePage, defaults: store, fetch: { _ in json })
+            upgradeRoute: .releasePage, defaults: store, fetch: { _ in json }, configurationDirectory: noProfile())
         _ = await controller.check()
         let restored = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
-                                        upgradeRoute: .releasePage, defaults: store)
+                                        upgradeRoute: .releasePage, defaults: store, configurationDirectory: noProfile())
         XCTAssertEqual(restored.status.release?.asset?.url.absoluteString, url)
         XCTAssertEqual(restored.status.release?.asset?.sha256, hash)
     }
@@ -191,16 +197,16 @@ final class UpdateControllerTests: UpdateControllerTestCase {
             runUpgrade: { _, _ in
                 XCTFail("Beta must never invoke the stable Homebrew runner")
                 return 1
-            }
+            }, configurationDirectory: noProfile()
         )
         XCTAssertEqual(controller.upgradeActionTitle, "Open the Release")
         XCTAssertNil(controller.upgradeCommand)
         let result = await controller.check()
         XCTAssertEqual(result.release?.tag, "v0.0.12-beta")
         await controller.install()
-        let restored = UpdateController(currentVersion: "0.0.11", releaseChannel: .beta, defaults: store)
+        let restored = UpdateController(currentVersion: "0.0.11", releaseChannel: .beta, defaults: store, configurationDirectory: noProfile())
         XCTAssertEqual(restored.status.release?.tag, "v0.0.12-beta")
-        let stable = UpdateController(currentVersion: "0.0.11", releaseChannel: .stable, defaults: store)
+        let stable = UpdateController(currentVersion: "0.0.11", releaseChannel: .stable, defaults: store, configurationDirectory: noProfile())
         XCTAssertNil(stable.status.release)
     }
 
@@ -217,15 +223,15 @@ final class UpdateControllerTests: UpdateControllerTestCase {
           "assets":[{"name":"myterm-0.0.12-aarch64.dmg"}]}]
         """.utf8)
         let beta = UpdateController(currentVersion: "0.0.11", releaseChannel: .beta,
-                                    environment: ["MYTERM_USER_DEFAULTS_SUITE": suite], fetch: { _ in data })
+                                    environment: ["MYTERM_USER_DEFAULTS_SUITE": suite], fetch: { _ in data }, configurationDirectory: noProfile())
         let result = await beta.check()
         beta.skip(try XCTUnwrap(result.release))
         let stable = UpdateController(currentVersion: "0.0.11", releaseChannel: .stable,
-                                      environment: ["MYTERM_USER_DEFAULTS_SUITE": suite])
+                                      environment: ["MYTERM_USER_DEFAULTS_SUITE": suite], configurationDirectory: noProfile())
         XCTAssertNil(stable.lastCheckedAt)
         XCTAssertNil(stable.skippedVersion)
         let restored = UpdateController(currentVersion: "0.0.11", releaseChannel: .beta,
-                                        environment: ["MYTERM_USER_DEFAULTS_SUITE": suite])
+                                        environment: ["MYTERM_USER_DEFAULTS_SUITE": suite], configurationDirectory: noProfile())
         XCTAssertEqual(restored.lastCheckedAt, beta.lastCheckedAt)
         XCTAssertEqual(restored.skippedVersion, AppVersion("0.0.12"))
     }
@@ -240,7 +246,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         var activated: [String] = []
         let controller = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
             upgradeRoute: .native, defaults: try defaults(), fetch: { _ in json },
-            serverActivation: { request in
+            configurationDirectory: noProfile(), serverActivation: { request in
                 guard case .download(let release, _) = request else { return nil }
                 activated.append(release.tag)
                 return "Local server 0.69 activated."
@@ -263,7 +269,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         var clock = Date(timeIntervalSince1970: 1_000_000)
         let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
             upgradeRoute: .native, defaults: prefs, now: { clock }, fetch: { _ in data },
-            serverActivation: { request in
+            configurationDirectory: noProfile(), serverActivation: { request in
                 guard case .download(_, let automatic) = request else { return nil }
                 attempts.append(automatic)
                 if automatic { throw MacServerActivationRejection("The verified release failed startup.") }
@@ -292,7 +298,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         var clock = Date(timeIntervalSince1970: 1_000_000)
         let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
             upgradeRoute: .native, defaults: prefs, now: { clock }, fetch: { _ in data },
-            serverActivation: { request in
+            configurationDirectory: noProfile(), serverActivation: { request in
                 guard case .download(_, let automatic) = request else { return nil }
                 attempts.append(automatic)
                 if attempts.count == 1 { throw URLError(.timedOut) }
@@ -320,7 +326,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         """.utf8)
         let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
             upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
-            serverActivation: { request in
+            configurationDirectory: noProfile(), serverActivation: { request in
                 if case .download = request { XCTFail("Changing feed selection must not change the running server") }
                 return nil
             })
@@ -339,7 +345,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         var operations: [String] = []
         let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
             upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
-            serverActivation: { request in
+            configurationDirectory: noProfile(), serverActivation: { request in
                 switch request {
                 case .restart: operations.append("restart")
                 case .download(let release, let automatic):
@@ -679,7 +685,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
                 let tag = latest.current == 0 ? "v0.24" : "v0.25"
                 return Data(#"{"tag_name":"\#(tag)","html_url":"https://example.com/release"}"#.utf8)
             },
-            runUpgrade: { _, _ in 1 })
+            runUpgrade: { _, _ in 1 }, configurationDirectory: noProfile())
         let first = try await { let status = await updater.check(); return try XCTUnwrap(status.release) }()
         await updater.install()
         guard case .failed = updater.installation(for: first) else { return XCTFail("the install failed") }
@@ -697,7 +703,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         var recoveryAttempts = 0
         let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
             upgradeRoute: .native, defaults: try defaults(), fetch: { _ in data },
-            serverActivation: { request in
+            configurationDirectory: noProfile(), serverActivation: { request in
                 guard case .recover = request else { return nil }
                 recoveryAttempts += 1
                 if recoveryAttempts == 1 { throw CocoaError(.fileReadCorruptFile) }
@@ -725,7 +731,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         var clock = Date(timeIntervalSince1970: 1_000_000)
         let updater = UpdateController(currentVersion: "0.68", releaseChannel: .stable,
             upgradeRoute: .native, defaults: try defaults(), now: { clock }, fetch: { _ in data },
-            serverActivation: { request in
+            configurationDirectory: noProfile(), serverActivation: { request in
                 switch request {
                 case .installedAtStartup:
                     entered.continuation.yield(())
@@ -955,7 +961,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
                 await calls.increment()
                 if await calls.value > 1 { throw CocoaError(.fileReadUnknown) }
                 return json
-            }, runUpgrade: { _, _ in 0 }, installedVersion: { "0.24" }
+            }, runUpgrade: { _, _ in 0 }, installedVersion: { "0.24" }, configurationDirectory: noProfile()
         )
         await controller.check()
         let dialogRelease = try XCTUnwrap(controller.status.release)
@@ -971,7 +977,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
         let controller = UpdateController(
             currentVersion: "0.23", upgradeRoute: .homebrew(command: "unused"), defaults: try defaults(),
             fetch: { [json = releaseJSON(tag: "v0.24")] _ in json },
-            runUpgrade: { _, _ in await calls.increment(); return 0 }, installedVersion: { diskVersion }
+            runUpgrade: { _, _ in await calls.increment(); return 0 }, installedVersion: { diskVersion }, configurationDirectory: noProfile()
         )
         await controller.check()
         let first = try XCTUnwrap(controller.status.release)
@@ -995,7 +1001,7 @@ final class UpdateControllerTests: UpdateControllerTestCase {
             currentVersion: "0.23", upgradeRoute: .homebrew(command: "unused"), defaults: try defaults(),
             fetch: { [json = releaseJSON(tag: "v0.24")] _ in json },
             runUpgrade: { _, _ in await calls.increment(); return await calls.value == 1 ? 0 : 1 },
-            installedVersion: { diskVersion }
+            installedVersion: { diskVersion }, configurationDirectory: noProfile()
         )
         await controller.check()
         let first = try XCTUnwrap(controller.status.release)

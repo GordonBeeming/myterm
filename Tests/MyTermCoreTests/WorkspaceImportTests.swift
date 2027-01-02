@@ -4,12 +4,12 @@ import XCTest
 
 final class WorkspaceImportTests: XCTestCase {
     private func temporaryURL() -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MyTermCoreTests", isDirectory: true)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-core-tests-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("profile", isDirectory: true)
         XCTAssertNoThrow(try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true))
-        return directory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("json")
+        return directory.appendingPathComponent("workspace-state.json")
     }
 
     private let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)

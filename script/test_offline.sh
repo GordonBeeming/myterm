@@ -8,6 +8,7 @@
 # Stacks: server mac remote phone go script. Without --stack, every stack that has such a test runs.
 # --name keeps only the tests whose names contain the text.
 # WORKERS is how many server tests run at a time (6).
+# KEEP_LOGS=1 keeps the logs of a run that passed.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,7 +26,7 @@ while [ $# -gt 0 ]; do
            esac ;;
     esac
 done
-[ "${#categories[@]}" -gt 0 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0" >&2; exit 64; }
+[ "${#categories[@]}" -gt 0 ] || { sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 64; }
 
 # A test must not find the server this shell is running in. MYTERM_TEST_* are settings for the tests,
 # such as MYTERM_TEST_OLD_OWNER, which names a real earlier release to move from.
@@ -34,6 +35,72 @@ for name in $(env | sed -n 's/^\(MYTERM[A-Z_]*\)=.*/\1/p'); do
 done
 
 logs="$(mktemp -d "${TMPDIR:-/tmp}/myterm-offline.XXXXXX")"
+# What the tests and their tools put in the temporary folder goes with this one. Sockets sit in it,
+# and a socket's path can't be long.
+scratch="$(mktemp -d /private/tmp/mto.XXXXXX)"
+export TMPDIR="$scratch"
+# A run beside this one has programs of its own going, which are not left behind yet.
+# The last run to end looks for programs from all of them, so each one that ends leaves its list of what
+# was there before it. A program in the last run's list can come from a run that started earlier.
+runs="$root/.build/offline-runs"
+ended="$root/.build/offline-runs-ended"
+mkdir -p "$runs" "$ended"
+# Held while a run joins and while one leaves, so that none starts programs during the last one's look.
+# The tests run without it. It goes with this process if that is ended.
+lock() { exec 9>"$root/.build/offline-runs.lock"; lockf 9; }
+unlock() { exec 9>&-; }
+run_beside() {
+    local file
+    for file in "$runs"/*; do
+        [ -e "$file" ] || continue
+        if kill -0 "${file##*/}" 2>/dev/null; then return 0; fi
+        rm -f "$file"
+    done
+    return 1
+}
+lock
+run_beside || rm -f "$ended"/*
+script/check_leftovers.sh start "$logs/before"
+: >"$runs/$$"
+unlock
+# Keeps only what was there before every one of the runs.
+join_lists() {
+    local file
+    for file in "$ended"/*; do
+        [ -e "$file" ] || continue
+        comm -12 "$logs/before.programs" "$file" >"$logs/joined"
+        mv "$logs/joined" "$logs/before.programs"
+    done
+}
+passed=
+finish() {
+    local status=$? left=
+    trap - EXIT
+    # Programs the tests copied into this run's own folder can only be its own.
+    script/check_leftovers.sh under "$scratch" || left=1
+    lock
+    rm -f "$runs/$$"
+    if run_beside; then
+        cp "$logs/before.programs" "$ended/$$"
+        echo "Another run of this checkout is still going, so that one looks for programs left running."
+    else
+        join_lists
+        script/check_leftovers.sh check "$logs/before" || left=1
+        rm -f "$ended"/*
+    fi
+    unlock
+    if [ -n "$left" ]; then
+        echo "A test, here or in a run beside this one, didn't end what it started." >&2
+        echo "See \"What a test leaves behind\" in AGENTS.md." >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    rm -rf "$scratch"
+    if [ -n "$passed" ] && [ "$status" -eq 0 ] && [ -z "${KEEP_LOGS:-}" ]; then rm -rf "$logs"; fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 python3 script/check_ci_tests.py --list >"$logs/all"
 awk -v categories=" ${categories[*]} " -v stacks=" ${stacks[*]-} " '
     index(categories, " " $2 " ") && (stacks == "  " || index(stacks, " " $1 " "))' "$logs/all" >"$logs/chosen"
@@ -142,7 +209,7 @@ write_rust_side() {
     export MYTERM_RUST_RELAY_TEST_EXECUTABLE TEST_ACCOUNT_SERVER="$MYTERM_RUST_RELAY_TEST_EXECUTABLE"
     # A server refuses to run without an Apple signing team. Signed as a copy, so cargo's own stays as built.
     source script/select_signing_identity.sh
-    local identity server="$logs/fixtures/myterm-server"
+    local identity server="$scratch/myterm-server"
     identity="$(myterm_select_signing_identity 0)"
     cp "$MYTERM_ENROLLMENT_RUST_BINARY" "$server"
     codesign --force --sign "$identity" --options runtime --identifier com.gordonbeeming.myterm.dev.local-terminal "$server"
@@ -286,4 +353,5 @@ run phone phone
 run go go_tests
 run script scripts
 [ "${#failed[@]}" -eq 0 ] || { echo "Failed: ${failed[*]}. Logs: $logs" >&2; exit 1; }
+passed=1
 echo "All offline tests passed: ${categories[*]}."

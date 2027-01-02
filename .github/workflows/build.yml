@@ -82,7 +82,7 @@ jobs:
         # Keep a fresh XCTest process per case, with one running at a time. WebKit and
         # hidden AppKit windows share the runner's WindowServer and are sensitive to
         # contention; hosted runs reported navigation timeouts and Network teardown errors.
-        run: swift test --parallel --num-workers 1 --skip OfflineTests
+        run: script/check_leftovers.sh around swift test --parallel --num-workers 1 --skip OfflineTests
 
       - name: Run zsh shim test
         run: |
@@ -182,7 +182,7 @@ jobs:
         run: python3 script/check_ci_tests.py
 
       - name: Test the server and the terminal state
-        run: bash Services/terminal-state/check.sh server
+        run: script/check_leftovers.sh around bash Services/terminal-state/check.sh server
 
   verify-rust-app:
     runs-on: xcode-27
@@ -202,7 +202,7 @@ jobs:
         run: xcodebuild -downloadComponent MetalToolchain
 
       - name: Verify native SwiftTerm checkpoint import and enrollment against the Rust server
-        run: bash Services/terminal-state/check.sh app
+        run: script/check_leftovers.sh around bash Services/terminal-state/check.sh app
 
   release:
     needs: [build-and-test, verify-bundle, verify-rust-workspaces, verify-rust-app]

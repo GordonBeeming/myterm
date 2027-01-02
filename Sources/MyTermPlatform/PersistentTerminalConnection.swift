@@ -144,7 +144,7 @@ final class PersistentTerminalConnection {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: Result {
-                    let path = try socketPath(identifier: identifier, namespace: namespace)
+                    guard let path = try existingSocketPath(identifier: identifier, namespace: namespace) else { return }
                     try requestStop(path: path, environment: environment, helperURL: helperURL,
                                     waitsForSocket: waitsForExit)
                     if waitsForExit { try waitForOwnershipRelease(path + ".lock") }
@@ -165,8 +165,14 @@ final class PersistentTerminalConnection {
         return directory.appendingPathComponent(identifier.uuidString + ".sock").path
     }
 
+    /// Nil when no host ever ran for this namespace. Asking to stop one must not leave a folder behind.
+    nonisolated private static func existingSocketPath(identifier: UUID, namespace: URL) throws -> String? {
+        guard FileManager.default.fileExists(atPath: socketDirectory(namespace: namespace).path) else { return nil }
+        return try socketPath(identifier: identifier, namespace: namespace)
+    }
+
     nonisolated static func stopExisting(identifier: UUID, namespace: URL, environment: [String: String] = [:], helperURL: URL? = nil) throws {
-        let path = try socketPath(identifier: identifier, namespace: namespace)
+        guard let path = try existingSocketPath(identifier: identifier, namespace: namespace) else { return }
         try requestStop(path: path, environment: environment, helperURL: helperURL)
     }
 

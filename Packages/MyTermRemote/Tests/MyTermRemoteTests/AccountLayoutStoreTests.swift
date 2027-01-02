@@ -59,8 +59,15 @@ private final class FakeStateStorage: AccountStateStorage, Sendable {
     }
 }
 
+/// Holds every cache these tests write. Swift Testing has no teardown a default argument could use, so
+/// the folder goes when the test process ends.
+private let cacheFolder: URL = {
+    atexit { try? FileManager.default.removeItem(at: cacheFolder) }
+    return FileManager.default.temporaryDirectory.appendingPathComponent("myterm-layout-\(UUID().uuidString)")
+}()
+
 private func temporaryCache() -> URL {
-    FileManager.default.temporaryDirectory.appendingPathComponent("myterm-layout-\(UUID().uuidString)/cache.json")
+    cacheFolder.appendingPathComponent("\(UUID().uuidString)/cache.json")
 }
 
 private func makeStore(_ storage: FakeStateStorage, cache: URL = temporaryCache(),

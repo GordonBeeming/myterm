@@ -201,6 +201,7 @@ final class CompanionHostTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "myterm-companion-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         return try AppModel(
             applicationSupportDirectory: directory,
             terminalEngine: nil,

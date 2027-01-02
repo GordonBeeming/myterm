@@ -85,9 +85,22 @@ private final class StartupFixture {
         return (executable, pidFile)
     }
 
-    func cleanUp() {
-        try? PersistentTerminalRuntime.stopExisting(identifier: identifier, directory: directory,
-            environment: try PersistentTerminalTestEnvironment.make(), helperURL: helper)
+    /// Runs after the test's sessions were told to end. Each does so on its own time, and its host
+    /// refuses to stop until the session has let go of it.
+    func cleanUp() async {
+        var refusal: Error?
+        for _ in 0..<100 {
+            do {
+                try await PersistentTerminalRuntime.stopExistingAsync(identifier: identifier, directory: directory,
+                    environment: try PersistentTerminalTestEnvironment.make(), helperURL: helper, waitsForExit: true)
+                refusal = nil
+                break
+            } catch {
+                refusal = error
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        if let refusal { XCTFail("The test left its terminal host running: \(refusal)") }
         try? FileManager.default.removeItem(at: directory)
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: socketPath).deletingLastPathComponent())
     }
@@ -97,7 +110,7 @@ private final class StartupFixture {
 final class PersistentTerminalStartupOfflineTests: XCTestCase {
     func testEmptyNativeTextDoesNotDisconnectPersistentTerminal() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let session = try fixture.session()
         defer { session.terminate() }
         var failures: [TerminalSessionFailure] = []
@@ -117,7 +130,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testDelayedHostDoesNotBlockMainActorAndInputWaitsForAttachment() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         var lock: Int32? = open(fixture.socketPath + ".lock", O_CREAT | O_RDWR, 0o600)
         let ownedLock = try XCTUnwrap(lock)
         guard ownedLock >= 0, flock(ownedLock, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(.EIO) }
@@ -148,7 +161,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testDetachReattachesSameShellAndReappliesCurrentRuntimeAndFittedGeometry() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let first = try fixture.session(scrollback: 3_333)
         defer { first.terminate() }
         try first.start()
@@ -192,7 +205,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testExplicitTerminateDuringPendingStartStopsEventualHost() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let helperPIDFile = fixture.directory.appendingPathComponent("helper-pid")
         let launcher = fixture.directory.appendingPathComponent("record-helper-launch")
         func quote(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
@@ -226,7 +239,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testTimedOutLaunchCannotCreateAHostAfterPendingStop() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let pidFile = fixture.directory.appendingPathComponent("delayed-helper-pid")
         let launcher = fixture.directory.appendingPathComponent("delayed-helper-launch")
         func quote(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
@@ -247,7 +260,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testUnexpectedConnectFailureStopsOnlyTheOwnedLauncher() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let socketDirectory = URL(fileURLWithPath: fixture.socketPath).deletingLastPathComponent()
         defer { _ = chmod(socketDirectory.path, 0o700) }
         let launcher = try fixture.recordedLauncher(beforeExec:
@@ -266,7 +279,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testRecordedLauncherPublishesACompletePIDAtomically() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let release = fixture.directory.appendingPathComponent("release-pid-publication")
         let launcher = try fixture.recordedLauncher(beforeExec: "exit 0", beforePIDWrite:
             "while [ -d \(fixture.quote(fixture.directory.path)) ] && [ ! -f \(fixture.quote(release.path)) ]; do /bin/sleep 0.02; done")
@@ -286,7 +299,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testConcurrentShellPublishersRetainEveryPIDRecord() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let release = fixture.directory.appendingPathComponent("release-shell-pids")
         let barrier = "while [ -d \(fixture.quote(fixture.directory.path)) ] && [ ! -f \(fixture.quote(release.path)) ]; do /bin/sleep 0.02; done"
         var publishers: [Process] = []
@@ -317,7 +330,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testSuccessfulRaceWinnerSurvivesWhileOwnedDelayedLauncherStops() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let release = fixture.directory.appendingPathComponent("release-losing-launcher")
         let launcher = try fixture.recordedLauncher(beforeExec:
             "while [ -d \(fixture.quote(fixture.directory.path)) ] && [ ! -f \(fixture.quote(release.path)) ]; do /bin/sleep 0.02; done")
@@ -342,7 +355,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testFailedReattachmentDoesNotTerminateTheExistingHost() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let first = try fixture.session()
         defer { first.terminate() }
         try first.start()
@@ -360,7 +373,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testBusyAttachmentRetriesUntilPriorControllerDetaches() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let first = try fixture.session()
         defer { first.terminate() }
         try first.start()
@@ -381,7 +394,7 @@ final class PersistentTerminalStartupOfflineTests: XCTestCase {
 
     func testPersistentBusyAttachmentStopsRetryingAndPreservesTheController() async throws {
         let fixture = try StartupFixture()
-        defer { fixture.cleanUp() }
+        addTeardownBlock { await fixture.cleanUp() }
         let first = try fixture.session()
         defer { first.terminate() }
         try first.start()
