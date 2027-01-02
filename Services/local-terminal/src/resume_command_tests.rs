@@ -487,6 +487,9 @@ fn skipped_approvals_are_kept_over_restarts() -> io::Result<()> {
         start(&mut pane, &format!("claude --dangerously-skip-permissions --model opus {ONE}"))?;
         wait_for("the command", || resume_state(&owner).is_ok_and(|state| state == "ready"));
     }
+    // What a server that did not repeat it has left.
+    let lost = serde_json::json!({hex::encode(SESSION): ["permissionMode"]});
+    fs::write(directory.0.join("restore.not-kept"), lost.to_string())?;
     for name in ["second", "third"] {
         let owner = owner(&directory, name, true)?;
         Moving::attach(&owner.path, SESSION)?.until("agent is here")?;
@@ -495,8 +498,8 @@ fn skipped_approvals_are_kept_over_restarts() -> io::Result<()> {
         assert_eq!(started.last(), Some(&expected), "{name}");
         wait_for("the command to be good again", || resume_state(&owner).is_ok_and(|state| state == "ready"));
         wait_for("the restart's own list", || resume_entry(&owner).is_ok_and(|entry| entry["state"] == "back"));
+        wait_for("nothing to say", || details(&owner.path).is_ok_and(|now| now["agentNotKept"].is_null()));
         assert!(resume_entry(&owner)?["notKept"].is_null(), "{name}");
-        assert!(details(&owner.path)?["agentNotKept"].is_null(), "{name}");
     }
     Ok(())
 }

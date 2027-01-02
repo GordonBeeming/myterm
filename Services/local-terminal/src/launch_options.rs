@@ -226,16 +226,16 @@ impl Launch {
                 }
             }
             match takes {
-                Nothing | Perhaps => self.say(agent, names[0], None, *meaning, directory)?,
+                Nothing | Perhaps => self.say(names[0], None, *meaning, directory)?,
                 _ => values
                     .into_iter()
-                    .try_for_each(|value| self.say(agent, names[0], Some(value), *meaning, directory))?,
+                    .try_for_each(|value| self.say(names[0], Some(value), *meaning, directory))?,
             }
         }
         Some(())
     }
 
-    fn say(&mut self, agent: Agent, name: &str, value: Option<&str>, meaning: Meaning, directory: Option<&Path>) -> Option<()> {
+    fn say(&mut self, name: &str, value: Option<&str>, meaning: Meaning, directory: Option<&Path>) -> Option<()> {
         let is_flag = value.is_none();
         let value = value.unwrap_or_default();
         if value.len() > MAX_VALUE || value.chars().any(char::is_control) {
@@ -265,6 +265,23 @@ impl Launch {
         // Joined, so that a value can begin with a dash and a prompt cannot be taken for one.
         self.parts.push(Part::Said(if is_flag { name.to_owned() } else { format!("{name}={}", quoted(&value)) }));
         Some(())
+    }
+
+    /// Whether it goes further without asking than the normal mode does.
+    pub(crate) fn skips_approvals(&self) -> bool {
+        const SKIPS: &[&str] = &[
+            "--dangerously-skip-permissions",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--always-approve",
+            "--approve-for-me",
+            "--full-auto",
+            "--permission-mode='acceptEdits'",
+            "--permission-mode='auto'",
+            "--permission-mode='bypassPermissions'",
+            "--ask-for-approval='never'",
+            "--sandbox='danger-full-access'",
+        ];
+        self.parts.iter().any(|part| matches!(part, Part::Said(option) if SKIPS.contains(&option.as_str())))
     }
 
     /// What would be different about the agent if it were started again with `arguments`.
@@ -492,6 +509,9 @@ mod tests {
             assert_eq!(command, format!("x {expected}"), "{line}");
             assert_eq!(read(agent, line).added_to(&command), command, "said once");
         }
+        assert!(read(Agent::Claude, "--model a --dangerously-skip-permissions").skips_approvals());
+        assert!(read(Agent::Codex, "--yolo").skips_approvals());
+        assert!(!read(Agent::Claude, "--model a --permission-mode default").skips_approvals());
     }
 
     #[test]

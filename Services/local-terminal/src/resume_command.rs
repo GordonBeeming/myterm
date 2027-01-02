@@ -375,6 +375,10 @@ impl ResumeCommand {
             return;
         };
         self.newest = report.captured;
+        // Servers up to 1.9.45 brought agents back without this, and its own shell may have added it.
+        if launch.skips_approvals() {
+            self.not_kept.remove("permissionMode");
+        }
         let same = self
             .run
             .take()
