@@ -141,7 +141,7 @@ For a bundled workspace profile in a signed rehearsal, use the destination manag
 
 New terminals and conversations start on the new version as soon as the updater has accepted it, which takes a few seconds. The ones that were open move to it one at a time, each when it is idle, with the MyTerm app open or closed. Nothing that is running is interrupted. When the earlier version has nothing left, it stops.
 
-A terminal moves after 30 seconds without output or typing, when it is at an empty prompt or has an agent that finished its turn. It comes back in the same folder with its screen and scrollback, and an agent resumes its conversation. The shell is a new one, so exported variables, an activated virtual environment and functions are gone.
+A terminal moves after 30 seconds without output or typing, when it is at an empty prompt or has an agent that finished its turn. It comes back in the same folder with its screen and scrollback, and an agent resumes its conversation with the options it was started with, including skipped approvals and a wider sandbox. The shell is a new one, so exported variables, an activated virtual environment and functions are gone.
 
 These stay on the earlier version and keep working:
 
@@ -150,7 +150,6 @@ These stay on the earlier version and keep working:
 - a line you typed and didn't send
 - an agent without a saved resume command
 - an agent started with an option that MyTerm doesn't know how to repeat, or with a plugin folder that has gone
-- an agent that skips approvals or has a wider sandbox than usual, because it would come back in its normal mode
 - Antigravity and Grok, which don't reliably say whether they still have work in the background
 - a folder that no longer exists
 

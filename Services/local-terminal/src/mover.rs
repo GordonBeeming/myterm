@@ -1521,7 +1521,6 @@ fn comes_back_as_it_is(agent: Seen) -> Result<Launch, Staying> {
     let launch = launch_of(agent).ok_or(Staying::Unknown)?;
     match launch.lost() {
         None => Ok(launch),
-        Some(Unresumable::PermissionMode) => Err(Staying::PermissionMode),
         Some(Unresumable::PluginMissing) => Err(Staying::PluginMissing),
         Some(_) => Err(Staying::LaunchOptions),
     }

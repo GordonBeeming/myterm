@@ -359,7 +359,7 @@ fn a_server_that_waits_for_busy_sessions_costs_little() -> io::Result<()> {
         let mut client = Client::launch(&job.path, [id; 16])?;
         if id > 20 {
             // Idle, and looked at closely each time, because how it was started holds it back.
-            let words = format!("a{id} --dangerously-skip-permissions");
+            let words = format!("a{id} --something-new");
             client.start_agent(&job.path, [id; 16], &words)?;
             shells.push(client.shell);
             continue;
@@ -407,7 +407,7 @@ fn a_server_that_waits_for_busy_sessions_costs_little() -> io::Result<()> {
     let request = [&[9; 16][..], br#"{"action":"status"}"#].concat();
     let status: serde_json::Value = serde_json::from_slice(&ask(&job.path, 23, &request)?.1)?;
     let held = status["held"].as_array().into_iter().flatten();
-    let by_start = held.filter(|held| held["staying"] == "permissionMode").count();
+    let by_start = held.filter(|held| held["staying"] == "launchOptions").count();
     assert_eq!((by_start, &status["heldTotal"]), (10, &30.into()), "{status}");
     measure("this")?;
     for (id, shell) in (1..=30).zip(&shells) {

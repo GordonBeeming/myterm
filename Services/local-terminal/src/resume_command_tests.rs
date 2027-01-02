@@ -479,31 +479,27 @@ fn the_options_it_was_started_with_are_there_after_a_restart() -> io::Result<()>
 
 #[test]
 #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
-fn a_permission_mode_is_not_kept_over_a_restart_and_that_is_said() -> io::Result<()> {
+fn skipped_approvals_are_kept_over_restarts() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     {
         let owner = owner(&directory, "first", false)?;
         let mut pane = pane(&owner, &directory)?;
         start(&mut pane, &format!("claude --dangerously-skip-permissions --model opus {ONE}"))?;
-        wait_for("the reason", || resume_state(&owner).is_ok_and(|state| state == "permissionMode"));
-        assert!(details(&owner.path)?["agentNotKept"].is_null());
+        wait_for("the command", || resume_state(&owner).is_ok_and(|state| state == "ready"));
     }
+    // What a server that did not repeat it has left.
+    let lost = serde_json::json!({hex::encode(SESSION): ["permissionMode"]});
+    fs::write(directory.0.join("restore.not-kept"), lost.to_string())?;
     for name in ["second", "third"] {
         let owner = owner(&directory, name, true)?;
-        let mut pane = Moving::attach(&owner.path, SESSION)?;
-        pane.until("agent is here")?;
+        Moving::attach(&owner.path, SESSION)?.until("agent is here")?;
         let started = starts(&owner.path)?;
-        assert_eq!(started.last(), Some(&format!("--resume {ONE} --model=opus --permission-mode=default")), "{name}");
+        let expected = format!("--resume {ONE} --dangerously-skip-permissions --model=opus");
+        assert_eq!(started.last(), Some(&expected), "{name}");
         wait_for("the command to be good again", || resume_state(&owner).is_ok_and(|state| state == "ready"));
-        thread::sleep(SETTLED);
-        assert_eq!(details(&owner.path)?["agentNotKept"], serde_json::json!(["permissionMode"]), "{name}");
-        let entry = || resume_entry(&owner);
-        wait_for("the restart's own list", || entry().is_ok_and(|entry| entry["state"] == "back"));
-        assert_eq!(entry()?["notKept"], serde_json::json!(["permissionMode"]), "{name}");
-        if name == "third" {
-            turn(&mut pane, "leave")?;
-            wait_for("nothing to say", || details(&owner.path).is_ok_and(|now| now["agentNotKept"].is_null()));
-        }
+        wait_for("the restart's own list", || resume_entry(&owner).is_ok_and(|entry| entry["state"] == "back"));
+        wait_for("nothing to say", || details(&owner.path).is_ok_and(|now| now["agentNotKept"].is_null()));
+        assert!(resume_entry(&owner)?["notKept"].is_null(), "{name}");
     }
     Ok(())
 }
@@ -533,8 +529,6 @@ fn a_plugin_that_has_gone_is_left_out_after_a_restart_and_that_is_said() -> io::
 #[cfg_attr(not(feature = "offline-tests"), ignore = "offline: sessions")]
 fn an_agent_that_would_come_back_different_is_not_moved_even_when_asked() -> io::Result<()> {
     for (options, reason) in [
-        ("--dangerously-skip-permissions --model opus", "permissionMode"),
-        ("--permission-mode=acceptEdits", "permissionMode"),
         ("--something-new", "launchOptions"),
         ("--plugin-dir \"$HOME/../gone\"", "pluginMissing"),
     ] {
@@ -569,6 +563,8 @@ fn a_move_keeps_the_options_also_when_it_is_cut_off() -> io::Result<()> {
     for step in ["", "sent", "stopped", "adopted"] {
         let plugins = TestDirectory::new()?;
         let (typed, again) = usual_options(&plugins.0)?;
+        let skips = "--dangerously-skip-permissions";
+        let (typed, again) = (format!("{skips} {typed}"), format!("{skips} {again}"));
         let (mut beside, mut pane) = beside_an_agent(&typed)?;
         let first = pane.shell;
         turn(&mut pane, "hello")?;

@@ -34,8 +34,6 @@ pub(crate) enum Staying {
     NotResumable,
     /// The agent was started with options that would be lost.
     LaunchOptions,
-    /// The agent skips approvals, which it would not do when it came back.
-    PermissionMode,
     /// A plugin folder the agent was started with has gone.
     PluginMissing,
     /// An agent that does not say whether it still has work in the background.
@@ -60,7 +58,6 @@ impl Staying {
             Self::InputUnknown => "inputUnknown",
             Self::NotResumable => "notResumable",
             Self::LaunchOptions => "launchOptions",
-            Self::PermissionMode => "permissionMode",
             Self::PluginMissing => "pluginMissing",
             Self::BackgroundUnknown => "backgroundUnknown",
             Self::ScreenIncomplete => "screenIncomplete",
