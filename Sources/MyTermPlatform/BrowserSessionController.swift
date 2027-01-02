@@ -98,9 +98,13 @@ public final class BrowserSessionController: NSObject, ObservableObject {
     }
     /// Set before the first load, for a tab of another server.
     public var addressing: (any BrowserAddressing)?
+    /// One-time asynchronous work (such as hydrating account sign-ins) that must finish before
+    /// this controller issues its first request.
+    public var beforeFirstLoad: (@MainActor () async -> Void)?
     /// What was last asked for, which is where a reload goes while nothing has loaded.
     private var requested: URL?
     private var loadTask: Task<Void, Never>?
+    private var hasPassedFirstLoad = false
     private var observations = [NSKeyValueObservation]()
 
     /// The address of the page as a person knows it.
@@ -189,7 +193,24 @@ public final class BrowserSessionController: NSObject, ObservableObject {
         url.deletingLastPathComponent()
     }
 
+    public func reportProfileChange() {
+        state.errorDescription = "The browser profile changed. Reopen this tab to share sign-ins with the new profile."
+    }
+
     public func load(url: URL) throws {
+        if !hasPassedFirstLoad, let beforeFirstLoad,
+           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            loadTask?.cancel()
+            loadTask = Task { [weak self] in
+                await beforeFirstLoad()
+                guard let self, !Task.isCancelled else { return }
+                self.hasPassedFirstLoad = true
+                self.loadTask = nil
+                do { try self.load(url: url) }
+                catch { self.record(error: error) }
+            }
+            return
+        }
         if let addressing {
             guard ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "") else {
                 throw BrowserURLNormalizationError.invalidAddress(url.absoluteString)

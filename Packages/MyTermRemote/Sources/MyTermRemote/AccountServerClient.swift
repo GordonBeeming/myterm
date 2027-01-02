@@ -315,6 +315,23 @@ public actor AccountServerClient {
         return object.isEmpty ? nil : try AccountWire.decode(AccountLayoutKey.self, from: payload)
     }
 
+    /// Returns the account's current key only when this server implements the encrypted browser
+    /// mailbox protocol. Older servers remain usable for browsing but cannot share sign-ins.
+    public func browserLayoutKey() async throws -> AccountLayoutKey {
+        struct Reply: Decodable { let browserMailboxVersion: Int? }
+        return try await exchange { frames in
+            try await frames.send(AccountWire.Request.getLayoutKey)
+            let data = try await frames.reply(AccountWire.Reply.layoutKey)
+            guard try AccountWire.decode(Reply.self, from: data).browserMailboxVersion == 1 else {
+                throw AccountError.refused("This server does not support browser sign-in sharing.")
+            }
+            guard let key = try Self.layoutKey(from: data) else {
+                throw AccountError.refused("This server has no account layout key.")
+            }
+            return key
+        }
+    }
+
     /// Tells the server so it can tell its other clients.
     public func layoutChanged(revision: Int64) async throws {
         guard revision >= 0 else { throw RemoteError.invalidMessage }
@@ -582,7 +599,7 @@ public actor AccountServerClient {
 
     /// One request's own connection, closed however it ends. A server that has no room for it
     /// handled nothing, so it is asked again until the deadline.
-    private func exchange<Output: Sendable>(
+    func exchange<Output: Sendable>(
         _ use: @escaping @Sendable (AccountFrames) async throws -> Output
     ) async throws -> Output {
         let open = open

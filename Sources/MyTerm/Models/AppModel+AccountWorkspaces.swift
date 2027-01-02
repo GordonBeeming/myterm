@@ -2,6 +2,7 @@ import Foundation
 import MyTermCore
 import MyTermPlatform
 import MyTermRemote
+import MyTermBrowserSync
 import os
 
 extension AppModel {
@@ -15,6 +16,11 @@ extension AppModel {
         let key = [account.id.uuidString, account.anchor, server.id, endpointKey.endpointID].joined(separator: "|")
         guard key != accountWorkspacesKey else { return }
         accountWorkspaces?.stop()
+        browserSignIns?.stop()
+        for lease in browserSignInLeases.values { lease.close() }
+        browserSignInLeases.removeAll()
+        browserSignIns = BrowserSignIns(anchor: account.anchor, accountID: account.id,
+                                        clientID: endpointKey.endpointID, relay: relay.relay)
 
         // Beside the account folder, which belongs to the server.
         let namespace = directory.deletingLastPathComponent()
@@ -26,7 +32,15 @@ extension AppModel {
             keyForGeneration: { try keys.key(generation: $0) })
         let sync = AccountWorkspaceSync(
             store: store, layouts: layouts, account: account.id.uuidString.lowercased() + "|" + account.anchor,
-            server: server, stateFile: namespace.appendingPathComponent("account-workspaces.json"),
+            server: server, clientEndpointID: endpointKey.endpointID,
+            browserPolicy: { [weak self] workspace in
+                guard let self, let settings = try? self.store.resolvedSettings(for: workspace.id) else {
+                    return .init(allowed: false, profileID: workspace.id.rawValue.uuidString)
+                }
+                let profile = self.browserDataProfileResolver.resolve(scope: settings.browserDataScope, workspace: workspace)
+                return .init(allowed: settings.sharesBrowserSignInsWithCompanion,
+                             profileID: profile.persistentStoreID.uuidString)
+            }, stateFile: namespace.appendingPathComponent("account-workspaces.json"),
             sessionID: { [weak self] in self?.serverSessionID(for: $0) },
             apply: { [weak self] in try self?.applyAccountWorkspaces($0) },
             snippets: terminalSnippetStore, removals: accountDeletionLog(in: namespace),
@@ -53,8 +67,10 @@ extension AppModel {
             self?.observeConversationSummaries(of: coordinator, serverID: serverID)
         }
         sync.onLayout = { [weak self] layout in
+            self?.accountBrowserLayout = layout
             self?.remotePanes.update(servers: layout.servers, removedNames: RemotePanes.removedNames(in: layout))
             self?.followRemoteConversations()
+            self?.attachBrowserSignInsToOpenBrowsers()
         }
         sync.onSent = { [weak self] revision in
             // This Mac's server passes it on, so other devices need not wait for their next look.
@@ -82,6 +98,11 @@ extension AppModel {
 
     /// Leaves the account's copy alone from now on. The workspaces stay here, and a later start works.
     func stopAccountWorkspaces() {
+        browserSignIns?.stop()
+        browserSignIns = nil
+        accountBrowserLayout = nil
+        for lease in browserSignInLeases.values { lease.close() }
+        browserSignInLeases.removeAll()
         accountWorkspaces?.stop()
         accountWorkspaces = nil
         accountWorkspacesKey = nil

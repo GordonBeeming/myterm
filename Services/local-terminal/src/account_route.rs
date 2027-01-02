@@ -8,8 +8,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use myterm_server::layout_key;
 
 use crate::images::{self, Upload};
-use crate::move_now::{self, Desk};
 use crate::inventory::{Inventory, SESSION_DETAILS, SESSION_DETAILS_REPLY};
+use crate::move_now::{self, Desk};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -50,6 +50,10 @@ pub const MOVE_NOW: u8 = 60;
 /// The owner answers this, apart from the time that there is more than one.
 pub const RESTART_SERVER: u8 = 23;
 pub const MOVE_NOW_REPLY: u8 = 0x93;
+pub const BROWSER_MAILBOX_READ: u8 = 61;
+pub const BROWSER_MAILBOX_WRITE: u8 = 62;
+const BROWSER_MAILBOX_READ_REPLY: u8 = 0xa9;
+const BROWSER_MAILBOX_WRITE_REPLY: u8 = 0xaa;
 
 const MAX_READ: u64 = 32 * 1024;
 /// Reads that have arrived together are answered together, up to this many.
@@ -62,7 +66,9 @@ const REPLY_PAUSE: usize = 32 * 1024;
 /// where that number means something else. No client can set the layout key: it comes with
 /// joining and through the account's inbox.
 pub fn may_be_request(kind: u8) -> bool {
-    kind == CAPABILITIES || kind == SESSION_DETAILS || (GET_LAYOUT_KEY..=MOVE_NOW).contains(&kind)
+    kind == CAPABILITIES
+        || kind == SESSION_DETAILS
+        || (GET_LAYOUT_KEY..=BROWSER_MAILBOX_WRITE).contains(&kind)
 }
 
 pub fn is_request(kind: u8, payload: &[u8]) -> bool {
@@ -95,6 +101,37 @@ struct FileRequest {
     length: u64,
 }
 
+#[derive(Deserialize)]
+struct MailboxReadRequest {
+    key: String,
+    generation: u32,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
+struct MailboxWriteRequest {
+    action: String,
+    id: String,
+    key: String,
+    expected: u64,
+    generation: u32,
+    total: usize,
+    offset: usize,
+    data: String,
+    transient: bool,
+}
+
+struct MailboxStage {
+    id: String,
+    key: String,
+    expected: u64,
+    generation: u32,
+    total: usize,
+    transient: bool,
+    data: Vec<u8>,
+}
+
 #[derive(Default)]
 pub struct AccountRoute {
     /// The account folder. A server with none has no layout key.
@@ -118,6 +155,8 @@ pub struct AccountRoute {
     announcement: Option<u64>,
     /// The newest revision this client is still to hear about.
     revision: Option<u64>,
+    /// One connection owns at most one incomplete, bounded mailbox write.
+    mailbox_stage: Arc<Mutex<Option<MailboxStage>>>,
 }
 
 impl AccountRoute {
@@ -184,7 +223,10 @@ impl AccountRoute {
                         Ok(reply) => (SESSION_DETAILS_REPLY, reply),
                         Err(error) => {
                             log_error!("Could not list the terminal sessions: {error}");
-                            (END, b"The sessions could not be listed. Try again.".to_vec())
+                            (
+                                END,
+                                b"The sessions could not be listed. Try again.".to_vec(),
+                            )
                         }
                     }
                 });
@@ -197,7 +239,10 @@ impl AccountRoute {
                         .and_then(|desk| desk.restart(&payload));
                     asked.unwrap_or_else(|error| {
                         log_error!("A request about restarting the server failed: {error}");
-                        (END, b"The server could not handle the request. Try again.".to_vec())
+                        (
+                            END,
+                            b"The server could not handle the request. Try again.".to_vec(),
+                        )
                     })
                 });
             }
@@ -205,7 +250,8 @@ impl AccountRoute {
                 let desk = self.desk.clone();
                 self.start_job(MOVE_NOW_REPLY, move || {
                     let request: move_now::Request = parse(&payload)?;
-                    desk.ok_or("This server cannot move sessions.")?.move_now(&request)
+                    desk.ok_or("This server cannot move sessions.")?
+                        .move_now(&request)
                 });
             }
             PUT_IMAGE => {
@@ -224,7 +270,155 @@ impl AccountRoute {
             }
             GET_LAYOUT_KEY => {
                 let directory = self.directory.clone();
-                self.start_job(LAYOUT_KEY_REPLY, move || layout_key_reply(directory.as_deref()));
+                self.start_job(LAYOUT_KEY_REPLY, move || {
+                    layout_key_reply(directory.as_deref())
+                });
+            }
+            BROWSER_MAILBOX_READ => {
+                let directory = self.directory.clone();
+                self.start_job(BROWSER_MAILBOX_READ_REPLY, move || {
+                    let request: MailboxReadRequest = parse(&payload)?;
+                    let directory = directory.ok_or("This server has no account folder.")?;
+                    layout_key::with_current_generation(&directory, request.generation, || {
+                        let result = crate::browser_mailbox::read(&directory, &request.key, request.generation)?;
+                        Ok(match result {
+                            crate::browser_mailbox::Read::Empty { generation } => json!({"state":"empty","generation":generation,"revision":0,"total":0,"offset":0,"data":""}),
+                            crate::browser_mailbox::Read::Expired { revision } => json!({"state":"expired","generation":request.generation,"revision":revision,"total":0,"offset":0,"data":""}),
+                            crate::browser_mailbox::Read::Present(value) => {
+                                if request.offset > value.data.len() { return Err(io::Error::other("The mailbox page offset is invalid.")); }
+                                let end = request.offset.saturating_add(24_000).min(value.data.len());
+                                json!({"state":"present","generation":value.generation,"revision":value.revision,
+                                    "total":value.data.len(),"offset":request.offset,
+                                    "data":URL_SAFE_NO_PAD.encode(&value.data[request.offset..end])})
+                            }
+                        })
+                    }).map_err(|_| "The browser mailbox could not be read.".to_owned())
+                });
+            }
+            BROWSER_MAILBOX_WRITE => {
+                let directory = self.directory.clone();
+                let stage = Arc::clone(&self.mailbox_stage);
+                self.start_job(BROWSER_MAILBOX_WRITE_REPLY, move || {
+                    let request: MailboxWriteRequest = parse(&payload)?;
+                    let directory = directory.ok_or("This server has no account folder.")?;
+                    let operation =
+                        layout_key::with_current_generation(&directory, request.generation, || {
+                            let data = URL_SAFE_NO_PAD
+                                .decode(&request.data)
+                                .map_err(|_| io::Error::other("The mailbox value is invalid."))?;
+                            if request.action == "reset" {
+                                if !request.id.is_empty()
+                                    || request.transient
+                                    || request.offset != 0
+                                    || request.total != data.len()
+                                    || data.len() > 4 * 1024
+                                {
+                                    return Err(io::Error::other("The mailbox reset is invalid."));
+                                }
+                                let written = crate::browser_mailbox::reset_expired(
+                                    &directory,
+                                    &request.key,
+                                    request.expected,
+                                    request.generation,
+                                    &data,
+                                )?;
+                                return Ok(json!({"written":written,"staged":false}));
+                            }
+                            let mut stage = stage.lock().unwrap_or_else(PoisonError::into_inner);
+                            let result = match request.action.as_str() {
+                                "begin" => {
+                                    if request.id.len() != 32
+                                        || !request.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                        || request.total > crate::browser_mailbox::MAX_VALUE
+                                        || request.offset != 0
+                                        || !data.is_empty()
+                                    {
+                                        return Err(io::Error::other(
+                                            "The mailbox upload is invalid.",
+                                        ));
+                                    }
+                                    *stage = Some(MailboxStage {
+                                        id: request.id,
+                                        key: request.key,
+                                        expected: request.expected,
+                                        generation: request.generation,
+                                        total: request.total,
+                                        transient: request.transient,
+                                        data: Vec::with_capacity(request.total),
+                                    });
+                                    Ok(json!({"written":false,"staged":true}))
+                                }
+                                "chunk" => {
+                                    let Some(current) = stage.as_mut() else {
+                                        return Err(io::Error::other(
+                                            "The mailbox upload expired.",
+                                        ));
+                                    };
+                                    if current.id != request.id
+                                        || current.key != request.key
+                                        || current.generation != request.generation
+                                        || current.expected != request.expected
+                                        || current.transient != request.transient
+                                        || current.total != request.total
+                                        || request.offset != current.data.len()
+                                        || data.is_empty()
+                                        || data.len() > 24_000
+                                        || current.data.len().saturating_add(data.len())
+                                            > current.total
+                                    {
+                                        *stage = None;
+                                        return Err(io::Error::other(
+                                            "The mailbox upload is invalid.",
+                                        ));
+                                    }
+                                    current.data.extend(data);
+                                    Ok(json!({"written":false,"staged":true}))
+                                }
+                                "commit" => {
+                                    let Some(current) = stage.take() else {
+                                        return Err(io::Error::other(
+                                            "The mailbox upload expired.",
+                                        ));
+                                    };
+                                    if current.id != request.id
+                                        || current.key != request.key
+                                        || current.generation != request.generation
+                                        || current.expected != request.expected
+                                        || current.transient != request.transient
+                                        || current.total != request.total
+                                        || current.data.len() != current.total
+                                        || request.offset != current.total
+                                        || !data.is_empty()
+                                    {
+                                        return Err(io::Error::other(
+                                            "The mailbox upload is invalid.",
+                                        ));
+                                    }
+                                    let written = crate::browser_mailbox::write(
+                                        &directory,
+                                        &current.key,
+                                        current.expected,
+                                        current.generation,
+                                        &current.data,
+                                        current.transient,
+                                    )
+                                    .map_err(|_| {
+                                        io::Error::other("The mailbox value could not be written.")
+                                    })?;
+                                    Ok(json!({"written": written,"staged":false}))
+                                }
+                                _ => Err(io::Error::other("The mailbox upload is invalid.")),
+                            };
+                            result
+                        });
+                    match operation {
+                        Ok(value) => Ok(value),
+                        Err(_) => {
+                            *stage.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                            Err("The mailbox value could not be written.".into())
+                        }
+                    }
+                });
             }
             LAYOUT_CHANGED => match <[u8; 8]>::try_from(payload.as_slice()) {
                 Ok(bytes) => self.announcement = Some(u64::from_be_bytes(bytes)),
@@ -253,9 +447,9 @@ impl AccountRoute {
                 }
                 None => log_error!("A client's tunnel bytes named no connection"),
             },
-            TUNNEL_CREDIT => match stream_of(&payload)
-                .and_then(|(stream, rest)| Some((stream, u32::from_be_bytes(rest.try_into().ok()?))))
-            {
+            TUNNEL_CREDIT => match stream_of(&payload).and_then(|(stream, rest)| {
+                Some((stream, u32::from_be_bytes(rest.try_into().ok()?)))
+            }) {
                 Some((stream, bytes)) => self.tunnels.allow(stream, bytes),
                 None => log_error!("A client's tunnel credit could not be read"),
             },
@@ -269,7 +463,10 @@ impl AccountRoute {
                 // all that are here, rather than each waiting to be noticed in turn.
                 let mut requests = vec![payload];
                 while requests.len() < READS_AT_ONCE
-                    && self.waiting.front().is_some_and(|(kind, _)| *kind == READ_FILE)
+                    && self
+                        .waiting
+                        .front()
+                        .is_some_and(|(kind, _)| *kind == READ_FILE)
                 {
                     requests.extend(self.waiting.pop_front().map(|(_, payload)| payload));
                 }
@@ -289,7 +486,11 @@ impl AccountRoute {
     }
 
     /// Runs what may block, a file kept in the cloud included, away from the terminals.
-    fn start_job(&mut self, kind: u8, work: impl FnOnce() -> Result<Value, String> + Send + 'static) {
+    fn start_job(
+        &mut self,
+        kind: u8,
+        work: impl FnOnce() -> Result<Value, String> + Send + 'static,
+    ) {
         self.start_frame_job(move || {
             let body = work().unwrap_or_else(|error| json!({ "error": error }));
             (kind, body.to_string().into_bytes())
@@ -348,7 +549,10 @@ impl AccountRoute {
             };
             self.handle(kind, payload, has_terminal);
         }
-        for event in self.tunnels.advance(REPLY_PAUSE.saturating_sub(self.replies.len())) {
+        for event in self
+            .tunnels
+            .advance(REPLY_PAUSE.saturating_sub(self.replies.len()))
+        {
             self.tell(event);
         }
     }
@@ -360,7 +564,10 @@ impl AccountRoute {
                 self.reply(TUNNEL_BYTES, &[&stream.to_be_bytes()[..], &bytes].concat());
             }
             Event::Credit(stream, bytes) => {
-                self.reply(TUNNEL_ROOM, &[stream.to_be_bytes(), bytes.to_be_bytes()].concat());
+                self.reply(
+                    TUNNEL_ROOM,
+                    &[stream.to_be_bytes(), bytes.to_be_bytes()].concat(),
+                );
             }
             Event::Ended(stream, error) => {
                 let body = match error {
@@ -417,6 +624,7 @@ fn layout_key_reply(directory: Option<&Path>) -> Result<Value, String> {
     };
     let previous = layout_key::previous(directory).map_err(|error| error.to_string())?;
     let mut reply = serde_json::to_value(key).map_err(|error| error.to_string())?;
+    reply["browserMailboxVersion"] = json!(1);
     if !previous.is_empty() {
         reply["previous"] = serde_json::to_value(previous).map_err(|error| error.to_string())?;
     }
@@ -486,7 +694,8 @@ fn read_file(request: &FileRequest) -> Result<Value, String> {
     if !metadata.is_file() {
         return Err("Only regular files can be read.".into());
     }
-    file.seek(SeekFrom::Start(request.offset)).map_err(describe)?;
+    file.seek(SeekFrom::Start(request.offset))
+        .map_err(describe)?;
     let mut data = Vec::new();
     (&file)
         .take(request.length)
@@ -518,7 +727,8 @@ mod read_file_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("myterm-read-{name}-{}", std::process::id()));
+        let folder =
+            std::env::temp_dir().join(format!("myterm-read-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         folder
@@ -598,5 +808,135 @@ mod read_file_tests {
         let refusal = part(&inside.join("link"), Some(&inside)).unwrap_err();
         assert_eq!(refusal, "That file is outside the folder that was opened.");
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod browser_mailbox_route_tests {
+    use super::*;
+
+    fn response(route: &mut AccountRoute, kind: u8, payload: Vec<u8>) -> Value {
+        route.handle(kind, payload, false);
+        let frame = route
+            .job
+            .take()
+            .expect("request job")
+            .recv()
+            .expect("reply frame");
+        serde_json::from_slice(&frame[5..]).expect("JSON reply")
+    }
+
+    fn request(value: Value) -> Vec<u8> {
+        serde_json::to_vec(&value).expect("request JSON")
+    }
+
+    #[test]
+    fn paged_read_and_staged_write_keep_the_snapshot_atomic() {
+        let folder = tempfile::tempdir().unwrap();
+        myterm_server::layout_key::create_if_missing(folder.path()).unwrap();
+        let mut route = AccountRoute::new(Some(folder.path().to_path_buf()), None, None);
+        let key = "a".repeat(64);
+
+        let empty = response(
+            &mut route,
+            BROWSER_MAILBOX_READ,
+            request(json!({"key":key,"generation":1,"offset":0})),
+        );
+        assert_eq!(empty["state"], "empty");
+        assert_eq!(empty["generation"], 1);
+        assert_eq!(empty["total"], 0);
+
+        let bytes: Vec<u8> = (0..30_000).map(|index| (index % 251) as u8).collect();
+        let id = "b".repeat(32);
+        let begin = json!({"action":"begin","id":id,"key":key,"expected":0,"generation":1,
+            "total":bytes.len(),"offset":0,"data":"","transient":false});
+        assert_eq!(
+            response(&mut route, BROWSER_MAILBOX_WRITE, request(begin))["staged"],
+            true
+        );
+        for offset in [0, 24_000] {
+            let end = (offset + 24_000).min(bytes.len());
+            let chunk = URL_SAFE_NO_PAD.encode(&bytes[offset..end]);
+            let part = json!({"action":"chunk","id":id,"key":key,"expected":0,"generation":1,
+                "total":bytes.len(),"offset":offset,"data":chunk,"transient":false});
+            response(&mut route, BROWSER_MAILBOX_WRITE, request(part));
+        }
+        let commit = json!({"action":"commit","id":id,"key":key,"expected":0,"generation":1,
+            "total":bytes.len(),"offset":bytes.len(),"data":"","transient":false});
+        assert_eq!(
+            response(&mut route, BROWSER_MAILBOX_WRITE, request(commit))["written"],
+            true
+        );
+
+        let first = response(
+            &mut route,
+            BROWSER_MAILBOX_READ,
+            request(json!({"key":key,"generation":1,"offset":0})),
+        );
+        let second = response(
+            &mut route,
+            BROWSER_MAILBOX_READ,
+            request(json!({"key":key,"generation":1,"offset":24_000})),
+        );
+        assert_eq!(first["revision"], 1);
+        assert_eq!(first["total"], bytes.len());
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(first["data"].as_str().unwrap())
+                .unwrap(),
+            bytes[..24_000]
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(second["data"].as_str().unwrap())
+                .unwrap(),
+            bytes[24_000..]
+        );
+        rusqlite::Connection::open(folder.path().join("browser-mailbox.sqlite3"))
+            .unwrap()
+            .execute("UPDATE mailbox SET expires_at=0 WHERE key=?1", [&key])
+            .unwrap();
+        let expired = response(
+            &mut route,
+            BROWSER_MAILBOX_READ,
+            request(json!({"key":key,"generation":1,"offset":0})),
+        );
+        assert_eq!(expired["state"], "expired");
+        assert_eq!(expired["revision"], 1);
+        assert_eq!(expired["total"], 0);
+
+        let reset_value = b"encrypted empty snapshot";
+        let reset = response(
+            &mut route,
+            BROWSER_MAILBOX_WRITE,
+            request(
+                json!({"action":"reset","id":"","key":key,"expected":1,"generation":1,
+                "total":reset_value.len(),"offset":0,"data":URL_SAFE_NO_PAD.encode(reset_value),"transient":false}),
+            ),
+        );
+        assert_eq!(reset["written"], true);
+        let recovered = response(
+            &mut route,
+            BROWSER_MAILBOX_READ,
+            request(json!({"key":key,"generation":1,"offset":0})),
+        );
+        assert_eq!(recovered["state"], "present");
+        assert_eq!(recovered["revision"], 2);
+    }
+
+    #[test]
+    fn generation_mismatch_clears_an_interrupted_upload() {
+        let folder = tempfile::tempdir().unwrap();
+        myterm_server::layout_key::create_if_missing(folder.path()).unwrap();
+        let mut route = AccountRoute::new(Some(folder.path().to_path_buf()), None, None);
+        let begin = json!({"action":"begin","id":"c".repeat(32),"key":"d".repeat(64),"expected":0,
+            "generation":1,"total":1,"offset":0,"data":"","transient":false});
+        response(&mut route, BROWSER_MAILBOX_WRITE, request(begin));
+        let stale = json!({"action":"chunk","id":"c".repeat(32),"key":"d".repeat(64),"expected":0,
+            "generation":2,"total":1,"offset":0,"data":"eA","transient":false});
+        assert!(response(&mut route, BROWSER_MAILBOX_WRITE, request(stale))
+            .get("error")
+            .is_some());
+        assert!(route.mailbox_stage.lock().unwrap().is_none());
     }
 }

@@ -92,7 +92,9 @@ fn read(account: &Path) -> io::Result<Option<Stored>> {
     };
     let metadata = file.metadata()?;
     // SAFETY: geteuid has no preconditions.
-    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -191,6 +193,30 @@ fn locked<T>(
     account: &Path,
     change: impl FnOnce(Option<Stored>) -> io::Result<(Option<Stored>, T)>,
 ) -> io::Result<T> {
+    let _lock = account_lock(account)?;
+    let (replacement, result) = change(read(account)?)?;
+    if let Some(replacement) = replacement {
+        write(account, &replacement)?;
+    }
+    Ok(result)
+}
+
+/// Runs mailbox work while layout-key rotation is held off and the requested key is current.
+pub fn with_current_generation<T>(
+    account: &Path,
+    generation: u32,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let _lock = account_lock(account)?;
+    let stored =
+        read(account)?.ok_or_else(|| io::Error::other("The account layout key is unavailable."))?;
+    if stored.current.generation != generation {
+        return Err(io::Error::other("The account layout key changed."));
+    }
+    work()
+}
+
+fn account_lock(account: &Path) -> io::Result<fs::File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -201,11 +227,7 @@ fn locked<T>(
         .open(account.join(LOCK))?;
     // Held only for a read and a rename, so waiting for it is brief.
     lock.lock()?;
-    let (replacement, result) = change(read(account)?)?;
-    if let Some(replacement) = replacement {
-        write(account, &replacement)?;
-    }
-    Ok(result)
+    Ok(lock)
 }
 
 fn write(account: &Path, stored: &Stored) -> io::Result<()> {
@@ -259,9 +281,15 @@ mod tests {
         assert_eq!(previous(account.path())?, vec![first.clone()]);
         let fifth = LayoutKey::generate(5);
         assert!(offer(account.path(), &fifth)?);
-        assert_eq!(previous(account.path())?, vec![second.clone(), first.clone()]);
+        assert_eq!(
+            previous(account.path())?,
+            vec![second.clone(), first.clone()]
+        );
         let fourth = LayoutKey::generate(4);
-        remember(account.path(), &[first.clone(), fourth.clone(), LayoutKey::generate(9)])?;
+        remember(
+            account.path(),
+            &[first.clone(), fourth.clone(), LayoutKey::generate(9)],
+        )?;
         assert_eq!(previous(account.path())?, vec![fourth, second, first]);
         assert_eq!(load(account.path())?, Some(fifth));
         for _ in 0..PREVIOUS_KEPT + 2 {

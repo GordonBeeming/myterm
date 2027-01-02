@@ -172,6 +172,18 @@ For plain HTTP and websockets the server sees the address it would from a browse
 
 HTTPS behaves as a local tab does: the certificate has to be trusted by the device showing the tab, and there is no button to continue past a refusal. A development certificate trusted only on the server (the ASP.NET or Aspire one, for example) is refused until the Mac or phone trusts it too. HTTPS traffic stays encrypted end to end between the page and the server, so its headers aren't rewritten: a server that checks `Host` or `Origin` there sees the virtual name and may refuse it.
 
+### Share browser sign-ins
+
+Update the server and both apps first. In **Settings → Browser** on the Mac and **Settings** on the iPad or iPhone, choose **Share browser sign-ins** for the same server.
+
+1. On the device where you’re already signed in to the website, choose **Show a one-time code**. Keep the sheet open.
+2. Enter that code on the other device and choose **Verify this device**. Only enter a code from a device you trust. A verified device can use your signed-in accounts.
+3. Open the same browser tab on the other device. Reload the page if it was already open. To add another device later, choose **Manage shared sign-ins** on a verified device.
+
+The devices can use different Apple Accounts. Cookies stay separate by server and browser profile. Signing out of a website can sign you out on other verified devices. A site that checks the device or uses other website storage may still ask you to sign in.
+
+To keep a profile local, turn off **Share browser sign-ins with companion devices** in the Mac’s browser settings. This affects every workspace using that profile once the change reaches it. Turning sharing off leaves existing cookies on each device. To disconnect just one device, choose **Manage shared sign-ins** and then **Stop sharing on this device**.
+
 ## Prepare a MyTerm server for deployment
 
 On a Mac linked to a Worker relay, open **Settings → Companion → Deployment credentials**. Set the lifetime and choose **Create and Export** to save a new reusable credential. The default is 30 days. MyTerm shows a warning within seven days of expiry, within one day, and once the credential expires. Create a replacement before revoking the old credential if you need both deployments to run during a rollout.

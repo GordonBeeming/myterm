@@ -22,7 +22,7 @@ extension RemoteLoopback {
 
     /// WebKit connects to these itself whatever the proxy says, so they need a made-up name. Every
     /// other name goes to a proxy that lists it, and keeps its own name in TLS and `Host`.
-    static func needsVirtualName(_ host: String) -> Bool {
+    public static func needsVirtualName(_ host: String) -> Bool {
         let value = normalizedHost(host)
         var four = in_addr()
         return isLoopback(value) || value.contains(":") || value.withCString { inet_aton($0, &four) } == 1

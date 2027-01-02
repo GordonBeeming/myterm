@@ -77,7 +77,7 @@ class AccountWorkspaceSyncTestCase: XCTestCase {
     var suite = ""
 
     /// A sync as the app makes one at launch, with the removals and snippets saved beside the store.
-    func makeSync(_ store: WorkspaceStore, _ layouts: FakeLayouts) -> AccountWorkspaceSync {
+    func makeSync(_ store: WorkspaceStore, _ layouts: FakeLayouts, policyEndpoint: String? = nil) -> AccountWorkspaceSync {
         let snippets = DesktopTerminalSnippetStore(defaults: UserDefaults(suiteName: suite)!)
         let removals = AccountDeletionLog(file: folder.appendingPathComponent("account-deletions.json")) {
             AccountDeletionLog.items(of: store.snapshot, snippets: snippets.snippets)
@@ -88,6 +88,12 @@ class AccountWorkspaceSyncTestCase: XCTestCase {
         snippets.onChange = { MainActor.assumeIsolated { removals.contentChanged() } }
         return AccountWorkspaceSync(
             store: store, layouts: layouts, account: "account", server: server,
+            clientEndpointID: policyEndpoint,
+            browserPolicy: { workspace in
+                let preferences = try? store.resolvedSettings(for: workspace.id)
+                return AccountLayout.BrowserPolicy(allowed: preferences?.sharesBrowserSignInsWithCompanion == true,
+                                                   profileID: workspace.id.rawValue.uuidString)
+            },
             stateFile: folder.appendingPathComponent("account-workspaces.json"),
             sessionID: { [unowned self] in sessions[$0] },
             apply: { [unowned self] result in
@@ -123,6 +129,43 @@ class AccountWorkspaceSyncTestCase: XCTestCase {
 
 @MainActor
 final class AccountWorkspaceSyncTests: AccountWorkspaceSyncTestCase {
+    func testSyncPublishesExplicitEndpointPolicyAndRecomputesDenial() async throws {
+        let store = try makeStore()
+        try store.createWorkspace(title: "Shared")
+        let layouts = FakeLayouts()
+        let sync = makeSync(store, layouts, policyEndpoint: "mac-a")
+
+        await sync.sync()
+        var published = await layouts.layout
+        let workspaceID = try XCTUnwrap(store.workspaces.first).id.rawValue.uuidString
+        XCTAssertEqual(published.workspaces.first?.browserPolicies["mac-a"]?.allowed, true)
+        XCTAssertEqual(published.workspaces.first?.browserPolicies["mac-a"]?.profileID, workspaceID)
+
+        try store.updateGlobalSettings { $0.sharesBrowserSignInsWithCompanion = false }
+        await sync.sync()
+        published = await layouts.layout
+        XCTAssertEqual(published.workspaces.first?.browserPolicies["mac-a"]?.allowed, false)
+    }
+
+    func testClearingObsoleteDenialPreservesKnownDevicePolicy() async throws {
+        var shared = workspace("Shared", tabs: [])
+        shared.browserPolicies["founder"] = .init(allowed: false, profileID: "shared-profile")
+        shared.browserPolicies["removed-device"] = .init(allowed: false, profileID: "shared-profile")
+        shared.browserPolicies["active-device"] = .init(allowed: true, profileID: "shared-profile")
+        let layouts = FakeLayouts(AccountLayout(workspaces: [shared]))
+        let store = try makeStore()
+        try store.updateGlobalSettings { $0.sharesBrowserSignInsWithCompanion = false }
+        let sync = makeSync(store, layouts, policyEndpoint: "founder")
+
+        let cleared = try await sync.clearObsoleteBrowserDenials(knownEndpointIDs: ["active-device"])
+        XCTAssertEqual(cleared, 1)
+
+        let result = await layouts.layout.workspaces[0].browserPolicies
+        XCTAssertEqual(result["founder"]?.allowed, false)
+        XCTAssertNil(result["removed-device"])
+        XCTAssertEqual(result["active-device"]?.allowed, true)
+    }
+
     private func tabIDs(_ layout: AccountLayout) -> [String] {
         layout.workspaces.flatMap(\.groups).flatMap(\.tabs).map(\.id)
     }
@@ -266,6 +309,24 @@ final class AccountWorkspaceSyncTests: AccountWorkspaceSyncTestCase {
 
         let after = tabIDs(await layouts.layout)
         XCTAssertEqual(after, before.filter { $0 != closed.id })
+    }
+
+    func testDeniedSharingPreservesSeparateBrowserStores() async throws {
+        let profiles = [UUID(), UUID()]
+        let tabs = profiles.map { id in
+            var browser = tab(kind: .browser)
+            browser.url = "https://example.test"
+            browser.profileID = id.uuidString
+            return browser
+        }
+        var shared = workspace("Shared", tabs: tabs)
+        shared.browserPolicies["mac"] = .init(allowed: false, profileID: profiles[0].uuidString)
+        let layouts = FakeLayouts(AccountLayout(workspaces: [shared]))
+        let store = try makeStore()
+        let sync = makeSync(store, layouts)
+        await sync.sync()
+        let imported = try XCTUnwrap(store.workspaces.first { $0.title == "Shared" })
+        XCTAssertEqual(imported.allTabs.compactMap { $0.browserSession?.profile?.persistentStoreID }, profiles)
     }
 
     func testATabClosedElsewhereClosesHereAndOneAddedElsewhereAttaches() async throws {

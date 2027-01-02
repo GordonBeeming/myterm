@@ -55,6 +55,8 @@ targets:
       - package: MyTerm
         product: MyTermCore
       - package: MyTerm
+        product: MyTermBrowserSync
+      - package: MyTerm
         product: MyTermUI
       - package: MyTermRemote
         product: MyTermRemote

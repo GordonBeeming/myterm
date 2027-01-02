@@ -137,3 +137,91 @@ private func merge(_ local: AccountLayout, _ remote: AccountLayout, from: Accoun
                        from: AccountLayout())
     #expect(Set(merged.workspaces.map(\.id)) == ["a", "b"])
 }
+
+@Test func browserPoliciesMergeByEndpointAndConcurrentDenialWins() {
+    let start = layout(workspace("w", [("g", ["t"])]))
+    var local = start, remote = start
+    local.workspaces[0].browserPolicies["mac-a"] = .init(allowed: true, profileID: "profile-a")
+    remote.workspaces[0].browserPolicies["mac-b"] = .init(allowed: true, profileID: "profile-b")
+    var merged = merge(local, remote, from: start)
+    #expect(merged.workspaces[0].browserPolicies["mac-a"]?.profileID == "profile-a")
+    #expect(merged.workspaces[0].browserPolicies["mac-b"]?.profileID == "profile-b")
+
+    var basePolicy = start
+    basePolicy.workspaces[0].browserPolicies["mac-a"] = .init(allowed: true, profileID: "profile-a")
+    local = basePolicy; remote = basePolicy
+    local.workspaces[0].browserPolicies["mac-a"] = .init(allowed: false, profileID: "profile-a")
+    remote.workspaces[0].browserPolicies["mac-a"] = .init(allowed: true, profileID: "profile-b")
+    merged = merge(local, remote, from: basePolicy)
+    #expect(merged.workspaces[0].browserPolicies["mac-a"]?.allowed == false)
+    #expect(merged.workspaces[0].browserPolicies["mac-a"]?.profileID == "profile-b")
+
+    var denied = basePolicy
+    denied.workspaces[0].browserPolicies["mac-a"] = .init(allowed: false, profileID: "profile-a")
+    local = denied
+    local.workspaces[0].browserPolicies["mac-a"]?.allowed = true
+    merged = merge(local, denied, from: denied)
+    #expect(merged.workspaces[0].browserPolicies["mac-a"]?.allowed == true)
+}
+
+@Test func policyOnlyPublicationDoesNotReviveDeletedWorkspace() {
+    let start = layout(workspace("w", [("g", ["t"])]))
+    var local = start, remote = start
+    local.workspaces.removeAll()
+    remote.workspaces[0].browserPolicies["mac-a"] = .init(allowed: true, profileID: "profile-a")
+    #expect(merge(local, remote, from: start).workspaces.isEmpty)
+}
+
+@Test func mobileBrowserFallbackRequiresExplicitMarkerAndMacPolicyWins() {
+    let id = UUID()
+    var value = layout(workspace(id.uuidString, [("g", [])]))
+    #expect(value.browserProfileIDForNewMobileTab(workspaceID: id) == nil)
+    value.workspaces[0].mobileBrowserFallback = true
+    #expect(value.browserProfileIDForNewMobileTab(workspaceID: id) == id.uuidString)
+    value.workspaces[0].browserPolicies["mac-b"] = .init(allowed: true, profileID: "mac-profile")
+    #expect(value.browserProfileIDForNewMobileTab(workspaceID: id) == "mac-profile")
+    value.workspaces[0].browserPolicies["mac-a"] = .init(allowed: false, profileID: "mac-profile")
+    #expect(value.browserProfileIDForNewMobileTab(workspaceID: id) == "mac-profile")
+    #expect(!value.browserSharingAllowed(profileID: "mac-profile"))
+}
+
+@Test func mobileProfileIsWorkspaceScopedAndProfileDenialsSurviveProfileChanges() {
+    let first = UUID()
+    let second = UUID()
+    let tabID = UUID()
+    var value = layout(workspace(first.uuidString, [("g1", [tabID.uuidString])]),
+                       workspace(second.uuidString, [("g2", [UUID().uuidString])]))
+    value.workspaces[0].groups[0].tabs[0].kind = .browser
+    value.workspaces[0].browserPolicies["z-endpoint"] = .init(allowed: true, profileID: "PROFILE-A")
+    value.workspaces[1].browserPolicies["a-endpoint"] = .init(allowed: true, profileID: "PROFILE-B")
+    #expect(value.browserProfileIDForNewMobileTab(workspaceID: first) == "PROFILE-A")
+    value.workspaces[0].groups[0].tabs[0].profileID = "profile-b"
+    value.workspaces[0].browserPolicies["z-endpoint"] = .init(allowed: true, profileID: "profile-b")
+    value.workspaces[0].browserPolicies["a-endpoint"] = .init(allowed: false, profileID: "PROFILE-B")
+    #expect(value.browserSharingAllowed(tabID: tabID) == false)
+    #expect(value.browserSharingAllowed(profileID: "profile-b") == false)
+}
+
+@Test func legacyMobileWorkspaceStaysPendingUntilExplicitFallbackConsent() {
+    let workspaceID = UUID()
+    let tabID = UUID()
+    var value = layout(workspace(workspaceID.uuidString, [("g", [tabID.uuidString])]))
+    value.workspaces[0].groups[0].tabs[0].kind = .browser
+    #expect(value.browserSharingPending(tabID: tabID))
+    #expect(!value.browserSharingAllowed(tabID: tabID))
+    value.workspaces[0].mobileBrowserFallback = true
+    #expect(!value.browserSharingPending(tabID: tabID))
+    #expect(value.browserProfileIDForMobileTab(tabID: tabID) == workspaceID)
+    #expect(value.browserSharingAllowed(tabID: tabID, profile: workspaceID))
+}
+
+@Test func existingTabKeepsSharingWithItsCurrentProfileAfterWorkspaceDefaultChanges() {
+    let workspaceID = UUID()
+    let tabID = UUID()
+    let existingProfile = UUID()
+    var value = layout(workspace(workspaceID.uuidString, [("g", [tabID.uuidString])]))
+    value.workspaces[0].groups[0].tabs[0].kind = .browser
+    value.workspaces[0].groups[0].tabs[0].profileID = existingProfile.uuidString
+    value.workspaces[0].browserPolicies["mac-a"] = .init(allowed: true, profileID: UUID().uuidString)
+    #expect(value.browserSharingAllowed(tabID: tabID, profile: existingProfile))
+}

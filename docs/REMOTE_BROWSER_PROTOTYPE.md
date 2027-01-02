@@ -14,7 +14,9 @@ WebRTC can use a separate network path. An iPhone simulator test saw STUN packet
 
 ## Sign-ins and cookies
 
-Each device keeps its own cookies, in one persistent store for each browser profile. The profile is the workspace's **Browser data** setting. Cookies aren't copied between devices, so you sign in once on each. Only one live browser view can use a profile's store at a time.
+Each device keeps a persistent WebKit store for each server and browser profile. Only one live Companion browser view can use a store at a time. The workspace’s **Browser data** setting chooses the profile for new tabs.
+
+[Verify your devices](COMPANION.md#share-browser-sign-ins) to share cookies. Each client encrypts changes before sending them to the tab’s server. The server holds the latest encrypted copy, so another verified device can pick it up after the first app closes. Navigation, history and website storage such as localStorage stay on each device.
 
 ## Files
 

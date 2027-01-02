@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import MyTermCore
 import MyTermRemote
+import MyTermBrowserSync
 import MyTermUI
 import Observation
 
@@ -80,6 +81,8 @@ final class AccountModel {
         let connection: AccountRelayConnection
         let endpointKey: CloudflareRelayEndpointKey
         let keys: LayoutKeyStore
+        let anchor: String
+        let relay: RelayEndpoint
     }
 
     static let sessionPollInterval = Duration.seconds(4)
@@ -101,6 +104,7 @@ final class AccountModel {
     private(set) var approvingServer: AccountLayout.Server?
 
     @ObservationIgnored private let live: Live?
+    let browserSignIns: BrowserSignIns?
     /// Stand-ins for the relay, used by fixtures and tests.
     @ObservationIgnored var editOverride: ((@Sendable (inout AccountLayout) throws -> Void) async throws -> Void)?
     @ObservationIgnored var serverOverride: ((String) -> (any AccountServing)?)?
@@ -157,6 +161,9 @@ final class AccountModel {
         self.relayOrigin = relayOrigin
         self.approvingServer = approvingServer
         self.live = live
+        browserSignIns = live.map {
+            BrowserSignIns(anchor: $0.anchor, accountID: accountID, clientID: $0.endpointKey.endpointID, relay: $0.relay)
+        }
         loadPendingStops()
     }
 
@@ -599,6 +606,12 @@ final class AccountModel {
         } catch {
             apply(state: .offline(error.localizedDescription), for: serverID)
             return nil
+        }
+    }
+
+    func allowMobileBrowserSharing(workspaceID: UUID) async throws {
+        try await edit { layout in
+            try layout.updateWorkspace(workspaceID) { $0.mobileBrowserFallback = true }
         }
     }
 
