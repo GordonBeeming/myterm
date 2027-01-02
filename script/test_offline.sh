@@ -39,13 +39,16 @@ logs="$(mktemp -d "${TMPDIR:-/tmp}/myterm-offline.XXXXXX")"
 # and a socket's path can't be long.
 scratch="$(mktemp -d /private/tmp/mto.XXXXXX)"
 export TMPDIR="$scratch"
-script/check_leftovers.sh start "$logs/before"
 # A run beside this one has programs of its own going, which are not left behind yet.
 # The last run to end looks for programs from all of them, so each one that ends leaves its list of what
 # was there before it. A program in the last run's list can come from a run that started earlier.
 runs="$root/.build/offline-runs"
 ended="$root/.build/offline-runs-ended"
 mkdir -p "$runs" "$ended"
+# Held while a run joins and while one leaves, so that none starts programs during the last one's look.
+# The tests run without it. It goes with this process if that is ended.
+lock() { exec 9>"$root/.build/offline-runs.lock"; lockf 9; }
+unlock() { exec 9>&-; }
 run_beside() {
     local file
     for file in "$runs"/*; do
@@ -55,8 +58,11 @@ run_beside() {
     done
     return 1
 }
+lock
 run_beside || rm -f "$ended"/*
+script/check_leftovers.sh start "$logs/before"
 : >"$runs/$$"
+unlock
 # Keeps only what was there before every one of the runs.
 join_lists() {
     local file
@@ -70,18 +76,19 @@ passed=
 finish() {
     local status=$? left=
     trap - EXIT
-    # Before this run stops counting, so that one ending at the same moment finds the list.
-    cp "$logs/before.programs" "$ended/$$"
-    rm -f "$runs/$$"
     # Programs the tests copied into this run's own folder can only be its own.
     script/check_leftovers.sh under "$scratch" || left=1
+    lock
+    rm -f "$runs/$$"
     if run_beside; then
+        cp "$logs/before.programs" "$ended/$$"
         echo "Another run of this checkout is still going, so that one looks for programs left running."
     else
         join_lists
         script/check_leftovers.sh check "$logs/before" || left=1
         rm -f "$ended"/*
     fi
+    unlock
     if [ -n "$left" ]; then
         echo "A test, here or in a run beside this one, didn't end what it started." >&2
         echo "See \"What a test leaves behind\" in AGENTS.md." >&2

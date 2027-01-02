@@ -16,11 +16,12 @@ action="${1:?start, check, under or around}"
 shift
 
 # Detached programs of this checkout, or of the given folder, as "<pid> <when it started> <command>".
-# The time tells a reused number apart. /tmp and /private/tmp are the same place.
+# With "any" first, also those whose parent still runs. The time tells a reused number apart. /tmp and
+# /private/tmp are the same place.
 programs() {
-    ps -axww -o pid=,ppid=,lstart=,command= | awk -v root="$root/" -v folder="${1:-}" '
+    ps -axww -o pid=,ppid=,lstart=,command= | awk -v which="$1" -v root="$root/" -v folder="${2:-}" '
         BEGIN { sub(/^\/private\//, "/", folder) }
-        $2 == 1 {
+        which == "any" || $2 == 1 {
             line = $0
             sub(/^ *[0-9]+ +[0-9]+ +/, "", line)
             started = substr(line, 1, 24)
@@ -48,7 +49,8 @@ folders() {
 }
 
 note() {
-    programs >"$1.programs"
+    # What started one of these can end during the tests, which doesn't make it theirs.
+    programs any >"$1.programs"
     folders >"$1.folders"
 }
 
@@ -56,7 +58,7 @@ note() {
 wait_until_gone() {
     local list="$1" folder="$2" seconds="$3"
     while :; do
-        left="$(programs "$folder" | comm -13 "$list" -)"
+        left="$(programs detached "$folder" | comm -13 "$list" -)"
         [ -n "$left" ] && [ "$seconds" -gt 0 ] || return 0
         seconds=$((seconds - 1))
         sleep 1
