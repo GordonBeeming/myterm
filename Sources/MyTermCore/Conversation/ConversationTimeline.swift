@@ -230,8 +230,8 @@ public struct ConversationTimeline: Sendable {
 
     /// Whether the conversation goes further back than what is held.
     public var hasEarlier: Bool { firstSequence > 1 }
-    /// Without the end of a log alone to go back to, all of it is held.
-    var heldEvents: Int { isWindowed ? log.count : lastSequence }
+    /// None when the server cannot send the end of a log alone, as all of it then has to stay.
+    var heldEvents: Int { log.count }
     var isStreaming: Bool {
         logged.contains { if case .answer(let answer) = $0 { answer.isStreaming } else { false } }
     }
@@ -423,6 +423,9 @@ public struct ConversationTimeline: Sendable {
 
     private mutating func rebuild() {
         let before = logged
+        // Items do not complete again by being read again.
+        let stale = staleDetails
+        defer { staleDetails = stale }
         logged = []
         times = [:]
         waitingCount = 0
@@ -436,7 +439,9 @@ public struct ConversationTimeline: Sendable {
 
         // Up to the first work that can be told apart, some of what belongs between the entries is
         // not known to be missing, so none of it shows.
-        let start = hasEarlier ? log.firstIndex { Self.beginsWork($0.event) } ?? log.count : 0
+        var start = hasEarlier ? log.firstIndex { Self.beginsWork($0.event) } ?? log.count : 0
+        // Nothing can be missing between these and that work, such as the message that began it.
+        while start > 0, Self.standsAlone(log[start - 1].event) { start -= 1 }
         let asking = hasEarlier ? openGroups() : []
         for (index, line) in log.enumerated() {
             if index == start, hasEarlier { keepOnlyUnsettled(asking) }
@@ -444,6 +449,14 @@ public struct ConversationTimeline: Sendable {
         }
         if start == log.count, hasEarlier { keepOnlyUnsettled(asking) }
         keepUnlogged(of: before)
+    }
+
+    private static func standsAlone(_ event: ConversationEvent) -> Bool {
+        switch event {
+        case .userMessage, .messageDelivery, .stateChanged, .statusChanged, .settingsChanged, .agentSession,
+             .artifactAdded: true
+        default: false
+        }
     }
 
     private static func beginsWork(_ event: ConversationEvent) -> Bool {

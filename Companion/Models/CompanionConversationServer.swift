@@ -486,6 +486,7 @@ final class CompanionConversationServer {
 
     func appeared(_ model: ConversationViewModel, for route: ConversationRoute) {
         shown[ObjectIdentifier(model), default: 0] += 1
+        model.isHidden = false
         models[route.id] = model
     }
 
@@ -495,6 +496,7 @@ final class CompanionConversationServer {
         shown[key, default: 1] -= 1
         guard shown[key, default: 0] <= 0 else { return }
         shown[key] = nil
+        model.isHidden = true
         releaseIfDone(model)
     }
 

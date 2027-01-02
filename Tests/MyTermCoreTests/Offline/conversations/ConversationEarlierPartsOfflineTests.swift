@@ -192,6 +192,39 @@ final class ConversationEarlierPartsOfflineTests: XCTestCase {
         XCTAssertFalse(session.timeline(for: "c").hasEarlier)
     }
 
+    func testEarlierPartsAreLetGoAfterABreakToo() async throws {
+        let (session, transport) = try await open(5000)
+        try await wait { isLive(session) }
+        let reader = UUID()
+        session.setReading(true, earlierPartOf: "c", reader: reader)
+        await loadAll(session)
+        await transport.disconnect()
+        try await wait { !isLive(session) }
+        session.setReading(false, earlierPartOf: "c", reader: reader)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(session.timeline(for: "c").hasEarlier)
+        await transport.reconnect()
+        try await wait { session.timeline(for: "c").hasEarlier }
+    }
+
+    func testALoadFromBeforeAConversationWasClosedDoesNotHoldUpTheNext() async throws {
+        let (session, transport) = try await open(3000)
+        try await wait { isLive(session) }
+        await transport.hold(.history)
+        let old = Task { await session.loadEarlier("c") }
+        try await wait { session.loadingEarlier.contains("c") }
+        await session.close("c")
+        session.open("c")
+        try await wait { isLive(session) }
+        XCTAssertTrue(session.loadingEarlier.isEmpty)
+        let first = session.timeline(for: "c").firstSequence
+        await transport.release()
+        await old.value
+        XCTAssertEqual(session.timeline(for: "c").firstSequence, first)
+        await loadAll(session)
+        XCTAssertFalse(session.timeline(for: "c").hasEarlier)
+    }
+
     func testALongTranscriptIsNotKeptOnceClosed() async throws {
         let (session, _) = try await open(5000)
         try await wait { isLive(session) }
@@ -212,14 +245,12 @@ final class ConversationEarlierPartsOfflineTests: XCTestCase {
         try await wait { isLive(session) }
         await transport.hold(.send)
         let sent = Task { try? await session.send("Took it?", to: "c") }
-        // Time for it to be on its way.
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitFor { await transport.requests(of: .send).count == 1 }
         await transport.disconnect()
         _ = await sent.value
         // Logged long after the break began, and followed by more than the newest part holds.
         for _ in 0..<1000 { try await transport.append(.failure(.init(message: "boom"))) }
         await transport.release()
-        try await waitFor { await transport.requests(of: .send).count == 1 }
         for _ in 0..<3000 { try await transport.append(.failure(.init(message: "boom"))) }
         await transport.reconnect()
         try await wait { isLive(session) }

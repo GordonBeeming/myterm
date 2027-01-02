@@ -128,9 +128,12 @@ private struct ConversationEarlierRow: View {
                     .lineLimit(1)
                     .help(problem)
                 Button("Try again") { model.loadEarlier() }.buttonStyle(ConversationButtonStyle())
-            } else {
+            } else if model.isLoadingEarlier {
                 ProgressView().controlSize(.small).accessibilityHidden(true)
                 Text("Loading earlier messages…")
+            } else {
+                // Asked for without a press when it can be: not while there is no connection.
+                Button("Load earlier messages") { model.loadEarlier() }.buttonStyle(ConversationButtonStyle())
             }
         }
         .conversationFont(ConversationMetrics.small)

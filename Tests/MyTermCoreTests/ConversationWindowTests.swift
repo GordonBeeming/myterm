@@ -142,6 +142,28 @@ final class ConversationWindowTests: XCTestCase {
         }
     }
 
+    func testTheMessageThatBeganTheFirstWorkHeldIsThere() {
+        let events: [ConversationEvent] = [
+            .userMessage(.init(message: "a", text: "a", author: author, delivery: .delivered)), .turnStarted(turn: "t"),
+            .turnCompleted(.init(turn: "t", status: .completed, durationMs: 1, toolCalls: 0)),
+            .userMessage(.init(message: "b", text: "b", author: author, delivery: .delivered)),
+            .stateChanged(.init(kind: .working)), .turnStarted(turn: "u"),
+        ]
+        let log = events.enumerated().map { ConversationSequencedEvent(seq: $0.offset + 1, event: $0.element) }
+        for count in 3...4 {
+            XCTAssertEqual(window(log, last: count).entries.map(\.id), ["message:b", "work:u"], "last \(count)")
+        }
+    }
+
+    func testDetailsStayFreshWhenEarlierPartsComeIn() {
+        let log = log(seed: 3, turns: 6)
+        var window = window(log, last: 60)
+        for item in window.heldItems { window.details[item] = .loaded(.init(item: item), raw: false) }
+        XCTAssertFalse(window.details.isEmpty)
+        window.prepend(Array(log.prefix(log.count - 60)), context: [])
+        XCTAssertTrue(window.staleDetails.isEmpty)
+    }
+
     func testAnAnswerBeingWrittenIsThereHoweverMuchCameSince() throws {
         var events: [ConversationEvent] = [
             .turnStarted(turn: "t"), .itemStarted(.init(item: "answer", turn: "t", kind: .text, headline: "")),

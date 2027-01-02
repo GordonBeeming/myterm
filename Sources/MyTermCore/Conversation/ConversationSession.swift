@@ -83,6 +83,8 @@ public final class ConversationSession {
     private static let earlierEvents = 3 * ConversationProtocol.maximumHistoryLimit
     /// Large events come few to a reply.
     private static let earlierRequests = 6
+    /// Which load is under way, to tell it from one begun before the conversation was closed.
+    @ObservationIgnored private var loads: [String: UUID] = [:]
     /// How many events it took to fill the view at the end, which has to stay.
     @ObservationIgnored private var needed: [String: Int] = [:]
 
@@ -151,6 +153,8 @@ public final class ConversationSession {
         earlierProblems[conversation] = nil
         needed[conversation] = nil
         readers[conversation] = nil
+        loads[conversation] = nil
+        loadingEarlier.remove(conversation)
         retire(conversation)
         guard isReady else { return }
         do {
@@ -656,6 +660,7 @@ public final class ConversationSession {
                 let timeline = timeline(for: conversation)
                 if page.live, timeline.needsCatchUp == nil {
                     liveConversations.insert(conversation)
+                    trimIfLong(conversation)
                     return
                 }
                 // An older server, or more to send beside the newest part than fits.
@@ -711,17 +716,27 @@ public final class ConversationSession {
     public func loadEarlier(_ conversation: String) async {
         guard isReady, timelines[conversation]?.hasEarlier == true,
               loadingEarlier.insert(conversation).inserted else { return }
-        defer { loadingEarlier.remove(conversation) }
+        let load = UUID()
+        loads[conversation] = load
+        defer {
+            if loads[conversation] == load {
+                loads[conversation] = nil
+                loadingEarlier.remove(conversation)
+                trimIfLong(conversation)
+            }
+        }
+        // With nobody further up, it is the view at the end that has room for more.
+        let fillsView = readers[conversation] == nil
         earlierProblems[conversation] = nil
         let shown = timelines[conversation]?.settledEntries.count ?? 0
-        while opened.contains(conversation), let timeline = timelines[conversation], timeline.hasEarlier,
+        while loads[conversation] == load, let timeline = timelines[conversation], timeline.hasEarlier,
               timeline.settledEntries.count <= shown {
             let first = timeline.firstSequence
             var events: [ConversationSequencedEvent] = []
             var context: [ConversationSequencedEvent] = []
             var requests = 0
             do {
-                while opened.contains(conversation), (events.first?.seq ?? first) > 1,
+                while loads[conversation] == load, (events.first?.seq ?? first) > 1,
                       events.count < Self.earlierEvents && requests < Self.earlierRequests
                         || ConversationTimeline.missesMessage(events, context: context) {
                     requests += 1
@@ -737,14 +752,14 @@ public final class ConversationSession {
             } catch {
                 // What did arrive is still shown, unless something in it would be missing unsaid.
                 if events.isEmpty || ConversationTimeline.missesMessage(events, context: context) {
-                    if opened.contains(conversation) { earlierProblems[conversation] = error.localizedDescription }
+                    if loads[conversation] == load { earlierProblems[conversation] = error.localizedDescription }
                     return
                 }
             }
             // The transcript went back to its newest part meanwhile.
-            guard opened.contains(conversation), timelines[conversation]?.firstSequence == first else { return }
+            guard loads[conversation] == load, timelines[conversation]?.firstSequence == first else { return }
             timelines[conversation]?.prepend(events, context: context)
-            if readers[conversation] == nil { needed[conversation] = timelines[conversation]?.heldEvents }
+            if fillsView { needed[conversation] = timelines[conversation]?.heldEvents }
         }
     }
 

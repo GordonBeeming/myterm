@@ -235,6 +235,10 @@ public final class ConversationViewModel {
     public private(set) var isPinnedToBottom = true {
         didSet { if isPinnedToBottom != oldValue { reportReading() } }
     }
+    /// Set by a host that keeps the model of a conversation nothing shows, for its unsent text.
+    @ObservationIgnored public var isHidden = false {
+        didSet { if isHidden != oldValue { reportReading() } }
+    }
     @ObservationIgnored private let readerID = UUID()
     /// Whether the settings summary is open for changing; kept for this pane's lifetime only.
     public var isShowingSettings = false
@@ -793,7 +797,7 @@ public final class ConversationViewModel {
     /// What is further up stays loaded while the person is there.
     func reportReading() {
         guard let conversationID else { return }
-        session.setReading(!isPinnedToBottom && !isShutDown, earlierPartOf: conversationID, reader: readerID)
+        session.setReading(!isPinnedToBottom && !isShutDown && !isHidden, earlierPartOf: conversationID, reader: readerID)
     }
 
     // MARK: Sending

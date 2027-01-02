@@ -1227,9 +1227,12 @@ impl Store {
         }
         self.earlier(
             "WITH earlier AS MATERIALIZED (
-                 SELECT seq, body, json_extract(body, '$.type') AS type,
+                 SELECT seq, json_extract(body, '$.type') AS type,
                         json_extract(body, '$.prompt') AS prompt,
-                        json_extract(body, '$.group') AS asked
+                        json_extract(body, '$.group') AS asked,
+                        json_extract(body, '$.message') AS message,
+                        json_extract(body, '$.item') AS item,
+                        json_extract(body, '$.kind') AS kind
                  FROM events WHERE conversation = ?1 AND seq < ?2),
              open AS (
                  SELECT prompt, asked FROM earlier WHERE type = 'prompt.requested' AND prompt IN (
@@ -1239,8 +1242,8 @@ impl Store {
                      prompt IN (SELECT prompt FROM open)
                      OR asked IN (SELECT asked FROM open WHERE asked IS NOT NULL)
                      OR asked IN (SELECT value FROM json_each(?4))))
-             SELECT seq, body FROM earlier WHERE
-                 seq IN (SELECT MAX(seq) FROM earlier WHERE type IN (
+             SELECT seq, body FROM events WHERE conversation = ?1 AND seq IN (
+                 SELECT seq FROM earlier WHERE seq IN (SELECT MAX(seq) FROM earlier WHERE type IN (
                      'conversation.created', 'agent.session', 'status.changed', 'state.changed')
                      GROUP BY type)
                  OR type = 'artifact.added'
@@ -1249,10 +1252,9 @@ impl Store {
                  OR type IN ('prompt.requested', 'prompt.resolved')
                      AND prompt IN (SELECT prompt FROM wanted)
                  OR type IN ('message.user', 'message.delivery')
-                     AND json_extract(body, '$.message') IN (SELECT value FROM json_each(?3))
-                 OR type = 'item.started' AND json_extract(body, '$.kind') = 'text'
-                     AND json_extract(body, '$.item') IN (
-                         SELECT id FROM open_work WHERE conversation = ?1 AND kind = 'item')
+                     AND message IN (SELECT value FROM json_each(?3))
+                 OR type = 'item.started' AND kind = 'text' AND item IN (
+                     SELECT id FROM open_work WHERE conversation = ?1 AND open_work.kind = 'item'))
              ORDER BY seq",
             params![conversation, bound(first), encode(&messages)?, encode(&groups)?],
             most,
