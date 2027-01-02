@@ -26,6 +26,7 @@ struct AdaptiveWorkspaceView: View {
     @AppStorage("showTerminalKeys") private var showTerminalKeys = false
     /// The maximised pane only; which pane and tab were last looked at is scene state.
     private let paneSelections = PaneSelectionStore()
+    @ScaledMetric(relativeTo: .caption) private var tabLabelWidth: CGFloat = 120
     @State private var visibilityOwnerID: UUID?
     @State private var selectedTabs: [TabGroupID: TabID] = [:]
     /// The tab picked in this view, which a widening layout keeps.
@@ -183,7 +184,7 @@ struct AdaptiveWorkspaceView: View {
             WorkspaceTabOverview(
                 scene: scene, workspace: workspace, selection: toolbarSelection?.1.id,
                 terminalRoute: route(for:group:),
-                onSelect: selectFromOverview(tab:group:),
+                onSelect: selectTab(tab:group:),
                 onCreate: createTab(kind:in:on:),
                 onOpenConversation: { summary, serverID, group in
                     Task {
@@ -293,7 +294,7 @@ struct AdaptiveWorkspaceView: View {
         return "Switch panes and tabs, \(tab.title)"
     }
 
-    private func selectFromOverview(tab: RemoteTabProjection, group: RemoteTabGroupProjection) {
+    private func selectTab(tab: RemoteTabProjection, group: RemoteTabGroupProjection) {
         if usesWideLayout {
             focusedGroupID = group.id
             selectedTabs[group.id] = tab.id
@@ -342,12 +343,13 @@ struct AdaptiveWorkspaceView: View {
     }
 
     private func switcherStrip<Content: View>(identifier: String, selectedID: UUID,
+                                              inPane: Bool = false,
                                               @ViewBuilder content: @escaping () -> Content) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                HStack(spacing: 8) { content() }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                HStack(spacing: inPane ? 4 : 8) { content() }
+                    .padding(.horizontal, inPane ? 4 : 12)
+                    .padding(.vertical, inPane ? 0 : 6)
             }
             .scrollIndicators(.hidden)
             // Without this the top strip inherits the navigation bar's edge effect, whose overlay
@@ -438,7 +440,7 @@ struct AdaptiveWorkspaceView: View {
             if let group = workspace.groups.first(where: { $0.id == groupID }),
                let tab = selectedTab(in: group) {
                 VStack(spacing: 0) {
-                    if !usesVerticalToolbar {
+                    if group.tabs.count > 1 || !usesVerticalToolbar {
                         paneHeader(group: group, tab: tab)
                     }
                     paneContent(tab, group: group, focused: focusedGroup?.id == groupID)
@@ -460,38 +462,84 @@ struct AdaptiveWorkspaceView: View {
 
     private func paneHeader(group: RemoteTabGroupProjection, tab: RemoteTabProjection) -> some View {
         HStack {
-            Button {
-                focusedGroupID = group.id
-                showsTabOverview = true
-            } label: {
-                Label(tab.title, systemImage: tab.kind.companionSymbol)
-                    .lineLimit(1)
+            if group.tabs.count > 1 {
+                switcherStrip(identifier: "workspace-pane-tabs", selectedID: tab.id.rawValue, inPane: true) {
+                    ForEach(group.tabs, id: \.id) { item in
+                        paneTab(item, in: group, selected: item.id == tab.id)
+                            .id(item.id.rawValue)
+                    }
+                }
+            } else {
+                Button {
+                    focusedGroupID = group.id
+                    showsTabOverview = true
+                } label: {
+                    Label(tab.title, systemImage: tab.kind.companionSymbol)
+                        .lineLimit(1)
+                }
+                .accessibilityIdentifier("pane-tab-picker")
+                if let server = scene.paneServerLabel(forTab: tab.id) {
+                    Text(server)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .accessibilityLabel("On \(server)")
+                        .accessibilityIdentifier("pane-server-label")
+                }
+                Spacer()
             }
-            .accessibilityIdentifier("pane-tab-picker")
-            if let server = scene.paneServerLabel(forTab: tab.id) {
-                Text(server)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .accessibilityLabel("On \(server)")
-                    .accessibilityIdentifier("pane-server-label")
-            }
-            Spacer()
-            Button(maximizedGroupID == group.id ? "Restore panes" : "Maximise pane",
-                   systemImage: maximizedGroupID == group.id ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
-                focusedGroupID = group.id
-                setMaximised(maximizedGroupID == group.id ? nil : group.id)
-            }
-            .labelStyle(.iconOnly)
-            if let route = route(for: tab, group: group) {
-                Button("Terminal actions", systemImage: "ellipsis") {
-                    scene.sheet = .terminalActions(route)
+            if !usesVerticalToolbar {
+                Button(maximizedGroupID == group.id ? "Restore panes" : "Maximise pane",
+                       systemImage: maximizedGroupID == group.id ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+                    focusedGroupID = group.id
+                    setMaximised(maximizedGroupID == group.id ? nil : group.id)
                 }
                 .labelStyle(.iconOnly)
+                if let route = route(for: tab, group: group) {
+                    Button("Terminal actions", systemImage: "ellipsis") {
+                        scene.sheet = .terminalActions(route)
+                    }
+                    .labelStyle(.iconOnly)
+                }
             }
         }
         .font(.caption)
-        .padding(6)
+        .padding(.horizontal, 6)
+        .padding(.vertical, group.tabs.count > 1 ? 0 : 6)
         .background(.bar)
+    }
+
+    private func paneTab(_ tab: RemoteTabProjection, in group: RemoteTabGroupProjection,
+                         selected: Bool) -> some View {
+        Button {
+            selectTab(tab: tab, group: group)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: tab.kind.companionSymbol)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(tab.title)
+                        .fontWeight(selected ? .semibold : .regular)
+                    if let server = scene.paneServerLabel(forTab: tab.id) {
+                        Text(server)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("On \(server)")
+                    }
+                }
+                .lineLimit(1)
+                .frame(maxWidth: tabLabelWidth, alignment: .leading)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(alignment: .bottom) {
+                if selected { Capsule().fill(Color.accentColor).frame(height: 2) }
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("workspace-pane-tab-\(tab.id.rawValue)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func createTab(kind: RemoteTabKind, in group: RemoteTabGroupProjection,
