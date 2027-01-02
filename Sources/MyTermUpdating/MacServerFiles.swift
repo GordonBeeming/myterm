@@ -202,6 +202,13 @@ enum MacServerFiles {
         return fd
     }
 
+    /// Closing alone is not enough: a program being started at that moment holds a copy of the
+    /// descriptor, and the lock with it, until it runs.
+    static func unlock(_ lock: Int32) {
+        _ = flock(lock, LOCK_UN)
+        close(lock)
+    }
+
     static func write(_ data: Data, to url: URL, mode: mode_t) throws {
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".myterm-\(UUID().uuidString)")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)

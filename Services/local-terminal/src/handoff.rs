@@ -72,9 +72,10 @@ pub fn run_owner(
         let beside = if slot == 0 { Vec::new() } else { answering_owners(&first)? };
         refuse_beside_running_owner(path, &beside)?;
     }
+    let launchers = crate::restore::launcher_directory(&owner_path);
     let mut server = Server::new(shell)?
         .with_restore_store(restore_file)
-        .with_run_directory(crate::restore::launcher_directory(&owner_path));
+        .with_run_directory(launchers.clone());
     if let Some(legacy) = legacy_file.filter(|_| slot == 0) {
         server = server.with_legacy_restore_file(legacy);
     }
@@ -91,6 +92,7 @@ pub fn run_owner(
             if lease.is_none() && server.is_idle() {
                 let since = idle_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= grace {
+                    remove_launchers(&launchers);
                     return Ok(Exit::Finished);
                 }
             } else {
@@ -190,7 +192,19 @@ pub fn run_owner(
             server.step_with_control(0, [None; 3])?;
         }
     }
+    remove_launchers(&launchers);
     Ok(Exit::Finished)
+}
+
+/// An owner that ends takes its shells with it, and the next one writes launchers of its own. Called
+/// while this owner still holds its place, so they can't be another's.
+fn remove_launchers(directory: &Path) {
+    match std::fs::remove_dir_all(directory) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            log_error!("Could not remove the resume launchers in {}: {error}", directory.display());
+        }
+        _ => {}
+    }
 }
 
 /// The names an owner answers by, and the lock that goes with them.
@@ -2088,6 +2102,7 @@ mod restart_tests {
         drop(lease);
         let worker = owner.borrow_mut().take().expect("the owner was started");
         assert_eq!(join(worker)?, Exit::Finished);
+        assert!(!crate::restore::launcher_directory(&owner_path).exists(), "its launchers go with it");
         Ok(())
     }
 

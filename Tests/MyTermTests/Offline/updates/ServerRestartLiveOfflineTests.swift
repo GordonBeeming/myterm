@@ -90,7 +90,7 @@ final class ServerRestartLiveOfflineTests: XCTestCase {
         let suite = "restart-live-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let updates = UpdateController(defaults: defaults, serverRestarter: restarter,
+        let updates = UpdateController(defaults: defaults, configurationDirectory: noProfile(), serverRestarter: restarter,
                                        restartPollInterval: .milliseconds(200), restartResumeTimeout: 120)
         let model = try AppModel(applicationSupportDirectory: directory, terminalEngine: engine,
                                  browserLauncherURL: resources.appendingPathComponent("myterm-browser"),

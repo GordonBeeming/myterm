@@ -306,7 +306,7 @@ public struct MacServerManager {
         let creates = options.command == "install"
         try prepareRoot(paths, create: creates)
         let lock = try MacServerFiles.lock(paths.root.appendingPathComponent("manager.lock"), owner: paths.managerUID)
-        defer { close(lock) }
+        defer { MacServerFiles.unlock(lock) }
         let previous = try load(paths)
         var installation: Installation
         var startupIssue: String?
@@ -410,7 +410,7 @@ public struct MacServerManager {
         }
         try prepareRoot(paths, create: false)
         let lock = try MacServerFiles.lock(paths.root.appendingPathComponent("manager.lock"), owner: paths.managerUID)
-        defer { close(lock) }
+        defer { MacServerFiles.unlock(lock) }
         guard let installation = try load(paths), installation.installed else {
             throw MacServerError("This MyTerm server instance is not installed. Run install with a verified release.")
         }

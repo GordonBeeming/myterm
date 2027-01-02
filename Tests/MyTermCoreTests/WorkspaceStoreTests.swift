@@ -5,19 +5,27 @@ import XCTest
 /// What `WorkspaceStoreTests` and `WorkspaceStoreOfflineTests` share.
 class WorkspaceStoreTestCase: XCTestCase {
     func temporaryURL() -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MyTermCoreTests", isDirectory: true)
+        let root = temporaryRoot()
+        let directory = root.appendingPathComponent("profile", isDirectory: true)
         XCTAssertNoThrow(try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true))
-        return directory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("json")
+        return directory.appendingPathComponent("workspace-state.json")
+    }
+
+    /// Gone after the test, with the permissions that some tests take away put back first.
+    private func temporaryRoot() -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myterm-core-tests-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700],
+                                                   ofItemAtPath: root.appendingPathComponent("profile").path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        return root
     }
 
     /// A private directory, for the tests that change directory permissions.
     func temporaryDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MyTermCoreTests", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = temporaryRoot().appendingPathComponent("profile", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
@@ -623,6 +631,24 @@ final class WorkspaceStoreTests: WorkspaceStoreTestCase {
         // the failed backup left as the only copy of the original state.
         XCTAssertNoThrow(try store.createWorkspace(title: "x"))
         XCTAssertEqual(try Data(contentsOf: url), source)
+    }
+
+    func testALateSaveBringsBackItsFolderButNotAPlaceThatIsGone() throws {
+        let url = temporaryURL()
+        let profile = url.deletingLastPathComponent()
+        let store = try WorkspaceStore(persistenceURL: url)
+
+        try FileManager.default.removeItem(at: profile)
+        try store.renameWorkspace(store.selectedWorkspaceID, title: "Kept")
+        try store.flush()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        let place = profile.deletingLastPathComponent()
+        try FileManager.default.removeItem(at: place)
+        try store.renameWorkspace(store.selectedWorkspaceID, title: "Nowhere to go")
+        XCTAssertThrowsError(try store.flush())
+        XCTAssertTrue(store.hasUnsavedChanges)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: place.path))
     }
 
     func testASuspendedStoreStaysDirtyBecauseAFlushWritesNothing() throws {

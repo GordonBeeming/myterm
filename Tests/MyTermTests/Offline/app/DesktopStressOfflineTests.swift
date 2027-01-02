@@ -100,7 +100,7 @@ final class DesktopStressOfflineTests: DesktopStressTestCase {
                 released.fulfill()
                 struct Offline: Error {}
                 throw Offline()
-            }
+            }, configurationDirectory: noProfile()
         )
         updates.automaticallyChecks = false
         let model = try AppModel(

@@ -12,7 +12,7 @@ class UpdateRestartTestCase: XCTestCase {
         let updates = UpdateController(
             currentVersion: "0.23", upgradeRoute: .homebrew(command: "unused"), defaults: defaults,
             fetch: { _ in Data("{\"tag_name\":\"v0.24\",\"html_url\":\"https://example.com/release\"}".utf8) },
-            runUpgrade: { _, _ in 0 }, installedVersion: { "0.24" }
+            runUpgrade: { _, _ in 0 }, installedVersion: { "0.24" }, configurationDirectory: noProfile()
         )
         await updates.check()
         await updates.install()

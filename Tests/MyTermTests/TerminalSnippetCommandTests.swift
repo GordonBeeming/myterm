@@ -7,7 +7,7 @@ import XCTest
 @MainActor
 final class TerminalSnippetCommandTests: XCTestCase {
     private func makeModel() throws -> AppModel {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("snippet-command-\(UUID())")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("myterm-snippet-command-\(UUID())")
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let model = try AppModel(applicationSupportDirectory: directory, terminalEngine: nil,
                                  startsTerminalProcesses: false, browserLauncherURL: nil)

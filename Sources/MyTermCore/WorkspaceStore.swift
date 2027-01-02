@@ -296,6 +296,7 @@ public final class WorkspaceStore {
     /// Told after each change to what the store holds, so the account copy can follow.
     public var onChange: (() -> Void)?
 
+    private var hasWritten = false
     private var isFlushScheduled = false
     private var isPersistenceAbandoned = false
 
@@ -1600,6 +1601,13 @@ public final class WorkspaceStore {
         // in-memory-only for the rest of the session instead.
         guard !isPersistenceSuspended else { return false }
         do {
+            // The profile's own folder comes back when it was deleted. When the folder around it is
+            // gone too, a disk was ejected or the whole place removed, and a late save would leave a
+            // stray copy where nothing looks for it.
+            let parent = persistenceURL.deletingLastPathComponent().deletingLastPathComponent()
+            if hasWritten, !fileManager.fileExists(atPath: parent.path) {
+                throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: parent.path])
+            }
             try fileManager.createDirectory(
                 at: persistenceURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
@@ -1607,6 +1615,7 @@ public final class WorkspaceStore {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(snapshot).write(to: persistenceURL, options: .atomic)
+            hasWritten = true
         } catch {
             if let error = error as? WorkspaceStoreError { throw error }
             throw WorkspaceStoreError.saveFailed(path: persistenceURL.path, reason: error.localizedDescription)

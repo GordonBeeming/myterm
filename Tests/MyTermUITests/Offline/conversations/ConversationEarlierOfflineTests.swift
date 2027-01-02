@@ -73,6 +73,8 @@ final class ConversationEarlierOfflineTests: XCTestCase {
     }
 
     private func show(turns: Int = 400, sendsLatest: Bool = true) async throws -> Shown {
+        // Nothing scrolls while the screen is off.
+        try XCTSkipIf(CGDisplayIsAsleep(CGMainDisplayID()) != 0, "Turn the screen on to run this test.")
         let transport = ScriptedConversationTransport(events: log(turns: turns))
         await transport.setSendsLatest(sendsLatest)
         let session = ConversationSession(transport: transport, client: .init(name: "Test", kind: .test),

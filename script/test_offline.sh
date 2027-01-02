@@ -8,6 +8,7 @@
 # Stacks: server mac remote phone go script. Without --stack, every stack that has such a test runs.
 # --name keeps only the tests whose names contain the text.
 # WORKERS is how many server tests run at a time (6).
+# KEEP_LOGS=1 keeps the logs of a run that passed.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,7 +26,7 @@ while [ $# -gt 0 ]; do
            esac ;;
     esac
 done
-[ "${#categories[@]}" -gt 0 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0" >&2; exit 64; }
+[ "${#categories[@]}" -gt 0 ] || { sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 64; }
 
 # A test must not find the server this shell is running in. MYTERM_TEST_* are settings for the tests,
 # such as MYTERM_TEST_OLD_OWNER, which names a real earlier release to move from.
@@ -34,6 +35,42 @@ for name in $(env | sed -n 's/^\(MYTERM[A-Z_]*\)=.*/\1/p'); do
 done
 
 logs="$(mktemp -d "${TMPDIR:-/tmp}/myterm-offline.XXXXXX")"
+# What the tests and their tools put in the temporary folder goes with this one. Sockets sit in it,
+# and a socket's path can't be long.
+scratch="$(mktemp -d /private/tmp/mto.XXXXXX)"
+export TMPDIR="$scratch"
+script/check_leftovers.sh start "$logs/before"
+# A run beside this one has programs of its own going, which are not left behind yet.
+runs="$root/.build/offline-runs"
+mkdir -p "$runs"
+: >"$runs/$$"
+run_beside() {
+    local file
+    for file in "$runs"/*; do
+        [ -e "$file" ] || continue
+        if kill -0 "${file##*/}" 2>/dev/null; then return 0; fi
+        rm -f "$file"
+    done
+    return 1
+}
+passed=
+finish() {
+    local status=$?
+    trap - EXIT
+    rm -f "$runs/$$"
+    if run_beside; then
+        echo "Another run of this checkout is still going, so that one looks for programs left running."
+    elif ! script/check_leftovers.sh check "$logs/before"; then
+        echo "A test must end what it starts. See \"What a test leaves behind\" in AGENTS.md." >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    rm -rf "$scratch"
+    if [ -n "$passed" ] && [ "$status" -eq 0 ] && [ -z "${KEEP_LOGS:-}" ]; then rm -rf "$logs"; fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 python3 script/check_ci_tests.py --list >"$logs/all"
 awk -v categories=" ${categories[*]} " -v stacks=" ${stacks[*]-} " '
     index(categories, " " $2 " ") && (stacks == "  " || index(stacks, " " $1 " "))' "$logs/all" >"$logs/chosen"
@@ -286,4 +323,5 @@ run phone phone
 run go go_tests
 run script scripts
 [ "${#failed[@]}" -eq 0 ] || { echo "Failed: ${failed[*]}. Logs: $logs" >&2; exit 1; }
+passed=1
 echo "All offline tests passed: ${categories[*]}."

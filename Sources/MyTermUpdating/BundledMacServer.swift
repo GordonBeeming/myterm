@@ -141,7 +141,7 @@ public struct BundledMacServer: Sendable {
             try SessionHostSocket.prepareDirectory(location.namespace)
             try SessionHostSocket.prepareDirectory(paths.root)
             let lock = try MacServerFiles.lock(paths.root.appendingPathComponent("payload.lock"), owner: paths.owner.uid)
-            defer { close(lock) }
+            defer { MacServerFiles.unlock(lock) }
             let payload = try MacServerProvenance.stageVerifiedPayload(from: app, into: paths.payloads)
             let next = MacServerActivation.Generation(executable: payload.executable, manifest: payload.manifest)
             try updater.verify(next)
@@ -171,7 +171,7 @@ public struct BundledMacServer: Sendable {
             return current?.message
         }
         let lock = try location.reserveFrontendRegistration(waiting: 5)
-        defer { close(lock) }
+        defer { MacServerFiles.unlock(lock) }
         let recoveredRestart = try recoverRestart(paths)
         let record = try transaction.recover()
         if let record, record.phase == .repair { throw MacServerError(record.message) }
@@ -200,7 +200,7 @@ public struct BundledMacServer: Sendable {
                                    replace: { try restartFrontend() },
                                    executable: {
                                        let lock = try location.reserveFrontendRegistration(waiting: 5)
-                                       defer { close(lock) }
+                                       defer { MacServerFiles.unlock(lock) }
                                        return try activeExecutable() ?? Self.applicationServer()
                                    })
     }
@@ -297,7 +297,7 @@ public struct BundledMacServer: Sendable {
     public func restartFrontend() throws -> String {
         preparePermissionIdentity()
         let lock = try location.reserveFrontendRegistration(waiting: 5)
-        defer { close(lock) }
+        defer { MacServerFiles.unlock(lock) }
         let paths = try paths()
         let recovered = try recoverRestart(paths)
         let history = try activation(paths).recover()
@@ -353,7 +353,7 @@ public struct BundledMacServer: Sendable {
         let updater = activation(paths)
         let supervisor = MacServerSupervisor(paths, launchctl: MacServerSupervisor.systemLaunchctl)
         let payloadLock = try MacServerFiles.lock(paths.root.appendingPathComponent("payload.lock"), owner: paths.owner.uid)
-        defer { close(payloadLock) }
+        defer { MacServerFiles.unlock(payloadLock) }
         func stage(authorizeRepair: (() throws -> Void)? = nil) throws -> MacServerProvenance.Payload {
             try MacServerProvenance.stage(
                 from: sourceApp, into: paths.payloads, fileMode: 0o700,
@@ -369,7 +369,7 @@ public struct BundledMacServer: Sendable {
         }
         let staged = Result { try stage() }
         let lock = try location.reserveFrontendRegistration(waiting: 5)
-        defer { close(lock) }
+        defer { MacServerFiles.unlock(lock) }
         let restart = try recoverRestart(paths, allowingUpdateRepair: true)
         let candidate: MacServerProvenance.Payload
         if case .failure = staged, !automatic {
