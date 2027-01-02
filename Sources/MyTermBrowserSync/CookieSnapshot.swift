@@ -29,7 +29,7 @@ extension RemoteBrowserCookie {
         let host = String(domain.dropFirst(prefix.count))
         guard RemoteLoopback.isVirtual(host) else { return self }
         guard virtual, let real = RemoteLoopback.realHost(host),
-              RemoteLoopback.isOnServer(real),
+              RemoteLoopback.needsVirtualName(real),
               RemoteLoopback.virtualHost(for: real, scope: profile) == host else { return nil }
         return try replacingDomain(prefix + real)
     }
@@ -38,7 +38,7 @@ extension RemoteBrowserCookie {
         let prefix = domain.hasPrefix(".") ? "." : ""
         let host = String(domain.dropFirst(prefix.count))
         guard !RemoteLoopback.isVirtual(host) else { throw SharingFailure.invalidSnapshot }
-        guard virtual, RemoteLoopback.isOnServer(host) else { return self }
+        guard virtual, RemoteLoopback.needsVirtualName(host) else { return self }
         return try replacingDomain(prefix + RemoteLoopback.virtualHost(for: host, scope: profile))
     }
 }
@@ -78,6 +78,18 @@ struct CookieBaseline: Codable, Equatable {
         for (id, cookie) in local where snapshot.cookies[id] == cookie {
             let fingerprint = try cookie.fingerprint()
             applied[id] = Entry(fingerprint: fingerprint, expiry: cookie.expiresAt, remoteFingerprint: fingerprint)
+        }
+    }
+
+    mutating func observeDuringHydration(original: Jar, latest: Jar, snapshot: CookieSnapshot,
+                                          ignored: Set<String>) throws {
+        for (id, remote) in snapshot.cookies where !ignored.contains(id) && original[id] != latest[id] {
+            if let changed = latest[id] {
+                pendingDeletes.remove(id)
+                if changed != remote { try rememberImport(id: id, snapshot: snapshot) }
+            } else if original[id] != nil {
+                pendingDeletes.insert(id)
+            }
         }
     }
 

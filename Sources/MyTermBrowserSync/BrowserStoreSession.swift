@@ -12,6 +12,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
     let channel: any BrowserChannel
     let virtual: Bool
     let originScope: UUID
+    let storeID: UUID
     var users: [UUID: @MainActor () -> Bool] = [:]
     let baselineDirectory: URL?
     private var storage: BrowserBaselineStore?
@@ -25,7 +26,8 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
     private var waiting: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(owner: BrowserSignIns, store: WKHTTPCookieStore, profile: UUID,
-         serverID: String, channel: any BrowserChannel, virtual: Bool, originScope: UUID? = nil, baselineDirectory: URL? = nil) {
+         serverID: String, channel: any BrowserChannel, virtual: Bool, originScope: UUID? = nil,
+         storeID: UUID = UUID(), baselineDirectory: URL? = nil) {
         self.baselineDirectory = baselineDirectory
         self.owner = owner
         self.store = store
@@ -34,6 +36,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
         self.channel = channel
         self.virtual = virtual
         self.originScope = originScope ?? profile
+        self.storeID = storeID
         super.init()
         store.add(self)
         polling = Task { [weak self] in
@@ -95,6 +98,10 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
         }
     }
 
+    func baselineAccount(_ group: BrowserGroup) -> String {
+        group.baselineKey(profile: profile) + "|" + storeID.uuidString
+    }
+
     private var recoveryID: String { serverID + "|" + profile.uuidString }
 
     private func noteRecovery(_ reason: RecoveryReason) {
@@ -114,7 +121,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
         let key = try await channel.browserLayoutKey()
         try check(epoch)
         guard let group = try owner.trust(serverID: serverID, key: key).current(),
-              group.baselineKey(profile: profile) == storage.account else { throw SharingFailure.disabled }
+              baselineAccount(group) == storage.account else { throw SharingFailure.disabled }
         if useShared {
             guard case .replaced(let revision) = reason else { throw SharingFailure.changed }
             let record = try await channel.browserRead(key: group.key(profile: profile), generation: key.generation)
@@ -237,7 +244,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
         guard let group = try owner.trust(serverID: serverID, key: key).current() else {
             throw SharingFailure.disabled
         }
-        let account = group.baselineKey(profile: profile)
+        let account = baselineAccount(group)
         if storage?.account != account {
             let directory = try baselineDirectory ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                 appropriateFor: nil, create: true).appendingPathComponent("MyTerm/BrowserSignIns")
@@ -262,8 +269,8 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
         let latest = try await read()
         try check(epoch)
         guard latest.0 == local, latest.2 == ignored else {
-            let sharedLocal = local.filter { snapshot.cookies[$0.key] == $0.value && !latest.2.contains($0.key) }
-            for id in sharedLocal.keys where latest.0[id] == nil { baseline.pendingDeletes.insert(id) }
+            try baseline.observeDuringHydration(original: local, latest: latest.0, snapshot: snapshot,
+                                                 ignored: ignored.union(latest.2))
             try storage?.save(baseline)
             dirty = true
             return

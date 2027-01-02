@@ -81,6 +81,11 @@ final class BrowserExchangeOfflineTests: XCTestCase {
                                            serverID: serverID, channel: server, virtual: true,
                                            baselineDirectory: directory)
         defer { observer.stop() }
+        let legacy = BrowserStoreSession(owner: owner, store: WKWebsiteDataStore.nonPersistent().httpCookieStore,
+                                         profile: profile, serverID: serverID, channel: server,
+                                         virtual: true, baselineDirectory: directory)
+        XCTAssertNotEqual(legacy.baselineAccount(first), observer.baselineAccount(first))
+        legacy.stop()
         let token = UUID()
         observer.users[token] = { false }
         await observer.refresh()

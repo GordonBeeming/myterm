@@ -122,7 +122,8 @@ public final class BrowserSignIns {
         guard active else { return nil }
         let id = ObjectIdentifier(store.httpCookieStore)
         let session = sessions[id] ?? BrowserStoreSession(owner: self, store: store.httpCookieStore,
-            profile: profile, serverID: serverID, channel: client, virtual: virtual, originScope: originScope)
+            profile: profile, serverID: serverID, channel: client, virtual: virtual, originScope: originScope,
+            storeID: store.identifier ?? UUID())
         guard session.profile == profile, session.serverID == serverID else { return nil }
         sessions[id] = session
         let token = UUID()

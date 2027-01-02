@@ -65,13 +65,17 @@ private func session(_ value: String, host: String = "example.test", expiry: Dat
 
 @Test func proxyCookiesRoundTripOnlyWithinTheirProfile() throws {
     let profile = UUID()
-    for host in ["localhost", "127.0.0.1", "192.168.1.1", "service.internal"] {
+    for host in ["localhost", "127.0.0.1", "192.168.1.1"] {
         let original = try session("private", host: host)
         let alias = try original.localized(profile: profile, virtual: true)
         #expect(alias.domain != host)
         #expect(try alias.canonical(profile: profile, virtual: true) == original)
         #expect(try alias.canonical(profile: UUID(), virtual: true) == nil)
         #expect(try alias.canonical(profile: profile, virtual: false) == nil)
+    }
+    for host in ["service.internal", "printer.local", "nas"] {
+        let named = try session("named", host: host)
+        #expect(try named.localized(profile: profile, virtual: true) == named)
     }
     let publicCookie = try session("public", host: ".example.test")
     #expect(try publicCookie.localized(profile: profile, virtual: true) == publicCookie)
@@ -176,4 +180,15 @@ private func session(_ value: String, host: String = "example.test", expiry: Dat
     try baseline.acknowledge(local, revision: 1)
     let result = try CookieSnapshot().merging(local: local, baseline: baseline, revision: 1, now: now)
     #expect(result.cookies.isEmpty)
+}
+
+@Test func aNewLoginDuringFirstDownloadWinsOverTheOlderSharedCookie() throws {
+    let anonymous = try session("old")
+    let authenticated = try session("new")
+    let remote = CookieSnapshot(cookies: [anonymous.sortKey: anonymous])
+    let new = [authenticated.sortKey: authenticated]
+    var baseline = CookieBaseline()
+    try baseline.observeDuringHydration(original: [:], latest: new, snapshot: remote, ignored: [])
+    let result = try remote.merging(local: new, baseline: baseline, revision: 1, now: now)
+    #expect(result.cookies == new)
 }
