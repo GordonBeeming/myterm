@@ -41,9 +41,11 @@ scratch="$(mktemp -d /private/tmp/mto.XXXXXX)"
 export TMPDIR="$scratch"
 script/check_leftovers.sh start "$logs/before"
 # A run beside this one has programs of its own going, which are not left behind yet.
+# The last run to end looks for programs from all of them, so each one that ends leaves its list of what
+# was there before it. A program in the last run's list can come from a run that started earlier.
 runs="$root/.build/offline-runs"
-mkdir -p "$runs"
-: >"$runs/$$"
+ended="$root/.build/offline-runs-ended"
+mkdir -p "$runs" "$ended"
 run_beside() {
     local file
     for file in "$runs"/*; do
@@ -53,16 +55,34 @@ run_beside() {
     done
     return 1
 }
+run_beside || rm -f "$ended"/*
+: >"$runs/$$"
+# Keeps only what was there before every one of the runs.
+join_lists() {
+    local file
+    for file in "$ended"/*; do
+        [ -e "$file" ] || continue
+        comm -12 "$logs/before.programs" "$file" >"$logs/joined"
+        mv "$logs/joined" "$logs/before.programs"
+    done
+}
 passed=
 finish() {
     local status=$?
     trap - EXIT
+    # Before this run stops counting, so that one ending at the same moment finds the list.
+    cp "$logs/before.programs" "$ended/$$"
     rm -f "$runs/$$"
     if run_beside; then
         echo "Another run of this checkout is still going, so that one looks for programs left running."
-    elif ! script/check_leftovers.sh check "$logs/before"; then
-        echo "A test must end what it starts. See \"What a test leaves behind\" in AGENTS.md." >&2
-        [ "$status" -ne 0 ] || status=1
+    else
+        join_lists
+        if ! script/check_leftovers.sh check "$logs/before"; then
+            echo "A test, here or in a run beside this one, didn't end what it started." >&2
+            echo "See \"What a test leaves behind\" in AGENTS.md." >&2
+            [ "$status" -ne 0 ] || status=1
+        fi
+        rm -f "$ended"/*
     fi
     rm -rf "$scratch"
     if [ -n "$passed" ] && [ "$status" -eq 0 ] && [ -z "${KEEP_LOGS:-}" ]; then rm -rf "$logs"; fi
