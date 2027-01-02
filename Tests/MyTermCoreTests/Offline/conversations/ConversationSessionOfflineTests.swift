@@ -58,6 +58,7 @@ final class ConversationSessionOfflineTests: XCTestCase {
 
     func testCatchUpPagesUntilLiveThenFollowsPushes() async throws {
         let (session, transport) = try await start()
+        await transport.setSendsLatest(false)
         session.open("conv-1")
         try await wait { session.liveConversations.contains("conv-1") }
         XCTAssertEqual(session.timeline(for: "conv-1").lastSequence, 27)

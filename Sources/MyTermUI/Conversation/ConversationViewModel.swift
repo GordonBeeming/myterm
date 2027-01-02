@@ -232,7 +232,14 @@ public final class ConversationViewModel {
     public private(set) var openItems: Set<String> = []
     public private(set) var rawItems: Set<String> = []
     public private(set) var expandedDetails: Set<String> = []
-    public private(set) var isPinnedToBottom = true
+    public private(set) var isPinnedToBottom = true {
+        didSet { if isPinnedToBottom != oldValue { reportReading() } }
+    }
+    /// Set by a host that keeps the model of a conversation nothing shows, for its unsent text.
+    @ObservationIgnored public var isHidden = false {
+        didSet { if isHidden != oldValue { reportReading() } }
+    }
+    @ObservationIgnored private let readerID = UUID()
     /// Whether the settings summary is open for changing; kept for this pane's lifetime only.
     public var isShowingSettings = false
     public var isShowingArtifacts = false {
@@ -275,7 +282,7 @@ public final class ConversationViewModel {
     /// Where the transcript was when its height last changed.
     @ObservationIgnored private var offsetBeforeResize: CGFloat?
     @ObservationIgnored private var createRequestID = UUID().uuidString
-    @ObservationIgnored private var seenPages: Set<String>?
+    @ObservationIgnored private var pagesSeenThrough: Int?
     /// What `options` was fetched for.
     private var loadedOptionsKey: OptionsKey?
     @ObservationIgnored private var runningOptions: (key: OptionsKey, task: Task<Void, Never>)?
@@ -339,7 +346,7 @@ public final class ConversationViewModel {
         }
         conversationID = summary.id
         actionError = nil
-        seenPages = nil
+        pagesSeenThrough = nil
         firstSendWasRefused = false
         createdPicks = nil
         session.open(summary.id)
@@ -687,9 +694,10 @@ public final class ConversationViewModel {
         let requests: [ConversationOpenRequest] = entries.compactMap {
             if case .openedPage(let request) = $0 { request } else { nil }
         }
-        defer { seenPages = (seenPages ?? []).union(requests.map(\.open)) }
-        guard autoOpensAgentPages, let seenPages else { return }
-        for request in requests where !seenPages.contains(request.open) {
+        // By place in the log, as older pages come in when the person scrolls up.
+        defer { pagesSeenThrough = timeline?.lastSequence }
+        guard autoOpensAgentPages, let pagesSeenThrough, let sequences = timeline?.openSequences else { return }
+        for request in requests where (sequences[request.open] ?? 0) > pagesSeenThrough {
             if let url = URL(string: request.url), canOpen(url) { open(url, fromAgent: true) }
         }
     }
@@ -715,6 +723,13 @@ public final class ConversationViewModel {
     private func isStale(_ item: String) -> Bool { timeline?.staleDetails.contains(item) ?? false }
 
     /// Open rows whose detail has to be asked for again; closed ones wait to be opened.
+    /// Closes the details of what the transcript let go of, which went with it.
+    func closeDetailsLetGo() {
+        guard let held = timeline?.heldItems else { return }
+        openItems.formIntersection(held)
+        expandedDetails.formIntersection(held)
+    }
+
     public var staleOpenItems: Set<String> { openItems.intersection(timeline?.staleDetails ?? []) }
 
     public func refetchStaleDetails() async {
@@ -765,6 +780,24 @@ public final class ConversationViewModel {
 
     public func jumpToLatest() {
         isPinnedToBottom = true
+    }
+
+    // MARK: Earlier parts
+
+    /// Whether the conversation goes further back than what is loaded.
+    public var hasEarlier: Bool { timeline?.hasEarlier ?? false }
+    public var isLoadingEarlier: Bool { conversationID.map { session.loadingEarlier.contains($0) } ?? false }
+    public var earlierProblem: String? { conversationID.flatMap { session.earlierProblems[$0] } }
+
+    public func loadEarlier() {
+        guard let conversationID, hasEarlier, !isLoadingEarlier else { return }
+        Task { await session.loadEarlier(conversationID) }
+    }
+
+    /// What is further up stays loaded while the person is there.
+    func reportReading() {
+        guard let conversationID else { return }
+        session.setReading(!isPinnedToBottom && !isShutDown && !isHidden, earlierPartOf: conversationID, reader: readerID)
     }
 
     // MARK: Sending
@@ -912,7 +945,7 @@ public final class ConversationViewModel {
             createdPicks = chosen
             firstSendWasRefused = false
             // Everything this conversation opens is new to this pane.
-            seenPages = []
+            pagesSeenThrough = 0
             session.open(summary.id)
             onConversationCreated?(summary, replaced)
             return summary.id

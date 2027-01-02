@@ -235,7 +235,7 @@ final class ConversationTimelineTests: XCTestCase {
             }
         }
         XCTAssertEqual(timeline.entries.map(\.id), [
-            "answer:m0", "work:t", "answer:m1", "work:t:tool1-0", "answer:m2", "work:t:tool2-0",
+            "answer:m0", "work:t:tool0-0", "answer:m1", "work:t:tool1-0", "answer:m2", "work:t:tool2-0",
         ])
         XCTAssertEqual(groups().map(\.isRunning), [false, false, true])
         XCTAssertEqual(groups().map(\.toolCalls), [1, 6, 1])

@@ -486,6 +486,7 @@ final class CompanionConversationServer {
 
     func appeared(_ model: ConversationViewModel, for route: ConversationRoute) {
         shown[ObjectIdentifier(model), default: 0] += 1
+        model.isHidden = false
         models[route.id] = model
     }
 
@@ -495,6 +496,7 @@ final class CompanionConversationServer {
         shown[key, default: 1] -= 1
         guard shown[key, default: 0] <= 0 else { return }
         shown[key] = nil
+        model.isHidden = true
         releaseIfDone(model)
     }
 
@@ -524,6 +526,7 @@ final class CompanionConversationServer {
         if newConversation?.model === model { newConversation = nil }
         models = models.filter { $0.value !== model }
         modelRoutes[ObjectIdentifier(model)] = nil
+        model.shutDown()
         guard let conversation = model.conversationID, let session else { return }
         Task {
             // Opened again in the meantime, it stays followed.

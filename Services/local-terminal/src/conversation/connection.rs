@@ -502,6 +502,7 @@ impl Connection {
                         core.store
                             .before(&history.conversation, history.before, history.limit)?;
                     json!({
+                        "context": core.store.messages_named(&history.conversation, &events)?,
                         "events": events,
                         "head": core.store.head(&history.conversation)?,
                         "live": false,
@@ -647,15 +648,23 @@ impl Connection {
         let mut core = lock(&self.host.core);
         let conversation = &subscribe.conversation;
         core.store.record(conversation)?;
-        let events = core.store.after(conversation, subscribe.after)?;
         let head = core.store.head(conversation)?;
+        let newest = match subscribe.latest {
+            Some(limit) => core.store.latest(conversation, limit)?,
+            None => None,
+        };
+        let (events, context) = match newest {
+            Some((events, context)) => (events, Some(context)),
+            None => (core.store.after(conversation, subscribe.after)?, None),
+        };
         let reached = events.last().map_or(subscribe.after, |line| line.seq);
         let live = reached >= head;
         core.hub.subscribe(self.id, conversation, false);
-        self.outbox.reply(
-            request,
-            Ok(json!({"events": events, "head": head, "live": live})),
-        );
+        let mut page = json!({"events": events, "head": head, "live": live});
+        if let Some(context) = context {
+            page["context"] = json!(context);
+        }
+        self.outbox.reply(request, Ok(page));
         core.hub.subscribe(self.id, conversation, live);
         if live {
             // Under the same lock, so the next delta follows on from these.

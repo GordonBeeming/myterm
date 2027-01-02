@@ -35,4 +35,6 @@ struct ConversationScrollReport {
 @MainActor
 final class ConversationScrollReporter {
     var report = ConversationScrollReport()
+    var offset: CGFloat = 0
+    var isChecking = false
 }

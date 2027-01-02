@@ -174,6 +174,10 @@ pub struct Interrupt {
 pub struct Subscribe {
     pub conversation: String,
     pub after: u64,
+    /// At most this many of the newest events, in place of everything after `after`. The reply then
+    /// has a `context`, which a server that does not know this leaves out.
+    #[serde(default)]
+    pub latest: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

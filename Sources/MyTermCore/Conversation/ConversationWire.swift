@@ -6,6 +6,8 @@ public enum ConversationProtocol {
     public static let partThreshold = 60_000
     public static let maximumJoinedLength = 1_048_576
     public static let maximumHistoryLimit = 256
+    /// How much of a conversation is loaded when it opens.
+    public static let latestEvents = 1024
 }
 
 /// Optional abilities a server lists in its hello. An older server lists none.
@@ -519,9 +521,12 @@ public enum ConversationRequest {
         public static let kind = ConversationRequestKind.subscribe
         public var conversation: String
         public var after: Int
-        public init(conversation: String, after: Int) {
+        /// At most this many of the newest events instead. Older servers send those after `after`.
+        public var latest: Int?
+        public init(conversation: String, after: Int, latest: Int? = nil) {
             self.conversation = conversation
             self.after = after
+            self.latest = latest
         }
     }
 
@@ -858,11 +863,16 @@ public struct ConversationPage: Codable, Sendable {
     public var events: [ConversationSequencedEvent]
     public var head: Int
     public var live: Bool
+    /// The events before these that they depend on. On a reply to `subscribe`, its presence says
+    /// that these are the newest events.
+    public var context: [ConversationSequencedEvent]?
 
-    public init(events: [ConversationSequencedEvent], head: Int, live: Bool) {
+    public init(events: [ConversationSequencedEvent], head: Int, live: Bool,
+                context: [ConversationSequencedEvent]? = nil) {
         self.events = events
         self.head = head
         self.live = live
+        self.context = context
     }
 }
 

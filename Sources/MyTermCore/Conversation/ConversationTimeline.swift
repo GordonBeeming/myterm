@@ -174,6 +174,9 @@ public enum ConversationItemDetail: Hashable, Sendable {
 
 /// What a conversation view renders. The logged part is a pure function of the events applied
 /// in sequence order; messages still being sent sit beside it until the log carries them.
+///
+/// It can hold only the end of a log. Its entries are then the last ones of the whole transcript:
+/// work whose beginning is not held is left out until the events before it are.
 public struct ConversationTimeline: Sendable {
     public private(set) var summary: ConversationSummary?
     public private(set) var state: ConversationState
@@ -186,6 +189,23 @@ public struct ConversationTimeline: Sendable {
     public var details: [String: ConversationItemDetail] = [:]
     /// Items that completed after their detail was asked for, so what is held may be only part of it.
     public internal(set) var staleDetails: Set<String> = []
+
+    /// The first event held; those before it are only known by `context`.
+    public private(set) var firstSequence = 1
+    /// Whether the server sends the end of a log alone, so that the part before it can be let go.
+    public private(set) var isWindowed = false
+    /// How many times it started again from the newest part, leaving the earlier ones behind.
+    public private(set) var beginnings = 0
+    /// The held events, kept so that the entries can be made again with earlier ones in front.
+    private var log: [ConversationSequencedEvent] = []
+    /// The events before `firstSequence` that the held ones depend on.
+    private var context: [ConversationSequencedEvent] = []
+    private var startedTurns: Set<String> = []
+    /// Turns with a held event that the work after it can be told apart by.
+    private var joinedTurns: Set<String> = []
+
+    /// Where in the log each page was asked to be opened.
+    public private(set) var openSequences: [String: Int] = [:]
 
     private var logged: [ConversationEntry] = []
     /// When each entry last got something from the agent or the person, by its id.
@@ -207,6 +227,17 @@ public struct ConversationTimeline: Sendable {
         self.state = summary?.state ?? .idle
         self.localClient = localClient
     }
+
+    /// Whether the conversation goes further back than what is held.
+    public var hasEarlier: Bool { firstSequence > 1 }
+    /// None when the server cannot send the end of a log alone, as all of it then has to stay.
+    var heldEvents: Int { log.count }
+    var isStreaming: Bool {
+        logged.contains { if case .answer(let answer) = $0 { answer.isStreaming } else { false } }
+    }
+
+    /// Whether a message may have reached the log without this client knowing.
+    var hasUnsettledSend: Bool { local.contains { $0.entry.delivery != .undelivered } }
 
     var isSending: Bool { local.contains { $0.entry.delivery == .sending } }
 
@@ -295,9 +326,225 @@ public struct ConversationTimeline: Sendable {
         }
         lastSequence = seq
         needsCatchUp = nil
+        if isWindowed { log.append(ConversationSequencedEvent(seq: seq, event: event, at: at)) }
+        applyTimed(event, seq: seq, at: at)
+    }
+
+    private mutating func applyTimed(_ event: ConversationEvent, seq: Int, at: Date?) {
         applyLogged(event, seq: seq)
         if let at {
             for id in touched(by: event, seq: seq) where index(of: id) != nil { times[id] = at }
+        }
+    }
+
+    // MARK: Holding part of the log
+
+    /// Starts again from the end of the log and the earlier events it depends on.
+    mutating func begin(with events: [ConversationSequencedEvent], context: [ConversationSequencedEvent]) {
+        isWindowed = true
+        beginnings += 1
+        firstSequence = events.first?.seq ?? 1
+        log = Self.withoutPassingStates(events)
+        self.context = context
+        needsCatchUp = nil
+        rebuild()
+        lastSequence = events.last?.seq ?? 0
+        let held = heldItems
+        details = details.filter { held.contains($0.key) }
+        staleDetails.formIntersection(held)
+    }
+
+    /// The tool calls and the like that are in the transcript as it is held.
+    public var heldItems: Set<String> {
+        Set(logged.flatMap { entry -> [String] in
+            if case .work(let group) = entry { group.items.map(\.id) } else { [] }
+        })
+    }
+
+    /// Lets go of the sent messages that `events` have, for events that are not shown themselves or
+    /// come in front of what is. Only by name: the same text may have been sent before.
+    mutating func settleSent(in events: [ConversationSequencedEvent]) {
+        guard !local.isEmpty else { return }
+        for case .userMessage(let message) in events.map(\.event) {
+            local.removeAll { $0.messageID == message.message || $0.entry.id == message.request }
+        }
+    }
+
+    /// Whether `events` report on a message that is in neither them nor `context`.
+    static func missesMessage(_ events: [ConversationSequencedEvent],
+                              context: [ConversationSequencedEvent]) -> Bool {
+        var held: Set<String> = []
+        for case .userMessage(let message) in (context + events).map(\.event) { held.insert(message.message) }
+        return events.contains {
+            if case .messageDelivery(let message, _) = $0.event { !held.contains(message) } else { false }
+        }
+    }
+
+    /// Puts the events just before the held ones in front of them.
+    mutating func prepend(_ events: [ConversationSequencedEvent], context earlier: [ConversationSequencedEvent]) {
+        guard isWindowed, let first = events.first, events.last?.seq == firstSequence - 1 else { return }
+        firstSequence = first.seq
+        log = Self.withoutPassingStates(events) + log
+        var seen: Set<Int> = []
+        context = (earlier + context).filter { $0.seq < first.seq && seen.insert($0.seq).inserted }
+            .sorted { $0.seq < $1.seq }
+        settleSent(in: events + earlier)
+        // The others were matched to the log when it was new.
+        let sending = local
+        // What was said of the state since and never logged is not in the events.
+        let (state, summary) = (state, summary)
+        local = []
+        rebuild()
+        local = sending
+        self.state = state
+        self.summary = summary
+    }
+
+    /// About half of a log says what the agent was doing at the time, which nothing shows later.
+    /// Whether it was busy does matter, to the messages sent meanwhile.
+    private static func withoutPassingStates(_ events: [ConversationSequencedEvent]) -> [ConversationSequencedEvent] {
+        var kept: [ConversationSequencedEvent] = []
+        kept.reserveCapacity(events.count)
+        var last: (place: Int, isInTurn: Bool)?
+        for line in events {
+            if case .stateChanged(let state) = line.event {
+                // The newest of a run stands for all of it, as it is the one still true at the end.
+                if let held = last, held.isInTurn == state.isInTurn {
+                    kept[held.place] = ConversationSequencedEvent(
+                        seq: kept[held.place].seq, event: line.event, at: kept[held.place].at)
+                    continue
+                }
+                last = (kept.count, state.isInTurn)
+            }
+            kept.append(line)
+        }
+        return kept
+    }
+
+    private mutating func rebuild() {
+        let before = logged
+        // Items do not complete again by being read again.
+        let stale = staleDetails
+        defer { staleDetails = stale }
+        logged = []
+        times = [:]
+        waitingCount = 0
+        artifacts = ConversationArtifacts()
+        startedTurns = []
+        joinedTurns = []
+        openSequences = [:]
+        // A log that goes back further began with a message.
+        hasUserMessage = hasEarlier
+        for line in context { applyContext(line) }
+
+        // Up to the first work that can be told apart, some of what belongs between the entries is
+        // not known to be missing, so none of it shows.
+        var start = hasEarlier ? log.firstIndex { Self.beginsWork($0.event) } ?? log.count : 0
+        // Nothing can be missing between these and that work, such as the message that began it.
+        while start > 0, Self.standsAlone(log[start - 1].event) { start -= 1 }
+        let asking = hasEarlier ? openGroups() : []
+        for (index, line) in log.enumerated() {
+            if index == start, hasEarlier { keepOnlyUnsettled(asking) }
+            applyTimed(line.event, seq: line.seq, at: line.at)
+        }
+        if start == log.count, hasEarlier { keepOnlyUnsettled(asking) }
+        keepUnlogged(of: before)
+    }
+
+    private static func standsAlone(_ event: ConversationEvent) -> Bool {
+        switch event {
+        case .userMessage, .messageDelivery, .stateChanged, .statusChanged, .settingsChanged, .agentSession,
+             .artifactAdded: true
+        default: false
+        }
+    }
+
+    private static func beginsWork(_ event: ConversationEvent) -> Bool {
+        switch event {
+        case .turnStarted: true
+        case .itemStarted(let start): start.kind == .text && start.parent == nil
+        default: false
+        }
+    }
+
+    /// The groups of questions that still have an open one. All of a group is answered together, so
+    /// the questions of it that were answered already have to be there too.
+    private func openGroups() -> Set<String> {
+        var open: [String: String] = [:]
+        for line in context + log {
+            switch line.event {
+            case .promptRequested(let prompt): open[prompt.prompt] = prompt.group
+            case .promptResolved(let resolution): open[resolution.prompt] = nil
+            default: break
+            }
+        }
+        return Set(open.values)
+    }
+
+    /// Leaves the questions that are open, the messages still waiting and the answer being written.
+    private mutating func keepOnlyUnsettled(_ asking: Set<String>) {
+        let prompts = logged.compactMap { entry -> ConversationPromptEntry? in
+            if case .prompt(let prompt) = entry, prompt.isOpen { prompt } else { nil }
+        }
+        let groups = asking.union(prompts.compactMap(\.request.group))
+        logged.removeAll { entry in
+            switch entry {
+            case .answer(let answer): !answer.isStreaming
+            case .userMessage(let message): !message.isWaiting
+            case .prompt(let prompt): !prompt.isOpen && prompt.request.group.map(groups.contains) != true
+            default: true
+            }
+        }
+    }
+
+    private mutating func applyContext(_ line: ConversationSequencedEvent) {
+        switch line.event {
+        // Its note belongs to the part that is not held.
+        case .settingsChanged(let change):
+            apply(model: change.model, reasoning: change.reasoning, permissions: change.permissions)
+        case .itemStarted(let start):
+            applyTimed(line.event, seq: line.seq, at: line.at)
+            // The answer being written. Work may have begun between it and what is held.
+            joinedTurns.remove(start.turn)
+        case .userMessage(let message):
+            applyTimed(line.event, seq: line.seq, at: line.at)
+            // The agent was busy when it was written, or it would not be reported on this much later.
+            guard message.delivery == .queued || message.delivery == .steering,
+                  let index = index(of: "message:\(message.message)"),
+                  case .userMessage(var entry) = logged[index], !entry.isWaiting else { return }
+            entry.isBehindTurn = true
+            logged[index] = .userMessage(entry)
+            if entry.isWaiting { waitingCount += 1 }
+        default:
+            applyTimed(line.event, seq: line.seq, at: line.at)
+        }
+    }
+
+    /// Puts back what was only ever told live.
+    private mutating func keepUnlogged(of before: [ConversationEntry]) {
+        for entry in before {
+            switch entry {
+            case .answer(let old) where old.isStreaming && !old.text.isEmpty:
+                guard let index = index(of: entry.id), case .answer(var answer) = logged[index],
+                      answer.isStreaming else { continue }
+                answer.text = old.text
+                logged[index] = .answer(answer)
+            case .work(let old) where old.isRunning:
+                for item in old.items where item.status == nil {
+                    updateGroup(containing: item.id) { group, row in
+                        guard group.items[row].status == nil else { return }
+                        group.items[row].headline = item.headline
+                        if group.isRunning { group.headline = old.headline }
+                    }
+                }
+            case .userMessage(let old) where old.isWaiting:
+                guard let index = index(of: entry.id), case .userMessage(var message) = logged[index],
+                      !message.isWaiting else { continue }
+                message.isBehindTurn = true
+                logged[index] = .userMessage(message)
+                if message.isWaiting { waitingCount += 1 }
+            default: continue
+            }
         }
     }
 
@@ -396,7 +643,9 @@ public struct ConversationTimeline: Sendable {
         case .messageDelivery(let message, let delivery):
             setDelivery(delivery, of: message)
         case .turnStarted(let turn):
-            ensureGroup(turn)
+            startedTurns.insert(turn)
+            joinedTurns.insert(turn)
+            if latestWorkIndex(turn) == nil { addGroup(id: turn, turn: turn) }
         case .turnCompleted(let result):
             completeTurn(result)
         case .itemStarted(let start):
@@ -415,6 +664,7 @@ public struct ConversationTimeline: Sendable {
             artifacts.add(artifact)
         case .openRequested(let request):
             let entry = ConversationEntry.openedPage(request)
+            if openSequences[request.open] == nil { openSequences[request.open] = seq }
             if index(of: entry.id) == nil { logged.append(entry) }
         case .statusChanged(let snapshot):
             status = snapshot
@@ -502,9 +752,8 @@ public struct ConversationTimeline: Sendable {
     }
 
     @discardableResult
-    private mutating func ensureGroup(_ turn: String) -> Int {
-        if let index = latestWorkIndex(turn) { return index }
-        logged.append(.work(ConversationWorkGroup(id: turn, turn: turn, isRunning: true, toolCalls: 0, items: [])))
+    private mutating func addGroup(id: String, turn: String) -> Int {
+        logged.append(.work(ConversationWorkGroup(id: id, turn: turn, isRunning: true, toolCalls: 0, items: [])))
         return logged.count - 1
     }
 
@@ -529,6 +778,7 @@ public struct ConversationTimeline: Sendable {
     private mutating func startItem(_ start: ConversationItemStart) {
         // A subagent's text belongs to its parent's work, not to the answer.
         if start.kind == .text, start.parent == nil {
+            joinedTurns.insert(start.turn)
             if index(of: "answer:\(start.item)") == nil {
                 if let index = latestWorkIndex(start.turn), case .work(var group) = logged[index] {
                     if group.items.isEmpty {
@@ -547,13 +797,13 @@ public struct ConversationTimeline: Sendable {
             return
         }
         let parentIndex = start.parent.flatMap { workIndex(containing: $0) }
-        var groupIndex = parentIndex ?? ensureGroup(start.turn)
-        if parentIndex == nil, case .work(let previous) = logged[groupIndex], !previous.isCurrent {
-            // Item IDs survive replay, so each disclosure keeps its own identity.
-            groupIndex = logged.count
-            logged.append(.work(ConversationWorkGroup(
-                id: "\(start.turn):\(start.item)", turn: start.turn, isRunning: true, toolCalls: 0, items: [])))
+        // It belongs to work whose beginning is not held, and shows once that is.
+        if hasEarlier, parentIndex == nil, start.parent != nil || !joinedTurns.contains(start.turn) { return }
+        let current = latestWorkIndex(start.turn).flatMap { index in
+            if case .work(let group) = logged[index], group.isCurrent { index } else { nil }
         }
+        // Named by its first item, which is the same however much of the log is held.
+        let groupIndex = parentIndex ?? current ?? addGroup(id: "\(start.turn):\(start.item)", turn: start.turn)
         guard case .work(var group) = logged[groupIndex],
               !group.items.contains(where: { $0.id == start.item }) else { return }
         group.items.append(ConversationItemRow(
@@ -592,7 +842,9 @@ public struct ConversationTimeline: Sendable {
             if case .work(let group) = logged[index] { return group.turn == result.turn }
             return false
         }
-        if groups.isEmpty, result.status != .completed {
+        // With its beginning not held, the turn may have had more than this.
+        let isWhole = !hasEarlier || startedTurns.contains(result.turn)
+        if groups.isEmpty, isWhole, result.status != .completed {
             let index = logged.firstIndex {
                 if case .answer(let answer) = $0 { return answer.turn == result.turn }
                 return false
@@ -608,7 +860,7 @@ public struct ConversationTimeline: Sendable {
             group.isCurrent = index == groups.last
             if group.isCurrent { group.status = result.status }
             // Turn totals would overstate the work between messages.
-            if groups.count <= 1 {
+            if groups.count <= 1, isWhole {
                 group.durationMs = result.durationMs
                 group.toolCalls = result.toolCalls ?? group.toolCalls
             } else if group.isCurrent {

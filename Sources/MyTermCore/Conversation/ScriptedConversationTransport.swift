@@ -10,6 +10,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
     private let pageSize: Int
     private var log: [ConversationSequencedEvent]
     private var details: [String: ConversationItemDetailResult]
+    private var sendsLatest = true
     private var features = [ConversationFeature.catalogue, ConversationFeature.end, ConversationFeature.images,
                             ConversationFeature.promptGroups,
                             ConversationFeature.steer, ConversationFeature.stopBackground]
@@ -24,6 +25,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
     private var listIsTruncated = false
     private var errors: [ConversationRequestKind: ConversationErrorCode] = [:]
     private var handling: ConversationRequestKind?
+    private var held: ConversationRequestKind?
+    private var waiting: [CheckedContinuation<Void, Never>] = []
     public private(set) var received: [ConversationFrame] = []
 
     public init(events log: [ConversationSequencedEvent], pageSize: Int = ConversationProtocol.maximumHistoryLimit,
@@ -121,6 +124,11 @@ public actor ScriptedConversationTransport: ConversationTransport {
         self.features = features
     }
 
+    /// Whether the newest part of the log can be had alone; without it this behaves as an older server.
+    public func setSendsLatest(_ sends: Bool) {
+        sendsLatest = sends
+    }
+
     /// What later hellos say the relay route carries.
     public func setRouteFeatures(_ features: [String]?) {
         routeFeatures = features
@@ -147,6 +155,17 @@ public actor ScriptedConversationTransport: ConversationTransport {
                                        description: "Replies with a fixed code word", source: .project),
         ])
 
+    /// Requests of this kind wait to be carried out until `release`.
+    public func hold(_ kind: ConversationRequestKind) {
+        held = kind
+    }
+
+    public func release() {
+        held = nil
+        waiting.forEach { $0.resume() }
+        waiting = []
+    }
+
     /// The next request of this kind is carried out but gets no reply.
     public func dropReply(to kind: ConversationRequestKind) {
         unanswered.insert(kind)
@@ -165,6 +184,7 @@ public actor ScriptedConversationTransport: ConversationTransport {
         guard let kind = ConversationRequestKind(rawValue: frame.kind) else {
             throw ConversationSessionError.invalidReply("request kind \(frame.kind)")
         }
+        if kind == held { await withCheckedContinuation { waiting.append($0) } }
         let decoder = JSONDecoder()
         let id = try decoder.decode(RequestID.self, from: frame.payload).id
         let answered = unanswered.remove(kind) == nil
@@ -192,6 +212,13 @@ public actor ScriptedConversationTransport: ConversationTransport {
                                                          message: "There is no such conversation."))
                 return
             }
+            if let latest = request.latest, sendsLatest {
+                isLive = true
+                let page = Array(log.suffix(latest))
+                try ok(id, ConversationPage(events: page, head: log.last?.seq ?? 0, live: true,
+                                            context: Self.context(of: page, in: log)), answered)
+                return
+            }
             let after = log.filter { $0.seq > request.after }
             let page = Array(after.prefix(pageSize))
             isLive = page.count == after.count
@@ -200,7 +227,8 @@ public actor ScriptedConversationTransport: ConversationTransport {
             let request = try decoder.decode(ConversationRequest.History.self, from: frame.payload)
             let limit = min(max(request.limit, 0), pageSize)
             let page = Array(log.filter { $0.seq < request.before }.suffix(limit))
-            try ok(id, ConversationPage(events: page, head: log.last?.seq ?? 0, live: isLive), answered)
+            try ok(id, ConversationPage(events: page, head: log.last?.seq ?? 0, live: false,
+                                        context: sendsLatest ? Self.messages(namedIn: page, of: log) : nil), answered)
         case .itemDetail:
             let request = try decoder.decode(ConversationRequest.ItemDetail.self, from: frame.payload)
             let detail = details[request.item] ?? ConversationItemDetailResult(
@@ -247,6 +275,59 @@ public actor ScriptedConversationTransport: ConversationTransport {
              .steer:
             if kind == .unsubscribe { isLive = false }
             try ok(id, ConversationEmptyResult(), answered)
+        }
+    }
+
+    /// What a server sends beside the newest events: see `Store::context` in the server.
+    static func context(of page: [ConversationSequencedEvent],
+                        in log: [ConversationSequencedEvent]) -> [ConversationSequencedEvent] {
+        guard let first = page.first?.seq, first > 1 else { return [] }
+        var timeline = ConversationTimeline()
+        timeline.apply(log)
+        let waiting = Set(timeline.waitingMessages.map(\.id))
+        let prompts = timeline.entries.compactMap { entry -> ConversationPromptEntry? in
+            if case .prompt(let prompt) = entry { prompt } else { nil }
+        }
+        let groups = Set(prompts.filter(\.isOpen).compactMap(\.request.group))
+        let wanted = Set(prompts.filter { $0.isOpen || $0.request.group.map(groups.contains) == true }.map(\.id))
+        let earlier = log.filter { $0.seq < first }
+        func last(_ isKind: (ConversationEvent) -> Bool) -> Int { earlier.last { isKind($0.event) }?.seq ?? 0 }
+        let status = last { if case .statusChanged = $0 { true } else { false } }
+        let state = last { if case .stateChanged = $0 { true } else { false } }
+        let writing = Set(timeline.entries.compactMap { entry -> String? in
+            if case .answer(let answer) = entry, answer.isStreaming { answer.id } else { nil }
+        })
+        let named = Set(messages(namedIn: page, of: log).map(\.seq))
+        return earlier.filter { line in
+            if named.contains(line.seq) { return true }
+            return switch line.event {
+            case .created, .agentSession, .artifactAdded: true
+            case .statusChanged: line.seq == status
+            case .stateChanged: line.seq == state
+            case .settingsChanged: line.seq > status
+            case .promptRequested(let prompt): wanted.contains(prompt.prompt)
+            case .promptResolved(let resolution): wanted.contains(resolution.prompt)
+            case .userMessage(let message): waiting.contains(message.message)
+            case .messageDelivery(let message, _): waiting.contains(message)
+            case .itemStarted(let start): writing.contains(start.item)
+            default: false
+            }
+        }
+    }
+
+    private static func messages(namedIn page: [ConversationSequencedEvent],
+                                 of log: [ConversationSequencedEvent]) -> [ConversationSequencedEvent] {
+        guard let first = page.first?.seq else { return [] }
+        var named: Set<String> = []
+        for line in page { if case .messageDelivery(let message, _) = line.event { named.insert(message) } }
+        for line in page { if case .userMessage(let message) = line.event { named.remove(message.message) } }
+        return log.filter { line in
+            guard line.seq < first else { return false }
+            return switch line.event {
+            case .userMessage(let message): named.contains(message.message)
+            case .messageDelivery(let message, _): named.contains(message)
+            default: false
+            }
         }
     }
 
