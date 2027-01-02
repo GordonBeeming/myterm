@@ -41,11 +41,18 @@ programs() {
 
 # Tests name what they make after MyTerm or with a UUID, which tells it apart from what tools make.
 uuid='[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}[^/]*$'
+# Two places are MyTerm's own and stay, the same ones each time: the folder its instances find each
+# other in, where only what a test adds counts, and the copy of the Claude Code mod that the shim makes
+# for each version of it. A running agent can be using that copy, so a test can't remove it.
+ours="/myterm-ipc-$(id -u)$|/myterm-claude-activity-[0-9a-f]{64}$"
 folders() {
     local place
-    for place in /private/tmp "$(getconf DARWIN_USER_TEMP_DIR)" "${TMPDIR:-/tmp}"; do
-        find "${place%/}/" -mindepth 1 -maxdepth 1 2>/dev/null || true
-    done | sed 's|//*|/|g' | grep -iE "/myterm[^/]*$|$uuid" | sort -u || true
+    {
+        for place in /private/tmp "$(getconf DARWIN_USER_TEMP_DIR)" "${TMPDIR:-/tmp}"; do
+            find "${place%/}/" -mindepth 1 -maxdepth 1 2>/dev/null || true
+        done | sed 's|//*|/|g' | grep -iE "/myterm[^/]*$|$uuid" | grep -vE "$ours" || true
+        find "/private/tmp/myterm-ipc-$(id -u)" -mindepth 1 2>/dev/null || true
+    } | sort -u
 }
 
 note() {
