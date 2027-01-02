@@ -114,8 +114,6 @@ pub(crate) fn is_agent(process: libc::pid_t) -> bool {
 pub(crate) enum Unresumable {
     /// It was started with options that may mean anything.
     LaunchOptions,
-    /// It skips approvals, or has a wider sandbox than usual.
-    PermissionMode,
     /// A plugin folder it was started with has gone.
     PluginMissing,
     /// It keeps its account somewhere the command cannot name.
@@ -130,7 +128,6 @@ impl Unresumable {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::LaunchOptions => "launchOptions",
-            Self::PermissionMode => "permissionMode",
             Self::PluginMissing => "pluginMissing",
             Self::Profile => "profile",
             Self::Incomplete => "incomplete",
@@ -378,10 +375,6 @@ impl ResumeCommand {
             return;
         };
         self.newest = report.captured;
-        // Its own shell may have added it again.
-        if launch.lost() == Some(Unresumable::PermissionMode) {
-            self.not_kept.remove(Unresumable::PermissionMode.code());
-        }
         let same = self
             .run
             .take()

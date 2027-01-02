@@ -34,7 +34,7 @@ A terminal is idle when nothing was printed or typed for 30 seconds, its line is
 - A shell at its prompt with nothing else running in the pane. A shell that runs a loop or a `read` in its own process is told from one at a prompt by the terminal's mode.
 - An agent that isn't working or waiting for a person, and that has a saved resume command. The servers it started for its tools count as part of it when they started within two minutes of it, share its Unix session and listen on no port.
 
-The options an agent was started with are read from the running process just before the move and added to its resume command, in the record that the ledger keeps. An agent with an option the server doesn't know stays, and so does one that skips approvals. "Move now" doesn't change that. Antigravity and Grok stay too, because their reports don't reliably show that background work has ended.
+The options an agent was started with are read from the running process just before the move and added to its resume command, in the record that the ledger keeps. An agent that skips approvals or has a wider sandbox comes back the same way, because the person chose that for it. An agent with an option the server doesn't know stays, and "Move now" doesn't change that. Antigravity and Grok stay too, because their reports don't reliably show that background work has ended.
 
 Whether a line is empty comes from what was typed and from the marks that MyTerm's zsh integration and the agents' hooks print. An owner of this release keeps track of that from a session's start. For an earlier owner the frontend has to see the mark itself, and a release that doesn't say which agents are working is believed only when the frontend saw the turn begin and end.
 

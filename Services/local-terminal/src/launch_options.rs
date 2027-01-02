@@ -1,19 +1,13 @@
 //! What an agent was started with, and how much of that the command that brings it back repeats.
 //!
 //! Options are read from the running process and nowhere else. One that is not in these lists could
-//! mean anything, so an agent that has one is not started again without it.
+//! mean anything, so an agent that has one is not started again without it. One that skips approvals
+//! or widens the sandbox was the person's choice for that agent, and is repeated like any other.
 
 use crate::resume_command::{quoted, Agent, Unresumable};
 use std::path::{Path, PathBuf};
 
-/// Whether an agent that skips approvals, or has a wider sandbox than usual, comes back that way.
-/// When it does not, it is left where it is for as long as it can stay, and after a restart it
-/// comes back in its normal mode, which is said outright: the person's own default can be wider
-/// than what the agent had.
-const REPEATS_PERMISSION_MODE: bool = false;
-
 const MAX_VALUE: usize = 1024;
-const NORMAL_SANDBOX: &str = "workspace-write";
 
 /// Options that can only take something away, or can do so in a file. Without them, the normal mode
 /// may do more than the agent could.
@@ -48,23 +42,14 @@ enum Meaning {
     Path,
     /// JSON, as a file. Inline it can hold a secret, which is not to be written down.
     File,
-    /// The same, when it does not also say what may be done without asking.
-    Settings,
     Plugin,
     /// Codex's `key=value`.
     Setting,
-    Feature,
     /// Chooses the conversation or how it is shown, which the command sees to.
     Left,
-    /// Skips approvals or widens the sandbox.
-    Widens,
-    /// Does so unless it has one of these values.
-    WidensUnless(&'static [&'static str]),
-    /// Understood with these values only. There is no way to name the normal mode in its place.
-    OnlyIf(&'static [&'static str]),
 }
 
-use Meaning::{Feature, File, Left, OnlyIf, Path as Place, Plugin, Same, Setting, Settings, Widens, WidensUnless};
+use Meaning::{File, Left, Path as Place, Plugin, Same, Setting};
 use Takes::{Many, Nothing, One, Perhaps};
 
 type Known = (&'static [&'static str], Takes, Meaning);
@@ -77,7 +62,7 @@ const CLAUDE: &[Known] = &[
     (&["--effort"], One, Same),
     (&["--agent"], One, Same),
     (&["--add-dir"], Many, Place),
-    (&["--settings"], One, Settings),
+    (&["--settings"], One, File),
     (&["--setting-sources"], One, Same),
     (&["--mcp-config"], Many, File),
     (&["--strict-mcp-config"], Nothing, Same),
@@ -97,19 +82,18 @@ const CLAUDE: &[Known] = &[
     (&["--session-id"], One, Left),
     (&["--fork-session"], Nothing, Left),
     (&["--name", "-n"], One, Left),
-    (&["--dangerously-skip-permissions"], Nothing, Widens),
-    (&["--allow-dangerously-skip-permissions"], Nothing, Widens),
-    (&["--allowedTools", "--allowed-tools"], Many, Widens),
-    // `acceptEdits` and `auto` approve what the normal mode asks about. `dontAsk` approves nothing.
-    (&["--permission-mode"], One, WidensUnless(&["plan", "manual", "default", "dontAsk"])),
+    (&["--dangerously-skip-permissions"], Nothing, Same),
+    (&["--allow-dangerously-skip-permissions"], Nothing, Same),
+    (&["--allowedTools", "--allowed-tools"], Many, Same),
+    (&["--permission-mode"], One, Same),
 ];
 
 const CODEX: &[Known] = &[
     (&["--model", "-m"], One, Same),
     (&["--config", "-c"], One, Setting),
     (&["--add-dir"], One, Place),
-    (&["--enable"], One, Feature),
-    (&["--disable"], One, Feature),
+    (&["--enable"], One, Same),
+    (&["--disable"], One, Same),
     (&["--search"], Nothing, Same),
     (&["--oss"], Nothing, Same),
     (&["--local-provider"], One, Same),
@@ -120,13 +104,12 @@ const CODEX: &[Known] = &[
     (&["--all"], Nothing, Left),
     (&["--cd", "-C"], One, Left),
     (&["--image", "-i"], Many, Left),
-    // Codex's usual sandbox in a trusted folder is `workspace-write`.
-    (&["--sandbox", "-s"], One, WidensUnless(&["read-only", NORMAL_SANDBOX])),
-    (&["--ask-for-approval", "-a"], One, WidensUnless(&["on-request", "untrusted"])),
-    (&["--approve-for-me"], Nothing, Widens),
-    (&["--full-auto"], Nothing, Widens),
-    (&["--dangerously-bypass-approvals-and-sandbox", "--yolo"], Nothing, Widens),
-    (&["--dangerously-bypass-hook-trust"], Nothing, Widens),
+    (&["--sandbox", "-s"], One, Same),
+    (&["--ask-for-approval", "-a"], One, Same),
+    (&["--approve-for-me"], Nothing, Same),
+    (&["--full-auto"], Nothing, Same),
+    (&["--dangerously-bypass-approvals-and-sandbox", "--yolo"], Nothing, Same),
+    (&["--dangerously-bypass-hook-trust"], Nothing, Same),
 ];
 
 const ANTIGRAVITY: &[Known] = &[
@@ -134,7 +117,7 @@ const ANTIGRAVITY: &[Known] = &[
     (&["--effort"], One, Same),
     (&["--agent"], One, Same),
     (&["--add-dir"], One, Place),
-    (&["--settings"], One, Settings),
+    (&["--settings"], One, File),
     (&["--project"], One, Same),
     (&["--sandbox"], Nothing, Same),
     (&["--no-server"], Nothing, Same),
@@ -143,8 +126,8 @@ const ANTIGRAVITY: &[Known] = &[
     (&["--prompt-interactive", "-i"], One, Left),
     // Part of the command already.
     (&["--remote-agent"], Nothing, Left),
-    (&["--dangerously-skip-permissions"], Nothing, Widens),
-    (&["--mode"], One, OnlyIf(&["plan"])),
+    (&["--dangerously-skip-permissions"], Nothing, Same),
+    (&["--mode"], One, Same),
 ];
 
 const GROK: &[Known] = &[
@@ -168,9 +151,9 @@ const GROK: &[Known] = &[
     (&["--fork-session"], Nothing, Left),
     (&["--session-id", "-s"], One, Left),
     (&["--cwd"], One, Left),
-    (&["--always-approve"], Nothing, Widens),
-    (&["--allow", "--allowedTools", "--allowed-tools"], One, Widens),
-    (&["--permission-mode"], One, WidensUnless(&["default", "plan"])),
+    (&["--always-approve"], Nothing, Same),
+    (&["--allow", "--allowedTools", "--allowed-tools"], One, Same),
+    (&["--permission-mode"], One, Same),
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,9 +167,8 @@ enum Part {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Launch {
     parts: Vec<Part>,
-    widens: bool,
     unknown: bool,
-    /// What is said instead of the options that are left out, so that no default decides it.
+    /// What is said instead of options that are not understood, so that no default decides it.
     instead: Vec<&'static str>,
 }
 
@@ -201,17 +183,6 @@ impl Launch {
             });
             return Self { unknown: true, instead: strictest(agent, narrowed), ..Self::default() };
         }
-        // Said already, where it was something that is repeated.
-        let has = |parts: &[Part], names: [&str; 2]| {
-            parts.iter().any(|part| matches!(part, Part::Said(option) if names.iter().any(|name| option.starts_with(name))))
-        };
-        let parts = &launch.parts;
-        launch.instead.retain(|option| match option.split_once('=') {
-            Some((SANDBOX, _)) => !has(parts, ["--sandbox=", "--config='sandbox_mode="]),
-            Some((APPROVAL, _)) => !has(parts, ["--ask-for-approval=", "--config='approval_policy="]),
-            Some((name, _)) => !has(parts, [name; 2]),
-            None => true,
-        });
         launch
     }
 
@@ -274,26 +245,10 @@ impl Launch {
             let path = directory.map_or_else(|| PathBuf::from(value), |directory| directory.join(value));
             path.is_absolute().then_some(path)
         };
-        let widens = match meaning {
+        match meaning {
             Left => return Some(()),
-            Widens => true,
-            WidensUnless(usual) => !usual.contains(&value),
-            OnlyIf(understood) if !understood.contains(&value) => return None,
-            Setting => setting_widens(value)?,
-            Feature if touches_permissions(value) => return None,
-            Settings if settings_widen(&place()?)? => return None,
-            _ => false,
-        };
-        if widens {
-            self.widens = true;
-            if !REPEATS_PERMISSION_MODE {
-                for option in normal(agent, name, value) {
-                    if !self.instead.contains(option) {
-                        self.instead.push(option);
-                    }
-                }
-                return Some(());
-            }
+            Setting if !is_known_setting(value) => return None,
+            _ => {}
         }
         let value = match meaning {
             Plugin if is_our_plugin(value) => return Some(()),
@@ -301,7 +256,7 @@ impl Launch {
                 self.parts.push(Part::Plugin(place()?));
                 return Some(());
             }
-            Place | File | Settings => {
+            Place | File => {
                 let path = place().filter(|path| path.exists())?;
                 path.to_str()?.to_owned()
             }
@@ -316,9 +271,6 @@ impl Launch {
     pub(crate) fn lost(&self) -> Option<Unresumable> {
         if self.unknown {
             return Some(Unresumable::LaunchOptions);
-        }
-        if self.widens && !REPEATS_PERMISSION_MODE {
-            return Some(Unresumable::PermissionMode);
         }
         let missing = |part: &Part| matches!(part, Part::Plugin(folder) if !folder.exists());
         self.parts.iter().any(missing).then_some(Unresumable::PluginMissing)
@@ -337,30 +289,6 @@ impl Launch {
         let options = options.chain(self.instead.iter().map(|option| (*option).to_owned()));
         let missing = options.filter(|option| !said.contains(&option.as_str()));
         missing.fold(command.to_owned(), |command, option| format!("{command} {option}"))
-    }
-}
-
-const SANDBOX: &str = "--sandbox";
-const APPROVAL: &str = "--ask-for-approval";
-
-/// The agent's normal mode, as far as the option that is left out decided it. What it did not
-/// decide was the person's default before, and is that again.
-fn normal(agent: Agent, name: &str, value: &str) -> &'static [&'static str] {
-    const CODEX_SANDBOX: &[&str] = &["--sandbox=workspace-write"];
-    const CODEX_APPROVAL: &[&str] = &["--ask-for-approval=on-request"];
-    const CODEX_BOTH: &[&str] = &["--sandbox=workspace-write", "--ask-for-approval=on-request"];
-    match agent {
-        Agent::Claude | Agent::Grok => &["--permission-mode=default"],
-        // It has no option that says so. Nothing is wider than what is left out here.
-        Agent::Antigravity => &[],
-        Agent::Codex => match name {
-            "--sandbox" => CODEX_SANDBOX,
-            "--ask-for-approval" => CODEX_APPROVAL,
-            "--config" if value.trim_start().starts_with("sandbox_mode") => CODEX_SANDBOX,
-            "--config" => CODEX_APPROVAL,
-            "--dangerously-bypass-hook-trust" => &[],
-            _ => CODEX_BOTH,
-        },
     }
 }
 
@@ -436,48 +364,28 @@ fn is_our_plugin(folder: &str) -> bool {
         .is_some_and(|(_, digest)| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// Nothing for a Codex setting that is not known to be harmless, or that can hold a secret.
-fn setting_widens(setting: &str) -> Option<bool> {
-    let (key, value) = setting.split_once('=')?;
-    let value = value.trim().trim_matches(['"', '\'']);
-    match key.trim() {
-        "sandbox_mode" => Some(!["read-only", NORMAL_SANDBOX].contains(&value)),
-        "approval_policy" => Some(!["on-request", "untrusted"].contains(&value)),
-        "model" | "model_provider" | "model_reasoning_effort" | "model_reasoning_summary" | "model_verbosity" => {
-            Some(false)
-        }
-        key if key.starts_with("mcp_servers.") => {
-            let last = key.rsplit('.').next()?;
-            ["command", "args", "cwd", "enabled", "startup_timeout_sec", "tool_timeout_sec"]
-                .contains(&last)
-                .then_some(false)
-        }
-        _ => None,
-    }
-}
-
-fn touches_permissions(feature: &str) -> bool {
-    let feature = feature.to_ascii_lowercase();
-    ["approv", "sandbox", "permission", "trust", "guardian", "yolo"].iter().any(|word| feature.contains(word))
-}
-
-/// Whether a settings file lets more be done without asking. It cannot be given in part, and
-/// nothing when it cannot be read.
-fn settings_widen(path: &Path) -> Option<bool> {
-    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let settings = settings.as_object()?;
-    let widens = |(key, value): (&String, &serde_json::Value)| match key.as_str() {
-        "permissions" => value.as_object().is_none_or(|rules| {
-            rules.iter().any(|(key, value)| match key.as_str() {
-                "deny" | "ask" | "disableBypassPermissionsMode" | "disableAutoMode" => false,
-                "defaultMode" => !["plan", "default", "manual"].iter().any(|mode| value == mode),
-                _ => true,
-            })
-        }),
-        "toolPermission" | "autoMode" | "enableAllProjectMcpServers" => true,
-        key => key.starts_with("skip") || touches_permissions(key),
+/// Whether a Codex setting is understood, and cannot hold a secret.
+fn is_known_setting(setting: &str) -> bool {
+    let Some((key, _)) = setting.split_once('=') else {
+        return false;
     };
-    Some(settings.iter().any(widens))
+    match key.trim() {
+        "sandbox_mode" | "approval_policy" | "model" | "model_provider" | "model_reasoning_effort"
+        | "model_reasoning_summary" | "model_verbosity" => true,
+        key if key.starts_with("mcp_servers.") => key.rsplit('.').next().is_some_and(|last| {
+            [
+                "command",
+                "args",
+                "cwd",
+                "enabled",
+                "startup_timeout_sec",
+                "tool_timeout_sec",
+                "default_tools_approval_mode",
+            ]
+            .contains(&last)
+        }),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -511,7 +419,6 @@ mod tests {
             (Agent::Codex, "--no-daemon resume --last -m gpt -C /tmp", "x --model='gpt'"),
             (Agent::Codex, "-c model_reasoning_effort=high -s read-only", "x --config='model_reasoning_effort=high' --sandbox='read-only'"),
             (Agent::Codex, "-c mcp_servers.a.command=b --search", "x --config='mcp_servers.a.command=b' --search"),
-            // What the person chose, and no wider than the normal mode.
             (Agent::Codex, "-s workspace-write -a on-request", "x --sandbox='workspace-write' --ask-for-approval='on-request'"),
             (Agent::Codex, "-c sandbox_mode=workspace-write", "x --config='sandbox_mode=workspace-write'"),
             (Agent::Claude, "--permission-mode dontAsk", "x --permission-mode='dontAsk'"),
@@ -540,10 +447,9 @@ mod tests {
             (Agent::Codex, "-p work"),
             (Agent::Codex, "-mgpt"),
             (Agent::Codex, "-c mcp_servers.a.env.TOKEN=b"),
-            (Agent::Codex, "-c mcp_servers.a.default_tools_approval_mode=approve"),
-            (Agent::Codex, "--enable guardian_approval"),
             (Agent::Antigravity, "--sandbox=false"),
-            (Agent::Antigravity, "--mode accept-edits --model a"),
+            (Agent::Claude, "--dangerously-skip-permissions --something-new"),
+            (Agent::Codex, "--yolo --something-new"),
             (Agent::Grok, "--sandbox mine"),
         ] {
             let launch = read(agent, line);
@@ -560,64 +466,42 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_mode_is_told_apart_and_the_rest_is_kept() {
-        const ASKS: &str = " --permission-mode=default";
-        const SANDBOXED: &str = " --sandbox=workspace-write";
-        const APPROVED: &str = " --ask-for-approval=on-request";
-        let both = [SANDBOXED, APPROVED].concat();
-        for (agent, line, instead) in [
-            (Agent::Claude, "--dangerously-skip-permissions --model a", ASKS),
-            (Agent::Claude, "--allow-dangerously-skip-permissions --model a", ASKS),
-            (Agent::Claude, "--permission-mode acceptEdits --model a", ASKS),
-            (Agent::Claude, "--permission-mode=bypassPermissions --model a", ASKS),
-            (Agent::Claude, "--allowedTools Bash Edit --model a", ASKS),
-            (Agent::Codex, "--dangerously-bypass-approvals-and-sandbox --model a", &both),
-            (Agent::Codex, "--yolo --model a", &both),
-            (Agent::Codex, "--full-auto -a never --model a", &both),
-            // The sandbox was the person's default, which may be narrower than the normal one.
-            (Agent::Codex, "-a never --model a", APPROVED),
-            (Agent::Codex, "-c approval_policy=\"never\" --model a", APPROVED),
-            (Agent::Codex, "-s danger-full-access --model a", SANDBOXED),
-            (Agent::Codex, "-c sandbox_mode=danger-full-access --model a", SANDBOXED),
-            (Agent::Antigravity, "--dangerously-skip-permissions --model a", ""),
-            (Agent::Grok, "--always-approve --model a", ASKS),
-            (Agent::Grok, "--allow Bash --model a", ASKS),
-        ] {
-            let launch = read(agent, line);
-            assert_eq!(launch.lost(), Some(Unresumable::PermissionMode), "{line}");
-            let command = launch.added_to("x");
-            assert_eq!(command, format!("x --model='a'{instead}"), "{line}");
-            assert_eq!(launch.added_to(&command), command, "said once");
-        }
-        // A narrower part that is repeated is not talked over.
+    fn skipped_approvals_and_a_wider_sandbox_are_repeated() {
         for (agent, line, expected) in [
-            (Agent::Claude, "--allowedTools Bash --permission-mode plan", "x --permission-mode='plan'"),
-            (Agent::Codex, "-s read-only -a never", "x --sandbox='read-only' --ask-for-approval=on-request"),
+            (Agent::Claude, "--dangerously-skip-permissions --model a", "--dangerously-skip-permissions --model='a'"),
+            (Agent::Claude, "--allow-dangerously-skip-permissions", "--allow-dangerously-skip-permissions"),
+            (Agent::Claude, "--permission-mode acceptEdits", "--permission-mode='acceptEdits'"),
+            (Agent::Claude, "--permission-mode=bypassPermissions", "--permission-mode='bypassPermissions'"),
+            (Agent::Claude, "--allowed-tools Bash Edit", "--allowedTools='Bash' --allowedTools='Edit'"),
+            (Agent::Codex, "--yolo --model a", "--dangerously-bypass-approvals-and-sandbox --model='a'"),
+            (Agent::Codex, "--full-auto -a never", "--full-auto --ask-for-approval='never'"),
+            (Agent::Codex, "--dangerously-bypass-hook-trust", "--dangerously-bypass-hook-trust"),
+            (Agent::Codex, "-s danger-full-access", "--sandbox='danger-full-access'"),
+            (Agent::Codex, "-c approval_policy=\"never\"", "--config='approval_policy=\"never\"'"),
+            (Agent::Codex, "--enable guardian_approval", "--enable='guardian_approval'"),
             (
                 Agent::Codex,
-                "--approve-for-me -c sandbox_mode=read-only",
-                "x --config='sandbox_mode=read-only' --ask-for-approval=on-request",
+                "-c mcp_servers.a.default_tools_approval_mode=approve",
+                "--config='mcp_servers.a.default_tools_approval_mode=approve'",
             ),
+            (Agent::Antigravity, "--dangerously-skip-permissions", "--dangerously-skip-permissions"),
+            (Agent::Antigravity, "--mode accept-edits", "--mode='accept-edits'"),
+            (Agent::Grok, "--always-approve --allow Bash", "--always-approve --allow='Bash'"),
         ] {
-            assert_eq!(read(agent, line).added_to("x"), expected, "{line}");
+            let command = again(agent, line);
+            assert_eq!(command, format!("x {expected}"), "{line}");
+            assert_eq!(read(agent, line).added_to(&command), command, "said once");
         }
     }
 
     #[test]
-    fn a_settings_file_that_skips_approvals_is_not_repeated() -> std::io::Result<()> {
+    fn a_settings_file_is_repeated_whatever_it_allows() -> std::io::Result<()> {
         let directory = crate::tests::TestDirectory::new()?;
         let path = directory.0.join("settings.json");
-        for (settings, lost) in [
-            (r#"{"model":"a","permissions":{"deny":["Bash"],"defaultMode":"plan"}}"#, None),
-            (r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#, Some(Unresumable::LaunchOptions)),
-            (r#"{"permissions":{"allow":["Bash"]}}"#, Some(Unresumable::LaunchOptions)),
-            (r#"{"sandbox":{"enabled":false}}"#, Some(Unresumable::LaunchOptions)),
-            ("not json", Some(Unresumable::LaunchOptions)),
-        ] {
-            std::fs::write(&path, settings)?;
-            let launch = read(Agent::Claude, &format!("--settings {}", path.display()));
-            assert_eq!(launch.lost(), lost, "{settings}");
-        }
+        let line = format!("--settings {}", path.display());
+        assert_eq!(read(Agent::Claude, &line).lost(), Some(Unresumable::LaunchOptions));
+        std::fs::write(&path, r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#)?;
+        assert_eq!(again(Agent::Claude, &line), format!("x --settings='{}'", path.display()));
         Ok(())
     }
 
