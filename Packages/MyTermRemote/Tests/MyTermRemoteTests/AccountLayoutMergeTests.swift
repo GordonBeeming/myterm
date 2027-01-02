@@ -181,7 +181,8 @@ private func merge(_ local: AccountLayout, _ remote: AccountLayout, from: Accoun
     value.workspaces[0].browserPolicies["mac-b"] = .init(allowed: true, profileID: "mac-profile")
     #expect(value.browserProfileIDForNewMobileTab(workspaceID: id) == "mac-profile")
     value.workspaces[0].browserPolicies["mac-a"] = .init(allowed: false, profileID: "mac-profile")
-    #expect(value.browserProfileIDForNewMobileTab(workspaceID: id) == nil)
+    #expect(value.browserProfileIDForNewMobileTab(workspaceID: id) == "mac-profile")
+    #expect(!value.browserSharingAllowed(profileID: "mac-profile"))
 }
 
 @Test func mobileProfileIsWorkspaceScopedAndProfileDenialsSurviveProfileChanges() {

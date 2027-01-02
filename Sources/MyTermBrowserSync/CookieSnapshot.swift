@@ -81,6 +81,12 @@ struct CookieBaseline: Codable, Equatable {
         }
     }
 
+    mutating func rememberImport(id: String, snapshot: CookieSnapshot) throws {
+        guard let cookie = snapshot.cookies[id] else { throw SharingFailure.invalidSnapshot }
+        let fingerprint = try cookie.fingerprint()
+        applied[id] = Entry(fingerprint: fingerprint, expiry: cookie.expiresAt, remoteFingerprint: fingerprint)
+    }
+
     mutating func afterApplying(_ snapshot: CookieSnapshot, actual: Jar, ignored: Set<String>,
                                 revision: UInt64) throws {
         let previous = applied
@@ -131,7 +137,8 @@ struct CookieSnapshot: Codable, Equatable {
     func merging(local: Jar, baseline: CookieBaseline, revision: UInt64, now: Date) throws -> Self {
         guard revision >= baseline.revision, revision < UInt64.max else { throw SharingFailure.stale }
         var result = self
-        result.deletions = deletions.filter { revision - $0.value < 512 }
+        // Offline clients have no age limit. Only a subsequent acknowledged
+        // login may supersede a deletion, never an unrelated revision.
         for (id, cookie) in cookies where cookie.hasExpired(asOf: now) {
             result.cookies[id] = nil
         }

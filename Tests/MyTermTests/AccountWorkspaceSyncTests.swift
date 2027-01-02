@@ -311,6 +311,24 @@ final class AccountWorkspaceSyncTests: AccountWorkspaceSyncTestCase {
         XCTAssertEqual(after, before.filter { $0 != closed.id })
     }
 
+    func testDeniedSharingPreservesSeparateBrowserStores() async throws {
+        let profiles = [UUID(), UUID()]
+        let tabs = profiles.map { id in
+            var browser = tab(kind: .browser)
+            browser.url = "https://example.test"
+            browser.profileID = id.uuidString
+            return browser
+        }
+        var shared = workspace("Shared", tabs: tabs)
+        shared.browserPolicies["mac"] = .init(allowed: false, profileID: profiles[0].uuidString)
+        let layouts = FakeLayouts(AccountLayout(workspaces: [shared]))
+        let store = try makeStore()
+        let sync = makeSync(store, layouts)
+        await sync.sync()
+        let imported = try XCTUnwrap(store.workspaces.first { $0.title == "Shared" })
+        XCTAssertEqual(imported.allTabs.compactMap { $0.browserSession?.profile?.persistentStoreID }, profiles)
+    }
+
     func testATabClosedElsewhereClosesHereAndOneAddedElsewhereAttaches() async throws {
         let first = tab(), second = tab()
         let shared = workspace("Shared", tabs: [first, second])

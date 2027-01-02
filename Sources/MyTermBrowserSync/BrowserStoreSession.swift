@@ -11,6 +11,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
     let serverID: String
     let channel: any BrowserChannel
     let virtual: Bool
+    let originScope: UUID
     var users: [UUID: @MainActor () -> Bool] = [:]
     let baselineDirectory: URL?
     private var storage: BrowserBaselineStore?
@@ -24,7 +25,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
     private var waiting: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(owner: BrowserSignIns, store: WKHTTPCookieStore, profile: UUID,
-         serverID: String, channel: any BrowserChannel, virtual: Bool, baselineDirectory: URL? = nil) {
+         serverID: String, channel: any BrowserChannel, virtual: Bool, originScope: UUID? = nil, baselineDirectory: URL? = nil) {
         self.baselineDirectory = baselineDirectory
         self.owner = owner
         self.store = store
@@ -32,6 +33,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
         self.serverID = serverID
         self.channel = channel
         self.virtual = virtual
+        self.originScope = originScope ?? profile
         super.init()
         store.add(self)
         polling = Task { [weak self] in
@@ -122,7 +124,10 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
             try snapshot.validate(revision: revision)
             guard snapshot.seed == nil else { throw SharingFailure.changed }
             try check(epoch)
+            let local = try await read().0
+            try check(epoch)
             baseline = CookieBaseline()
+            try baseline.acknowledge(local, revision: revision)
             hydrated = false
             try storage.save(baseline)
             await refresh()
@@ -194,7 +199,7 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
         for raw in all {
             let cookie: Cookie
             do {
-                guard let canonical = try Cookie(raw).canonical(profile: profile, virtual: virtual) else { continue }
+                guard let canonical = try Cookie(raw).canonical(profile: originScope, virtual: virtual) else { continue }
                 cookie = canonical
             } catch RemoteBrowserCookieError.invalidCookie {
                 ignored.insert([raw.domain, raw.path, raw.name].joined(separator: "\u{1F}"))
@@ -264,33 +269,56 @@ final class BrowserStoreSession: NSObject, WKHTTPCookieStoreObserver {
             return
         }
         try check(epoch)
-        let writes = try snapshot.cookies.compactMap { id, cookie -> HTTPCookie? in
+        let writes = try snapshot.cookies.compactMap { id, cookie -> (String, HTTPCookie)? in
             guard !ignored.contains(id), local[id] != cookie else { return nil }
             // WebKit may shorten a long expiry. Reapplying it on every observer
             // callback can keep a store in a perpetual write loop.
             if let entry = baseline.applied[id], let current = local[id],
                try entry.fingerprint == current.fingerprint(),
                try entry.remoteFingerprint == cookie.fingerprint() { return nil }
-            do { return try cookie.localized(profile: profile, virtual: virtual).httpCookie() }
+            do { return (id, try cookie.localized(profile: originScope, virtual: virtual).httpCookie()) }
             catch RemoteBrowserCookieError.invalidCookie { return nil }
         }
+        // A redirect can change a later cookie while WebKit is applying an
+        // earlier one. Never overwrite a value that changed since the merge.
+        var current = latest
+        var observed = baseline
+        var skipped = ignored
         for (id, cookie) in raw where snapshot.cookies[id] == nil {
             try check(epoch)
+            guard current.0[id] == local[id], !current.2.contains(id) else {
+                dirty = true
+                continue
+            }
             await store.deleteCookie(cookie)
+            current = try await read()
         }
-        for cookie in writes {
+        for (id, cookie) in writes {
             try check(epoch)
+            guard !current.2.contains(id) else { skipped.insert(id); continue }
+            guard current.0[id] == local[id] else {
+                try observed.rememberImport(id: id, snapshot: snapshot)
+                dirty = true
+                continue
+            }
             await store.setCookie(cookie)
+            current = try await read()
+            try check(epoch)
+            if current.0[id] != nil && current.0[id] != local[id] {
+                try observed.rememberImport(id: id, snapshot: snapshot)
+            } else if current.0[id] != snapshot.cookies[id] {
+                skipped.insert(id)
+            }
         }
         let (actual, _, refused) = try await read()
         try check(epoch)
-        var acknowledged = baseline
-        try acknowledged.afterApplying(snapshot, actual: actual, ignored: ignored.union(refused), revision: revision)
+        var acknowledged = observed
+        try acknowledged.afterApplying(snapshot, actual: actual, ignored: skipped.union(refused), revision: revision)
         if acknowledged != baseline { try storage?.save(acknowledged) }
         baseline = acknowledged
         hydrated = true
         owner.recoveries[recoveryID] = nil
-        owner.problem = ignored.isEmpty && refused.isEmpty && actual.count == snapshot.cookies.count
+        owner.problem = skipped.isEmpty && refused.isEmpty && actual.count == snapshot.cookies.count
             ? nil : "Some website cookies couldn’t be shared. Other sign-ins are still syncing."
     }
 }

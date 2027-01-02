@@ -33,19 +33,11 @@ public struct AccountLayout: Codable, Equatable, Sendable {
     /// An unmarked mobile workspace with no published Mac policy remains pending.
     public func browserProfileIDForNewMobileTab(workspaceID: UUID) -> String? {
         guard let workspace = workspaces.first(where: { UUID(uuidString: $0.id) == workspaceID }) else { return nil }
-        let policies = workspace.browserPolicies.map { (endpoint: $0.key, policy: $0.value) }
-            .sorted { $0.endpoint < $1.endpoint }
-        guard !policies.contains(where: { !$0.policy.allowed }) else { return nil }
-        if let selected = policies.first {
-            let selectedProfile = Self.normalizedProfileID(selected.policy.profileID)
-            guard !workspaces.flatMap(\.browserPolicies.values).contains(where: {
-                Self.normalizedProfileID($0.profileID) == selectedProfile && !$0.allowed
-            }) else {
-                return nil
-            }
-            return selected.policy.profileID
+        // The sharing switch governs exchange, never the local website data store.
+        if let first = workspace.browserPolicies.min(by: { $0.key < $1.key }) {
+            return first.value.profileID
         }
-        return policies.isEmpty && workspace.mobileBrowserFallback ? workspace.id : nil
+        return workspace.mobileBrowserFallback ? workspace.id : nil
     }
 
     /// Whether an existing browser tab is allowed to participate in account sign-in sharing.

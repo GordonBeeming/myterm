@@ -117,12 +117,12 @@ public final class BrowserSignIns {
     }
 
     public func connect(store: WKWebsiteDataStore, profile: UUID, serverID: String,
-                        client: AccountServerClient, virtual: Bool,
+                        client: AccountServerClient, virtual: Bool, originScope: UUID? = nil,
                         allowed: @escaping @MainActor () -> Bool) async -> BrowserSignInLease? {
         guard active else { return nil }
         let id = ObjectIdentifier(store.httpCookieStore)
         let session = sessions[id] ?? BrowserStoreSession(owner: self, store: store.httpCookieStore,
-            profile: profile, serverID: serverID, channel: client, virtual: virtual)
+            profile: profile, serverID: serverID, channel: client, virtual: virtual, originScope: originScope)
         guard session.profile == profile, session.serverID == serverID else { return nil }
         sessions[id] = session
         let token = UUID()

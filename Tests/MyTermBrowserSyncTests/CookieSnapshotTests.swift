@@ -147,3 +147,33 @@ private func session(_ value: String, host: String = "example.test", expiry: Dat
     let other = CookieSnapshot(cookies: new)
     #expect(try other.merging(local: [:], baseline: baseline, revision: 6, now: now) == other)
 }
+
+@Test func staleFirstJoinNeverRevivesADeletionAfterUnrelatedRevisions() throws {
+    let stale = try session("old")
+    let remote = CookieSnapshot(deletions: [stale.sortKey: 2])
+    let next = try remote.merging(local: [stale.sortKey: stale], baseline: .init(), revision: 514, now: now)
+    #expect(next.cookies.isEmpty)
+    #expect(next.deletions == remote.deletions)
+}
+
+@Test func anEditDuringFirstImportSurvivesTheNextMerge() throws {
+    let initial = try session("first")
+    let login = try session("signed-in")
+    let remote = CookieSnapshot(cookies: [initial.sortKey: initial])
+    for actual in [[login.sortKey: login], Jar()] {
+        var baseline = CookieBaseline()
+        try baseline.rememberImport(id: initial.sortKey, snapshot: remote)
+        try baseline.afterApplying(remote, actual: actual, ignored: [], revision: 1)
+        let next = try remote.merging(local: actual, baseline: baseline, revision: 1, now: now)
+        #expect(next.cookies == actual)
+    }
+}
+
+@Test func adoptingSharedCopyDoesNotRepublishLocalOnlyCookies() throws {
+    let stale = try session("local")
+    let local = [stale.sortKey: stale]
+    var baseline = CookieBaseline()
+    try baseline.acknowledge(local, revision: 1)
+    let result = try CookieSnapshot().merging(local: local, baseline: baseline, revision: 1, now: now)
+    #expect(result.cookies.isEmpty)
+}

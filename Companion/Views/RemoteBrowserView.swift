@@ -496,9 +496,14 @@ struct RemoteBrowserView: View {
     /// Another web view wants the shared data store. Only one live view can use it, because the
     /// loopback proxy is configured on the store rather than the view.
     private func standDownFromStore() async {
+        generation = UUID()
+        let previous = proxyOwner
+        proxyOwner = nil
+        storeIdentifier = nil
         signInLease?.close()
         signInLease = nil
         native.stop()
+        if let previous { await scene.closeBrowserProxy(owner: previous) }
         native.error = "Another browser tab for this workspace took over the shared session. Reload to use it here."
     }
 
@@ -581,7 +586,8 @@ struct RemoteBrowserView: View {
                 hostID: route.hostID, profileStoreID: profileStoreID, workspaceID: route.workspaceID
             )
             storeIdentifier = identifier
-            let owner = storeOwner
+            let owner = UUID()
+            storeOwner = owner
             // Awaits any previous holder standing down, so two views never share the proxy setting.
             let store = await scene.browserProfileStores.acquire(
                 identifier: identifier, owner: owner, hostID: route.hostID
@@ -592,26 +598,28 @@ struct RemoteBrowserView: View {
                 return
             }
             let client = try scene.fileClient(route.serverID)
+            let originScope = profileStoreID ?? route.tabID
+            var pendingLease: BrowserSignInLease?
             if let account = scene.account, let signIns = account.browserSignIns,
                let channel = account.client(for: route.serverID) {
-                signInLease = await signIns.connect(
+                pendingLease = await signIns.connect(
                     store: store, profile: syncProfileID, serverID: route.serverID,
-                    client: channel, virtual: true,
+                    client: channel, virtual: true, originScope: originScope,
                     allowed: { [weak scene, weak account] in
-                        guard let scene, let account, scene.account === account else { return false }
+                        guard generation == token, let scene, let account, scene.account === account else { return false }
                         guard let layout = account.layout else { return false }
                         return layout.browserSharingAllowed(tabID: route.tabID, profile: syncProfileID,
                                                             serverID: route.serverID)
                     })
             }
             guard generation == token, !Task.isCancelled else {
-                signInLease?.close()
-                signInLease = nil
+                pendingLease?.close()
                 scene.browserProfileStores.release(identifier: identifier, owner: owner)
                 await scene.closeBrowserProxy(owner: token)
                 return
             }
-            try await native.start(endpoint, url: destination, scopeID: syncProfileID,
+            signInLease = pendingLease
+            try await native.start(endpoint, url: destination, scopeID: originScope,
                                    dataStore: store) { client.fileContents(path: $0, within: $1) }
         } catch is CancellationError { return }
         catch {

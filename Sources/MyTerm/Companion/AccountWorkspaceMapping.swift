@@ -431,7 +431,6 @@ struct AccountWorkspaceImport: Sendable {
                 var tabs = group.tabs.compactMap { value -> Tab? in
                     guard let id = UUID(uuidString: value.id), !placed.contains(id),
                           let made = tab(value, local: localTabs,
-                                         sharingAllowed: layout.browserSharingAllowed(tabID: id),
                                          adoptions: &adoptions, replaced: &replaced)
                     else { return nil }
                     placed.insert(id)
@@ -536,7 +535,7 @@ struct AccountWorkspaceImport: Sendable {
     }
 
     /// nil for a kind of tab this version does not know, or one it cannot make a pane for.
-    private func tab(_ account: AccountLayout.Tab, local: [UUID: Tab], sharingAllowed: Bool,
+    private func tab(_ account: AccountLayout.Tab, local: [UUID: Tab],
                      adoptions: inout [TerminalSessionID: UUID], replaced: inout [Tab]) -> Tab? {
         guard let id = UUID(uuidString: account.id) else { return nil }
         let serverID = account.serverID == localServerID ? nil : account.serverID
@@ -560,7 +559,7 @@ struct AccountWorkspaceImport: Sendable {
                 }
             case .browser(var session):
                 let original = session
-                if sharingAllowed, let profileID = account.profileID.flatMap(UUID.init(uuidString:)),
+                if let profileID = account.profileID.flatMap(UUID.init(uuidString:)),
                    session.profile?.persistentStoreID != profileID {
                     session.profile = BrowserDataProfile(scope: .workspace, persistentStoreID: profileID)
                 }
@@ -588,9 +587,9 @@ struct AccountWorkspaceImport: Sendable {
             content = .terminal(session)
         case .browser:
             guard let url = account.url.flatMap(URL.init(string:)) else { return nil }
-            let profile = sharingAllowed ? account.profileID.flatMap(UUID.init(uuidString:)).map {
+            let profile = account.profileID.flatMap(UUID.init(uuidString:)).map {
                 BrowserDataProfile(scope: .workspace, persistentStoreID: $0)
-            } : nil
+            }
             content = .browser(BrowserSession(url: url, profile: profile))
         case .conversation:
             guard let conversation = account.conversation else { return nil }
