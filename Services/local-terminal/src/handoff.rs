@@ -72,10 +72,12 @@ pub fn run_owner(
         let beside = if slot == 0 { Vec::new() } else { answering_owners(&first)? };
         refuse_beside_running_owner(path, &beside)?;
     }
-    let launchers = crate::restore::launcher_directory(&owner_path);
+    // After the places, so that it goes first on every way out, while their locks are still held.
+    let mut places = vec![own_place];
+    let launchers = Launchers(crate::restore::launcher_directory(&owner_path));
     let mut server = Server::new(shell)?
         .with_restore_store(restore_file)
-        .with_run_directory(launchers.clone());
+        .with_run_directory(launchers.0.clone());
     if let Some(legacy) = legacy_file.filter(|_| slot == 0) {
         server = server.with_legacy_restore_file(legacy);
     }
@@ -84,7 +86,6 @@ pub fn run_owner(
     server.persist_restore_state(true);
     let mut lease: Option<Lease> = None;
     let mut idle_since = None;
-    let mut places = vec![own_place];
     let mut next_try = Instant::now();
     let mut place_error: Option<String> = None;
     while !stopping() {
@@ -92,7 +93,6 @@ pub fn run_owner(
             if lease.is_none() && server.is_idle() {
                 let since = idle_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= grace {
-                    remove_launchers(&launchers);
                     return Ok(Exit::Finished);
                 }
             } else {
@@ -126,7 +126,7 @@ pub fn run_owner(
             // restarts, so it leaves a marker for that frontend to find.
             let paths = if places.len() > 1 { vec![&owner_path, &first] } else { vec![&owner_path] };
             if let Some(exit) =
-                restart_owner(&mut server, &paths, &places, idle_grace.is_some(), service)
+                restart_owner(&mut server, &paths, &places, &launchers, idle_grace.is_some(), service)
             {
                 return Ok(exit);
             }
@@ -192,18 +192,28 @@ pub fn run_owner(
             server.step_with_control(0, [None; 3])?;
         }
     }
-    remove_launchers(&launchers);
     Ok(Exit::Finished)
 }
 
-/// An owner that ends takes its shells with it, and the next one writes launchers of its own. Called
-/// while this owner still holds its place, so they can't be another's.
-fn remove_launchers(directory: &Path) {
-    match std::fs::remove_dir_all(directory) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            log_error!("Could not remove the resume launchers in {}: {error}", directory.display());
+/// The folder of the owner's resume launchers. An owner that ends takes its shells with it, and the
+/// next one writes launchers of its own, so they go with it however it ends. That happens while it
+/// still holds its place, so they can't be another's.
+struct Launchers(PathBuf);
+
+impl Launchers {
+    fn remove(&self) {
+        match std::fs::remove_dir_all(&self.0) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                log_error!("Could not remove the resume launchers in {}: {error}", self.0.display());
+            }
+            _ => {}
         }
-        _ => {}
+    }
+}
+
+impl Drop for Launchers {
+    fn drop(&mut self) {
+        self.remove();
     }
 }
 
@@ -327,6 +337,7 @@ fn restart_owner(
     // The names of the owner, the first place last if it has that too.
     owner: &[&PathBuf],
     places: &[Place],
+    launchers: &Launchers,
     leave_marker: bool,
     service: Option<&dyn ServiceRestarter>,
 ) -> Option<Exit> {
@@ -354,6 +365,8 @@ fn restart_owner(
         "Restarting the session owner: {} busy agents, {} shells stopped, {} killed, {} left running",
         report.busy_agents, report.stopped, report.forced, report.abandoned
     );
+    // A reload can end this process before it returns from here.
+    launchers.remove();
     // A frontend-spawned owner leaves the reload to its frontend.
     Some(if leave_marker {
         Exit::RestartRequested
@@ -1881,6 +1894,21 @@ mod restart_tests {
             .map_err(|_| io::Error::other("a server thread panicked"))?
     }
 
+    #[test]
+    fn the_launchers_go_when_the_owner_ends_with_an_error() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let folder = directory.0.join("run");
+        let owner = || -> io::Result<()> {
+            let _launchers = Launchers(folder.clone());
+            std::fs::create_dir(&folder)?;
+            std::fs::write(folder.join("launcher"), "")?;
+            Err(io::Error::other("a step failed"))
+        };
+        assert_eq!(owner().unwrap_err().to_string(), "a step failed");
+        assert!(!folder.exists());
+        Ok(())
+    }
+
     fn saved_pane(directory: &Path) -> bool {
         std::fs::read_dir(directory)
             .into_iter()
@@ -1921,6 +1949,7 @@ mod restart_tests {
             "the owner let go of its lock when it left"
         );
         assert!(saved_pane(&directory.0), "the pane is still saved for the next owner");
+        assert!(!crate::restore::launcher_directory(&owner_path).exists(), "the next owner writes its own launchers");
         Ok(())
     }
 
@@ -2004,6 +2033,7 @@ mod restart_tests {
         let (owner_path, _) = endpoint(&path)?;
         assert_eq!(restart::previous_owner(&owner_path), PreviousOwner::NotRestarting);
         assert!(saved_pane(&directory.0));
+        assert!(!crate::restore::launcher_directory(&owner_path).exists(), "the next owner writes its own launchers");
         Ok(())
     }
 

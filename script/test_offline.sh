@@ -68,21 +68,24 @@ join_lists() {
 }
 passed=
 finish() {
-    local status=$?
+    local status=$? left=
     trap - EXIT
     # Before this run stops counting, so that one ending at the same moment finds the list.
     cp "$logs/before.programs" "$ended/$$"
     rm -f "$runs/$$"
+    # Programs the tests copied into this run's own folder can only be its own.
+    script/check_leftovers.sh under "$scratch" || left=1
     if run_beside; then
         echo "Another run of this checkout is still going, so that one looks for programs left running."
     else
         join_lists
-        if ! script/check_leftovers.sh check "$logs/before"; then
-            echo "A test, here or in a run beside this one, didn't end what it started." >&2
-            echo "See \"What a test leaves behind\" in AGENTS.md." >&2
-            [ "$status" -ne 0 ] || status=1
-        fi
+        script/check_leftovers.sh check "$logs/before" || left=1
         rm -f "$ended"/*
+    fi
+    if [ -n "$left" ]; then
+        echo "A test, here or in a run beside this one, didn't end what it started." >&2
+        echo "See \"What a test leaves behind\" in AGENTS.md." >&2
+        [ "$status" -ne 0 ] || status=1
     fi
     rm -rf "$scratch"
     if [ -n "$passed" ] && [ "$status" -eq 0 ] && [ -z "${KEEP_LOGS:-}" ]; then rm -rf "$logs"; fi
@@ -199,7 +202,7 @@ write_rust_side() {
     export MYTERM_RUST_RELAY_TEST_EXECUTABLE TEST_ACCOUNT_SERVER="$MYTERM_RUST_RELAY_TEST_EXECUTABLE"
     # A server refuses to run without an Apple signing team. Signed as a copy, so cargo's own stays as built.
     source script/select_signing_identity.sh
-    local identity server="$logs/fixtures/myterm-server"
+    local identity server="$scratch/myterm-server"
     identity="$(myterm_select_signing_identity 0)"
     cp "$MYTERM_ENROLLMENT_RUST_BINARY" "$server"
     codesign --force --sign "$identity" --options runtime --identifier com.gordonbeeming.myterm.dev.local-terminal "$server"
