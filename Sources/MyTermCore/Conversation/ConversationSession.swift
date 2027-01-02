@@ -173,7 +173,8 @@ public final class ConversationSession {
         // A send still waiting for its reply has to find its transcript.
         for candidate in closed where timelines[candidate]?.isSending != true {
             // A long one is as quick to get again as to keep.
-            guard excess > 0 || (timelines[candidate]?.heldEvents ?? 0) > Self.heldEventLimit else { continue }
+            let isLong = (timelines[candidate]?.heldEvents ?? 0) > Self.heldEventLimit
+            guard excess > 0 || isLong && timelines[candidate]?.hasUnsettledSend != true else { continue }
             if let messages = timelines[candidate]?.local {
                 unlogged[candidate] = messages.isEmpty ? nil : messages
             }
@@ -635,7 +636,9 @@ public final class ConversationSession {
     private func catchUp(_ conversation: String, restarting: Bool) async {
         subscriptionProblems[conversation] = nil
         var stalls = 0
-        var wantsLatest = restarting || reached(conversation) == 0
+        // What became of a message whose reply was lost is somewhere in what was missed.
+        var wantsLatest = restarting
+            || reached(conversation) == 0 && !timeline(for: conversation).hasUnsettledSend
         var sendsLatest = true
         while !Task.isCancelled, opened.contains(conversation) {
             let after = reached(conversation)
@@ -658,7 +661,7 @@ public final class ConversationSession {
                 // An older server, or more to send beside the newest part than fits.
                 if latest != nil, page.context == nil { sendsLatest = false }
                 // After a long time away the newest part is nearer than all that was missed.
-                wantsLatest = sendsLatest && !isBeingRead(conversation)
+                wantsLatest = sendsLatest && !isBeingRead(conversation) && !timeline.hasUnsettledSend
                     && page.head - reached(conversation) > ConversationProtocol.latestEvents
                 // An empty page can still be followed by a push from beyond it, so ask again.
                 stalls = reached(conversation) > after ? 0 : stalls + 1

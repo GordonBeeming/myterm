@@ -210,22 +210,23 @@ final class ConversationEarlierPartsOfflineTests: XCTestCase {
     func testAMessageTheServerTookIsNotLeftInDoubtByALongBreak() async throws {
         let (session, transport) = try await open(3000)
         try await wait { isLive(session) }
-        await transport.dropReply(to: .send)
+        await transport.hold(.send)
         let sent = Task { try? await session.send("Took it?", to: "c") }
-        try await waitFor { await transport.requests(of: .send).count == 1 }
+        // Time for it to be on its way.
+        try await Task.sleep(for: .milliseconds(50))
         await transport.disconnect()
         _ = await sent.value
+        // Logged long after the break began, and followed by more than the newest part holds.
+        for _ in 0..<1000 { try await transport.append(.failure(.init(message: "boom"))) }
+        await transport.release()
+        try await waitFor { await transport.requests(of: .send).count == 1 }
         for _ in 0..<3000 { try await transport.append(.failure(.init(message: "boom"))) }
         await transport.reconnect()
-        try await wait { isLive(session) && session.timeline(for: "c").firstSequence > 3001 }
-        func copies() -> Int {
-            session.timeline(for: "c").entries.filter {
-                if case .userMessage(let message) = $0 { message.text == "Took it?" } else { false }
-            }.count
+        try await wait { isLive(session) }
+        let copies = session.timeline(for: "c").entries.compactMap { entry -> ConversationMessageEntry? in
+            if case .userMessage(let message) = entry, message.text == "Took it?" { message } else { nil }
         }
-        XCTAssertEqual(copies(), 0, "it is further up")
-        await loadAll(session)
-        XCTAssertEqual(copies(), 1)
+        XCTAssertEqual(copies.map(\.delivery), [.delivered])
     }
 
     private func waitFor(line: UInt = #line, _ condition: () async -> Bool) async throws {

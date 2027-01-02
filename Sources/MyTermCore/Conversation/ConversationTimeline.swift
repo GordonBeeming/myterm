@@ -236,6 +236,9 @@ public struct ConversationTimeline: Sendable {
         logged.contains { if case .answer(let answer) = $0 { answer.isStreaming } else { false } }
     }
 
+    /// Whether a message may have reached the log without this client knowing.
+    var hasUnsettledSend: Bool { local.contains { $0.entry.delivery != .undelivered } }
+
     var isSending: Bool { local.contains { $0.entry.delivery == .sending } }
 
     /// Messages still waiting come after everything the agent has done, whenever they were written.
