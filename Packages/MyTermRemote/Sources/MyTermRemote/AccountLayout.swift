@@ -29,6 +29,79 @@ public struct AccountLayout: Codable, Equatable, Sendable {
     /// A layout from a newer version can be shown but never written back.
     public var isReadOnly: Bool { version != Self.currentVersion }
 
+    /// Profile used for a newly-created Companion browser tab. Existing tabs keep their stored ID.
+    /// An unmarked mobile workspace with no published Mac policy remains pending.
+    public func browserProfileIDForNewMobileTab(workspaceID: UUID) -> String? {
+        guard let workspace = workspaces.first(where: { UUID(uuidString: $0.id) == workspaceID }) else { return nil }
+        let policies = workspace.browserPolicies.map { (endpoint: $0.key, policy: $0.value) }
+            .sorted { $0.endpoint < $1.endpoint }
+        guard !policies.contains(where: { !$0.policy.allowed }) else { return nil }
+        if let selected = policies.first {
+            let selectedProfile = Self.normalizedProfileID(selected.policy.profileID)
+            guard !workspaces.flatMap(\.browserPolicies.values).contains(where: {
+                Self.normalizedProfileID($0.profileID) == selectedProfile && !$0.allowed
+            }) else {
+                return nil
+            }
+            return selected.policy.profileID
+        }
+        return policies.isEmpty && workspace.mobileBrowserFallback ? workspace.id : nil
+    }
+
+    /// Whether an existing browser tab is allowed to participate in account sign-in sharing.
+    /// A denial from any endpoint using the same profile wins across every workspace.
+    public func browserSharingAllowed(tabID: UUID, profile: UUID? = nil, serverID: String? = nil) -> Bool {
+        guard let workspace = workspaces.first(where: { workspace in
+            workspace.groups.contains { $0.tabs.contains { UUID(uuidString: $0.id) == tabID && $0.kind == .browser } }
+        }), let tab = workspace.groups.lazy.flatMap(\.tabs).first(where: { UUID(uuidString: $0.id) == tabID }),
+              let profileID = tab.profileID ?? (workspace.mobileBrowserFallback ? workspace.id : nil),
+              !workspace.browserPolicies.values.contains(where: { !$0.allowed }) else { return false }
+        guard profile == nil || Self.normalizedProfileID(profileID) == profile?.uuidString.lowercased(),
+              serverID == nil || tab.serverID == serverID,
+              !workspace.browserPolicies.isEmpty || workspace.mobileBrowserFallback else { return false }
+        return browserSharingAllowed(profileID: profileID)
+    }
+
+    public func browserSharingPending(tabID: UUID) -> Bool {
+        guard let workspace = workspaces.first(where: { item in
+            item.groups.contains { $0.tabs.contains { UUID(uuidString: $0.id) == tabID && $0.kind == .browser } }
+        }) else { return false }
+        return workspace.browserPolicies.isEmpty && !workspace.mobileBrowserFallback
+    }
+
+    /// Logical sharing profile for an existing Companion tab, including an explicitly consented
+    /// workspace that still uses its original local WebKit store.
+    public func browserProfileIDForMobileTab(tabID: UUID) -> UUID? {
+        guard let workspace = workspaces.first(where: { item in
+            item.groups.contains { $0.tabs.contains { UUID(uuidString: $0.id) == tabID && $0.kind == .browser } }
+        }), let tab = workspace.groups.lazy.flatMap(\.tabs).first(where: { UUID(uuidString: $0.id) == tabID }) else {
+            return nil
+        }
+        return tab.profileID.flatMap(UUID.init(uuidString:))
+            ?? (workspace.mobileBrowserFallback ? UUID(uuidString: workspace.id) : nil)
+    }
+
+    /// Checks a concrete WebKit profile against every published denial. A workspace allow also
+    /// covers existing tabs whose profile predates a settings change.
+    public func browserSharingAllowed(profileID: String) -> Bool {
+        let normalized = Self.normalizedProfileID(profileID)
+        if workspaces.flatMap(\.browserPolicies.values).contains(where: {
+            !$0.allowed && Self.normalizedProfileID($0.profileID) == normalized
+        }) { return false }
+        // Existing tabs retain their profile when the workspace changes its default.
+        // A workspace opt-out applies to those older profiles as well.
+        for workspace in workspaces where workspace.browserPolicies.values.contains(where: { !$0.allowed }) {
+            if workspace.groups.lazy.flatMap(\.tabs).contains(where: {
+                $0.kind == .browser && $0.profileID.map(Self.normalizedProfileID) == normalized
+            }) { return false }
+        }
+        return true
+    }
+
+    private static func normalizedProfileID(_ value: String) -> String {
+        UUID(uuidString: value)?.uuidString.lowercased() ?? value.lowercased()
+    }
+
     public init(version: Int = AccountLayout.currentVersion, servers: [Server] = [], folders: [Folder] = [],
                 workspaces: [Workspace] = [], snippets: [Snippet] = [], lineage: String? = nil,
                 unknownFields: AccountLayoutUnknownFields = .init()) {
@@ -154,10 +227,15 @@ public struct AccountLayout: Codable, Equatable, Sendable {
         /// How the groups are arranged; its leaves name entries in `groups`.
         public var layout: Node
         public var groups: [Group]
+        /// Per-Mac browser sharing decisions. Missing entries mean policy is still pending.
+        public var browserPolicies: [String: BrowserPolicy]
+        /// Set only when Companion explicitly creates a mobile-only workspace consent fallback.
+        public var mobileBrowserFallback: Bool
         public var unknownFields: AccountLayoutUnknownFields
 
         public init(id: String, title: String, emoji: String? = nil, color: String? = nil, folderID: String? = nil,
                     isPinned: Bool = false, order: Double = 0, layout: Node, groups: [Group],
+                    browserPolicies: [String: BrowserPolicy] = [:], mobileBrowserFallback: Bool = false,
                     unknownFields: AccountLayoutUnknownFields = .init()) {
             self.id = id
             self.title = title
@@ -168,11 +246,13 @@ public struct AccountLayout: Codable, Equatable, Sendable {
             self.order = order
             self.layout = layout
             self.groups = groups
+            self.browserPolicies = browserPolicies
+            self.mobileBrowserFallback = mobileBrowserFallback
             self.unknownFields = unknownFields
         }
 
         private enum Keys: String, CodingKey, CaseIterable {
-            case id, title, emoji, color, folderID, isPinned, order, layout, groups
+            case id, title, emoji, color, folderID, isPinned, order, layout, groups, browserPolicies, mobileBrowserFallback
         }
 
         public init(from decoder: any Decoder) throws {
@@ -186,6 +266,8 @@ public struct AccountLayout: Codable, Equatable, Sendable {
             order = try values.decodeIfPresent(Double.self, forKey: .order) ?? 0
             layout = try values.decode(Node.self, forKey: .layout)
             groups = try values.decode([Group].self, forKey: .groups)
+            browserPolicies = try values.decodeIfPresent([String: BrowserPolicy].self, forKey: .browserPolicies) ?? [:]
+            mobileBrowserFallback = try values.decodeIfPresent(Bool.self, forKey: .mobileBrowserFallback) ?? false
             unknownFields = try .init(decoder, excluding: Keys.self)
         }
 
@@ -201,6 +283,20 @@ public struct AccountLayout: Codable, Equatable, Sendable {
             try values.encode(order, forKey: .order)
             try values.encode(layout, forKey: .layout)
             try values.encode(groups, forKey: .groups)
+            if !browserPolicies.isEmpty { try values.encode(browserPolicies, forKey: .browserPolicies) }
+            if mobileBrowserFallback { try values.encode(true, forKey: .mobileBrowserFallback) }
+        }
+    }
+
+    /// An explicit browser policy published by one Mac endpoint. Profile IDs are logical,
+    /// account-stable UUID strings and are selected when new mobile tabs are created.
+    public struct BrowserPolicy: Codable, Equatable, Hashable, Sendable {
+        public var allowed: Bool
+        public var profileID: String
+
+        public init(allowed: Bool, profileID: String) {
+            self.allowed = allowed
+            self.profileID = profileID
         }
     }
 

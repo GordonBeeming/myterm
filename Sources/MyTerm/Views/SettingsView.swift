@@ -3,6 +3,7 @@ import CoreText
 import Foundation
 import MyTermCore
 import MyTermPlatform
+import MyTermBrowserSync
 import MyTermUI
 import SwiftUI
 
@@ -21,6 +22,7 @@ struct SettingsView: View {
     @State private var antigravityHooks = AgentHooksController(target: .antigravity)
     @State private var grokHooks = AgentHooksController(target: .grok)
     @State private var installedBrowsers = ExternalBrowserCatalog.installedBrowsers()
+    @State private var confirmsObsoleteBrowserDenials = false
     @AppStorage(SessionInboxSection.settingKey) private var groupsInboxByStatus = false
     @AppStorage(ProgramStatusReport.settingKey) private var readsProgramStatus = false
     @AppStorage(SessionInboxSection.sidebarSettingKey) private var showsInboxInSidebar = false
@@ -1209,6 +1211,16 @@ struct SettingsView: View {
                 ScopedSettingRow(
                     model: model,
                     scope: scope,
+                    title: "Share browser sign-ins with companion devices",
+                    caption: "When off, this Mac does not share cookies for browser profiles used by Companion.",
+                    global: \TerminalPreferences.sharesBrowserSignInsWithCompanion,
+                    override: \TerminalPreferencesOverrides.sharesBrowserSignInsWithCompanion
+                ) { value in
+                    Toggle("Share sign-ins", isOn: value).labelsHidden()
+                }
+                ScopedSettingRow(
+                    model: model,
+                    scope: scope,
                     title: "Browser data",
                     caption: "New tabs use this scope for sign-ins and cookies. Existing tabs keep their current settings.",
                     global: \TerminalPreferences.browserDataScope,
@@ -1221,6 +1233,38 @@ struct SettingsView: View {
                     }
                     .labelsHidden()
                     .frame(width: 220)
+                }
+                if let signIns = model.browserSignIns {
+                    ForEach(model.remotePanes.servers, id: \.id) { server in
+                        if let serverClient = try? model.remotePanes.server(server.id),
+                           let client = serverClient.client {
+                            LabeledContent(server.name) {
+                                BrowserSignInSettings(signIns: signIns, serverID: server.id,
+                                                      serverName: server.name, client: client)
+                            }
+                        }
+                    }
+                }
+                if model.serverAccount?.isReady == true, !model.companionHost.isJoinedMac {
+                    Button("Clear denials from removed devices…") {
+                        Task {
+                            await model.serverAccount?.refreshDevices()
+                            if model.serverAccount?.devicesError == nil { confirmsObsoleteBrowserDenials = true }
+                        }
+                    }
+                    .help("Use the current server device list to remove denials owned by devices that were removed.")
+                    .confirmationDialog("Clear denials from removed devices?", isPresented: $confirmsObsoleteBrowserDenials) {
+                        Button("Clear obsolete denials") {
+                            guard !model.companionHost.isJoinedMac, let sync = model.accountWorkspaces, let devices = model.serverAccount?.devices, !devices.isEmpty else { return }
+                            Task {
+                                do { _ = try await sync.clearObsoleteBrowserDenials(knownEndpointIDs: Set(devices.map(\.id))) }
+                                catch { model.errorDescription = "Couldn’t clear obsolete browser denials: \(error.localizedDescription)" }
+                            }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Only denials from devices absent from this server's current approved-device list will be removed. Active devices keep their own policy.")
+                    }
                 }
             }
 

@@ -55,6 +55,8 @@ final class AccountWorkspaceSync {
     private let layouts: any AccountWorkspaceLayouts
     private let account: String
     private let server: AccountServerIdentity
+    private let clientEndpointID: String?
+    private let browserPolicy: (@MainActor (Workspace) -> AccountLayout.BrowserPolicy)?
     private let stateFile: URL
     private let sessionID: @MainActor (TerminalSessionID) -> UUID?
     private let apply: @MainActor (AccountWorkspaceImport.Result) throws -> Void
@@ -79,7 +81,8 @@ final class AccountWorkspaceSync {
     private var debounce: Task<Void, Never>?
 
     init(store: WorkspaceStore, layouts: any AccountWorkspaceLayouts, account: String,
-         server: AccountServerIdentity, stateFile: URL,
+         server: AccountServerIdentity, clientEndpointID: String? = nil,
+         browserPolicy: (@MainActor (Workspace) -> AccountLayout.BrowserPolicy)? = nil, stateFile: URL,
          sessionID: @escaping @MainActor (TerminalSessionID) -> UUID?,
          apply: @escaping @MainActor (AccountWorkspaceImport.Result) throws -> Void,
          snippets: DesktopTerminalSnippetStore, removals: AccountDeletionLog,
@@ -89,6 +92,8 @@ final class AccountWorkspaceSync {
         self.layouts = layouts
         self.account = account
         self.server = server
+        self.clientEndpointID = clientEndpointID
+        self.browserPolicy = browserPolicy
         self.stateFile = stateFile
         self.sessionID = sessionID
         self.apply = apply
@@ -171,6 +176,28 @@ final class AccountWorkspaceSync {
         debounce = nil
     }
 
+    /// Removes denials only when the user has confirmed the authoritative device list. Active
+    /// device policies remain owned by their endpoint and are never cleared here.
+    func clearObsoleteBrowserDenials(knownEndpointIDs: Set<String>) async throws -> Int {
+        try await layouts.refresh()
+        guard let current = await layouts.currentLayout() else { return 0 }
+        let obsolete = Set(current.workspaces.flatMap { workspace in
+            workspace.browserPolicies.compactMap { endpoint, policy in
+                !policy.allowed && endpoint != clientEndpointID && !knownEndpointIDs.contains(endpoint) ? endpoint : nil
+            }
+        })
+        guard !obsolete.isEmpty else { return 0 }
+        try await layouts.edit { layout in
+            for index in layout.workspaces.indices {
+                for endpoint in obsolete where layout.workspaces[index].browserPolicies[endpoint]?.allowed == false {
+                    layout.workspaces[index].browserPolicies.removeValue(forKey: endpoint)
+                }
+            }
+        }
+        await sync()
+        return obsolete.count
+    }
+
     /// Sends a change soon after it is made, once a burst of them has settled.
     func storeChanged(delay: Duration = .seconds(1)) {
         debounce?.cancel()
@@ -220,6 +247,7 @@ final class AccountWorkspaceSync {
 
         try await push(against: layout)
         guard let latest = await layouts.currentLayout(), !stopped else { return }
+        onLayout?(latest)
         // Changed while that was under way: send it before taking the account's copy.
         guard store.snapshot == baseline, snippets.snippets == baselineSnippets else {
             again = true
@@ -307,9 +335,21 @@ final class AccountWorkspaceSync {
 
         var expected = layout
         edit.apply(to: &expected)
+        publishBrowserPolicies(in: &expected, workspaces: current.workspaces)
         if expected != layout {
             let prepared = edit
-            try await layouts.edit { prepared.apply(to: &$0) }
+            let policies = Dictionary(current.workspaces.compactMap { workspace in
+                browserPolicy.map { (workspace.id.rawValue.uuidString.lowercased(), $0(workspace)) }
+            }, uniquingKeysWith: { _, latest in latest })
+            let endpointID = clientEndpointID
+            try await layouts.edit { layout in
+                prepared.apply(to: &layout)
+                for index in layout.workspaces.indices {
+                    guard let endpointID,
+                          let policy = policies[layout.workspaces[index].id.lowercased()] else { continue }
+                    layout.workspaces[index].browserPolicies[endpointID] = policy
+                }
+            }
             await announceSent()
         }
         removals.sent(pending)
@@ -321,6 +361,16 @@ final class AccountWorkspaceSync {
         // Before anything else can fail: the account holds these now, so removing one from here on
         // has to be remembered even if this first pass never finishes.
         try save()
+    }
+
+    private func publishBrowserPolicies(in layout: inout AccountLayout, workspaces: [Workspace]) {
+        guard let clientEndpointID, let browserPolicy else { return }
+        let policies = Dictionary(workspaces.map { ($0.id.rawValue.uuidString.lowercased(), browserPolicy($0)) },
+                                  uniquingKeysWith: { _, latest in latest })
+        for index in layout.workspaces.indices {
+            guard let policy = policies[layout.workspaces[index].id.lowercased()] else { continue }
+            layout.workspaces[index].browserPolicies[clientEndpointID] = policy
+        }
     }
 
     private func announceSent() async {

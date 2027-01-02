@@ -94,6 +94,20 @@ final class SceneModel {
                             groupID: groupID.rawValue, tabID: tab.id.rawValue, title: tab.title, url: tab.browserURL)
     }
 
+    func browserSharingAllowed(_ route: BrowserRoute) -> Bool {
+        guard let layout = account?.layout,
+              let profile = layout.browserProfileIDForMobileTab(tabID: route.tabID) else { return false }
+        return layout.browserSharingAllowed(tabID: route.tabID, profile: profile, serverID: route.serverID)
+    }
+
+    func browserSyncProfileID(_ route: BrowserRoute) -> UUID? {
+        account?.layout?.browserProfileIDForMobileTab(tabID: route.tabID)
+    }
+
+    func browserSharingPending(_ route: BrowserRoute) -> Bool {
+        account?.layout?.browserSharingPending(tabID: route.tabID) ?? false
+    }
+
     func conversationRoute(for tab: RemoteTabProjection) -> ConversationRoute? {
         guard tab.kind == .conversation else { return nil }
         return account?.conversationRoute(tabID: tab.id.rawValue)

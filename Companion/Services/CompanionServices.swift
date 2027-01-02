@@ -382,7 +382,8 @@ final class CompanionServices {
         let model = AccountModel(accountID: record.account.accountID,
                                  relayOrigin: record.account.relay.canonicalOrigin, approvingServer: approving,
                                  live: AccountModel.Live(store: store, connection: connection,
-                                                         endpointKey: endpointKey, keys: keys),
+                                                         endpointKey: endpointKey, keys: keys,
+                                                         anchor: record.binding.anchor, relay: record.account.relay),
                                  pendingStopsFile: try pendingStopsFile(for: record.account.accountID))
         reference.model = model
         account = model
@@ -474,12 +475,14 @@ final class CompanionServices {
     func signOut() async {
         guard let current = account else { return }
         account = nil
+        current.browserSignIns?.signOut()
         await current.close()
         await forget(current)
         await DiagnosticsLog.shared.record(category: "account", "signed out")
     }
 
     private func forget(_ gone: AccountModel) async {
+        gone.browserSignIns?.signOut()
         for server in gone.servers {
             TerminalDraftStore.shared.forget(gone.connectionID(forServer: server.id))
         }

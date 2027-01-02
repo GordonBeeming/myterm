@@ -44,8 +44,10 @@ extension SceneModel {
             }
         case .browser:
             try await account.edit { layout in
+                let profileID = layout.browserProfileIDForNewMobileTab(workspaceID: workspaceID.rawValue)
                 try place(&layout, AccountLayout.Tab(id: tabID.uuidString, title: url?.host ?? "Browser",
-                                                     kind: .browser, serverID: serverID, url: url?.absoluteString))
+                                                     kind: .browser, serverID: serverID, url: url?.absoluteString,
+                                                     profileID: profileID))
             }
         case .conversation:
             // With no folder known yet, the conversation pane asks for one.

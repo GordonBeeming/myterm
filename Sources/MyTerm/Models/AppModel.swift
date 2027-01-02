@@ -4,6 +4,7 @@ import Foundation
 import MyTermCore
 import MyTermPlatform
 import MyTermRemote
+import MyTermBrowserSync
 import MyTermUI
 import Observation
 import OSLog
@@ -330,6 +331,10 @@ final class AppModel {
     var serverAccount: ServerAccountController?
     /// Keeps the workspaces here and the account's copy the same, once this Mac has joined.
     @ObservationIgnored var accountWorkspaces: AccountWorkspaceSync?
+    @ObservationIgnored var browserSignIns: BrowserSignIns?
+    @ObservationIgnored var accountBrowserLayout: AccountLayout?
+    @ObservationIgnored var browserSignInLeases: [BrowserSessionID: BrowserSignInLease] = [:]
+    @ObservationIgnored var browserControllerProfiles: [BrowserSessionID: UUID] = [:]
     /// The panes showing sessions of the account's other servers.
     let remotePanes = RemotePanes()
     @ObservationIgnored let remoteBrowsers = RemoteBrowserSessions()
@@ -3328,9 +3333,19 @@ final class AppModel {
         } else {
             controller = browserSessionFactory.makeSession(profile: profile)
         }
+        if let serverID = tab(workspaceID: workspaceID, tabID: tabID)?.serverID ?? remotePanes.localServerID,
+           browserSignIns != nil {
+            controller.beforeFirstLoad = { [weak self, weak controller] in
+                guard let self, let controller else { return }
+                await self.connectBrowserSignIns(controller: controller, browserID: browser.id,
+                                                 profile: profile.persistentStoreID, serverID: serverID,
+                                                 tabID: tabID.rawValue)
+            }
+        }
         controller.allowsLocalFileJavaScript = settings.allowsLocalFileJavaScript
         controller.onCloseRequest = { [weak self, weak controller] in
             guard let controller else { return }
+            self?.browserSignInLeases.removeValue(forKey: browser.id)?.close()
             self?.requestBrowserClose(
                 workspaceID: workspaceID,
                 tabGroupID: tabGroupID,
@@ -3352,6 +3367,62 @@ final class AppModel {
         }
         try controller.load(url: browser.url)
         browserControllers[browser.id] = controller
+        browserControllerProfiles[browser.id] = profile.persistentStoreID
+    }
+
+    private func connectBrowserSignIns(controller: BrowserSessionController, browserID: BrowserSessionID,
+                                       profile: UUID, serverID: String, tabID: UUID) async {
+        guard browserSignInLeases[browserID] == nil,
+              browserControllerProfiles[browserID] == profile,
+              let signIns = browserSignIns, let client = try? remoteClient(serverID) else { return }
+        let lease = await signIns.connect(
+            store: controller.webView.configuration.websiteDataStore,
+            profile: profile, serverID: serverID, client: client,
+            virtual: serverID != remotePanes.localServerID,
+            allowed: { [weak self, weak signIns] in
+                guard let self, self.browserSignIns === signIns else { return false }
+                guard let layout = self.accountBrowserLayout else { return false }
+                guard layout.browserSharingAllowed(tabID: tabID, profile: profile, serverID: serverID) else {
+                    return false
+                }
+                for workspace in self.store.snapshot.workspaces {
+                    guard let settings = try? self.store.resolvedSettings(for: workspace.id) else { return false }
+                    if !settings.sharesBrowserSignInsWithCompanion,
+                       workspace.allTabs.contains(where: { $0.browserSession?.profile?.persistentStoreID == profile }) {
+                        return false
+                    }
+                }
+                return true
+            })
+        if let lease, browserSignIns === signIns, browserControllers[browserID] === controller {
+            browserSignInLeases[browserID] = lease
+        } else {
+            lease?.close()
+        }
+    }
+
+    /// Registers existing stores after account setup so a browser opened beforehand can join once
+    /// verification completes, without making the person close and reopen its tab.
+    func attachBrowserSignInsToOpenBrowsers() {
+        guard browserSignIns != nil, let localServerID = remotePanes.localServerID else { return }
+        for workspace in store.snapshot.workspaces {
+            for tab in workspace.allTabs {
+                guard let browser = tab.browserSession, let controller = browserControllers[browser.id],
+                      let profile = browser.profile else { continue }
+                if browserControllerProfiles[browser.id] != profile.persistentStoreID {
+                    browserSignInLeases.removeValue(forKey: browser.id)?.close()
+                    controller.reportProfileChange()
+                    continue
+                }
+                let serverID = tab.serverID ?? localServerID
+                Task { [weak self, weak controller] in
+                    guard let self, let controller else { return }
+                    await self.connectBrowserSignIns(controller: controller, browserID: browser.id,
+                                                     profile: profile.persistentStoreID, serverID: serverID,
+                                                     tabID: tab.id.rawValue)
+                }
+            }
+        }
     }
 
     /// Answers whether a tab was opened, so a caller that cancelled a navigation to ask knows to let
@@ -3422,7 +3493,9 @@ final class AppModel {
                 tabGroupID: tabGroupID,
                 tabID: tabID
             )
+            browserSignInLeases.removeValue(forKey: browser.id)?.close()
             browserControllers.removeValue(forKey: browser.id)?.webView.stopLoading()
+            browserControllerProfiles.removeValue(forKey: browser.id)
             handle(lifecycle)
         }
     }
@@ -3787,7 +3860,9 @@ final class AppModel {
             releaseConversationPane(conversation.paneID)
         }
         if let browser = tab.browserSession {
+            browserSignInLeases.removeValue(forKey: browser.id)?.close()
             browserControllers.removeValue(forKey: browser.id)?.webView.stopLoading()
+            browserControllerProfiles.removeValue(forKey: browser.id)
         }
         if let sessionID = tab.terminalSession?.id {
             removeTerminalRuntime(sessionID, reason: reason)
@@ -3902,7 +3977,9 @@ final class AppModel {
             releaseConversationPane(conversation.paneID)
         }
         if let browser = tab.browserSession {
+            browserSignInLeases.removeValue(forKey: browser.id)?.close()
             browserControllers.removeValue(forKey: browser.id)?.webView.stopLoading()
+            browserControllerProfiles.removeValue(forKey: browser.id)
         }
         if let sessionID = tab.terminalSession?.id {
             terminalSnapshotTasks.removeValue(forKey: sessionID)?.cancel()

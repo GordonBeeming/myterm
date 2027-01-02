@@ -18,6 +18,8 @@ enum AccountWire {
         static let readFile: UInt8 = 57
         static let putImage: UInt8 = 58
         static let tunnelCredit: UInt8 = 59
+        static let browserMailboxRead: UInt8 = 61
+        static let browserMailboxWrite: UInt8 = 62
     }
 
     /// What a server says to one connection more than it allows. Nothing sent on it is handled.
@@ -39,6 +41,8 @@ enum AccountWire {
         static let file: UInt8 = 0xa6
         static let image: UInt8 = 0xa7
         static let tunnelCredit: UInt8 = 0xa8
+        static let browserMailboxRead: UInt8 = 0xa9
+        static let browserMailboxWrite: UInt8 = 0xaa
     }
 
     struct Failure: Decodable { let error: String? }

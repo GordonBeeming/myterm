@@ -4,6 +4,7 @@
 extern crate myterm_server;
 
 mod account_route;
+mod browser_mailbox;
 mod authentication;
 mod checkpoint_stream;
 #[cfg(target_os = "macos")]

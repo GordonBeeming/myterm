@@ -73,7 +73,8 @@ extension AccountLayout {
         }
         workspaces.append(Workspace(id: id, title: title, folderID: folder,
                                     order: (workspaces.map(\.order).max() ?? 0) + 1,
-                                    layout: .group(groupID), groups: [Group(id: groupID, tabs: [])]))
+                                    layout: .group(groupID), groups: [Group(id: groupID, tabs: [])],
+                                    mobileBrowserFallback: true))
     }
 
     mutating func updateWorkspace(_ id: UUID, _ change: (inout Workspace) -> Void) throws {

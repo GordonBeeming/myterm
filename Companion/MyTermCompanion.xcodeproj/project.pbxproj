@@ -83,6 +83,7 @@
 		BBAF335FD86A2FCA81CB1297 /* ConversationAttachmentOfflineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 992A31DCB53CD86C2B287ACA /* ConversationAttachmentOfflineTests.swift */; };
 		BD8675D98DF5B6590EB340F3 /* AccountUITestFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B7446F0FA217B74B851FC37 /* AccountUITestFixture.swift */; };
 		C02C1C6A561DA12CF3651A52 /* MyTermCore in Frameworks */ = {isa = PBXBuildFile; productRef = DB541F4E37BA4B0764BADCD6 /* MyTermCore */; };
+		9C19740B8F2846F58C9AE80D /* MyTermBrowserSync in Frameworks */ = {isa = PBXBuildFile; productRef = 19E2EE4609F75DBF326534C9 /* MyTermBrowserSync */; };
 		C52F7434453EBE23359CFDF1 /* BrowserFileTabOfflineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D2351F75F183AEA6A186410 /* BrowserFileTabOfflineTests.swift */; };
 		C72F3D51EFED0531FB59EBEF /* CompanionPaneSwitcherTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0110415F07C2ACAC5016B7D2 /* CompanionPaneSwitcherTests.swift */; };
 		C786C924DF50E676D7EDAAFD /* NewBlock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49DC08DDFC3B126CF38DC1FE /* NewBlock.swift */; };
@@ -258,6 +259,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C02C1C6A561DA12CF3651A52 /* MyTermCore in Frameworks */,
+				9C19740B8F2846F58C9AE80D /* MyTermBrowserSync in Frameworks */,
 				29E51B24BD60A38234E2A73E /* MyTermUI in Frameworks */,
 				75D613545B3FC0EC994D616B /* MyTermRemote in Frameworks */,
 				2FCFE53F942720E2EAC27C17 /* SwiftTerm in Frameworks */,
@@ -535,6 +537,7 @@
 			name = MyTermCompanion;
 			packageProductDependencies = (
 				DB541F4E37BA4B0764BADCD6 /* MyTermCore */,
+				19E2EE4609F75DBF326534C9 /* MyTermBrowserSync */,
 				27A05402F6E5D34287BCCC4C /* MyTermUI */,
 				A12C7E6D850FFBB09585EAF2 /* MyTermRemote */,
 				01505EAD249CF45C6DEC8167 /* SwiftTerm */,
@@ -1182,6 +1185,10 @@
 		DB541F4E37BA4B0764BADCD6 /* MyTermCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = MyTermCore;
+		};
+		19E2EE4609F75DBF326534C9 /* MyTermBrowserSync */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MyTermBrowserSync;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

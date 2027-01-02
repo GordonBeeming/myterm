@@ -43,6 +43,15 @@ final class AccountTests: XCTestCase {
     private let workspace = AccountUITestFixture.workspaceID
     private let group = TabGroupID(rawValue: AccountUITestFixture.uuid(0x10))
 
+    func testNewMobileWorkspaceExplicitlyMarksBrowserFallback() throws {
+        var layout = AccountLayout()
+        let workspaceID = AccountUITestFixture.uuid(0x51)
+        try layout.addWorkspace(id: workspaceID.uuidString, groupID: AccountUITestFixture.uuid(0x52).uuidString,
+                                title: "Phone workspace", folderID: nil)
+        XCTAssertTrue(try XCTUnwrap(layout.workspaces.first).mobileBrowserFallback)
+        XCTAssertEqual(layout.browserProfileIDForNewMobileTab(workspaceID: workspaceID), workspaceID.uuidString)
+    }
+
     private func makeScene() -> (SceneModel, AccountModel, RecordingServer) {
         let server = RecordingServer()
         let account = AccountUITestFixture.account()

@@ -430,7 +430,9 @@ struct AccountWorkspaceImport: Sendable {
                 let held = local?.group(id: TabGroupID(rawValue: groupID))
                 var tabs = group.tabs.compactMap { value -> Tab? in
                     guard let id = UUID(uuidString: value.id), !placed.contains(id),
-                          let made = tab(value, local: localTabs, adoptions: &adoptions, replaced: &replaced)
+                          let made = tab(value, local: localTabs,
+                                         sharingAllowed: layout.browserSharingAllowed(tabID: id),
+                                         adoptions: &adoptions, replaced: &replaced)
                     else { return nil }
                     placed.insert(id)
                     return made
@@ -534,7 +536,7 @@ struct AccountWorkspaceImport: Sendable {
     }
 
     /// nil for a kind of tab this version does not know, or one it cannot make a pane for.
-    private func tab(_ account: AccountLayout.Tab, local: [UUID: Tab],
+    private func tab(_ account: AccountLayout.Tab, local: [UUID: Tab], sharingAllowed: Bool,
                      adoptions: inout [TerminalSessionID: UUID], replaced: inout [Tab]) -> Tab? {
         guard let id = UUID(uuidString: account.id) else { return nil }
         let serverID = account.serverID == localServerID ? nil : account.serverID
@@ -557,10 +559,15 @@ struct AccountWorkspaceImport: Sendable {
                     held.content = .terminal(TerminalSession(workingDirectory: session.workingDirectory))
                 }
             case .browser(var session):
+                let original = session
+                if sharingAllowed, let profileID = account.profileID.flatMap(UUID.init(uuidString:)),
+                   session.profile?.persistentStoreID != profileID {
+                    session.profile = BrowserDataProfile(scope: .workspace, persistentStoreID: profileID)
+                }
                 if let url = account.url.flatMap(URL.init(string:)), url != session.url {
                     session.url = url
-                    held.content = .browser(session)
                 }
+                if session != original { held.content = .browser(session) }
             case .conversation(var session):
                 if let conversation = account.conversation {
                     if !conversation.id.isEmpty { session.conversationID = conversation.id }
@@ -581,7 +588,10 @@ struct AccountWorkspaceImport: Sendable {
             content = .terminal(session)
         case .browser:
             guard let url = account.url.flatMap(URL.init(string:)) else { return nil }
-            content = .browser(BrowserSession(url: url))
+            let profile = sharingAllowed ? account.profileID.flatMap(UUID.init(uuidString:)).map {
+                BrowserDataProfile(scope: .workspace, persistentStoreID: $0)
+            } : nil
+            content = .browser(BrowserSession(url: url, profile: profile))
         case .conversation:
             guard let conversation = account.conversation else { return nil }
             content = .conversation(ConversationPaneSession(

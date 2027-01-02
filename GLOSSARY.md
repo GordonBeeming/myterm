@@ -34,6 +34,9 @@ An individually identified terminal or browser item displayed in a workspace pan
 **Approved client**:
 A MyTerm client authorized to access a personal account's servers. Signing in alone does not grant approval; an additional client needs approval from an already trusted client or enrolled server belonging to that account.
 
+**Verified browser client**:
+An approved client that has completed a one-time code exchange with another client to share browser sign-ins. Server approval alone gives a device no access to shared sign-ins.
+
 **Terminal session**:
 A terminal and its process owned by a MyTerm server. A client chooses the server on which to launch it and can attach to it; the client does not own the process.
 

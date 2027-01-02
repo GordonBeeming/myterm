@@ -1,5 +1,6 @@
 import MyTermCore
 import MyTermRemote
+import MyTermBrowserSync
 import MyTermUI
 import SwiftUI
 
@@ -91,6 +92,37 @@ struct CompanionSettingsView: View {
                     }
                     ForEach(account.servers, id: \.id) { server in
                         LabeledContent(server.name, value: account.state(of: server.id).title)
+                    }
+                }
+                if let signIns = account.browserSignIns {
+                    Section("Browser sign-ins") {
+                        ForEach(account.servers, id: \.id) { server in
+                            if let client = account.client(for: server.id) {
+                                LabeledContent(server.name) {
+                                    BrowserSignInSettings(signIns: signIns, serverID: server.id,
+                                                          serverName: server.name, client: client)
+                                }
+                            }
+                        }
+                        ForEach(account.layout?.workspaces.filter { $0.browserPolicies.isEmpty && !$0.mobileBrowserFallback } ?? []) { workspace in
+                            LabeledContent(workspace.title) {
+                                Button("Allow for verified devices") {
+                                    Task {
+                                        do { try await account.allowMobileBrowserSharing(workspaceID: workspace.id.accountUUID) }
+                                        catch { account.errorMessage = "Couldn’t publish browser sharing consent: \(error.localizedDescription)" }
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("publish-browser-consent-\(workspace.id)")
+                        }
+                        Text("Verify this device once with a code shown by an approved device. Sign-ins then sync across this account's servers.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        if account.layout?.workspaces.contains(where: {
+                            $0.browserPolicies.values.contains(where: { !$0.allowed })
+                        }) == true {
+                            Text("Sharing is off for some profiles. To resume, turn sharing on in the Mac’s browser settings. If the Mac was removed, clear its setting on the approving Mac.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }

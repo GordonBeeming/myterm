@@ -10,6 +10,7 @@ let package = Package(
     ],
     products: [
         .library(name: "MyTermCore", targets: ["MyTermCore"]),
+        .library(name: "MyTermBrowserSync", targets: ["MyTermBrowserSync"]),
         .library(name: "MyTermPlatform", targets: ["MyTermPlatform"]),
         .library(name: "MyTermUI", targets: ["MyTermUI"]),
         .executable(name: "MyTerm", targets: ["MyTerm"]),
@@ -23,6 +24,10 @@ let package = Package(
     ],
     targets: [
         .target(name: "MyTermCore"),
+        .target(name: "MyTermBrowserSync", dependencies: [
+            "MyTermCore", .product(name: "MyTermRemote", package: "MyTermRemote"),
+        ]),
+        .testTarget(name: "MyTermBrowserSyncTests", dependencies: ["MyTermBrowserSync"]),
         .target(name: "MyTermUpdating", dependencies: ["MyTermCore", "MyTermContinuity"]),
         .executableTarget(name: "MyTermUpdateAgent", dependencies: ["MyTermCore", "MyTermUpdating"]),
         .executableTarget(name: "MyTermServerManager", dependencies: ["MyTermUpdating"]),
@@ -45,7 +50,7 @@ let package = Package(
         .executableTarget(
             name: "MyTerm",
             dependencies: [
-                "MyTermCore", "MyTermPlatform", "MyTermUI", "MyTermUpdating",
+                "MyTermCore", "MyTermPlatform", "MyTermUI", "MyTermUpdating", "MyTermBrowserSync",
                 .product(name: "MyTermRemote", package: "MyTermRemote"),
             ]
         ),

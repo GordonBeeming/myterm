@@ -93,7 +93,7 @@ private struct AccountLayoutMerger {
         var result: [Layout.Workspace] = []
         for id in ids {
             let original = b.workspaces[id], mine = l.workspaces[id], theirs = r.workspaces[id]
-            let kept = Self.resolve(original, mine, theirs) { base, local, remote in
+            let kept = Self.resolveWorkspace(original, mine, theirs) { base, local, remote in
                 Layout.Workspace(
                     id: id, title: Self.field(base?.title, local.title, remote.title),
                     emoji: Self.field(base.map(\.emoji), local.emoji, remote.emoji),
@@ -103,6 +103,8 @@ private struct AccountLayoutMerger {
                     order: Self.field(base?.order, local.order, remote.order),
                     layout: Self.field(base?.layout, local.layout, remote.layout),
                     groups: local.groups,
+                    browserPolicies: Self.browserPolicies(base?.browserPolicies ?? [:], local.browserPolicies, remote.browserPolicies),
+                    mobileBrowserFallback: (local.mobileBrowserFallback || remote.mobileBrowserFallback),
                     unknownFields: Self.unknown(base?.unknownFields, local.unknownFields, remote.unknownFields))
             }
 
@@ -149,6 +151,31 @@ private struct AccountLayoutMerger {
             result.append(workspace)
         }
         return result
+    }
+
+    /// Merge endpoint entries independently. A denial is monotonic across concurrent writers;
+    /// only the endpoint that owns an entry can publish a later allow after observing that denial.
+    private static func browserPolicies(_ base: [String: Layout.BrowserPolicy],
+                                        _ local: [String: Layout.BrowserPolicy],
+                                        _ remote: [String: Layout.BrowserPolicy]) -> [String: Layout.BrowserPolicy] {
+        var result: [String: Layout.BrowserPolicy] = [:]
+        for endpoint in Set(base.keys).union(local.keys).union(remote.keys) {
+            let b = base[endpoint], l = local[endpoint], r = remote[endpoint]
+            guard let selected = resolve(b, l, r, both: { base, local, remote in
+                Layout.BrowserPolicy(
+                    allowed: Self.policyAllowed(base: base?.allowed, local: local.allowed, remote: remote.allowed),
+                    profileID: field(base?.profileID, local.profileID, remote.profileID))
+            }) else { continue }
+            result[endpoint] = selected
+        }
+        return result
+    }
+
+    private static func policyAllowed(base: Bool?, local: Bool, remote: Bool) -> Bool {
+        guard let base else { return local && remote }
+        if local == base { return remote }
+        if remote == base { return local }
+        return local && remote
     }
 
     /// Makes the tree's leaves exactly `groups`.
@@ -208,6 +235,26 @@ private struct AccountLayoutMerger {
         case (nil, let remote?): base == remote ? nil : remote
         case (nil, nil): nil
         }
+    }
+
+    /// Workspace policy publications do not turn a concurrent workspace deletion into an edit.
+    private static func resolveWorkspace(_ base: Layout.Workspace?, _ local: Layout.Workspace?,
+                                         _ remote: Layout.Workspace?,
+                                         both: (Layout.Workspace?, Layout.Workspace, Layout.Workspace) -> Layout.Workspace)
+        -> Layout.Workspace? {
+        switch (local, remote) {
+        case (let local?, let remote?): both(base, local, remote)
+        case (let local?, nil): base.map { structureEqual($0, local) ? nil : local } ?? local
+        case (nil, let remote?): base.map { structureEqual($0, remote) ? nil : remote } ?? remote
+        case (nil, nil): nil
+        }
+    }
+
+    private static func structureEqual(_ lhs: Layout.Workspace, _ rhs: Layout.Workspace) -> Bool {
+        var lhs = lhs, rhs = rhs
+        lhs.browserPolicies = [:]; rhs.browserPolicies = [:]
+        lhs.mobileBrowserFallback = false; rhs.mobileBrowserFallback = false
+        return lhs == rhs
     }
 
     private static func items<Item: Identifiable & Equatable>(
